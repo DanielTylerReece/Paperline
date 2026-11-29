@@ -1,140 +1,362 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Reads the function paths named by `pl_bench::benches!` invocations in a `benches/cases.rs`.
+//! Reads the benchmark cases in a crate's `benches/cases.rs` and checks that each harness file
+//! (`benches/divan.rs`, `benches/gungraun.rs`) includes and expands them.
+//!
+//! `cases.rs` must define `macro_rules! cases` exactly once, with exactly one rule,
+//! `($h:ident) => { pl_bench::benches! { $h; .. } }`, and no `cfg`/`cfg_attr` on the macro or the
+//! file. A `benches!` anywhere else is an error, so cases behind another macro, a rule that never
+//! matches or a `cfg` are never counted. A harness file must contain `include!("cases.rs");` and
+//! `cases!(<harness>);` once each at its top level without `cfg`/`cfg_attr`, and must not define
+//! its own `cases` macro.
+//!
+//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. Its calls are the paths
+//! in `body` that are called right where they are written (`p(..)`), read from identifier and
+//! punctuation tokens only: string literals, macro invocations (`stringify!(..)`, `format!(..)`)
+//! and paths that are only named do not count. Residual: a token check cannot tell a call in a
+//! branch that never runs (`if false { pl_x::f() }`) from a real one.
 
-use proc_macro2::{TokenStream, TokenTree};
+use crate::public_fns::is_keyword;
+use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
-use syn::parse::{Parse, ParseStream};
-use syn::{Ident, Token};
+use syn::ext::IdentExt;
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::{Attribute, Ident, Item, Token};
 
-/// Bench paths in `source`, whitespace removed (`pl_x::f`, `pl_x::g::<u8>`), in file order.
-pub fn bench_paths(source: &str) -> Result<Vec<String>, String> {
+/// One benchmark case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Case {
+    /// The case identifier (`id` in `id => path { .. }`).
+    pub id: String,
+    /// The declared path as written, whitespace removed (`pl_x::g::<u8>`).
+    pub path_text: String,
+    /// The declared path's segments, generic arguments dropped.
+    pub path: Vec<String>,
+    /// Paths called in the run body, generic arguments dropped, in order.
+    pub calls: Vec<Vec<String>>,
+}
+
+const SHAPE: &str = "cases.rs: `macro_rules! cases` must be exactly `($h:ident) => { pl_bench::benches! { $h; .. } }`";
+
+/// The cases of a `cases.rs`, in file order.
+pub fn cases(source: &str) -> Result<Vec<Case>, String> {
     let file = syn::parse_file(source).map_err(|e| format!("parsing cases.rs: {e}"))?;
-    let mut paths = Vec::new();
+    if has_cfg(&file.attrs) {
+        return Err("cases.rs: `cfg`/`cfg_attr` on the file is not allowed".to_owned());
+    }
+    let mut found = None;
     for item in &file.items {
-        collect(item.to_token_stream(), &mut paths)?;
-    }
-    Ok(paths)
-}
-
-fn collect(tokens: TokenStream, paths: &mut Vec<String>) -> Result<(), String> {
-    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-    let mut i = 0;
-    while i < tokens.len() {
-        if let TokenTree::Ident(ident) = &tokens[i]
-            && ident == "benches"
-            && let Some(TokenTree::Punct(bang)) = tokens.get(i + 1)
-            && bang.as_char() == '!'
-            && let Some(TokenTree::Group(body)) = tokens.get(i + 2)
-        {
-            let cases: Cases = syn::parse2(body.stream())
-                .map_err(|e| format!("parsing benches! invocation: {e}"))?;
-            if let Some(first) = cases.uncalled.into_iter().next() {
-                return Err(first);
+        match item {
+            Item::Macro(m)
+                if m.mac.path.is_ident("macro_rules")
+                    && m.ident.as_ref().is_some_and(|i| i == "cases") =>
+            {
+                if found.is_some() {
+                    return Err("cases.rs defines `macro_rules! cases` more than once".to_owned());
+                }
+                if has_cfg(&m.attrs) {
+                    return Err(
+                        "cases.rs: `cfg`/`cfg_attr` on `macro_rules! cases` is not allowed"
+                            .to_owned(),
+                    );
+                }
+                found = Some(m.mac.tokens.clone());
             }
-            paths.extend(cases.paths);
-            i += 3;
-            continue;
-        }
-        if let TokenTree::Group(group) = &tokens[i] {
-            collect(group.stream(), paths)?;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-/// The tokens after the top-level `run:` key of a case body (the `setup:` expression is skipped).
-fn run_body(body: &TokenStream) -> Option<TokenStream> {
-    let tokens: Vec<TokenTree> = body.clone().into_iter().collect();
-    let at = tokens.windows(2).position(|pair| {
-        matches!(&pair[0], TokenTree::Ident(i) if i == "run")
-            && matches!(&pair[1], TokenTree::Punct(p) if p.as_char() == ':')
-    })?;
-    Some(tokens[at + 2..].iter().cloned().collect())
-}
-
-/// Token text with all whitespace removed.
-fn compact(tokens: &TokenStream) -> String {
-    tokens
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
-}
-
-/// `a::b::<T>::c` becomes `a::b::c`: instantiations do not change which function is named.
-fn without_generics(path: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0usize;
-    let mut rest = path;
-    while let Some(c) = rest.chars().next() {
-        if depth == 0 && rest.starts_with("::<") {
-            depth = 1;
-            rest = &rest[3..];
-            continue;
-        }
-        match c {
-            '<' if depth > 0 => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
+            other if mentions_benches(other.to_token_stream()) => {
+                return Err(
+                    "cases.rs: `benches!` is only read inside `macro_rules! cases`".to_owned(),
+                );
+            }
             _ => {}
         }
-        rest = &rest[c.len_utf8()..];
     }
-    out
+    let tokens = found.ok_or("cases.rs defines no `macro_rules! cases`")?;
+    let (metavar, body) = rule.parse2(tokens).map_err(|e| format!("{SHAPE}: {e}"))?;
+    let list: CaseList =
+        syn::parse2(body).map_err(|e| format!("parsing benches! invocation: {e}"))?;
+    if list.harness != metavar {
+        return Err(format!(
+            "cases.rs: `benches!` must take the harness `${metavar}`, not `${}`",
+            list.harness
+        ));
+    }
+    Ok(list.cases)
 }
 
-/// True when `run` mentions the full `declared` path as a whole path (not a prefix of a longer
-/// name, not the tail of a longer module path), ignoring generic arguments on either side.
-fn calls(run: &str, declared: &str) -> bool {
-    let run = without_generics(run);
-    let declared = without_generics(declared);
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    run.match_indices(&declared).any(|(at, hit)| {
-        let before = run[..at].chars().next_back();
-        let after = run[at + hit.len()..].chars().next();
-        !before.is_some_and(|c| is_ident(c) || c == ':') && !after.is_some_and(is_ident)
+/// Checks that a harness file includes `cases.rs` and expands it for `harness`.
+pub fn check_harness(source: &str, harness: &str) -> Result<(), String> {
+    let file = syn::parse_file(source).map_err(|e| format!("parsing: {e}"))?;
+    if has_cfg(&file.attrs) {
+        return Err("`cfg`/`cfg_attr` on the file is not allowed".to_owned());
+    }
+    let (mut includes, mut invocations) = (0, 0);
+    for item in &file.items {
+        let Item::Macro(m) = item else {
+            continue;
+        };
+        if m.mac.path.is_ident("macro_rules") {
+            if m.ident.as_ref().is_some_and(|i| i == "cases") {
+                return Err(
+                    "defines its own `cases` macro, which would replace the one in cases.rs"
+                        .to_owned(),
+                );
+            }
+            continue;
+        }
+        if has_cfg(&m.attrs) {
+            continue;
+        }
+        let tokens: Vec<TokenTree> = m.mac.tokens.clone().into_iter().collect();
+        if m.mac.path.is_ident("include")
+            && matches!(tokens.as_slice(), [TokenTree::Literal(l)] if l.to_string() == "\"cases.rs\"")
+        {
+            includes += 1;
+        }
+        if m.mac.path.is_ident("cases")
+            && matches!(tokens.as_slice(), [TokenTree::Ident(i)] if i == harness)
+        {
+            invocations += 1;
+        }
+    }
+    if includes == 1 && invocations == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "must contain `include!(\"cases.rs\");` and `cases!({harness});` once each at the top level, without `cfg`"
+        ))
+    }
+}
+
+fn has_cfg(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+}
+
+/// True when `tokens` contain a `benches!` invocation at any depth.
+fn mentions_benches(tokens: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    trees.iter().enumerate().any(|(i, tree)| match tree {
+        TokenTree::Ident(id) => {
+            id == "benches"
+                && matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        }
+        TokenTree::Group(g) => mentions_benches(g.stream()),
+        _ => false,
     })
 }
 
-/// `[$]harness; (id => path { .. })*`
-struct Cases {
-    paths: Vec<String>,
-    /// Errors for cases whose `run:` body never calls the declared function.
-    uncalled: Vec<String>,
+/// The single `macro_rules!` rule: returns its metavariable and the `benches!` body.
+fn rule(input: ParseStream) -> syn::Result<(Ident, TokenStream)> {
+    let matcher: Group = input.parse()?;
+    let metavar = (|m: ParseStream| {
+        m.parse::<Token![$]>()?;
+        let name = m.call(Ident::parse_any)?;
+        m.parse::<Token![:]>()?;
+        let fragment: Ident = m.parse()?;
+        if fragment != "ident" {
+            return Err(syn::Error::new(
+                fragment.span(),
+                "the fragment must be `ident`",
+            ));
+        }
+        Ok(name)
+    })
+    .parse2(matcher.stream())?;
+    input.parse::<Token![=>]>()?;
+    let transcriber: Group = input.parse()?;
+    input.parse::<Option<Token![;]>>()?;
+    if !input.is_empty() {
+        return Err(input.error("only one rule is allowed"));
+    }
+    let body = (|t: ParseStream| {
+        let path = t.call(syn::Path::parse_mod_style)?;
+        if path.segments.last().is_none_or(|s| s.ident != "benches") {
+            return Err(syn::Error::new_spanned(
+                &path,
+                "expected `pl_bench::benches!`",
+            ));
+        }
+        t.parse::<Token![!]>()?;
+        let group: Group = t.parse()?;
+        t.parse::<Option<Token![;]>>()?;
+        if !t.is_empty() {
+            return Err(t.error("nothing may follow the `benches!` invocation"));
+        }
+        Ok(group.stream())
+    })
+    .parse2(transcriber.stream())?;
+    Ok((metavar, body))
 }
 
-impl Parse for Cases {
+/// `$harness; (id => path { setup: expr, run: |arg: Ty| expr [,] })*`
+struct CaseList {
+    harness: Ident,
+    cases: Vec<Case>,
+}
+
+impl Parse for CaseList {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        if input.peek(Token![$]) {
-            input.parse::<Token![$]>()?;
-        }
-        input.parse::<Ident>()?;
+        input.parse::<Token![$]>()?;
+        let harness = input.call(Ident::parse_any)?;
         input.parse::<Token![;]>()?;
-        let mut paths = Vec::new();
-        let mut uncalled = Vec::new();
+        let mut cases = Vec::new();
         while !input.is_empty() {
             let id: Ident = input.parse()?;
             input.parse::<Token![=>]>()?;
             let path: syn::Path = input.parse()?;
-            let body;
-            syn::braced!(body in input);
-            let body: TokenStream = body.parse()?;
-            let path = compact(&path.to_token_stream());
-            if !run_body(&body).is_some_and(|run| calls(&compact(&run), &path)) {
-                uncalled.push(format!(
-                    "case {id} declares {path} but its run body does not call it"
-                ));
-            }
-            paths.push(path);
+            let content;
+            syn::braced!(content in input);
+            let run = run_body(&content)?;
+            cases.push(Case {
+                id: id.to_string(),
+                path_text: path
+                    .to_token_stream()
+                    .to_string()
+                    .split_whitespace()
+                    .collect(),
+                path: path.segments.iter().map(|s| s.ident.to_string()).collect(),
+                calls: calls(run),
+            });
         }
-        Ok(Cases { paths, uncalled })
+        Ok(CaseList { harness, cases })
     }
+}
+
+/// Parses `setup: expr, run: |arg: Ty| body [,]` and returns the tokens of `body`.
+fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
+    keyword(input, "setup")?;
+    input.parse::<Token![:]>()?;
+    input.parse::<syn::Expr>()?;
+    input.parse::<Token![,]>()?;
+    keyword(input, "run")?;
+    input.parse::<Token![:]>()?;
+    input.parse::<Token![|]>()?;
+    input.parse::<Ident>()?;
+    input.parse::<Token![:]>()?;
+    input.parse::<syn::Type>()?;
+    input.parse::<Token![|]>()?;
+    let body: syn::Expr = input.parse()?;
+    input.parse::<Option<Token![,]>>()?;
+    if !input.is_empty() {
+        return Err(input.error("unexpected tokens after the run body"));
+    }
+    Ok(body.to_token_stream())
+}
+
+fn keyword(input: ParseStream, word: &str) -> syn::Result<()> {
+    let ident: Ident = input.parse()?;
+    if ident == word {
+        Ok(())
+    } else {
+        Err(syn::Error::new(ident.span(), format!("expected `{word}`")))
+    }
+}
+
+/// Every path called in `tokens` (`p(..)`), generic arguments dropped. Literals and the
+/// arguments of macro invocations are skipped.
+fn calls(tokens: TokenStream) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    collect_calls(tokens, &mut out);
+    out
+}
+
+fn collect_calls(tokens: TokenStream, out: &mut Vec<Vec<String>>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if let Some((segs, end)) = path_at(&trees, i) {
+            let keyword = segs.len() == 1 && is_keyword(&segs[0]);
+            let bang = matches!(trees.get(end), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+            if bang && !keyword && matches!(trees.get(end + 1), Some(TokenTree::Group(_))) {
+                i = end + 2;
+                continue;
+            }
+            if matches!(trees.get(end), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+            {
+                out.push(segs);
+            }
+            i = end;
+            continue;
+        }
+        if let TokenTree::Group(g) = &trees[i] {
+            collect_calls(g.stream(), out);
+        }
+        i += 1;
+    }
+}
+
+/// A path (`a::b::<T>::c`, optionally `::`-prefixed) starting at `start`: its identifier
+/// segments and the index just after it.
+fn path_at(trees: &[TokenTree], start: usize) -> Option<(Vec<String>, usize)> {
+    let mut j = start;
+    if is_path_sep(trees, j) {
+        j += 2;
+    }
+    let mut segs = Vec::new();
+    while let Some(TokenTree::Ident(ident)) = trees.get(j) {
+        segs.push(ident.to_string());
+        j += 1;
+        if !is_path_sep(trees, j) {
+            break;
+        }
+        j += 2;
+        if matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+            j = skip_generics(trees, j);
+            if !is_path_sep(trees, j) {
+                break;
+            }
+            j += 2;
+        }
+    }
+    (!segs.is_empty()).then_some((segs, j))
+}
+
+fn is_path_sep(trees: &[TokenTree], j: usize) -> bool {
+    matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Joint)
+        && matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+}
+
+/// The index after the `>` closing the `<` at `start` (`->` inside does not close it).
+fn skip_generics(trees: &[TokenTree], start: usize) -> usize {
+    let mut depth = 0usize;
+    for j in start..trees.len() {
+        let TokenTree::Punct(p) = &trees[j] else {
+            continue;
+        };
+        let arrow = j > start
+            && matches!(&trees[j - 1], TokenTree::Punct(q) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+        match p.as_char() {
+            '<' => depth += 1,
+            '>' if !arrow => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    trees.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid `cases.rs` around `body` (the cases after `$harness;`).
+    fn wrap(body: &str) -> String {
+        format!(
+            "macro_rules! cases {{\n    ($harness:ident) => {{\n        pl_bench::benches! {{ $harness;\n {body}\n }}\n    }};\n}}\n"
+        )
+    }
+
+    fn segs(path: &str) -> Vec<String> {
+        path.split("::").map(str::to_owned).collect()
+    }
+
+    fn calls(body: &str) -> Vec<Vec<String>> {
+        cases(&wrap(body)).unwrap().remove(0).calls
+    }
 
     #[test]
     fn reads_paths_inside_a_macro_rules_wrapper() {
@@ -148,68 +370,179 @@ mod tests {
                 };
             }
         "#;
-        assert_eq!(
-            bench_paths(src).unwrap(),
-            vec!["pl_x::m::a", "pl_x::m::T::b"]
-        );
+        let found = cases(src).unwrap();
+        let paths: Vec<&str> = found.iter().map(|c| c.path_text.as_str()).collect();
+        assert_eq!(paths, vec!["pl_x::m::a", "pl_x::m::T::b"]);
+        assert_eq!(found[1].id, "b");
+        assert_eq!(found[1].path, segs("pl_x::m::T::b"));
+        assert_eq!(found[1].calls, vec![segs("pl_x::m::T::b")]);
     }
 
     #[test]
     fn keeps_turbofish_instantiations() {
-        let src = "pl_bench::benches! { divan; g => pl_x::g::<u8> { setup: (), run: |u: ()| pl_x::g::<u8>() } }";
-        assert_eq!(bench_paths(src).unwrap(), vec!["pl_x::g::<u8>"]);
+        let found = cases(&wrap(
+            "g => pl_x::g::<u8> { setup: (), run: |u: ()| pl_x::g::<u8>() }",
+        ))
+        .unwrap();
+        assert_eq!(found[0].path_text, "pl_x::g::<u8>");
+        assert_eq!(found[0].path, segs("pl_x::g"));
+        assert_eq!(found[0].calls, vec![segs("pl_x::g")]);
     }
 
     #[test]
-    fn file_without_benches_yields_nothing() {
-        assert!(bench_paths("fn main() {}").unwrap().is_empty());
-    }
-
-    #[test]
-    fn run_body_that_does_not_call_the_declared_fn_is_an_error() {
-        let src = "pl_bench::benches! { divan; a => pl_x::m::a { setup: (), run: |u: ()| pl_x::m::other() } }";
+    fn file_without_a_cases_macro_is_an_error() {
         assert_eq!(
-            bench_paths(src).unwrap_err(),
-            "case a declares pl_x::m::a but its run body does not call it"
+            cases("fn main() {}").unwrap_err(),
+            "cases.rs defines no `macro_rules! cases`"
         );
-    }
-
-    #[test]
-    fn run_body_naming_only_a_prefix_or_longer_name_does_not_count() {
-        let longer = "pl_bench::benches! { divan; a => pl_x::m::a { setup: (), run: |u: ()| pl_x::m::ab() } }";
-        assert!(
-            bench_paths(longer)
-                .unwrap_err()
-                .starts_with("case a declares")
-        );
-        let other_module = "pl_bench::benches! { divan; a => pl_x::m::a { setup: (), run: |u: ()| pl_x::n::m::a() } }";
-        assert!(
-            bench_paths(other_module)
-                .unwrap_err()
-                .starts_with("case a declares")
-        );
-    }
-
-    #[test]
-    fn run_body_may_call_a_generic_fn_with_or_without_turbofish() {
-        let src = "pl_bench::benches! { divan; g => pl_x::g::<u8> { setup: (), run: |u: ()| pl_x::g(1u8) } h => pl_x::h { setup: (), run: |u: ()| pl_x::h::<u8>(1) } }";
-        assert_eq!(bench_paths(src).unwrap(), vec!["pl_x::g::<u8>", "pl_x::h"]);
-    }
-
-    #[test]
-    fn a_path_only_in_setup_does_not_count() {
-        let src =
-            "pl_bench::benches! { divan; a => pl_x::a { setup: pl_x::a(), run: |u: ()| () } }";
-        assert!(bench_paths(src).unwrap_err().starts_with("case a declares"));
     }
 
     #[test]
     fn malformed_case_is_an_error() {
-        let src = "pl_bench::benches! { divan; a pl_x::a { } }";
         assert!(
-            bench_paths(src)
+            cases(&wrap("a pl_x::a { }"))
                 .unwrap_err()
                 .starts_with("parsing benches! invocation:")
+        );
+    }
+
+    #[test]
+    fn records_only_paths_that_are_called_outside_literals_and_macros() {
+        let found = calls(
+            r#"a => pl_x::m::a { setup: (), run: |u: ()| {
+                let _ = "pl_x::m::a()";
+                let _ = stringify!(pl_x::m::a());
+                let _ = format!("{:?}", pl_x::m::in_macro());
+                let referenced = pl_x::m::b;
+                pl_x::m::c(pl_x::m::d())
+            } }"#,
+        );
+        assert_eq!(found, vec![segs("pl_x::m::c"), segs("pl_x::m::d")]);
+    }
+
+    #[test]
+    fn setup_does_not_count_even_behind_a_run_label() {
+        let found =
+            calls("a => pl_x::a { setup: 'run: loop { break pl_x::a() }, run: |u: u8| () }");
+        assert!(found.is_empty(), "{found:?}");
+        let found = calls("a => pl_x::a { setup: pl_x::a(), run: |u: ()| () }");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn keyword_followed_by_bang_is_not_a_macro() {
+        let found = calls("a => pl_x::a { setup: (), run: |u: ()| if !(pl_x::a()) {} }");
+        assert_eq!(found, vec![segs("pl_x::a")]);
+    }
+
+    #[test]
+    fn benches_outside_macro_rules_cases_is_an_error() {
+        let top =
+            "pl_bench::benches! { divan; a => pl_x::a { setup: (), run: |u: ()| pl_x::a() } }";
+        let err = "cases.rs: `benches!` is only read inside `macro_rules! cases`";
+        assert_eq!(cases(top).unwrap_err(), err);
+        let other_macro = format!(
+            "{}macro_rules! never {{ () => {{ pl_bench::benches! {{ divan; }} }}; }}\n",
+            wrap("a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }")
+        );
+        assert_eq!(cases(&other_macro).unwrap_err(), err);
+    }
+
+    #[test]
+    fn cfg_on_the_cases_macro_or_file_is_an_error() {
+        let body = "a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }";
+        for prefix in ["#[cfg(any())]\n", "#[cfg_attr(unix, cfg(any()))]\n"] {
+            assert_eq!(
+                cases(&format!("{prefix}{}", wrap(body))).unwrap_err(),
+                "cases.rs: `cfg`/`cfg_attr` on `macro_rules! cases` is not allowed"
+            );
+        }
+        assert_eq!(
+            cases(&format!("#![cfg(any())]\n{}", wrap(body))).unwrap_err(),
+            "cases.rs: `cfg`/`cfg_attr` on the file is not allowed"
+        );
+    }
+
+    #[test]
+    fn cases_macro_must_be_one_ident_rule_expanding_to_benches_only() {
+        let case = "a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }";
+        let bad = [
+            format!(
+                "macro_rules! cases {{ (never) => {{ pl_bench::benches! {{ $h; {case} }} }}; ($h:ident) => {{}}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ pl_bench::benches! {{ $h; {case} }} }}; ($h:ident) => {{}}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:tt) => {{ pl_bench::benches! {{ $h; {case} }} }}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ #[cfg(any())] pl_bench::benches! {{ $h; {case} }} }}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ mod m {{ pl_bench::benches! {{ $h; {case} }} }} }}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ pl_bench::benches! {{ $h; {case} }} fn extra() {{}} }}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ pl_bench::not_benches! {{ $h; {case} }} }}; }}"
+            ),
+        ];
+        for src in &bad {
+            let err = cases(src).unwrap_err();
+            assert!(
+                err.starts_with("cases.rs: `macro_rules! cases` must be exactly `($h:ident) => { pl_bench::benches! { $h; .. } }`"),
+                "{src}\n{err}"
+            );
+        }
+        let other_harness = format!(
+            "macro_rules! cases {{ ($h:ident) => {{ pl_bench::benches! {{ $other; {case} }} }}; }}"
+        );
+        assert!(
+            cases(&other_harness)
+                .unwrap_err()
+                .contains("`benches!` must take the harness `$h`")
+        );
+    }
+
+    #[test]
+    fn cases_macro_defined_twice_is_an_error() {
+        let one = wrap("a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }");
+        assert_eq!(
+            cases(&format!("{one}{one}")).unwrap_err(),
+            "cases.rs defines `macro_rules! cases` more than once"
+        );
+    }
+
+    #[test]
+    fn harness_file_must_include_and_expand_the_cases() {
+        let good = "#[global_allocator]\nstatic A: u8 = 0;\ninclude!(\"cases.rs\");\ncases!(divan);\nfn main() {}\n";
+        assert_eq!(check_harness(good, "divan"), Ok(()));
+        let missing = "must contain `include!(\"cases.rs\");` and `cases!(divan);` once each at the top level, without `cfg`";
+        for bad in [
+            "cases!(divan);\n",
+            "include!(\"cases.rs\");\n",
+            "include!(\"cases.rs\");\ncases!(gungraun);\n",
+            "include!(\"other.rs\");\ncases!(divan);\n",
+            "include!(\"cases.rs\");\n#[cfg(any())]\ncases!(divan);\n",
+            "#[cfg_attr(unix, cfg(any()))]\ninclude!(\"cases.rs\");\ncases!(divan);\n",
+            "include!(\"cases.rs\");\ncases!(divan);\ncases!(divan);\n",
+            "include!(\"cases.rs\");\nmod off { cases!(divan); }\n",
+        ] {
+            assert_eq!(check_harness(bad, "divan").unwrap_err(), missing, "{bad}");
+        }
+        assert_eq!(
+            check_harness(&format!("#![cfg(any())]\n{good}"), "divan").unwrap_err(),
+            "`cfg`/`cfg_attr` on the file is not allowed"
+        );
+        assert_eq!(
+            check_harness(
+                &format!("{good}macro_rules! cases {{ ($h:ident) => {{}}; }}\n"),
+                "divan"
+            )
+            .unwrap_err(),
+            "defines its own `cases` macro, which would replace the one in cases.rs"
         );
     }
 }

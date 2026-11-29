@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Finds the workspace's library crates through `cargo metadata`.
+//! Finds the workspace (`cargo locate-project`) and its library crates (`cargo metadata`).
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub struct LibCrate {
     pub src_root: PathBuf,
     /// The directory holding the member's `Cargo.toml`.
     pub manifest_dir: PathBuf,
+    /// Source files of the member's bench targets that build without extra features.
+    pub bench_targets: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +37,8 @@ struct Target {
     name: String,
     kind: Vec<String>,
     src_path: PathBuf,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 /// Parses `cargo metadata --no-deps --format-version 1` output into library crates, sorted by ident.
@@ -48,12 +52,19 @@ pub fn lib_crates(metadata_json: &str) -> Result<Vec<LibCrate>, String> {
             .parent()
             .ok_or_else(|| format!("{} has no parent", package.manifest_path.display()))?
             .to_path_buf();
+        let bench_targets: Vec<PathBuf> = package
+            .targets
+            .iter()
+            .filter(|t| t.kind.iter().any(|k| k == "bench") && t.required_features.is_empty())
+            .map(|t| t.src_path.clone())
+            .collect();
         for target in package.targets {
             if target.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())) {
                 crates.push(LibCrate {
                     ident: target.name.replace('-', "_"),
                     src_root: target.src_path,
                     manifest_dir: manifest_dir.clone(),
+                    bench_targets: bench_targets.clone(),
                 });
             }
         }
@@ -62,10 +73,36 @@ pub fn lib_crates(metadata_json: &str) -> Result<Vec<LibCrate>, String> {
     Ok(crates)
 }
 
+/// The cargo that runs this tool (`$CARGO`), else `cargo` from `PATH`.
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
+/// The root directory of the workspace that contains `cwd`, found at run time so a binary built
+/// in one clone (a shared `CARGO_TARGET_DIR`) never checks another clone's tree.
+pub fn workspace_root(cwd: &Path) -> Result<PathBuf, String> {
+    let output = Command::new(cargo())
+        .current_dir(cwd)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .output()
+        .map_err(|e| format!("running cargo locate-project: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo locate-project failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let manifest = String::from_utf8(output.stdout)
+        .map_err(|e| format!("cargo locate-project output: {e}"))?;
+    Path::new(manifest.trim())
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("cargo locate-project printed `{}`", manifest.trim()))
+}
+
 /// Runs `cargo metadata` for the workspace at `root` and returns its JSON.
 pub fn cargo_metadata(root: &Path) -> Result<String, String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let output = Command::new(cargo)
+    let output = Command::new(cargo())
         .args([
             "metadata",
             "--no-deps",
@@ -94,7 +131,9 @@ mod tests {
         {"manifest_path": "/w/crates/pl-render/Cargo.toml",
          "targets": [
            {"name": "pl_render", "kind": ["lib"], "src_path": "/w/crates/pl-render/src/lib.rs"},
-           {"name": "divan", "kind": ["bench"], "src_path": "/w/crates/pl-render/benches/divan.rs"}
+           {"name": "divan", "kind": ["bench"], "src_path": "/w/crates/pl-render/benches/divan.rs"},
+           {"name": "gungraun", "kind": ["bench"], "src_path": "/w/crates/pl-render/benches/gungraun.rs",
+            "required-features": ["never"]}
          ]},
         {"manifest_path": "/w/crates/pl_bridge/Cargo.toml",
          "targets": [
@@ -116,13 +155,38 @@ mod tests {
                     ident: "pl_bridge".into(),
                     src_root: "/w/crates/pl_bridge/src/lib.rs".into(),
                     manifest_dir: "/w/crates/pl_bridge".into(),
+                    bench_targets: vec![],
                 },
                 LibCrate {
                     ident: "pl_render".into(),
                     src_root: "/w/crates/pl-render/src/lib.rs".into(),
                     manifest_dir: "/w/crates/pl-render".into(),
+                    // A bench with required-features does not build by default.
+                    bench_targets: vec!["/w/crates/pl-render/benches/divan.rs".into()],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn workspace_root_is_found_from_a_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let deeper = dir.path().join("sub").join("deeper");
+        std::fs::create_dir_all(&deeper).unwrap();
+        assert_eq!(
+            workspace_root(&deeper).unwrap().canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn workspace_root_outside_a_workspace_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            workspace_root(dir.path())
+                .unwrap_err()
+                .starts_with("cargo locate-project failed:")
         );
     }
 
