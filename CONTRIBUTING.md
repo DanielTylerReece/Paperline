@@ -1,0 +1,51 @@
+# Contributing to Paperline
+
+## Rules and what enforces them
+
+| Rule | Enforced by |
+|---|---|
+| Commit with your GitHub noreply address (`<id>+<user>@users.noreply.github.com`), set per clone with `git config user.email` | pre-commit hook; CI `secrets` checks every commit |
+| No secrets, tokens, keys or personal data in the tree or the history | gitleaks in the pre-commit hook, and `scripts/scan-history.sh` over the full history in CI `secrets`; GitHub push protection |
+| Test fixtures are synthetic: generated, or hand-built from the spec. Never a real notebook, library export, transcription or screenshot of a real library | review |
+| Tests first for core logic (spec §15.3); the pull request names the test that failed first | review |
+| Every public function and method a library crate exposes has a case in that crate's `benches/cases.rs`, or an exemption with a reason in `bench-exempt.toml` | `cargo xtask bench-coverage` (CI `bench-coverage`) |
+| No benchmark regresses by more than 2 % in instructions, heap bytes or heap blocks against the base commit | `scripts/bench-gate.sh` (CI `bench-gate`) |
+| The C++ tests pass under AddressSanitizer and UndefinedBehaviorSanitizer | CI `sanitizers` |
+| Dependencies pass `deny.toml`: advisories, licences, bans and sources | `cargo deny` (CI `deny`, also daily) |
+| Every source file starts with `SPDX-License-Identifier: AGPL-3.0-or-later` within its first 3 lines | `scripts/check-spdx.sh` (hook, CI `fmt`) |
+| rustfmt, clang-format (`.clang-format`) and qmlformat formatting | hook; CI `fmt` |
+| Local validation work goes in `validation-local/`, tablet backups in `backups/`; both are ignored | `.gitignore` |
+
+## Setup
+
+```sh
+scripts/check-toolchain.sh
+scripts/install-hooks.sh
+```
+
+## Benchmarks
+
+A case in `crates/<crate>/benches/cases.rs`, inside the `pl_bench::benches!` invocation of its `macro_rules! cases`:
+
+```rust
+stroke_polyline => pl_render::mesh::stroke_polyline {
+    setup: (0..64).map(|i| [i as f32 * 10.0, 0.0]).collect::<Vec<[f32; 2]>>(),
+    run: |points: Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(&points, 2.0),
+}
+```
+
+`setup` builds the input outside the measurement; `run` is measured. Every case runs under divan (`benches/divan.rs`: wall time and allocations) and gungraun (`benches/gungraun.rs`: instructions and heap, compared by the regression gate).
+
+The path after `=>` names the function by its defining path (`crate::module::function` or `crate::module::Type::method`) or by a public re-export, and the `run` body must call that same function by path, or the gate fails. A generic function needs at least one case, written with a turbofish (`crate::module::function::<u8>`); add one per instantiation Paperline uses. Methods of the crate's own traits count too, the default body and each implementation separately: a case named by the trait path (`crate::module::Trait::method`) covers one of them, and a case named by a crate type (`crate::module::Type::method`) covers that type's implementation.
+
+The gate reads the output of macros whose tokens parse as items. It fails on code it cannot read: `include!`, a crate `macro_rules!` that emits `fn`, `impl` or `mod`, attribute macros, derives other than the trait-only ones (std, serde, thiserror) and lint attributes naming `unnameable_types`. Exempt such code one invocation at a time; `bench-exempt.toml` documents the entry formats. Exit codes: 0 clean, 1 findings (missing or unknown benchmarks, stale exemptions), 2 errors.
+
+C++: each class has `tests/cpp/tst_<class>_bench.cpp` with one `QBENCHMARK` slot per public method, each checking its result; review checks this for now.
+
+## Before a pull request
+
+```sh
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cmake --build build && ctest --test-dir build --output-on-failure
+cargo xtask bench-coverage && scripts/bench-gate.sh main
+```

@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Paperline CI (spec §16.3). Actions are pinned by commit SHA; the default token is read-only.
+# Jobs that need Qt 6.12 run in an Arch Linux container whose packages are frozen at
+# ARCH_ARCHIVE_DATE through the Arch Linux Archive; pure-Rust and scanning jobs run on Ubuntu.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *" # daily: cargo-deny picks up new advisories
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One group per event and ref, so a scheduled or manual run never displaces a pending push run.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCH_ARCHIVE_DATE: "2026/11/27"
+
+jobs:
+  fmt:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-fmt
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup clang qt6-declarative
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: git ls-files -z '*.cpp' '*.h' | xargs -0 --no-run-if-empty clang-format --dry-run -Werror
+      - run: scripts/check-qmlformat.sh
+      - run: scripts/check-spdx.sh
+
+  lint:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-qt
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -L lint
+
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo nextest run --workspace --locked
+      - run: cargo bench --locked -p pl-render --bench divan -- --test
+      - run: scripts/tests/check-identity.test.sh
+      - run: scripts/tests/check-spdx.test.sh
+      - run: scripts/tests/check-qmlformat.test.sh
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --cap-add=SYS_PTRACE # LeakSanitizer stops the world with ptrace
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      # No CXXFLAGS here: PAPERLINE_SANITIZE hands the sanitizer flags to the bridge C++ that cargo
+      # compiles through CXXFLAGS_<target triple> (corrosion_set_env_vars in CMakeLists.txt).
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-qt
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_SANITIZE=ON
+      - run: cmake --build build-asan
+      - run: ctest --test-dir build-asan --output-on-failure -LE lint
+
+  bench-gate:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: valgrind, and GNU awk as awk
+        # scripts/bench-gate.sh reads Cargo.toml with POSIX bracket expressions ([[:space:]]); the runner's
+        # default awk is mawk, so put gawk first on PATH for the steps that follow.
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind gawk
+          mkdir -p "$RUNNER_TEMP/gawk-bin"
+          ln -sf /usr/bin/gawk "$RUNNER_TEMP/gawk-bin/awk"
+          echo "$RUNNER_TEMP/gawk-bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      # This also caches target/bench-gate-base, where scripts/bench-gate.sh builds the base revision. Kept on
+      # purpose: rust-cache keeps only external dependencies in nested target dirs, so the base build starts
+      # with its dependencies compiled, and workspace crates rebuild from the fresh worktree regardless. The
+      # cost is a second copy of those dependencies in the cache, never a wrong comparison.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install --locked gungraun-runner --version 0.20.1
+      - name: Compare against the base commit
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          [[ "$(awk --version 2>&1)" == "GNU Awk "* ]] || { echo "bench-gate: awk on PATH is not GNU awk" >&2; exit 1; }
+          if [[ "$EVENT" == pull_request ]]; then base=$PR_BASE; else base=$PUSH_BEFORE; fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git rev-parse HEAD^)
+          fi
+          scripts/bench-gate.sh "$base"
+
+  bench-coverage:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask bench-coverage
+
+  secrets:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scripts/scan-history.sh refuses a shallow clone
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: gitleaks 8.30.1 (checksum-verified release binary)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - name: Full-history secret scan (fails closed on errors and incomplete scans)
+        run: scripts/scan-history.sh
+      - name: Every commit uses a GitHub noreply identity
+        run: scripts/check-identity.sh HEAD
+
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - name: cargo-deny 0.22.2 (checksum-verified release binary)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/cargo-deny.tar.gz" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny
+          "$RUNNER_TEMP/cargo-deny" --locked check advisories licenses bans sources
