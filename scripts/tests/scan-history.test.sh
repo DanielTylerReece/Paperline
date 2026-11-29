@@ -39,10 +39,13 @@ verdict() { # <description> <expected exit> <actual exit> <scan output>; exit 1 
   fi
 }
 
-# scan_case <name> <expected exit> <description> <before> <after> <key: none|later|root>
+# scan_case <name> <expected exit> <description> <before> <after> <key: none|later|root|merge>
 # Builds a repository with this checkout's .gitleaks.toml and two commits; the second adds key.txt with a fake token
-# (`root` puts key.txt in the root commit instead; `none` adds no key). <before> runs in the repository before the first
-# commit (files it writes are committed), <after> runs after the last one; both see the case's GIT_CONFIG_GLOBAL.
+# (`root` puts key.txt in the root commit instead; `none` adds no key; `merge` then adds it only in the resolution of a
+# conflicting merge, as GitHub's web UI or `git commit --no-verify` can). <before> runs in the repository before the
+# first commit (files it writes are committed), <after> runs after the last one; both see the case's GIT_CONFIG_GLOBAL.
+# The scan runs with the variables in the array scan_env set.
+scan_env=()
 scan_case() {
   local name=$1 want=$2 what=$3 before=$4 after=$5 key=$6
   local r=$work/$name out=$work/$name.out rc=0
@@ -65,9 +68,20 @@ scan_case() {
     printf 'still clean\n' >README
     git add -A
     git commit -q -m second
+    if [[ "$key" == merge ]]; then
+      git switch -q -c side HEAD~1
+      printf 'side\n' >README
+      git commit -q -am side
+      git switch -q main
+      git merge -q side >/dev/null 2>&1 || true # conflicts on README
+      printf 'resolved\n' >README
+      printf 'github_token = "%s"%s\n' "$(fake_key)" "$key_suffix" >key.txt
+      git add README key.txt
+      git commit -q -m 'evil merge'
+    fi
     "$after"
   )
-  (cd "$r" && "$scan") >"$out" 2>&1 || rc=$?
+  (cd "$r" && env "${scan_env[@]}" "$scan") >"$out" 2>&1 || rc=$?
   unset GIT_CONFIG_GLOBAL
   verdict "$what" "$want" "$rc" "$out"
 }
@@ -97,6 +111,7 @@ allowlist_key_hidden() { git update-index --assume-unchanged .gitleaks.toml && a
 delete_toml() { rm .gitleaks.toml; }
 ignore_key() { printf '%s:key.txt:github-pat:1\n' "$(git rev-parse HEAD)" >.gitleaksignore; }
 ignore_key_ignored() { ignore_key && printf '.gitleaksignore\n' >>.git/info/exclude; }
+ignore_key_committed() { ignore_key && git add .gitleaksignore && git commit -q -m 'ignore the key'; }
 decorate_full() { git config --global log.decorate full; }
 pretty_oneline() { git config --global format.pretty oneline; }
 
@@ -119,6 +134,16 @@ scan_case hidden-toml 2 "an edit of .gitleaks.toml behind assume-unchanged is an
 scan_case deleted-toml 2 "a deleted .gitleaks.toml is an error" nothing delete_toml later
 scan_case untracked-ignore 2 "an untracked .gitleaksignore is an error" nothing ignore_key later
 scan_case ignored-ignore 2 "an ignored .gitleaksignore is an error" nothing ignore_key_ignored later
+scan_case committed-ignore 2 "a committed .gitleaksignore is an error (only .gitleaks.toml allow-lists)" nothing ignore_key_committed later
+scan_case evil-merge 1 "a key added only in a merge's conflict resolution is found" nothing nothing merge
+
+# The environment never replaces the committed policy.
+printf 'title = "no rules"\n' >"$work/no-rules.toml"
+scan_env=("GITLEAKS_CONFIG=$work/no-rules.toml")
+scan_case env-config 1 "a key is found with a no-rules GITLEAKS_CONFIG in the environment" nothing nothing later
+scan_env=("GITLEAKS_CONFIG_TOML=$(cat "$work/no-rules.toml")")
+scan_case env-config-toml 1 "a key is found with a no-rules GITLEAKS_CONFIG_TOML in the environment" nothing nothing later
+scan_env=()
 
 # A shallow clone of a leaking history is an error, not a pass on the commits it can see.
 export GIT_CONFIG_GLOBAL=$work/shallow.gitconfig
