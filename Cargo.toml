@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [workspace]
 resolver = "3"
-members = ["crates/pl-render"]
+members = ["crates/pl-render", "crates/pl-bench"]
 
 [workspace.package]
 version = "0.0.0"
@@ -10,6 +10,11 @@ rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/DanielTylerReece/Paperline"
 publish = false
+
+[workspace.dependencies]
+pl-bench = { path = "crates/pl-bench" }
+divan = "=0.1.21"
+gungraun = "=0.20.1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

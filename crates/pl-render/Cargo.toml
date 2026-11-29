@@ -8,6 +8,24 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+autobenches = false
+
+[lib]
+bench = false
+
+[dev-dependencies]
+pl-bench.workspace = true
+divan.workspace = true
+gungraun.workspace = true
+
+[[bench]]
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
+harness = false
 
 [lints]
 workspace = true
