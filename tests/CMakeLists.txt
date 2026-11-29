@@ -3,6 +3,8 @@ set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen")
 
 qt_add_executable(tst_qml qml/tst_qml.cpp)
 target_link_libraries(tst_qml PRIVATE Qt::QuickTest)
+# The Cargo workspace version (root CMakeLists.txt); tst_main.qml compares AppInfo.version with it.
+target_compile_definitions(tst_qml PRIVATE PAPERLINE_VERSION="${PAPERLINE_VERSION}")
 paperline_link_ui(tst_qml)
 add_test(NAME tst_qml COMMAND tst_qml -input ${CMAKE_CURRENT_SOURCE_DIR}/qml)
 set_tests_properties(tst_qml PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
@@ -40,6 +42,6 @@ if(NOT PAPERLINE_QML_TEST_FILES)
   message(FATAL_ERROR "no tests/qml/tst_*.qml files to lint")
 endif()
 add_test(NAME qmllint_tests
-  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${CMAKE_BINARY_DIR}/cxxqt/qml_modules
+  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
           ${PAPERLINE_QML_TEST_FILES})
 set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)

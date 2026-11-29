@@ -11,13 +11,13 @@ pub mod qobject {
         type QString = cxx_qt_lib::QString;
     }
 
+    #[namespace = "paperline::bridge"]
     extern "RustQt" {
         /// Read-only application facts.
         #[qobject]
-        #[namespace = "paperline::bridge"]
         #[qml_element]
         #[qml_singleton]
-        #[qproperty(QString, version, READ, CONSTANT)]
+        #[qproperty(QString, version, READ, CONSTANT, FINAL)]
         type AppInfo = super::AppInfoRust;
     }
 }

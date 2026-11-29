@@ -27,7 +27,8 @@ Window {
             id: page
             objectName: "page"
             anchors.centerIn: parent
-            height: parent.height - 48
+            // Largest 3:4 page that leaves 24 px of desk on every side.
+            height: Math.min(parent.height - 48, (parent.width - 48) * 4 / 3)
             width: height * 3 / 4 // a reMarkable 2 page is 1404 x 1872 px
             color: Theme.paper
             border.color: Theme.rule
