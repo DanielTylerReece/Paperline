@@ -393,10 +393,12 @@ declare -A head_name=() # base package -> its name in the working tree
 for package in "${base_packages[@]}"; do
   if [[ -n "${in_head[$package]:-}" ]]; then head_name[$package]=$package; fi
 done
+renames=$(renamed_packages "$work/base" "$root") || exit 1 # in the main shell, so its exit status counts
 while IFS=$'\t' read -r from to; do
+  [[ -n "$from" ]] || continue
   head_name[$from]=$to
   echo "bench-gate: $from (${base_dir[$from]}) is named $to in the working tree, compared as $to"
-done < <(renamed_packages "$work/base" "$root")
+done <<<"$renames"
 
 declare -A has_base=() # working-tree package -> 1 when <base-rev> has its bench
 for package in "${base_packages[@]}"; do
