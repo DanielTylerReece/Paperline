@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "pl-store"
+description = "Paperline local store: blob cache, SQLite catalogue, paths, settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+autobenches = false
+
+[lib]
+bench = false
+
+[features]
+# fail-rs failpoints for crash and ENOSPC tests (CI runs nextest -p pl-store --features failpoints).
+failpoints = ["fail/failpoints"]
+
+[dependencies]
+pl-format.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+memmap2.workspace = true
+rusqlite.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+time.workspace = true
+toml_edit.workspace = true
+fail.workspace = true
+
+[dev-dependencies]
+pl-format = { workspace = true, features = ["fixtures"] }
+proptest.workspace = true
+pl-bench.workspace = true
+divan.workspace = true
+gungraun.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
+harness = false
+
+[lints]
+workspace = true

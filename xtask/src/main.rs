@@ -10,11 +10,24 @@
 //! gungraun prints their benchmark ids (`gungraun::benches::<case> case`); an empty case list
 //! prints nothing. `scripts/bench-gate.sh` checks each run against it. Exit codes: 0, or 2 on an
 //! unreadable or malformed file (stderr).
+//!
+//! `cargo xtask readonly-gate` proves M1's read-only rule from the sources: `reqwest` named only
+//! in `crates/pl-sync/src/http.rs` and listed only by `crates/pl-sync/Cargo.toml`, no other HTTP
+//! client, no write verb in product code, no generic request in `http.rs`, and `pl-testkit` only
+//! ever a dev-dependency. Exit codes: 0 `readonly-gate ok`, 1 findings (stdout, one `READONLY`
+//! line each), 2 errors (stderr).
+//!
+//! Reserved (index CA26), each answering exit 2 until its task fills it: `render-demo`, `golden`
+//! and `calib-scrub` (Task C11a), `gen-library` (Task F2b), `perf-report` (Task F2d).
 
 mod bench_cases;
 mod coverage;
 mod exemptions;
+mod perf_report;
 mod public_fns;
+mod readonly;
+mod reflib;
+mod render;
 mod workspace;
 
 use std::path::Path;
@@ -40,7 +53,33 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
     match args {
         [command] if command == "bench-coverage" => bench_coverage(cwd),
         [command, file] if command == "bench-cases" => bench_cases(cwd, file),
+        [command] if command == "readonly-gate" => readonly_gate(cwd),
+        // Reserved (index CA26): C11a, F2b and F2d fill these modules and never edit this match.
+        [command, ..] if matches!(command.as_str(), "render-demo" | "golden" | "calib-scrub") => {
+            render::run(args)
+        }
+        [command, ..] if command == "gen-library" => reflib::run(args),
+        [command, ..] if command == "perf-report" => perf_report::run(args),
         _ => usage(),
+    }
+}
+
+/// `readonly-gate`, for the workspace containing `cwd`.
+fn readonly_gate(cwd: &Path) -> (u8, String, String) {
+    match workspace::workspace_root(cwd).and_then(|root| readonly::run(&root)) {
+        Ok(findings) if findings.is_empty() => (0, "readonly-gate ok\n".to_owned(), String::new()),
+        Ok(findings) => {
+            let mut out: String = findings
+                .iter()
+                .map(|f| format!("READONLY {}: {}: {}\n", f.file, f.rule, f.detail))
+                .collect();
+            out.push_str(&format!(
+                "readonly-gate FAILED: {} findings\n",
+                findings.len()
+            ));
+            (1, out, String::new())
+        }
+        Err(error) => (2, String::new(), format!("readonly-gate: {error}\n")),
     }
 }
 
@@ -76,12 +115,11 @@ fn bench_cases(cwd: &Path, file: &str) -> (u8, String, String) {
     }
 }
 
+/// Every command, the reserved ones included; the tasks that fill them keep this text.
+const USAGE: &str = "usage: cargo xtask <bench-coverage | bench-cases <cases.rs> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
+
 fn usage() -> (u8, String, String) {
-    (
-        2,
-        String::new(),
-        "usage: cargo xtask bench-coverage | cargo xtask bench-cases <cases.rs>\n".to_owned(),
-    )
+    (2, String::new(), USAGE.to_owned())
 }
 
 #[cfg(test)]
@@ -207,15 +245,7 @@ mod tests {
             err.starts_with("bench-coverage: cargo locate-project failed:"),
             "{err}"
         );
-        assert_eq!(
-            cli(&[], dir.path()),
-            (
-                2,
-                String::new(),
-                "usage: cargo xtask bench-coverage | cargo xtask bench-cases <cases.rs>\n"
-                    .to_owned()
-            )
-        );
+        assert_eq!(cli(&[], dir.path()), (2, String::new(), USAGE.to_owned()));
         assert_eq!(cli(&["bench-cases".to_owned()], dir.path()).0, 2);
         assert_eq!(
             cli(
@@ -225,5 +255,55 @@ mod tests {
             .0,
             2
         );
+    }
+
+    #[test]
+    fn readonly_gate_reports_ok_and_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/pl-x/src")).unwrap();
+        std::fs::write(dir.path().join("crates/pl-x/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        assert_eq!(
+            cli(&["readonly-gate".to_owned()], dir.path()),
+            (0, "readonly-gate ok\n".to_owned(), String::new())
+        );
+        std::fs::write(
+            dir.path().join("crates/pl-x/src/lib.rs"),
+            "use reqwest as r;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cli(&["readonly-gate".to_owned()], dir.path()),
+            (
+                1,
+                "READONLY crates/pl-x/src/lib.rs: reqwest-file: identifier `reqwest`\nreadonly-gate FAILED: 1 findings\n".to_owned(),
+                String::new()
+            )
+        );
+    }
+
+    #[test]
+    fn reserved_commands_exit_2_naming_the_task_that_fills_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, task) in [
+            (&["render-demo"][..], "C11a"),
+            (&["golden", "--approve"][..], "C11a"),
+            (&["calib-scrub", "d"][..], "C11a"),
+            (&["gen-library", "--shape", "small"][..], "F2b"),
+            (&["perf-report", "r"][..], "F2d"),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let expected = format!("{}: arrives with Task {task}\n", args[0]);
+            assert_eq!(cli(&args, dir.path()), (2, String::new(), expected));
+        }
+        for command in [
+            "readonly-gate",
+            "bench-coverage",
+            "render-demo",
+            "gen-library",
+            "perf-report",
+        ] {
+            assert!(USAGE.contains(command), "{command}");
+        }
     }
 }

@@ -396,6 +396,12 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_case_list_is_valid() {
+        let source = "macro_rules! cases { ($h:ident) => { pl_bench::benches! { $h; } }; }";
+        assert_eq!(cases(source).unwrap(), Vec::<Case>::new());
+    }
+
+    #[test]
     fn reads_paths_inside_a_macro_rules_wrapper() {
         let src = r#"
             macro_rules! cases {

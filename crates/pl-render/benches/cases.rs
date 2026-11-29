@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Benchmark cases for every pub fn in pl-render; included by divan.rs and gungraun.rs.
+// M0 cases first; each M1 task adds cases only between its own two marker lines.
 macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
@@ -11,6 +12,30 @@ macro_rules! cases {
                 setup: (),
                 run: |unit: ()| { let () = unit; pl_render::mesh::test_mesh() },
             }
+            // --- c2: render pool ---
+            // --- end c2 ---
+            // --- c3: tiles ---
+            // --- end c3 ---
+            // --- c4: text ---
+            // --- end c4 ---
+            // --- c5: pens ---
+            // --- end c5 ---
+            // --- c6: ink ---
+            // --- end c6 ---
+            // --- c7: geometry ---
+            // --- end c7 ---
+            // --- c8: templates ---
+            // --- end c8 ---
+            // --- c9: thumbnails ---
+            // --- end c9 ---
+            // --- c10: export ---
+            // --- end c10 ---
+            // --- c11: goldens and calibration ---
+            // --- end c11 ---
+            // --- c12: spike 2 ---
+            // --- end c12 ---
+            // --- c13: profiling ---
+            // --- end c13 ---
         }
     };
 }

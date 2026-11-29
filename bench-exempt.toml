@@ -29,6 +29,7 @@
 # invocation = 1
 # reason = "why the unnameable type exposes no unbenchmarked methods"
 
+# --- pl_bridge ---
 [[exempt_macro]]
 file = "crates/pl_bridge/src/app_info.rs"
 macro = "cxx_qt::bridge"
@@ -40,3 +41,27 @@ file = "crates/pl_bridge/src/canvas_mesh.rs"
 macro = "cxx_qt::bridge"
 invocation = 1
 reason = "declares the opaque CanvasMesh type and three private thin wrappers: canvas_test_mesh wraps pl_render::mesh::test_mesh, which pl-render already benchmarks, and vertices/indices return slices of the wrapped mesh. A Rust benchmark would measure nothing new; the C++ side is measured by the QBENCHMARK slots in tests/cpp/tst_pagecanvas_bench.cpp"
+
+# --- pl-bench ---
+[[exempt]]
+path = "pl_bench::rt"
+reason = "builds the tokio runtime that async benchmark cases use in their setup; it is harness code and has no product caller"
+
+[[exempt]]
+path = "pl_bench::block_on"
+reason = "drives a future inside a benchmark case; it runs inside every async case and is measured there"
+
+# --- pl-format ---
+
+# --- pl-store ---
+
+# --- pl-secrets ---
+
+# --- pl-sync ---
+
+# --- pl-render ---
+
+# --- pl-device ---
+
+# --- pl-testkit ---
+# (none: pl-testkit is test support and skipped by crate, index CA13)

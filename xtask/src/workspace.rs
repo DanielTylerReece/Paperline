@@ -30,6 +30,28 @@ struct Metadata {
 struct Package {
     manifest_path: PathBuf,
     targets: Vec<Target>,
+    /// `[]` when the manifest says `publish = false`; `null` when it may be published anywhere.
+    #[serde(default)]
+    publish: Option<Vec<String>>,
+    /// `[package.metadata]` (`null` when absent).
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+impl Package {
+    /// Test support (index CA13): never published and marked `[package.metadata.paperline]
+    /// test-support = true`. Its public functions serve tests, so bench-coverage skips the crate.
+    fn is_test_support(&self) -> bool {
+        let unpublished = self.publish.as_ref().is_some_and(Vec::is_empty);
+        let marked = self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("paperline"))
+            .and_then(|p| p.get("test-support"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        unpublished && marked
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,11 +64,15 @@ struct Target {
 }
 
 /// Parses `cargo metadata --no-deps --format-version 1` output into library crates, sorted by ident.
+/// Test-support crates (`Package::is_test_support`) are left out.
 pub fn lib_crates(metadata_json: &str) -> Result<Vec<LibCrate>, String> {
     let metadata: Metadata =
         serde_json::from_str(metadata_json).map_err(|e| format!("cargo metadata output: {e}"))?;
     let mut crates = Vec::new();
     for package in metadata.packages {
+        if package.is_test_support() {
+            continue;
+        }
         let manifest_dir = package
             .manifest_path
             .parent()
@@ -165,6 +191,30 @@ mod tests {
                     bench_targets: vec!["/w/crates/pl-render/benches/divan.rs".into()],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn skips_only_unpublished_crates_marked_test_support() {
+        let json = r#"{"packages": [
+            {"manifest_path": "/w/crates/pl-testkit/Cargo.toml", "publish": [],
+             "metadata": {"paperline": {"test-support": true}},
+             "targets": [{"name": "pl_testkit", "kind": ["lib"], "src_path": "/w/crates/pl-testkit/src/lib.rs"}]},
+            {"manifest_path": "/w/crates/pl-x/Cargo.toml", "publish": null,
+             "metadata": {"paperline": {"test-support": true}},
+             "targets": [{"name": "pl_x", "kind": ["lib"], "src_path": "/w/crates/pl-x/src/lib.rs"}]},
+            {"manifest_path": "/w/crates/pl-y/Cargo.toml", "publish": [], "metadata": null,
+             "targets": [{"name": "pl_y", "kind": ["lib"], "src_path": "/w/crates/pl-y/src/lib.rs"}]}
+        ]}"#;
+        let idents: Vec<String> = lib_crates(json)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.ident)
+            .collect();
+        assert_eq!(
+            idents,
+            ["pl_x", "pl_y"],
+            "a publishable crate and an unmarked one are still checked"
         );
     }
 
