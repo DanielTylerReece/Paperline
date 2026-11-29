@@ -16,6 +16,7 @@
 #include <cstdlib>
 
 Q_IMPORT_QML_PLUGIN(PaperlinePlugin)
+Q_IMPORT_QML_PLUGIN(Paperline_StylePlugin)
 
 namespace {
 // exit() is ignored before exec() runs, and loadFromModule() reports synchronously: queue it.

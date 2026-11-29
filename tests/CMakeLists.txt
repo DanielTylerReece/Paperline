@@ -2,17 +2,20 @@
 set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen")
 
 qt_add_executable(tst_qml qml/tst_qml.cpp)
-target_link_libraries(tst_qml PRIVATE Qt::QuickTest paperline_ui paperline_uiplugin paperline_bridge_qml)
+target_link_libraries(tst_qml PRIVATE Qt::QuickTest)
+paperline_link_ui(tst_qml)
 add_test(NAME tst_qml COMMAND tst_qml -input ${CMAKE_CURRENT_SOURCE_DIR}/qml)
 set_tests_properties(tst_qml PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
 
 qt_add_executable(tst_pagecanvas cpp/tst_pagecanvas.cpp)
-target_link_libraries(tst_pagecanvas PRIVATE Qt::Test paperline_ui paperline_uiplugin paperline_bridge_qml)
+target_link_libraries(tst_pagecanvas PRIVATE Qt::Test)
+paperline_link_ui(tst_pagecanvas)
 add_test(NAME tst_pagecanvas COMMAND tst_pagecanvas)
 set_tests_properties(tst_pagecanvas PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
 
 qt_add_executable(tst_pagecanvas_bench cpp/tst_pagecanvas_bench.cpp)
-target_link_libraries(tst_pagecanvas_bench PRIVATE Qt::Test paperline_ui paperline_uiplugin paperline_bridge_qml)
+target_link_libraries(tst_pagecanvas_bench PRIVATE Qt::Test)
+paperline_link_ui(tst_pagecanvas_bench)
 add_test(NAME tst_pagecanvas_bench COMMAND tst_pagecanvas_bench -iterations 1)
 set_tests_properties(tst_pagecanvas_bench PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}" LABELS bench)
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import QtQuick
 import QtTest
-import Paperline
+import Paperline.Style
 import Paperline.Bridge
 
 TestCase {

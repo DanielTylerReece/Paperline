@@ -3,5 +3,6 @@
 #include <QtQuickTest/quicktest.h>
 
 Q_IMPORT_QML_PLUGIN(PaperlinePlugin)
+Q_IMPORT_QML_PLUGIN(Paperline_StylePlugin)
 
 QUICK_TEST_MAIN(paperline_qml)

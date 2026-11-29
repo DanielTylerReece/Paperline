@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import QtQuick
 import Paperline
+import Paperline.Style
 import Paperline.Bridge
 
 Window {
