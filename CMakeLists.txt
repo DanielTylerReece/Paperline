@@ -7,6 +7,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(PAPERLINE_SANITIZE "Build the C++ side with ASan and UBSan" OFF)
+if(PAPERLINE_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Qml Quick QuickTest Test)
 qt_standard_project_setup(REQUIRES 6.12)
 # QML modules land in <build dir>/qml/<URI path>, which qmllint and the QML engine expect.
