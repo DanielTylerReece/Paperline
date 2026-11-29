@@ -33,4 +33,4 @@
 file = "crates/pl_bridge/src/app_info.rs"
 macro = "cxx_qt::bridge"
 invocation = 1
-reason = "declares the AppInfo QObject with one READ/CONSTANT property; the generated code is FFI/C++ glue and defines no Rust pub fn. QObject behaviour is benchmarked on the C++ side with QBENCHMARK slots (Task 8 sets this up for PageCanvas)"
+reason = "declares the AppInfo QObject with one READ/CONSTANT property; the generated Rust is FFI glue plus a trivial getter (AppInfo::version returns a reference to a field), so a Rust benchmark would measure nothing. QObject behaviour is benchmarked on the C++ side with QBENCHMARK slots (Task 8 sets this up for PageCanvas)"
