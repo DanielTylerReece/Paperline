@@ -33,6 +33,38 @@ macro_rules! cases {
             // --- a4: scene ---
             // --- end a4 ---
             // --- a5: indexes ---
+            index_parse => pl_format::index::Index::parse {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } s.into_bytes() },
+                run: |bytes: Vec<u8>| pl_format::index::Index::parse(&bytes).map(|i| i.lines().len()),
+            }
+            index_schema => pl_format::index::Index::schema {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) },
+                run: |i: Result<pl_format::index::Index, pl_format::ids::FormatError>| i.map(|i| pl_format::index::Index::schema(&i)),
+            }
+            index_lines => pl_format::index::Index::lines {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) },
+                run: |i: Result<pl_format::index::Index, pl_format::ids::FormatError>| i.map(|i| pl_format::index::Index::lines(&i).len()),
+            }
+            index_serialize => pl_format::index::Index::serialize {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) },
+                run: |i: Result<pl_format::index::Index, pl_format::ids::FormatError>| i.map(|i| pl_format::index::Index::serialize(&i, pl_format::index::Schema::V3).len()),
+            }
+            index_name => pl_format::index::Index::name {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) },
+                run: |i: Result<pl_format::index::Index, pl_format::ids::FormatError>| i.map(|i| pl_format::index::Index::name(&i, pl_format::index::Schema::V4)),
+            }
+            index_verify_name => pl_format::index::Index::verify_name {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } s.into_bytes() },
+                run: |bytes: Vec<u8>| pl_format::index::Index::parse(&bytes).map(|i| pl_format::index::Index::verify_name(&i, &bytes, &pl_format::ids::Hash::EMPTY_SHA256)),
+            }
+            index_crc32c_header => pl_format::index::crc32c_header {
+                setup: vec![0x5au8; 1 << 16],
+                run: |bytes: Vec<u8>| pl_format::index::crc32c_header(&bytes),
+            }
+            index_check_crc32c_header => pl_format::index::check_crc32c_header {
+                setup: vec![0x5au8; 1 << 16],
+                run: |bytes: Vec<u8>| pl_format::index::check_crc32c_header("md5=AAAA, crc32c=AAAAAA==", &bytes),
+            }
             // --- end a5 ---
             // --- a6: json ---
             // --- end a6 ---
