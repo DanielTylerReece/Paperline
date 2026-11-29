@@ -24,14 +24,11 @@ git diff --cached --name-only -z --diff-filter=ACMR >"$tmp/list" || { echo "pre-
 mapfile -d '' -t staged <"$tmp/list"
 ((${#staged[@]} > 0)) || exit 0
 
-# Check the STAGED content (what will be committed), not the working tree: export the index to a temp tree.
+# Check the STAGED content (what will be committed), not the working tree: export the WHOLE index to a temp tree, so
+# sibling modules, includes and formatter configs (root and nested) all come from the index. Checks run on staged files only.
 tree=$tmp/tree
 mkdir "$tree"
-git checkout-index --prefix="$tree/" -z --stdin <"$tmp/list" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
-# Formatter configuration comes from the working tree (staged copies of the files themselves are exported above if staged).
-for cfg in .clang-format rustfmt.toml .rustfmt.toml .editorconfig; do
-  if [[ -f "$cfg" && ! -e "$tree/$cfg" ]]; then cp -- "$cfg" "$tree/$cfg"; fi
-done
+git checkout-index -a -f --prefix="$tree/" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
 scripts_dir=$PWD/scripts
 cd "$tree"
 

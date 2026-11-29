@@ -35,6 +35,8 @@ expect 1 "range containing a bad commit fails" HEAD~2..HEAD
 
 expect 2 "unresolvable range exits 2" nosuchref..HEAD
 expect 2 "unresolvable single rev exits 2" nosuchref
+expect 2 "option-like range --all is rejected (exit 2)" --all
+expect 2 "option-like range --max-count=1 is rejected (exit 2)" --max-count=1
 
 commit_as "Evil <x@evil.com@users.noreply.github.com>" "$good"
 expect 1 "unanchored noreply suffix as author fails (range)" HEAD~1..HEAD

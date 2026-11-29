@@ -130,7 +130,7 @@ printf '%s\nfn main(){let x=1;}\n' "// SPDX-License-Identifier: AGPL-3.0-or-late
 git -C "$r" add m.rs
 printf '%s\nfn main() {\n    let x = 1;\n}\n' "// SPDX-License-Identifier: AGPL-3.0-or-later" > "$r/m.rs"
 try_commit "$r"
-check refuse "rustfmt rejects the staged blob (ugly staged, well-formatted working tree)"
+check refuse "rustfmt rejects the staged blob (ugly staged, well-formatted working tree)" 'Diff in'
 
 r=$(new_repo staged-cpp)
 printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 0; }\n' > "$r/c.cpp"
@@ -146,7 +146,7 @@ printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint   main(  ){return 0;}
 git -C "$r" add c.cpp .clang-format
 printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 0; }\n' > "$r/c.cpp"
 try_commit "$r"
-check refuse "clang-format rejects the staged blob (ugly staged, well-formatted working tree)"
+check refuse "clang-format rejects the staged blob (ugly staged, well-formatted working tree)" 'code should be clang-formatted'
 
 r=$(new_repo staged-qml)
 printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nimport QtQuick\nItem {   width:1 }\n' > "$r/q.qml"
@@ -154,6 +154,52 @@ git -C "$r" add q.qml
 printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nimport QtQuick\nItem {\n    width: 1\n}\n' > "$r/q.qml"
 try_commit "$r"
 check refuse "qmlformat rejects the staged blob (ugly staged, well-formatted working tree)" 'q.qml is not formatted'
+
+# 8. Multi-file crate: staging only lib.rs must not break `mod foo;` resolution.
+r=$(new_repo crate)
+mkdir -p "$r/src"
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nmod foo;\n\npub fn f() -> u8 {\n    foo::g()\n}\n' > "$r/src/lib.rs"
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\npub fn g() -> u8 {\n    1\n}\n' > "$r/src/foo.rs"
+git -C "$r" add -A
+git -C "$r" commit -q --no-verify -m "crate baseline" # throwaway repository only (N1)
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nmod foo;\n\npub fn f() -> u8 {\n    foo::g() + 0\n}\n' > "$r/src/lib.rs"
+git -C "$r" add src/lib.rs
+try_commit "$r"
+check pass "formatted lib.rs with an unstaged-unchanged 'mod foo;' passes"
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nmod foo;\npub fn f()->u8{foo::g()+1}\n' > "$r/src/lib.rs"
+git -C "$r" add src/lib.rs
+try_commit "$r"
+check refuse "misformatted lib.rs with 'mod foo;' is refused for formatting, not for a missing module" 'Diff in'
+
+# 9. Formatter configuration comes from the STAGED tree.
+r=$(new_repo cfg)
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 0; }\n' > "$r/c.cpp"
+printf 'BasedOnStyle: LLVM\n' > "$r/.clang-format"
+git -C "$r" add c.cpp .clang-format
+git -C "$r" commit -q --no-verify -m "cfg baseline" # throwaway repository only (N1)
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 1; }\n' > "$r/c.cpp"
+git -C "$r" add c.cpp
+printf 'BasedOnStyle: LLVM\nColumnLimit: 200\nAllowShortFunctionsOnASingleLine: None\nBreakBeforeBraces: Allman\n' > "$r/.clang-format" # unstaged edit must not matter
+try_commit "$r"
+check pass "unstaged edit of .clang-format does not change the verdict on staged code"
+
+r=$(new_repo cfg2)
+mkdir -p "$r/sub"
+printf 'BasedOnStyle: LLVM\n' > "$r/.clang-format"
+printf 'BasedOnStyle: LLVM\nIndentWidth: 8\n' > "$r/sub/.clang-format"
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() {\n  return 0;\n}\n' > "$r/sub/c.cpp"
+git -C "$r" add -A
+try_commit "$r"
+check refuse "staged nested .clang-format (IndentWidth 8) is honoured" 'code should be clang-formatted'
+
+# 10. git commit --author: the hook sees the author git will really use.
+r=$(new_repo author)
+printf '#!/usr/bin/env bash\n%s\n' "$hdr" > "$r/u.sh"
+git -C "$r" add u.sh
+last_rc=0
+last_out=$(cd "$r" && git commit -q -m test --author='Probe <probe@example.com>' 2>&1) || last_rc=$?
+check refuse "commit --author with a personal email is refused" 'is not a GitHub noreply address'
+
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
 echo "all pre-commit hook tests passed"

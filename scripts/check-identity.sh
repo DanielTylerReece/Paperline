@@ -26,7 +26,7 @@ if [[ "${1:-}" == "--pending" ]]; then
   check_email "pending" committer "$(git var GIT_COMMITTER_IDENT | email_of)" || status=1
 else
   range=${1:?usage: scripts/check-identity.sh --pending | <rev-range>}
-  log=$(git log --format='%H %ae %ce' "$range") || { echo "identity: cannot read history for range '$range'" >&2; exit 2; }
+  log=$(git log --format='%H %ae %ce' --end-of-options "$range") || { echo "identity: cannot read history for range '$range'" >&2; exit 2; }
   while [[ -n "$log" ]] && read -r sha author committer; do
     check_email "commit $sha" author "$author" || status=1
     check_email "commit $sha" committer "$committer" || status=1

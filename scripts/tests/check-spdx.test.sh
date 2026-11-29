@@ -31,35 +31,26 @@ expect 0 "non-source files are skipped" notes.md
 expect 1 "any failing file fails the run" good.rs bad.rs
 
 mkdir -p .githooks sub
-printf '#!/bin/sh
-echo hook
-' > .githooks/pre-x
+printf '#!/bin/sh\necho hook\n' > .githooks/pre-x
 expect 1 ".githooks/* without header fails" .githooks/pre-x
-printf '#!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-or-later
-' > .githooks/pre-y
+printf '#!/bin/sh\n# SPDX-License-Identifier: AGPL-3.0-or-later\n' > .githooks/pre-y
 expect 0 ".githooks/* with header passes" .githooks/pre-y
 
 # No-argument mode checks `git ls-files`, including non-ASCII names git would otherwise quote.
 git init -q -b main repo && cd repo
 mkdir -p .githooks src
-printf '// SPDX-License-Identifier: AGPL-3.0-or-later
-' > src/ok.rs
-printf '# SPDX-License-Identifier: AGPL-3.0-or-later
-' > .githooks/pre-commit
-printf '# notes
-' > notes.md
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\n' > src/ok.rs
+printf '# SPDX-License-Identifier: AGPL-3.0-or-later\n' > .githooks/pre-commit
+printf '# notes\n' > notes.md
 git add -A
 expect 0 "no-argument mode passes a clean tree"
-printf 'fn main() {}
-' > 'src/café.rs'
+printf 'fn main() {}\n' > 'src/café.rs'
 git add -A
 expect 1 "no-argument mode rejects a non-ASCII-named file without a header"
 out=$("$script" 2>&1 || true)
 if grep -q 'café.rs' <<<"$out"; then echo "ok   non-ASCII path is named unquoted in the message"; else echo "FAIL non-ASCII path not named unquoted: $out"; failures=$((failures + 1)); fi
 git rm -q --cached 'src/café.rs'
-printf 'echo hi
-' > .githooks/pre-push
+printf 'echo hi\n' > .githooks/pre-push
 git add -A
 expect 1 "no-argument mode rejects a .githooks file without a header"
 cd ..
