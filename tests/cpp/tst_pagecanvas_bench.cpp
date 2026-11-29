@@ -15,10 +15,12 @@ class BenchPageCanvas : public QObject
 private slots:
     void bench_constructor()
     {
+        int count = 0;
         QBENCHMARK {
             PageCanvas canvas;
-            QCOMPARE(canvas.vertexCount(), 252);
+            count = canvas.vertexCount();
         }
+        QCOMPARE(count, 252);
     }
 
     void bench_vertexCount()
@@ -47,6 +49,7 @@ private slots:
         QSGGeometry geometry(
             QSGGeometry::defaultAttributes_Point2D(), 0, 0, QSGGeometry::UnsignedShortType);
         QBENCHMARK {
+            geometry.allocate(0, 0); // production fills a fresh geometry: pay the allocation too
             PageCanvas::fillGeometry(geometry, *mesh);
         }
         QCOMPARE(geometry.vertexCount(), 252);

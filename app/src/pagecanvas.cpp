@@ -9,11 +9,16 @@
 #include <QtQuick/QSGGeometryNode>
 #include <QtQuick/QSGTransformNode>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-static_assert(
-    sizeof(QSGGeometry::Point2D) == 2 * sizeof(float), "Point2D must be two packed floats");
+namespace {
+// Equals Theme.ink (light) in app/qml/Theme.qml. Paper is always white, so the ink does not
+// follow dark mode.
+const QColor kPaperInk(0x1D, 0x1C, 0x1A);
+} // namespace
 
 PageCanvas::PageCanvas(QQuickItem *parent)
     : QQuickItem(parent)
@@ -36,9 +41,19 @@ void PageCanvas::fillGeometry(QSGGeometry &geometry, const paperline::bridge::Ca
 {
     const auto vertices = mesh.vertices();
     const auto indices = mesh.indices();
+    Q_ASSERT(geometry.sizeOfVertex() == static_cast<int>(2 * sizeof(float)));
+    Q_ASSERT(geometry.indexType() == QSGGeometry::UnsignedShortType);
     geometry.allocate(static_cast<int>(vertices.size() / 2), static_cast<int>(indices.size()));
-    std::memcpy(geometry.vertexData(), vertices.data(), vertices.size() * sizeof(float));
-    std::memcpy(geometry.indexData(), indices.data(), indices.size() * sizeof(std::uint16_t));
+    const auto vertexBytes
+        = std::min(static_cast<std::size_t>(geometry.vertexCount()) * geometry.sizeOfVertex(),
+            vertices.size() * sizeof(float));
+    const auto indexBytes
+        = std::min(static_cast<std::size_t>(geometry.indexCount()) * geometry.sizeOfIndex(),
+            indices.size() * sizeof(std::uint16_t));
+    Q_ASSERT(vertexBytes == vertices.size() * sizeof(float));
+    Q_ASSERT(indexBytes == indices.size() * sizeof(std::uint16_t));
+    std::memcpy(geometry.vertexData(), vertices.data(), vertexBytes);
+    std::memcpy(geometry.indexData(), indices.data(), indexBytes);
 }
 
 QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
@@ -50,9 +65,10 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
             QSGGeometry::defaultAttributes_Point2D(), 0, 0, QSGGeometry::UnsignedShortType);
         geometry->setDrawingMode(QSGGeometry::DrawTriangles);
         geometry->setVertexDataPattern(QSGGeometry::StaticPattern);
+        geometry->setIndexDataPattern(QSGGeometry::StaticPattern);
         fillGeometry(*geometry, *m_mesh);
         auto *material = new QSGFlatColorMaterial;
-        material->setColor(QColor(0x1D, 0x1C, 0x1A));
+        material->setColor(kPaperInk);
         auto *node = new QSGGeometryNode;
         node->setGeometry(geometry);
         node->setMaterial(material);

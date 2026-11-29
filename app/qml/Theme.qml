@@ -12,7 +12,7 @@ QtObject {
     readonly property color panel2: dark ? "#2B2A27" : "#EEEAE1"
     readonly property color sheet: dark ? "#2C2B28" : "#FFFFFF"
     readonly property color desk: dark ? "#141311" : "#E9E4D9"
-    readonly property color ink: dark ? "#EDE9E0" : "#1D1C1A"
+    readonly property color ink: dark ? "#EDE9E0" : "#1D1C1A" // paper ink: PageCanvas.cpp kPaperInk mirrors the light value
     readonly property color ink2: dark ? "#ADA79B" : "#5A564E"
     readonly property color rule: dark ? "#3B3934" : "#DDD7CB"
     readonly property color accent: dark ? "#A9BDF2" : "#2B4C9B"

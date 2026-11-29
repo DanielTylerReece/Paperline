@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtGui/QMatrix4x4>
 #include <QtQuick/QSGGeometry>
+#include <QtQuick/QSGGeometryNode>
+#include <QtQuick/QSGTransformNode>
 #include <QtTest/QTest>
 
 #include <cstdint>
 
 #include "pagecanvas.h"
+
+class ExposedCanvas : public PageCanvas
+{
+public:
+    using PageCanvas::updatePaintNode;
+};
 
 class TestPageCanvas : public QObject
 {
@@ -38,6 +47,35 @@ private slots:
         for (int i = 0; i < geometry.indexCount(); ++i) {
             QCOMPARE(copied[i], indices[i]);
         }
+    }
+
+    void updatePaintNodeBuildsOnceThenOnlyRescales()
+    {
+        ExposedCanvas canvas;
+        canvas.setSize(QSizeF(351, 468));
+        auto *root = static_cast<QSGTransformNode *>(canvas.updatePaintNode(nullptr, nullptr));
+        QVERIFY(root != nullptr);
+        QCOMPARE(root->matrix().map(QPointF(1404, 1872)), QPointF(351, 468));
+        QCOMPARE(root->childCount(), 1);
+        auto *node = static_cast<QSGGeometryNode *>(root->firstChild());
+        QVERIFY(node != nullptr);
+        QCOMPARE(node->type(), QSGNode::GeometryNodeType);
+        QSGGeometry *geometry = node->geometry();
+        QCOMPARE(geometry->drawingMode(), static_cast<uint>(QSGGeometry::DrawTriangles));
+        QCOMPARE(geometry->indexType(), static_cast<int>(QSGGeometry::UnsignedShortType));
+        QCOMPARE(geometry->vertexCount(), 252);
+        QCOMPARE(geometry->indexCount(), 378);
+        QVERIFY(node->flags().testFlag(QSGNode::OwnsGeometry));
+        QVERIFY(node->flags().testFlag(QSGNode::OwnsMaterial));
+
+        canvas.setSize(QSizeF(702, 936));
+        QSGNode *again = canvas.updatePaintNode(root, nullptr);
+        QCOMPARE(again, root);
+        QCOMPARE(root->childCount(), 1);
+        QCOMPARE(root->firstChild(), node);
+        QCOMPARE(node->geometry(), geometry);
+        QCOMPARE(root->matrix().map(QPointF(1404, 1872)), QPointF(702, 936));
+        delete root;
     }
 };
 
