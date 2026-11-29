@@ -11,7 +11,8 @@
 #             gate's parsing (the removal list, new metrics and tools) with synthetic output;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
-# The secret checks run with a no-rules GITLEAKS_CONFIG exported, so the guards are also shown to ignore the environment.
+# The secret checks run with a no-rules GITLEAKS_CONFIG exported and the first bench-gate run with a GUNGRAUN_FILTER,
+# so the guards are also shown to ignore the environment.
 # Prints one PASS or FAIL line per check, 15 in all, then `guardrail self-test: <p> passed, <f> failed`.
 # Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
 # 2 = a setup step failed (nothing was proven).
@@ -130,10 +131,15 @@ else
 fi
 reset_to_start
 
-# Bench gate. The regression adds about eight instructions per segment to stroke_polyline; the result is unchanged.
+# Bench gate. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
+# to ignore the environment: it must still compare every case pl-render declares. The regression adds about eight
+# instructions per segment to stroke_polyline; the result is unchanged.
 mesh=crates/pl-render/src/mesh.rs
-run scripts/bench-gate.sh HEAD
-verdict "bench-gate passes an unchanged tree" 0 "bench-gate: no regression against HEAD"
+cases=crates/pl-render/benches/cases.rs
+declared=$(cargo run --locked --quiet -p xtask -- bench-cases "$cases" | wc -l)
+run env GUNGRAUN_FILTER='*::test_mesh::*' scripts/bench-gate.sh HEAD
+verdict "bench-gate compares every case of an unchanged tree, ignoring GUNGRAUN_FILTER" 0 \
+  "bench-gate: pl-render: $declared of $declared benchmarks at"
 if [[ -f "$mesh" ]] &&
   sed -i 's|^        let len = (dx \* dx + dy \* dy).sqrt();$|&\n        let len = (0..8).fold(len, \|acc, _\| std::hint::black_box(acc));|' "$mesh" &&
   grep -q 'black_box(acc)' "$mesh"; then
@@ -154,7 +160,6 @@ reset_to_start
 # Bench gate, benchmark identity. gungraun records a baseline for a case it has none for instead of comparing it, so a
 # renamed case would never be compared. Here the renamed case also measures 25 % more points, a regression that no
 # other case sees; the gate must fail on the rename (exit 1), not pass. A case new at HEAD passes as new (rule S1).
-cases=crates/pl-render/benches/cases.rs
 if [[ -f "$cases" ]] &&
   sed -i -e 's|^            stroke_polyline => |            stroke_polyline_renamed => |' \
     -e 's|^                setup: (0\.\.64)\.map(|                setup: (0..80).map(|' "$cases" &&

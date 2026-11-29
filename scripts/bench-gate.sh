@@ -3,16 +3,23 @@
 # gungraun regression gate (spec §16.3 `bench-gate`). Benchmarks <base-rev> and the working tree
 # in one run, then fails if the working tree regresses any benchmark by more than:
 #   Callgrind instructions (ir) +2 %, DHAT total bytes +2 %, DHAT total blocks +2 %.
-# Only crates with a gungraun bench in both trees are compared. A crate whose bench is new in the
-# working tree records a baseline, is reported as "new, not compared" and can never regress; a crate
-# whose bench is gone from the working tree is reported and skipped.
-# Within a compared crate every benchmark that ran at <base-rev> must still be compared: its Callgrind
-# Instructions line needs a value on both sides. gungraun does not enforce this (a benchmark it has no
-# baseline for gets one recorded and passes), so the gate reads gungraun's output and exits 1 when:
+# Crates are the gungraun packages of each tree (crates/*/benches/gungraun.rs), compared by package
+# name; a package renamed in place (same crate directory) is compared under its new name. A crate whose
+# bench is new in the working tree records a baseline, is reported as "new, not compared" and can never
+# regress; a crate whose bench is gone from the working tree is reported and skipped.
+# Each run is checked against the cases its cases.rs declares (`cargo xtask bench-cases`, read with
+# this checkout's xtask at both revisions): every declared case printed, nothing else printed, nothing
+# filtered. An empty case list printing nothing is an empty bench and passes.
+# Within a compared crate every benchmark that ran at <base-rev> must still be compared: numbers on both
+# sides of its Callgrind Instructions line, and a working-tree value for each limited DHAT metric it
+# reported at <base-rev>. gungraun does not enforce this (a benchmark it has no baseline for gets one
+# recorded and passes), so the gate reads gungraun's output and exits 1 when:
 #   - a case of <base-rev> is gone from the working tree (renamed or removed), unless bench-removed.toml
 #     lists it with a reason;
-#   - bench-removed.toml lists a benchmark that still runs in the working tree (a stale entry);
-#   - a benchmark of <base-rev> has no Callgrind Instructions comparison, or a run printed no benchmark.
+#   - bench-removed.toml lists a benchmark that still runs in the working tree (a stale entry), or a
+#     package that has no gungraun bench in the working tree;
+#   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
+#   - a run's output does not match its cases.rs.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
 # Usage: scripts/bench-gate.sh <base-rev>
@@ -28,7 +35,9 @@ limits=(--callgrind-limits='ir=2%' --dhat-limits='totalbytes=2%,totalblocks=2%')
 # `  ======= <TOOL> ====` before each tool's section (Callgrind's only when another tool also runs, so lines before
 # any headline are Callgrind's), and metric lines `  <field>:<padding><working tree>|<base> (<change>)`, with N/A
 # on a side that has no value. Regression lines (unindented, on stderr) sit between tool sections, so a benchmark's
-# lines end only at the next header or at the `Gungraun result:` summary.
+# lines end only at the next header or at the `Gungraun result: ...; <n> filtered; <n> benchmarks finished` summary.
+# A header segment is anything but spaces and colons, so non-ASCII and raw identifiers read too; each run is
+# checked against its cases.rs, so a line this misreads cannot pass unnoticed.
 # shellcheck disable=SC2016 # awk source, not shell expansions
 benchmark_awk='
 { gsub(/\033\[[0-9;]*m/, "") }
@@ -38,13 +47,76 @@ function benchmark_id(line,   n, f, id) {
   sub(/:.*/, "", id)
   return id == "" ? f[1] : f[1] " " id
 }
+function tool_of(line,   t) { t = line; sub(/^[[:space:]]+=+ /, "", t); sub(/ .*/, "", t); return t }
+function field_of(line,   f) { f = line; sub(/^[[:space:]]+/, "", f); sub(/[[:space:]]*:.*/, "", f); return f }
+# Sets side_new and side_old to the two values of a metric line ("" when the line has no "|").
+function sides(line,   v) {
+  v = line; sub(/^[^:]*:[[:space:]]*/, "", v)
+  side_new = v; sub(/\|.*/, "", side_new)
+  side_old = ""
+  if (index(v, "|")) { side_old = v; sub(/^[^|]*\|/, "", side_old); sub(/[[:space:]].*/, "", side_old) }
+}
 '
-header_re='^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+( |$)'
+header_re='^[^[:space:]:]+(::[^[:space:]:]+)+( |$)'
+headline_re='^[[:space:]]+=+ [^ =]+ =+'
 
 # benchmark_ids <log>: the id of every benchmark in the output of one gungraun run, one per line.
 benchmark_ids() {
   awk -v header_re="$header_re" "$benchmark_awk"'
     $0 ~ header_re { print benchmark_id($0) }' "$1"
+}
+
+# base_benchmarks <log of the base run>: one `<id>\t<metrics>` line per benchmark, where <metrics> lists (comma-
+# separated) the limited DHAT metrics, `Total bytes` and `Total blocks`, it reported with a value.
+base_benchmarks() {
+  awk -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
+    function flush() { if (id != "") print id "\t" got; id = "" }
+    $0 ~ header_re { flush(); id = benchmark_id($0); tool = "CALLGRIND"; got = ""; next }
+    /^Gungraun result:/ { flush(); next }
+    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
+    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
+      sides($0)
+      if (side_new ~ /^[0-9]+$/) got = got (got == "" ? "" : ",") field_of($0)
+    }
+    END { flush() }' "$1"
+}
+
+# check_run <label> <declared ids> <log>: checks one run against the cases its cases.rs declares (`cargo xtask
+# bench-cases`): each declared case printed once, nothing undeclared printed, and, when anything ran, one
+# `Gungraun result:` line with nothing filtered and as many benchmarks finished as were printed. An empty case
+# list printing nothing passes. Returns 1, after printing each finding, when the run does not match.
+check_run() {
+  awk -v label="$1" -v header_re="$header_re" "$benchmark_awk"'
+    function short(why) { print "bench-gate: " label ": " why; bad = 1 }
+    FILENAME == ARGV[1] { if ($0 != "") { declared[$0] = 1; order[++ndeclared] = $0 }; next }
+    $0 ~ header_re { id = benchmark_id($0); if (!(id in printed)) printed_order[++nprinted] = id; printed[id]++; headers++; next }
+    /^Gungraun result:/ {
+      results++; summary = $0
+      if (match($0, /[0-9]+ filtered/)) filtered = substr($0, RSTART, RLENGTH) + 0; else unreadable = 1
+      if (match($0, /[0-9]+ benchmarks finished/)) finished = substr($0, RSTART, RLENGTH) + 0; else unreadable = 1
+      next
+    }
+    END {
+      for (i = 1; i <= ndeclared; i++) {
+        if (!(order[i] in printed)) short(order[i] " is declared in cases.rs but the run did not print it")
+      }
+      for (i = 1; i <= nprinted; i++) {
+        p = printed_order[i]
+        if (!(p in declared)) short("the run printed " p ", which cases.rs does not declare")
+        if (printed[p] > 1) short("the run printed " p " " printed[p] " times")
+      }
+      if (headers > 0 || results > 0) {
+        if (results != 1) {
+          short("expected one Gungraun result line, found " (results + 0))
+        } else if (unreadable) {
+          short("cannot read the Gungraun result line: " summary)
+        } else {
+          if (filtered != 0) short("gungraun filtered " filtered " benchmark(s): " summary)
+          if (finished != headers) short("gungraun finished " finished " benchmarks, but " (headers + 0) " were printed")
+        }
+      }
+      exit bad
+    }' "$2" "$3"
 }
 
 # read_removed <bench-removed.toml>: prints its entries as `<package>\t<id>\t<reason>` lines, in file order. It
@@ -90,44 +162,85 @@ read_removed() {
   ' "$1"
 }
 
-# check_compared <package> <base sha> <file of base ids> <read_removed output> <log of the working-tree run>:
+# check_removed_packages <read_removed output> <working-tree gungraun package>...: an entry is only ever needed for
+# a package compared in the working tree, so an entry for any other package is a typo, or outlived its crate's
+# bench (delete it in the same change). Returns 1, naming each such entry.
+check_removed_packages() {
+  local tsv=$1 package id bad=0
+  shift
+  local -A known=()
+  for package in "$@"; do
+    known[$package]=1
+  done
+  while IFS=$'\t' read -r package id _; do
+    if [[ -z "${known[$package]:-}" ]]; then
+      echo "bench-gate: bench-removed.toml lists package $package, which has no gungraun bench in the working tree (entry $id): fix the package name, or delete the entry"
+      bad=1
+    fi
+  done <"$tsv"
+  return "$bad"
+}
+
+# check_compared <package> <base sha> <base_benchmarks output> <read_removed output> <log of the working-tree run>:
 # reports each benchmark of the run as compared or new, each base benchmark gone from the run as removed on purpose
-# (listed for <package>) or not compared, and each listed entry that still runs (stale) or ran at neither revision.
-# Only a base benchmark's Callgrind Instructions line decides whether it was compared. Returns 1 when the run fell
-# short: a base benchmark not compared, a stale entry, or no benchmark printed at all.
+# (listed for <package>) or not compared, and each listed entry that still runs (stale) or ran at neither revision
+# (deletable; also a ::notice annotation under GitHub Actions). A base benchmark is compared when its Callgrind
+# Instructions line has numbers on both sides; it must also still report each limited DHAT metric it reported at the
+# base. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT metric, or a stale entry.
 check_compared() {
-  awk -v package="$1" -v base_sha="$2" -v header_re="$header_re" "$benchmark_awk"'
+  awk -v package="$1" -v base_sha="$2" -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
     function short(why) { print "bench-gate: " package ": " why; bad = 1 }
     function note(what) { print "bench-gate: " package ": " what }
-    function finish(   values, head, old, line) {
+    function deletable(what,   message) {
+      note(what)
+      if (ENVIRON["GITHUB_ACTIONS"] == "true") {
+        message = package ": " what; gsub(/%/, "%25", message)
+        print "::notice title=bench-removed.toml::" message
+      }
+    }
+    function finish(   line, n, i, m) {
       if (id == "") return
       if (!(id in base)) {
         note(id " is new, not compared")
-      } else if (core == "") {
-        short(id " was not compared against " base_sha ": its output has no Callgrind Instructions line")
       } else {
-        values = core; sub(/^[^:]*:[[:space:]]*/, "", values)
-        head = values; sub(/\|.*/, "", head)
-        old = values; sub(/^[^|]*\|/, "", old); sub(/[[:space:]].*/, "", old)
-        if (!index(values, "|") || head == "" || head == "N/A" || old == "" || old == "N/A") {
-          line = core; sub(/^[[:space:]]+/, "", line); gsub(/[[:space:]]+/, " ", line)
-          short(id " was not compared against " base_sha ", its Callgrind line reads: " line)
+        if (core == "") {
+          short(id " was not compared against " base_sha ": its output has no Callgrind Instructions line")
         } else {
-          compared++
+          sides(core)
+          if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+            compared++
+          } else {
+            line = core; sub(/^[[:space:]]+/, "", line); gsub(/[[:space:]]+/, " ", line)
+            short(id " was not compared against " base_sha ", its Callgrind line reads: " line)
+          }
+        }
+        n = split(dhat_needed[id], m, ",")
+        for (i = 1; i <= n; i++) {
+          if (!(m[i] in dhat)) short(id " reported DHAT " m[i] " at " base_sha ", but the working tree does not")
         }
       }
       id = ""
     }
-    FILENAME == ARGV[1] { if ($0 != "") { base[$0] = 1; order[++nbase] = $0 }; next }
+    FILENAME == ARGV[1] {
+      if ($0 != "") { split($0, f, "\t"); base[f[1]] = 1; dhat_needed[f[1]] = f[2]; order[++nbase] = f[1] }
+      next
+    }
     FILENAME == ARGV[2] {
       split($0, entry, "\t")
       if (entry[1] == package) { reason[entry[2]] = entry[3]; listed[++nlisted] = entry[2] }
       next
     }
-    $0 ~ header_re { finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; next }
+    $0 ~ header_re {
+      finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; split("", dhat)
+      next
+    }
     /^Gungraun result:/ { finish(); next }
-    id != "" && /^[[:space:]]+=+ [^ =]+ =+/ { tool = $0; sub(/^[[:space:]]+=+ /, "", tool); sub(/ .*/, "", tool); next }
+    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
     id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
+    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
+      sides($0)
+      if (side_new ~ /^[0-9]+$/) dhat[field_of($0)] = 1
+    }
     END {
       finish()
       expected = 0
@@ -147,14 +260,11 @@ check_compared() {
         if (l in seen) {
           short("bench-removed.toml lists " l ", which still runs in the working tree; delete that entry")
         } else if (!(l in base)) {
-          note("bench-removed.toml lists " l ", which ran at neither " base_sha " nor the working tree; the entry can be deleted")
+          deletable("bench-removed.toml lists " l ", which ran at neither " base_sha " nor the working tree; the entry can be deleted")
         }
       }
-      if (headers == 0) {
-        short("the run printed no benchmark header")
-      } else if (expected > 0 && compared == 0) {
-        short("the compare run compared no benchmark")
-      }
+      if (expected > 0 && compared == 0) short("the compare run compared no benchmark")
+      if (nbase == 0 && headers == 0) note("no benchmark ran at " base_sha " or in the working tree, nothing to compare")
       if (nbase > 0) print "bench-gate: " package ": " (compared + 0) " of " nbase " benchmarks at " base_sha " compared"
       exit bad
     }' "$3" "$4" "$5"
@@ -168,25 +278,62 @@ package_name() {
   ' "$1"
 }
 
-# Sets array $2 to the package names of the crates in tree $1 that have a benches/gungraun.rs.
+# gungraun_packages <tree> <array> <associative array>: sets <array> to the package names of the crates in <tree>
+# that have a benches/gungraun.rs, and <associative array> to each one's crate directory relative to <tree>.
 # Exits 1 when such a crate's Cargo.toml yields no [package] name, so no crate is dropped silently.
 gungraun_packages() {
-  local -n packages_out=$2
-  local bench manifest name
+  local -n packages_out=$2 dirs_out=$3
+  local bench crate name
   packages_out=()
+  dirs_out=()
   for bench in "$1"/crates/*/benches/gungraun.rs; do
     [[ -f "$bench" ]] || continue
-    manifest="$(dirname "$(dirname "$bench")")/Cargo.toml"
-    if ! name=$(package_name "$manifest") || [[ -z "$name" ]]; then
-      echo "bench-gate: $manifest has a benches/gungraun.rs but no [package] name" >&2
+    crate=$(dirname "$(dirname "$bench")")
+    if ! name=$(package_name "$crate/Cargo.toml") || [[ -z "$name" ]]; then
+      echo "bench-gate: $crate/Cargo.toml has a benches/gungraun.rs but no [package] name" >&2
       exit 1
     fi
     packages_out+=("$name")
+    # shellcheck disable=SC2034,SC2004 # dirs_out is a nameref to the caller's associative array
+    dirs_out[$name]=${crate#"$1"/}
+  done
+}
+
+# renamed_packages <base tree> <working tree>: one `<base name>\t<working-tree name>` line per gungraun package
+# renamed in place: its name is gone from the working tree, and its crate directory holds a gungraun package whose
+# name is new. gungraun keys saved baselines on the package name, so the gate moves the base results to the new name.
+renamed_packages() {
+  local -a base_names=() head_names=()
+  local -A base_dirs=() head_dirs=() head_at=() is_base=() is_head=()
+  local p q
+  gungraun_packages "$1" base_names base_dirs
+  gungraun_packages "$2" head_names head_dirs
+  for p in "${head_names[@]}"; do
+    head_at[${head_dirs[$p]}]=$p
+    is_head[$p]=1
+  done
+  for p in "${base_names[@]}"; do
+    is_base[$p]=1
+  done
+  for p in "${base_names[@]}"; do
+    q=${head_at[${base_dirs[$p]}]:-}
+    if [[ -z "${is_head[$p]:-}" && -n "$q" && -z "${is_base[$q]:-}" ]]; then
+      printf '%s\t%s\n' "$p" "$q"
+    fi
   done
 }
 
 # Sourced by scripts/tests/bench-gate.test.sh: define the functions above, run nothing.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+# Every gungraun setting comes from this script. An inherited GUNGRAUN_FILTER would skip benchmarks,
+# GUNGRAUN_OUTPUT_FORMAT or GUNGRAUN_SHOW_GRID would change the output read here, GUNGRAUN_SEPARATE_TARGETS would
+# move the saved baselines, and so on; GUNGRAUN_HOME and GUNGRAUN_COLOR are set below.
+while IFS= read -r variable; do
+  if [[ "$variable" == GUNGRAUN_* && "$variable" != GUNGRAUN_HOME && "$variable" != GUNGRAUN_COLOR ]]; then
+    unset "$variable"
+  fi
+done < <(compgen -e)
 
 base_rev=${1:?usage: scripts/bench-gate.sh <base-rev>}
 root=$(git rev-parse --show-toplevel)
@@ -218,58 +365,88 @@ export CARGO_TARGET_DIR
 # reuse the base binary whenever its edits are older than the base build (always, in CI).
 base_target="$CARGO_TARGET_DIR/bench-gate-base"
 
+# declared_cases <cases.rs> <output file>: the cases that file declares, as gungraun prints them. Read with this
+# checkout's xtask (built in CARGO_TARGET_DIR) for both trees, so nothing is built in the base checkout for it and a
+# <base-rev> older than `xtask bench-cases` still works.
+declared_cases() {
+  if ! (cd "$root" && cargo run --locked --quiet -p xtask -- bench-cases "$1") >"$2"; then
+    echo "bench-gate: cannot read the cases $1 declares" >&2
+    exit 1
+  fi
+}
+
 head_packages=()
-gungraun_packages "$root" head_packages
+declare -A head_dir=()
+gungraun_packages "$root" head_packages head_dir
 declare -A in_head=()
 for package in "${head_packages[@]}"; do
   in_head[$package]=1
 done
+check_removed_packages "$removed" "${head_packages[@]}" || exit 1
 
 git -C "$root" worktree add --quiet --detach "$work/base" "$base_rev"
 base_sha=$(git -C "$work/base" rev-parse --short HEAD)
 base_packages=()
-gungraun_packages "$work/base" base_packages
-declare -A in_base=()
+declare -A base_dir=()
+gungraun_packages "$work/base" base_packages base_dir
+declare -A head_name=() # base package -> its name in the working tree
 for package in "${base_packages[@]}"; do
-  in_base[$package]=1
-  if [[ -z "${in_head[$package]:-}" ]]; then
+  if [[ -n "${in_head[$package]:-}" ]]; then head_name[$package]=$package; fi
+done
+while IFS=$'\t' read -r from to; do
+  head_name[$from]=$to
+  echo "bench-gate: $from (${base_dir[$from]}) is named $to in the working tree, compared as $to"
+done < <(renamed_packages "$work/base" "$root")
+
+declare -A has_base=() # working-tree package -> 1 when <base-rev> has its bench
+for package in "${base_packages[@]}"; do
+  name=${head_name[$package]:-}
+  if [[ -z "$name" ]]; then
     echo "bench-gate: $package has no gungraun bench in the working tree, not compared"
     continue
   fi
+  has_base[$name]=1
   echo "bench-gate: baseline $package at $base_sha"
+  declared_cases "$work/base/${base_dir[$package]}/benches/cases.rs" "$work/$name.base.declared"
   if ! (cd "$work/base" && CARGO_TARGET_DIR="$base_target" CARGO_BUILD_BUILD_DIR="$base_target" \
-    cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base) 2>&1 | tee "$work/$package.base.log"; then
+    cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base) 2>&1 | tee "$work/$name.base.log"; then
     echo "bench-gate: $package failed to benchmark at $base_rev" >&2
     exit 1
   fi
-  benchmark_ids "$work/$package.base.log" >"$work/$package.base.ids"
-  if [[ ! -s "$work/$package.base.ids" ]]; then
-    echo "bench-gate: $package at $base_rev printed no benchmark header, so nothing could be compared" >&2
+  if ! check_run "$package at $base_sha" "$work/$name.base.declared" "$work/$name.base.log"; then
+    echo "bench-gate: the run of $package at $base_rev does not match its cases.rs, so nothing could be compared" >&2
     exit 1
+  fi
+  base_benchmarks "$work/$name.base.log" >"$work/$name.base.tsv"
+  if [[ "$name" != "$package" && -d "$GUNGRAUN_HOME/$package" && ! -e "$GUNGRAUN_HOME/$name" ]]; then
+    mv "$GUNGRAUN_HOME/$package" "$GUNGRAUN_HOME/$name"
   fi
 done
 
 status=0
 incomplete=0
 for package in "${head_packages[@]}"; do
-  if [[ -z "${in_base[$package]:-}" ]]; then
+  declared_cases "$root/${head_dir[$package]}/benches/cases.rs" "$work/$package.declared"
+  log="$work/$package.log"
+  if [[ -z "${has_base[$package]:-}" ]]; then
     # No bench at <base-rev>: record a baseline without limits. A failure here is an error (exit 1),
     # never a regression (exit 3).
     echo "bench-gate: $package is new, not compared"
-    log="$work/$package.log"
     if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base) 2>&1 | tee "$log"; then
       echo "bench-gate: $package (new) failed to benchmark" >&2
       exit 1
     fi
+    if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
+      incomplete=1
+    fi
     # No base benchmarks, so nothing is compared; this still catches a stale bench-removed.toml entry.
-    : >"$work/$package.base.ids"
-    if ! check_compared "$package" "$base_sha" "$work/$package.base.ids" "$removed" "$log"; then
+    : >"$work/$package.base.tsv"
+    if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
       incomplete=1
     fi
     continue
   fi
   echo "bench-gate: compare $package (working tree) against base"
-  log="$work/$package.log"
   if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "${limits[@]}") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
       status=3
@@ -278,7 +455,10 @@ for package in "${head_packages[@]}"; do
       exit 1
     fi
   fi
-  if ! check_compared "$package" "$base_sha" "$work/$package.base.ids" "$removed" "$log"; then
+  if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
+    incomplete=1
+  fi
+  if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
     incomplete=1
   fi
 done

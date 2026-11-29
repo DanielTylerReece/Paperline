@@ -33,7 +33,11 @@ env:
   LANG: C.UTF-8 # containers start with LANG unset; Qt would warn about the C locale at startup
 
 jobs:
+  # Timeouts are about three to four times each job's cold run on the first CI run (test 8m22s, lint 4m54s,
+  # sanitizers 3m49s, bench-gate 2m13s, fmt 1m07s, the rest under a minute), so a hung step fails instead of
+  # holding a runner for GitHub's six-hour default.
   fmt:
+    timeout-minutes: 15
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
@@ -63,6 +67,7 @@ jobs:
         run: scripts/tests/pre-commit.test.sh
 
   lint:
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
@@ -87,6 +92,7 @@ jobs:
       - run: ctest --test-dir build --output-on-failure -L lint
 
   test:
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
@@ -115,6 +121,7 @@ jobs:
       - run: ctest --test-dir build --output-on-failure
 
   sanitizers:
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container:
@@ -144,6 +151,7 @@ jobs:
       - run: ctest --test-dir build-asan --output-on-failure -LE lint
 
   bench-gate:
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
@@ -180,6 +188,7 @@ jobs:
           scripts/bench-gate.sh "$base"
 
   bench-coverage:
+    timeout-minutes: 15
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
@@ -194,6 +203,7 @@ jobs:
     # The M0 exit criteria (spec §18.2) proven in a throwaway clone: every guard (pre-commit hook, history scan, bench
     # gate, bench coverage, identity check) passes good input and fails bad input, including a +5 % instruction
     # regression. The self-test commits only empty or refused changes, so it needs no formatter.
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
@@ -238,6 +248,7 @@ jobs:
           scripts/guardrail-selftest.sh
 
   secrets:
+    timeout-minutes: 10
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
@@ -261,6 +272,7 @@ jobs:
         run: scripts/check-identity.sh HEAD
 
   deny:
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -9,6 +9,8 @@
 # id = "gungraun::benches::test_mesh case"
 # reason = "why the measurement is no longer needed, or which case measures it now"
 #
-# An entry whose case still runs fails the gate, so delete the entry if the case comes back. An entry whose case
-# ran at neither revision is reported as deletable. Values are plain "..." strings without escapes; the gate reads
-# only package, id and reason, with bash and awk (xtask does not read this file).
+# An entry whose case still runs fails the gate, so delete the entry if the case comes back. So does an entry whose
+# package (named as in the working tree) has no gungraun bench there: a typo, or a crate whose bench is gone, in
+# which case delete the entry in the same change. An entry whose case ran at neither revision is reported as
+# deletable (and as a notice annotation on GitHub Actions). Values are plain "..." strings without escapes; the
+# gate reads only package, id and reason, with bash and awk (xtask does not read this file).

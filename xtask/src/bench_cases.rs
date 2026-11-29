@@ -81,6 +81,19 @@ pub fn cases(source: &str) -> Result<Vec<Case>, String> {
     Ok(list.cases)
 }
 
+/// The benchmark ids gungraun prints for the cases of a `cases.rs`, in file order:
+/// `<bench target>::<group>::<function> <bench id>`. `pl_bench::benches!` (crates/pl-bench) makes
+/// each case `id` a `#[bench::case(..)] fn id` in `library_benchmark_group!(name = benches, ..)`,
+/// and the harness is the bench target `gungraun` (`benches/gungraun.rs`), so a case `id` prints
+/// as `gungraun::benches::id case`. `scripts/bench-gate.sh` compares these with the headers each
+/// run prints.
+pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
+    Ok(cases(source)?
+        .into_iter()
+        .map(|case| format!("gungraun::benches::{} case", case.id))
+        .collect())
+}
+
 /// Checks that a harness file includes `cases.rs` and expands it for `harness`.
 pub fn check_harness(source: &str, harness: &str) -> Result<(), String> {
     let file = syn::parse_file(source).map_err(|e| format!("parsing: {e}"))?;

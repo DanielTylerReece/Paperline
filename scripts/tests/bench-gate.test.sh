@@ -6,6 +6,7 @@
 set -euo pipefail
 # shellcheck source=/dev/null # the script is linted on its own
 source "$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
+unset GITHUB_ACTIONS # set only where a test asks for it (CI sets it for every step)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cd "$dir"
@@ -92,13 +93,44 @@ gate() { check_compared pl-render d2f3ceb base.ids "$@"; } # <removed tsv> <log>
 { bench alpha '100|100'; bench beta '200|200'; summary; } >same.log
 expect 0 "every base benchmark compared passes" "2 of 2 benchmarks at d2f3ceb compared" gate none.tsv same.log
 
-{ printf 'bench-gate: baseline pl-render at d2f3ceb\n'; bench alpha '100|N/A'; printf '\n'; bench beta '200|N/A'; summary; } >base.log
+{ printf 'bench-gate: baseline pl-render at d2f3ceb\n'; bench alpha '100|N/A'; printf '\n'; bench beta '200|N/A' -; summary; } >base.log
 benchmark_ids base.log >base-got.ids
 expect 0 "benchmark_ids reads the base run as module path and id" "" cmp base-got.ids base.ids
-printf 'gungraun::benches::plain\nwarning: unused variable: x\n  --> src/lib.rs:1:1\nbench-gate: x\n' >noid.log
+printf 'gungraun::benches::plain\nwarning: unused variable: x\n  --> src/lib.rs:1:1\nbench-gate: x\nerror[E0425]: cannot find value\nCaused by:\n' >noid.log
 benchmark_ids noid.log >noid.ids
 printf 'gungraun::benches::plain\n' >noid.want
 expect 0 "a header without an id is its module path; other lines are not headers" "" cmp noid.ids noid.want
+printf 'gungraun::benches::größe case:(())\ngungraun::benches::r#type case:(())\n' >unicode.log
+benchmark_ids unicode.log >unicode.ids
+printf 'gungraun::benches::größe case\ngungraun::benches::r#type case\n' >unicode.want
+expect 0 "a non-ASCII or raw identifier is read as a header" "" cmp unicode.ids unicode.want
+base_benchmarks base.log >base-got.tsv
+printf 'gungraun::benches::alpha case\tTotal bytes,Total blocks\ngungraun::benches::beta case\t\n' >base.want
+expect 0 "base_benchmarks records the DHAT limited metrics each base benchmark reported" "" cmp base-got.tsv base.want
+
+# --- one run against the cases.rs it ran ----------------------------------------------------------------------------
+run_ok() { check_run "pl-render at d2f3ceb" "$@"; } # <declared ids> <log>
+: >empty.log
+{ bench alpha '100|100'; printf '\nGungraun result: Ok. 1 without regressions; 0 regressed; 0 filtered; 1 benchmarks finished in 0.9s\n'; } >alpha-only.log
+expect 0 "a run that printed exactly its declared cases passes" "" run_ok base.ids same.log
+: >none.ids
+expect 0 "an empty bench (no case declared, nothing printed) passes" "" run_ok none.ids empty.log
+expect 1 "a declared case the run did not print fails" "pl-render at d2f3ceb: gungraun::benches::beta case is declared in cases.rs but the run did not print it" run_ok base.ids alpha-only.log
+printf 'gungraun::benches::alpha case\n' >alpha.ids
+expect 1 "a printed case cases.rs does not declare fails" "the run printed gungraun::benches::beta case, which cases.rs does not declare" run_ok alpha.ids same.log
+expect 1 "an empty case list with printed benchmarks fails" "which cases.rs does not declare" run_ok none.ids same.log
+{ bench alpha '100|100'; printf '\nGungraun result: Ok. 1 without regressions; 0 regressed; 1 filtered; 1 benchmarks finished in 0.9s\n'; } >filtered.log
+expect 1 "a run that filtered benchmarks fails" "gungraun filtered 1 benchmark(s)" run_ok alpha.ids filtered.log
+{ bench alpha '100|100'; bench beta '200|200'; printf '\nGungraun result: Ok. 3 without regressions; 0 regressed; 0 filtered; 3 benchmarks finished in 0.9s\n'; } >count.log
+expect 1 "a finished count that differs from the printed benchmarks fails" "gungraun finished 3 benchmarks, but 2 were printed" run_ok base.ids count.log
+{ bench alpha '100|100'; bench beta '200|200'; } >no-summary.log
+expect 1 "benchmarks without a Gungraun result line fail" "expected one Gungraun result line, found 0" run_ok base.ids no-summary.log
+{ bench alpha '100|100'; bench beta '200|200'; printf '\nGungraun result: Ok.\n'; } >odd-summary.log
+expect 1 "an unreadable Gungraun result line fails" "cannot read the Gungraun result line" run_ok base.ids odd-summary.log
+printf 'gungraun::benches::größe case:(())\n  Instructions:     1|1    (No change)\n\nGungraun result: Ok. 1 without regressions; 0 regressed; 0 filtered; 1 benchmarks finished in 0.1s\n' >unicode-run.log
+printf 'gungraun::benches::größe case\n' >unicode-declared.ids
+expect 0 "a non-ASCII case is matched against cases.rs" "" run_ok unicode-declared.ids unicode-run.log
+
 
 { bench alpha '100|100'; bench beta_renamed '260|N/A'; summary; } >renamed.log
 expect 1 "a renamed case fails" "gungraun::benches::beta case ran at d2f3ceb but not in the working tree" gate none.tsv renamed.log
@@ -147,9 +179,31 @@ printf '\nGungraun result: Regressed. 1 without regressions; 1 regressed; 0 filt
 expect 0 "a regressed benchmark is still compared (regression lines sit between tools)" "2 of 2" gate none.tsv regressed2.log
 sed 's/^\(gungraun::[^ ]*\)/\x1b[32m\1\x1b[0m/; s/|/\x1b[1m|\x1b[0m/' same.log >ansi.log
 expect 0 "coloured output is read" "2 of 2" gate none.tsv ansi.log
-: >empty.log
-expect 1 "a compare run that printed no benchmark fails" "the run printed no benchmark header" gate none.tsv empty.log
-expect 1 "and names every base benchmark as not compared" "gungraun::benches::alpha case ran at d2f3ceb but not in the working tree" gate none.tsv empty.log
+expect 1 "a compare run that printed no benchmark names every base benchmark as not compared" "gungraun::benches::alpha case ran at d2f3ceb but not in the working tree" gate none.tsv empty.log
+expect 0 "an empty bench at both revisions passes" "no benchmark ran at d2f3ceb or in the working tree, nothing to compare" check_compared pl-empty d2f3ceb none.ids none.tsv empty.log
+
+# Compared means numbers on both sides of the Callgrind Instructions line.
+{ bench alpha 'abc|100'; bench beta '200|200'; summary; } >not-number.log
+expect 1 "a non-numeric Instructions value is not compared" "alpha case was not compared against d2f3ceb, its Callgrind line reads: Instructions: abc|100" gate none.tsv not-number.log
+{ bench alpha '100|1.5'; bench beta '200|200'; summary; } >fraction.log
+expect 1 "a fractional Instructions value is not compared" "its Callgrind line reads: Instructions: 100|1.5" gate none.tsv fraction.log
+
+# A limited DHAT metric the base reported must still be reported; dropping DHAT is not adding things.
+printf 'gungraun::benches::alpha case\tTotal bytes,Total blocks\ngungraun::benches::beta case\t\n' >base-dhat.tsv
+gate_dhat() { check_compared pl-render d2f3ceb base-dhat.tsv none.tsv "$1"; }
+expect 0 "the DHAT metrics the base reported are compared" "2 of 2" gate_dhat same.log
+expect 1 "dropping DHAT fails for a benchmark that reported it" "gungraun::benches::alpha case reported DHAT Total bytes at d2f3ceb, but the working tree does not" gate_dhat no-dhat.log
+expect 1 "and names each lost metric" "reported DHAT Total blocks at d2f3ceb" gate_dhat no-dhat.log
+{ bench alpha '100|100' 'N/A|64'; bench beta '200|200' -; summary; } >dhat-gone.log
+expect 1 "a DHAT metric N/A in the working tree fails" "reported DHAT Total bytes at d2f3ceb, but the working tree does not" gate_dhat dhat-gone.log
+{ bench alpha '100|100'; bench beta '200|200'; summary; } >dhat-added.log
+expect 0 "DHAT added to a benchmark that had none passes" "2 of 2" gate_dhat dhat-added.log
+
+# On GitHub Actions a deletable entry is also an annotation.
+gate_on_github() { (export GITHUB_ACTIONS=true; gate "$@"); }
+expect 0 "a deletable entry is a notice annotation on GitHub Actions" "::notice title=bench-removed.toml::pl-render: bench-removed.toml lists gungraun::benches::gamma case" gate_on_github gamma.tsv same.log
+expect 0 "and not elsewhere" "" gate gamma.tsv same.log
+lacks "no annotation outside GitHub Actions" "::notice"
 
 # A crate new in the working tree: no base ids, so every benchmark is new and nothing is compared.
 : >new.ids
@@ -158,6 +212,24 @@ lacks "with no compared count" "benchmarks at d2f3ceb compared"
 printf '[[removed]]\npackage = "pl-new"\nid = "gungraun::benches::alpha case"\nreason = "r"\n' >new.toml
 read_removed new.toml >new.tsv
 expect 1 "an entry whose id runs in a new crate fails" "which still runs in the working tree" check_compared pl-new d2f3ceb new.ids new.tsv same.log
+
+# --- bench-removed.toml packages, crate discovery and renames -------------------------------------------------------
+expect 0 "an entry for a working-tree gungraun package passes" "" check_removed_packages beta.tsv pl-render pl-other
+expect 1 "an entry for any other package fails" "bench-removed.toml lists package pl-render, which has no gungraun bench in the working tree" check_removed_packages beta.tsv pl-other
+mk_crate() { # <tree> <dir> <package name> [no-bench]
+  mkdir -p "$1/crates/$2/benches"
+  printf '[package]\nname = "%s"\n' "$3" >"$1/crates/$2/Cargo.toml"
+  if [[ "${4:-}" != no-bench ]]; then : >"$1/crates/$2/benches/gungraun.rs"; fi
+}
+mk_crate base pl-a pl-a && mk_crate base pl-b pl-b && mk_crate base pl-c pl-c && mk_crate base pl-d pl-d
+mk_crate head pl-a pl-a && mk_crate head pl-b pl-b-renamed && mk_crate head pl-c pl-c no-bench && mk_crate head pl-e pl-e
+list_packages() { local -a names; local -A dirs; gungraun_packages "$1" names dirs; local n; for n in "${names[@]}"; do printf '%s %s\n' "$n" "${dirs[$n]}"; done; }
+list_packages head >head.pkgs
+printf 'pl-a crates/pl-a\npl-b-renamed crates/pl-b\npl-e crates/pl-e\n' >head.want
+expect 0 "gungraun_packages lists each package with its crate directory" "" cmp head.pkgs head.want
+renamed_packages base head >renames.got
+printf 'pl-b\tpl-b-renamed\n' >renames.want
+expect 0 "a package renamed in place is paired with its new name; a crate without a bench is not" "" cmp renames.got renames.want
 
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"
