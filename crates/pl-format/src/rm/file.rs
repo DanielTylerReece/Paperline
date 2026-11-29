@@ -21,6 +21,18 @@ pub const HEADER: &[u8; 43] = b"reMarkable .lines file, version=6          ";
 /// Largest `.rm` accepted: the 2 GiB blob limit.
 pub const MAX_RM_BYTES: usize = 1 << 31;
 
+/// Most blocks accepted in one file. A page holds one block per scene item (stroke, glyph,
+/// group placement, tombstone) and per tree node, after a fixed preamble of four blocks
+/// (R3 §2.3), so the count follows what is drawn on one page; 2^20 is far beyond any page drawn
+/// by hand. The limit bounds the block table: a block header is only eight bytes, so without it
+/// a 2 GiB file of empty blocks would allocate 2^28 `Block`s, about 14 GiB.
+pub(crate) const MAX_RM_BLOCKS: usize = 1 << 20;
+
+/// True if a file of `len` bytes exceeds [`MAX_RM_BYTES`].
+fn too_large(len: usize) -> bool {
+    len > MAX_RM_BYTES
+}
+
 /// A parsed `.rm` file.
 pub struct RmFile {
     header: [u8; 43],
@@ -50,7 +62,8 @@ pub struct Block {
 }
 
 /// The highest `current_version` this build understands per block type (R3 §2.3); `None` for a
-/// type outside the catalogue. `0x06` (SceneTextItem) was never observed and is not in it.
+/// type outside the catalogue. `0x06` (SceneTextItem) is not in it: rmscene has only a stub for
+/// it (R3 §2.3).
 pub(crate) fn catalogue_cur(kind: u8) -> Option<u8> {
     match kind {
         0x00 | 0x01 | 0x03 | 0x04 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0d => Some(1),
@@ -106,7 +119,7 @@ impl Block {
 impl RmFile {
     /// Parses a `.rm` v6 file. Unknown block types and unknown fields are kept verbatim.
     pub fn parse(bytes: &[u8]) -> Result<RmFile, FormatError> {
-        if bytes.len() > MAX_RM_BYTES {
+        if too_large(bytes.len()) {
             return Err(FormatError::TooLarge);
         }
         let header = bytes.first_chunk::<43>().ok_or(FormatError::BadHeader)?;
@@ -136,6 +149,9 @@ impl RmFile {
                 cur_version,
                 kind,
             };
+            if blocks.len() >= MAX_RM_BLOCKS {
+                return Err(FormatError::TooLarge);
+            }
             blocks.push(Block::new(header, all.slice(start..end), start)?);
             pos = end;
         }
@@ -168,12 +184,14 @@ impl RmFile {
         &self.blocks
     }
 
-    /// True if any block has a type outside the catalogue or a version above it (spec §7.3:
-    /// such a page is read-only, VIEW-12).
+    /// True if any block has a type outside the catalogue, or a current or minimum version above
+    /// it (spec §7.3: such a page is read-only, VIEW-12). A minimum version above the catalogue
+    /// means the writer says this build cannot read the block, so it errs on the read-only side.
     pub fn is_newer_than_catalogue(&self) -> bool {
-        self.blocks
-            .iter()
-            .any(|b| catalogue_cur(b.header.kind).is_none_or(|cur| b.header.cur_version > cur))
+        self.blocks.iter().any(|b| {
+            catalogue_cur(b.header.kind)
+                .is_none_or(|cur| b.header.cur_version > cur || b.header.min_version > cur)
+        })
     }
 }
 
@@ -338,6 +356,36 @@ mod tests {
     }
 
     #[test]
+    fn a_minimum_version_above_the_catalogue_is_newer() {
+        // The current version is one this build reads, but the writer says readers below
+        // version 3 cannot read the block: treat the page as newer (read-only).
+        let f = RmFile::parse(&file(&[(3, 2, 0x05, &[])])).unwrap();
+        assert!(f.is_newer_than_catalogue());
+    }
+
+    #[test]
+    fn the_size_limit_is_two_gib_inclusive() {
+        assert!(!too_large(0));
+        assert!(!too_large(MAX_RM_BYTES));
+        assert!(too_large(MAX_RM_BYTES + 1));
+        assert!(too_large(usize::MAX));
+    }
+
+    #[test]
+    fn more_blocks_than_the_limit_is_too_large() {
+        // Empty blocks are the cheapest way to make many blocks: eight bytes each.
+        let empty = [0u8, 0, 0, 0, 0, 1, 1, 0x7e];
+        let mut bytes = HEADER.to_vec();
+        bytes.extend_from_slice(&empty.repeat(MAX_RM_BLOCKS));
+        assert_eq!(
+            RmFile::parse(&bytes).map(|f| f.blocks().len()),
+            Ok(MAX_RM_BLOCKS)
+        );
+        bytes.extend_from_slice(&empty);
+        assert_eq!(RmFile::parse(&bytes).err(), Some(FormatError::TooLarge));
+    }
+
+    #[test]
     fn views_are_absent_until_typed_parsing_exists() {
         let f = RmFile::parse(&file(&[(1, 1, 0x00, &[])])).unwrap();
         assert!(f.blocks()[0].view().is_none());
@@ -377,16 +425,83 @@ mod tests {
             }
             proptest::prop_assert_eq!(f.encode(), bytes);
         }
+    }
 
-        #[test]
-        fn arbitrary_bytes_after_the_header_never_panic_and_round_trip_when_they_parse(
-            tail in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
-        ) {
-            let mut bytes = HEADER.to_vec();
-            bytes.extend_from_slice(&tail);
-            if let Ok(f) = RmFile::parse(&bytes) {
-                proptest::prop_assert_eq!(f.encode(), bytes);
-            }
-        }
+    /// One change to a well-framed file, applied after its 43-byte header.
+    #[derive(Debug, Clone)]
+    enum Damage {
+        /// XOR one byte with a non-zero mask.
+        Flip(proptest::sample::Index, u8),
+        /// Cut the file short (possibly at a block boundary).
+        Truncate(proptest::sample::Index),
+        /// Append bytes.
+        Extend(Vec<u8>),
+    }
+
+    fn any_damage() -> impl proptest::strategy::Strategy<Value = Damage> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (any::<proptest::sample::Index>(), 1..=255u8)
+                .prop_map(|(at, mask)| Damage::Flip(at, mask)),
+            any::<proptest::sample::Index>().prop_map(Damage::Truncate),
+            proptest::collection::vec(any::<u8>(), 1..32).prop_map(Damage::Extend),
+        ]
+    }
+
+    /// Damaged files never panic, and every one that still parses re-encodes to exactly its
+    /// input. A deterministic runner counts the outcomes, so the test also proves that damaged
+    /// bytes really do get past the framing into the block scan and the round-trip check.
+    #[test]
+    fn damaged_files_never_panic_and_round_trip_whenever_they_parse() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        const CASES: u32 = 1024;
+        let config = Config {
+            cases: CASES,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        let mut runner =
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+        let (parsed_damaged, parsed_same, rejected) =
+            (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+        runner
+            .run(&(any_blocks(), any_damage()), |(blocks, damage)| {
+                let framed: Vec<(u8, u8, u8, &[u8])> = blocks
+                    .iter()
+                    .map(|(min, cur, kind, p)| (*min, *cur, *kind, p.as_slice()))
+                    .collect();
+                let original = file(&framed);
+                let mut bytes = original.clone();
+                let body = bytes.len() - HEADER.len();
+                match damage {
+                    Damage::Flip(at, mask) if body > 0 => {
+                        let i = HEADER.len() + at.index(body);
+                        bytes[i] ^= mask;
+                    }
+                    Damage::Flip(..) => {}
+                    Damage::Truncate(at) => bytes.truncate(HEADER.len() + at.index(body + 1)),
+                    Damage::Extend(tail) => bytes.extend_from_slice(&tail),
+                }
+                match RmFile::parse(&bytes) {
+                    Ok(f) => {
+                        proptest::prop_assert_eq!(f.encode(), bytes.clone());
+                        let counter = if bytes == original {
+                            &parsed_same
+                        } else {
+                            &parsed_damaged
+                        };
+                        counter.set(counter.get() + 1);
+                    }
+                    Err(_) => rejected.set(rejected.get() + 1),
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (damaged, same, rejected) = (parsed_damaged.get(), parsed_same.get(), rejected.get());
+        println!(
+            "{CASES} damaged files: {damaged} parsed although changed, {same} unchanged, {rejected} rejected"
+        );
+        assert!(damaged >= CASES / 8, "changed files that parsed: {damaged}");
+        assert!(rejected >= CASES / 8, "rejected files: {rejected}");
     }
 }

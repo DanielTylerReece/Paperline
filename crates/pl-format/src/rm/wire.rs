@@ -294,20 +294,47 @@ impl<'a> Reader<'a> {
 }
 
 /// Builds block payloads (fixtures only in M1).
+///
+/// A value that does not fit its encoding (a tag index above 2^60 - 1, a sub-block longer than
+/// `u32::MAX` bytes) sets a sticky overflow flag instead of writing a wrong number silently;
+/// [`Writer::finish`] reports it as [`FormatError::TooLarge`]. Encoders return `finish()`.
 pub(crate) struct Writer {
     out: Vec<u8>,
+    /// Set by any value that did not fit; never cleared.
+    overflow: bool,
 }
 
 #[allow(dead_code)] // the block encoders (A3) call these; A3 removes this
 impl Writer {
     /// An empty writer.
     pub(crate) fn new() -> Writer {
-        Writer { out: Vec::new() }
+        Writer {
+            out: Vec::new(),
+            overflow: false,
+        }
     }
 
-    /// The bytes written.
+    /// The bytes written, ignoring the overflow flag. Only for callers whose values are small by
+    /// construction (tests, fixtures); an encoder uses [`Writer::finish`].
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.out
+    }
+
+    /// The bytes written, or `TooLarge` if any value did not fit its encoding.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, FormatError> {
+        if self.overflow {
+            Err(FormatError::TooLarge)
+        } else {
+            Ok(self.out)
+        }
+    }
+
+    /// `len` as a sub-block's u32 length; a longer sub-block sets the overflow flag.
+    fn sub_len(&mut self, len: usize) -> u32 {
+        u32::try_from(len).unwrap_or_else(|_| {
+            self.overflow = true;
+            u32::MAX
+        })
     }
 
     /// Raw bytes.
@@ -359,8 +386,11 @@ impl Writer {
         self.varuint(id.counter);
     }
 
-    /// A tag.
+    /// A tag. An index above 2^60 - 1 does not fit beside the type bits and sets the overflow flag.
     pub(crate) fn tag(&mut self, index: u64, ty: TagType) {
+        if index > u64::MAX >> 4 {
+            self.overflow = true;
+        }
         self.varuint((index << 4) | ty.bits());
     }
 
@@ -401,7 +431,7 @@ impl Writer {
         self.u32(0);
         let start = self.out.len();
         body(self);
-        let len = u32::try_from(self.out.len() - start).unwrap_or(u32::MAX);
+        let len = self.sub_len(self.out.len() - start);
         if let Some(slot) = self.out.get_mut(len_at..start) {
             slot.copy_from_slice(&len.to_le_bytes());
         }
@@ -641,6 +671,35 @@ mod tests {
             w.into_bytes(),
             vec![0x2c, 8, 0, 0, 0, 0xaa, 0x1c, 2, 0, 0, 0, 0x02, 0x01]
         );
+    }
+
+    #[test]
+    fn a_tag_index_that_does_not_fit_makes_the_writer_too_large() {
+        // A tag is `index << 4 | type` in a u64, so the index has 60 bits.
+        let mut w = Writer::new();
+        w.tag(u64::MAX >> 4, TagType::Byte1);
+        assert_eq!(
+            w.finish(),
+            Ok(vec![
+                0xf1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01
+            ])
+        );
+        let mut w = Writer::new();
+        w.sub(1, |s| s.byte((u64::MAX >> 4) + 1, 0));
+        w.byte(2, 0); // the flag is sticky: later good fields do not clear it
+        assert_eq!(w.finish(), Err(FormatError::TooLarge));
+    }
+
+    #[cfg(target_pointer_width = "64")] // a usize above u32::MAX needs a 64-bit target
+    #[test]
+    fn a_sub_block_longer_than_u32_makes_the_writer_too_large() {
+        // Checked without allocating 4 GiB: the length conversion is its own step.
+        let mut w = Writer::new();
+        assert_eq!(w.sub_len(u32::MAX as usize), u32::MAX);
+        assert_eq!(w.finish(), Ok(vec![]));
+        let mut w = Writer::new();
+        w.sub_len(u32::MAX as usize + 1);
+        assert_eq!(w.finish(), Err(FormatError::TooLarge));
     }
 
     #[test]
