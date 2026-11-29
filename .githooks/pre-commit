@@ -16,11 +16,27 @@ fi
 
 scripts/check-identity.sh --pending
 
-mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# NUL-delimited so non-ASCII or oddly named paths are never quoted or split.
+git diff --cached --name-only -z --diff-filter=ACMR >"$tmp/list" || { echo "pre-commit: cannot list staged files; commit refused" >&2; exit 1; }
+mapfile -d '' -t staged <"$tmp/list"
 ((${#staged[@]} > 0)) || exit 0
 
-scripts/check-spdx.sh "${staged[@]}"
-scripts/check-qmlformat.sh "${staged[@]}"
+# Check the STAGED content (what will be committed), not the working tree: export the index to a temp tree.
+tree=$tmp/tree
+mkdir "$tree"
+git checkout-index --prefix="$tree/" -z --stdin <"$tmp/list" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
+# Formatter configuration comes from the working tree (staged copies of the files themselves are exported above if staged).
+for cfg in .clang-format rustfmt.toml .rustfmt.toml .editorconfig; do
+  if [[ -f "$cfg" && ! -e "$tree/$cfg" ]]; then cp -- "$cfg" "$tree/$cfg"; fi
+done
+scripts_dir=$PWD/scripts
+cd "$tree"
+
+"$scripts_dir/check-spdx.sh" "${staged[@]}"
+"$scripts_dir/check-qmlformat.sh" "${staged[@]}"
 
 rust=()
 cpp=()
@@ -31,8 +47,8 @@ for file in "${staged[@]}"; do
   esac
 done
 if ((${#rust[@]} > 0)); then
-  rustfmt --check --edition 2024 "${rust[@]}"
+  rustfmt --check --edition 2024 -- "${rust[@]}"
 fi
 if ((${#cpp[@]} > 0)); then
-  clang-format --dry-run -Werror "${cpp[@]}"
+  clang-format --dry-run -Werror -- "${cpp[@]}"
 fi

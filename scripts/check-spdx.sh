@@ -13,7 +13,10 @@ is_source() {
 }
 
 if (($# == 0)); then
-  mapfile -t files < <(git ls-files)
+  list=$(mktemp)
+  trap 'rm -f "$list"' EXIT
+  git ls-files -z >"$list" || { echo "spdx: git ls-files failed" >&2; exit 2; }
+  mapfile -d '' -t files <"$list"
 else
   files=("$@")
 fi

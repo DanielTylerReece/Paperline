@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Tests for .githooks/pre-commit in a throwaway repository. Run: scripts/tests/pre-commit.test.sh
+# Fake secrets are generated at run time and live only in the throwaway repository (never committed to this one).
+# `--no-verify` appears only for the throwaway repository's baseline commit (constraint N1).
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failures=0
+last_out=
+last_rc=0
+
+fake_secret() { # a random AWS-access-token-shaped string; the default gitleaks rule matches it
+  local tail
+  tail=$(LC_ALL=C tr -dc 'A-Z2-7' </dev/urandom | head -c 16 || true)
+  printf 'AKIA%s' "$tail"
+}
+
+new_repo() { # builds $work/<name> with the hook, scripts and config, and one baseline commit
+  local r=$work/$1
+  git init -q -b main "$r"
+  mkdir -p "$r/.githooks" "$r/scripts"
+  cp "$root/.githooks/pre-commit" "$r/.githooks/"
+  cp "$root"/scripts/check-*.sh "$root/scripts/install-hooks.sh" "$r/scripts/"
+  cp "$root/.gitleaks.toml" "$r/"
+  git -C "$r" config user.name Test
+  git -C "$r" config user.email 1+test@users.noreply.github.com
+  git -C "$r" config commit.gpgsign false
+  (cd "$r" && scripts/install-hooks.sh >/dev/null)
+  git -C "$r" add -A
+  git -C "$r" commit -q --no-verify -m baseline # throwaway repository only (N1)
+  echo "$r"
+}
+
+try_commit() { # <repo> : commits whatever is staged through the hook
+  last_rc=0
+  last_out=$(cd "$1" && git commit -q -m test 2>&1) || last_rc=$?
+}
+
+check() { # <expect: pass|refuse> <description> [message regex the output must match]
+  local want=$1 what=$2 re=${3:-}
+  local ok=1
+  if [[ "$want" == pass ]]; then [[ "$last_rc" == 0 ]] || ok=0; else [[ "$last_rc" != 0 ]] || ok=0; fi
+  if [[ -n "$re" ]] && ! grep -Eq -- "$re" <<<"$last_out"; then ok=0; fi
+  if [[ "$ok" == 1 ]]; then echo "ok   $what"; else echo "FAIL $what (rc=$last_rc)"; sed 's/^/     | /' <<<"$last_out" | head -15; failures=$((failures + 1)); fi
+}
+
+hdr='# SPDX-License-Identifier: AGPL-3.0-or-later'
+
+# 1. A clean commit passes.
+r=$(new_repo clean)
+printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/a.sh"
+git -C "$r" add a.sh
+try_commit "$r"
+check pass "clean commit passes"
+
+# 2. A fake secret is refused.
+r=$(new_repo secret)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+git -C "$r" add s.sh
+try_commit "$r"
+check refuse "staged fake secret is refused" 'gitleaks found a secret in the staged changes; commit refused'
+
+# 3. A non-noreply author is refused.
+r=$(new_repo ident)
+printf '#!/usr/bin/env bash\n%s\n' "$hdr" > "$r/i.sh"
+git -C "$r" add i.sh
+git -C "$r" config user.email someone@example.com
+try_commit "$r"
+check refuse "non-noreply identity is refused" 'is not a GitHub noreply address'
+
+# 4. gitleaks missing from PATH: fail closed.
+r=$(new_repo nogl)
+printf '#!/usr/bin/env bash\n%s\n' "$hdr" > "$r/n.sh"
+git -C "$r" add n.sh
+bin=$work/bin-nogl
+mkdir -p "$bin"
+for t in git bash sh env dirname basename head tail grep sed awk mktemp rm cat cmp diff mkdir cp tr sort cut rev mv ln date uname; do
+  p=$(command -v "$t" || true)
+  [[ -n "$p" ]] && ln -sf "$p" "$bin/$t"
+done
+last_rc=0
+last_out=$(cd "$r" && PATH="$bin" git commit -q -m test 2>&1) || last_rc=$?
+check refuse "missing gitleaks refuses the commit (fail closed)" 'gitleaks is not installed'
+
+# 5. .gitleaks.toml from the repository root is honoured: an allow-listed pattern passes, the same text without it is refused.
+r=$(new_repo allow)
+tok=$(fake_secret)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$tok"; } > "$r/k.sh"
+git -C "$r" add k.sh
+try_commit "$r"
+check refuse "secret refused before the allowlist exists" 'gitleaks found a secret'
+printf '\n[[allowlists]]\ndescription = "test token"\nregexes = [%s]\n' "'''AKIA[A-Z2-7]{16}'''" >> "$r/.gitleaks.toml"
+git -C "$r" add .gitleaks.toml
+try_commit "$r"
+check pass "allow-listed pattern from the root .gitleaks.toml passes"
+
+# 6. A non-ASCII file name does not bypass the gates.
+r=$(new_repo utf8)
+printf 'fn main() {}\n' > "$r/café.rs"
+git -C "$r" add -A
+try_commit "$r"
+check refuse "non-ASCII-named file without SPDX header is refused" 'caf.*\.rs has no'
+
+# 7. The hook checks the STAGED content, not the working tree.
+r=$(new_repo staged-sh)
+printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/p.sh"
+git -C "$r" add p.sh
+printf '#!/usr/bin/env bash\necho hi\n' > "$r/p.sh" # header removed in the working tree only
+try_commit "$r"
+check pass "staged file with header passes although the working tree lost it"
+
+r=$(new_repo staged-sh2)
+printf '#!/usr/bin/env bash\necho hi\n' > "$r/p.sh"
+git -C "$r" add p.sh
+printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/p.sh" # header only in the working tree
+try_commit "$r"
+check refuse "staged file without header is refused although the working tree has it" 'p.sh has no'
+
+r=$(new_repo staged-rs)
+printf '%s\nfn main() {\n    let x = 1;\n}\n' "// SPDX-License-Identifier: AGPL-3.0-or-later" > "$r/m.rs"
+git -C "$r" add m.rs
+printf '%s\nfn main(){let x=1;}\n' "// SPDX-License-Identifier: AGPL-3.0-or-later" > "$r/m.rs"
+try_commit "$r"
+check pass "rustfmt checks the staged blob (well-formatted staged, ugly working tree)"
+
+r=$(new_repo staged-rs2)
+printf '%s\nfn main(){let x=1;}\n' "// SPDX-License-Identifier: AGPL-3.0-or-later" > "$r/m.rs"
+git -C "$r" add m.rs
+printf '%s\nfn main() {\n    let x = 1;\n}\n' "// SPDX-License-Identifier: AGPL-3.0-or-later" > "$r/m.rs"
+try_commit "$r"
+check refuse "rustfmt rejects the staged blob (ugly staged, well-formatted working tree)"
+
+r=$(new_repo staged-cpp)
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 0; }\n' > "$r/c.cpp"
+printf 'BasedOnStyle: LLVM\n' > "$r/.clang-format"
+git -C "$r" add c.cpp .clang-format
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint   main(  ){return 0;}\n' > "$r/c.cpp"
+try_commit "$r"
+check pass "clang-format checks the staged blob (well-formatted staged, ugly working tree)"
+
+r=$(new_repo staged-cpp2)
+printf 'BasedOnStyle: LLVM\n' > "$r/.clang-format"
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint   main(  ){return 0;}\n' > "$r/c.cpp"
+git -C "$r" add c.cpp .clang-format
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nint main() { return 0; }\n' > "$r/c.cpp"
+try_commit "$r"
+check refuse "clang-format rejects the staged blob (ugly staged, well-formatted working tree)"
+
+r=$(new_repo staged-qml)
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nimport QtQuick\nItem {   width:1 }\n' > "$r/q.qml"
+git -C "$r" add q.qml
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nimport QtQuick\nItem {\n    width: 1\n}\n' > "$r/q.qml"
+try_commit "$r"
+check refuse "qmlformat rejects the staged blob (ugly staged, well-formatted working tree)" 'q.qml is not formatted'
+
+[[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
+echo "all pre-commit hook tests passed"

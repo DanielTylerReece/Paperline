@@ -6,7 +6,7 @@
 # Committer `noreply@github.com` is accepted: GitHub's web-flow commits merges made in its UI.
 set -euo pipefail
 
-noreply='@users\.noreply\.github\.com$'
+noreply='^[^@[:space:]]+@users\.noreply\.github\.com$'
 web_flow='^noreply@github\.com$'
 
 email_of() { sed -E 's/.*<([^>]*)>.*/\1/'; }
@@ -26,9 +26,10 @@ if [[ "${1:-}" == "--pending" ]]; then
   check_email "pending" committer "$(git var GIT_COMMITTER_IDENT | email_of)" || status=1
 else
   range=${1:?usage: scripts/check-identity.sh --pending | <rev-range>}
-  while read -r sha author committer; do
+  log=$(git log --format='%H %ae %ce' "$range") || { echo "identity: cannot read history for range '$range'" >&2; exit 2; }
+  while [[ -n "$log" ]] && read -r sha author committer; do
     check_email "commit $sha" author "$author" || status=1
     check_email "commit $sha" committer "$committer" || status=1
-  done < <(git log --format='%H %ae %ce' "$range")
+  done <<<"$log"
 fi
 exit "$status"

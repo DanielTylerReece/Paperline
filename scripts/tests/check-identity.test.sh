@@ -33,11 +33,32 @@ commit_as "$good" "Someone <someone@example.com>"
 expect 1 "personal committer email fails" HEAD
 expect 1 "range containing a bad commit fails" HEAD~2..HEAD
 
+expect 2 "unresolvable range exits 2" nosuchref..HEAD
+expect 2 "unresolvable single rev exits 2" nosuchref
+
+commit_as "Evil <x@evil.com@users.noreply.github.com>" "$good"
+expect 1 "unanchored noreply suffix as author fails (range)" HEAD~1..HEAD
+commit_as "$good" "Evil <x@evil.com@users.noreply.github.com>"
+expect 1 "unanchored noreply suffix as committer fails (range)" HEAD~1..HEAD
+
+commit_as "GitHub <noreply@github.com>" "$good"
+expect 1 "noreply@github.com as author fails (range)" HEAD~1..HEAD
+commit_as "$good" "GitHub <noreply@github.com>"
+expect 0 "noreply@github.com as committer passes (range)" HEAD~1..HEAD
+
 git -C "$repo" config user.name Test
 git -C "$repo" config user.email 1+test@users.noreply.github.com
 expect 0 "--pending passes with noreply config" --pending
 git -C "$repo" config user.email someone@example.com
 expect 1 "--pending fails with personal email" --pending
+git -C "$repo" config user.email 'x@evil.com@users.noreply.github.com'
+expect 1 "--pending fails on unanchored noreply suffix" --pending
+git -C "$repo" config user.email noreply@github.com
+expect 1 "--pending rejects noreply@github.com as author" --pending
+# committer role: author from the environment is noreply, committer is the web-flow address
+got=0
+(cd "$repo" && GIT_AUTHOR_EMAIL=1+t@users.noreply.github.com GIT_COMMITTER_EMAIL=noreply@github.com "$script" --pending >/dev/null 2>&1) || got=$?
+if [[ "$got" == 0 ]]; then echo "ok   --pending accepts noreply@github.com as committer"; else echo "FAIL --pending accepts noreply@github.com as committer (exit $got)"; failures=$((failures + 1)); fi
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
 echo "all identity tests passed"
