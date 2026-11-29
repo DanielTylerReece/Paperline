@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [workspace]
 resolver = "3"
-members = ["crates/pl-render", "crates/pl-bench", "xtask"]
+members = ["crates/pl-render", "crates/pl-bench", "xtask", "crates/pl_bridge"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,6 +13,10 @@ publish = false
 
 [workspace.dependencies]
 pl-bench = { path = "crates/pl-bench" }
+cxx = "=1.0.205"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = "=0.10.0"
+cxx-qt-build = "=0.10.0"
 divan = "=0.1.21"
 gungraun = "=0.20.1"
 proc-macro2 = "1.0.107"

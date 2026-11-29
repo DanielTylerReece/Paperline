@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The package name has no hyphen on purpose: cxx-qt 0.10 exports headers under CARGO_PKG_NAME,
+# while cxx-qt-cmake looks them up under the Corrosion target name (`pl_bridge`).
+[package]
+name = "pl_bridge"
+description = "cxx-qt bridge between the Paperline core and the Qt Quick UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+bench = false
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+
+[lints]
+workspace = true
