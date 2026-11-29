@@ -1,33 +1,60 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Guardrail self-test: the M0 exit criteria (spec §18.2), proven in a throwaway clone of HEAD.
-# Nothing here touches this repository's history. Checks:
-#   1. the pre-commit hook refuses a commit that adds a fake key;
-#   2. the same commit, forced past the hook, is found by the full-history gitleaks scan;
-#   3. a deliberate instruction regression makes scripts/bench-gate.sh exit 3, at >= +5 %;
-#   4. a pub fn without a benchmark makes `cargo xtask bench-coverage` fail;
-#   5. a non-noreply email is refused by the hook and fails scripts/check-identity.sh.
-# Needs gitleaks, valgrind and gungraun-runner 0.20.1. Exits 0 only when every check passes.
+# Nothing here touches this repository's history. Every guard is shown to pass good input and to fail bad input:
+#   secrets:  the pre-commit hook accepts a clean commit and refuses one that adds a fake key; scripts/scan-history.sh
+#             passes the clean history and finds the key once it is forced past the hook;
+#   bench:    scripts/bench-gate.sh passes the unchanged tree and exits 3 on a deliberate regression of >= +5 %
+#             instructions; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark;
+#   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
+#             forced through, fails check-identity.sh.
+# Prints one PASS or FAIL line per check, 12 in all, then `guardrail self-test: <p> passed, <f> failed`.
+# Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exits 0 only when every check passes; 2 = setup error.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# The caller's repository-local git environment (GIT_DIR, GIT_INDEX_FILE, ..., set when run from a hook) and identity
+# overrides must not reach the clone, which uses only what is set up below.
+# shellcheck disable=SC2046 # one variable name per line: word splitting is intended
+unset $(git rev-parse --local-env-vars)
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+name=$(git -C "$root" config --local user.name || true)
+email=$(git -C "$root" config --local user.email || true)
+if [[ -z "$name" || -z "$email" ]]; then
+  echo "guardrail self-test: $root has no user.name and user.email in its own git config to copy into the clone" >&2
+  exit 2
+fi
+
 # The clone builds in its own subdirectory of this checkout's target dir, never in the target dir itself.
 # Cargo gives a workspace crate the same artifact path from any checkout and judges freshness by mtime, so
-# the clone's regressed pl-render (check 3) would be the newest unit in a shared dir, and later
-# scripts/bench-gate.sh runs in this checkout would measure it (a false exit 3). Made absolute before the
-# `cd` below, keeping the caller's spelling; the build dir follows it in case the caller set one separately.
+# the clone's regressed pl-render would be the newest unit in a shared dir, and later scripts/bench-gate.sh
+# runs in this checkout would measure it (a false exit 3). Made absolute before the `cd` below, keeping the
+# caller's spelling; the build dir follows it in case the caller set one separately.
 CARGO_TARGET_DIR=$(realpath -m -s -- "${CARGO_TARGET_DIR:-$root/target}")
 export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/guardrail-selftest"
 export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+# One run at a time: concurrent runs would build different trees into that one subdirectory.
+if ! command -v flock >/dev/null 2>&1; then
+  echo "guardrail self-test: flock (util-linux) is not installed" >&2
+  exit 2
+fi
+mkdir -p "$CARGO_TARGET_DIR"
+lock="$CARGO_TARGET_DIR/guardrail-selftest.lock"
+exec 9>>"$lock"
+if ! flock -n 9; then
+  echo "guardrail self-test: another run holds $lock; wait for it to finish" >&2
+  exit 2
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 repo="$work/repo"
 log="$work/last.log"
 
-git clone --quiet "$root" "$repo"
+git -c advice.detachedHead=false clone --quiet "$root" "$repo"
 cd "$repo"
-git config user.name "$(git -C "$root" config user.name)"
-git config user.email "$(git -C "$root" config user.email)"
+git config user.name "$name"
+git config user.email "$email"
 git config commit.gpgsign false
 scripts/install-hooks.sh >/dev/null
 start=$(git rev-parse HEAD) # a commit, not a branch name, so a detached HEAD works too
@@ -36,34 +63,68 @@ passed=0
 failed=0
 pass() { echo "PASS $1"; passed=$((passed + 1)); }
 fail() { echo "FAIL $1"; failed=$((failed + 1)); }
-exit_code() { # run a command quietly, print its exit code; output goes to $log
-  local code=0
+run() { # run a command quietly: its output goes to $log, its exit status to $code
+  code=0
   "$@" >"$log" 2>&1 || code=$?
-  echo "$code"
 }
-expect() { # <description> <expected exit> <actual exit>
-  if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1 (exit $3, expected $2)"; fi
+verdict() { # <description> <expected exit> [<text the output must contain>]: the one PASS or FAIL for the last run
+  if [[ "$code" == "$2" ]] && { [[ -z "${3:-}" ]] || grep -qF -- "$3" "$log"; }; then
+    pass "$1"
+  else
+    fail "$1 (exit $code, expected $2${3:+ with output containing \"$3\"})"
+  fi
+}
+fake_key_found() { # $log holds a gitleaks --verbose finding of rule github-pat in fake-key.txt (gitleaks exits 1 on crashes too)
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '
+    /^Finding:/ { if (rule && file) found = 1; rule = 0; file = 0 }
+    /^RuleID:[[:space:]]+github-pat$/ { rule = 1 }
+    /^File:[[:space:]]+fake-key\.txt$/ { file = 1 }
+    END { exit !(found || (rule && file)) }'
+}
+reset_to_start() { # back to the start commit with a clean tree, whatever the last check left behind
+  git switch --quiet --discard-changes --detach "$start"
+  git clean --quiet -fd
 }
 
-# 1 + 2: a fake GitHub token, generated now so no key-shaped string is ever stored in the repo.
+# Secrets. The fake GitHub token is generated now, so no key-shaped string is ever stored in the repo, and every
+# gitleaks run redacts it and writes only to $log, so it is never printed either.
+git switch --quiet -c test/clean-commit
+run git commit --allow-empty -m 'test: clean commit'
+verdict "pre-commit hook accepts a clean commit" 0
+run scripts/scan-history.sh
+verdict "scan-history.sh passes the clean history" 0 "scan-history: no leaks in"
+reset_to_start
 git switch --quiet -c test/fake-key
 printf 'github_token = "ghp_%s"\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)" >fake-key.txt
 git add fake-key.txt
-expect "pre-commit hook refuses a fake key" 1 "$(exit_code git commit -m 'test: fake key')"
-grep -q 'gitleaks found a secret' "$log" || fail "hook output names gitleaks"
-# If the hook failed open the key is already committed; otherwise force it past the hook. Either way it is in history now.
-if ! git diff --cached --quiet; then
-  git commit --quiet --no-verify -m 'test: fake key forced past the hook' || fail "fake key forced past the hook"
+run git commit -m 'test: fake key'
+if [[ "$code" == 1 ]] && grep -qF 'gitleaks found a secret' "$log" && fake_key_found; then
+  pass "pre-commit hook refuses a fake key"
+else
+  fail "pre-commit hook refuses a fake key (exit $code, expected 1 with a github-pat finding in fake-key.txt)"
 fi
-expect "full-history gitleaks scan finds the fake key" 1 \
-  "$(exit_code gitleaks git --redact --no-banner --log-opts=--all .)"
-git switch --quiet --detach "$start"
+# If the hook failed open the key is already committed; otherwise force it past the hook.
+if ! git diff --cached --quiet && ! git commit --quiet --no-verify -m 'test: fake key forced past the hook' >"$log" 2>&1; then
+  fail "scan-history.sh finds the fake key forced past the hook (cannot commit it with --no-verify)"
+else
+  run scripts/scan-history.sh
+  if [[ "$code" == 1 ]] && fake_key_found; then
+    pass "scan-history.sh finds the fake key forced past the hook"
+  else
+    fail "scan-history.sh finds the fake key forced past the hook (exit $code, expected 1 with a github-pat finding in fake-key.txt)"
+  fi
+fi
+reset_to_start
 
-# 3: about eight extra instructions per segment in stroke_polyline, result unchanged.
+# Bench gate. The regression adds about eight instructions per segment to stroke_polyline; the result is unchanged.
 mesh=crates/pl-render/src/mesh.rs
-sed -i 's|^        let len = (dx \* dx + dy \* dy).sqrt();$|&\n        let len = (0..8).fold(len, \|acc, _\| std::hint::black_box(acc));|' "$mesh"
-if grep -q 'black_box(acc)' "$mesh"; then
-  expect "bench-gate fails a deliberate instruction regression" 3 "$(exit_code scripts/bench-gate.sh HEAD)"
+run scripts/bench-gate.sh HEAD
+verdict "bench-gate passes an unchanged tree" 0 "bench-gate: no regression against HEAD"
+if [[ -f "$mesh" ]] &&
+  sed -i 's|^        let len = (dx \* dx + dy \* dy).sqrt();$|&\n        let len = (0..8).fold(len, \|acc, _\| std::hint::black_box(acc));|' "$mesh" &&
+  grep -q 'black_box(acc)' "$mesh"; then
+  run scripts/bench-gate.sh HEAD
+  verdict "bench-gate fails a deliberate instruction regression" 3 "bench-gate: REGRESSION against HEAD"
   pct=$(grep -oE 'Instructions:.*\(\+[0-9.]+%\)' "$log" | grep -oE '\(\+[0-9.]+' | tr -d '(+' | sort -n | tail -n 1 || true)
   if awk -v p="${pct:-0}" 'BEGIN { exit !(p >= 5) }'; then
     pass "the regression is +${pct}% instructions (>= +5 %)"
@@ -71,25 +132,35 @@ if grep -q 'black_box(acc)' "$mesh"; then
     fail "the regression is +${pct:-?}% instructions (expected >= +5 %)"
   fi
 else
-  fail "regression patch applied to $mesh"
+  fail "bench-gate fails a deliberate instruction regression (cannot apply the regression patch to $mesh)"
+  fail "the regression is >= +5 % instructions (no regression patch)"
 fi
-git checkout --quiet -- "$mesh"
+reset_to_start
 
-# 4: a public function with no benchmark case.
-printf '\n/// Guardrail self-test probe: deliberately has no benchmark.\npub fn unbenched_probe() -> u8 {\n    7\n}\n' >>"$mesh"
-expect "bench-coverage fails a pub fn without a benchmark" 1 "$(exit_code cargo xtask bench-coverage)"
-grep -q 'MISSING benchmark: pl_render::mesh::unbenched_probe' "$log" || fail "bench-coverage names the probe"
-git checkout --quiet -- "$mesh"
+# Bench coverage. A public function with no benchmark case.
+run cargo xtask bench-coverage
+verdict "bench-coverage passes the committed tree" 0 "bench-coverage ok:"
+if [[ -f "$mesh" ]] &&
+  printf '\n/// Guardrail self-test probe: deliberately has no benchmark.\npub fn unbenched_probe() -> u8 {\n    7\n}\n' >>"$mesh"; then
+  run cargo xtask bench-coverage
+  verdict "bench-coverage fails a pub fn without a benchmark" 1 "MISSING benchmark: pl_render::mesh::unbenched_probe"
+else
+  fail "bench-coverage fails a pub fn without a benchmark (cannot append the probe to $mesh)"
+fi
+reset_to_start
 
-# 5: a commit made with a personal email address.
+# Identity. A commit made with a personal email address.
+run scripts/check-identity.sh "$start"
+verdict "check-identity.sh passes the clean history" 0
 git switch --quiet -c test/bad-identity
-expect "pre-commit hook refuses a non-noreply email" 1 \
-  "$(exit_code git -c user.email=probe@example.com commit --allow-empty -m 'test: bad identity')"
-grep -q 'is not a GitHub noreply address' "$log" || fail "hook output names the identity rule"
-git -c user.email=probe@example.com commit --quiet --allow-empty --no-verify -m 'test: bad identity forced past the hook' ||
-  fail "bad identity forced past the hook"
-expect "check-identity.sh fails a history with a non-noreply email" 1 \
-  "$(exit_code scripts/check-identity.sh HEAD)"
+run git -c user.email=probe@example.com commit --allow-empty -m 'test: bad identity'
+verdict "pre-commit hook refuses a non-noreply email" 1 "'probe@example.com' is not a GitHub noreply address"
+if git -c user.email=probe@example.com commit --quiet --allow-empty --no-verify -m 'test: bad identity forced past the hook' >"$log" 2>&1; then
+  run scripts/check-identity.sh HEAD
+  verdict "check-identity.sh fails a history with a non-noreply email" 1 "'probe@example.com' is not a GitHub noreply address"
+else
+  fail "check-identity.sh fails a history with a non-noreply email (cannot commit with --no-verify)"
+fi
 
 echo "guardrail self-test: $passed passed, $failed failed"
 ((failed == 0))
