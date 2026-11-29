@@ -36,10 +36,16 @@ FetchContent_MakeAvailable(Corrosion CxxQt)
 
 cxx_qt_import_crate(MANIFEST_PATH Cargo.toml CRATES pl_bridge LOCKED QT_MODULES Qt::Core Qt::Qml)
 if(PAPERLINE_SANITIZE)
-  # The bridge C++ (cxx-qt glue, moc output, cxx-qt-lib) is compiled by the cc crate inside cargo, which only reads CXXFLAGS.
-  # Never RUSTFLAGS: the Rust code stays uninstrumented.
+  # The bridge C++ (cxx-qt glue, moc output, cxx and cxx-qt-lib, the QML plugin) is compiled by the cc crate inside
+  # cargo, which ignores CMake's compile options and takes extra flags from the environment. The target-suffixed
+  # variable adds to any CXXFLAGS in the shell instead of replacing it; -Wall -Wextra keeps the warnings cc enables by
+  # default only while no *CXXFLAGS variable is set. Never RUSTFLAGS: the Rust code stays uninstrumented.
   list(JOIN PAPERLINE_SANITIZE_FLAGS " " PAPERLINE_SANITIZE_CXXFLAGS)
-  corrosion_set_env_vars(pl_bridge "CXXFLAGS=${PAPERLINE_SANITIZE_CXXFLAGS}")
+  if(NOT Rust_CARGO_TARGET_CACHED)
+    message(FATAL_ERROR "PAPERLINE_SANITIZE: Corrosion did not set Rust_CARGO_TARGET_CACHED")
+  endif()
+  string(REPLACE "-" "_" PAPERLINE_CARGO_TARGET_VAR "${Rust_CARGO_TARGET_CACHED}")
+  corrosion_set_env_vars(pl_bridge "CXXFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=-Wall -Wextra ${PAPERLINE_SANITIZE_CXXFLAGS}")
 endif()
 cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
 
