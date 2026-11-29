@@ -875,13 +875,24 @@ mod tests {
                  pub fn a() -> imp::Hidden { imp::Hidden }\n\
                  mod n { #![warn(unnameable_types)] }\n\
                  #[cfg_attr(unix, allow(dead_code, unnameable_types))]\npub struct Z;\n\
-                 #[allow(dead_code, warnings)]\npub struct NotThisOne;\n",
+                 #[allow(dead_code, warnings)]\npub struct NotThisOne;\n\
+                 pub mod r;\n",
             ),
             ("m.rs", "#![expect(unnameable_types)]\npub fn in_m() {}\n"),
+            (
+                "r.rs",
+                "#![allow(unnameable_types, reason = \"x\")]\n\
+                 #[allow(unnameable_types, reason = \"cxx-qt generated\")]\npub struct A;\n\
+                 #[expect(unnameable_types, reason = \"x\")]\npub struct B;\n\
+                 #[cfg_attr(unix, allow(dead_code, unnameable_types, reason = \"x\"))]\npub struct C;\n\
+                 #[allow(dead_code, reason = \"not this lint\")]\npub struct D;\n\
+                 #[warn(dead_code, \"unparsable\")]\npub struct E;\n",
+            ),
         ]);
         let api = scan("pl_x", &lib);
         assert!(api.errors.is_empty(), "{:?}", api.errors);
         let m = lib.with_file_name("m.rs");
+        let r = lib.with_file_name("r.rs");
         assert_eq!(
             opaque(&api),
             vec![
@@ -889,7 +900,13 @@ mod tests {
                 (m, "expect(unnameable_types)", 1, OpaqueKind::Lint),
                 (lib.clone(), "allow(unnameable_types)", 2, OpaqueKind::Lint),
                 (lib.clone(), "warn(unnameable_types)", 1, OpaqueKind::Lint),
-                (lib, "allow(unnameable_types)", 3, OpaqueKind::Lint),
+                (lib.clone(), "allow(unnameable_types)", 3, OpaqueKind::Lint),
+                (r.clone(), "allow(unnameable_types)", 1, OpaqueKind::Lint),
+                (r.clone(), "allow(unnameable_types)", 2, OpaqueKind::Lint),
+                (r.clone(), "expect(unnameable_types)", 1, OpaqueKind::Lint),
+                (r.clone(), "allow(unnameable_types)", 3, OpaqueKind::Lint),
+                // A lint list that does not parse is taken to name the lint (fail closed).
+                (r, "warn(unnameable_types)", 1, OpaqueKind::Lint),
             ]
         );
         assert_eq!(

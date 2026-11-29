@@ -412,12 +412,18 @@ fn derive_paths(meta: &syn::Meta) -> Vec<syn::Path> {
     }
 }
 
-/// True for `allow(.., unnameable_types, ..)` (any lint level attribute).
+/// True for `allow(.., unnameable_types, ..)` (any lint level attribute). Entries such as
+/// `reason = ".."` are not lints; a list that does not parse is taken to name the lint (fail
+/// closed).
 fn names_unnameable_types(meta: &syn::Meta) -> bool {
     match meta {
         syn::Meta::List(list) => list
-            .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
-            .is_ok_and(|lints| lints.iter().any(|l| l.is_ident("unnameable_types"))),
+            .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+            .map_or(true, |entries| {
+                entries.iter().any(
+                    |entry| matches!(entry, syn::Meta::Path(path) if path.is_ident("unnameable_types")),
+                )
+            }),
         _ => false,
     }
 }
