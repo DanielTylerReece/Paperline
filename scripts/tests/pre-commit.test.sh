@@ -43,7 +43,7 @@ check() { # <expect: pass|refuse> <description> [message regex the output must m
   local ok=1
   if [[ "$want" == pass ]]; then [[ "$last_rc" == 0 ]] || ok=0; else [[ "$last_rc" != 0 ]] || ok=0; fi
   if [[ -n "$re" ]] && ! grep -Eq -- "$re" <<<"$last_out"; then ok=0; fi
-  if [[ "$ok" == 1 ]]; then echo "ok   $what"; else echo "FAIL $what (rc=$last_rc)"; sed 's/^/     | /' <<<"$last_out" | head -15; failures=$((failures + 1)); fi
+  if [[ "$ok" == 1 ]]; then echo "ok   $what"; else echo "FAIL $what (rc=$last_rc)"; awk '{ print "     | " $0 }' <<<"$last_out" | head -15; failures=$((failures + 1)); fi
 }
 
 hdr='# SPDX-License-Identifier: AGPL-3.0-or-later'
@@ -60,7 +60,7 @@ r=$(new_repo secret)
 { printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
 git -C "$r" add s.sh
 try_commit "$r"
-check refuse "staged fake secret is refused" 'gitleaks found a secret in the staged changes; commit refused'
+check refuse "staged fake secret is refused" 'gitleaks found a secret in the staged files; commit refused'
 
 # 3. A non-noreply author is refused.
 r=$(new_repo ident)
@@ -199,6 +199,63 @@ git -C "$r" add u.sh
 last_rc=0
 last_out=$(cd "$r" && git commit -q -m test --author='Probe <probe@example.com>' 2>&1) || last_rc=$?
 check refuse "commit --author with a personal email is refused" 'is not a GitHub noreply address'
+
+# 11. The environment never replaces the policy: a no-rules GITLEAKS_CONFIG or GITLEAKS_CONFIG_TOML changes nothing.
+printf 'title = "no rules"\n' >"$work/no-rules.toml"
+for var in GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML; do
+  r=$(new_repo "env-$var")
+  { printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+  git -C "$r" add s.sh
+  if [[ "$var" == GITLEAKS_CONFIG ]]; then value=$work/no-rules.toml; else value=$(cat "$work/no-rules.toml"); fi
+  last_rc=0
+  last_out=$(cd "$r" && env "$var=$value" git commit -q -m test 2>&1) || last_rc=$?
+  check refuse "staged secret is refused with a no-rules $var in the environment" 'gitleaks found a secret'
+done
+
+# 12. Git settings that change how a diff looks cannot hide a staged secret: the hook scans the exported files.
+color_always() { git config color.ui always; }
+no_diff_attribute() { printf '*.sh -diff\n' >"$work/no-diff.attributes" && git config core.attributesFile "$work/no-diff.attributes"; }
+textconv_driver() { printf '*.sh diff=hide\n' >"$work/textconv.attributes" && git config core.attributesFile "$work/textconv.attributes" && git config diff.hide.textconv true; }
+no_prefix() { git config diff.noprefix true; }
+mnemonic_prefix() { git config diff.mnemonicPrefix true; }
+external_diff() { git config diff.external true; }
+for setting in color_always no_diff_attribute textconv_driver no_prefix mnemonic_prefix external_diff; do
+  r=$(new_repo "setting-$setting")
+  (cd "$r" && "$setting")
+  { printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+  git -C "$r" add s.sh
+  try_commit "$r"
+  check refuse "staged secret is refused under $setting" 'gitleaks found a secret'
+  r=$(new_repo "setting-clean-$setting")
+  (cd "$r" && "$setting")
+  printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/a.sh"
+  git -C "$r" add a.sh
+  try_commit "$r"
+  check pass "clean commit passes under $setting"
+done
+
+# 13. Only .gitleaks.toml allow-lists: an inline gitleaks:allow comment and a .gitleaks.json are both ignored.
+r=$(new_repo inline-allow)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s # gitleaks:allow\n' "$(fake_secret)"; } > "$r/s.sh"
+git -C "$r" add s.sh
+try_commit "$r"
+check refuse "staged secret marked gitleaks:allow is still refused" 'gitleaks found a secret'
+r=$(new_repo json-config)
+printf 'title = "no rules"\n' > "$r/.gitleaks.json" # TOML text: gitleaks parses its config as TOML whatever the extension
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+git -C "$r" add s.sh .gitleaks.json
+try_commit "$r"
+check refuse "staged secret is refused although a no-rules .gitleaks.json is staged too" 'gitleaks found a secret'
+
+# 14. The whole staged tree is scanned, so a secret committed earlier (forced past the hook) blocks the next commit.
+r=$(new_repo old-secret)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+git -C "$r" add s.sh
+git -C "$r" commit -q --no-verify -m "forced secret" # throwaway repository only (N1)
+printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/b.sh"
+git -C "$r" add b.sh
+try_commit "$r"
+check refuse "a clean commit on top of an already committed secret is refused" 'gitleaks found a secret'
 
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }

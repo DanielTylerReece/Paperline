@@ -9,26 +9,43 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   echo "pre-commit: gitleaks is not installed, so this commit is refused (install: sudo pacman -S gitleaks)" >&2
   exit 1
 fi
-if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose; then
-  echo "pre-commit: gitleaks found a secret in the staged changes; commit refused" >&2
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Every check reads the STAGED content (what will be committed), not the working tree: export the WHOLE index to a temp
+# tree, so sibling modules, includes and formatter configs (root and nested) all come from the index too.
+tree=$tmp/tree
+mkdir "$tree"
+git checkout-index -a -f --ignore-skip-worktree-bits --prefix="$tree/" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
+
+# Secrets. gitleaks scans the exported files themselves, not a git diff, so no git setting (color.ui, -diff or binary
+# attributes, textconv drivers) changes what it sees, and every staged file is covered, changed or not. The policy is the
+# staged .gitleaks.toml and .gitleaksignore, never the environment (GITLEAKS_CONFIG*) or an inline gitleaks:allow comment.
+unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+config=()
+if [[ -f "$tree/.gitleaks.toml" ]]; then
+  config=(--config .gitleaks.toml) # by exact name: gitleaks would otherwise take a .gitleaks.json (or .yaml) first
+fi
+code=0
+(cd "$tree" && gitleaks dir "${config[@]}" --redact --no-banner --no-color --verbose --ignore-gitleaks-allow --exit-code 3 . >"$tmp/gitleaks.log" 2>&1) || code=$?
+cat "$tmp/gitleaks.log" >&2
+if ((code == 3)); then
+  echo "pre-commit: gitleaks found a secret in the staged files; commit refused" >&2
+  exit 1
+fi
+if ((code != 0)) || grep -qE '^[^ ]+ (ERR|FTL) ' "$tmp/gitleaks.log"; then
+  echo "pre-commit: gitleaks failed (exit $code); commit refused" >&2
   exit 1
 fi
 
 scripts/check-identity.sh --pending
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-
-# NUL-delimited so non-ASCII or oddly named paths are never quoted or split.
-git diff --cached --name-only -z --diff-filter=ACMR >"$tmp/list" || { echo "pre-commit: cannot list staged files; commit refused" >&2; exit 1; }
+# NUL-delimited so non-ASCII or oddly named paths are never quoted or split. Checks below run on staged files only.
+git diff --cached --name-only -z --no-color --diff-filter=ACMR >"$tmp/list" || { echo "pre-commit: cannot list staged files; commit refused" >&2; exit 1; }
 mapfile -d '' -t staged <"$tmp/list"
 ((${#staged[@]} > 0)) || exit 0
 
-# Check the STAGED content (what will be committed), not the working tree: export the WHOLE index to a temp tree, so
-# sibling modules, includes and formatter configs (root and nested) all come from the index. Checks run on staged files only.
-tree=$tmp/tree
-mkdir "$tree"
-git checkout-index -a -f --prefix="$tree/" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
 scripts_dir=$PWD/scripts
 cd "$tree"
 
