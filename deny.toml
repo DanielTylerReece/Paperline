@@ -31,6 +31,8 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.93
+# Spec §5.2: every dependency passes the allow-list, dev-only crates (divan, gungraun, tempfile) included.
+include-dev = true
 # The list is policy, not an inventory: licences nobody uses yet are fine.
 unused-allowed-license = "allow"
 
