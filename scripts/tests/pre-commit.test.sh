@@ -257,6 +257,51 @@ git -C "$r" add b.sh
 try_commit "$r"
 check refuse "a clean commit on top of an already committed secret is refused" 'gitleaks found a secret'
 
+# 15. The scan sees the staged bytes, not what an export makes of them: a symlink's target text and files that an
+#     attribute re-encodes on checkout (from the staged .gitattributes or from .git/info/attributes) are scanned as staged.
+r=$(new_repo symlink)
+ln -s "key=$(fake_secret)" "$r/link"
+git -C "$r" add link
+try_commit "$r"
+check refuse "staged symlink whose target text is a secret is refused" 'gitleaks found a secret'
+r=$(new_repo utf16-staged)
+printf '*.txt working-tree-encoding=UTF-16LE\n' > "$r/.gitattributes"
+printf 'key=%s\n' "$(fake_secret)" | iconv -f UTF-8 -t UTF-16LE > "$r/s.txt"
+git -C "$r" add .gitattributes s.txt
+try_commit "$r"
+check refuse "staged secret is refused under working-tree-encoding=UTF-16LE from .gitattributes" 'gitleaks found a secret'
+r=$(new_repo utf16-info)
+printf '*.txt working-tree-encoding=UTF-16LE\n' > "$r/.git/info/attributes"
+printf 'key=%s\n' "$(fake_secret)" | iconv -f UTF-8 -t UTF-16LE > "$r/s.txt"
+git -C "$r" add s.txt
+try_commit "$r"
+check refuse "staged secret is refused under working-tree-encoding=UTF-16LE from .git/info/attributes" 'gitleaks found a secret'
+
+# 16. Only .gitleaks.toml allow-lists: a staged .gitleaksignore is refused, even one that would hide the staged secret.
+r=$(new_repo gitleaksignore)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+printf 's.sh:aws-access-token:3\n' > "$r/.gitleaksignore" # the dir-mode fingerprint of that secret
+git -C "$r" add s.sh .gitleaksignore
+try_commit "$r"
+check refuse "a staged .gitleaksignore is refused" '\.gitleaksignore is staged'
+
+# 17. The secret scan needs git 2.40 (--attr-source); an older git refuses instead of scanning less. The hook runs
+#     directly here: under `git commit` git puts its own exec-path, which holds the real git, first on PATH.
+r=$(new_repo old-git)
+printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" > "$r/a.sh"
+git -C "$r" add a.sh
+mkdir -p "$work/old-git"
+real_git=$(command -v git)
+cat > "$work/old-git/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == version || "\${1:-}" == --version ]]; then echo "git version 2.39.5"; exit 0; fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$work/old-git/git"
+last_rc=0
+last_out=$(cd "$r" && PATH="$work/old-git:$PATH" .githooks/pre-commit 2>&1) || last_rc=$?
+check refuse "git older than 2.40 refuses the commit" 'needs git 2\.40'
+
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
 echo "all pre-commit hook tests passed"

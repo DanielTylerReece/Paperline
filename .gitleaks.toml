@@ -17,7 +17,8 @@
 #     /bin /etc /home /opt /tmp /usr /var paths, and anything containing a stopword (abcdefghijklmnopqrstuvwxyz, one UUID).
 # Removing it means dropping `useDefault` and carrying gitleaks' 222 default rules (MIT-licensed, 3,209 lines) here.
 # When M1 adds synthetic test vectors, their exact directory gets an [[allowlists]] paths entry here; nothing else is
-# ever allow-listed, and inline `gitleaks:allow` comments are ignored (`--ignore-gitleaks-allow`).
+# ever allow-listed: inline `gitleaks:allow` comments are ignored (`--ignore-gitleaks-allow`), and both guards refuse a
+# .gitleaksignore and point gitleaks at an empty ignore directory.
 title = "Paperline"
 
 [extend]
