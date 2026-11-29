@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Qt-like C++ style. CI check: clang-format --dry-run -Werror <files>
+BasedOnStyle: WebKit
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: None
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: true
+  AfterFunction: true
+  AfterStruct: true
+  AfterNamespace: false
+  SplitEmptyFunction: true
+BreakConstructorInitializers: BeforeComma
+Cpp11BracedListStyle: true
+SpaceBeforeCpp11BracedList: false
+FixNamespaceComments: true
+IncludeBlocks: Preserve
+InsertBraces: true
+Macros:
+  - QBENCHMARK=for (;;)
+NamespaceIndentation: None
+PointerAlignment: Right

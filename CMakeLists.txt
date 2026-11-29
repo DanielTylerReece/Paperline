@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+cmake_minimum_required(VERSION 3.28)
+project(Paperline VERSION 0.0.0 DESCRIPTION "Linux-native reMarkable client" LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Qml Quick QuickTest Test)
+qt_standard_project_setup(REQUIRES 6.12)
+# QML modules land in <build dir>/qml/<URI path>, which qmllint and the QML engine expect.
+set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml)
+
+include(FetchContent)
+# Corrosion pinned here; OVERRIDE_FIND_PACKAGE makes cxx-qt-cmake's find_package(Corrosion) use it.
+FetchContent_Declare(Corrosion
+  GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
+  GIT_TAG 1499b14e4906a2890f5cee1547c8848db261753d # v0.6.1
+  OVERRIDE_FIND_PACKAGE)
+FetchContent_Declare(CxxQt
+  GIT_REPOSITORY https://github.com/KDAB/cxx-qt-cmake.git
+  GIT_TAG 64e63f560737b3b7f85ef8267c5918e4b8176d5a # 0.10.0
+)
+FetchContent_MakeAvailable(Corrosion CxxQt)
+
+cxx_qt_import_crate(MANIFEST_PATH Cargo.toml CRATES pl_bridge LOCKED QT_MODULES Qt::Core Qt::Qml)
+cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
+
+add_subdirectory(app)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
