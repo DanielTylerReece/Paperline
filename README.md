@@ -33,7 +33,7 @@ Out-of-tree builds are optional, and useful when the checkout is synced between 
 | C++ under ASan and UBSan | see below |
 | Supply chain | `cargo deny --locked check advisories licenses bans sources` |
 | Full-history secret scan | `scripts/scan-history.sh` (needs gitleaks; fails on a shallow clone or an incomplete scan) |
-| Guard rails still work | `scripts/guardrail-selftest.sh` (14 checks in a throwaway clone; needs `user.name` and `user.email` in this clone's local git config, plus gitleaks, valgrind, gungraun-runner 0.20.1 and flock) |
+| Guard rails still work | `scripts/guardrail-selftest.sh` (14 checks in a throwaway clone, also run by CI `guardrails`; needs `user.name` and `user.email` in this clone's local git config, plus gitleaks, valgrind, gungraun-runner 0.20.1 and flock) |
 
 The sanitizer build instruments the app, the tests and the bridge C++ that cargo compiles; the Rust code is not instrumented. These are the options CI uses:
 

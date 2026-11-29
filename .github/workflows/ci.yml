@@ -190,6 +190,49 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask bench-coverage
 
+  guardrails:
+    # The M0 exit criteria (spec §18.2) proven in a throwaway clone: every guard (pre-commit hook, history scan, bench
+    # gate, bench coverage, identity check) passes good input and fails bad input, including a +5 % instruction
+    # regression. The self-test commits only empty or refused changes, so it needs no formatter.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the self-test runs scripts/scan-history.sh, which refuses a shallow clone
+          # As in the secrets job: the self-test's identity check reads this commit's history, so take the pull
+          # request's own head rather than GitHub's merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: valgrind, and GNU awk as awk
+        # scripts/bench-gate.sh, which the self-test runs, needs GNU awk: see the bench-gate job.
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind gawk
+          mkdir -p "$RUNNER_TEMP/gawk-bin"
+          ln -sf /usr/bin/gawk "$RUNNER_TEMP/gawk-bin/awk"
+          echo "$RUNNER_TEMP/gawk-bin" >> "$GITHUB_PATH"
+      - name: gitleaks 8.30.1 (checksum-verified release binary)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      # This also caches target/guardrail-selftest, where the self-test builds its clone (and, under it, the bench
+      # gate's base revision): see the bench-gate job for why a nested target dir is safe to cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install --locked gungraun-runner --version 0.20.1
+      - name: Local git identity
+        # The self-test copies this checkout's --local user.name and user.email into its clone and stops without them.
+        run: |
+          git config user.name ci
+          git config user.email 0+ci@users.noreply.github.com
+      - name: Guardrail self-test
+        run: |
+          [[ "$(awk --version 2>&1)" == "GNU Awk "* ]] || { echo "guardrails: awk on PATH is not GNU awk" >&2; exit 1; }
+          scripts/guardrail-selftest.sh
+
   secrets:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04

@@ -57,4 +57,4 @@ cmake --build build && ctest --test-dir build --output-on-failure
 cargo xtask bench-coverage && scripts/bench-gate.sh main
 ```
 
-After changing the hook or a script in `scripts/`, also run `scripts/guardrail-selftest.sh`.
+After changing the hook or a script in `scripts/`, also run `scripts/guardrail-selftest.sh` (CI runs it as the `guardrails` job).
