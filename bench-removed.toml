@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Benchmark cases removed on purpose (spec §16.3 `bench-gate`). scripts/bench-gate.sh fails when a case that ran at
+# the base commit no longer runs, because it can no longer be compared; a renamed case counts as removed. To remove
+# a case deliberately, add an entry in the same change, with `id` exactly as the gate's error prints it, and a
+# reason the reviewer can check:
+#
+# [[removed]]
+# package = "pl-render"
+# id = "gungraun::benches::test_mesh case"
+# reason = "why the measurement is no longer needed, or which case measures it now"
+#
+# An entry whose case still runs fails the gate, so delete the entry if the case comes back. An entry whose case
+# ran at neither revision is reported as deletable. Values are plain "..." strings without escapes; the gate reads
+# only package, id and reason, with bash and awk (xtask does not read this file).

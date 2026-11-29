@@ -5,12 +5,14 @@
 #   secrets:  the pre-commit hook accepts a clean commit and refuses one that adds a fake key; scripts/scan-history.sh
 #             passes the clean history and finds the key once it is forced past the hook;
 #   bench:    scripts/bench-gate.sh passes the unchanged tree, exits 3 on a deliberate regression of >= +5 %
-#             instructions, exits 1 when a case that ran at the base is renamed (so never compared) and passes a new
-#             case as new; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark;
+#             instructions, exits 1 when a case that ran at the base is renamed (so never compared), passes a case
+#             removed and listed in bench-removed.toml, and passes a new case as new; `cargo xtask bench-coverage`
+#             passes the tree and fails a pub fn without a benchmark. scripts/tests/bench-gate.test.sh covers the
+#             gate's parsing (the removal list, new metrics and tools) with synthetic output;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
 # The secret checks run with a no-rules GITLEAKS_CONFIG exported, so the guards are also shown to ignore the environment.
-# Prints one PASS or FAIL line per check, 14 in all, then `guardrail self-test: <p> passed, <f> failed`.
+# Prints one PASS or FAIL line per check, 15 in all, then `guardrail self-test: <p> passed, <f> failed`.
 # Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
 # 2 = a setup step failed (nothing was proven).
 set -Eeuo pipefail
@@ -161,6 +163,17 @@ if [[ -f "$cases" ]] &&
   verdict "bench-gate fails a renamed case that hides a regression" 1 "gungraun::benches::stroke_polyline case ran at"
 else
   fail "bench-gate fails a renamed case that hides a regression (cannot rename the case in $cases)"
+fi
+reset_to_start
+# The same kind of change made on purpose: a case deleted and listed in bench-removed.toml passes, and says why.
+if [[ -f "$cases" ]] && sed -i '/^            test_mesh => /,/^            }$/d' "$cases" &&
+  ! grep -q 'test_mesh' "$cases" &&
+  printf '\n[[removed]]\npackage = "pl-render"\nid = "gungraun::benches::test_mesh case"\nreason = "guardrail self-test probe"\n' >>bench-removed.toml; then
+  run scripts/bench-gate.sh HEAD
+  verdict "bench-gate passes a removal listed in bench-removed.toml" 0 \
+    "test_mesh case ran at $(git rev-parse --short HEAD) and was removed on purpose (bench-removed.toml: guardrail self-test probe)"
+else
+  fail "bench-gate passes a removal listed in bench-removed.toml (cannot delete the test_mesh case or list it)"
 fi
 reset_to_start
 if [[ -f "$cases" ]] &&

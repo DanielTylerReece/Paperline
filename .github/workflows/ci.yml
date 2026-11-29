@@ -211,6 +211,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gawk-bin"
           ln -sf /usr/bin/gawk "$RUNNER_TEMP/gawk-bin/awk"
           echo "$RUNNER_TEMP/gawk-bin" >> "$GITHUB_PATH"
+      - name: bench-gate parsing tests (synthetic gungraun output and bench-removed.toml; bash and awk only)
+        run: |
+          [[ "$(awk --version 2>&1)" == "GNU Awk "* ]] || { echo "guardrails: awk on PATH is not GNU awk" >&2; exit 1; }
+          scripts/tests/bench-gate.test.sh
       - name: gitleaks 8.30.1 (checksum-verified release binary)
         run: |
           curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz

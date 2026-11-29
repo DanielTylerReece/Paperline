@@ -28,12 +28,12 @@ Out-of-tree builds are optional, and useful when the checkout is synced between 
 | Rust tests | `cargo test --workspace` |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Wall time and allocations | `cargo bench -p pl-render --bench divan` |
-| Instruction and heap regression gate | `scripts/bench-gate.sh main` (any base revision; exit 3 = regression, exit 1 = error, including a benchmark of the base revision that was not compared, such as a renamed or removed case; needs valgrind and gungraun-runner 0.20.1) |
+| Instruction and heap regression gate | `scripts/bench-gate.sh main` (any base revision; exit 3 = regression, exit 1 = error, including a benchmark of the base revision that was not compared, such as a renamed case, or a removed one not listed in `bench-removed.toml`; needs valgrind and gungraun-runner 0.20.1) |
 | Every public function benchmarked | `cargo xtask bench-coverage` |
 | C++ under ASan and UBSan | see below |
 | Supply chain | `cargo deny --locked check advisories licenses bans sources` |
 | Full-history secret scan | `scripts/scan-history.sh` (needs gitleaks; fails on a shallow clone or an incomplete scan) |
-| Guard rails still work | `scripts/guardrail-selftest.sh` (14 checks in a throwaway clone, also run by CI `guardrails`; needs `user.name` and `user.email` in this clone's local git config, plus gitleaks, valgrind, gungraun-runner 0.20.1 and flock) |
+| Guard rails still work | `scripts/guardrail-selftest.sh` (15 checks in a throwaway clone, also run by CI `guardrails`; needs `user.name` and `user.email` in this clone's local git config, plus gitleaks, valgrind, gungraun-runner 0.20.1 and flock) |
 
 The sanitizer build instruments the app, the tests and the bridge C++ that cargo compiles; the Rust code is not instrumented. These are the options CI uses:
 

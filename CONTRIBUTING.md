@@ -11,7 +11,7 @@ Paperline is licensed under AGPL-3.0-or-later, and contributions are accepted un
 | Test fixtures are synthetic: generated, or hand-built from the spec. Never a real notebook, library export, transcription or screenshot of a real library | review |
 | Tests first for core logic (spec §15.3); the pull request names the test that failed first | review |
 | Every public function and method a library crate exposes has a case in that crate's `benches/cases.rs`, or an exemption with a reason in `bench-exempt.toml` | `cargo xtask bench-coverage` (CI `bench-coverage`) |
-| No benchmark regresses by more than 2 % in instructions, heap bytes or heap blocks against the base commit, and every benchmark of the base commit is compared: a renamed or removed case fails, so keep a case's id to keep comparing it | `scripts/bench-gate.sh` (CI `bench-gate`) |
+| No benchmark regresses by more than 2 % in instructions, heap bytes or heap blocks against the base commit, and every benchmark of the base commit is compared: a renamed or removed case fails unless `bench-removed.toml` lists it with a reason | `scripts/bench-gate.sh` (CI `bench-gate`) |
 | The C++ tests pass under AddressSanitizer and UndefinedBehaviorSanitizer | CI `sanitizers` |
 | Dependencies pass `deny.toml`: advisories, licences, bans and sources | `cargo deny` (CI `deny`, also daily) |
 | Every source file starts with `SPDX-License-Identifier: AGPL-3.0-or-later` within its first 3 lines | `scripts/check-spdx.sh` (hook, CI `fmt`) |
@@ -42,6 +42,8 @@ stroke_polyline => pl_render::mesh::stroke_polyline {
 ```
 
 `setup` builds the input outside the measurement; `run` is measured. Every case runs under divan (`benches/divan.rs`: wall time and allocations) and gungraun (`benches/gungraun.rs`: instructions and heap, compared by the regression gate).
+
+The regression gate identifies a benchmark by the id it prints, `gungraun::benches::<case> case`, and compares its Callgrind `Instructions:` line with the base commit's. Every case that ran at the base commit must still run. Renaming or deleting a case fails the gate, because it can no longer be compared, so keep the case id (the name before `=>`) when you rename what it calls. To remove a case on purpose, add a `[[removed]]` entry to `bench-removed.toml` in the same change, with the package, the id exactly as the gate prints it and a reason for the reviewer; an entry whose case still runs fails the gate, so delete the entry if the case comes back. A new case, and a new metric or tool on an existing case, has nothing to compare against at the base commit: the gate records it and never fails on it.
 
 The path after `=>` names the function by its defining path (`crate::module::function` or `crate::module::Type::method`) or by a public re-export, and the `run` body must call that same function by path, or the gate fails. A generic function needs at least one case, written with a turbofish (`crate::module::function::<u8>`); add one per instantiation Paperline uses. Methods of the crate's own traits count too, the default body and each implementation separately: a case named by the trait path (`crate::module::Trait::method`) covers one of them, and a case named by a crate type (`crate::module::Type::method`) covers that type's implementation.
 
