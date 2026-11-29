@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# gitleaks configuration (spec §12.4): the built-in rules, nothing disabled and nothing allow-listed.
+# When M1 adds synthetic test vectors, their exact directory gets an [[allowlists]] paths entry here;
+# nothing else is ever allow-listed.
+title = "Paperline"
+
+[extend]
+useDefault = true

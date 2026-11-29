@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Tests for scripts/check-spdx.sh. Run: scripts/tests/check-spdx.test.sh
+set -euo pipefail
+script="$(cd "$(dirname "$0")/.." && pwd)/check-spdx.sh"
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+failures=0
+
+expect() { # <expected exit> <description> <files...>
+  local want=$1 what=$2; shift 2
+  local got=0
+  "$script" "$@" >/dev/null 2>&1 || got=$?
+  if [[ "$got" == "$want" ]]; then echo "ok   $what"; else echo "FAIL $what (exit $got, want $want)"; failures=$((failures + 1)); fi
+}
+
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\nfn main() {}\n' > good.rs
+printf '#!/bin/sh\n# SPDX-License-Identifier: AGPL-3.0-or-later\n' > good.sh
+printf 'fn main() {}\n' > bad.rs
+printf 'line1\nline2\nline3\n// SPDX-License-Identifier: AGPL-3.0-or-later\n' > late.cpp
+printf '// SPDX-License-Identifier: MIT\n' > wrong.h
+printf '# notes\n' > notes.md
+
+expect 0 "header on line 1 passes" good.rs
+expect 0 "header after a shebang passes" good.sh
+expect 1 "missing header fails" bad.rs
+expect 1 "header after line 3 fails" late.cpp
+expect 1 "other licence fails" wrong.h
+expect 0 "non-source files are skipped" notes.md
+expect 1 "any failing file fails the run" good.rs bad.rs
+
+[[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
+echo "all spdx tests passed"

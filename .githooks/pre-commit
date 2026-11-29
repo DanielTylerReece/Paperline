@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Versioned pre-commit hook (spec §16.3). Enable once per clone with scripts/install-hooks.sh.
+# Order: secrets first (fail closed), then identity, then licence headers and formatting.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so this commit is refused (install: sudo pacman -S gitleaks)" >&2
+  exit 1
+fi
+if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose; then
+  echo "pre-commit: gitleaks found a secret in the staged changes; commit refused" >&2
+  exit 1
+fi
+
+scripts/check-identity.sh --pending
+
+mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR)
+((${#staged[@]} > 0)) || exit 0
+
+scripts/check-spdx.sh "${staged[@]}"
+scripts/check-qmlformat.sh "${staged[@]}"
+
+rust=()
+cpp=()
+for file in "${staged[@]}"; do
+  case "$file" in
+    *.rs) rust+=("$file") ;;
+    *.cpp | *.h) cpp+=("$file") ;;
+  esac
+done
+if ((${#rust[@]} > 0)); then
+  rustfmt --check --edition 2024 "${rust[@]}"
+fi
+if ((${#cpp[@]} > 0)); then
+  clang-format --dry-run -Werror "${cpp[@]}"
+fi
