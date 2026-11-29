@@ -30,6 +30,7 @@ env:
   CARGO_TERM_COLOR: always
   ARCH_ARCHIVE_DATE: "2026/11/27"
   CTEST_NO_TESTS_ACTION: error # a ctest call that selects no tests fails instead of passing
+  LANG: C.UTF-8 # containers start with LANG unset; Qt would warn about the C locale at startup
 
 jobs:
   fmt:

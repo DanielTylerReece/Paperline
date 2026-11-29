@@ -21,8 +21,8 @@ fake_key() { # a random GitHub-token-shaped string; the default gitleaks rule gi
 finding_in() { # <scan output>: it holds a gitleaks --verbose finding of rule github-pat in key.txt
   sed 's/\x1b\[[0-9;]*m//g' "$1" | awk '
     /^Finding:/ { if (rule && file) found = 1; rule = 0; file = 0 }
-    /^RuleID:[[:space:]]+github-pat$/ { rule = 1 }
-    /^File:[[:space:]]+key\.txt$/ { file = 1 }
+    /^RuleID:[ \t]+github-pat$/ { rule = 1 }
+    /^File:[ \t]+key\.txt$/ { file = 1 }
     END { exit !(found || (rule && file)) }'
 }
 
