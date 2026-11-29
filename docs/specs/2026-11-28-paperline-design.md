@@ -2033,7 +2033,26 @@ L / I = likelihood / impact (H, M, L).
 13. List geometry (indent per level, marker glyph and position, numbering format); the 1152 px text-width mode; Paper Pro text width and font sizes; tablet fallback fonts for non-Latin text.
 14. PDF coordinate scale on Paper Pro: 226/72 or 229/72.
 
-**Product and UI:**
+**Product and UI** (resolved 2026-11-28 — every item below takes the recommended answer; this list overrides any conflicting text elsewhere in this spec):
+
+| # | Decision |
+|---|---|
+| 15 | Inspector Text = paragraph-style picker (Title, Heading, Subheading, Body, bulleted/numbered list, checkbox) + Bold/Italic. No free font, size or alignment controls |
+| 16 | Opacity (O) editable only for Highlighter and Shader |
+| 17 | Layer lock is view-local, never synced |
+| 18 | If V13 fails, Group becomes a session-only selection grouping |
+| 19 | No typed text on PDF pages in v1 (follows the tablet) |
+| 20 | Templates: Paperline draws its own open look-alikes; it never fetches the tablet's template images |
+| 21 | No MyScript provider |
+| 22 | Discovery step 1 (server-reported address) dropped; LAN scan only |
+| 25 | English in v1; translation infrastructure in place |
+| 26 | Flatpak uses the Secret portal |
+| 28 | Optional CI job may fetch the MIT rmscene/rmc test corpora; never committed |
+| 30 | Focus state shortcut: Ctrl+Alt+\\ |
+| 34 | AUR: first release published manually by the maintainer; automation later if wanted |
+| 35 | All §14 budgets, SSIM thresholds and other "proposed" values approved as written |
+
+Original questions, kept for traceability:
 
 15. Inspector Text section: the format stores paragraph styles and inline bold/italic only. Accept the style select with a read-only font/size caption, and centre/right alignment disabled? Or drop alignment?
 16. Opacity (O) editable only for Highlighter and Shader (ARGB alpha). Acceptable?
