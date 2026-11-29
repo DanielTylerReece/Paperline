@@ -15,7 +15,7 @@
 #include <cstring>
 
 namespace {
-// Equals Theme.ink (light) in app/qml/Theme.qml. Paper is always white, so the ink does not
+// Equals Theme.ink (light) in app/qml/Style/Theme.qml. Paper is always white, so the ink does not
 // follow dark mode.
 const QColor kPaperInk(0x1D, 0x1C, 0x1A);
 } // namespace

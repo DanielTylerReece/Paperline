@@ -48,6 +48,40 @@ if(PAPERLINE_SANITIZE)
   corrosion_set_env_vars(pl_bridge "CXXFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=-Wall -Wextra ${PAPERLINE_SANITIZE_CXXFLAGS}")
 endif()
 cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
+# The QML import root of the cxx-qt modules (Paperline.Bridge), from the export directory cxx_qt_import_crate chose.
+get_target_property(PAPERLINE_CXXQT_EXPORT_DIR pl_bridge CXX_QT_EXPORT_DIR)
+if(NOT PAPERLINE_CXXQT_EXPORT_DIR)
+  message(FATAL_ERROR "pl_bridge has no CXX_QT_EXPORT_DIR property; cxx_qt_import_crate sets it")
+endif()
+cmake_path(APPEND PAPERLINE_CXXQT_EXPORT_DIR qml_modules OUTPUT_VARIABLE PAPERLINE_CXXQT_QML_IMPORT_DIR)
+
+# One version: the Cargo workspace's. AppInfo.version is pl_bridge's CARGO_PKG_VERSION (version.workspace = true), so
+# project(VERSION) must equal it; the app and tst_qml receive it as PAPERLINE_VERSION. Editing either manifest re-runs
+# this check on the next build.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/crates/pl_bridge/Cargo.toml)
+execute_process(
+  COMMAND "${Rust_CARGO_CACHED}" metadata --format-version 1 --no-deps --locked --offline
+          --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+  OUTPUT_VARIABLE PAPERLINE_CARGO_METADATA
+  ERROR_VARIABLE PAPERLINE_CARGO_METADATA_ERROR
+  RESULT_VARIABLE PAPERLINE_CARGO_METADATA_RESULT)
+if(NOT PAPERLINE_CARGO_METADATA_RESULT EQUAL 0)
+  message(FATAL_ERROR "cargo metadata failed (${PAPERLINE_CARGO_METADATA_RESULT}): ${PAPERLINE_CARGO_METADATA_ERROR}")
+endif()
+set(PAPERLINE_VERSION "")
+string(JSON PAPERLINE_CARGO_PACKAGE_COUNT LENGTH "${PAPERLINE_CARGO_METADATA}" packages)
+math(EXPR PAPERLINE_CARGO_LAST_PACKAGE "${PAPERLINE_CARGO_PACKAGE_COUNT} - 1")
+foreach(index RANGE ${PAPERLINE_CARGO_LAST_PACKAGE})
+  string(JSON package_name GET "${PAPERLINE_CARGO_METADATA}" packages ${index} name)
+  if(package_name STREQUAL "pl_bridge")
+    string(JSON PAPERLINE_VERSION GET "${PAPERLINE_CARGO_METADATA}" packages ${index} version)
+  endif()
+endforeach()
+if(NOT PAPERLINE_VERSION STREQUAL PROJECT_VERSION)
+  message(FATAL_ERROR "project(VERSION ${PROJECT_VERSION}) differs from the Cargo workspace version "
+    "'${PAPERLINE_VERSION}' ([workspace.package] in Cargo.toml); keep the two equal")
+endif()
 
 add_subdirectory(app)
 

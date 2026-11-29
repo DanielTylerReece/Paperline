@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import QtQuick
 import QtTest
-import Paperline
+import Paperline.Style
 import Paperline.Bridge
 
 TestCase {
@@ -19,10 +19,13 @@ TestCase {
         verify(window !== null);
     }
 
+    // Runs after a failed init() too, when there is no window: Theme must be restored either way.
     function cleanup() {
-        window.destroy();
-        window = null;
         Theme.dark = Qt.binding(() => Application.styleHints.colorScheme === Qt.ColorScheme.Dark);
+        if (window !== null) {
+            window.destroy();
+            window = null;
+        }
     }
 
     function test_title_and_minimum_size() {
@@ -32,9 +35,27 @@ TestCase {
     }
 
     function test_version_comes_from_rust() {
-        compare(AppInfo.version, "0.0.0");
+        // Qt.application.version is the Cargo workspace version, set by tests/qml/tst_qml.cpp.
+        verify(Qt.application.version !== "", "tst_qml sets Qt.application.version");
+        compare(AppInfo.version, Qt.application.version);
         const label = findChild(window.contentItem, "versionLabel");
-        compare(label.text, "Paperline 0.0.0");
+        compare(label.text, "Paperline " + AppInfo.version);
+    }
+
+    function test_page_fits_the_desk() {
+        const desk = findChild(window.contentItem, "desk");
+        const page = findChild(window.contentItem, "page");
+        // The window is hidden, so it never resizes its content item: size that directly.
+        for (const size of [[1100, 800], [840, 2000], [2400, 800]]) {
+            window.contentItem.width = size[0];
+            window.contentItem.height = size[1];
+            const at = " at " + size[0] + "x" + size[1];
+            compare(desk.width, size[0] - 48, "desk fills the content item" + at);
+            verify(page.width <= desk.width - 48, "page width " + page.width + " fits" + at);
+            verify(page.height <= desk.height - 48, "page height " + page.height + " fits" + at);
+            verify(page.width === desk.width - 48 || page.height === desk.height - 48, "page fills one side" + at);
+            fuzzyCompare(page.width / page.height, 3 / 4, 1e-9);
+        }
     }
 
     function test_light_theme_colours() {

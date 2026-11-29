@@ -2,8 +2,9 @@
 //! Hands the hello-canvas test mesh to C++ without copying: C++ sees
 //! `rust::Slice<const float>` / `rust::Slice<const uint16_t>` views into Rust memory.
 
-#[cxx_qt::bridge(namespace = "paperline::bridge")]
+#[cxx_qt::bridge]
 mod ffi {
+    #[namespace = "paperline::bridge"]
     extern "Rust" {
         type CanvasMesh;
         fn canvas_test_mesh() -> Box<CanvasMesh>;
