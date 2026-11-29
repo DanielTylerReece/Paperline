@@ -11,7 +11,7 @@ Paperline is licensed under AGPL-3.0-or-later, and contributions are accepted un
 | Test fixtures are synthetic: generated, or hand-built from the spec. Never a real notebook, library export, transcription or screenshot of a real library | review |
 | Tests first for core logic (spec §15.3); the pull request names the test that failed first | review |
 | Every public function and method a library crate exposes has a case in that crate's `benches/cases.rs`, or an exemption with a reason in `bench-exempt.toml` | `cargo xtask bench-coverage` (CI `bench-coverage`) |
-| No benchmark regresses by more than 2 % in instructions, heap bytes or heap blocks against the base commit | `scripts/bench-gate.sh` (CI `bench-gate`) |
+| No benchmark regresses by more than 2 % in instructions, heap bytes or heap blocks against the base commit, and every benchmark of the base commit is compared: a renamed or removed case fails, so keep a case's id to keep comparing it | `scripts/bench-gate.sh` (CI `bench-gate`) |
 | The C++ tests pass under AddressSanitizer and UndefinedBehaviorSanitizer | CI `sanitizers` |
 | Dependencies pass `deny.toml`: advisories, licences, bans and sources | `cargo deny` (CI `deny`, also daily) |
 | Every source file starts with `SPDX-License-Identifier: AGPL-3.0-or-later` within its first 3 lines | `scripts/check-spdx.sh` (hook, CI `fmt`) |

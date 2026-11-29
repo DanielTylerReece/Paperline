@@ -4,12 +4,13 @@
 # Nothing here touches this repository's history. Every guard is shown to pass good input and to fail bad input:
 #   secrets:  the pre-commit hook accepts a clean commit and refuses one that adds a fake key; scripts/scan-history.sh
 #             passes the clean history and finds the key once it is forced past the hook;
-#   bench:    scripts/bench-gate.sh passes the unchanged tree and exits 3 on a deliberate regression of >= +5 %
-#             instructions; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark;
+#   bench:    scripts/bench-gate.sh passes the unchanged tree, exits 3 on a deliberate regression of >= +5 %
+#             instructions, exits 1 when a case that ran at the base is renamed (so never compared) and passes a new
+#             case as new; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
 # The secret checks run with a no-rules GITLEAKS_CONFIG exported, so the guards are also shown to ignore the environment.
-# Prints one PASS or FAIL line per check, 12 in all, then `guardrail self-test: <p> passed, <f> failed`.
+# Prints one PASS or FAIL line per check, 14 in all, then `guardrail self-test: <p> passed, <f> failed`.
 # Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
 # 2 = a setup step failed (nothing was proven).
 set -Eeuo pipefail
@@ -145,6 +146,30 @@ if [[ -f "$mesh" ]] &&
 else
   fail "bench-gate fails a deliberate instruction regression (cannot apply the regression patch to $mesh)"
   fail "the regression is >= +5 % instructions (no regression patch)"
+fi
+reset_to_start
+
+# Bench gate, benchmark identity. gungraun records a baseline for a case it has none for instead of comparing it, so a
+# renamed case would never be compared. Here the renamed case also measures 25 % more points, a regression that no
+# other case sees; the gate must fail on the rename (exit 1), not pass. A case new at HEAD passes as new (rule S1).
+cases=crates/pl-render/benches/cases.rs
+if [[ -f "$cases" ]] &&
+  sed -i -e 's|^            stroke_polyline => |            stroke_polyline_renamed => |' \
+    -e 's|^                setup: (0\.\.64)\.map(|                setup: (0..80).map(|' "$cases" &&
+  grep -q '^            stroke_polyline_renamed => ' "$cases" && grep -q '^                setup: (0\.\.80)\.map(' "$cases"; then
+  run scripts/bench-gate.sh HEAD
+  verdict "bench-gate fails a renamed case that hides a regression" 1 "gungraun::benches::stroke_polyline case ran at"
+else
+  fail "bench-gate fails a renamed case that hides a regression (cannot rename the case in $cases)"
+fi
+reset_to_start
+if [[ -f "$cases" ]] &&
+  sed -i 's#^            test_mesh => #            stroke_polyline_wide => pl_render::mesh::stroke_polyline {\n                setup: (0..64).map(|i| [i as f32 * 10.0, (i % 7) as f32]).collect::<Vec<[f32; 2]>>(),\n                run: |points: Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(\&points, 4.0),\n            }\n&#' "$cases" &&
+  grep -q '^            stroke_polyline_wide => ' "$cases"; then
+  run scripts/bench-gate.sh HEAD
+  verdict "bench-gate passes a new case as new, not compared" 0 "bench-gate: pl-render: gungraun::benches::stroke_polyline_wide case is new, not compared"
+else
+  fail "bench-gate passes a new case as new, not compared (cannot add a case to $cases)"
 fi
 reset_to_start
 
