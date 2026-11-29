@@ -16,6 +16,13 @@ target_link_libraries(tst_pagecanvas_bench PRIVATE Qt::Test paperline_ui paperli
 add_test(NAME tst_pagecanvas_bench COMMAND tst_pagecanvas_bench -iterations 1)
 set_tests_properties(tst_pagecanvas_bench PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}" LABELS bench)
 
+# The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails
+# when Main cannot be created or QML reports any warning; QT_FORCE_STDERR_LOGGING keeps those messages in the output.
+add_test(NAME app_smoke COMMAND paperline --smoke)
+set_tests_properties(app_smoke PROPERTIES
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1"
+  TIMEOUT 60)
+
 # QML lint with zero warnings allowed: the app module (same arguments as Qt's paperline_ui_qmllint
 # target) and the test files.
 add_test(NAME qmllint_module
