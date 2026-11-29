@@ -1,7 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# gitleaks configuration (spec §12.4): the built-in rules, nothing disabled and nothing allow-listed.
-# When M1 adds synthetic test vectors, their exact directory gets an [[allowlists]] paths entry here;
-# nothing else is ever allow-listed.
+# gitleaks configuration (spec §12.4): every built-in rule, none disabled. This file adds no allowlist of its own, but it
+# cannot drop the one gitleaks ships: with `useDefault`, gitleaks 8.30.1 always appends the default config's global
+# allowlist (config/config.go, `extend`: `c.Allowlists = append(c.Allowlists, extensionConfig.Allowlists...)`), and
+# no setting turns that off. Residual, in the hook and in scripts/scan-history.sh alike, whatever a file contains:
+#   - paths skipped: images (bmp gif jpg jpeg png svg tif tiff), fonts (eot otf ttf woff woff2), doc docx xls xlsx pdf
+#     bin socket vsidx v2 suo wsuo pdb exe gltf (and .Xdll: upstream writes `.dll`, so a plain .dll is still scanned),
+#     names ending in go.mod go.sum go.work go.work.sum, vendor/modules.txt, vendor/ under github.com golang.org/x
+#     google.golang.org gopkg.in istio.io k8s.io sigs.k8s.io, vendor/bundle vendor/ruby, node_modules, bower_components,
+#     deno.lock npm-shrinkwrap.json package-lock.json pnpm-lock.yaml yarn.lock Pipfile.lock poetry.lock, any .js or
+#     .js.map named angular*, bootstrap*, jquery*, plotly* or swagger-ui*, javascript.json, virtualenv and pythonX.Y lib
+#     dirs, *.dist-info, *.gem, gradlew gradle.lockfile mvnw MavenWrapperDownloader.java, verification-metadata.xml,
+#     Database.refactorlog, a file named .git, and any path containing gitleaks.toml;
+#   - secrets skipped: those starting with "true", containing "false" or ending in "null" (the upstream regex
+#     `(?i)^true|false|null$` is an ungrouped alternation), a single repeated letter (or only * or .), `$1`, `$VAR`,
+#     `${VAR}`, `%VAR%`, `@VAR@`, `{{ ... }}` and `${{ secrets.X }}` templates, printf verbs, `{0}`, /Users/... and
+#     /bin /etc /home /opt /tmp /usr /var paths, and anything containing a stopword (abcdefghijklmnopqrstuvwxyz, one UUID).
+# Removing it means dropping `useDefault` and carrying gitleaks' 222 default rules (MIT-licensed, 3,209 lines) here.
+# When M1 adds synthetic test vectors, their exact directory gets an [[allowlists]] paths entry here; nothing else is
+# ever allow-listed: inline `gitleaks:allow` comments are ignored (`--ignore-gitleaks-allow`), and both guards refuse a
+# .gitleaksignore and point gitleaks at an empty ignore directory.
 title = "Paperline"
 
 [extend]

@@ -3,32 +3,123 @@
 # Versioned pre-commit hook (spec §16.3). Enable once per clone with scripts/install-hooks.sh.
 # Order: secrets first (fail closed), then identity, then licence headers and formatting.
 set -euo pipefail
+# Read every object as stored: a replace ref (refs/replace/) must not show the checks another blob than the one the
+# commit records.
+export GIT_NO_REPLACE_OBJECTS=1
 cd "$(git rev-parse --show-toplevel)"
 
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "pre-commit: gitleaks is not installed, so this commit is refused (install: sudo pacman -S gitleaks)" >&2
   exit 1
 fi
-if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose; then
-  echo "pre-commit: gitleaks found a secret in the staged changes; commit refused" >&2
+# The secret scan's export needs `git --attr-source` (git 2.40); an older git refuses rather than scanning less.
+git_version=$(git version)
+if [[ ! "$git_version" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] || ((BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 40))); then
+  echo "pre-commit: the secret scan needs git 2.40 or later (--attr-source), found '$git_version'; commit refused" >&2
+  exit 2
+fi
+# Only .gitleaks.toml allow-lists: a staged .gitleaksignore (finding fingerprints to skip) is refused.
+if ! ignores=$(git ls-files -- ':(glob)**/.gitleaksignore'); then
+  echo "pre-commit: cannot list the index; commit refused" >&2
+  exit 2
+fi
+if [[ -n "$ignores" ]]; then
+  echo "pre-commit: a .gitleaksignore is staged; only .gitleaks.toml may allow-list (git rm --cached it); commit refused" >&2
+  exit 2
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Every check reads the STAGED content (what will be committed), not the working tree: export the WHOLE index to a temp
+# tree, so sibling modules, includes and formatter configs (root and nested) all come from the index too.
+tree=$tmp/tree
+mkdir "$tree"
+git checkout-index -a -f --ignore-skip-worktree-bits --prefix="$tree/" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
+
+# Secrets. gitleaks scans files, not a git diff, so no git setting (color.ui, -diff or binary attributes, textconv
+# drivers) changes what it sees, and every staged file is covered, changed or not. It scans its own export of the index,
+# which must hold exactly the staged bytes: symlinks are written as plain files holding their target text, and no
+# .gitattributes, user or system attribute file can run a filter or re-encode a file on the way out.
+scan=$tmp/scan
+mkdir "$scan"
+empty_tree=$(git hash-object -t tree /dev/null)
+if ! GIT_ATTR_NOSYSTEM=1 git -c core.symlinks=false -c core.attributesFile=/dev/null --attr-source="$empty_tree" \
+  checkout-index -a -f --ignore-skip-worktree-bits --prefix="$scan/"; then
+  echo "pre-commit: cannot export the staged content for the secret scan; commit refused" >&2
+  exit 1
+fi
+# $GIT_DIR/info/attributes cannot be switched off, so the export is checked against the index: a file that does not
+# hash to its staged blob is rewritten from the object store, and so is one that is missing, a symlink, or has a newline
+# or CR in its name (git hash-object --stdin-paths reads one path per line and strips a trailing CR).
+if ! git ls-files -s -z >"$tmp/index.entries"; then
+  echo "pre-commit: cannot list the index; commit refused" >&2
+  exit 1
+fi
+paths=()
+blobs=()
+while IFS= read -r -d '' entry; do
+  read -r mode blob _ <<<"${entry%%$'\t'*}"
+  if [[ "$mode" != 160000 ]]; then # a gitlink (submodule) has no file
+    paths+=("${entry#*$'\t'}")
+    blobs+=("$blob")
+  fi
+done <"$tmp/index.entries"
+rewrite=()
+checked=()
+for i in "${!paths[@]}"; do
+  if [[ "${paths[i]}" == *[$'\n\r']* || -L "$scan/${paths[i]}" || ! -f "$scan/${paths[i]}" ]]; then rewrite+=("$i"); else checked+=("$i"); fi
+done
+if ((${#checked[@]} > 0)); then
+  for i in "${checked[@]}"; do printf '%s\n' "$scan/${paths[i]}"; done >"$tmp/scan.paths"
+  if ! git hash-object --no-filters --stdin-paths <"$tmp/scan.paths" >"$tmp/scan.hashes"; then
+    echo "pre-commit: cannot hash the secret-scan export; commit refused" >&2
+    exit 1
+  fi
+  mapfile -t hashes <"$tmp/scan.hashes"
+  if ((${#hashes[@]} != ${#checked[@]})); then
+    echo "pre-commit: the secret-scan export check is incomplete; commit refused" >&2
+    exit 1
+  fi
+  for j in "${!checked[@]}"; do
+    if [[ "${hashes[j]}" != "${blobs[${checked[j]}]}" ]]; then rewrite+=("${checked[j]}"); fi
+  done
+fi
+for i in "${rewrite[@]}"; do
+  rm -rf "${scan:?}/${paths[i]}"
+  mkdir -p "$(dirname "$scan/${paths[i]}")"
+  if ! git cat-file blob "${blobs[i]}" >"$scan/${paths[i]}"; then
+    echo "pre-commit: cannot read the staged blob of ${paths[i]}; commit refused" >&2
+    exit 1
+  fi
+done
+# The policy is the staged .gitleaks.toml, never the environment (GITLEAKS_CONFIG*), an inline gitleaks:allow comment or a
+# .gitleaksignore: the ignore path is an empty directory, and none is staged (checked above).
+unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+config=()
+if [[ -f "$scan/.gitleaks.toml" ]]; then
+  config=(--config .gitleaks.toml) # by exact name: gitleaks would otherwise take a .gitleaks.json (or .yaml) first
+fi
+mkdir "$tmp/no-ignore"
+code=0
+(cd "$scan" && gitleaks dir "${config[@]}" --gitleaks-ignore-path "$tmp/no-ignore" --redact --no-banner --no-color --verbose --ignore-gitleaks-allow --exit-code 3 . >"$tmp/gitleaks.log" 2>&1) || code=$?
+cat "$tmp/gitleaks.log" >&2
+if ((code == 3)); then
+  echo "pre-commit: gitleaks found a secret in the staged files; commit refused" >&2
+  exit 1
+fi
+if ((code != 0)) || grep -qE '^[^ ]+ (ERR|FTL) ' "$tmp/gitleaks.log"; then
+  echo "pre-commit: gitleaks failed (exit $code); commit refused" >&2
   exit 1
 fi
 
 scripts/check-identity.sh --pending
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-
-# NUL-delimited so non-ASCII or oddly named paths are never quoted or split.
-git diff --cached --name-only -z --diff-filter=ACMR >"$tmp/list" || { echo "pre-commit: cannot list staged files; commit refused" >&2; exit 1; }
+# NUL-delimited so non-ASCII or oddly named paths are never quoted or split. Checks below run on staged files only.
+git diff --cached --name-only -z --no-color --diff-filter=ACMR >"$tmp/list" || { echo "pre-commit: cannot list staged files; commit refused" >&2; exit 1; }
 mapfile -d '' -t staged <"$tmp/list"
 ((${#staged[@]} > 0)) || exit 0
 
-# Check the STAGED content (what will be committed), not the working tree: export the WHOLE index to a temp tree, so
-# sibling modules, includes and formatter configs (root and nested) all come from the index. Checks run on staged files only.
-tree=$tmp/tree
-mkdir "$tree"
-git checkout-index -a -f --prefix="$tree/" || { echo "pre-commit: cannot read the staged content; commit refused" >&2; exit 1; }
 scripts_dir=$PWD/scripts
 cd "$tree"
 
