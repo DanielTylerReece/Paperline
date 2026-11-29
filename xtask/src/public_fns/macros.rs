@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Macros: which invocations hide functions from the scanner.
+//! Macros and attributes: which invocations hide functions from the scanner.
 //!
-//! - A crate-local `macro_rules!` whose transcriber contains `fn` or `impl` tokens, or invokes a
-//!   crate-local macro that does, can emit functions the scanner never sees: every invocation of
-//!   it, wherever it is written, is opaque. A pass-through transcriber (`$($t:tt)*` re-emitted
-//!   unchanged) contains neither, so its invocations stay transparent and their tokens are read.
+//! - A crate-local `macro_rules!` whose transcriber contains `fn`, `impl` or `mod` tokens, or
+//!   invokes a crate-local macro that does, can emit items the scanner never sees: every
+//!   invocation of it, wherever it is written, is opaque. A pass-through transcriber
+//!   (`$($t:tt)*` re-emitted unchanged) contains none, so its invocations stay transparent and
+//!   their tokens are read.
 //! - An attribute other than the builtin and tool attributes is an attribute macro: the item it
-//!   annotates is opaque. Derives are not attribute macros (they implement traits, and impls of
-//!   external traits are not counted); single-segment attributes on a struct, enum or union that
-//!   also derives are taken to be derive helpers (`#[serde(..)]`).
+//!   annotates is opaque.
+//! - Only derives known to implement traits and nothing else are ignored: the std derives
+//!   (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`),
+//!   `serde::{Serialize, Deserialize}` and `thiserror::Error`, by bare or full path. Every other
+//!   derive may generate inherent functions (`derive-new`, `derive_more`, `getset`) and is opaque.
+//!   A helper attribute is accepted only when its derive is on the same item (directly or inside
+//!   `cfg_attr`): `serde` for serde, `error`/`from`/`source`/`backtrace` for thiserror, `default`
+//!   for `Default`. Any other single-segment attribute is an attribute macro.
+//! - An `allow`, `expect` or `warn` attribute naming `unnameable_types` (outer, inner, or applied
+//!   by `cfg_attr`) is opaque: it would let a public function return a type whose methods no path
+//!   can name.
 //!
-//! Invocations are numbered per file and macro path in reading order, so an exemption names one
-//! invocation (`invocation = 2`), not every use of a macro in a file.
+//! Each finding is numbered per file and key (`include`, `derive(new)`, `allow(unnameable_types)`)
+//! in reading order, so an exemption names one invocation (`invocation = 2`).
 
 use super::*;
 
 /// A crate-local `macro_rules!` definition, as far as the gate cares.
 pub(super) struct MacroRules {
-    /// A transcriber contains `fn` or `impl` tokens (or the definition could not be read).
+    /// A transcriber contains `fn`, `impl` or `mod` tokens (or the definition could not be read).
     emits: bool,
     /// Macros its transcribers invoke (last path segment).
     invokes: Vec<String>,
@@ -29,7 +38,7 @@ pub(super) struct Invocation {
     mac: String,
     name: String,
     ordinal: usize,
-    attr: bool,
+    kind: OpaqueKind,
     module: ScopeId,
     opaque: bool,
 }
@@ -111,15 +120,21 @@ impl CrateApi {
             .push(classify(body));
     }
 
-    /// Records an invocation and returns its index.
-    pub(super) fn invocation(
+    /// Records a function-like macro invocation and returns its index.
+    pub(super) fn invocation(&mut self, path: &syn::Path, ctx: &Ctx, scope: ScopeId) -> usize {
+        let mac = compact(&path.to_token_stream());
+        self.record(mac, macro_name(path), OpaqueKind::Macro, ctx, scope)
+    }
+
+    /// Records an invocation of `mac` (the exemption key) and returns its index.
+    pub(super) fn record(
         &mut self,
-        path: &syn::Path,
+        mac: String,
+        name: String,
+        kind: OpaqueKind,
         ctx: &Ctx,
         scope: ScopeId,
-        attr: bool,
     ) -> usize {
-        let mac = compact(&path.to_token_stream());
         let count = self
             .invocation_counts
             .entry((ctx.file.clone(), mac.clone()))
@@ -128,10 +143,10 @@ impl CrateApi {
         let ordinal = *count;
         self.invocations.push(Invocation {
             file: ctx.file.clone(),
-            name: macro_name(path),
+            name,
             mac,
             ordinal,
-            attr,
+            kind,
             module: self.module_of(scope),
             opaque: false,
         });
@@ -181,7 +196,10 @@ impl CrateApi {
         }
         for index in 0..self.invocations.len() {
             let invocation = &self.invocations[index];
-            if !invocation.attr && !invocation.opaque && emitting.contains(&invocation.name) {
+            if invocation.kind == OpaqueKind::Macro
+                && !invocation.opaque
+                && emitting.contains(&invocation.name)
+            {
                 self.make_opaque(index);
             }
         }
@@ -193,7 +211,7 @@ impl CrateApi {
                 file: i.file.clone(),
                 mac: i.mac.clone(),
                 ordinal: i.ordinal,
-                attr: i.attr,
+                kind: i.kind,
             })
             .collect();
     }
@@ -240,7 +258,7 @@ fn transcriber_tokens(tokens: TokenStream, rules: &mut MacroRules) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
         match tree {
-            TokenTree::Ident(id) if id == "fn" || id == "impl" => rules.emits = true,
+            TokenTree::Ident(id) if id == "fn" || id == "impl" || id == "mod" => rules.emits = true,
             TokenTree::Ident(id)
                 if matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!' && p.spacing() == Spacing::Alone)
                     && !is_keyword(&id.to_string()) =>
@@ -253,49 +271,163 @@ fn transcriber_tokens(tokens: TokenStream, rules: &mut MacroRules) {
     }
 }
 
-/// True when single-segment unknown attributes on `item` may be derive helpers.
-pub(super) fn derive_helpers_allowed(item: &Item) -> bool {
-    matches!(item, Item::Struct(_) | Item::Enum(_) | Item::Union(_))
-        && item_attrs(item).iter().any(|a| a.path().is_ident("derive"))
+/// Derives that implement traits and generate nothing else, by full path; the last segment
+/// alone (the bare derive name) is accepted too.
+const TRAIT_ONLY_DERIVES: &[&str] = &[
+    "std::fmt::Debug",
+    "core::fmt::Debug",
+    "std::clone::Clone",
+    "core::clone::Clone",
+    "std::marker::Copy",
+    "core::marker::Copy",
+    "std::cmp::PartialEq",
+    "core::cmp::PartialEq",
+    "std::cmp::Eq",
+    "core::cmp::Eq",
+    "std::cmp::PartialOrd",
+    "core::cmp::PartialOrd",
+    "std::cmp::Ord",
+    "core::cmp::Ord",
+    "std::hash::Hash",
+    "core::hash::Hash",
+    "std::default::Default",
+    "core::default::Default",
+    "serde::Serialize",
+    "serde::Deserialize",
+    "thiserror::Error",
+];
+
+/// The helper attributes each trait-only derive accepts on its item, by bare derive name.
+fn helpers_of(derive: &str) -> &'static [&'static str] {
+    match derive {
+        "Serialize" | "Deserialize" => &["serde"],
+        "Error" => &["error", "from", "source", "backtrace"],
+        "Default" => &["default"],
+        _ => &[],
+    }
 }
 
-/// The attribute macros among `attrs`, including those a `cfg_attr` may apply.
-pub(super) fn attribute_macros(attrs: &[Attribute], derive_helpers: bool) -> Vec<syn::Path> {
+/// The bare name of a trait-only derive, or `None` when `path` is not one.
+fn trait_only(path: &syn::Path) -> Option<String> {
+    let text: String = compact(&path.to_token_stream());
+    let text = text.trim_start_matches("::");
+    TRAIT_ONLY_DERIVES
+        .iter()
+        .find(|full| *full == &text || full.rsplit("::").next() == Some(text))
+        .and_then(|full| full.rsplit("::").next())
+        .map(str::to_owned)
+}
+
+/// One attribute the scanner cannot see through.
+pub(super) struct Finding {
+    pub(super) kind: OpaqueKind,
+    /// The exemption key (`tracing::instrument`, `derive(new)`, `allow(unnameable_types)`).
+    pub(super) key: String,
+}
+
+/// The attribute macros, non-trait-only derives and `unnameable_types` allowances among `attrs`,
+/// including those a `cfg_attr` may apply, in order.
+pub(super) fn attribute_findings(attrs: &[Attribute]) -> Vec<Finding> {
+    let metas: Vec<&syn::Meta> = attrs.iter().map(|a| &a.meta).collect();
+    let mut applied = Vec::new();
     let mut found = Vec::new();
-    for attr in attrs {
-        macros_in(&attr.meta, derive_helpers, &mut found);
+    for meta in metas {
+        flatten(meta, &mut applied, &mut found);
+    }
+    let mut helpers: Vec<&str> = Vec::new();
+    for meta in &applied {
+        if meta.path().is_ident("derive") {
+            for derive in derive_paths(meta) {
+                if let Some(name) = trait_only(&derive) {
+                    helpers.extend(helpers_of(&name));
+                }
+            }
+        }
+    }
+    for meta in &applied {
+        let path = meta.path();
+        if path.is_ident("derive") {
+            for derive in derive_paths(meta) {
+                if trait_only(&derive).is_none() {
+                    found.push(Finding {
+                        kind: OpaqueKind::Derive,
+                        key: format!("derive({})", compact(&derive.to_token_stream())),
+                    });
+                }
+            }
+        } else if ["allow", "expect", "warn"].iter().any(|l| path.is_ident(l)) {
+            if names_unnameable_types(meta) {
+                found.push(Finding {
+                    kind: OpaqueKind::Lint,
+                    key: format!("{}(unnameable_types)", compact(&path.to_token_stream())),
+                });
+            }
+        } else if !is_builtin(path)
+            && !path
+                .get_ident()
+                .is_some_and(|i| helpers.contains(&i.to_string().as_str()))
+        {
+            found.push(Finding {
+                kind: OpaqueKind::Attribute,
+                key: compact(&path.to_token_stream()),
+            });
+        }
     }
     found
 }
 
-fn macros_in(meta: &syn::Meta, derive_helpers: bool, found: &mut Vec<syn::Path>) {
-    let path = meta.path();
-    if path.is_ident("cfg_attr") {
-        let applied = match meta {
-            syn::Meta::List(list) => list
-                .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
-                .ok(),
-            _ => None,
-        };
-        match applied {
-            // The first entry is the predicate; the rest are the attributes it applies.
-            Some(metas) => {
-                for inner in metas.iter().skip(1) {
-                    macros_in(inner, derive_helpers, found);
-                }
-            }
-            None => found.push(path.clone()),
-        }
+/// The attributes `meta` applies, with every `cfg_attr` unwrapped (its predicate dropped).
+fn flatten(meta: &syn::Meta, applied: &mut Vec<syn::Meta>, found: &mut Vec<Finding>) {
+    if !meta.path().is_ident("cfg_attr") {
+        applied.push(meta.clone());
         return;
     }
-    let builtin = match path.get_ident() {
-        Some(ident) => BUILTIN.contains(&ident.to_string().as_str()) || derive_helpers,
+    let inner = match meta {
+        syn::Meta::List(list) => list
+            .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+            .ok(),
+        _ => None,
+    };
+    match inner {
+        // The first entry is the predicate; the rest are the attributes it applies.
+        Some(metas) => {
+            for applied_meta in metas.iter().skip(1) {
+                flatten(applied_meta, applied, found);
+            }
+        }
+        None => found.push(Finding {
+            kind: OpaqueKind::Attribute,
+            key: "cfg_attr".to_owned(),
+        }),
+    }
+}
+
+fn derive_paths(meta: &syn::Meta) -> Vec<syn::Path> {
+    match meta {
+        syn::Meta::List(list) => list
+            .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+            .map(|paths| paths.into_iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// True for `allow(.., unnameable_types, ..)` (any lint level attribute).
+fn names_unnameable_types(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::List(list) => list
+            .parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+            .is_ok_and(|lints| lints.iter().any(|l| l.is_ident("unnameable_types"))),
+        _ => false,
+    }
+}
+
+fn is_builtin(path: &syn::Path) -> bool {
+    match path.get_ident() {
+        Some(ident) => BUILTIN.contains(&ident.to_string().as_str()),
         None => path
             .segments
             .first()
             .is_some_and(|s| TOOLS.contains(&s.ident.to_string().as_str())),
-    };
-    if !builtin {
-        found.push(path.clone());
     }
 }

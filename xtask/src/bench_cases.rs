@@ -7,8 +7,9 @@
 //! cannot stand in), and no `cfg`/`cfg_attr` on the macro or the file. Cases behind another macro,
 //! a rule that never matches, a `cfg` or a shadowing item are therefore never counted. A harness
 //! file must contain `include!("cases.rs");` and `cases!(<harness>);` once each at its top level
-//! without `cfg`/`cfg_attr`, and may not contain `mod`, `macro_rules!`, `extern crate` or
-//! `use .. as` items (any of which could shadow the crate or the macros the cases name).
+//! without `cfg`/`cfg_attr`; besides those it may hold only inner attributes, `use` items without
+//! `as`, a `#[global_allocator]` static and `fn main` (anything else could shadow the crate or
+//! the macros the cases name).
 //!
 //! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `body` may not define
 //! items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a path in it cannot be bent to a
@@ -88,34 +89,35 @@ pub fn check_harness(source: &str, harness: &str) -> Result<(), String> {
     }
     let (mut includes, mut invocations) = (0, 0);
     for item in &file.items {
-        let shadowing = match item {
-            Item::Mod(_) | Item::ExternCrate(_) => true,
-            Item::Macro(m) => m.mac.path.is_ident("macro_rules"),
-            Item::Use(u) => renames(&u.tree),
+        let tokens = |m: &syn::ItemMacro| m.mac.tokens.clone().into_iter().collect::<Vec<_>>();
+        let include = |m: &syn::ItemMacro| {
+            m.mac.path.is_ident("include")
+                && matches!(tokens(m).as_slice(), [TokenTree::Literal(l)] if l.to_string() == "\"cases.rs\"")
+        };
+        let invocation = |m: &syn::ItemMacro| {
+            m.mac.path.is_ident("cases")
+                && matches!(tokens(m).as_slice(), [TokenTree::Ident(i)] if i == harness)
+        };
+        let allowed = match item {
+            Item::Use(u) => !renames(&u.tree),
+            Item::Static(s) => s
+                .attrs
+                .iter()
+                .any(|a| a.path().is_ident("global_allocator")),
+            Item::Fn(f) => f.sig.ident == "main",
+            Item::Macro(m) => m.ident.is_none() && (include(m) || invocation(m)),
             _ => false,
         };
-        if shadowing {
-            return Err(
-                "may not contain `mod`, `macro_rules!`, `extern crate` or `use .. as` items"
-                    .to_owned(),
-            );
+        if !allowed {
+            return Err(format!(
+                "may contain only inner attributes, `use` items without `as`, a `#[global_allocator]` static, `fn main`, `include!(\"cases.rs\");` and `cases!({harness});`"
+            ));
         }
-        let Item::Macro(m) = item else {
-            continue;
-        };
-        if has_cfg(&m.attrs) {
-            continue;
-        }
-        let tokens: Vec<TokenTree> = m.mac.tokens.clone().into_iter().collect();
-        if m.mac.path.is_ident("include")
-            && matches!(tokens.as_slice(), [TokenTree::Literal(l)] if l.to_string() == "\"cases.rs\"")
+        if let Item::Macro(m) = item
+            && !has_cfg(&m.attrs)
         {
-            includes += 1;
-        }
-        if m.mac.path.is_ident("cases")
-            && matches!(tokens.as_slice(), [TokenTree::Ident(i)] if i == harness)
-        {
-            invocations += 1;
+            includes += usize::from(include(m));
+            invocations += usize::from(invocation(m));
         }
     }
     if includes == 1 && invocations == 1 {
@@ -584,14 +586,12 @@ mod tests {
 
     #[test]
     fn harness_file_must_include_and_expand_the_cases() {
-        let good = "#[global_allocator]\nstatic A: u8 = 0;\ninclude!(\"cases.rs\");\ncases!(divan);\nfn main() {}\n";
+        let good = "#![allow(missing_docs)]\nuse gungraun::prelude::*;\n#[global_allocator]\nstatic A: u8 = 0;\ninclude!(\"cases.rs\");\ncases!(divan);\nfn main() {}\n";
         assert_eq!(check_harness(good, "divan"), Ok(()));
         let missing = "must contain `include!(\"cases.rs\");` and `cases!(divan);` once each at the top level, without `cfg`";
         for bad in [
             "cases!(divan);\n",
             "include!(\"cases.rs\");\n",
-            "include!(\"cases.rs\");\ncases!(gungraun);\n",
-            "include!(\"other.rs\");\ncases!(divan);\n",
             "include!(\"cases.rs\");\n#[cfg(any())]\ncases!(divan);\n",
             "#[cfg_attr(unix, cfg(any()))]\ninclude!(\"cases.rs\");\ncases!(divan);\n",
             "include!(\"cases.rs\");\ncases!(divan);\ncases!(divan);\n",
@@ -603,23 +603,27 @@ mod tests {
             check_harness(&format!("#![cfg(any())]\n{good}"), "divan").unwrap_err(),
             "`cfg`/`cfg_attr` on the file is not allowed"
         );
-        let restricted =
-            "may not contain `mod`, `macro_rules!`, `extern crate` or `use .. as` items";
+        let whitelist = "may contain only inner attributes, `use` items without `as`, a `#[global_allocator]` static, `fn main`, `include!(\"cases.rs\");` and `cases!(divan);`";
         for item in [
+            "#[allow(non_camel_case_types)]\nstruct pl_x;\nimpl pl_x { fn a() {} }",
             "macro_rules! cases { ($h:ident) => {}; }",
             "macro_rules! helper { () => {}; }",
             "mod pl_x { pub fn a() {} }",
             "extern crate pl_bench as pl_x;",
             "use other::thing as pl_x;",
             "use other::{a, b as pl_x};",
+            "static NOT_AN_ALLOCATOR: u8 = 0;",
+            "const C: u8 = 0;",
+            "fn helper() {}",
+            "trait T {}",
+            "include!(\"other.rs\");",
+            "cases!(gungraun);",
         ] {
             assert_eq!(
                 check_harness(&format!("{good}{item}\n"), "divan").unwrap_err(),
-                restricted,
+                whitelist,
                 "{item}"
             );
         }
-        let allowed = format!("use gungraun::prelude::*;\nuse pl_x::Tr;\n{good}");
-        assert_eq!(check_harness(&allowed, "divan"), Ok(()));
     }
 }

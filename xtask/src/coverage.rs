@@ -21,7 +21,7 @@
 
 use crate::bench_cases::{self, Case};
 use crate::exemptions;
-use crate::public_fns::{self, CrateApi};
+use crate::public_fns::{self, CrateApi, OpaqueKind};
 use crate::workspace::{self, LibCrate};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -180,12 +180,19 @@ pub fn run(root: &Path) -> Result<Report, String> {
                 used_macros.insert(key);
             } else {
                 let (file, mac, n) = key;
-                let what = if opaque.attr {
-                    format!(
+                let what = match opaque.kind {
+                    OpaqueKind::Macro => {
+                        format!("invocation {n} of macro `{mac}!` has no items the gate can read")
+                    }
+                    OpaqueKind::Attribute => format!(
                         "invocation {n} of attribute macro `#[{mac}]` hides what the item expands to"
-                    )
-                } else {
-                    format!("invocation {n} of macro `{mac}!` has no items the gate can read")
+                    ),
+                    OpaqueKind::Derive => format!(
+                        "invocation {n} of `#[{mac}]` is not a trait-only derive and may generate functions the gate cannot see"
+                    ),
+                    OpaqueKind::Lint => format!(
+                        "invocation {n} of `#[{mac}]` lets a public fn return a type whose methods the gate cannot name"
+                    ),
                 };
                 report.errors.push(format!(
                     "{file}: {what}; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"{file}\", macro = \"{mac}\", invocation = {n}, reason = \"..\")"
@@ -640,6 +647,29 @@ mod tests {
                 "x/src/lib.rs: invocation 1 of attribute macro `#[tracing::instrument]` hides what the item expands to; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"tracing::instrument\", invocation = 1, reason = \"..\")"
             ]
         );
+    }
+
+    #[test]
+    fn run_reports_derives_and_lint_allowances_and_accepts_their_exemptions() {
+        let lib = "#[derive(new)]\npub struct S;\n\
+                   mod imp { #[allow(unnameable_types)] pub struct H; }\n\
+                   pub fn a() -> imp::H { imp::H }\n";
+        let dir = fixture::workspace(lib, CASE_A, "");
+        assert_eq!(
+            run(dir.path()).unwrap().errors,
+            vec![
+                "x/src/lib.rs: invocation 1 of `#[derive(new)]` is not a trait-only derive and may generate functions the gate cannot see; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"derive(new)\", invocation = 1, reason = \"..\")",
+                "x/src/lib.rs: invocation 1 of `#[allow(unnameable_types)]` lets a public fn return a type whose methods the gate cannot name; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"allow(unnameable_types)\", invocation = 1, reason = \"..\")",
+            ]
+        );
+        let dir = fixture::workspace(
+            lib,
+            CASE_A,
+            "[[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"derive(new)\"\ninvocation = 1\nreason = \"constructor only\"\n\
+             [[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"allow(unnameable_types)\"\ninvocation = 1\nreason = \"no methods\"\n",
+        );
+        let report = run(dir.path()).unwrap();
+        assert!(report.is_clean(), "{report}{:?}", report.errors);
     }
 
     #[test]

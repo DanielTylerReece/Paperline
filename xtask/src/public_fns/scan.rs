@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reading sources: files, items, blocks and macro invocations into scopes and definitions.
 
-use super::macros::{attribute_macros, derive_helpers_allowed, macro_name};
+use super::macros::{attribute_findings, macro_name};
 use super::*;
 
 impl CrateApi {
@@ -21,6 +21,8 @@ impl CrateApi {
             file: file.to_path_buf(),
             child_dir: child_dir.to_path_buf(),
         };
+        // Inner attributes of the file (`#![allow(unnameable_types)]`).
+        self.attribute_macros(&ast.attrs, module, &ctx);
         for item in &ast.items {
             self.item(item, module, &ctx);
         }
@@ -31,7 +33,7 @@ impl CrateApi {
         if is_cfg_test(attrs) {
             return;
         }
-        if self.attribute_macros(attrs, derive_helpers_allowed(item), scope, ctx) {
+        if self.attribute_macros(attrs, scope, ctx) {
             return self.declare(item, scope, ctx);
         }
         match item {
@@ -159,26 +161,24 @@ impl CrateApi {
         });
     }
 
-    /// Records the attribute macros on an item as opaque invocations; true when there are any.
-    fn attribute_macros(
-        &mut self,
-        attrs: &[Attribute],
-        derive_helpers: bool,
-        scope: ScopeId,
-        ctx: &Ctx,
-    ) -> bool {
-        let found = attribute_macros(attrs, derive_helpers);
-        for path in &found {
-            let index = self.invocation(path, ctx, scope, true);
+    /// Records the attribute macros, non-trait-only derives and `unnameable_types` allowances on
+    /// an item as opaque invocations; true when an attribute macro rewrites the item (derives and
+    /// lint attributes leave the item itself readable).
+    fn attribute_macros(&mut self, attrs: &[Attribute], scope: ScopeId, ctx: &Ctx) -> bool {
+        let mut rewritten = false;
+        for finding in attribute_findings(attrs) {
+            rewritten |= finding.kind == OpaqueKind::Attribute;
+            let name = finding.key.clone();
+            let index = self.record(finding.key, name, finding.kind, ctx, scope);
             self.make_opaque(index);
         }
-        !found.is_empty()
+        rewritten
     }
 
     /// An item-position invocation in a module: read the items its tokens parse as, else it is
     /// opaque.
     fn item_macro(&mut self, mac: &syn::Macro, scope: ScopeId, ctx: &Ctx) {
-        let index = self.invocation(&mac.path, ctx, scope, false);
+        let index = self.invocation(&mac.path, ctx, scope);
         if self.emits(&macro_name(&mac.path)) {
             return self.make_opaque(index);
         }
@@ -195,7 +195,7 @@ impl CrateApi {
     /// A statement-position invocation in a block: read the items its tokens parse as; tokens
     /// that are not items belong to an expression macro (`assert!`, `write!`) and define nothing.
     fn statement_macro(&mut self, mac: &syn::Macro, scope: ScopeId, ctx: &Ctx) {
-        let index = self.invocation(&mac.path, ctx, scope, false);
+        let index = self.invocation(&mac.path, ctx, scope);
         if self.emits(&macro_name(&mac.path)) {
             return self.make_opaque(index);
         }
@@ -219,7 +219,7 @@ impl CrateApi {
                     if is_cfg_test(&f.attrs) {
                         continue;
                     }
-                    let opaque = self.attribute_macros(&f.attrs, false, scope, ctx);
+                    let opaque = self.attribute_macros(&f.attrs, scope, ctx);
                     if let Some(body) = &f.default {
                         defaults.push(f.sig.ident.to_string());
                         if !opaque {
@@ -231,7 +231,7 @@ impl CrateApi {
                     if is_cfg_test(&m.attrs) {
                         continue;
                     }
-                    let index = self.invocation(&m.mac.path, ctx, scope, false);
+                    let index = self.invocation(&m.mac.path, ctx, scope);
                     match parse_items::<Many<TraitItem>>(&m.mac.tokens) {
                         Some(inner) if !self.emits(&macro_name(&m.mac.path)) => {
                             self.trait_items(&inner.0, defaults, scope, ctx);
@@ -240,14 +240,12 @@ impl CrateApi {
                     }
                 }
                 TraitItem::Const(c) => {
-                    if !is_cfg_test(&c.attrs) && !self.attribute_macros(&c.attrs, false, scope, ctx)
-                    {
+                    if !is_cfg_test(&c.attrs) && !self.attribute_macros(&c.attrs, scope, ctx) {
                         self.tokens(item.to_token_stream(), scope, ctx);
                     }
                 }
                 TraitItem::Type(t) => {
-                    if !is_cfg_test(&t.attrs) && !self.attribute_macros(&t.attrs, false, scope, ctx)
-                    {
+                    if !is_cfg_test(&t.attrs) && !self.attribute_macros(&t.attrs, scope, ctx) {
                         self.tokens(item.to_token_stream(), scope, ctx);
                     }
                 }
@@ -271,7 +269,7 @@ impl CrateApi {
                         continue;
                     }
                     methods.push((f.sig.ident.to_string(), is_pub(&f.vis)));
-                    if !self.attribute_macros(&f.attrs, false, scope, ctx) {
+                    if !self.attribute_macros(&f.attrs, scope, ctx) {
                         self.block(&f.block.stmts, scope, ctx);
                     }
                 }
@@ -279,7 +277,7 @@ impl CrateApi {
                     if is_cfg_test(&m.attrs) {
                         continue;
                     }
-                    let index = self.invocation(&m.mac.path, ctx, scope, false);
+                    let index = self.invocation(&m.mac.path, ctx, scope);
                     match parse_items::<Many<ImplItem>>(&m.mac.tokens) {
                         Some(inner) if !self.emits(&macro_name(&m.mac.path)) => {
                             self.impl_items(&inner.0, methods, scope, ctx);
@@ -288,14 +286,12 @@ impl CrateApi {
                     }
                 }
                 ImplItem::Const(c) => {
-                    if !is_cfg_test(&c.attrs) && !self.attribute_macros(&c.attrs, false, scope, ctx)
-                    {
+                    if !is_cfg_test(&c.attrs) && !self.attribute_macros(&c.attrs, scope, ctx) {
                         self.tokens(item.to_token_stream(), scope, ctx);
                     }
                 }
                 ImplItem::Type(t) => {
-                    if !is_cfg_test(&t.attrs) && !self.attribute_macros(&t.attrs, false, scope, ctx)
-                    {
+                    if !is_cfg_test(&t.attrs) && !self.attribute_macros(&t.attrs, scope, ctx) {
                         self.tokens(item.to_token_stream(), scope, ctx);
                     }
                 }
@@ -310,25 +306,25 @@ impl CrateApi {
             match item {
                 ForeignItem::Fn(f) => {
                     if !is_cfg_test(&f.attrs) {
-                        self.attribute_macros(&f.attrs, false, scope, ctx);
+                        self.attribute_macros(&f.attrs, scope, ctx);
                         self.bind_def(scope, &f.vis, &f.sig.ident, Kind::Fn);
                     }
                 }
                 ForeignItem::Static(s) => {
                     if !is_cfg_test(&s.attrs) {
-                        self.attribute_macros(&s.attrs, false, scope, ctx);
+                        self.attribute_macros(&s.attrs, scope, ctx);
                     }
                 }
                 ForeignItem::Type(t) => {
                     if !is_cfg_test(&t.attrs) {
-                        self.attribute_macros(&t.attrs, false, scope, ctx);
+                        self.attribute_macros(&t.attrs, scope, ctx);
                     }
                 }
                 ForeignItem::Macro(m) => {
                     if is_cfg_test(&m.attrs) {
                         continue;
                     }
-                    let index = self.invocation(&m.mac.path, ctx, scope, false);
+                    let index = self.invocation(&m.mac.path, ctx, scope);
                     match parse_items::<Many<ForeignItem>>(&m.mac.tokens) {
                         Some(inner) if !self.emits(&macro_name(&m.mac.path)) => {
                             self.foreign_items(&inner.0, scope, ctx);
@@ -453,7 +449,7 @@ impl CrateApi {
                 && matches!(&trees[i - 2], TokenTree::Ident(id) if !is_keyword(&id.to_string()));
             if macro_args {
                 let path = macro_path_before(&trees, i - 1);
-                let index = self.invocation(&path, ctx, scope, false);
+                let index = self.invocation(&path, ctx, scope);
                 if self.emits(&macro_name(&path)) {
                     self.make_opaque(index);
                 }

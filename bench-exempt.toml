@@ -5,12 +5,26 @@
 # path = "pl_crate::module::function"
 # reason = "why a benchmark would measure nothing useful"
 #
-# Macro invocations whose output the gate cannot read (include!, bitflags!, a crate macro_rules!
-# that emits fn/impl, attribute macros such as #[cxx_qt::bridge]) fail `cargo xtask bench-coverage`.
-# Exempt them one invocation at a time, as the gate's error names them:
+# `cargo xtask bench-coverage` also fails on code whose output it cannot read: macro invocations
+# that are not items (include!, bitflags!, a crate macro_rules! emitting fn/impl/mod), attribute
+# macros (#[cxx_qt::bridge]), derives other than the trait-only ones (std, serde, thiserror) and
+# lint attributes naming unnameable_types. Exempt them one invocation at a time; `macro` and
+# `invocation` are exactly what the gate's error prints:
 #
 # [[exempt_macro]]
 # file = "crates/pl-crate/src/lib.rs"
-# macro = "include"
+# macro = "include"                    # function-like macro: the path without `!`
 # invocation = 1
 # reason = "why the functions it defines need no benchmark"
+#
+# [[exempt_macro]]
+# file = "crates/pl-crate/src/model.rs"
+# macro = "derive(new)"                # a derive: derive(<path as written>)
+# invocation = 1
+# reason = "generates only a constructor, benchmarked through pl_crate::model::load"
+#
+# [[exempt_macro]]
+# file = "crates/pl-crate/src/ffi.rs"
+# macro = "allow(unnameable_types)"    # or expect(..) / warn(..)
+# invocation = 1
+# reason = "why the unnameable type exposes no unbenchmarked methods"

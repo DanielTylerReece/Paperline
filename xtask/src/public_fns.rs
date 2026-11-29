@@ -73,8 +73,21 @@ pub struct OpaqueMacro {
     pub mac: String,
     /// Which invocation of `mac` in `file` this is, counting from 1 in reading order.
     pub ordinal: usize,
-    /// An attribute macro (`#[mac]`) rather than a function-like one (`mac!`).
-    pub attr: bool,
+    /// What kind of invocation hides the output.
+    pub kind: OpaqueKind,
+}
+
+/// Why an invocation is opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpaqueKind {
+    /// A function-like macro (`mac!`).
+    Macro,
+    /// An attribute macro (`#[mac]`).
+    Attribute,
+    /// A derive that is not known to implement traits only (`#[derive(new)]`).
+    Derive,
+    /// A lint attribute that would let `unnameable_types` through (`#[allow(unnameable_types)]`).
+    Lint,
 }
 
 /// What the scanner learned about one crate: its counted functions and how to resolve a path
@@ -691,10 +704,10 @@ mod tests {
     }
 
     /// (file, macro, invocation number, attribute macro) of every opaque invocation.
-    fn opaque(api: &CrateApi) -> Vec<(PathBuf, &str, usize, bool)> {
+    fn opaque(api: &CrateApi) -> Vec<(PathBuf, &str, usize, OpaqueKind)> {
         api.opaque
             .iter()
-            .map(|o| (o.file.clone(), o.mac.as_str(), o.ordinal, o.attr))
+            .map(|o| (o.file.clone(), o.mac.as_str(), o.ordinal, o.kind))
             .collect()
     }
 
@@ -716,12 +729,12 @@ mod tests {
         assert_eq!(
             opaque(&api),
             vec![
-                (m.clone(), "methods", 1, false),
-                (m, "defaults", 1, false),
-                (lib.clone(), "include", 1, false),
-                (lib.clone(), "make_fns", 1, false),
-                (lib.clone(), "empty", 1, false),
-                (lib, "include", 2, false),
+                (m.clone(), "methods", 1, OpaqueKind::Macro),
+                (m, "defaults", 1, OpaqueKind::Macro),
+                (lib.clone(), "include", 1, OpaqueKind::Macro),
+                (lib.clone(), "make_fns", 1, OpaqueKind::Macro),
+                (lib.clone(), "empty", 1, OpaqueKind::Macro),
+                (lib, "include", 2, OpaqueKind::Macro),
             ]
         );
     }
@@ -765,11 +778,11 @@ mod tests {
         assert_eq!(
             opaque(&api),
             vec![
-                (lib.clone(), "crate::late", 1, false),
-                (lib.clone(), "mk", 1, false),
-                (lib.clone(), "mk", 2, false),
-                (lib.clone(), "sneaky", 1, false),
-                (lib, "wrap", 1, false),
+                (lib.clone(), "crate::late", 1, OpaqueKind::Macro),
+                (lib.clone(), "mk", 1, OpaqueKind::Macro),
+                (lib.clone(), "mk", 2, OpaqueKind::Macro),
+                (lib.clone(), "sneaky", 1, OpaqueKind::Macro),
+                (lib, "wrap", 1, OpaqueKind::Macro),
             ]
         );
         assert_eq!(
@@ -782,7 +795,7 @@ mod tests {
     fn attribute_macros_are_opaque_but_builtin_tool_and_derive_helper_attributes_are_not() {
         let (_dir, lib) = crate_with(&[(
             "lib.rs",
-            "#[derive(Debug, Clone)]\n#[serde(rename_all = \"camelCase\")]\npub struct D;\n\
+            "#[derive(Debug, Clone, serde::Serialize)]\n#[serde(rename_all = \"camelCase\")]\npub struct D;\n\
              #[tracing::instrument]\npub fn traced() {}\n\
              #[cfg_attr(unix, my_attr)]\npub fn cfgd() {}\n\
              #[inline]\n#[must_use]\n#[doc(hidden)]\n#[allow(dead_code)]\n#[rustfmt::skip]\n#[unsafe(no_mangle)]\n\
@@ -800,10 +813,10 @@ mod tests {
         assert_eq!(
             opaque(&api),
             vec![
-                (lib.clone(), "tracing::instrument", 1, true),
-                (lib.clone(), "my_attr", 1, true),
-                (lib.clone(), "cxx_qt::bridge", 1, true),
-                (lib, "my_attr", 2, true),
+                (lib.clone(), "tracing::instrument", 1, OpaqueKind::Attribute),
+                (lib.clone(), "my_attr", 1, OpaqueKind::Attribute),
+                (lib.clone(), "cxx_qt::bridge", 1, OpaqueKind::Attribute),
+                (lib, "my_attr", 2, OpaqueKind::Attribute),
             ]
         );
         assert_eq!(
@@ -816,6 +829,83 @@ mod tests {
                 "pl_x::traced",
             ])
         );
+    }
+
+    #[test]
+    fn derives_other_than_trait_only_ones_are_opaque_and_helpers_need_their_derive() {
+        let (_dir, lib) = crate_with(&[(
+            "lib.rs",
+            "#[derive(new)]\npub struct R1;\n\
+             #[derive(Debug)]\n#[bitfield]\npub struct R2;\n\
+             #[derive(Debug)]\n#[serde(rename = \"x\")]\npub struct NoSerdeDerive;\n\
+             #[cfg_attr(feature = \"serde\", derive(Serialize))]\n\
+             #[cfg_attr(feature = \"serde\", serde(rename_all = \"camelCase\"))]\npub struct Q1;\n\
+             #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]\n\
+             #[derive(std::fmt::Debug, core::hash::Hash, serde::Deserialize)]\npub struct TraitOnly;\n\
+             #[derive(thiserror::Error, Debug)]\n#[error(\"failed\")]\npub struct Failure;\n\
+             #[derive(Debug, derive_more::Display, getset::Getters)]\npub struct Two;\n",
+        )]);
+        let api = scan("pl_x", &lib);
+        assert!(api.errors.is_empty(), "{:?}", api.errors);
+        assert_eq!(
+            opaque(&api),
+            vec![
+                (lib.clone(), "derive(new)", 1, OpaqueKind::Derive),
+                (lib.clone(), "bitfield", 1, OpaqueKind::Attribute),
+                (lib.clone(), "serde", 1, OpaqueKind::Attribute),
+                (
+                    lib.clone(),
+                    "derive(derive_more::Display)",
+                    1,
+                    OpaqueKind::Derive
+                ),
+                (lib, "derive(getset::Getters)", 1, OpaqueKind::Derive),
+            ]
+        );
+    }
+
+    #[test]
+    fn lint_attributes_letting_unnameable_types_through_are_opaque() {
+        let (_dir, lib) = crate_with(&[
+            (
+                "lib.rs",
+                "#![allow(unnameable_types)]\n\
+                 pub mod m;\n\
+                 mod imp { #[allow(unnameable_types)] pub struct Hidden; impl Hidden { pub fn method(&self) {} } }\n\
+                 pub fn a() -> imp::Hidden { imp::Hidden }\n\
+                 mod n { #![warn(unnameable_types)] }\n\
+                 #[cfg_attr(unix, allow(dead_code, unnameable_types))]\npub struct Z;\n\
+                 #[allow(dead_code, warnings)]\npub struct NotThisOne;\n",
+            ),
+            ("m.rs", "#![expect(unnameable_types)]\npub fn in_m() {}\n"),
+        ]);
+        let api = scan("pl_x", &lib);
+        assert!(api.errors.is_empty(), "{:?}", api.errors);
+        let m = lib.with_file_name("m.rs");
+        assert_eq!(
+            opaque(&api),
+            vec![
+                (lib.clone(), "allow(unnameable_types)", 1, OpaqueKind::Lint),
+                (m, "expect(unnameable_types)", 1, OpaqueKind::Lint),
+                (lib.clone(), "allow(unnameable_types)", 2, OpaqueKind::Lint),
+                (lib.clone(), "warn(unnameable_types)", 1, OpaqueKind::Lint),
+                (lib, "allow(unnameable_types)", 3, OpaqueKind::Lint),
+            ]
+        );
+        assert_eq!(
+            api.ids().map(str::to_owned).collect::<BTreeSet<_>>(),
+            set(&["pl_x::a", "pl_x::m::in_m"])
+        );
+    }
+
+    #[test]
+    fn crate_macros_that_can_emit_modules_are_opaque() {
+        let (_dir, lib) = crate_with(&[(
+            "lib.rs",
+            "macro_rules! mods { ($($t:tt)*) => { $($t)* pub mod extra {} } }\nmods! { pub struct Decoy; }\n",
+        )]);
+        let api = scan("pl_x", &lib);
+        assert_eq!(opaque(&api), vec![(lib, "mods", 1, OpaqueKind::Macro)]);
     }
 
     #[test]
