@@ -23,9 +23,9 @@ trap cleanup EXIT
 
 export GUNGRAUN_HOME="$work/gungraun"  # one results tree, so head finds the base baseline
 export GUNGRAUN_COLOR=never
-# Only this checkout may build into CARGO_TARGET_DIR; a foreign checkout (worktree, clone) must use its
-# own subdirectory of it, as <base-rev> does below. Absolute, so `cd` never moves it.
-CARGO_TARGET_DIR=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/target}")
+# Only this checkout may build into CARGO_TARGET_DIR (and its build dir, if configured separately); a foreign
+# checkout (worktree, clone) must use its own subdirectory, as <base-rev> does below. Absolute, so `cd` never moves it.
+CARGO_TARGET_DIR=$(realpath -m -s -- "${CARGO_TARGET_DIR:-$root/target}")
 export CARGO_TARGET_DIR
 # <base-rev> builds in its own target and build dir. Cargo gives a workspace crate the same artifact
 # path in both checkouts and decides freshness by mtime, so in a shared dir the working tree would
