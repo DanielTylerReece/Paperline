@@ -1,0 +1,17 @@
+# Build output
+/target/
+/build*/
+# Written by cxx-qt-build next to Cargo.toml files
+.qmlls.ini
+# Local state that must never be committed (spec §12.4)
+.env*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.local.toml
+/validation-local/
+/backups/
+# Editors
+.idea/
+.vscode/
+*.swp
