@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 pl-bench = { path = "crates/pl-bench" }
+pl-render = { path = "crates/pl-render" }
 cxx = "=1.0.205"
 cxx-qt = "=0.10.0"
 cxx-qt-lib = "=0.10.0"

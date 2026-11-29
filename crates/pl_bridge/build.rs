@@ -5,6 +5,6 @@ use cxx_qt_build::{CxxQtBuilder, QmlModule};
 fn main() {
     CxxQtBuilder::new_qml_module(QmlModule::new("Paperline.Bridge"))
         .qt_module("Qml")
-        .files(["src/app_info.rs"])
+        .files(["src/app_info.rs", "src/canvas_mesh.rs"])
         .build();
 }

@@ -30,6 +30,12 @@ Window {
             width: height * 3 / 4 // a reMarkable 2 page is 1404 x 1872 px
             color: Theme.paper
             border.color: Theme.rule
+
+            PageCanvas {
+                id: canvas
+                objectName: "canvas"
+                anchors.fill: parent
+            }
         }
     }
 

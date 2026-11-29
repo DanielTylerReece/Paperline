@@ -34,3 +34,9 @@ file = "crates/pl_bridge/src/app_info.rs"
 macro = "cxx_qt::bridge"
 invocation = 1
 reason = "declares the AppInfo QObject with one READ/CONSTANT property; the generated Rust is FFI glue plus a trivial getter (AppInfo::version returns a reference to a field), so a Rust benchmark would measure nothing. QObject behaviour is benchmarked on the C++ side with QBENCHMARK slots (Task 8 sets this up for PageCanvas)"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/canvas_mesh.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the opaque CanvasMesh type and three private thin wrappers: canvas_test_mesh wraps pl_render::mesh::test_mesh, which pl-render already benchmarks, and vertices/indices return slices of the wrapped mesh. A Rust benchmark would measure nothing new; the C++ side is measured by the QBENCHMARK slots in tests/cpp/tst_pagecanvas_bench.cpp"

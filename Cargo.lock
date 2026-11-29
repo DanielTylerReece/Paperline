@@ -533,6 +533,7 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
+ "pl-render",
 ]
 
 [[package]]

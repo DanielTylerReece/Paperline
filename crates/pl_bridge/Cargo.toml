@@ -19,6 +19,7 @@ bench = false
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
+pl-render.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true

@@ -50,4 +50,10 @@ TestCase {
         compare(findChild(window.contentItem, "desk").color, Qt.color("#141311"));
         compare(findChild(window.contentItem, "page").color, Qt.color("#FFFFFF"));
     }
+
+    function test_canvas_holds_the_rust_mesh() {
+        const canvas = findChild(window.contentItem, "canvas");
+        compare(canvas.vertexCount, 252);
+        compare(canvas.indexCount, 378);
+    }
 }
