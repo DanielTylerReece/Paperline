@@ -1,10 +1,82 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! R2 §3.4 test vectors, reproduced exactly (spec §15.1). Every value was also recomputed with
 //! `sha256sum` and `rhash --crc32c` when the plan was written (2026-11-29). DOC is the C0 id
-//! `DOC_TEST`.
+//! `DOC_TEST`. The index reader's memory bounds are measured here too, with a counting
+//! allocator that keeps one tally per thread, so parallel tests do not disturb each other.
 
-use pl_format::ids::Hash;
+use pl_format::ids::{FormatError, Hash};
 use pl_format::index::{Index, Schema, check_crc32c_header, crc32c_header};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// The system allocator, counting the bytes each thread has live and the peak since a reset.
+struct Counting;
+
+thread_local! {
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(delta: isize) {
+    // `try_with` because the allocator also runs while a thread's locals are torn down.
+    let _ = LIVE.try_with(|live| {
+        let now = live.get() + delta;
+        live.set(now);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+    });
+}
+
+// SAFETY: every call is forwarded unchanged to `System`; the tally is plain thread-local
+// arithmetic that never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: same contract as the caller's.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            count(layout.size() as isize);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: same contract as the caller's.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            count(layout.size() as isize);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: same contract as the caller's.
+        unsafe { System.dealloc(ptr, layout) };
+        count(-(layout.size() as isize));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: same contract as the caller's.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            count(new_size as isize - layout.size() as isize);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// Runs `f` and returns its result with the most bytes this thread had allocated at once while it
+/// ran, above what was live when it started (the result's own heap is included).
+fn peak_bytes<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let base = LIVE.with(Cell::get);
+    PEAK.with(|p| p.set(base));
+    let r = f();
+    let peak = PEAK.with(Cell::get);
+    (r, usize::try_from(peak - base).unwrap_or(0))
+}
+
+const MAX: usize = 64 << 20;
 
 const DOC: &str = "11111111-2222-4333-8444-555555555555";
 const CONTENT: &[u8] = b"{}";
@@ -137,5 +209,140 @@ fn an_rmfakecloud_schema_4_root_named_by_hash_of_hashes_verifies() {
         index.serialize(Schema::V4),
         root.as_bytes(),
         "kept byte for byte, 80000000 included"
+    );
+}
+
+#[test]
+fn a_crc32c_header_needs_a_crc32c_item_and_every_one_must_match() {
+    let data = b"123456789";
+    assert!(check_crc32c_header("crc32c=4waSgw==,crc32c=4waSgw==", data));
+    assert!(
+        !check_crc32c_header("crc32c=AAAAAA==, crc32c=4waSgw==", data),
+        "a wrong item first"
+    );
+    assert!(
+        !check_crc32c_header("crc32c=4waSgw==, crc32c=AAAAAA==", data),
+        "a wrong item last"
+    );
+    assert!(!check_crc32c_header("", data));
+    assert!(!check_crc32c_header("crc32c=", data));
+    assert!(!check_crc32c_header("md5=4waSgw==", data));
+}
+
+#[test]
+fn an_unsorted_v3_doc_index_still_has_the_vector_name() {
+    let unsorted =
+        format!("3\n{METADATA_SHA}:0:{DOC}.metadata:0:134\n{CONTENT_SHA}:0:{DOC}.content:0:2\n");
+    let index = Index::parse(unsorted.as_bytes()).unwrap();
+    assert_eq!(
+        index.name(Schema::V3),
+        hex(V3_DOC_NAME),
+        "hash-of-hashes over the ordinal order"
+    );
+    assert_eq!(
+        index.serialize(Schema::V3),
+        v3_doc().into_bytes(),
+        "serialised canonical"
+    );
+    assert!(index.verify_name(unsorted.as_bytes(), &hex(V3_DOC_NAME)));
+}
+
+#[test]
+fn a_v3_doc_index_does_not_verify_under_other_names() {
+    let bytes = v3_doc();
+    let index = Index::parse(bytes.as_bytes()).unwrap();
+    let mut flipped = hex(V3_DOC_NAME);
+    flipped.0[31] ^= 1;
+    for wrong in [
+        hex(V4_DOC_NAME),
+        hex(METADATA_SHA),
+        Hash::EMPTY_SHA256,
+        flipped,
+    ] {
+        assert!(!index.verify_name(bytes.as_bytes(), &wrong), "{wrong:?}");
+    }
+}
+
+#[test]
+fn parse_verified_checks_the_bytes_it_parsed() {
+    let v3 = v3_doc();
+    let v4 = v4_doc();
+    assert_eq!(
+        Index::parse_verified(v3.as_bytes(), &hex(V3_DOC_NAME)).unwrap(),
+        Index::parse(v3.as_bytes()).unwrap()
+    );
+    assert_eq!(
+        Index::parse_verified(v4.as_bytes(), &hex(V4_DOC_NAME))
+            .unwrap()
+            .schema(),
+        Schema::V4
+    );
+    assert_eq!(
+        Index::parse_verified(v3.as_bytes(), &hex(V4_DOC_NAME)),
+        Err(FormatError::BadHash),
+        "v3 bytes, v4 name"
+    );
+    assert!(
+        Index::parse_verified(v4.as_bytes(), &hex(V3_DOC_NAME)).is_ok(),
+        "hash-of-hashes accepted (R2 §3.3)"
+    );
+    let root = format!("4\n0:.:1:136\n{V4_DOC_NAME}:0:{DOC}:2:136\n");
+    let root_name = hex("a1d00a876eda7c3b2fd18a71201e5f607be30731b279370ff9a5213efa315d2d");
+    assert!(Index::parse_verified(root.as_bytes(), &root_name).is_ok());
+    assert_eq!(
+        Index::parse_verified(v4.as_bytes(), &root_name),
+        Err(FormatError::BadHash),
+        "another blob's name"
+    );
+    assert_eq!(
+        Index::parse_verified(b"5\n", &Hash::EMPTY_SHA256),
+        Err(FormatError::BadIndexLine { line: 1 }),
+        "parse errors first"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "64 MiB inputs are too slow under miri")]
+fn hostile_indexes_are_refused_in_bounded_memory() {
+    let mut colons = b"3\n".to_vec();
+    colons.extend(b":".repeat(MAX - 2));
+    let mut lines = b"3\n".to_vec();
+    lines.extend(b"a\n".repeat((MAX - 2) / 2));
+    let mut summary = colons.clone();
+    summary[0] = b'4';
+    for (what, input) in [
+        ("a body of colons", &colons),
+        ("`a` lines", &lines),
+        ("a summary of colons", &summary),
+    ] {
+        let (result, peak) = peak_bytes(|| Index::parse(input));
+        assert_eq!(result, Err(FormatError::BadIndexLine { line: 2 }), "{what}");
+        assert!(
+            peak <= 4096,
+            "{what}: {peak} bytes allocated while refusing a 64 MiB input"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a 4 MiB index is too slow under miri")]
+fn a_valid_index_costs_memory_in_proportion_to_its_entries() {
+    // Shortest possible entries (one-character names), the worst ratio of entries to bytes.
+    let mut text = String::from("3\n");
+    let mut n = 0u32;
+    while text.len() < 4 << 20 {
+        let name = char::from(b'a' + u8::try_from(n % 26).unwrap());
+        text.push_str(&format!("{CONTENT_SHA}:0:{name}{n:x}:0:2\n"));
+        n += 1;
+    }
+    let (index, peak) = peak_bytes(|| Index::parse(text.as_bytes()).map(|i| i.lines().len()));
+    assert_eq!(index, Ok(usize::try_from(n).unwrap()));
+    // About 4x when measured (2026-11-29): the parse buffer plus the final lines and raw text
+    // while one becomes the other. Vec doubling can take it to about 5.3x just past a power of 2.
+    let ratio = peak as f64 / text.len() as f64;
+    assert!(
+        ratio < 6.0,
+        "peak {peak} bytes for a {} byte index: {ratio:.2}x",
+        text.len()
     );
 }

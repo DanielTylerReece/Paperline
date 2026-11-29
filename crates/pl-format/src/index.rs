@@ -29,7 +29,7 @@ pub struct IndexLine {
     pub hash: Hash,
     /// `0` or `0x8000_0000` (`80000000`), as read.
     pub kind: u32,
-    /// File entry name, or the document id in a root.
+    /// File entry name, or the document id in a root. Unique within an index.
     pub name: String,
     /// Files in the document (root lines); 0 for file lines.
     pub subfiles: u32,
@@ -45,10 +45,17 @@ pub struct Index {
     summary: Option<String>,
     /// `.` for a root index, the document id for a document index.
     summary_id: String,
-    /// Entries in ordinal name order.
+    /// Entries in ordinal name order, names unique.
     lines: Vec<IndexLine>,
     /// Each entry's text as read, parallel to `lines`.
     raw: Vec<String>,
+}
+
+/// An entry while parsing: the line, its text and its 1-based physical line number.
+struct Entry {
+    line: IndexLine,
+    raw: String,
+    at: usize,
 }
 
 /// ASCII digits only (no sign, no space), within the type's range.
@@ -57,6 +64,47 @@ fn digits<T: std::str::FromStr>(s: &str) -> Option<T> {
         return None;
     }
     s.parse().ok()
+}
+
+/// A schema 4 summary `0:<id>:<count>:<total>`: the id and the count. Fields are split without
+/// collecting, so a line of a million colons costs nothing.
+fn parse_summary(s: &str) -> Option<(&str, usize)> {
+    let mut f = s.split(':');
+    let (Some("0"), Some(id), Some(count), Some(total), None) =
+        (f.next(), f.next(), f.next(), f.next(), f.next())
+    else {
+        return None;
+    };
+    if id.is_empty() {
+        return None;
+    }
+    digits::<u64>(total)?; // checked for form, never for value
+    Some((id, digits::<usize>(count)?))
+}
+
+/// An entry `<hash>:<type>:<name>:<subfiles>:<size>`, exactly five fields.
+fn parse_entry(s: &str) -> Option<IndexLine> {
+    let mut f = s.split(':');
+    let (Some(hash), Some(kind), Some(name), Some(subfiles), Some(size), None) =
+        (f.next(), f.next(), f.next(), f.next(), f.next(), f.next())
+    else {
+        return None;
+    };
+    let kind = match kind {
+        "0" => KIND_FILE,
+        "80000000" => KIND_SUB_INDEX,
+        _ => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(IndexLine {
+        hash: Hash::from_hex(hash).ok()?,
+        kind,
+        name: name.to_owned(),
+        subfiles: digits(subfiles)?,
+        size: digits(size)?,
+    })
 }
 
 fn kind_text(kind: u32) -> &'static str {
@@ -100,22 +148,28 @@ fn v3_summary_id(lines: &[IndexLine]) -> String {
 }
 
 impl Index {
-    /// Parses an index of either schema (rules in the task table).
+    /// Parses an index of either schema (rules in the task table). One lazy pass: each line is
+    /// decoded and checked when it is reached, so bad input fails at its first bad line and
+    /// nothing is allocated for lines that were never valid. Errors: `TooLarge` above 64 MiB;
+    /// `BadIndexLine` (1-based physical line) for a bad version line, summary or entry, and for
+    /// the first entry, in reading order, whose name an earlier entry already has (R2 §9 S5);
+    /// `CountMismatch` when a schema 4 summary count differs from the entries. Entries out of
+    /// order are accepted and sorted (rmjs writes `localeCompare` order).
     pub fn parse(bytes: &[u8]) -> Result<Index, FormatError> {
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(FormatError::TooLarge);
         }
-        let mut text = Vec::new();
-        for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
-            if line.is_empty() {
-                continue; // R2 §3.3: readers ignore empty lines
-            }
-            let s =
-                std::str::from_utf8(line).map_err(|_| FormatError::BadIndexLine { line: i + 1 })?;
-            text.push((i + 1, s));
-        }
-        let mut it = text.into_iter();
-        let schema = match it.next() {
+        let mut it = bytes
+            .split(|b| *b == b'\n')
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty()) // R2 §3.3: readers ignore empty lines
+            .map(|(i, l)| {
+                let line = i + 1;
+                std::str::from_utf8(l)
+                    .map(|s| (line, s))
+                    .map_err(|_| FormatError::BadIndexLine { line })
+            });
+        let schema = match it.next().transpose()? {
             Some((_, "3")) => Schema::V3,
             Some((_, "4")) => Schema::V4,
             Some((line, _)) => return Err(FormatError::BadIndexLine { line }),
@@ -125,53 +179,43 @@ impl Index {
         let mut summary_id = None;
         let mut expected = None;
         if schema == Schema::V4 {
-            let (line, s) = it.next().ok_or(FormatError::BadIndexLine { line: 2 })?;
-            let bad = FormatError::BadIndexLine { line };
-            let fields: Vec<&str> = s.split(':').collect();
-            let [zero, id, count, total] = fields.as_slice() else {
-                return Err(bad);
-            };
-            if *zero != "0" || id.is_empty() || digits::<u64>(total).is_none() {
-                return Err(bad);
-            }
-            expected = Some(digits::<usize>(count).ok_or(bad)?);
+            let (line, s) = it
+                .next()
+                .transpose()?
+                .ok_or(FormatError::BadIndexLine { line: 2 })?;
+            let (id, count) = parse_summary(s).ok_or(FormatError::BadIndexLine { line })?;
+            expected = Some(count);
             summary = Some(s.to_owned());
-            summary_id = Some((*id).to_owned());
+            summary_id = Some(id.to_owned());
         }
-        let mut entries: Vec<(IndexLine, String)> = Vec::new();
-        for (line, s) in it {
-            let bad = || FormatError::BadIndexLine { line };
-            let fields: Vec<&str> = s.split(':').collect();
-            let [hash, kind, name, subfiles, size] = fields.as_slice() else {
-                return Err(bad());
-            };
-            let hash = Hash::from_hex(hash).map_err(|_| bad())?;
-            let kind = match *kind {
-                "0" => KIND_FILE,
-                "80000000" => KIND_SUB_INDEX,
-                _ => return Err(bad()),
-            };
-            if name.is_empty() {
-                return Err(bad());
-            }
-            let subfiles = digits::<u32>(subfiles).ok_or_else(bad)?;
-            let size = digits::<u64>(size).ok_or_else(bad)?;
-            entries.push((
-                IndexLine {
-                    hash,
-                    kind,
-                    name: (*name).to_owned(),
-                    subfiles,
-                    size,
-                },
-                s.to_owned(),
-            ));
+        let mut entries = Vec::new();
+        for item in it {
+            let (at, s) = item?;
+            let line = parse_entry(s).ok_or(FormatError::BadIndexLine { line: at })?;
+            entries.push(Entry {
+                line,
+                raw: s.to_owned(),
+                at,
+            });
+        }
+        // Ordinal (`str`, byte-wise) name order; equal names by physical line, so the second of
+        // each pair is the repeat.
+        entries.sort_unstable_by(|a, b| a.line.name.cmp(&b.line.name).then(a.at.cmp(&b.at)));
+        let repeat = entries
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] if a.line.name == b.line.name => Some(b.at),
+                _ => None,
+            })
+            .min();
+        if let Some(line) = repeat {
+            return Err(FormatError::BadIndexLine { line });
         }
         if expected.is_some_and(|n| n != entries.len()) {
             return Err(FormatError::CountMismatch);
         }
-        entries.sort_by(|a, b| a.0.name.cmp(&b.0.name)); // stable; `str` order is byte order
-        let (lines, raw): (Vec<IndexLine>, Vec<String>) = entries.into_iter().unzip();
+        let (lines, raw): (Vec<IndexLine>, Vec<String>) =
+            entries.into_iter().map(|e| (e.line, e.raw)).unzip();
         let summary_id = summary_id.unwrap_or_else(|| v3_summary_id(&lines));
         Ok(Index {
             schema,
@@ -182,8 +226,21 @@ impl Index {
         })
     }
 
+    /// Parses `bytes` and checks that `claimed` names those same bytes ([`Index::verify_name`]),
+    /// so an index can never be verified against another blob's bytes. A name that matches
+    /// neither algorithm is `BadHash`.
+    pub fn parse_verified(bytes: &[u8], claimed: &Hash) -> Result<Index, FormatError> {
+        let index = Index::parse(bytes)?;
+        if index.verify_name(bytes, claimed) {
+            Ok(index)
+        } else {
+            Err(FormatError::BadHash)
+        }
+    }
+
     /// An index built from entries (fixtures, A9): canonical lines in ordinal order; the schema 4
-    /// summary totals the entry sizes, as rmapi and rmfakecloud write it (R2 §3.3).
+    /// summary totals the entry sizes, as rmapi and rmfakecloud write it (R2 §3.3). Names must be
+    /// unique, or the result does not parse back.
     #[allow(dead_code)] // called by fixtures (A9), which narrows this
     pub(crate) fn build(schema: Schema, summary_id: &str, mut lines: Vec<IndexLine>) -> Index {
         lines.sort_by(|a, b| a.name.cmp(&b.name));
@@ -208,7 +265,12 @@ impl Index {
         &self.lines
     }
 
-    /// The index text in `schema`: as read when `schema` is the parsed one, else regenerated.
+    /// The index text in `schema`. In the schema it was read in: the version line, the summary as
+    /// read and each entry line as read, in ordinal name order, without empty lines and with a
+    /// final `\n`; so a canonical index (sorted, no empty lines, final `\n`) comes back byte for
+    /// byte, and any other comes back canonicalised. In the other schema the lines are
+    /// regenerated: schema 4 writes type `0` and a computed summary, schema 3 writes `80000000`
+    /// for the lines of a root.
     pub fn serialize(&self, schema: Schema) -> Vec<u8> {
         let mut out =
             String::with_capacity(self.raw.iter().map(|r| r.len() + 1).sum::<usize>() + 80);
@@ -253,6 +315,7 @@ impl Index {
 
     /// True when `claimed` names `bytes` (the bytes this index was parsed from) by either
     /// algorithm: sha256 of the bytes, or the hash-of-hashes (rmfakecloud quirk, R2 §3.3).
+    /// [`Index::parse_verified`] is the form that cannot be handed the wrong bytes.
     pub fn verify_name(&self, bytes: &[u8], claimed: &Hash) -> bool {
         Hash::of(bytes) == *claimed || self.name(Schema::V3) == *claimed
     }
@@ -267,10 +330,20 @@ pub fn crc32c_header(bytes: &[u8]) -> String {
     )
 }
 
-/// True when a (possibly comma-separated) `x-goog-hash` value carries the right CRC-32C.
+/// True when a (possibly comma-separated) `x-goog-hash` value carries at least one `crc32c=`
+/// item and every `crc32c=` item matches `bytes`. Other items (`md5=`) are ignored.
 pub fn check_crc32c_header(header: &str, bytes: &[u8]) -> bool {
     let want = crc32c_header(bytes);
-    header.split(',').map(str::trim).any(|item| item == want)
+    let mut seen = false;
+    for item in header.split(',').map(str::trim) {
+        if item.starts_with("crc32c=") {
+            if item != want {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
 }
 
 #[cfg(test)]
@@ -467,5 +540,108 @@ mod tests {
         );
         assert_eq!(Index::parse(&bytes).unwrap(), built);
         assert_eq!(built.name(Schema::V4), Hash::of(&bytes));
+    }
+
+    #[test]
+    fn a_repeated_name_is_a_bad_line_at_its_first_repeat_in_reading_order() {
+        let other = "7bc22a055a97c1e0501160b47d9619f9ffc19d5b19f459fd565a3d075c25ab36";
+        let cases = [
+            (format!("3\n{}\n{}\n", line("a"), line("a")), 3),
+            (
+                format!(
+                    "3\n{}\n{}\n\n{other}:80000000:b:1:9\n",
+                    line("b"),
+                    line("a")
+                ) + &line("b"),
+                5,
+            ),
+            (
+                format!(
+                    "3\n{}\n{}\n{}\n{}\n",
+                    line("b"),
+                    line("a"),
+                    line("a"),
+                    line("b")
+                ),
+                4,
+            ),
+            (format!("4\n0:.:2:4\n{}\n{}\n", line("doc"), line("doc")), 4),
+        ];
+        for (text, at) in cases {
+            assert_eq!(
+                Index::parse(text.as_bytes()),
+                Err(FormatError::BadIndexLine { line: at }),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            Index::parse(format!("4\n0:.:3:4\n{}\n{}\n", line("doc"), line("doc")).as_bytes()),
+            Err(FormatError::BadIndexLine { line: 4 }),
+            "a line error is reported before the count"
+        );
+    }
+
+    #[test]
+    fn numbers_are_ascii_digits_in_range_and_lines_end_in_lf_only() {
+        let ok =
+            Index::parse(format!("3\n{H}:80000000:d:4294967295:18446744073709551615\n").as_bytes())
+                .unwrap();
+        assert_eq!(
+            (ok.lines()[0].subfiles, ok.lines()[0].size),
+            (u32::MAX, u64::MAX)
+        );
+        for bad in [
+            format!("3\n{H}:80000000:d:4294967296:0\n"),
+            format!("3\n{H}:0:d:0:18446744073709551616\n"),
+            format!("3\n{H}:0:d:\u{0663}:0\n"),
+            format!("3\n{H}:0:d:0:\u{00b2}\n"),
+            format!("3\n{H}:0:d:0:\u{ff11}\n"),
+            format!("3\n{H}:0:d:0:2\r\n"),
+            format!("4\n0:.:1:2\r\n{}\n", line("d")),
+            format!("4\n0:.:18446744073709551616:2\n{}\n", line("d")),
+        ] {
+            assert_eq!(
+                Index::parse(bad.as_bytes()),
+                Err(FormatError::BadIndexLine { line: 2 }),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            Index::parse(format!("3\r\n{}\n", line("d")).as_bytes()),
+            Err(FormatError::BadIndexLine { line: 1 })
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "64 MiB input is too slow under miri")]
+    fn hostile_shapes_fail_at_their_first_bad_line() {
+        let mut colons = b"3\n".to_vec();
+        colons.extend(b":".repeat(MAX_INDEX_BYTES - 2)); // `repeat` is fast in a debug build
+        assert_eq!(
+            Index::parse(&colons),
+            Err(FormatError::BadIndexLine { line: 2 })
+        );
+        colons[0] = b'4';
+        assert_eq!(
+            Index::parse(&colons),
+            Err(FormatError::BadIndexLine { line: 2 }),
+            "as a summary"
+        );
+        let mut lines = b"3\n".to_vec();
+        lines.extend(b"a\n".repeat((MAX_INDEX_BYTES - 2) / 2));
+        assert_eq!(
+            Index::parse(&lines),
+            Err(FormatError::BadIndexLine { line: 2 })
+        );
+        assert_eq!(
+            Index::parse(&lines[2..]),
+            Err(FormatError::BadIndexLine { line: 1 })
+        );
+        let mut blank = b"3\n".to_vec();
+        blank.extend(b"\n".repeat(1 << 20)); // a debug build walks every empty line
+        assert!(
+            Index::parse(&blank).unwrap().lines().is_empty(),
+            "empty lines are skipped"
+        );
     }
 }
