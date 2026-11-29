@@ -112,6 +112,7 @@ delete_toml() { rm .gitleaks.toml; }
 ignore_key() { printf '%s:key.txt:github-pat:1\n' "$(git rev-parse HEAD)" >.gitleaksignore; }
 ignore_key_ignored() { ignore_key && printf '.gitleaksignore\n' >>.git/info/exclude; }
 ignore_key_committed() { ignore_key && git add .gitleaksignore && git commit -q -m 'ignore the key'; }
+replace_key() { git replace -f "$(git rev-parse HEAD:key.txt)" "$(printf 'clean\n' | git hash-object -w --stdin)"; }
 decorate_full() { git config --global log.decorate full; }
 pretty_oneline() { git config --global format.pretty oneline; }
 
@@ -136,6 +137,7 @@ scan_case untracked-ignore 2 "an untracked .gitleaksignore is an error" nothing 
 scan_case ignored-ignore 2 "an ignored .gitleaksignore is an error" nothing ignore_key_ignored later
 scan_case committed-ignore 2 "a committed .gitleaksignore is an error (only .gitleaks.toml allow-lists)" nothing ignore_key_committed later
 scan_case evil-merge 1 "a key added only in a merge's conflict resolution is found" nothing nothing merge
+scan_case replaced 1 "a key blob hidden behind a git replace ref is found" nothing replace_key later
 
 # The environment never replaces the committed policy.
 printf 'title = "no rules"\n' >"$work/no-rules.toml"

@@ -6,6 +6,9 @@
 # Usage: scripts/scan-history.sh
 # Exit: 0 = no leaks, 1 = leaks found (printed redacted), 2 = error or incomplete scan.
 set -euo pipefail
+# Read every object as stored: a replace ref (refs/replace/) must not show the scan another blob or commit than the ones
+# the history holds. Inherited by the git that gitleaks runs.
+export GIT_NO_REPLACE_OBJECTS=1
 
 if ! root=$(git rev-parse --show-toplevel); then
   echo "scan-history: not inside a git work tree" >&2

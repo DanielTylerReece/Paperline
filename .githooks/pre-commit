@@ -3,6 +3,9 @@
 # Versioned pre-commit hook (spec §16.3). Enable once per clone with scripts/install-hooks.sh.
 # Order: secrets first (fail closed), then identity, then licence headers and formatting.
 set -euo pipefail
+# Read every object as stored: a replace ref (refs/replace/) must not show the checks another blob than the one the
+# commit records.
+export GIT_NO_REPLACE_OBJECTS=1
 cd "$(git rev-parse --show-toplevel)"
 
 if ! command -v gitleaks >/dev/null 2>&1; then
@@ -47,7 +50,12 @@ if ! GIT_ATTR_NOSYSTEM=1 git -c core.symlinks=false -c core.attributesFile=/dev/
   exit 1
 fi
 # $GIT_DIR/info/attributes cannot be switched off, so the export is checked against the index: a file that does not
-# hash to its staged blob (or is missing, a symlink, or has a newline in its name) is rewritten from the object store.
+# hash to its staged blob is rewritten from the object store, and so is one that is missing, a symlink, or has a newline
+# or CR in its name (git hash-object --stdin-paths reads one path per line and strips a trailing CR).
+if ! git ls-files -s -z >"$tmp/index.entries"; then
+  echo "pre-commit: cannot list the index; commit refused" >&2
+  exit 1
+fi
 paths=()
 blobs=()
 while IFS= read -r -d '' entry; do
@@ -56,11 +64,11 @@ while IFS= read -r -d '' entry; do
     paths+=("${entry#*$'\t'}")
     blobs+=("$blob")
   fi
-done < <(git ls-files -s -z)
+done <"$tmp/index.entries"
 rewrite=()
 checked=()
 for i in "${!paths[@]}"; do
-  if [[ "${paths[i]}" == *$'\n'* || -L "$scan/${paths[i]}" || ! -f "$scan/${paths[i]}" ]]; then rewrite+=("$i"); else checked+=("$i"); fi
+  if [[ "${paths[i]}" == *[$'\n\r']* || -L "$scan/${paths[i]}" || ! -f "$scan/${paths[i]}" ]]; then rewrite+=("$i"); else checked+=("$i"); fi
 done
 if ((${#checked[@]} > 0)); then
   for i in "${checked[@]}"; do printf '%s\n' "$scan/${paths[i]}"; done >"$tmp/scan.paths"

@@ -302,6 +302,22 @@ last_rc=0
 last_out=$(cd "$r" && PATH="$work/old-git:$PATH" .githooks/pre-commit 2>&1) || last_rc=$?
 check refuse "git older than 2.40 refuses the commit" 'needs git 2\.40'
 
+# 18. A replace ref cannot show the scan a clean blob in place of the staged one (the commit records the real blob).
+r=$(new_repo replace)
+{ printf '#!/usr/bin/env bash\n%s\n' "$hdr"; printf 'key=%s\n' "$(fake_secret)"; } > "$r/s.sh"
+git -C "$r" add s.sh
+clean_blob=$(printf '#!/usr/bin/env bash\n%s\necho hi\n' "$hdr" | git -C "$r" hash-object -w --stdin)
+git -C "$r" replace -f "$(git -C "$r" rev-parse :s.sh)" "$clean_blob"
+try_commit "$r"
+check refuse "staged secret is refused although a replace ref maps its blob to a clean one" 'gitleaks found a secret'
+
+# 19. A file name ending in CR is scanned and passes when clean (git hash-object --stdin-paths would strip the CR).
+r=$(new_repo cr-name)
+printf 'clean\n' > "$r/note"$'\r'
+git -C "$r" add "note"$'\r'
+try_commit "$r"
+check pass "clean staged file whose name ends in CR passes"
+
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
 echo "all pre-commit hook tests passed"
