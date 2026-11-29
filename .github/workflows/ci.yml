@@ -207,6 +207,8 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
       - name: Full-history secret scan (fails closed on errors and incomplete scans)
         run: scripts/scan-history.sh
+      - name: scan-history.sh test suite (needs only git and gitleaks)
+        run: scripts/tests/scan-history.test.sh
       - name: Every commit uses a GitHub noreply identity
         run: scripts/check-identity.sh HEAD
 
