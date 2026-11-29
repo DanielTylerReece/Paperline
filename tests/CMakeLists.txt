@@ -21,8 +21,11 @@ paperline_link_ui(tst_pagecanvas_bench)
 add_test(NAME tst_pagecanvas_bench COMMAND tst_pagecanvas_bench -iterations 1)
 set_tests_properties(tst_pagecanvas_bench PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}" LABELS bench)
 
-# The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails
-# when Main cannot be created or QML reports any warning; QT_FORCE_STDERR_LOGGING keeps those messages in the output.
+# The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
+# Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,
+# critical or fatal message (QML or C++); QT_FORCE_STDERR_LOGGING keeps those messages in the output.
+# Scope: messages from argument parsing up to the first frame, plus the engine and window teardown. Warnings that only
+# later timers, animations or input would trigger are out of scope, and so is QGuiApplication's own construction.
 add_test(NAME app_smoke COMMAND paperline --smoke)
 set_tests_properties(app_smoke PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1"

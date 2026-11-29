@@ -56,7 +56,10 @@ endif()
 cmake_path(APPEND PAPERLINE_CXXQT_EXPORT_DIR qml_modules OUTPUT_VARIABLE PAPERLINE_CXXQT_QML_IMPORT_DIR)
 
 # One version: the Cargo workspace's. AppInfo.version is pl_bridge's CARGO_PKG_VERSION (version.workspace = true), so
-# project(VERSION) must equal it; tst_qml receives it as PAPERLINE_VERSION.
+# project(VERSION) must equal it; the app and tst_qml receive it as PAPERLINE_VERSION. Editing either manifest re-runs
+# this check on the next build.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/Cargo.toml ${CMAKE_SOURCE_DIR}/crates/pl_bridge/Cargo.toml)
 execute_process(
   COMMAND "${Rust_CARGO_CACHED}" metadata --format-version 1 --no-deps --locked --offline
           --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
