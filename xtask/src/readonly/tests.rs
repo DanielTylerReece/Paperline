@@ -455,7 +455,8 @@ fn a_renamed_dependency_is_found_by_its_package_name() {
 }
 
 #[test]
-fn a_member_outside_crates_is_checked_for_testkit() {
+fn a_member_outside_crates_other_than_xtask_is_an_error() {
+    // Round 2: such a member would be neither a product crate nor tooling, so it is refused.
     let dir = clean();
     write(
         dir.path(),
@@ -468,10 +469,210 @@ fn a_member_outside_crates_is_checked_for_testkit() {
         "[package]\nname = \"gen\"\n[dependencies]\npl-testkit = { path = \"../../crates/pl-testkit\" }\n",
     );
     write(dir.path(), "tools/gen/src/main.rs", "fn main() {}\n");
+    let error = run(dir.path()).unwrap_err();
+    assert!(
+        error.contains("tools/gen/Cargo.toml") && error.contains("xtask"),
+        "{error}"
+    );
+}
+
+// --- Fix round 2 ---
+
+#[test]
+fn r2_hyper_util_and_h2_are_other_http_clients() {
+    let dir = clean();
+    write(
+        dir.path(),
+        "crates/pl-store/Cargo.toml",
+        "[package]\nname = \"pl-store\"\n[dependencies]\nhyper-util = \"0.1\"\n[dev-dependencies]\nh2 = \"0.4\"\n",
+    );
     assert_eq!(
         rules(dir.path()),
-        vec![("tools/gen/Cargo.toml".to_owned(), "testkit-dep")]
+        vec![
+            ("crates/pl-store/Cargo.toml".to_owned(), "http-client"),
+            ("crates/pl-store/Cargo.toml".to_owned(), "http-client"),
+        ]
     );
+}
+
+/// A file outside the family that, once pulled in, reaches the private client.
+const SIDE: &str = "crates/pl-sync/src/side.rs";
+
+#[test]
+fn r2_escape_a_path_attribute_on_a_mod_in_the_http_family() {
+    for decl in [
+        "#[path = \"side.rs\"]\nmod side;\n",
+        "#[cfg_attr(unix, path = \"side.rs\")]\nmod side;\n",
+    ] {
+        let dir = clean();
+        write(
+            dir.path(),
+            HTTP,
+            &format!("{decl}pub struct Http {{ client: reqwest::Client }}\n"),
+        );
+        write(
+            dir.path(),
+            SIDE,
+            "pub(crate) fn send(h: &super::Http) { let _ = h.client.put(\"u\"); }\n",
+        );
+        assert_eq!(rules(dir.path()), http_escape(), "{decl}");
+    }
+}
+
+#[test]
+fn r2_escape_include_in_the_http_family() {
+    let dir = clean();
+    write(
+        dir.path(),
+        HTTP,
+        "pub struct Http { client: reqwest::Client }\ninclude!(\"side.rs\");\n",
+    );
+    write(
+        dir.path(),
+        SIDE,
+        "fn send(h: &Http) { let _ = h.client.put(\"u\"); }\n",
+    );
+    assert_eq!(rules(dir.path()), http_escape());
+    // At statement position in a child module too.
+    let dir = clean();
+    write(dir.path(), HTTP, "mod raw;\n");
+    write(
+        dir.path(),
+        "crates/pl-sync/src/http/raw.rs",
+        "fn f() { include!(\"../side.rs\"); }\n",
+    );
+    write(dir.path(), SIDE, "\n");
+    assert_eq!(
+        rules(dir.path()),
+        vec![("crates/pl-sync/src/http/raw.rs".to_owned(), "http-escape")]
+    );
+}
+
+#[test]
+fn r2_escape_include_of_the_http_family_from_another_pl_sync_file() {
+    // mirror.rs would get its own copy of Http, private client field included.
+    let dir = clean();
+    write(
+        dir.path(),
+        HTTP,
+        "pub struct Http { client: reqwest::Client }\n",
+    );
+    write(
+        dir.path(),
+        "crates/pl-sync/src/mirror.rs",
+        "include!(\"http.rs\");\nfn send(h: &Http) { let _ = h.client.put(\"u\"); }\n",
+    );
+    assert_eq!(
+        rules(dir.path()),
+        vec![("crates/pl-sync/src/mirror.rs".to_owned(), "http-escape")]
+    );
+}
+
+#[test]
+fn r2_a_trait_impl_whose_bodies_use_reqwest_passes() {
+    let source = "pub struct HttpTransport { client: reqwest::Client }\nimpl Default for HttpTransport {\n    fn default() -> Self { HttpTransport { client: reqwest::Client::new() } }\n}\n";
+    assert_eq!(http_rules(source), vec![]);
+}
+
+#[test]
+fn r2_taint_is_scoped_to_its_file_and_to_a_path_s_first_segment() {
+    let dir = clean();
+    write(
+        dir.path(),
+        HTTP,
+        "mod tls;\nuse reqwest::Url;\nuse reqwest::Error;\npub struct Http { base: Url }\npub fn check(der: &[u8]) -> Result<usize, rustls::Error> { Ok(der.len()) }\n",
+    );
+    write(
+        dir.path(),
+        "crates/pl-sync/src/http/tls.rs",
+        "pub(super) fn host(u: &url::Url) -> url::Url { u.clone() }\npub(crate) fn fail() -> rustls::Error { rustls::Error::General(String::new()) }\n",
+    );
+    assert_eq!(rules(dir.path()), vec![]);
+}
+
+#[test]
+fn r2_a_child_module_glob_importing_its_parent_is_still_checked() {
+    let dir = clean();
+    write(
+        dir.path(),
+        HTTP,
+        "mod raw;\nuse reqwest::Client;\npub struct Http { client: Client }\n",
+    );
+    write(
+        dir.path(),
+        "crates/pl-sync/src/http/raw.rs",
+        "use super::*;\npub(crate) fn client(h: &Http) -> &Client { &h.client }\n",
+    );
+    assert_eq!(
+        rules(dir.path()),
+        vec![("crates/pl-sync/src/http/raw.rs".to_owned(), "http-escape")]
+    );
+}
+
+#[test]
+fn r2_qt_network_idioms_in_the_app_are_found() {
+    let dir = clean();
+    write(
+        dir.path(),
+        "app/src/reply.cpp",
+        "#include <QNetworkReply>\nvoid f(QQmlEngine &engine) { engine.networkAccessManager()->put(QNetworkRequest(), QByteArray()); }\n",
+    );
+    write(
+        dir.path(),
+        "app/src/rest.cpp",
+        "#include <QRestAccessManager>\nvoid f() { QRestAccessManager rest(nullptr); }\n",
+    );
+    write(
+        dir.path(),
+        "app/CMakeLists.txt",
+        "target_link_libraries(paperline PRIVATE Qt6::Quick\n  Qt6::Network)\n",
+    );
+    write(
+        dir.path(),
+        "app/cmake/other.cmake",
+        "# Qt::Network is never linked\ntarget_link_libraries(x PRIVATE Qt::Gui)\n",
+    );
+    write(
+        dir.path(),
+        "app/sub/CMakeLists.txt",
+        "target_link_libraries(y PRIVATE Qt${QT_VERSION_MAJOR}::Network)\n",
+    );
+    assert_eq!(
+        rules(dir.path()),
+        vec![
+            ("app/CMakeLists.txt".to_owned(), "app-network"),
+            ("app/src/reply.cpp".to_owned(), "app-network"),
+            ("app/src/rest.cpp".to_owned(), "app-network"),
+            ("app/sub/CMakeLists.txt".to_owned(), "app-network"),
+        ]
+    );
+}
+
+#[test]
+fn r2_every_qt_network_class_is_banned_in_the_app() {
+    for class in [
+        "networkAccessManager",
+        "QRestAccessManager",
+        "QNetworkRequest",
+        "QNetworkReply",
+        "QNetworkRequestFactory",
+        "QtNetwork",
+        "QTcpSocket",
+        "QSslSocket",
+        "QWebSocket",
+    ] {
+        let dir = clean();
+        write(
+            dir.path(),
+            "app/src/x.h",
+            &format!("#pragma once\nclass {class};\n"),
+        );
+        assert_eq!(
+            rules(dir.path()),
+            vec![("app/src/x.h".to_owned(), "app-network")],
+            "{class}"
+        );
+    }
 }
 
 #[test]

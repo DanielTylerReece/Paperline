@@ -4,15 +4,17 @@
 //! - **Manifests** are read through `cargo metadata`, so a renamed dependency (`web = { package =
 //!   "reqwest" }`), a workspace-inherited one and a member outside `crates/` are all seen by
 //!   package name. Product crates are the members `crates/<dir>` other than `pl-testkit` and
-//!   `pl-bench`. A `Cargo.toml` under `crates/` that is not a workspace member is an error, not a
-//!   pass. Rules: `reqwest-manifest`, `http-client`, `testkit-dep`.
+//!   `pl-bench`. A `Cargo.toml` under `crates/` that is not a workspace member, and a member
+//!   outside `crates/` other than `xtask`, are errors, not passes. Rules: `reqwest-manifest`,
+//!   `http-client`, `testkit-dep`.
 //! - **Rust sources** of product crates are read as tokens, so comments never count and a file
-//!   that does not tokenise is an error. Rules: `reqwest-file`, `write-verb`, and `http-surface`
-//!   over the http family (`crates/pl-sync/src/http.rs` and `crates/pl-sync/src/http/**`). Only
-//!   `<crate>/target` is skipped.
+//!   that does not tokenise is an error. Rules: `reqwest-file`, `write-verb`, `http-surface`
+//!   over the http family (`crates/pl-sync/src/http.rs` and `crates/pl-sync/src/http/**`), and
+//!   `http-escape` for any `include!` in `crates/pl-sync/src`. Only `<crate>/target` is skipped.
 //! - **The http family** is also parsed with syn for `http-escape` (module `escape`): no reqwest
 //!   value can leave it.
-//! - **The app** (`app/**`) is read as C++/QML/JS tokens for `app-network` (module `app`).
+//! - **The app** (`app/**`): C++/QML/JS sources are read as tokens and its CMake files for Qt
+//!   network links, for `app-network` (module `app`).
 
 mod app;
 mod escape;
@@ -43,7 +45,21 @@ const HTTP_FILE: &str = "crates/pl-sync/src/http.rs";
 const HTTP_DIR: &str = "crates/pl-sync/src/http/";
 const REQWEST_MANIFEST: &str = "crates/pl-sync/Cargo.toml";
 const TESTKIT_MANIFEST: &str = "crates/pl-testkit/Cargo.toml";
-const OTHER_CLIENTS: [&str; 7] = ["hyper", "ureq", "isahc", "curl", "surf", "attohttpc", "awc"];
+const OTHER_CLIENTS: [&str; 9] = [
+    "hyper",
+    "hyper-util",
+    "h2",
+    "ureq",
+    "isahc",
+    "curl",
+    "surf",
+    "attohttpc",
+    "awc",
+];
+/// The one workspace member allowed outside `crates/` (tooling, never shipped).
+const TOOLING_MANIFEST: &str = "xtask/Cargo.toml";
+/// Where `include!` is refused: it could copy the http family's private items into another module.
+const SYNC_SRC: &str = "crates/pl-sync/src/";
 const WRITE_VERBS: [&str; 3] = ["PUT", "DELETE", "PATCH"];
 const HTTP_FILE_BANNED: [&str; 9] = [
     "put", "delete", "patch", "PUT", "DELETE", "PATCH", "request", "Method", "execute",
@@ -180,6 +196,11 @@ fn check_manifests(
     let mut members = BTreeSet::new();
     for package in &metadata.packages {
         let file = rel(root, &package.manifest_path);
+        if !file.starts_with("crates/") && file != TOOLING_MANIFEST {
+            return Err(format!(
+                "{file} is a workspace member outside crates/; only {TOOLING_MANIFEST} may be (product and test crates live under crates/, where every rule applies)"
+            ));
+        }
         members.insert(file.clone());
         let product = file
             .strip_prefix("crates/")
@@ -260,6 +281,15 @@ fn check_source(file: &str, text: &str, findings: &mut Vec<Finding>) -> Result<(
         }
         if surface && HTTP_FILE_BANNED.contains(&token.as_str()) {
             seen.push(("http-surface", format!("identifier `{token}`")));
+        }
+        if file.starts_with(SYNC_SRC)
+            && token == "include"
+            && flat.get(i + 1).is_some_and(|t| t == "!")
+        {
+            seen.push((
+                "http-escape",
+                "`include!` in pl-sync/src: it can pull code into the http family, or copy the family's private items into another module".to_owned(),
+            ));
         }
     }
     // One finding per (file, rule): the first occurrence names it.
