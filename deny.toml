@@ -41,12 +41,12 @@ ignore = false
 
 # mupdf-rs declares the deprecated SPDX id AGPL-3.0; its LICENSE is the AGPLv3 text; read as AGPL-3.0-only.
 [[licenses.clarify]]
-crate = "mupdf"
+crate = "mupdf@0.8.0"
 expression = "AGPL-3.0-only"
 license-files = [{ path = "LICENSE", hash = 0x5dc0273a }]
 
 [[licenses.clarify]]
-crate = "mupdf-sys"
+crate = "mupdf-sys@0.8.0"
 expression = "AGPL-3.0-only"
 license-files = [{ path = "mupdf/COPYING", hash = 0x5dc0273a }]
 
