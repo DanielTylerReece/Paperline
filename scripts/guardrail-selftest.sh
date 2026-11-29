@@ -8,9 +8,19 @@
 #             instructions; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
+# The secret checks run with a no-rules GITLEAKS_CONFIG exported, so the guards are also shown to ignore the environment.
 # Prints one PASS or FAIL line per check, 12 in all, then `guardrail self-test: <p> passed, <f> failed`.
-# Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exits 0 only when every check passes; 2 = setup error.
-set -euo pipefail
+# Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
+# 2 = a setup step failed (nothing was proven).
+set -Eeuo pipefail
+# Any failure not handled below is a broken setup step (clone, hook install, branch switch, reset), never a check
+# result: report it and exit 2. A failing command substitution exits quietly; the shell that waited on it reports.
+# shellcheck disable=SC2329 # invoked by trap ERR
+setup_failed() {
+  if ((BASHPID == $$)); then echo "guardrail self-test: setup failed at line $2 (exit $1): $3" >&2; fi
+  exit 2
+}
+trap 'setup_failed $? $LINENO "$BASH_COMMAND"' ERR
 
 root=$(git rev-parse --show-toplevel)
 # The caller's repository-local git environment (GIT_DIR, GIT_INDEX_FILE, ..., set when run from a hook) and identity
@@ -95,9 +105,10 @@ run scripts/scan-history.sh
 verdict "scan-history.sh passes the clean history" 0 "scan-history: no leaks in"
 reset_to_start
 git switch --quiet -c test/fake-key
-printf 'github_token = "ghp_%s"\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)" >fake-key.txt
+printf 'title = "no rules"\n' >"$work/no-rules.toml" # exported as GITLEAKS_CONFIG below: the guards must ignore it
+printf 'github_token = "ghp_%s"\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36 || true)" >fake-key.txt
 git add fake-key.txt
-run git commit -m 'test: fake key'
+run env GITLEAKS_CONFIG="$work/no-rules.toml" git commit -m 'test: fake key'
 if [[ "$code" == 1 ]] && grep -qF 'gitleaks found a secret' "$log" && fake_key_found; then
   pass "pre-commit hook refuses a fake key"
 else
@@ -107,7 +118,7 @@ fi
 if ! git diff --cached --quiet && ! git commit --quiet --no-verify -m 'test: fake key forced past the hook' >"$log" 2>&1; then
   fail "scan-history.sh finds the fake key forced past the hook (cannot commit it with --no-verify)"
 else
-  run scripts/scan-history.sh
+  run env GITLEAKS_CONFIG="$work/no-rules.toml" scripts/scan-history.sh
   if [[ "$code" == 1 ]] && fake_key_found; then
     pass "scan-history.sh finds the fake key forced past the hook"
   else
@@ -163,4 +174,6 @@ else
 fi
 
 echo "guardrail self-test: $passed passed, $failed failed"
-((failed == 0))
+if ((failed > 0)); then
+  exit 1
+fi
