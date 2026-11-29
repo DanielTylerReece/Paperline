@@ -16,8 +16,10 @@ permissions:
   contents: read
 
 concurrency:
-  # One group per event and ref, so a scheduled or manual run never displaces a pending push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A push run is keyed by its commit, so it is never cancelled or displaced by another run. A pull request's
+  # runs share one group, and a new push to it cancels the superseded run. Scheduled and manual runs get a group
+  # per event and ref, so they never touch push or pull-request runs.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -27,6 +29,7 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   ARCH_ARCHIVE_DATE: "2026/11/27"
+  CTEST_NO_TESTS_ACTION: error # a ctest call that selects no tests fails instead of passing
 
 jobs:
   fmt:
@@ -41,13 +44,22 @@ jobs:
       - name: Arch packages (frozen archive date)
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-          pacman -Syyuu --noconfirm --needed git rustup clang qt6-declarative
+          pacman -Syyuu --noconfirm --needed git rustup clang qt6-declarative gitleaks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The workspace belongs to the runner's user and steps run as root, so git refuses it as dubious ownership
+      # once actions/checkout has removed its own temporary exception.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: git ls-files -z '*.cpp' '*.h' | xargs -0 --no-run-if-empty clang-format --dry-run -Werror
       - run: scripts/check-qmlformat.sh
       - run: scripts/check-spdx.sh
+      - name: pre-commit hook tests
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1" # its throwaway repositories lie outside the checkout and its rust-toolchain.toml
+        run: scripts/tests/pre-commit.test.sh
 
   lint:
     if: github.event_name != 'schedule'
@@ -57,12 +69,15 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /var/cache/pacman/pkg
-          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-qt
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-lint
       - name: Arch packages (frozen archive date)
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
           pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -84,6 +99,9 @@ jobs:
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
           pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo nextest run --workspace --locked
@@ -110,12 +128,15 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /var/cache/pacman/pkg
-          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-qt
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-sanitizers
       - name: Arch packages (frozen archive date)
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
           pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_SANITIZE=ON
       - run: cmake --build build-asan
@@ -128,6 +149,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: valgrind, and GNU awk as awk
         # scripts/bench-gate.sh reads Cargo.toml with POSIX bracket expressions ([[:space:]]); the runner's
         # default awk is mawk, so put gawk first on PATH for the steps that follow.
@@ -161,6 +183,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask bench-coverage
@@ -173,6 +197,7 @@ jobs:
         with:
           fetch-depth: 0 # scripts/scan-history.sh refuses a shallow clone
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: gitleaks 8.30.1 (checksum-verified release binary)
         run: |
           curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
@@ -189,6 +214,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - name: cargo-deny 0.22.2 (checksum-verified release binary)
         run: |

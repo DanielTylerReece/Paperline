@@ -1,5 +1,7 @@
 # Contributing to Paperline
 
+Paperline is licensed under AGPL-3.0-or-later, and contributions are accepted under the same licence (inbound = outbound): by opening a pull request you license your contribution under AGPL-3.0-or-later.
+
 ## Rules and what enforces them
 
 | Rule | Enforced by |
@@ -19,9 +21,14 @@
 ## Setup
 
 ```sh
+rustup toolchain install
 scripts/check-toolchain.sh
 scripts/install-hooks.sh
+git config user.name "<name>"
+git config user.email "<id>+<user>@users.noreply.github.com"
 ```
+
+Set the name and email in this clone's own config (no `--global`). The hook checks the email, and `scripts/guardrail-selftest.sh` copies both into its throwaway clone and stops if either is missing.
 
 ## Benchmarks
 
@@ -49,3 +56,5 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 cmake --build build && ctest --test-dir build --output-on-failure
 cargo xtask bench-coverage && scripts/bench-gate.sh main
 ```
+
+After changing the hook or a script in `scripts/`, also run `scripts/guardrail-selftest.sh`.
