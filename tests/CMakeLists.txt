@@ -26,12 +26,20 @@ set_tests_properties(app_smoke PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1"
   TIMEOUT 60)
 
-# QML lint with zero warnings allowed: the app module (same arguments as Qt's paperline_ui_qmllint
-# target) and the test files.
-add_test(NAME qmllint_module
-  COMMAND Qt6::qmllint --max-warnings 0 @${CMAKE_BINARY_DIR}/app/.rcc/qmllint/paperline_ui.rsp
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/app)
+# QML lint with zero warnings allowed (MaxWarnings=0 in the repository's .qmllint.ini). Nothing is listed by hand:
+# - qmllint_files builds Qt's all_qmllint target, which lints every file of every qt_add_qml_module module;
+# - qmllint_modules builds all_qmllint_module, which runs qmllint --module on each of them (every exported type, its
+#   properties and its methods must resolve);
+# - qmllint_tests lints every tests/qml/tst_*.qml file.
+# The first two run the build tool in this build tree, so they hold a lock and never run at the same time.
+add_test(NAME qmllint_files COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target all_qmllint)
+add_test(NAME qmllint_modules COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target all_qmllint_module)
+set_tests_properties(qmllint_files qmllint_modules PROPERTIES RESOURCE_LOCK paperline_build_tree)
+file(GLOB PAPERLINE_QML_TEST_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_*.qml)
+if(NOT PAPERLINE_QML_TEST_FILES)
+  message(FATAL_ERROR "no tests/qml/tst_*.qml files to lint")
+endif()
 add_test(NAME qmllint_tests
   COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${CMAKE_BINARY_DIR}/cxxqt/qml_modules
-          ${CMAKE_CURRENT_SOURCE_DIR}/qml/tst_main.qml)
-set_tests_properties(qmllint_module qmllint_tests PROPERTIES LABELS lint)
+          ${PAPERLINE_QML_TEST_FILES})
+set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)
