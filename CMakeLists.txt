@@ -9,7 +9,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PAPERLINE_SANITIZE "Build the C++ side with ASan and UBSan" OFF)
 if(PAPERLINE_SANITIZE)
-  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR "PAPERLINE_SANITIZE needs GCC or Clang, found ${CMAKE_CXX_COMPILER_ID}")
+  endif()
+  set(PAPERLINE_SANITIZE_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  add_compile_options(${PAPERLINE_SANITIZE_FLAGS})
   add_link_options(-fsanitize=address,undefined)
 endif()
 
@@ -31,6 +35,12 @@ FetchContent_Declare(CxxQt
 FetchContent_MakeAvailable(Corrosion CxxQt)
 
 cxx_qt_import_crate(MANIFEST_PATH Cargo.toml CRATES pl_bridge LOCKED QT_MODULES Qt::Core Qt::Qml)
+if(PAPERLINE_SANITIZE)
+  # The bridge C++ (cxx-qt glue, moc output, cxx-qt-lib) is compiled by the cc crate inside cargo, which only reads CXXFLAGS.
+  # Never RUSTFLAGS: the Rust code stays uninstrumented.
+  list(JOIN PAPERLINE_SANITIZE_FLAGS " " PAPERLINE_SANITIZE_CXXFLAGS)
+  corrosion_set_env_vars(pl_bridge "CXXFLAGS=${PAPERLINE_SANITIZE_CXXFLAGS}")
+endif()
 cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
 
 add_subdirectory(app)
