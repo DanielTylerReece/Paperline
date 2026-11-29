@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Public functions excused from benchmarking (spec §16.2). Every entry needs a reason:
+#
+# [[exempt]]
+# path = "pl_crate::module::function"
+# reason = "why a benchmark would measure nothing useful"
