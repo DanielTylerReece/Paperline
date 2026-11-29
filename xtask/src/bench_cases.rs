@@ -2,25 +2,31 @@
 //! Reads the benchmark cases in a crate's `benches/cases.rs` and checks that each harness file
 //! (`benches/divan.rs`, `benches/gungraun.rs`) includes and expands them.
 //!
-//! `cases.rs` must define `macro_rules! cases` exactly once, with exactly one rule,
-//! `($h:ident) => { pl_bench::benches! { $h; .. } }`, and no `cfg`/`cfg_attr` on the macro or the
-//! file. A `benches!` anywhere else is an error, so cases behind another macro, a rule that never
-//! matches or a `cfg` are never counted. A harness file must contain `include!("cases.rs");` and
-//! `cases!(<harness>);` once each at its top level without `cfg`/`cfg_attr`, and must not define
-//! its own `cases` macro.
+//! `cases.rs` may contain only `macro_rules! cases`, defined once, with exactly one rule,
+//! `($h:ident) => { pl_bench::benches! { $h; .. } }` (that exact path, so a local `benches` macro
+//! cannot stand in), and no `cfg`/`cfg_attr` on the macro or the file. Cases behind another macro,
+//! a rule that never matches, a `cfg` or a shadowing item are therefore never counted. A harness
+//! file must contain `include!("cases.rs");` and `cases!(<harness>);` once each at its top level
+//! without `cfg`/`cfg_attr`, and may not contain `mod`, `macro_rules!`, `extern crate` or
+//! `use .. as` items (any of which could shadow the crate or the macros the cases name).
 //!
-//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. Its calls are the paths
-//! in `body` that are called right where they are written (`p(..)`), read from identifier and
-//! punctuation tokens only: string literals, macro invocations (`stringify!(..)`, `format!(..)`)
-//! and paths that are only named do not count. Residual: a token check cannot tell a call in a
-//! branch that never runs (`if false { pl_x::f() }`) from a real one.
+//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `body` may not define
+//! items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a path in it cannot be bent to a
+//! local item. Its calls are the paths in `body` that are called right where they are written
+//! (`p(..)`), read from identifier and punctuation tokens only: string literals, macro invocations
+//! (`stringify!(..)`, `format!(..)`) and paths that are only named do not count.
+//!
+//! Residuals a token check cannot catch: a call that never runs, in a branch never taken
+//! (`if false { pl_x::f() }`) or in a closure never called (`let _ = || pl_x::f();`). Nested
+//! functions, which might never be called either, are rejected as items. A glob `use` in a harness
+//! file that imports a module named like the crate is not detected.
 
 use crate::public_fns::is_keyword;
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream, Parser};
-use syn::{Attribute, Ident, Item, Token};
+use syn::{Attribute, Ident, Item, Token, UseTree};
 
 /// One benchmark case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,29 +51,21 @@ pub fn cases(source: &str) -> Result<Vec<Case>, String> {
     }
     let mut found = None;
     for item in &file.items {
-        match item {
-            Item::Macro(m)
-                if m.mac.path.is_ident("macro_rules")
-                    && m.ident.as_ref().is_some_and(|i| i == "cases") =>
-            {
-                if found.is_some() {
-                    return Err("cases.rs defines `macro_rules! cases` more than once".to_owned());
-                }
-                if has_cfg(&m.attrs) {
-                    return Err(
-                        "cases.rs: `cfg`/`cfg_attr` on `macro_rules! cases` is not allowed"
-                            .to_owned(),
-                    );
-                }
-                found = Some(m.mac.tokens.clone());
-            }
-            other if mentions_benches(other.to_token_stream()) => {
-                return Err(
-                    "cases.rs: `benches!` is only read inside `macro_rules! cases`".to_owned(),
-                );
-            }
-            _ => {}
+        let Item::Macro(m) = item else {
+            return Err("cases.rs may contain only `macro_rules! cases`".to_owned());
+        };
+        if !m.mac.path.is_ident("macro_rules") || m.ident.as_ref().is_none_or(|i| i != "cases") {
+            return Err("cases.rs may contain only `macro_rules! cases`".to_owned());
         }
+        if found.is_some() {
+            return Err("cases.rs defines `macro_rules! cases` more than once".to_owned());
+        }
+        if has_cfg(&m.attrs) {
+            return Err(
+                "cases.rs: `cfg`/`cfg_attr` on `macro_rules! cases` is not allowed".to_owned(),
+            );
+        }
+        found = Some(m.mac.tokens.clone());
     }
     let tokens = found.ok_or("cases.rs defines no `macro_rules! cases`")?;
     let (metavar, body) = rule.parse2(tokens).map_err(|e| format!("{SHAPE}: {e}"))?;
@@ -90,18 +88,21 @@ pub fn check_harness(source: &str, harness: &str) -> Result<(), String> {
     }
     let (mut includes, mut invocations) = (0, 0);
     for item in &file.items {
+        let shadowing = match item {
+            Item::Mod(_) | Item::ExternCrate(_) => true,
+            Item::Macro(m) => m.mac.path.is_ident("macro_rules"),
+            Item::Use(u) => renames(&u.tree),
+            _ => false,
+        };
+        if shadowing {
+            return Err(
+                "may not contain `mod`, `macro_rules!`, `extern crate` or `use .. as` items"
+                    .to_owned(),
+            );
+        }
         let Item::Macro(m) = item else {
             continue;
         };
-        if m.mac.path.is_ident("macro_rules") {
-            if m.ident.as_ref().is_some_and(|i| i == "cases") {
-                return Err(
-                    "defines its own `cases` macro, which would replace the one in cases.rs"
-                        .to_owned(),
-                );
-            }
-            continue;
-        }
         if has_cfg(&m.attrs) {
             continue;
         }
@@ -132,15 +133,24 @@ fn has_cfg(attrs: &[Attribute]) -> bool {
         .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
 }
 
-/// True when `tokens` contain a `benches!` invocation at any depth.
-fn mentions_benches(tokens: TokenStream) -> bool {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    trees.iter().enumerate().any(|(i, tree)| match tree {
-        TokenTree::Ident(id) => {
-            id == "benches"
-                && matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-        }
-        TokenTree::Group(g) => mentions_benches(g.stream()),
+/// True when a `use` tree renames anything (`a as b`).
+fn renames(tree: &UseTree) -> bool {
+    match tree {
+        UseTree::Path(p) => renames(&p.tree),
+        UseTree::Group(g) => g.items.iter().any(renames),
+        UseTree::Rename(_) => true,
+        UseTree::Name(_) | UseTree::Glob(_) => false,
+    }
+}
+
+/// Item keywords a run body may not contain.
+const ITEM_KEYWORDS: [&str; 6] = ["mod", "fn", "use", "impl", "extern", "macro_rules"];
+
+/// True when `tokens` contain an item keyword at any depth.
+fn defines_items(tokens: TokenStream) -> bool {
+    tokens.into_iter().any(|tree| match tree {
+        TokenTree::Ident(id) => ITEM_KEYWORDS.iter().any(|k| id == k),
+        TokenTree::Group(g) => defines_items(g.stream()),
         _ => false,
     })
 }
@@ -170,7 +180,11 @@ fn rule(input: ParseStream) -> syn::Result<(Ident, TokenStream)> {
     }
     let body = (|t: ParseStream| {
         let path = t.call(syn::Path::parse_mod_style)?;
-        if path.segments.last().is_none_or(|s| s.ident != "benches") {
+        let exact = path.leading_colon.is_none()
+            && path.segments.len() == 2
+            && path.segments[0].ident == "pl_bench"
+            && path.segments[1].ident == "benches";
+        if !exact {
             return Err(syn::Error::new_spanned(
                 &path,
                 "expected `pl_bench::benches!`",
@@ -207,6 +221,14 @@ impl Parse for CaseList {
             let content;
             syn::braced!(content in input);
             let run = run_body(&content)?;
+            if defines_items(run.clone()) {
+                return Err(syn::Error::new(
+                    id.span(),
+                    format!(
+                        "case {id}: the run body may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`)"
+                    ),
+                ));
+            }
             cases.push(Case {
                 id: id.to_string(),
                 path_text: path
@@ -392,7 +414,7 @@ mod tests {
     #[test]
     fn file_without_a_cases_macro_is_an_error() {
         assert_eq!(
-            cases("fn main() {}").unwrap_err(),
+            cases("// SPDX-License-Identifier: AGPL-3.0-or-later\n").unwrap_err(),
             "cases.rs defines no `macro_rules! cases`"
         );
     }
@@ -436,16 +458,54 @@ mod tests {
     }
 
     #[test]
-    fn benches_outside_macro_rules_cases_is_an_error() {
+    fn cases_rs_may_contain_only_the_cases_macro() {
+        let err = "cases.rs may contain only `macro_rules! cases`";
         let top =
             "pl_bench::benches! { divan; a => pl_x::a { setup: (), run: |u: ()| pl_x::a() } }";
-        let err = "cases.rs: `benches!` is only read inside `macro_rules! cases`";
         assert_eq!(cases(top).unwrap_err(), err);
-        let other_macro = format!(
-            "{}macro_rules! never {{ () => {{ pl_bench::benches! {{ divan; }} }}; }}\n",
-            wrap("a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }")
-        );
-        assert_eq!(cases(&other_macro).unwrap_err(), err);
+        let good = wrap("a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }");
+        for extra in [
+            "macro_rules! never { () => { pl_bench::benches! { divan; } }; }",
+            "macro_rules! benches { ($($t:tt)*) => {}; }",
+            "mod pl_x { pub fn a() {} }",
+            "use pl_x::Tr;",
+            "fn helper() {}",
+        ] {
+            assert_eq!(
+                cases(&format!("{good}{extra}\n")).unwrap_err(),
+                err,
+                "{extra}"
+            );
+            assert_eq!(
+                cases(&format!("{extra}\n{good}")).unwrap_err(),
+                err,
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_body_may_not_define_items() {
+        for body in [
+            "{ mod pl_x { pub fn a() {} } pl_x::a() }",
+            "{ fn a() {} pl_x::a() }",
+            "{ use pl_x::a as b; b() }",
+            "{ struct X; impl X {} pl_x::a() }",
+            "{ unsafe extern \"C\" { fn a(); } pl_x::a() }",
+            "{ macro_rules! m { () => {} } pl_x::a() }",
+            "(|| { mod inner {} })()",
+        ] {
+            let err = cases(&wrap(&format!(
+                "a => pl_x::a {{ setup: (), run: |u: ()| {body} }}"
+            )))
+            .unwrap_err();
+            assert!(
+                err.contains(
+                    "case a: the run body may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`)"
+                ),
+                "{body}\n{err}"
+            );
+        }
     }
 
     #[test]
@@ -488,6 +548,13 @@ mod tests {
             format!(
                 "macro_rules! cases {{ ($h:ident) => {{ pl_bench::not_benches! {{ $h; {case} }} }}; }}"
             ),
+            format!("macro_rules! cases {{ ($h:ident) => {{ benches! {{ $h; {case} }} }}; }}"),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ ::pl_bench::benches! {{ $h; {case} }} }}; }}"
+            ),
+            format!(
+                "macro_rules! cases {{ ($h:ident) => {{ other::benches! {{ $h; {case} }} }}; }}"
+            ),
         ];
         for src in &bad {
             let err = cases(src).unwrap_err();
@@ -528,7 +595,7 @@ mod tests {
             "include!(\"cases.rs\");\n#[cfg(any())]\ncases!(divan);\n",
             "#[cfg_attr(unix, cfg(any()))]\ninclude!(\"cases.rs\");\ncases!(divan);\n",
             "include!(\"cases.rs\");\ncases!(divan);\ncases!(divan);\n",
-            "include!(\"cases.rs\");\nmod off { cases!(divan); }\n",
+            "include!(\"cases.rs\");\nfn main() { cases!(divan); }\n",
         ] {
             assert_eq!(check_harness(bad, "divan").unwrap_err(), missing, "{bad}");
         }
@@ -536,13 +603,23 @@ mod tests {
             check_harness(&format!("#![cfg(any())]\n{good}"), "divan").unwrap_err(),
             "`cfg`/`cfg_attr` on the file is not allowed"
         );
-        assert_eq!(
-            check_harness(
-                &format!("{good}macro_rules! cases {{ ($h:ident) => {{}}; }}\n"),
-                "divan"
-            )
-            .unwrap_err(),
-            "defines its own `cases` macro, which would replace the one in cases.rs"
-        );
+        let restricted =
+            "may not contain `mod`, `macro_rules!`, `extern crate` or `use .. as` items";
+        for item in [
+            "macro_rules! cases { ($h:ident) => {}; }",
+            "macro_rules! helper { () => {}; }",
+            "mod pl_x { pub fn a() {} }",
+            "extern crate pl_bench as pl_x;",
+            "use other::thing as pl_x;",
+            "use other::{a, b as pl_x};",
+        ] {
+            assert_eq!(
+                check_harness(&format!("{good}{item}\n"), "divan").unwrap_err(),
+                restricted,
+                "{item}"
+            );
+        }
+        let allowed = format!("use gungraun::prelude::*;\nuse pl_x::Tr;\n{good}");
+        assert_eq!(check_harness(&allowed, "divan"), Ok(()));
     }
 }

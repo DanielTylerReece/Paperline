@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(code, 2);
         assert_eq!(out, "bench-coverage FAILED: 1 public functions checked\n");
         assert!(
-            err.starts_with("bench-coverage: x/src/lib.rs: macro invocation `include!`"),
+            err.starts_with("bench-coverage: x/src/lib.rs: invocation 1 of macro `include!`"),
             "{err}"
         );
     }

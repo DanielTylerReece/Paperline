@@ -3,10 +3,21 @@
 //!
 //! A case covers a function when its declared path and at least one path its run body calls
 //! both resolve to that function (the defining path or any re-export, see [`public_fns`]). Each
-//! case covers at most one function: a trait path such as `pl_x::Tr::m` names the default method
-//! and every implementation, and each of those needs its own case. Cases only cover functions of
-//! the crate whose `benches/cases.rs` holds them. Every finding and error is collected before the
-//! check ends.
+//! case covers at most one function, assigned by a maximum matching, and only functions of the
+//! crate whose `benches/cases.rs` holds it. Every finding and error is collected before the check
+//! ends.
+//!
+//! Limit (documented, not checked): a trait path such as `pl_x::Tr::m` names the default method
+//! and every implementation of `m`, so it needs one case per implementation, but which
+//! implementation a case exercises is decided by the type of the receiver expression in its run
+//! body (`pl_x::Tr::m(&x)`), which a token scanner cannot infer. Matching the closure's argument
+//! type against impl self types would be wrong whenever the receiver is derived from the argument
+//! (`&v[0]`, `&pair.0`). Cases can name the implementation instead: `pl_x::Type::m` resolves to
+//! the impl for that crate type.
+//!
+//! Every library crate must inherit the workspace lints, and the workspace must deny
+//! `unnameable_types`, so no public function can return a type whose methods the scanner cannot
+//! reach by name.
 
 use crate::bench_cases::{self, Case};
 use crate::exemptions;
@@ -65,7 +76,7 @@ impl fmt::Display for Report {
         for path in &self.unknown_benches {
             writeln!(
                 f,
-                "UNKNOWN bench path (not a public fn at its defining path): {path}"
+                "UNKNOWN bench path (names no public function of its crate, by defining path or re-export): {path}"
             )?;
         }
         for path in &self.stale_exemptions {
@@ -152,19 +163,32 @@ pub fn run(root: &Path) -> Result<Report, String> {
     let crates = workspace::lib_crates(&workspace::cargo_metadata(root)?)?;
     let exempt = exemptions::load(&root.join("bench-exempt.toml"))?;
     let mut report = Report::default();
+    check_workspace_lints(root, &mut report.errors);
     let mut ids = BTreeSet::new();
     let mut used_macros = BTreeSet::new();
     for krate in &crates {
+        check_crate_lints(krate, &mut report.errors);
         let api = public_fns::scan(&krate.ident, &krate.src_root);
         report.errors.extend(api.errors.iter().cloned());
         for opaque in &api.opaque {
-            let key = (relative(root, &opaque.file), opaque.mac.clone());
+            let key = (
+                relative(root, &opaque.file),
+                opaque.mac.clone(),
+                opaque.ordinal,
+            );
             if exempt.macros.contains(&key) {
                 used_macros.insert(key);
             } else {
-                let (file, mac) = key;
+                let (file, mac, n) = key;
+                let what = if opaque.attr {
+                    format!(
+                        "invocation {n} of attribute macro `#[{mac}]` hides what the item expands to"
+                    )
+                } else {
+                    format!("invocation {n} of macro `{mac}!` has no items the gate can read")
+                };
                 report.errors.push(format!(
-                    "{file}: macro invocation `{mac}!` has no items the gate can read; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"{file}\", macro = \"{mac}\", reason = \"..\")"
+                    "{file}: {what}; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"{file}\", macro = \"{mac}\", invocation = {n}, reason = \"..\")"
                 ));
             }
         }
@@ -176,7 +200,7 @@ pub fn run(root: &Path) -> Result<Report, String> {
     report.stale_macro_exemptions = exempt
         .macros
         .difference(&used_macros)
-        .map(|(file, mac)| format!("{file} {mac}!"))
+        .map(|(file, mac, n)| format!("{file} {mac}! #{n}"))
         .collect();
     Ok(report)
 }
@@ -213,6 +237,47 @@ fn load_cases(krate: &LibCrate, errors: &mut Vec<String>) -> Vec<Case> {
     cases
 }
 
+/// The workspace must deny `unnameable_types` (see the module documentation).
+fn check_workspace_lints(root: &Path, errors: &mut Vec<String>) {
+    let manifest = root.join("Cargo.toml");
+    let level = read_toml(&manifest).ok().and_then(|toml| {
+        let lint = toml
+            .get("workspace")?
+            .get("lints")?
+            .get("rust")?
+            .get("unnameable_types")?;
+        let level = lint.as_str().or_else(|| lint.get("level")?.as_str())?;
+        Some(level.to_owned())
+    });
+    if !matches!(level.as_deref(), Some("deny" | "forbid")) {
+        errors.push(format!(
+            "{}: `[workspace.lints.rust] unnameable_types` must be \"deny\" or \"forbid\" (a `pub` type in a private module returned by a public fn would hide its methods)",
+            manifest.display()
+        ));
+    }
+}
+
+/// A library crate must inherit the workspace lints, or `unnameable_types` does not apply to it.
+fn check_crate_lints(krate: &LibCrate, errors: &mut Vec<String>) {
+    let manifest = krate.manifest_dir.join("Cargo.toml");
+    let inherits = read_toml(&manifest).ok().is_some_and(|toml| {
+        toml.get("lints")
+            .and_then(|lints| lints.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    });
+    if !inherits {
+        errors.push(format!(
+            "{}: library crates must inherit the workspace lints (`[lints] workspace = true`), which deny unnameable_types",
+            manifest.display()
+        ));
+    }
+}
+
+fn read_toml(path: &Path) -> Result<toml::Table, String> {
+    read(path).and_then(|source| toml::from_str(&source).map_err(|e| e.to_string()))
+}
+
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("reading: {e}"))
 }
@@ -233,7 +298,13 @@ pub(crate) mod fixture {
     use std::path::Path;
 
     /// The manifest of member `x`: package `pl-x` (crate `pl_x`) with both bench targets.
-    pub const MEMBER_TOML: &str = "[package]\nname = \"pl-x\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobenches = false\n\n[[bench]]\nname = \"divan\"\nharness = false\n\n[[bench]]\nname = \"gungraun\"\nharness = false\n";
+    pub const MEMBER_TOML: &str = "[package]\nname = \"pl-x\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobenches = false\n\n[[bench]]\nname = \"divan\"\nharness = false\n\n[[bench]]\nname = \"gungraun\"\nharness = false\n\n[lints]\nworkspace = true\n";
+    /// The workspace manifest for `members` (a TOML array body such as `"x", "y"`).
+    pub fn root_toml(members: &str) -> String {
+        format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [{members}]\n\n[workspace.lints.rust]\nunnameable_types = \"deny\"\n"
+        )
+    }
     pub const DIVAN: &str = "include!(\"cases.rs\");\ncases!(divan);\nfn main() {}\n";
     pub const GUNGRAUN: &str = "include!(\"cases.rs\");\ncases!(gungraun);\n";
 
@@ -255,11 +326,7 @@ pub(crate) mod fixture {
     pub fn workspace(lib: &str, cases: &str, exempt: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(
-            root,
-            "Cargo.toml",
-            "[workspace]\nresolver = \"3\"\nmembers = [\"x\"]\n",
-        );
+        write(root, "Cargo.toml", &root_toml("\"x\""));
         write(root, "bench-exempt.toml", exempt);
         write(root, "x/Cargo.toml", MEMBER_TOML);
         write(root, "x/src/lib.rs", lib);
@@ -421,7 +488,7 @@ mod tests {
                    impl Tr for u16 {}\n\
                    pub struct S;\nimpl Tr for S { fn m(&self) -> u8 { 2 } }\n";
         let via_trait = "m8 => pl_x::Tr::m { setup: 1u8, run: |v: u8| pl_x::Tr::m(&v) }";
-        let via_type = "ms => pl_x::S::m { setup: pl_x::S, run: |s: pl_x::S| { use pl_x::Tr; pl_x::S::m(&s) } }";
+        let via_type = "ms => pl_x::S::m { setup: pl_x::S, run: |s: pl_x::S| pl_x::S::m(&s) }";
         let report = check_src(lib, &format!("{via_trait}\n{via_type}"), &[]);
         assert_eq!(report.public, 3);
         assert_eq!(report.missing, vec!["pl_x::Tr::m"], "{report}");
@@ -463,15 +530,15 @@ mod tests {
             missing: vec!["pl_x::a".into()],
             unknown_benches: vec!["pl_x::b".into()],
             stale_exemptions: vec!["pl_x::c".into()],
-            stale_macro_exemptions: vec!["x/src/lib.rs include!".into()],
+            stale_macro_exemptions: vec!["x/src/lib.rs include! #1".into()],
             errors: vec!["not printed by Display".into()],
         };
         assert_eq!(
             every.to_string(),
             "MISSING benchmark: pl_x::a\n\
-             UNKNOWN bench path (not a public fn at its defining path): pl_x::b\n\
+             UNKNOWN bench path (names no public function of its crate, by defining path or re-export): pl_x::b\n\
              STALE exemption (no such public fn): pl_x::c\n\
-             STALE exemption (no such macro invocation): x/src/lib.rs include!\n\
+             STALE exemption (no such macro invocation): x/src/lib.rs include! #1\n\
              bench-coverage FAILED: 1 public functions checked\n"
         );
     }
@@ -501,15 +568,11 @@ mod tests {
              o => pl_x::other { setup: (), run: |u: ()| pl_x::other() }\n\
              n => pl_x::nope { setup: (), run: |u: ()| pl_x::nope() }",
             "[[exempt]]\npath = \"pl_x::gone\"\nreason = \"r\"\n\
-             [[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"never\"\nreason = \"r\"\n",
+             [[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"never\"\ninvocation = 1\nreason = \"r\"\n",
         );
         let root = dir.path();
         // A second member without a gungraun harness.
-        write(
-            root,
-            "Cargo.toml",
-            "[workspace]\nresolver = \"3\"\nmembers = [\"x\", \"y\"]\n",
-        );
+        write(root, "Cargo.toml", &fixture::root_toml("\"x\", \"y\""));
         write(
             root,
             "y/Cargo.toml",
@@ -529,7 +592,7 @@ mod tests {
         assert_eq!(
             report.errors,
             vec![
-                "x/src/lib.rs: macro invocation `include!` has no items the gate can read; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"include\", reason = \"..\")".to_owned(),
+                "x/src/lib.rs: invocation 1 of macro `include!` has no items the gate can read; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"include\", invocation = 1, reason = \"..\")".to_owned(),
                 "case a declares pl_x::a but its run body does not call it; call it by its full path, e.g. `pl_x::a(..)`".to_owned(),
                 format!(
                     "{}: not a bench target of pl_y that builds by default (a [[bench]] without required-features)",
@@ -541,7 +604,10 @@ mod tests {
         assert_eq!(report.missing, vec!["pl_x::a", "pl_x::b"]);
         assert_eq!(report.unknown_benches, vec!["pl_x::nope"]);
         assert_eq!(report.stale_exemptions, vec!["pl_x::gone"]);
-        assert_eq!(report.stale_macro_exemptions, vec!["x/src/lib.rs never!"]);
+        assert_eq!(
+            report.stale_macro_exemptions,
+            vec!["x/src/lib.rs never! #1"]
+        );
         assert_eq!(report.public, 4);
         assert_eq!(report.exit_code(), 2);
     }
@@ -549,12 +615,63 @@ mod tests {
     #[test]
     fn run_accepts_an_exempted_macro_invocation() {
         let dir = fixture::workspace(
-            "include!(\"gen.rs\");\npub fn a() {}\n",
-            CASE_A,
-            "[[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"include\"\nreason = \"generated\"\n",
+            "include!(\"gen.rs\");\npub fn a() {}\n#[tracing::instrument]\npub fn b() {}\ninclude!(\"other.rs\");\n",
+            &format!("{CASE_A}\nb => pl_x::b {{ setup: (), run: |u: ()| pl_x::b() }}"),
+            "[[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"include\"\ninvocation = 1\nreason = \"generated\"\n\
+             [[exempt_macro]]\nfile = \"x/src/lib.rs\"\nmacro = \"tracing::instrument\"\ninvocation = 1\nreason = \"spans only\"\n",
         );
         let report = run(dir.path()).unwrap();
-        assert!(report.is_clean(), "{report}{:?}", report.errors);
+        // The exemption names invocation 1 only: the second `include!` still fails.
+        assert_eq!(
+            report.errors,
+            vec![
+                "x/src/lib.rs: invocation 2 of macro `include!` has no items the gate can read; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"include\", invocation = 2, reason = \"..\")"
+            ]
+        );
+        assert!(report.missing.is_empty() && report.stale_macro_exemptions.is_empty());
+    }
+
+    #[test]
+    fn attribute_macro_error_names_the_attribute() {
+        let dir = fixture::workspace("#[tracing::instrument]\npub fn a() {}\n", CASE_A, "");
+        assert_eq!(
+            run(dir.path()).unwrap().errors,
+            vec![
+                "x/src/lib.rs: invocation 1 of attribute macro `#[tracing::instrument]` hides what the item expands to; exempt it in bench-exempt.toml ([[exempt_macro]] file = \"x/src/lib.rs\", macro = \"tracing::instrument\", invocation = 1, reason = \"..\")"
+            ]
+        );
+    }
+
+    #[test]
+    fn run_requires_library_crates_to_inherit_the_workspace_lints() {
+        let dir = fixture::workspace("pub fn a() {}\n", CASE_A, "");
+        let root = dir.path();
+        write(
+            root,
+            "x/Cargo.toml",
+            &fixture::MEMBER_TOML.replace("\n[lints]\nworkspace = true\n", ""),
+        );
+        assert_eq!(
+            run(root).unwrap().errors,
+            vec![format!(
+                "{}: library crates must inherit the workspace lints (`[lints] workspace = true`), which deny unnameable_types",
+                root.join("x/Cargo.toml").display()
+            )]
+        );
+        write(root, "x/Cargo.toml", fixture::MEMBER_TOML);
+        write(
+            root,
+            "Cargo.toml",
+            &fixture::root_toml("\"x\"")
+                .replace("unnameable_types = \"deny\"", "unnameable_types = \"warn\""),
+        );
+        assert_eq!(
+            run(root).unwrap().errors,
+            vec![format!(
+                "{}: `[workspace.lints.rust] unnameable_types` must be \"deny\" or \"forbid\" (a `pub` type in a private module returned by a public fn would hide its methods)",
+                root.join("Cargo.toml").display()
+            )]
+        );
     }
 
     #[test]

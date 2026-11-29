@@ -9,7 +9,8 @@
 //!
 //! [[exempt_macro]]
 //! file = "crates/pl-crate/src/lib.rs"    # workspace-relative, as the gate's error prints it
-//! macro = "include"                      # the macro path as written, without `!`
+//! macro = "include"                      # the macro path as written, without `!` or `#[]`
+//! invocation = 1                         # which invocation of it in that file, from 1
 //! reason = "why the functions it defines need no benchmark"
 //! ```
 
@@ -39,6 +40,7 @@ struct MacroEntry {
     file: String,
     #[serde(rename = "macro")]
     mac: String,
+    invocation: usize,
     reason: String,
 }
 
@@ -47,8 +49,8 @@ struct MacroEntry {
 pub struct Exemptions {
     /// Exempt function ids.
     pub paths: BTreeSet<String>,
-    /// Exempt macro invocations: (workspace-relative file, macro path).
-    pub macros: BTreeSet<(String, String)>,
+    /// Exempt macro invocations: (workspace-relative file, macro path, invocation number).
+    pub macros: BTreeSet<(String, String, usize)>,
 }
 
 /// Parses the exemption file. Every entry needs a non-blank reason; entries must be unique.
@@ -67,11 +69,23 @@ pub fn parse(source: &str) -> Result<Exemptions, String> {
         }
     }
     for entry in file.exempt_macro {
-        let shown = format!("macro `{}!` in {}", entry.mac, entry.file);
+        if entry.invocation == 0 {
+            return Err(format!(
+                "bench-exempt.toml: invocation numbers start at 1 (macro `{}` in {})",
+                entry.mac, entry.file
+            ));
+        }
+        let shown = format!(
+            "invocation {} of macro `{}` in {}",
+            entry.invocation, entry.mac, entry.file
+        );
         if entry.reason.trim().is_empty() {
             return Err(format!("bench-exempt.toml: {shown} has no reason"));
         }
-        if !exemptions.macros.insert((entry.file, entry.mac)) {
+        if !exemptions
+            .macros
+            .insert((entry.file, entry.mac, entry.invocation))
+        {
             return Err(format!("bench-exempt.toml: {shown} is listed twice"));
         }
     }
@@ -127,15 +141,14 @@ mod tests {
         assert!(parse(src).unwrap_err().contains("unknown field"));
     }
 
-    const MACRO: &str =
-        "[[exempt_macro]]\nfile = \"crates/pl-x/src/lib.rs\"\nmacro = \"include\"\n";
+    const MACRO: &str = "[[exempt_macro]]\nfile = \"crates/pl-x/src/lib.rs\"\nmacro = \"include\"\ninvocation = 2\n";
 
     #[test]
-    fn macro_invocations_are_exempted_by_file_and_macro() {
+    fn macro_invocations_are_exempted_one_by_one() {
         let src = format!("{MACRO}reason = \"generated bindings\"\n");
         assert_eq!(
             parse(&src).unwrap().macros,
-            BTreeSet::from([("crates/pl-x/src/lib.rs".to_owned(), "include".to_owned())])
+            BTreeSet::from([("crates/pl-x/src/lib.rs".to_owned(), "include".to_owned(), 2)])
         );
     }
 
@@ -144,7 +157,7 @@ mod tests {
         let src = format!("{MACRO}reason = \"\"\n");
         assert_eq!(
             parse(&src).unwrap_err(),
-            "bench-exempt.toml: macro `include!` in crates/pl-x/src/lib.rs has no reason"
+            "bench-exempt.toml: invocation 2 of macro `include` in crates/pl-x/src/lib.rs has no reason"
         );
     }
 
@@ -153,15 +166,25 @@ mod tests {
         let src = format!("{MACRO}reason = \"r\"\n{MACRO}reason = \"r\"\n");
         assert_eq!(
             parse(&src).unwrap_err(),
-            "bench-exempt.toml: macro `include!` in crates/pl-x/src/lib.rs is listed twice"
+            "bench-exempt.toml: invocation 2 of macro `include` in crates/pl-x/src/lib.rs is listed twice"
         );
+        let other = format!(
+            "{MACRO}reason = \"r\"\n{}reason = \"r\"\n",
+            MACRO.replace("= 2", "= 1")
+        );
+        assert_eq!(parse(&other).unwrap().macros.len(), 2);
     }
 
     #[test]
-    fn macro_exemption_rejects_unknown_and_missing_fields() {
+    fn macro_exemption_rejects_unknown_missing_and_zero_fields() {
         let unknown = format!("{MACRO}reason = \"r\"\nline = 3\n");
         assert!(parse(&unknown).unwrap_err().contains("unknown field"));
-        let missing = "[[exempt_macro]]\nfile = \"crates/pl-x/src/lib.rs\"\nreason = \"r\"\n";
-        assert!(parse(missing).unwrap_err().contains("missing field"));
+        let no_invocation = "[[exempt_macro]]\nfile = \"crates/pl-x/src/lib.rs\"\nmacro = \"include\"\nreason = \"r\"\n";
+        assert!(parse(no_invocation).unwrap_err().contains("missing field"));
+        let zero = format!("{}reason = \"r\"\n", MACRO.replace("= 2", "= 0"));
+        assert_eq!(
+            parse(&zero).unwrap_err(),
+            "bench-exempt.toml: invocation numbers start at 1 (macro `include` in crates/pl-x/src/lib.rs)"
+        );
     }
 }

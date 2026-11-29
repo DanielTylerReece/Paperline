@@ -26,6 +26,9 @@ toml = "1.2.3"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
+# A `pub` type in a private module returned by a public fn has methods no path can name, so
+# `cargo xtask bench-coverage` could not see them; deny such types instead.
+unnameable_types = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

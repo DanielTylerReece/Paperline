@@ -5,10 +5,12 @@
 # path = "pl_crate::module::function"
 # reason = "why a benchmark would measure nothing useful"
 #
-# Item-position macro invocations whose tokens are not items (include!, bitflags!, ...) fail
-# `cargo xtask bench-coverage` because it cannot see what they define. Exempt them per file:
+# Macro invocations whose output the gate cannot read (include!, bitflags!, a crate macro_rules!
+# that emits fn/impl, attribute macros such as #[cxx_qt::bridge]) fail `cargo xtask bench-coverage`.
+# Exempt them one invocation at a time, as the gate's error names them:
 #
 # [[exempt_macro]]
 # file = "crates/pl-crate/src/lib.rs"
 # macro = "include"
+# invocation = 1
 # reason = "why the functions it defines need no benchmark"
