@@ -51,8 +51,10 @@ printf 'github_token = "ghp_%s"\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 
 git add fake-key.txt
 expect "pre-commit hook refuses a fake key" 1 "$(exit_code git commit -m 'test: fake key')"
 grep -q 'gitleaks found a secret' "$log" || fail "hook output names gitleaks"
-# If the hook failed open the key is already committed; either way it is in history now.
-git commit --quiet --no-verify -m 'test: fake key forced past the hook' || true
+# If the hook failed open the key is already committed; otherwise force it past the hook. Either way it is in history now.
+if ! git diff --cached --quiet; then
+  git commit --quiet --no-verify -m 'test: fake key forced past the hook' || fail "fake key forced past the hook"
+fi
 expect "full-history gitleaks scan finds the fake key" 1 \
   "$(exit_code gitleaks git --redact --no-banner --log-opts=--all .)"
 git switch --quiet --detach "$start"
@@ -84,7 +86,8 @@ git switch --quiet -c test/bad-identity
 expect "pre-commit hook refuses a non-noreply email" 1 \
   "$(exit_code git -c user.email=probe@example.com commit --allow-empty -m 'test: bad identity')"
 grep -q 'is not a GitHub noreply address' "$log" || fail "hook output names the identity rule"
-git -c user.email=probe@example.com commit --quiet --allow-empty --no-verify -m 'test: bad identity forced past the hook'
+git -c user.email=probe@example.com commit --quiet --allow-empty --no-verify -m 'test: bad identity forced past the hook' ||
+  fail "bad identity forced past the hook"
 expect "check-identity.sh fails a history with a non-noreply email" 1 \
   "$(exit_code scripts/check-identity.sh HEAD)"
 
