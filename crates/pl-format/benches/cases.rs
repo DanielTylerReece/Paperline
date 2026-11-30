@@ -132,6 +132,94 @@ macro_rules! cases {
             }
             // --- end a3 ---
             // --- a4: scene ---
+            rm_scene => pl_format::rm::file::RmFile::scene {
+                // 200 chained strokes of 50 points in one layer. The scene borrows the file, so the
+                // file is built once in a `static` and the case returns the scene itself.
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    F.get_or_init(|| {
+                        let c = |counter: u64| pl_format::crdt::CrdtId { author: 1, counter };
+                        let layer = pl_format::crdt::CrdtId { author: 0, counter: 11 };
+                        let mut v = pl_format::rm::file::HEADER.to_vec();
+                        let root = pl_format::rm::blocks::BlockView::GroupItem(pl_format::rm::blocks::GroupItem {
+                            envelope: pl_format::rm::blocks::ItemEnvelope { parent: pl_format::crdt::CrdtId { author: 0, counter: 1 }, id: pl_format::crdt::CrdtId { author: 0, counter: 13 }, left: pl_format::crdt::CrdtId::NULL, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0 },
+                            node: Some(layer),
+                        });
+                        v.extend_from_slice(&pl_format::rm::blocks::encode_block(&root, 0x04, 1, 1).expect("encode_block"));
+                        for i in 0..200u64 {
+                            let left = if i == 0 { pl_format::crdt::CrdtId::NULL } else { c(99 + i) };
+                            let stroke = pl_format::rm::blocks::BlockView::Line(pl_format::rm::blocks::LineItem {
+                                envelope: pl_format::rm::blocks::ItemEnvelope { parent: layer, id: c(100 + i), left, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0 },
+                                line: Some(pl_format::rm::blocks::Line { tool: 15, color: 0, thickness_scale: 2.0, starting_length: 0.0, points: vec![pl_format::rm::blocks::Point { x: 1.0, y: 2.0, speed: 3, width: 16, direction: 0, pressure: 128 }; 50], argb: None, move_id: None }),
+                            });
+                            v.extend_from_slice(&pl_format::rm::blocks::encode_block(&stroke, 0x05, 2, 2).expect("encode_block"));
+                        }
+                        pl_format::rm::file::RmFile::parse(&v)
+                    })
+                },
+                run: |f: &'static Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::RmFile::scene(f)),
+            }
+            rm_clock => pl_format::rm::file::RmFile::clock {
+                // The same 200-stroke page; the clock is a `u64`, so the file is only borrowed.
+                setup: {
+                    let c = |counter: u64| pl_format::crdt::CrdtId { author: 1, counter };
+                    let layer = pl_format::crdt::CrdtId { author: 0, counter: 11 };
+                    let mut v = pl_format::rm::file::HEADER.to_vec();
+                    for i in 0..200u64 {
+                        let left = if i == 0 { pl_format::crdt::CrdtId::NULL } else { c(99 + i) };
+                        let stroke = pl_format::rm::blocks::BlockView::Line(pl_format::rm::blocks::LineItem {
+                            envelope: pl_format::rm::blocks::ItemEnvelope { parent: layer, id: c(100 + i), left, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0 },
+                            line: Some(pl_format::rm::blocks::Line { tool: 15, color: 0, thickness_scale: 2.0, starting_length: 0.0, points: vec![pl_format::rm::blocks::Point { x: 1.0, y: 2.0, speed: 3, width: 16, direction: 0, pressure: 128 }; 50], argb: None, move_id: None }),
+                        });
+                        v.extend_from_slice(&pl_format::rm::blocks::encode_block(&stroke, 0x05, 2, 2).expect("encode_block"));
+                    }
+                    pl_format::rm::file::RmFile::parse(&v)
+                },
+                run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::RmFile::clock(f)),
+            }
+            // SceneView accessors read a scene built once in a `static` (it borrows its file, also a
+            // `static`): a header-only page, since each accessor is a field read.
+            scene_layers => pl_format::rm::scene::SceneView::layers {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::layers(s)),
+            }
+            scene_text => pl_format::rm::scene::SceneView::text {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::text(s)),
+            }
+            scene_paper_size => pl_format::rm::scene::SceneView::paper_size {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::paper_size(s)),
+            }
+            scene_background_visible => pl_format::rm::scene::SceneView::background_visible {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::background_visible(s)),
+            }
+            scene_root_document_visible => pl_format::rm::scene::SceneView::root_document_visible {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::root_document_visible(s)),
+            }
+            scene_flags => pl_format::rm::scene::SceneView::flags {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)).as_ref().ok().and_then(|f| f.scene().ok())) },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().map(|s| pl_format::rm::scene::SceneView::flags(s)),
+            }
+            // TextRun accessors read the one run of a synthetic text page, built once in `static`s.
+            text_run_text => pl_format::rm::scene::TextRun::text {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| { let block = pl_format::rm::blocks::encode_block(&pl_format::rm::blocks::BlockView::RootText(pl_format::rm::blocks::RootText { block_id: pl_format::crdt::CrdtId::NULL, items: vec![pl_format::rm::blocks::TextItem { id: pl_format::crdt::CrdtId { author: 1, counter: 1 }, left: pl_format::crdt::CrdtId::NULL, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0, value: pl_format::rm::blocks::TextValue::Text("Synthetic text".to_owned()) }], styles: Vec::new(), pos_x: -468.0, pos_y: 234.0, width: 936.0 }), 0x07, 1, 1).expect("encode_block"); let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&block); pl_format::rm::file::RmFile::parse(&v) }).as_ref().ok().and_then(|f| f.scene().ok())).as_ref().and_then(|s| s.text()).and_then(|t| t.paragraphs.first()).and_then(|p| p.runs.first()).expect("a text run") },
+                run: |r: &'static pl_format::rm::scene::TextRun<'static>| pl_format::rm::scene::TextRun::text(r),
+            }
+            text_run_first_id => pl_format::rm::scene::TextRun::first_id {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| { let block = pl_format::rm::blocks::encode_block(&pl_format::rm::blocks::BlockView::RootText(pl_format::rm::blocks::RootText { block_id: pl_format::crdt::CrdtId::NULL, items: vec![pl_format::rm::blocks::TextItem { id: pl_format::crdt::CrdtId { author: 1, counter: 1 }, left: pl_format::crdt::CrdtId::NULL, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0, value: pl_format::rm::blocks::TextValue::Text("Synthetic text".to_owned()) }], styles: Vec::new(), pos_x: -468.0, pos_y: 234.0, width: 936.0 }), 0x07, 1, 1).expect("encode_block"); let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&block); pl_format::rm::file::RmFile::parse(&v) }).as_ref().ok().and_then(|f| f.scene().ok())).as_ref().and_then(|s| s.text()).and_then(|t| t.paragraphs.first()).and_then(|p| p.runs.first()).expect("a text run") },
+                run: |r: &'static pl_format::rm::scene::TextRun<'static>| pl_format::rm::scene::TextRun::first_id(r),
+            }
+            text_run_bold => pl_format::rm::scene::TextRun::bold {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| { let block = pl_format::rm::blocks::encode_block(&pl_format::rm::blocks::BlockView::RootText(pl_format::rm::blocks::RootText { block_id: pl_format::crdt::CrdtId::NULL, items: vec![pl_format::rm::blocks::TextItem { id: pl_format::crdt::CrdtId { author: 1, counter: 1 }, left: pl_format::crdt::CrdtId::NULL, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0, value: pl_format::rm::blocks::TextValue::Text("Synthetic text".to_owned()) }], styles: Vec::new(), pos_x: -468.0, pos_y: 234.0, width: 936.0 }), 0x07, 1, 1).expect("encode_block"); let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&block); pl_format::rm::file::RmFile::parse(&v) }).as_ref().ok().and_then(|f| f.scene().ok())).as_ref().and_then(|s| s.text()).and_then(|t| t.paragraphs.first()).and_then(|p| p.runs.first()).expect("a text run") },
+                run: |r: &'static pl_format::rm::scene::TextRun<'static>| pl_format::rm::scene::TextRun::bold(r),
+            }
+            text_run_italic => pl_format::rm::scene::TextRun::italic {
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new(); S.get_or_init(|| F.get_or_init(|| { let block = pl_format::rm::blocks::encode_block(&pl_format::rm::blocks::BlockView::RootText(pl_format::rm::blocks::RootText { block_id: pl_format::crdt::CrdtId::NULL, items: vec![pl_format::rm::blocks::TextItem { id: pl_format::crdt::CrdtId { author: 1, counter: 1 }, left: pl_format::crdt::CrdtId::NULL, right: pl_format::crdt::CrdtId::NULL, deleted_length: 0, value: pl_format::rm::blocks::TextValue::Text("Synthetic text".to_owned()) }], styles: Vec::new(), pos_x: -468.0, pos_y: 234.0, width: 936.0 }), 0x07, 1, 1).expect("encode_block"); let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&block); pl_format::rm::file::RmFile::parse(&v) }).as_ref().ok().and_then(|f| f.scene().ok())).as_ref().and_then(|s| s.text()).and_then(|t| t.paragraphs.first()).and_then(|p| p.runs.first()).expect("a text run") },
+                run: |r: &'static pl_format::rm::scene::TextRun<'static>| pl_format::rm::scene::TextRun::italic(r),
+            }
             // --- end a4 ---
             // --- a5: indexes ---
             // Getter cases borrow one Index built on first use (a `static` in `setup`), so neither

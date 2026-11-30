@@ -11,6 +11,7 @@
 
 use crate::ids::FormatError;
 use crate::rm::blocks::BlockView;
+use crate::rm::scene::SceneView;
 use bytes::Bytes;
 use std::cell::Cell;
 
@@ -117,7 +118,6 @@ impl Block {
     }
 
     /// Highest CRDT counter in this block.
-    #[allow(dead_code)] // RmFile::clock (A4) reads it; A4 removes this
     pub(crate) fn max_counter(&self) -> u64 {
         self.max_counter
     }
@@ -198,6 +198,23 @@ impl RmFile {
         self.blocks
             .iter()
             .any(|b| b.header.is_newer_than_catalogue())
+    }
+
+    /// The file's Lamport clock (spec §7.2 W7): the highest counter of every CrdtId in every
+    /// field, with text runs and deleted runs counted to their last id and the anchor
+    /// sentinels excluded. A new id is `(me, clock + 1)`, minted with `checked_add`: a clock of
+    /// `u64::MAX` (reachable from opaque bytes) means no id can be minted and the edit is refused.
+    pub fn clock(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|b| b.max_counter().max(crate::rm::scene::unread_run_end(b)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The page's scene: layers and groups in CRDT z-order, and typed text (R3 §2.5, §2.8).
+    pub fn scene(&self) -> Result<SceneView<'_>, FormatError> {
+        SceneView::build(self)
     }
 
     /// The index of `author` in this file's author table (R3 §2.4), if registered with an index
