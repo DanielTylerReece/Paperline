@@ -54,6 +54,9 @@ reason = "drives a future inside a benchmark case; it runs inside every async ca
 # --- pl-format ---
 
 # --- pl-store ---
+[[exempt]]
+path = "pl_store::paths::Paths::from_env"
+reason = "reads the process environment and creates the user's real XDG directories, which a benchmark must not do; its logic is the crate-private Paths::from_vars (tested with injected variables) plus four fsutil::private_dir calls"
 
 # --- pl-secrets ---
 
