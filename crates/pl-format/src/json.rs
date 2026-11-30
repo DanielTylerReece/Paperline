@@ -4,15 +4,28 @@
 //! a document Paperline only reads passes through byte for byte. Accessors are lenient: a
 //! missing or mistyped key reads as its default, never as an error. Neither type has `Debug`
 //! (names and tags are user content, spec §13.3).
+//!
+//! Parse rules, each pinned by a test:
+//! - A key that appears twice reads as its last value; both copies stay in `to_bytes()`. A later
+//!   switch to a typed parse that rejects duplicates must change that test on purpose.
+//! - A number outside the `f64` range anywhere in the file (`1e400`) fails the whole parse with
+//!   [`FormatError::Json`]: it fails closed rather than guessing.
+//! - Nesting deeper than `serde_json`'s recursion limit (128) is [`FormatError::Json`].
+//! - Where an integer is expected (`redir`, `redirectionPageMap`, `lastOpenedPage`,
+//!   `coverPageNumber`), an integral float such as `12.0` counts as that integer [I];
+//!   fractions and out-of-range values read as missing.
 
 use crate::ids::{DocId, DocName, FormatError, PageId};
 use bytes::Bytes;
 use serde_json::{Map, Value};
 
-/// Largest `.metadata` or `.content` parsed. Defensive: a page entry costs a few hundred bytes, so
-/// even documents of 2,000+ pages stay far below it. `serde_json`'s recursion limit (128) bounds
-/// nesting.
-pub(crate) const MAX_JSON_BYTES: usize = 64 << 20;
+/// Largest `.metadata` or `.content` parsed. The bound is set by the parse tree, not the input:
+/// with `preserve_order` every `Value` costs 72 bytes, so an adversarial shape (many tiny values)
+/// peaks at about 35x its input size while it parses, and a normal file keeps about 11x. 16 MiB
+/// therefore holds one hostile parse to roughly 0.6 GB, which matters because `.content` files are
+/// parsed concurrently. Real files stay far below the cap: a page entry costs a few hundred bytes,
+/// so even a synthetic 2,400-page `.content` is under 1 MiB.
+pub(crate) const MAX_JSON_BYTES: usize = 16 << 20;
 
 fn object(bytes: &[u8]) -> Result<(Bytes, Map<String, Value>), FormatError> {
     if bytes.len() > MAX_JSON_BYTES {
@@ -33,6 +46,17 @@ fn ms(v: Option<&Value>) -> Option<i64> {
         Value::Number(n) => n.as_i64().filter(|t| *t >= 0),
         _ => None,
     }
+}
+
+/// An integer: a JSON integer, or an integral float (`12.0`) [I]. Fractions and values outside
+/// `i64` are `None`.
+fn int(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    let f = v.as_f64()?;
+    // -2^63 converts exactly; `i64::MAX as f64` rounds up to 2^63, hence the strict bound.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
 fn page_id(v: Option<&Value>) -> Option<PageId> {
@@ -63,7 +87,7 @@ fn v2_entry(v: &Value) -> Option<PageEntry> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         redir: register(v, "redir")
-            .and_then(Value::as_i64)
+            .and_then(int)
             .and_then(|r| u32::try_from(r).ok()),
     })
 }
@@ -200,7 +224,7 @@ impl Metadata {
     pub fn last_opened_page(&self) -> Option<u32> {
         self.value
             .get("lastOpenedPage")
-            .and_then(Value::as_i64)
+            .and_then(int)
             .and_then(|p| u32::try_from(p).ok())
     }
 }
@@ -312,7 +336,8 @@ impl Content {
     /// Live pages in reading order, sorted by `(idx, id)` (JSON order is not reading order).
     /// Version 2 reads `cPages.pages`, skipping deleted entries and invalid ids. Version 1 reads
     /// `pages` with `redirectionPageMap` (without a map, PDF and EPUB pages map to themselves
-    /// [I]) and gives each page a synthetic fixed-width key that sorts in array order.
+    /// [I]; with a map shorter than `pages`, the pages past its end stay unmapped, `None` [I])
+    /// and gives each page a synthetic fixed-width key that sorts in array order.
     pub fn pages(&self) -> Vec<PageEntry> {
         let mut pages = match self.c_pages() {
             Some(entries) => entries.iter().filter_map(v2_entry).collect(),
@@ -335,10 +360,7 @@ impl Content {
             .filter_map(|(i, v)| {
                 let id = page_id(Some(v))?;
                 let redir = match map {
-                    Some(map) => map
-                        .get(i)
-                        .and_then(Value::as_i64)
-                        .and_then(|r| u32::try_from(r).ok()),
+                    Some(map) => map.get(i).and_then(int).and_then(|r| u32::try_from(r).ok()),
                     None if paged => u32::try_from(i).ok(),
                     None => None,
                 };
@@ -434,7 +456,7 @@ impl Content {
 
     /// `coverPageNumber`.
     pub fn cover_page(&self) -> CoverPage {
-        match self.value.get("coverPageNumber").and_then(Value::as_i64) {
+        match self.value.get("coverPageNumber").and_then(int) {
             Some(0) => CoverPage::First,
             Some(n) if n > 0 => u32::try_from(n).map_or(CoverPage::LastOpened, CoverPage::Page),
             _ => CoverPage::LastOpened,
@@ -544,9 +566,19 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "64 MiB input is too slow under miri")]
+    #[cfg_attr(miri, ignore = "16 MiB input is too slow under miri")]
     fn oversized_json_is_refused() {
-        let big = vec![b' '; MAX_JSON_BYTES + 1];
+        assert_eq!(
+            MAX_JSON_BYTES,
+            16 << 20,
+            "the bound the parse-tree amplification is sized for"
+        );
+        let mut big = vec![b' '; MAX_JSON_BYTES];
+        assert!(
+            matches!(Metadata::parse(&big), Err(FormatError::Json)),
+            "at the bound the input is parsed (whitespace is not an object)"
+        );
+        big.push(b' ');
         assert!(matches!(Metadata::parse(&big), Err(FormatError::TooLarge)));
         assert!(matches!(Content::parse(&big), Err(FormatError::TooLarge)));
     }
@@ -794,11 +826,11 @@ mod tests {
             ),
             (None, None, None, None)
         );
-        let neg = Metadata::parse(br#"{"createdTime":"-5","lastOpenedPage":2.0}"#).unwrap();
+        let neg = Metadata::parse(br#"{"createdTime":"-5","lastOpenedPage":2.5}"#).unwrap();
         assert_eq!(
             (neg.created_ms(), neg.last_opened_page()),
             (None, None),
-            "only ASCII digits; only integers"
+            "only ASCII digits; only integral numbers"
         );
         let c = Content::parse(
             br#"{"sizeInBytes":-1,"coverPageNumber":4294967296,"formatVersion":-2}"#,
@@ -826,5 +858,90 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![None, None]
         );
+    }
+
+    #[test]
+    fn integral_floats_count_as_integers() {
+        let m = Metadata::parse(br#"{"lastOpenedPage":4.0}"#).unwrap();
+        assert_eq!(m.last_opened_page(), Some(4));
+        assert_eq!(
+            Metadata::parse(br#"{"lastOpenedPage":-1.0}"#)
+                .unwrap()
+                .last_opened_page(),
+            None
+        );
+        let cover = |json: &[u8]| Content::parse(json).unwrap().cover_page();
+        assert_eq!(cover(br#"{"coverPageNumber":0.0}"#), CoverPage::First);
+        assert_eq!(cover(br#"{"coverPageNumber":3.0}"#), CoverPage::Page(3));
+        assert_eq!(cover(br#"{"coverPageNumber":-1.0}"#), CoverPage::LastOpened);
+        assert_eq!(cover(br#"{"coverPageNumber":0.5}"#), CoverPage::LastOpened);
+        assert_eq!(
+            cover(br#"{"coverPageNumber":1e300}"#),
+            CoverPage::LastOpened
+        );
+        let v2 = format!(
+            r#"{{"cPages":{{"pages":[{{"id":"{P1}","idx":{{"value":"ba"}},"redir":{{"value":12.0}}}},{{"id":"{P2}","idx":{{"value":"bb"}},"redir":{{"value":12.5}}}}]}}}}"#
+        );
+        let redirs = |c: Content| c.pages().iter().map(|p| p.redir).collect::<Vec<_>>();
+        assert_eq!(
+            redirs(Content::parse(v2.as_bytes()).unwrap()),
+            vec![Some(12), None]
+        );
+        let v1 = format!(
+            r#"{{"fileType":"pdf","pages":["{P1}","{P2}","{P3}"],"redirectionPageMap":[0.0,-1.0,2.5]}}"#
+        );
+        assert_eq!(
+            redirs(Content::parse(v1.as_bytes()).unwrap()),
+            vec![Some(0), None, None]
+        );
+    }
+
+    #[test]
+    fn a_short_redirection_map_leaves_the_remaining_pages_unmapped() {
+        let bytes = format!(
+            r#"{{"fileType":"pdf","pages":["{P1}","{P2}","{P3}"],"redirectionPageMap":[0,1]}}"#
+        );
+        let c = Content::parse(bytes.as_bytes()).unwrap();
+        assert_eq!(
+            c.pages().iter().map(|p| p.redir).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), None],
+            "a map entry that is missing is not an identity mapping [I]"
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_reads_as_its_last_value() {
+        // Pinned on purpose: a later typed parse that rejects duplicates must change this test.
+        let bytes = br#"{"parent":"trash","visibleName":"A","parent":""}"#;
+        let m = Metadata::parse(bytes).unwrap();
+        assert_eq!(m.parent(), Parent::Root);
+        assert_eq!(m.to_bytes(), bytes, "both copies stay in the bytes");
+        let c = Content::parse(br#"{"fileType":"pdf","fileType":"epub"}"#).unwrap();
+        assert_eq!(c.file_type(), FileType::Epub);
+    }
+
+    #[test]
+    fn nesting_deeper_than_serde_json_allows_is_refused() {
+        let deep = |depth: usize| format!(r#"{{"a":{}{}}}"#, "[".repeat(depth), "]".repeat(depth));
+        assert!(Metadata::parse(deep(100).as_bytes()).is_ok());
+        let objects = format!(r#"{{"a":{}0{}}}"#, r#"{"b":"#.repeat(200), "}".repeat(200));
+        for bytes in [deep(200), objects] {
+            assert!(matches!(
+                Metadata::parse(bytes.as_bytes()),
+                Err(FormatError::Json)
+            ));
+            assert!(matches!(
+                Content::parse(bytes.as_bytes()),
+                Err(FormatError::Json)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_number_beyond_f64_fails_the_whole_parse() {
+        // Fails closed: one unrepresentable number anywhere refuses the file.
+        let bytes = br#"{"cPages":{"pages":[]},"verticalScroll":1e400}"#;
+        assert!(matches!(Content::parse(bytes), Err(FormatError::Json)));
+        assert!(matches!(Metadata::parse(bytes), Err(FormatError::Json)));
     }
 }
