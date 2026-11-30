@@ -11,9 +11,10 @@
 //! `as`, a `#[global_allocator]` static and `fn main` (anything else could shadow the crate or
 //! the macros the cases name).
 //!
-//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `body` may not define
-//! items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a path in it cannot be bent to a
-//! local item. Its calls are the paths in `body` that are called right where they are written
+//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `Ty` is any type, so a
+//! case that borrows its input (`&T`, `&mut T` in `pl_bench::benches!`) reads like one that owns
+//! it. `body` may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a
+//! path in it cannot be bent to a local item. Its calls are the paths in `body` that are called right where they are written
 //! (`p(..)`), read from identifier and punctuation tokens only: string literals, macro invocations
 //! (`stringify!(..)`, `format!(..)`) and paths that are only named do not count.
 //!
@@ -430,6 +431,30 @@ mod tests {
         assert_eq!(found[0].path_text, "pl_x::g::<u8>");
         assert_eq!(found[0].path, segs("pl_x::g"));
         assert_eq!(found[0].calls, vec![segs("pl_x::g")]);
+    }
+
+    #[test]
+    fn reads_every_input_form_of_the_run_closure() {
+        // `pl_bench::benches!` borrows the setup value for `&T` and `&mut T`, and takes it by
+        // value for `T` and for a reference with a named lifetime (`&'static T`).
+        let found = cases(&wrap(
+            "r => pl_x::r { setup: vec![1u8], run: |v: &Vec<u8>| pl_x::r(v) }\n\
+             m => pl_x::T::m { setup: pl_x::T, run: |t: &mut pl_x::T| pl_x::T::m(t) }\n\
+             s => pl_x::s { setup: &pl_x::S, run: |s: &'static pl_x::S| pl_x::s(s) }\n\
+             o => pl_x::o { setup: vec![1u8], run: |v: Vec<u8>| pl_x::o(v) }\n\
+             a => pl_x::a { setup: pl_bench::rt(), run: |rt: &tokio::runtime::Runtime| pl_bench::block_on(rt, pl_x::a()) }",
+        ))
+        .unwrap();
+        let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["r", "m", "s", "o", "a"]);
+        assert_eq!(found[0].calls, vec![segs("pl_x::r")]);
+        assert_eq!(found[1].calls, vec![segs("pl_x::T::m")]);
+        assert_eq!(found[2].calls, vec![segs("pl_x::s")]);
+        assert_eq!(found[3].calls, vec![segs("pl_x::o")]);
+        assert_eq!(
+            found[4].calls,
+            vec![segs("pl_bench::block_on"), segs("pl_x::a")]
+        );
     }
 
     #[test]
