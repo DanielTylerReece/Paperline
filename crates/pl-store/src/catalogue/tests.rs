@@ -1432,8 +1432,9 @@ fn open_waits_for_a_lock_another_process_holds() {
         matches!(&probe, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
         "positive control: the lock is held, so a connection that does not wait fails: {probe:?}"
     );
-    // The child lets go only when told: 300 ms after this thread starts opening, so the lock is
-    // still held when `open` first tries it, however late this thread runs.
+    // The child lets go only when told, 300 ms after this thread is about to open. If this thread
+    // is descheduled for more than 300 ms before `open` first tries the lock, the lock is already
+    // free and the test passes without having tested the wait (vacuously); it never fails falsely.
     let (opening, told) = crossbeam_channel::bounded::<()>(1);
     let releaser = std::thread::spawn(move || {
         told.recv().unwrap();
