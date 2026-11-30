@@ -52,7 +52,10 @@ pub trait SecretStore: Send + Sync {
         key: &'a SecretKey,
         value: Secret,
     ) -> BoxFuture<'a, Result<(), SecretError>>;
-    /// Deletes the secret for `key`; deleting nothing is not an error.
+    /// Deletes the secret for `key`; deleting nothing is not an error. `Ok` means no matching item
+    /// remains. A keyring that kept more duplicates than one bounded call removes (over 1,024; over
+    /// about 4,700 its search reply alone is over Paperline's reply limit) gives
+    /// `SecretError::Dbus("org.freedesktop.DBus.Error.LimitsExceeded")`, never `Ok`.
     fn delete<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>>;
     /// For the Settings diagnostic: "KWallet", "GNOME Keyring", "memory (not saved)", …
     fn backend_name(&self) -> &str;

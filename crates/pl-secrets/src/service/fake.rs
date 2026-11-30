@@ -112,6 +112,13 @@ pub(super) struct FakeState {
     pub(super) pad_secrets: usize,
     /// `Completed` carries a result of this many bytes instead of an empty string.
     pub(super) pad_completed: usize,
+    /// `OpenSession` answers with an output of this many bytes instead of an empty string.
+    pub(super) pad_open_session: usize,
+    /// When not 0 (read once, by `serve`), the collection's `Locked` property is a byte array of
+    /// this many bytes instead of a boolean.
+    pub(super) pad_locked: usize,
+    /// `Unlock` adds this many junk paths to its list of unlocked objects.
+    pub(super) pad_unlock: usize,
     // Visible because the tests build states with `..FakeState::default()`, which needs every
     // field in scope.
     pub(super) next: u32,
@@ -132,6 +139,9 @@ impl Default for FakeState {
             pad_search: 0,
             pad_secrets: 0,
             pad_completed: 0,
+            pad_open_session: 0,
+            pad_locked: 0,
+            pad_unlock: 0,
             next: 0,
         }
     }
@@ -220,8 +230,13 @@ impl Service {
         s.next += 1;
         let session = format!("/org/freedesktop/secrets/session/s{}", s.next);
         s.sessions.push(session.clone());
+        let output = if s.pad_open_session == 0 {
+            Variant::from("")
+        } else {
+            Variant::from(vec![0u8; s.pad_open_session])
+        };
         Ok((
-            Variant::from("").try_to_owned().map_err(FakeError::ZBus)?,
+            output.try_to_owned().map_err(FakeError::ZBus)?,
             path(&session),
         ))
     }
@@ -252,13 +267,17 @@ impl Service {
         objects: Vec<OwnedObjectPath>,
         #[zbus(object_server)] server: &ObjectServer,
     ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), FakeError> {
-        let prompt = {
+        let (prompt, pad) = {
             let mut s = self.0.lock().unwrap();
             if !s.locked {
-                return Ok((objects, path("/")));
+                let unlocked = objects.into_iter().chain(junk(s.pad_unlock)).collect();
+                return Ok((unlocked, path("/")));
             }
             s.next += 1;
-            format!("/org/freedesktop/secrets/prompt/p{}", s.next)
+            (
+                format!("/org/freedesktop/secrets/prompt/p{}", s.next),
+                s.pad_unlock,
+            )
         };
         server
             .at(
@@ -269,7 +288,7 @@ impl Service {
             )
             .await
             .map_err(FakeError::ZBus)?;
-        Ok((Vec::new(), path(&prompt)))
+        Ok((junk(pad).collect(), path(&prompt)))
     }
 
     async fn get_secrets(
@@ -446,12 +465,30 @@ impl Prompt {
     ) -> zbus::Result<()>;
 }
 
+/// A collection whose `Locked` property is an oversized byte array instead of a boolean (a
+/// property's type is fixed per interface, so this replaces `Collection` when `pad_locked` is set).
+struct OversizedLocked(usize);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+impl OversizedLocked {
+    #[zbus(property)]
+    async fn locked(&self) -> Vec<u8> {
+        vec![0u8; self.0]
+    }
+}
+
 /// Serves the fake on the test bus as `org.freedesktop.secrets`; keep the returned connection.
 pub(super) async fn serve(address: &str, state: Shared) -> zbus::Connection {
-    zbus::connection::Builder::address(address)
+    let pad_locked = state.lock().unwrap().pad_locked;
+    let builder = zbus::connection::Builder::address(address)
         .name("org.freedesktop.secrets")
-        .serve_at("/org/freedesktop/secrets", Service(Arc::clone(&state)))
-        .serve_at(COLLECTION, Collection(Arc::clone(&state)))
+        .serve_at("/org/freedesktop/secrets", Service(Arc::clone(&state)));
+    let builder = if pad_locked == 0 {
+        builder.serve_at(COLLECTION, Collection(Arc::clone(&state)))
+    } else {
+        builder.serve_at(COLLECTION, OversizedLocked(pad_locked))
+    };
+    builder
         .build()
         .await
         .expect("serve the fake Secret Service")

@@ -9,9 +9,10 @@
 //! `Properties.Get`), and every `Completed` signal, is refused when its body is over
 //! `MAX_REPLY_BYTES`, before anything in it is deserialized (`call_checked`, `within_limit`).
 //! Replies of fixed shape (`o`, `(oo)`, nothing) allocate no more than their own size. On top of
-//! that a secret is at most `MAX_SECRET_BYTES` (64 KiB) either way, one `delete` acts on at most
-//! `MAX_ITEMS` items, at most `MAX_COMM_BYTES` of the owner's process name are read, and every
-//! call, the connection handshake and an unlock prompt have a timeout.
+//! that a secret is at most `MAX_SECRET_BYTES` (64 KiB) either way, one `delete` makes at most
+//! `MAX_DELETE_ROUNDS` rounds of at most `MAX_ITEMS` items, at most `MAX_COMM_BYTES` of the owner's
+//! process name are read, and every call, the connection handshake and an unlock prompt have a
+//! timeout.
 //!
 //! **Copies of a secret that are never zeroed.** Everything Paperline itself holds is
 //! `Zeroizing`. What remains is inside zbus and outside the process:
@@ -55,15 +56,18 @@ const TIMEOUTS: Timeouts = Timeouts {
     call: Duration::from_secs(10),
     prompt: Duration::from_secs(300),
 };
-/// Most items one `delete` removes. `CreateItem` with `replace` keeps one item per key, so more
-/// means a keyring that kept duplicates; each call then removes this many and makes progress.
+/// Most items one round of `delete` removes. `CreateItem` with `replace` keeps one item per key,
+/// so more than one match means a keyring that kept duplicates.
 const MAX_ITEMS: usize = 64;
+/// Most rounds of search-then-delete one `delete` makes: up to 1,024 items.
+const MAX_DELETE_ROUNDS: usize = 16;
 /// Longest reply (or signal) body Paperline deserializes: 256 KiB, four times `MAX_SECRET_BYTES`.
 /// The largest legitimate replies are `GetSecrets` for one item (at most `MAX_SECRET_BYTES` plus a
 /// few hundred bytes of paths and content type) and `SearchItems` naming `MAX_ITEMS` items (64
-/// paths at a generous 1 KiB each, both lists: 128 KiB). The headroom also lets `SearchItems` name
-/// a few thousand duplicates, so `delete` can work through them. A reply under the cap allocates at
-/// most a small multiple of its size when deserialized.
+/// paths at a generous 1 KiB each, both lists: 128 KiB). With more than about 4,700 duplicates (at
+/// 56 bytes per item path on the wire; the count depends on the daemon's path length) the
+/// `SearchItems` reply itself exceeds the cap, so `delete` then fails with `LimitsExceeded` every
+/// time. A reply under the cap allocates at most a small multiple of its size when deserialized.
 const MAX_REPLY_BYTES: usize = 4 * MAX_SECRET_BYTES;
 /// Most bytes read from `/proc/<pid>/comm` (the kernel writes at most 16).
 const MAX_COMM_BYTES: u64 = 64;
@@ -465,18 +469,32 @@ impl SecretService {
         Ok(())
     }
 
-    /// Deletes up to `MAX_ITEMS` matching items. More can match only on a keyring that kept
-    /// duplicates; each call then removes a bounded batch, and the next call the rest.
+    /// Deletes every item matching `key`, in rounds: search, then delete up to `MAX_ITEMS` of what
+    /// was found, until a search finds nothing. More than one item matches only on a keyring that
+    /// kept duplicates. After `MAX_DELETE_ROUNDS` rounds (1,024 items) a key that still matches is
+    /// `LimitsExceeded`: the call stays bounded, and `Ok` always means no matching item remains.
     async fn delete_once(&self, key: &SecretKey) -> Result<(), Fail> {
-        let (unlocked, locked) = self.search(key).await?;
-        let found = unlocked.len().saturating_add(locked.len());
-        if found > MAX_ITEMS {
-            tracing::warn!(
-                found,
-                deleting = MAX_ITEMS,
-                "more matching keyring items than one delete removes; the rest remain until the next delete"
-            );
+        for _ in 0..MAX_DELETE_ROUNDS {
+            let (unlocked, locked) = self.search(key).await?;
+            if unlocked.is_empty() && locked.is_empty() {
+                return Ok(());
+            }
+            self.delete_batch(unlocked, locked).await?;
         }
+        let (unlocked, locked) = self.search(key).await?;
+        if unlocked.is_empty() && locked.is_empty() {
+            Ok(())
+        } else {
+            Err(Fail::Fatal(limits_exceeded()))
+        }
+    }
+
+    /// Deletes up to `MAX_ITEMS` of the found items, unlocking the locked ones among them first.
+    async fn delete_batch(
+        &self,
+        unlocked: Vec<OwnedObjectPath>,
+        locked: Vec<OwnedObjectPath>,
+    ) -> Result<(), Fail> {
         let unlocked: Vec<OwnedObjectPath> = unlocked.into_iter().take(MAX_ITEMS).collect();
         let locked: Vec<OwnedObjectPath> = locked
             .into_iter()
@@ -922,31 +940,115 @@ mod tests {
         );
     }
 
+    /// `n` served duplicates of `k`, as a keyring that ignored `replace` would keep them.
+    async fn duplicates(server: &zbus::Connection, state: &Shared, k: &SecretKey, n: usize) {
+        let owned: HashMap<String, String> = attributes(k)
+            .into_iter()
+            .map(|(a, v)| (a.to_owned(), v.to_owned()))
+            .collect();
+        for _ in 0..n {
+            fake::insert_served(server, state, owned.clone(), b"password".to_vec()).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_removes_at_most_the_limit_per_call_and_the_next_call_the_rest() {
+    async fn one_delete_removes_every_duplicate() {
         let (bus, server, state) = fake(FakeState::default()).await;
         let store = SecretService::connect(Some(bus.address.as_str()))
             .await
             .unwrap();
         let k = key(SecretKind::SshPassword, "SHA256:abc");
-        let owned: HashMap<String, String> = attributes(&k)
-            .into_iter()
-            .map(|(a, v)| (a.to_owned(), v.to_owned()))
-            .collect();
-        // A keyring that ignored `replace` and kept duplicates.
-        for _ in 0..MAX_ITEMS + 5 {
-            fake::insert_served(&server, &state, owned.clone(), b"password".to_vec()).await;
-        }
-        store.delete(&k).await.unwrap();
-        assert_eq!(
-            state.lock().unwrap().items.len(),
-            5,
-            "one call deletes MAX_ITEMS"
-        );
+        duplicates(&server, &state, &k, MAX_ITEMS + 5).await;
         store.delete(&k).await.unwrap();
         assert!(
-            state.lock().unwrap().items.is_empty(),
-            "the next call deletes the rest"
+            store.get(&k).await.unwrap().is_none(),
+            "Ok means none remains"
+        );
+        assert!(state.lock().unwrap().items.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicates_beyond_the_delete_bound_are_reported_not_hidden() {
+        let (bus, server, state) = fake(FakeState::default()).await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let k = key(SecretKind::SshPassword, "SHA256:abc");
+        duplicates(&server, &state, &k, MAX_DELETE_ROUNDS * MAX_ITEMS + 1).await;
+        assert_eq!(store.delete(&k).await.unwrap_err(), limits_exceeded());
+        assert_eq!(
+            state.lock().unwrap().items.len(),
+            1,
+            "the bound was used in full, and the error is true: one item remains"
+        );
+        assert!(store.get(&k).await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_open_session_reply_is_refused_before_it_is_read() {
+        let (bus, _server, _state) = fake(FakeState {
+            pad_open_session: 300 * 1024,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let err = store
+            .set(
+                &key(SecretKind::DeviceToken, SCOPE),
+                Secret::new(b"token".to_vec()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, limits_exceeded());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_locked_property_is_refused_before_it_is_read() {
+        let (bus, _server, state) = fake(FakeState {
+            pad_locked: 300 * 1024,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let err = store
+            .set(
+                &key(SecretKind::DeviceToken, SCOPE),
+                Secret::new(b"token".to_vec()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, limits_exceeded());
+        assert!(state.lock().unwrap().items.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_unlock_reply_is_refused_before_it_is_read() {
+        let (bus, _server, state) = fake(FakeState {
+            locked: true,
+            pad_unlock: 6_000,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let err = store
+            .set(
+                &key(SecretKind::DeviceToken, SCOPE),
+                Secret::new(b"token".to_vec()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, limits_exceeded());
+        let s = state.lock().unwrap();
+        assert!(s.items.is_empty());
+        assert_eq!(
+            s.prompts_shown, 0,
+            "refused before the prompt it names was shown"
         );
     }
 
