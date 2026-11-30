@@ -9,7 +9,7 @@
 //! placed at most once (its first placement in traversal order), so a malformed file cannot
 //! loop. Items whose parent is never placed are not drawn; neither are non-group items stored
 //! directly under the root. Groups nested deeper than [`MAX_GROUP_DEPTH`] are left out (with
-//! everything under them) and reported in `SceneFlags::unresolved_origins`; the levels above
+//! everything under them) and reported in `SceneFlags::deep_groups_skipped`; the levels above
 //! are drawn, so a malformed file never blanks the whole page.
 
 mod seq;
@@ -189,13 +189,15 @@ pub enum ParagraphStyle {
 /// What a renderer needs to know about a page beyond its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SceneFlags {
-    /// An origin named no stored id, two items shared an id, the order was cyclic, or groups
-    /// nested deeper than 32 levels were left out (malformed files only).
+    /// An origin named no stored id, two items shared an id, or the order was cyclic.
     pub unresolved_origins: bool,
     /// A live line uses the eraser tools (6 or 8).
     pub has_eraser_lines: bool,
     /// The page places at least one live image.
     pub has_images: bool,
+    /// Groups nested deeper than 32 levels (`MAX_GROUP_DEPTH`) were left out with everything
+    /// under them; the levels above are drawn (malformed files only).
+    pub deep_groups_skipped: bool,
 }
 
 impl<'f> SceneView<'f> {
@@ -236,6 +238,7 @@ impl<'f> SceneView<'f> {
             nodes: HashMap::new(),
             placed: HashSet::new(),
             unresolved: false,
+            deep_skipped: false,
         };
         let mut flags = SceneFlags::default();
         let mut info: Option<&'f SceneInfo> = None;
@@ -305,6 +308,7 @@ impl<'f> SceneView<'f> {
             view
         });
         flags.unresolved_origins = b.unresolved;
+        flags.deep_groups_skipped = b.deep_skipped;
         Ok(SceneView {
             layers,
             text,
@@ -376,6 +380,8 @@ struct Builder<'f> {
     nodes: HashMap<CrdtId, Node<'f>>,
     placed: HashSet<CrdtId>,
     unresolved: bool,
+    /// A group deeper than `MAX_GROUP_DEPTH` was left out.
+    deep_skipped: bool,
 }
 
 impl<'f> Builder<'f> {
@@ -452,7 +458,7 @@ impl<'f> Builder<'f> {
                         continue;
                     };
                     if depth >= MAX_GROUP_DEPTH {
-                        self.unresolved = true;
+                        self.deep_skipped = true;
                         continue;
                     }
                     if !self.placed.insert(node) {
@@ -914,9 +920,10 @@ mod tests {
             (32, 31),
             "depth 32 (MAX_GROUP_DEPTH): every level drawn"
         );
-        assert!(
-            !s.flags().unresolved_origins,
-            "positive control: nothing left out"
+        assert_eq!(
+            s.flags(),
+            SceneFlags::default(),
+            "positive control: nothing left out, nothing unresolved"
         );
         for k in [31, 200] {
             let over = file(&chain(k));
@@ -926,7 +933,11 @@ mod tests {
                 (32, 31),
                 "chain({k}): the first 32 levels drawn, deeper ones left out"
             );
-            assert!(s.flags().unresolved_origins, "chain({k}): flagged");
+            assert!(s.flags().deep_groups_skipped, "chain({k}): flagged");
+            assert!(
+                !s.flags().unresolved_origins,
+                "chain({k}): every origin resolved; only the depth is reported"
+            );
         }
     }
 
@@ -1106,7 +1117,8 @@ mod tests {
             SceneFlags {
                 unresolved_origins: true,
                 has_eraser_lines: true,
-                has_images: false
+                has_images: false,
+                deep_groups_skipped: false
             }
         );
         // 1:21's left origin names no stored id: it starts the sequence like 1:20 (older first).
@@ -1159,7 +1171,8 @@ mod tests {
             SceneFlags {
                 unresolved_origins: false,
                 has_eraser_lines: false,
-                has_images: true
+                has_images: true,
+                deep_groups_skipped: false
             }
         );
         let erased = file(&[
