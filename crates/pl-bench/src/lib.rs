@@ -70,7 +70,7 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// case opts in with a glob naming the function that does one job on that thread, after `run:`:
 ///
 /// ```text
-/// id => path { setup: expr, run: |arg: Ty| body, worker: "*::catalogue::writer::job_batch*" }
+/// id => path { setup: expr, run: |arg: Ty| body, worker: "*::catalogue::writer::job_batch" }
 /// ```
 ///
 /// That case's Callgrind run then also collects every call of the matching function, on every
@@ -87,8 +87,13 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// - the function does one job and returns, and is never on the calling thread's stack (a
 ///   toggle that fires inside the benchmark function would switch the calling thread's
 ///   collection off);
-/// - the glob ends in `*` and starts with `*::` (Valgrind matches demangled names, which may
-///   carry a crate hash or a `::h<hash>` suffix).
+/// - the glob starts with `*::` and ends in the function's own name, with no `*` after it
+///   (`cargo xtask bench-cases` checks the shape). Valgrind matches the demangled name, which is
+///   the plain path here (`pl_store::catalogue::writer::job_batch`). A trailing `*` would also
+///   match `job_batch_x` or `job_batch::{{closure}}`: a matching function that runs inside the
+///   job toggles collection off for its own duration (Callgrind toggles on every entry), so the
+///   job would be undercounted. The same nesting hazard rules out a glob that matches both the
+///   job and anything it calls.
 ///
 /// DHAT counts the worker's heap too: the case's DHAT run adds the glob as a frame
 /// (`Dhat::frames`), so an allocation whose stack holds the function is counted, on any thread.

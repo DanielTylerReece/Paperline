@@ -119,7 +119,7 @@ macro_rules! cases {
                     (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() })
                 },
                 run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let applied = pl_store::catalogue::StoreHandle::apply_generation(&store, change); (dir, store, applied) },
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_apply_2400_pages => pl_store::catalogue::StoreHandle::apply_generation {
                 setup: {
@@ -132,7 +132,7 @@ macro_rules! cases {
                     (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![big], removed: Vec::new() })
                 },
                 run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let applied = pl_store::catalogue::StoreHandle::apply_generation(&store, change); (dir, store, applied) },
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_apply_one_beside_2400_pages => pl_store::catalogue::StoreHandle::apply_generation {
                 setup: {
@@ -153,7 +153,7 @@ macro_rules! cases {
                     (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root 2")), generation: 2, schema: 4, fetched_ms: 2 }, upserts: vec![small], removed: Vec::new() })
                 },
                 run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let applied = pl_store::catalogue::StoreHandle::apply_generation(&store, change); (dir, store, applied) },
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_set_doc_state => pl_store::catalogue::StoreHandle::set_doc_state {
                 setup: {
@@ -172,7 +172,7 @@ macro_rules! cases {
                     (dir, store, pl_format::ids::DocId(uuid::Uuid::from_u128(500)))
                 },
                 run: |s: &(tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_format::ids::DocId)| pl_store::catalogue::StoreHandle::set_doc_state(&s.1, s.2, pl_store::catalogue::DocState::Downloading { done: 1, total: 10 }),
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_record_local_open => pl_store::catalogue::StoreHandle::record_local_open {
                 setup: {
@@ -191,7 +191,7 @@ macro_rules! cases {
                     (dir, store, pl_format::ids::DocId(uuid::Uuid::from_u128(500)))
                 },
                 run: |s: &(tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_format::ids::DocId)| pl_store::catalogue::StoreHandle::record_local_open(&s.1, s.2, 3, 1_800_000_000_000),
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_files_of => pl_store::catalogue::StoreHandle::files_of {
                 setup: {
@@ -218,7 +218,7 @@ macro_rules! cases {
             catalogue_install_author => pl_store::catalogue::StoreHandle::install_author {
                 setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap(); (dir, store) },
                 run: |s: &(tempfile::TempDir, pl_store::catalogue::StoreHandle)| pl_store::catalogue::StoreHandle::install_author(&s.1),
-                worker: "*::catalogue::writer::job_batch*",
+                worker: "*::catalogue::writer::job_batch",
             }
             catalogue_subscribe => pl_store::catalogue::StoreHandle::subscribe {
                 setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap(); (dir, store) },
