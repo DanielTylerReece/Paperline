@@ -340,6 +340,9 @@ fn a_valid_index_costs_memory_in_proportion_to_its_entries() {
     // About 4x when measured (2026-11-29): the parse buffer plus the final lines and raw text
     // while one becomes the other. Vec doubling can take it to about 5.3x just past a power of 2.
     let ratio = peak as f64 / text.len() as f64;
+    // Positive control: the parsed form holds at least the raw text, so a ratio at or below 1 means the
+    // counting allocator is not installed or not counting, and the bounds here would pass for nothing.
+    assert!(ratio > 1.0, "allocator not counting: {ratio:.2}x");
     assert!(
         ratio < 6.0,
         "peak {peak} bytes for a {} byte index: {ratio:.2}x",
