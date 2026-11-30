@@ -20,6 +20,8 @@
 #     package that has no gungraun bench in the working tree;
 #   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
 #   - a run's output does not match its cases.rs.
+#   - a `worker:` case did not run its worker function exactly once (`cargo xtask worker-calls`, read from the
+#     Callgrind output of the working-tree run): a setup or a drop that also ran it inflates the case.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
 # Usage: scripts/bench-gate.sh <base-rev>
@@ -270,6 +272,18 @@ check_compared() {
     }' "$3" "$4" "$5"
 }
 
+# check_worker_calls <checkout> <package> <cases.rs> <gungraun benches dir>: every `worker:` case of <cases.rs> ran its
+# worker function exactly once in its last run (`cargo xtask worker-calls`, read from the Callgrind output); a setup or
+# a drop that also ran it would inflate the case. Returns 1 when one did not, so the comparison is incomplete.
+check_worker_calls() {
+  local status=0
+  (cd "$1" && cargo run --locked --quiet -p xtask -- worker-calls "$3" "$4") || status=$?
+  if ((status != 0)); then
+    echo "bench-gate: $2: a worker: case did not run its worker function exactly once (worker-calls exit $status)"
+    return 1
+  fi
+}
+
 # The [package] name in Cargo.toml $1, tolerating spacing and comments; prints nothing if there is none.
 package_name() {
   awk -F'"' '
@@ -441,6 +455,9 @@ for package in "${head_packages[@]}"; do
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
+    if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches"; then
+      incomplete=1
+    fi
     # No base benchmarks, so nothing is compared; this still catches a stale bench-removed.toml entry.
     : >"$work/$package.base.tsv"
     if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
@@ -458,6 +475,9 @@ for package in "${head_packages[@]}"; do
     fi
   fi
   if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
+    incomplete=1
+  fi
+  if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches"; then
     incomplete=1
   fi
   if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then

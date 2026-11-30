@@ -100,6 +100,109 @@ pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// How often each `worker:` case's function ran in the case's last gungraun run: the `calls=`
+/// of every call to a function the glob matches, summed over the case's Callgrind output files
+/// (`<benches_dir>/<id>.case/callgrind.<id>.case*.out`, one per thread; earlier runs' `.old`
+/// files are skipped). `pl_bench::benches!` counts every call of a worker function, so a case
+/// must run it exactly once, for the job its body causes. Returns `(id, glob, calls)` for every
+/// `worker:` case of `source`, in order; a case without output is an error.
+pub fn worker_calls(
+    source: &str,
+    benches_dir: &std::path::Path,
+) -> Result<Vec<(String, String, u64)>, String> {
+    let mut out = Vec::new();
+    for case in cases(source)? {
+        let Some(glob) = case.worker else { continue };
+        let dir = benches_dir.join(format!("{}.case", case.id));
+        let prefix = format!("callgrind.{}.case", case.id);
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("case {}: {}: {e}", case.id, dir.display()))?;
+        let mut files = 0usize;
+        let mut calls = 0u64;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("case {}: {e}", case.id))?.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !(name.starts_with(&prefix) && name.ends_with(".out")) {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("case {}: {}: {e}", case.id, path.display()))?;
+            calls += calls_to(&text, &glob)
+                .map_err(|e| format!("case {}: {}: {e}", case.id, path.display()))?;
+        }
+        if files == 0 {
+            return Err(format!(
+                "case {}: no Callgrind output in {}",
+                case.id,
+                dir.display()
+            ));
+        }
+        out.push((case.id, glob, calls));
+    }
+    Ok(out)
+}
+
+/// The summed `calls=` of the calls to functions matching `glob` in one Callgrind output file
+/// (`cfn=<callee>` and then `calls=<count> <position>`; names uncompressed, as gungraun writes
+/// them, or `(<n>) <name>` where a name is first given).
+fn calls_to(text: &str, glob: &str) -> Result<u64, String> {
+    let mut callee_matches = false;
+    let mut total = 0u64;
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("cfn=") {
+            let name = match name
+                .strip_prefix('(')
+                .and_then(|rest| rest.split_once(") "))
+            {
+                Some((_, named)) => named,
+                None => name,
+            };
+            callee_matches = glob_matches(glob, name);
+        } else if let Some(rest) = line.strip_prefix("calls=") {
+            if callee_matches {
+                let count = rest.split_whitespace().next().unwrap_or_default();
+                total += count
+                    .parse::<u64>()
+                    .map_err(|_| format!("unreadable `calls={rest}`"))?;
+            }
+            callee_matches = false;
+        }
+    }
+    Ok(total)
+}
+
+/// Callgrind's glob: `*` matches any run of characters, `?` one character.
+fn glob_matches(glob: &str, text: &str) -> bool {
+    let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), text.chars().collect());
+    let (mut gi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match g.get(gi) {
+            Some('*') => {
+                star = Some((gi, ti));
+                gi += 1;
+            }
+            Some(&c) if c == '?' || c == t[ti] => {
+                gi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some((sg, st)) => {
+                    gi = sg + 1;
+                    ti = st + 1;
+                    star = Some((sg, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    g[gi..].iter().all(|&c| c == '*')
+}
+
 /// Checks that a harness file includes `cases.rs` and expands it for `harness`.
 pub fn check_harness(source: &str, harness: &str) -> Result<(), String> {
     let file = syn::parse_file(source).map_err(|e| format!("parsing: {e}"))?;
@@ -646,6 +749,110 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(found.len(), 3);
+    }
+
+    /// One Callgrind output file in which `pl_x::run` calls `callee` `calls` times.
+    fn callgrind(dir: &std::path::Path, file: &str, callee: &str, calls: u64) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(file),
+            format!("version: 1\ncreator: callgrind-3.25.1\nevents: Ir\n\nfn=pl_x::run\n0 5\ncfn={callee}\ncalls={calls} 0\n0 100\nfn={callee}\n0 100\n"),
+        )
+        .unwrap();
+    }
+
+    const WORKER_CASES: &str = "w => pl_x::S::apply { setup: (), run: |u: ()| pl_x::S::apply(), worker: \"*::pl_x::job\" }\n\
+         n => pl_x::S::read { setup: (), run: |u: ()| pl_x::S::read() }";
+
+    #[test]
+    fn worker_calls_sums_the_calls_of_every_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(&case, "callgrind.w.case.t1.p1.out", "pl_x::other", 4);
+        callgrind(&case, "callgrind.w.case.t2.p1.out", "crate_x::pl_x::job", 1);
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out.old",
+            "crate_x::pl_x::job",
+            7,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap(),
+            vec![("w".to_owned(), "*::pl_x::job".to_owned(), 1)],
+            "one call; an earlier run's .old file and a case without worker: are not read"
+        );
+        // A setup that ran the job on another thread, as a second store's writer would.
+        callgrind(&case, "callgrind.w.case.t3.p1.out", "crate_x::pl_x::job", 1);
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            2
+        );
+    }
+
+    #[test]
+    fn worker_calls_matches_the_glob_exactly_and_reads_compressed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out",
+            "crate_x::pl_x::job_x",
+            1,
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t3.p1.out",
+            "pl_x::job::{{closure}}",
+            1,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            0
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t4.p1.out",
+            "(12) crate::pl_x::job",
+            3,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            3
+        );
+    }
+
+    #[test]
+    fn worker_calls_refuses_a_case_without_output_and_an_unreadable_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        assert!(err.starts_with("case w: "), "{err}");
+        let case = dir.path().join("w.case");
+        std::fs::create_dir_all(&case).unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        assert!(err.contains("no Callgrind output"), "{err}");
+        std::fs::write(
+            case.join("callgrind.w.case.t1.p1.out"),
+            "cfn=crate_x::pl_x::job\ncalls=x 0\n",
+        )
+        .unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        assert!(err.contains("unreadable `calls=x 0`"), "{err}");
+    }
+
+    #[test]
+    fn glob_matching_follows_callgrind() {
+        assert!(glob_matches(
+            "*::catalogue::writer::job_batch",
+            "pl_store::catalogue::writer::job_batch"
+        ));
+        assert!(!glob_matches(
+            "*::catalogue::writer::job_batch",
+            "pl_store::catalogue::writer::job_batch_x"
+        ));
+        assert!(glob_matches("*::job*", "a::job::{{closure}}"));
+        assert!(glob_matches("a?c", "abc"));
+        assert!(!glob_matches("a?c", "ac"));
+        assert!(glob_matches("*", ""));
     }
 
     #[test]

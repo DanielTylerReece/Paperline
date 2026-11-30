@@ -11,6 +11,10 @@
 //! prints nothing. `scripts/bench-gate.sh` checks each run against it. Exit codes: 0, or 2 on an
 //! unreadable or malformed file (stderr).
 //!
+//! `cargo xtask worker-calls <cases.rs> <benches-dir>` checks that each `worker:` case ran its
+//! worker function exactly once in its last gungraun run (`scripts/bench-gate.sh` runs it after
+//! each working-tree run). Exit codes: 0, 1 findings (`WORKER` lines), 2 errors.
+//!
 //! `cargo xtask readonly-gate` proves M1's read-only rule from the sources: `reqwest` named only
 //! in `crates/pl-sync/src/http.rs` and listed only by `crates/pl-sync/Cargo.toml`, no other HTTP
 //! client, no write verb in product code, no generic request in `http.rs`, and `pl-testkit` only
@@ -53,6 +57,7 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
     match args {
         [command] if command == "bench-coverage" => bench_coverage(cwd),
         [command, file] if command == "bench-cases" => bench_cases(cwd, file),
+        [command, file, dir] if command == "worker-calls" => worker_calls(cwd, file, dir),
         [command] if command == "readonly-gate" => readonly_gate(cwd),
         // Reserved (index CA26): C11a, F2b and F2d fill these modules and never edit this match.
         [command, ..] if matches!(command.as_str(), "render-demo" | "golden" | "calib-scrub") => {
@@ -115,8 +120,36 @@ fn bench_cases(cwd: &Path, file: &str) -> (u8, String, String) {
     }
 }
 
+/// `worker-calls <cases.rs> <benches-dir>`: each `worker:` case must have run its worker function
+/// exactly once in its last gungraun run (`<benches-dir>` holds `<id>.case/` directories, as
+/// gungraun writes them under `$GUNGRAUN_HOME/<package>/gungraun/benches`). Prints
+/// `<id> <calls>` per worker case; exit 1 with a `WORKER` line per case that ran it another
+/// number of times, 2 on errors.
+fn worker_calls(cwd: &Path, file: &str, dir: &str) -> (u8, String, String) {
+    let found = std::fs::read_to_string(cwd.join(file))
+        .map_err(|e| e.to_string())
+        .and_then(|source| bench_cases::worker_calls(&source, &cwd.join(dir)));
+    match found {
+        Ok(cases) => {
+            let mut out = String::new();
+            let mut code = 0;
+            for (id, glob, calls) in cases {
+                out.push_str(&format!("{id} {calls}\n"));
+                if calls != 1 {
+                    out.push_str(&format!(
+                        "WORKER {id}: `{glob}` ran {calls} times, not once: a setup or a drop also ran the worker, so the count is inflated\n"
+                    ));
+                    code = 1;
+                }
+            }
+            (code, out, String::new())
+        }
+        Err(error) => (2, String::new(), format!("worker-calls: {file}: {error}\n")),
+    }
+}
+
 /// Every command, the reserved ones included; the tasks that fill them keep this text.
-const USAGE: &str = "usage: cargo xtask <bench-coverage | bench-cases <cases.rs> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
+const USAGE: &str = "usage: cargo xtask <bench-coverage | bench-cases <cases.rs> | worker-calls <cases.rs> <benches-dir> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
 
 fn usage() -> (u8, String, String) {
     (2, String::new(), USAGE.to_owned())

@@ -231,6 +231,19 @@ renamed_packages base head >renames.got
 printf 'pl-b\tpl-b-renamed\n' >renames.want
 expect 0 "a package renamed in place is paired with its new name; a crate without a bench is not" "" cmp renames.got renames.want
 
+# check_worker_calls runs `cargo xtask worker-calls` in the checkout; stubbed here, so only the wiring is tested (the
+# counting itself is xtask's, tested there).
+# shellcheck disable=SC2329 # called by check_worker_calls, from the sourced script
+cargo() { echo "cargo $*" >>cargo.calls; return "$stub_exit"; }
+stub_exit=0
+expect 0 "worker-calls finding every worker case ran once passes" "" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
+expect 0 "check_worker_calls passes the cases file and the benches directory" "" grep -qF "cargo run --locked --quiet -p xtask -- worker-calls crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches" cargo.calls
+stub_exit=1
+expect 1 "a worker case that ran its worker another number of times makes the comparison incomplete" "pl-x: a worker: case did not run its worker function exactly once (worker-calls exit 1)" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
+stub_exit=2
+expect 1 "an unreadable output is not a pass either" "(worker-calls exit 2)" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
+unset -f cargo
+
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"
   exit 1
