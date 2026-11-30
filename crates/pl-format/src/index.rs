@@ -241,7 +241,7 @@ impl Index {
     /// An index built from entries (fixtures, A9): canonical lines in ordinal order; the schema 4
     /// summary totals the entry sizes, as rmapi and rmfakecloud write it (R2 §3.3). Names must be
     /// unique, or the result does not parse back.
-    #[allow(dead_code)] // called by fixtures (A9), which narrows this
+    #[cfg_attr(not(feature = "fixtures"), allow(dead_code))] // only the fixtures call it
     pub(crate) fn build(schema: Schema, summary_id: &str, mut lines: Vec<IndexLine>) -> Index {
         lines.sort_by(|a, b| a.name.cmp(&b.name));
         let raw = lines.iter().map(|l| canonical_line(l, l.kind)).collect();

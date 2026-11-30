@@ -316,7 +316,6 @@ impl Writer {
     /// construction (tests, fixtures); an encoder uses [`Writer::finish`]. It does not exist in
     /// a build without tests or fixtures, so product code cannot skip the check.
     #[cfg(any(test, feature = "fixtures"))]
-    #[cfg_attr(not(test), allow(dead_code))] // the fixtures (A9) call it; A9 removes this
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.out
     }
