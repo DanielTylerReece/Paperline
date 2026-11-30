@@ -143,3 +143,59 @@ fn a_new_or_rebuilt_catalogue_is_made_durable_in_its_directory() {
     );
     scenario.teardown();
 }
+
+#[test]
+fn an_interrupted_move_aside_never_leaves_a_wal_beside_another_file() {
+    // Review minor 3: the WAL moves before the catalogue, so a crash between the two renames
+    // leaves the corrupt catalogue in place without its WAL, never its WAL beside a new file.
+    let scenario = fail::FailScenario::setup();
+    let (_dir, paths) = account();
+    {
+        let store = StoreHandle::open(&paths).unwrap();
+        store
+            .apply_generation(change(1, vec![doc(1, "A")], vec![]))
+            .unwrap();
+    }
+    // Damage that only the WAL holds: the main file is the last checkpointed catalogue.
+    {
+        let conn = rusqlite::Connection::open(&paths.catalogue).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute_batch("DROP TABLE local_open").unwrap();
+    }
+    let wal = paths.catalogue.with_extension("sqlite-wal");
+    assert!(wal.exists());
+    fail::cfg("catalogue::move_aside", "return").unwrap();
+    let err = StoreHandle::open(&paths).unwrap_err();
+    assert!(matches!(&err, StoreError::Io(_)), "{err:?}");
+    assert!(
+        paths.catalogue.exists() && !wal.exists(),
+        "the WAL went first"
+    );
+    assert!(!paths.catalogue.with_extension("sqlite-shm").exists());
+    assert!(
+        paths
+            .catalogue
+            .with_extension("sqlite.corrupt-wal")
+            .exists()
+    );
+    fail::remove("catalogue::move_aside");
+    let store = StoreHandle::open(&paths).unwrap();
+    assert!(
+        !store.was_rebuilt(),
+        "the main file alone is the sound, last checkpointed catalogue"
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .docs
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        vec![id(1)]
+    );
+    scenario.teardown();
+}

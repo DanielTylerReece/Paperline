@@ -3,8 +3,8 @@
 //! and rebuild (ACC-09, §13.1), migrations, the writer thread and its commands, one transaction
 //! per root generation (§6.2 step 7), and snapshot publishing.
 
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,25 @@ use crate::fsutil::sync_dir;
 
 /// Migration `i` takes the schema from version `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+/// The tables of schema version `i + 1` (a test checks them against what the migrations create).
+const TABLES: &[&[&str]] = &[&[
+    "root",
+    "root_history",
+    "sync_state",
+    "install",
+    "documents",
+    "files",
+    "pages",
+    "doc_tags",
+    "page_tags",
+    "local_open",
+]];
+
+/// The tables a catalogue of schema `version` has; `None` outside 1..=`SCHEMA_VERSION`.
+pub(super) fn tables(version: u32) -> Option<&'static [&'static str]> {
+    let i = usize::try_from(version).ok()?.checked_sub(1)?;
+    TABLES.get(i).copied()
+}
 /// Capacity of the command channel.
 pub(super) const QUEUE: usize = 64;
 /// Commands handled before one publish.
@@ -153,15 +172,69 @@ fn is_bad_row(e: &StoreError) -> bool {
     }
 }
 
-/// Looks at the file without writing to it: version first, then (for a known version) the
-/// integrity check. Checkpoint-on-close is off, so a WAL that a newer Paperline left behind is
-/// never applied to the main file here (ACC-09). Paperline writes only versions
-/// 1..=`SCHEMA_VERSION`, so a negative version is a foreign file.
+/// The schema version in the file's own header (`user_version`: bytes 60..64, big-endian), read
+/// without SQLite. `None` when the header cannot settle it: the file is missing, shorter than a
+/// header or not an SQLite file, or a `-wal` or `-journal` beside it may hold a later header.
+fn header_version(path: &Path) -> Result<Option<i32>, StoreError> {
+    for suffix in ["-wal", "-journal"] {
+        match fs::symlink_metadata(suffixed(path, suffix)) {
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut header = [0u8; 100];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    if !header.starts_with(b"SQLite format 3\0") {
+        return Ok(None);
+    }
+    Ok(header
+        .get(60..64)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(i32::from_be_bytes))
+}
+
+/// True when the file's own tables (SQLite's internal `sqlite_*` ones left out) are exactly
+/// `expected`. Names are compared as they are read, so a file with many or long names costs no
+/// allocation.
+fn tables_match(conn: &Connection, expected: &[&str]) -> Result<bool, rusqlite::Error> {
+    let mut want = expected.to_vec();
+    want.sort_unstable();
+    let mut want = want.into_iter();
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+         ORDER BY name",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        match (row.get_ref(0)?.as_str().ok(), want.next()) {
+            (Some(found), Some(wanted)) if found == wanted => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(want.next().is_none())
+}
+
+/// Looks at the file without writing to it: version first, then (for a known version) its tables
+/// and the integrity check. Checkpoint-on-close is off, so a WAL that a newer Paperline left
+/// behind is never applied to the main file here (ACC-09). Paperline writes only versions
+/// 1..=`SCHEMA_VERSION`, so a negative version is a foreign file, and so is a known version
+/// whose tables are not that version's.
 fn inspect(path: &Path) -> Result<Health, StoreError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(rows::BUSY)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     let version = match conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)) {
         Ok(v) => v,
@@ -183,6 +256,12 @@ fn inspect(path: &Path) -> Result<Health, StoreError> {
             Err(e) if is_corruption(&e) => Ok(Health::Corrupt),
             Err(e) => Err(e.into()),
         };
+    }
+    match tables(version).map(|expected| tables_match(&conn, expected)) {
+        Some(Ok(true)) => {}
+        None | Some(Ok(false)) => return Ok(Health::Corrupt),
+        Some(Err(e)) if is_corruption(&e) => return Ok(Health::Corrupt),
+        Some(Err(e)) => return Err(e.into()),
     }
     let lines: Result<Vec<String>, rusqlite::Error> = conn
         .prepare("PRAGMA integrity_check")
@@ -234,21 +313,31 @@ fn sync_parent(path: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// Moves a corrupt catalogue aside (one copy kept: the newest) and drops its `-shm`. A copy from
-/// an earlier rebuild that this one does not replace is removed, so `.corrupt` never opens with
-/// a WAL or a wal-index that belongs to another file.
-fn move_aside(path: &Path) -> Result<(), StoreError> {
-    for (from, to) in [("", ".corrupt"), ("-wal", ".corrupt-wal")] {
-        match fs::rename(suffixed(path, from), suffixed(path, to)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                remove_file_if_present(&suffixed(path, to))?
-            }
-            Err(e) => return Err(e.into()),
-        }
+/// Renames `from` to `to`; when `from` does not exist, removes a `to` left by an earlier call.
+fn rename_or_clear(from: &Path, to: &Path) -> Result<(), StoreError> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => remove_file_if_present(to),
+        Err(e) => Err(e.into()),
     }
+}
+
+/// Moves a corrupt catalogue aside (one copy kept: the newest). The `-wal` goes first and the
+/// `-shm` is dropped before the main file moves, so an interrupted move never leaves this file's
+/// WAL beside a new catalogue: the corrupt file stays in place without it, and the next open
+/// inspects that file again (SQLite would also delete a WAL it found next to an empty database
+/// file, which a new catalogue is; a test pins that). When this file has no `-wal`, a
+/// `.corrupt-wal` from an earlier rebuild is removed, so `.corrupt` never opens with another
+/// file's WAL. After an interrupted move that `.corrupt-wal` is this file's own, so only the
+/// diagnostic copy loses it.
+fn move_aside(path: &Path) -> Result<(), StoreError> {
+    rename_or_clear(&suffixed(path, "-wal"), &suffixed(path, ".corrupt-wal"))?;
     remove_file_if_present(&suffixed(path, "-shm"))?;
     remove_file_if_present(&suffixed(path, ".corrupt-shm"))?;
+    fail::fail_point!("catalogue::move_aside", |_| Err(StoreError::Io(
+        io::Error::other("injected failure between moving the WAL and the catalogue")
+    )));
+    rename_or_clear(path, &suffixed(path, ".corrupt"))?;
     tracing::warn!("catalogue is corrupt; moved aside and recreated");
     Ok(())
 }
@@ -310,6 +399,18 @@ fn open_connection(path: &Path) -> Result<Connection, StoreError> {
 /// Opens the writer connection and loads the model through it; the `bool` is true when a corrupt
 /// file was replaced: one that `inspect` rejects, or one whose rows do not decode.
 pub(super) fn open_writer(path: &Path) -> Result<(Connection, Model, bool), StoreError> {
+    // ACC-09 before anything touches the file: a header that is newer, with nothing beside it
+    // that could hold a later one, is refused without SQLite, which would create a `-wal` and a
+    // `-shm` in that account.
+    if let Some(found) = header_version(path)?
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > SCHEMA_VERSION)
+    {
+        return Err(StoreError::NewerSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
     private_file(path)?;
     let rebuilt = match inspect(path)? {
         Health::Usable => false,

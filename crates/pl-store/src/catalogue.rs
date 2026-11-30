@@ -9,11 +9,12 @@ mod writer;
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use arc_swap::ArcSwap;
@@ -43,7 +44,10 @@ pub struct CatalogueSnapshot {
     pub last_full_sync_ms: Option<i64>,
 }
 
-/// One document as the library shows it (derivation table in Task A12).
+/// One document as the library shows it (derivation table in Task A12). Every published snapshot
+/// clones every row, so its cost grows with the number of documents, their names and tags and
+/// their **tagged** pages (`page_tags`), never with the pages themselves: a document of 2,000+
+/// pages costs one `page_count`.
 #[derive(Clone)]
 pub struct DocRow {
     /// Document id.
@@ -74,7 +78,7 @@ pub struct DocRow {
     pub last_opened_ms: Option<i64>,
     /// Document tag names.
     pub tags: Vec<String>,
-    /// Page tags.
+    /// Page tags, one entry per tagged page and tag (cloned into every snapshot).
     pub page_tags: Vec<(PageId, String)>,
     /// Download and integrity state (badges, LIB-12).
     pub state: DocState,
@@ -170,7 +174,8 @@ pub struct DocUpsert {
     pub content: Option<ContentRows>,
     /// The state the mirror assigns.
     pub state: DocState,
-    /// The retry the mirror schedules with a `DownloadFailed` state; `None` clears the stored one (a success).
+    /// The retry the mirror schedules with a `DownloadFailed` state (stored only with that state);
+    /// `None` clears the stored one (a success).
     pub retry: Option<DocRetry>,
 }
 
@@ -262,41 +267,107 @@ pub struct StoreHandle {
     inner: Arc<Inner>,
 }
 
-/// Catalogues open in this process. One writer per catalogue (spec §5.5): a second `open` would
-/// start a second writer thread with its own model, and probing the file it opens could drop the
-/// first one's SQLite locks (closing any descriptor of a file releases the process's POSIX
-/// locks on it).
-static OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// How often a claim retries a lock file that another claim removed under it.
+const LOCK_ATTEMPTS: usize = 8;
 
-/// A catalogue's place in [`OPEN`], released when it drops.
-struct OpenGuard(PathBuf);
+/// This process's claim on one catalogue (spec §5.5: one writer per catalogue): an exclusive
+/// `flock` on `<catalogue>.lock` beside the catalogue's real file. A `flock` belongs to an open
+/// file description, so it conflicts with a second claim in this process as well as in another
+/// process, through any path that reaches the same lock file (a symlinked directory or catalogue,
+/// a bind mount), and it never touches the `fcntl` locks SQLite keeps on the database. A second
+/// `open` would otherwise start a second writer with its own model, and probing the file could
+/// drop the first one's SQLite locks (closing any descriptor of a file releases the process's
+/// POSIX locks on it). Released when it drops, after the lock file is removed if this claim
+/// created it.
+struct OpenGuard {
+    /// Held, never read: closing it releases the lock.
+    _lock: File,
+    path: PathBuf,
+    created: bool,
+}
+
+fn busy() -> StoreError {
+    StoreError::Io(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "catalogue already open, in this process or another: clone the StoreHandle",
+    ))
+}
+
+/// Where the catalogue really is (symlinks, `.` and `..` resolved), so every path to it names one
+/// lock file. A catalogue that does not exist yet resolves through its directory.
+fn real_path(catalogue: &Path) -> Result<PathBuf, StoreError> {
+    match fs::canonicalize(catalogue) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match (catalogue.parent(), catalogue.file_name()) {
+                (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
+                    Ok(fs::canonicalize(dir)?.join(name))
+                }
+                _ => Ok(catalogue.to_path_buf()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// True while `path` still names the file `file` has open.
+fn names(path: &Path, file: &File) -> Result<bool, StoreError> {
+    let held = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 
 impl OpenGuard {
-    /// Claims `catalogue` (its directory must exist), or `ResourceBusy` while it is claimed.
+    /// Claims `catalogue` (its directory must exist), or `Io(ResourceBusy)` while another claim
+    /// holds it.
     fn claim(catalogue: &Path) -> Result<OpenGuard, StoreError> {
-        let key = match (catalogue.parent(), catalogue.file_name()) {
-            (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
-                fs::canonicalize(dir)?.join(name)
+        let path = suffixed(&real_path(catalogue)?, ".lock");
+        for _ in 0..LOCK_ATTEMPTS {
+            let new = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            let (lock, created) = match new {
+                Ok(file) => (file, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match OpenOptions::new().read(true).write(true).open(&path) {
+                        Ok(file) => (file, false),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Err(busy()),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
-            _ => catalogue.to_path_buf(),
-        };
-        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-        if open.contains(&key) {
-            return Err(StoreError::Io(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "catalogue already open in this process: clone the StoreHandle",
-            )));
+            // The lock counts only while its name still leads to it: a claim that was ending may
+            // have removed the file after this one opened it.
+            if names(&path, &lock)? {
+                return Ok(OpenGuard {
+                    _lock: lock,
+                    path,
+                    created,
+                });
+            }
         }
-        open.push(key.clone());
-        Ok(OpenGuard(key))
+        Err(busy())
     }
 }
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
-        OPEN.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|p| p != &self.0);
+        if self.created {
+            let _ = fs::remove_file(&self.path);
+        }
+        // `_lock` closes after this, which releases the lock once its name is gone.
     }
 }
 
@@ -353,12 +424,14 @@ fn remove_dir_if_empty(path: &Path) -> Result<(), StoreError> {
 
 impl StoreHandle {
     /// Opens (creating if needed) the catalogue of one account. See Task A12 for every rule. A
-    /// catalogue already open in this process is `Io(ResourceBusy)`: share the handle by cloning.
+    /// catalogue already open, in this process or another, is `Io(ResourceBusy)`: share the
+    /// handle by cloning it.
     pub fn open(paths: &AccountPaths) -> Result<StoreHandle, StoreError> {
         private_dir(&paths.data_dir)?;
         let open = OpenGuard::claim(&paths.catalogue)?;
-        let blobs = BlobCache::open(&paths.blobs)?;
         let (conn, model, rebuilt) = writer::open_writer(&paths.catalogue)?;
+        // After ACC-09's refusal: a newer Paperline's cache is neither created nor cleaned.
+        let blobs = BlobCache::open(&paths.blobs)?;
         let snapshot = Arc::new(ArcSwap::from_pointee(model.snapshot()));
         let readers = (0..reader_count())
             .map(|_| rows::open_reader(&paths.catalogue).map(Mutex::new))
@@ -437,8 +510,8 @@ impl StoreHandle {
     }
 
     /// Deletes this account's catalogue, blob cache and thumbnails (ACC-05). Refused while another
-    /// clone of this handle exists. The catalogue stays claimed in this process until the files
-    /// are gone, so no `open` of it can start meanwhile.
+    /// clone of this handle exists. The catalogue stays claimed (its lock file is removed last,
+    /// while held) until the files are gone, so no `open` of it can start meanwhile.
     pub fn wipe(self, paths: &AccountPaths) -> Result<(), StoreError> {
         let mut inner = Arc::try_unwrap(self.inner).map_err(|_| {
             StoreError::Io(io::Error::new(
@@ -463,6 +536,10 @@ impl StoreHandle {
         remove_tree_if_present(&paths.thumbs)?;
         if let Some(cache_account) = paths.blobs.parent() {
             remove_dir_if_empty(cache_account)?;
+        }
+        // The lock file goes last, while it is still held.
+        if let Some(claim) = &claim {
+            remove_file_if_present(&claim.path)?;
         }
         remove_dir_if_empty(&paths.data_dir)?;
         drop(claim);

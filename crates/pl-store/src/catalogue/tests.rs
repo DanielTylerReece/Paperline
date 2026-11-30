@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::paths::{AccountKey, Paths};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 /// The synthetic fixture authors of contract C0.
@@ -863,13 +864,45 @@ fn a_foreign_sqlite_file_is_moved_aside_not_reused() {
     assert!(suffixed(&paths.catalogue, ".corrupt").exists());
 }
 
+/// Every entry under `root` with its mode and, for a file, its bytes.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let bytes = if meta.is_dir() {
+                todo.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (meta.permissions().mode(), bytes),
+            );
+        }
+    }
+    out
+}
+
 #[test]
 fn a_catalogue_from_a_newer_paperline_is_refused_and_left_untouched() {
-    let (_dir, paths) = account();
+    let (dir, paths) = account();
     drop(StoreHandle::open(&paths).unwrap());
     raw(&paths).pragma_update(None, "user_version", 99).unwrap();
+    // A newer Paperline's account whose cache was cleared: refusing it must not create or clean
+    // anything anywhere in it (ACC-09), not even the blob cache directories.
+    fs::remove_dir_all(paths.blobs.parent().unwrap()).unwrap();
+    let before_tree = tree(dir.path());
     let before = fs::read(&paths.catalogue).unwrap();
     let err = StoreHandle::open(&paths).unwrap_err();
+    assert_eq!(
+        tree(dir.path()),
+        before_tree,
+        "the account tree is entry- and byte-identical"
+    );
     assert!(
         matches!(
             err,
@@ -1200,7 +1233,13 @@ fn a_catalogue_that_cannot_be_opened_for_writing_is_an_error_not_a_rebuild() {
         .open(&paths.catalogue)
         .is_ok()
     {
-        return; // running as root: permissions do not apply
+        // Running as root: permissions do not apply. Written to the process's stderr directly,
+        // which the test harness does not capture, so the vacuous pass shows in the output.
+        let _ = writeln!(
+            io::stderr(),
+            "SKIPPED catalogue::tests::a_catalogue_that_cannot_be_opened_for_writing_is_an_error_not_a_rebuild: running as root, file permissions do not apply"
+        );
+        return;
     }
     let err = StoreHandle::open(&paths).unwrap_err();
     assert!(
@@ -1212,4 +1251,310 @@ fn a_catalogue_that_cannot_be_opened_for_writing_is_an_error_not_a_rebuild() {
         "never rebuilt over an error that is not corruption"
     );
     assert_eq!(mode(&paths.catalogue), 0o400, "left as it was");
+}
+
+// --- Fix round 1 (review minors 1-6) ---
+
+/// The paths of the test account under `root` (what `account` builds inside its temp dir).
+fn account_at(root: &Path) -> AccountPaths {
+    Paths::for_tests(root).account_dir(&AccountKey::derive(
+        "https://cloud.example.test",
+        "user-0001",
+    ))
+}
+
+fn stored_retry(paths: &AccountPaths, n: u128) -> (Option<i64>, Option<i64>) {
+    raw(paths)
+        .query_row(
+            "SELECT retry_after_ms, retry_delay_ms FROM documents WHERE id = ?1",
+            [id(n).0.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn busy(err: &StoreError) -> bool {
+    matches!(err, StoreError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy)
+}
+
+#[test]
+fn a_retry_is_stored_only_with_a_download_failure() {
+    // Controller decision (review minor 6): a retry belongs to a DownloadFailed state, the rule
+    // set_doc_state keeps; with any other state an upsert stores neither column.
+    let (_dir, paths) = account();
+    let retry = DocRetry {
+        after_ms: 1_800_000_060_000,
+        delay_ms: 60_000,
+    };
+    let with = |n: u128, state: DocState| {
+        let mut d = doc(n, "D");
+        d.state = state;
+        d.retry = Some(retry);
+        d
+    };
+    {
+        let store = StoreHandle::open(&paths).unwrap();
+        store
+            .apply_generation(change(
+                1,
+                vec![with(1, DocState::Ready), with(2, DocState::DownloadFailed)],
+                vec![],
+            ))
+            .unwrap();
+        let snap = store.snapshot();
+        assert_eq!(row(&snap, 1).retry, None);
+        assert_eq!(row(&snap, 2).retry, Some(retry));
+    }
+    assert_eq!(stored_retry(&paths, 1), (None, None));
+    assert_eq!(
+        stored_retry(&paths, 2),
+        (Some(retry.after_ms), Some(retry.delay_ms))
+    );
+}
+
+#[test]
+fn the_expected_tables_are_the_ones_the_migrations_create() {
+    for version in 1..=SCHEMA_VERSION {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in writer::MIGRATIONS
+            .iter()
+            .take(usize::try_from(version).unwrap())
+        {
+            conn.execute_batch(sql).unwrap();
+        }
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        let made: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut expected: Vec<String> = writer::tables(version)
+            .unwrap()
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(made, expected, "schema version {version}");
+    }
+    assert!(writer::tables(0).is_none());
+    assert!(writer::tables(SCHEMA_VERSION + 1).is_none());
+}
+
+#[test]
+fn a_catalogue_whose_tables_do_not_match_its_version_is_moved_aside_and_rebuilt() {
+    // Review minor 2: without this, "no such table" failed every later open.
+    for damage in [
+        "DROP TABLE local_open",
+        "DROP TABLE sync_state",
+        "CREATE TABLE notes (body TEXT)",
+    ] {
+        let (_dir, paths) = account();
+        {
+            let store = StoreHandle::open(&paths).unwrap();
+            store
+                .apply_generation(change(1, vec![doc(1, "A")], vec![]))
+                .unwrap();
+        }
+        raw(&paths).execute_batch(damage).unwrap();
+        let store = StoreHandle::open(&paths).unwrap();
+        assert!(store.was_rebuilt(), "{damage}");
+        assert!(store.snapshot().docs.is_empty(), "{damage}");
+        assert!(suffixed(&paths.catalogue, ".corrupt").exists(), "{damage}");
+    }
+}
+
+/// Set in a copy of this test binary that a test below starts: what that child does.
+const CHILD_ROOT: &str = "PL_STORE_TEST_CHILD_ROOT";
+const CHILD_LOCK: &str = "PL_STORE_TEST_CHILD_LOCK";
+
+/// Starts this test binary again, running only `test`, with `var=value` in its environment.
+fn spawn_child(test: &str, var: &str, value: &Path) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("catalogue::tests::{test}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(var, value)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// What the child printed after `marker` (the harness may print the test name before it on the
+/// same line), reading its stdout up to that line.
+fn child_says(stdout: &mut impl std::io::BufRead, marker: &str) -> String {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            return format!("(no `{marker}` line)");
+        }
+        if let Some((_, rest)) = line.split_once(marker) {
+            return rest.trim().to_owned();
+        }
+    }
+}
+
+#[test]
+fn open_waits_for_a_lock_another_process_holds() {
+    if let Some(catalogue) = std::env::var_os(CHILD_LOCK) {
+        // The child: hold an exclusive SQLite lock on the catalogue for half a second.
+        let conn = rusqlite::Connection::open(catalogue).unwrap();
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 1;")
+            .unwrap();
+        println!("child-lock: held");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        return;
+    }
+    // Review minor 4: the inspection connection waits (rows::BUSY) like every other connection.
+    let (_dir, paths) = account();
+    drop(StoreHandle::open(&paths).unwrap());
+    let mut child = spawn_child(
+        "open_waits_for_a_lock_another_process_holds",
+        CHILD_LOCK,
+        &paths.catalogue,
+    );
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(child_says(&mut stdout, "child-lock: "), "held");
+    let impatient = raw(&paths);
+    impatient.busy_timeout(std::time::Duration::ZERO).unwrap(); // rusqlite's own default is 5 s
+    let probe: Result<i64, _> = impatient.query_row("PRAGMA user_version", [], |r| r.get(0));
+    drop(impatient);
+    assert!(
+        matches!(&probe, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+        "positive control: the lock is held, so a connection that does not wait fails: {probe:?}"
+    );
+    let opened = StoreHandle::open(&paths);
+    std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+    assert!(child.wait().unwrap().success());
+    let store = opened.unwrap();
+    assert!(!store.was_rebuilt());
+}
+
+#[test]
+fn a_wal_left_without_its_catalogue_is_never_replayed_into_a_new_one() {
+    // A WAL whose database file is gone (deleted by hand, or a crash while a corrupt catalogue is
+    // moved aside) must not reach the new catalogue. SQLite deletes a WAL it finds next to an
+    // empty database file, and the new catalogue is always created empty: this pins that.
+    let (_dir, paths) = account();
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    let no_checkpoint = || {
+        let conn = raw(&paths);
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn
+    };
+    {
+        let conn = no_checkpoint();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        conn.execute_batch(writer::MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO documents (id, index_hash, name) VALUES (?1, ?2, 'Old')",
+            rusqlite::params![id(1).0.as_bytes(), Hash::of(b"old").0],
+        )
+        .unwrap();
+    }
+    let old: String = no_checkpoint()
+        .query_row("SELECT name FROM documents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        old, "Old",
+        "positive control: the WAL holds a document that a replay would bring back"
+    );
+    assert!(
+        !fs::read(suffixed(&paths.catalogue, "-wal"))
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_file(&paths.catalogue).unwrap();
+    let store = StoreHandle::open(&paths).unwrap();
+    assert!(
+        store.snapshot().docs.is_empty(),
+        "the old WAL was not replayed"
+    );
+    assert!(store.root().unwrap().is_none());
+    drop(store);
+    let left: i64 = raw(&paths)
+        .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn an_open_through_a_symlinked_data_dir_is_refused_while_the_catalogue_is_open() {
+    let (dir, paths) = account();
+    let store = StoreHandle::open(&paths).unwrap();
+    let alias_root = dir.path().join("alias");
+    fs::create_dir_all(alias_root.join("data/paperline")).unwrap();
+    std::os::unix::fs::symlink(
+        &paths.data_dir,
+        alias_root
+            .join("data/paperline")
+            .join(paths.data_dir.file_name().unwrap()),
+    )
+    .unwrap();
+    let alias = account_at(&alias_root);
+    assert_ne!(alias.catalogue, paths.catalogue);
+    let err = StoreHandle::open(&alias).unwrap_err();
+    assert!(busy(&err), "{err:?}");
+    drop(store);
+    drop(StoreHandle::open(&alias).unwrap());
+}
+
+#[test]
+fn an_open_through_a_symlinked_catalogue_file_is_refused_while_the_catalogue_is_open() {
+    let (_dir, paths) = account();
+    let store = StoreHandle::open(&paths).unwrap();
+    let (_other_dir, other) = account();
+    fs::create_dir_all(&other.data_dir).unwrap();
+    std::os::unix::fs::symlink(&paths.catalogue, &other.catalogue).unwrap();
+    let err = StoreHandle::open(&other).unwrap_err();
+    assert!(busy(&err), "{err:?}");
+    drop(store);
+}
+
+#[test]
+fn a_second_process_is_refused_while_the_catalogue_is_open() {
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        // The child: try the same account and report on stdout.
+        let outcome = match StoreHandle::open(&account_at(Path::new(&root))) {
+            Ok(_) => "opened".to_owned(),
+            Err(e) if busy(&e) => "busy".to_owned(),
+            Err(e) => format!("error {e:?}"),
+        };
+        println!("child-open: {outcome}");
+        return;
+    }
+    let (dir, paths) = account();
+    let child = || {
+        let mut child = spawn_child(
+            "a_second_process_is_refused_while_the_catalogue_is_open",
+            CHILD_ROOT,
+            dir.path(),
+        );
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let said = child_says(&mut stdout, "child-open: ");
+        std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+        assert!(child.wait().unwrap().success());
+        said
+    };
+    let store = StoreHandle::open(&paths).unwrap();
+    assert_eq!(child(), "busy");
+    drop(store);
+    assert_eq!(
+        child(),
+        "opened",
+        "positive control: only the open handle kept the child out"
+    );
 }

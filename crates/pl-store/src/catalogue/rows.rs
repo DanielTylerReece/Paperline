@@ -178,8 +178,10 @@ pub(super) fn write_upsert(tx: &Connection, up: &DocUpsert) -> Result<(), StoreE
     )
     .unwrap_or(i64::MAX);
     let (state, done, total) = state_code(up.state);
-    let (retry_after_ms, retry_delay_ms) =
-        (up.retry.map(|r| r.after_ms), up.retry.map(|r| r.delay_ms));
+    // A retry belongs to a DownloadFailed state, the rule `set_doc_state` keeps: with any other
+    // state neither column is stored.
+    let retry = up.retry.filter(|_| up.state == DocState::DownloadFailed);
+    let (retry_after_ms, retry_delay_ms) = (retry.map(|r| r.after_ms), retry.map(|r| r.delay_ms));
     tx.prepare_cached(UPSERT_DOC)?.execute(params![
         id,
         up.index_hash.0,
