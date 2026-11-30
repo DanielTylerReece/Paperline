@@ -9,7 +9,6 @@ use std::path::Path;
 
 /// Creates `dir` (and any missing parent) with mode 0700, then tightens `dir` itself to 0700.
 /// A file (or anything but a directory) at `dir` is an error and is left untouched.
-#[allow(dead_code)] // called by A11 (blobs), A12 (catalogue) and A14 (paths)
 pub(crate) fn private_dir(dir: &Path) -> Result<(), StoreError> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -17,7 +16,6 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// fsyncs a directory, so a rename or a new entry inside it survives a crash.
-#[allow(dead_code)] // called by A11 (blobs)
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)?.sync_all()?;
     Ok(())
