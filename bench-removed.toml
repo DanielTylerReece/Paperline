@@ -14,8 +14,3 @@
 # which case delete the entry in the same change. An entry whose case ran at neither revision is reported as
 # deletable (and as a notice annotation on GitHub Actions). Values are plain "..." strings without escapes; the
 # gate reads only package, id and reason, with bash and awk (xtask does not read this file).
-
-[[removed]]
-package = "pl-format"
-id = "gungraun::benches::rm_parse case"
-reason = "input changed in A3 to a real typed page; not comparable (now measured by gungraun::benches::rm_parse_page case)"

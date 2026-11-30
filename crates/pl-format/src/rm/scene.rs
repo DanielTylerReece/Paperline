@@ -8,7 +8,9 @@
 //! SceneTree operations (`0x01`) are not needed to draw and only feed the clock. A node is
 //! placed at most once (its first placement in traversal order), so a malformed file cannot
 //! loop. Items whose parent is never placed are not drawn; neither are non-group items stored
-//! directly under the root.
+//! directly under the root. Groups nested deeper than [`MAX_GROUP_DEPTH`] are left out (with
+//! everything under them) and reported in `SceneFlags::unresolved_origins`; the levels above
+//! are drawn, so a malformed file never blanks the whole page.
 
 mod seq;
 mod text;
@@ -30,8 +32,8 @@ const ROOT: CrdtId = CrdtId {
     counter: 1,
 };
 
-/// Deepest group nesting read: root 0, layers 1, their sub-groups 2 and deeper (R3 §2.5). The
-/// limit bounds the recursion on a malformed file.
+/// Deepest group nesting drawn: root 0, layers 1, their sub-groups 2 and deeper (R3 §2.5). The
+/// limit bounds the recursion on a malformed file; deeper groups are left out and reported.
 pub(crate) const MAX_GROUP_DEPTH: usize = 32;
 
 /// One page, ordered for drawing.
@@ -187,7 +189,8 @@ pub enum ParagraphStyle {
 /// What a renderer needs to know about a page beyond its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SceneFlags {
-    /// An origin named no stored id, two items shared an id, or the order was cyclic.
+    /// An origin named no stored id, two items shared an id, the order was cyclic, or groups
+    /// nested deeper than 32 levels were left out (malformed files only).
     pub unresolved_origins: bool,
     /// A live line uses the eraser tools (6 or 8).
     pub has_eraser_lines: bool,
@@ -288,7 +291,7 @@ impl<'f> SceneView<'f> {
                 continue;
             }
             let props = b.nodes.get(&node).copied().unwrap_or_default();
-            let items = b.items(node, 1, None)?;
+            let items = b.items(node, 1, None);
             layers.push(LayerView {
                 id: node,
                 label: props.label.map_or("", |l| l.value.as_str()),
@@ -410,15 +413,14 @@ impl<'f> Builder<'f> {
             .collect()
     }
 
+    /// The live items of `parent`, a group at `depth` (a layer is 1). A sub-group that would sit
+    /// deeper than [`MAX_GROUP_DEPTH`] is left out with everything under it, and reported.
     fn items(
         &mut self,
         parent: CrdtId,
         depth: usize,
         inherited: Option<TextAnchor>,
-    ) -> Result<Vec<ItemView<'f>>, FormatError> {
-        if depth > MAX_GROUP_DEPTH {
-            return Err(FormatError::Unsupported("group nesting too deep"));
-        }
+    ) -> Vec<ItemView<'f>> {
         let mut out = Vec::new();
         for member in self.ordered(parent) {
             match member {
@@ -449,11 +451,15 @@ impl<'f> Builder<'f> {
                     let Some(node) = item.node.filter(|_| item.envelope.deleted_length == 0) else {
                         continue;
                     };
+                    if depth >= MAX_GROUP_DEPTH {
+                        self.unresolved = true;
+                        continue;
+                    }
                     if !self.placed.insert(node) {
                         continue;
                     }
                     let anchor = self.nodes.get(&node).and_then(Node::anchor);
-                    let items = self.items(node, depth + 1, anchor.or(inherited))?;
+                    let items = self.items(node, depth + 1, anchor.or(inherited));
                     out.push(ItemView::Group(GroupView {
                         id: node,
                         anchor,
@@ -463,7 +469,7 @@ impl<'f> Builder<'f> {
                 Member::Hidden => {}
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -811,7 +817,7 @@ mod tests {
     #[test]
     fn anchored_groups_carry_their_anchor_to_their_lines() {
         let f = file(&[
-            anchored_node(id(1, 50), id(2, 30), -464.0),
+            anchored_node(id(1, 50), id(2, 30), -460.0),
             group(ROOT, id(0, 13), N, LAYER_1),
             line(LAYER_1, id(1, 20), N, 15),
             group(LAYER_1, id(1, 21), id(1, 20), id(1, 50)),
@@ -824,7 +830,7 @@ mod tests {
         assert_eq!(ids(items), vec![(1, 20), (1, 50), (1, 22)]);
         let want = TextAnchor {
             char_id: id(2, 30),
-            origin_x: -464.0,
+            origin_x: -460.0,
             origin_y: 0.0,
         };
         let ItemView::Group(g) = &items[1] else {
@@ -863,30 +869,65 @@ mod tests {
     }
 
     #[test]
-    fn group_nesting_is_bounded() {
-        let chain = |depth: u64| {
+    fn deep_nesting_keeps_the_first_32_levels_and_is_flagged() {
+        // The layer is depth 1 and places group 1:100 (depth 2); group 1:(100+j) places
+        // 1:(101+j), so chain(k) nests groups down to depth k + 2. Every group holds one
+        // stroke 1:(300+j), so each level that is drawn shows.
+        let chain = |k: u64| {
             let mut parts = vec![
                 group(ROOT, id(0, 13), N, LAYER_1),
                 group(LAYER_1, id(1, 200), N, id(1, 100)),
             ];
-            for k in 0..depth {
-                parts.push(group(id(1, 100 + k), id(1, 201 + k), N, id(1, 101 + k)));
+            for j in 0..=k {
+                parts.push(line(id(1, 100 + j), id(1, 300 + j), N, 15));
+                if j < k {
+                    parts.push(group(id(1, 100 + j), id(1, 201 + j), N, id(1, 101 + j)));
+                }
             }
             parts
         };
-        // The layer is depth 1 and the group it places depth 2, so chain(k) reaches depth k + 2.
-        assert!(
-            file(&chain(30)).scene().is_ok(),
-            "depth 32 (MAX_GROUP_DEPTH) reads"
+        // (deepest level drawn, strokes drawn), following the group of each level.
+        fn walk(scene: &SceneView<'_>) -> (usize, usize) {
+            let (mut depth, mut strokes) = (1, 0);
+            let mut items = &scene.layers()[0].items;
+            loop {
+                strokes += items
+                    .iter()
+                    .filter(|i| matches!(i, ItemView::Line(_)))
+                    .count();
+                match items.iter().find_map(|i| match i {
+                    ItemView::Group(g) => Some(g),
+                    _ => None,
+                }) {
+                    Some(g) => {
+                        depth += 1;
+                        items = &g.items;
+                    }
+                    None => return (depth, strokes),
+                }
+            }
+        }
+        let at_limit = file(&chain(30));
+        let s = at_limit.scene().unwrap();
+        assert_eq!(
+            walk(&s),
+            (32, 31),
+            "depth 32 (MAX_GROUP_DEPTH): every level drawn"
         );
         assert!(
-            matches!(file(&chain(31)).scene(), Err(FormatError::Unsupported(_))),
-            "depth 33 is refused"
+            !s.flags().unresolved_origins,
+            "positive control: nothing left out"
         );
-        assert!(
-            matches!(file(&chain(40)).scene(), Err(FormatError::Unsupported(_))),
-            "deeper is refused"
-        );
+        for k in [31, 200] {
+            let over = file(&chain(k));
+            let s = over.scene().unwrap();
+            assert_eq!(
+                walk(&s),
+                (32, 31),
+                "chain({k}): the first 32 levels drawn, deeper ones left out"
+            );
+            assert!(s.flags().unresolved_origins, "chain({k}): flagged");
+        }
     }
 
     #[test]
@@ -1143,7 +1184,7 @@ mod tests {
                 )],
                 Vec::new(),
             ),
-            anchored_node(id(1, 50), CrdtId::ANCHOR_BOTTOM, -464.0),
+            anchored_node(id(1, 50), CrdtId::ANCHOR_BOTTOM, -460.0),
             deleted_line(LAYER_1, id(1, 20), N, 5),
         ];
         assert_eq!(

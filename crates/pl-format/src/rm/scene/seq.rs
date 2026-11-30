@@ -19,12 +19,22 @@
 //!    counter (older) first — rmscene f7b322f9 sorts each wave by `(1, -author, counter)`.
 //!    A cycle (malformed files only) is broken at the highest unplaced id and reported.
 //!
-//! RISK: the sibling rule is not yet checked on a device (spec §7.4). A wrong rule mis-orders
-//! only siblings created concurrently on two replicas (or, same author, at one position), so in
-//! M1 (read-only) it costs a rendering difference; settle it before M4 writes text.
+//! **Divergence from rmscene.** rmscene (`crdt_sequence.py` `toposort_items`, `main` d7d86ca)
+//! uses the same priority key but one global ready heap, so a continuation can lose to a
+//! sibling that was already waiting: B (2:20) and C (1:21) after A, D (1:25) after B gives
+//! A B C D there and A B D C here. Its heap is a determinism choice (it matches its earlier
+//! `sorted()` waves), not a device observation; YATA-style integration (Yjs `Item.integrate`,
+//! higher author first on ties) keeps a continuation with its run, as the stack does. Pinned by
+//! `a_continuation_is_placed_before_a_sibling_already_waiting`.
+//!
+//! RISK: the sibling rule and the traversal are on the on-device check list (spec §7.4). A wrong
+//! rule mis-orders only siblings with one left origin that their right origins do not order
+//! (concurrent edits on two replicas, or same-author inserts at one position), so in M1
+//! (read-only) it costs a rendering difference; settle it before M4 writes text.
 //!
 //! The result depends only on the set of entries, never on their order on disk, as long as
-//! ids are unique (a duplicate id keeps the first entry and is reported).
+//! ids are unique. A duplicate id (malformed input) keeps the FIRST entry and is reported;
+//! rmscene keeps the last (its dict is built in file order). Both are defensible.
 //!
 //! Memory is linear in the number of entries (at most three pieces and two edges per entry);
 //! nothing is sized by a span or a counter.
@@ -357,6 +367,9 @@ mod tests {
     fn a_sibling_is_followed_by_what_was_typed_after_it() {
         // Author 2's run (2:20..21) and author 1's run (1:20..21) both follow A (1:10..14);
         // author 1 then typed 1:22..23 after its own run. The continuation stays with its run.
+        // A global ready heap (rmscene) gives the same order here: the continuation follows the
+        // sibling placed last, so nothing is waiting when it is released. The traversal itself
+        // is pinned by `a_continuation_is_placed_before_a_sibling_already_waiting`.
         let a = e(1, 10, 5, N, N);
         let ab = e(1, 20, 2, id(1, 14), N);
         let cd = e(2, 20, 2, id(1, 14), N);
@@ -364,6 +377,22 @@ mod tests {
         assert_eq!(
             order_of(&[ef, cd, ab, a]).0,
             vec![(1, 10, 5), (2, 20, 2), (1, 20, 2), (1, 22, 2)]
+        );
+    }
+
+    #[test]
+    fn a_continuation_is_placed_before_a_sibling_already_waiting() {
+        // B (2:20) and C (1:21) both follow A; D (1:25) was typed after B. The stack places D
+        // right after B (YATA-style integration, Yjs `Item.integrate`): A B D C. rmscene's global
+        // ready heap would take C (1, 21) before D (1, 25) and give A B C D. On-device check
+        // list (spec §7.4).
+        let a = e(1, 10, 1, N, N);
+        let b = e(2, 20, 1, id(1, 10), N);
+        let c = e(1, 21, 1, id(1, 10), N);
+        let d = e(1, 25, 1, id(2, 20), N);
+        assert_eq!(
+            order_of(&[d, c, b, a]),
+            (vec![(1, 10, 1), (2, 20, 1), (1, 25, 1), (1, 21, 1)], false)
         );
     }
 
