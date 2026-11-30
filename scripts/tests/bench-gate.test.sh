@@ -188,6 +188,14 @@ expect 1 "a non-numeric Instructions value is not compared" "alpha case was not 
 { bench alpha '100|1.5'; bench beta '200|200'; summary; } >fraction.log
 expect 1 "a fractional Instructions value is not compared" "its Callgrind line reads: Instructions: 100|1.5" gate none.tsv fraction.log
 
+# A benchmark that measured 0 instructions never entered its function: it measures nothing, new or compared.
+{ bench alpha '0|10'; bench beta '200|200'; summary; } >zero.log
+expect 1 "a compared benchmark that measured 0 instructions fails" "gungraun::benches::alpha case measured 0 Callgrind instructions: its benchmark function never ran" gate none.tsv zero.log
+{ bench alpha '100|100'; bench beta '200|200'; bench gamma '0|N/A'; summary; } >zero-new.log
+expect 1 "so does a new one" "gungraun::benches::gamma case measured 0 Callgrind instructions" gate none.tsv zero-new.log
+{ bench alpha '100|0'; bench beta '200|200'; summary; } >zero-base.log
+expect 0 "0 at the base only is not the working tree's fault" "2 of 2" gate none.tsv zero-base.log
+
 # A limited DHAT metric the base reported must still be reported; dropping DHAT is not adding things.
 printf 'gungraun::benches::alpha case\tTotal bytes,Total blocks\ngungraun::benches::beta case\t\n' >base-dhat.tsv
 gate_dhat() { check_compared pl-render d2f3ceb base-dhat.tsv none.tsv "$1"; }

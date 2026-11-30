@@ -25,6 +25,7 @@
 #   - bench-removed.toml lists a benchmark that still runs in the working tree (a stale entry), or a
 #     package that has no gungraun bench in the working tree;
 #   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
+#   - a benchmark of the working tree measured 0 Callgrind instructions (its function never ran);
 #   - a run's output does not match its cases.rs.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
@@ -197,7 +198,10 @@ check_removed_packages() {
 # (listed for <package>) or not compared, and each listed entry that still runs (stale) or ran at neither revision
 # (deletable; also a ::notice annotation under GitHub Actions). A base benchmark is compared when its Callgrind
 # Instructions line has numbers on both sides; it must also still report each limited DHAT metric it reported at the
-# base. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT metric, or a stale entry.
+# base. A benchmark of the run, new or compared, that measured 0 Callgrind instructions never entered its benchmark
+# function (Callgrind counts from its entry), typically because the compiler folded a call whose result it could
+# compute; it measures nothing. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT
+# metric, a benchmark that measured 0 instructions, or a stale entry.
 check_compared() {
   awk -v package="$1" -v base_sha="$2" -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
     function short(why) { print "bench-gate: " package ": " why; bad = 1 }
@@ -211,6 +215,10 @@ check_compared() {
     }
     function finish(   line, n, i, m) {
       if (id == "") return
+      if (core != "") {
+        sides(core)
+        if (side_new == "0") short(id " measured 0 Callgrind instructions: its benchmark function never ran, so it measures nothing (was its call folded away?)")
+      }
       if (!(id in base)) {
         note(id " is new, not compared")
       } else {

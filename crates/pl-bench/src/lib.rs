@@ -130,12 +130,16 @@ macro_rules! benches {
     // `#[inline(never)]` shim that `black_box`es the return value, and spilling it to the stack only
     // to read it back would add instructions to every case. `impl Sized` because the result type
     // is not written in the case; gungraun's `teardown` cannot be used with it (E0562, see the doc
-    // comment above).
+    // comment above). `black_box(())` costs no instruction but gives the function a side effect:
+    // without it a function whose result the compiler can compute (a constant accessor borrowing
+    // a `static` input) has its call folded away, Callgrind never enters it and counts 0
+    // (`scripts/bench-gate.sh` refuses a benchmark that measured 0 instructions).
     (@emit gungraun owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
         #[gungraun::library_benchmark]
         #[bench::case($setup)]
         fn $id($arg: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             $body
         }
     };
@@ -144,6 +148,7 @@ macro_rules! benches {
         #[bench::case($setup)]
         fn $id(input: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             let output = {
                 let $arg: &$ty = &input;
                 $body
@@ -156,6 +161,7 @@ macro_rules! benches {
         #[bench::case($setup)]
         fn $id(mut input: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             let output = {
                 let $arg: &mut $ty = &mut input;
                 $body
