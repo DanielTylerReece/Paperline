@@ -129,12 +129,162 @@ macro_rules! cases {
             // --- a4: scene ---
             // --- end a4 ---
             // --- a5: indexes ---
+            // Getter cases borrow one Index built on first use (a `static` in `setup`), so neither
+            // harness measures dropping a 1,000-entry Index inside the case.
+            index_parse => pl_format::index::Index::parse {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } s.into_bytes() },
+                run: |bytes: Vec<u8>| pl_format::index::Index::parse(&bytes).map(|i| i.lines().len()),
+            }
+            index_parse_verified => pl_format::index::Index::parse_verified {
+                setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } let bytes = s.into_bytes(); let name = pl_format::ids::Hash::of(&bytes); (bytes, name) },
+                run: |input: (Vec<u8>, pl_format::ids::Hash)| pl_format::index::Index::parse_verified(&input.0, &input.1).map(|i| i.lines().len()),
+            }
+            index_schema => pl_format::index::Index::schema {
+                setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::schema(i) == pl_format::index::Schema::V4),
+            }
+            index_lines => pl_format::index::Index::lines {
+                setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::lines(i).len()),
+            }
+            index_serialize => pl_format::index::Index::serialize {
+                setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::serialize(i, pl_format::index::Schema::V3).len()),
+            }
+            index_name => pl_format::index::Index::name {
+                setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::name(i, pl_format::index::Schema::V4)),
+            }
+            index_verify_name => pl_format::index::Index::verify_name {
+                setup: { static I: std::sync::OnceLock<(Vec<u8>, Result<pl_format::index::Index, pl_format::ids::FormatError>)> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } let index = pl_format::index::Index::parse(s.as_bytes()); (s.into_bytes(), index) }) },
+                run: |s: &'static (Vec<u8>, Result<pl_format::index::Index, pl_format::ids::FormatError>)| s.1.as_ref().map(|i| pl_format::index::Index::verify_name(i, &s.0, &pl_format::ids::Hash::EMPTY_SHA256)),
+            }
+            index_crc32c_header => pl_format::index::crc32c_header {
+                setup: vec![0x5au8; 1 << 16],
+                run: |bytes: Vec<u8>| pl_format::index::crc32c_header(&bytes),
+            }
+            index_check_crc32c_header => pl_format::index::check_crc32c_header {
+                setup: vec![0x5au8; 1 << 16],
+                run: |bytes: Vec<u8>| pl_format::index::check_crc32c_header("md5=AAAA, crc32c=AAAAAA==", &bytes),
+            }
             // --- end a5 ---
             // --- a6: json ---
+            metadata_parse => pl_format::json::Metadata::parse {
+                setup: br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#.to_vec(),
+                run: |bytes: Vec<u8>| pl_format::json::Metadata::parse(&bytes).is_ok(),
+            }
+            metadata_to_bytes => pl_format::json::Metadata::to_bytes {
+                setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::to_bytes(&m).len()),
+            }
+            metadata_visible_name => pl_format::json::Metadata::visible_name {
+                setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::visible_name(&m).as_str().len()),
+            }
+            metadata_parent => pl_format::json::Metadata::parent {
+                setup: pl_format::json::Metadata::parse(br#"{"parent":"bbbbbbbb-0000-4000-8000-000000000001"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::parent(&m)),
+            }
+            metadata_kind => pl_format::json::Metadata::kind {
+                setup: pl_format::json::Metadata::parse(br#"{"type":"CollectionType"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::kind(&m)),
+            }
+            metadata_pinned => pl_format::json::Metadata::pinned {
+                setup: pl_format::json::Metadata::parse(br#"{"pinned":true}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::pinned(&m)),
+            }
+            metadata_deleted => pl_format::json::Metadata::deleted {
+                setup: pl_format::json::Metadata::parse(br#"{"deleted":false}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::deleted(&m)),
+            }
+            metadata_is_new => pl_format::json::Metadata::is_new {
+                setup: pl_format::json::Metadata::parse(br#"{"new":true}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::is_new(&m)),
+            }
+            metadata_last_modified_ms => pl_format::json::Metadata::last_modified_ms {
+                setup: pl_format::json::Metadata::parse(br#"{"lastModified":"1767225600000"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::last_modified_ms(&m)),
+            }
+            metadata_created_ms => pl_format::json::Metadata::created_ms {
+                setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::created_ms(&m)),
+            }
+            metadata_last_opened_ms => pl_format::json::Metadata::last_opened_ms {
+                setup: pl_format::json::Metadata::parse(br#"{"lastOpened":"1767225600000"}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::last_opened_ms(&m)),
+            }
+            metadata_last_opened_page => pl_format::json::Metadata::last_opened_page {
+                setup: pl_format::json::Metadata::parse(br#"{"lastOpenedPage":3}"#),
+                run: |m: Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.map(|m| pl_format::json::Metadata::last_opened_page(&m)),
+            }
+            content_parse => pl_format::json::Content::parse {
+                setup: { let pages: Vec<String> = (0..500u32).map(|i| format!(r#"{{"id":"cccccccc-0000-4000-8000-{i:012}","idx":{{"timestamp":"1:2","value":"b{}{}"}},"redir":{{"timestamp":"1:2","value":{i}}},"template":{{"timestamp":"1:2","value":"Blank"}}}}"#, char::from(b'a' + (i / 26 % 26) as u8), char::from(b'a' + (i % 26) as u8))).collect(); format!(r#"{{"cPages":{{"pages":[{}]}},"fileType":"pdf","formatVersion":2,"pageCount":500}}"#, pages.join(",")).into_bytes() },
+                run: |bytes: Vec<u8>| pl_format::json::Content::parse(&bytes).is_ok(),
+            }
+            content_to_bytes => pl_format::json::Content::to_bytes {
+                setup: pl_format::json::Content::parse(br#"{"fileType":"notebook"}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::to_bytes(&c).len()),
+            }
+            content_file_type => pl_format::json::Content::file_type {
+                setup: pl_format::json::Content::parse(br#"{"fileType":"pdf"}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::file_type(&c)),
+            }
+            content_format_version => pl_format::json::Content::format_version {
+                setup: pl_format::json::Content::parse(br#"{"formatVersion":2}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::format_version(&c)),
+            }
+            content_pages => pl_format::json::Content::pages {
+                setup: { let pages: Vec<String> = (0..500u32).map(|i| format!(r#"{{"id":"cccccccc-0000-4000-8000-{i:012}","idx":{{"timestamp":"1:2","value":"b{}{}"}},"redir":{{"timestamp":"1:2","value":{i}}},"template":{{"timestamp":"1:2","value":"Blank"}}}}"#, char::from(b'a' + (i / 26 % 26) as u8), char::from(b'a' + (i % 26) as u8))).collect(); pl_format::json::Content::parse(format!(r#"{{"cPages":{{"pages":[{}]}},"fileType":"pdf","formatVersion":2,"pageCount":500}}"#, pages.join(",")).as_bytes()) },
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::pages(&c).len()),
+            }
+            content_tags => pl_format::json::Content::tags {
+                setup: pl_format::json::Content::parse(br#"{"tags":[{"name":"Reading","timestamp":1767225600000},"Legacy"]}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::tags(&c).len()),
+            }
+            content_page_tags => pl_format::json::Content::page_tags {
+                setup: pl_format::json::Content::parse(br#"{"pageTags":[{"name":"Marked","pageId":"aaaaaaaa-0000-4000-8000-000000000001","timestamp":1767225600000}]}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::page_tags(&c).len()),
+            }
+            content_orientation => pl_format::json::Content::orientation {
+                setup: pl_format::json::Content::parse(br#"{"orientation":"portrait"}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::orientation(&c)),
+            }
+            content_size_in_bytes => pl_format::json::Content::size_in_bytes {
+                setup: pl_format::json::Content::parse(br#"{"sizeInBytes":"123456"}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::size_in_bytes(&c)),
+            }
+            content_document_title => pl_format::json::Content::document_title {
+                setup: pl_format::json::Content::parse(br#"{"documentMetadata":{"title":"Placeholder Title"}}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::document_title(&c).is_some()),
+            }
+            content_document_authors => pl_format::json::Content::document_authors {
+                setup: pl_format::json::Content::parse(br#"{"documentMetadata":{"authors":["A. Writer","B. Writer"]}}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::document_authors(&c).len()),
+            }
+            content_cover_page => pl_format::json::Content::cover_page {
+                setup: pl_format::json::Content::parse(br#"{"coverPageNumber":-1}"#),
+                run: |c: Result<pl_format::json::Content, pl_format::ids::FormatError>| c.map(|c| pl_format::json::Content::cover_page(&c)),
+            }
             // --- end a6 ---
             // --- a7: template ---
+            template_parse => pl_format::template::Template::parse {
+                setup: br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#.to_vec(),
+                run: |bytes: Vec<u8>| pl_format::template::Template::parse(&bytes).is_ok(),
+            }
+            template_evaluate => pl_format::template::Template::evaluate {
+                setup: pl_format::template::Template::parse(br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#),
+                run: |t: Result<pl_format::template::Template, pl_format::ids::FormatError>| t.and_then(|t| pl_format::template::Template::evaluate(&t, &pl_format::template::TemplateEnv { template_width: 1404.0, template_height: 1872.0, parent_width: 1404.0 }).map(|p| p.len())),
+            }
             // --- end a7 ---
             // --- a8: rmdoc ---
+            rmdoc_read => pl_format::rmdoc::read_rmdoc {
+                setup: pl_format::rmdoc::write_rmdoc(&(0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<_>>()).expect("writer"),
+                run: |bytes: Vec<u8>| pl_format::rmdoc::read_rmdoc(&bytes).map(|e| e.len()),
+            }
+            rmdoc_write => pl_format::rmdoc::write_rmdoc {
+                setup: (0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<(String, Vec<u8>)>>(),
+                run: |entries: Vec<(String, Vec<u8>)>| pl_format::rmdoc::write_rmdoc(&entries).map(|z| z.len()),
+            }
             // --- end a8 ---
             // --- a9: fixtures ---
             // --- end a9 ---
