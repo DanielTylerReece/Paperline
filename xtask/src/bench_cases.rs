@@ -11,7 +11,9 @@
 //! `as`, a `#[global_allocator]` static and `fn main` (anything else could shadow the crate or
 //! the macros the cases name).
 //!
-//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `Ty` is any type, so a
+//! A case `id => path { setup: .., run: |arg: Ty| body }`, optionally followed by
+//! `worker: "<glob>"` (a string literal: `pl_bench::benches!` also collects that function on
+//! another thread), declares `path`. `Ty` is any type, so a
 //! case that borrows its input (`&T`, `&mut T` in `pl_bench::benches!`) reads like one that owns
 //! it. `body` may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a
 //! path in it cannot be bent to a local item. Its calls are the paths in `body` that are called
@@ -42,6 +44,8 @@ pub struct Case {
     pub path: Vec<String>,
     /// Paths called in the run body, generic arguments dropped, in order.
     pub calls: Vec<Vec<String>>,
+    /// The case's `worker:` glob, if it has one.
+    pub worker: Option<String>,
 }
 
 const SHAPE: &str = "cases.rs: `macro_rules! cases` must be exactly `($h:ident) => { pl_bench::benches! { $h; .. } }`";
@@ -94,6 +98,116 @@ pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
         .into_iter()
         .map(|case| format!("gungraun::benches::{} case", case.id))
         .collect())
+}
+
+/// How often each `worker:` case's function ran in the case's last gungraun run: the `calls=`
+/// of every call to a function the glob matches, summed over the case's Callgrind output files
+/// (`<benches_dir>/<id>.case/callgrind.<id>.case*.out`, one per thread; earlier runs' `.old`
+/// files are skipped). A run with `--save-baseline=<name>` writes `*.out.base@<name>` files
+/// instead; `saved_baseline: Some(name)` reads those. `pl_bench::benches!` counts every call of a
+/// worker function, so a case must run it exactly once, for the job its body causes. Returns
+/// `(id, glob, calls)` for every `worker:` case of `source`, in order; a case without output is
+/// an error.
+pub fn worker_calls(
+    source: &str,
+    benches_dir: &std::path::Path,
+    saved_baseline: Option<&str>,
+) -> Result<Vec<(String, String, u64)>, String> {
+    let suffix = match saved_baseline {
+        Some(name) => format!(".out.base@{name}"),
+        None => ".out".to_owned(),
+    };
+    let mut out = Vec::new();
+    for case in cases(source)? {
+        let Some(glob) = case.worker else { continue };
+        let dir = benches_dir.join(format!("{}.case", case.id));
+        let prefix = format!("callgrind.{}.case", case.id);
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("case {}: {}: {e}", case.id, dir.display()))?;
+        let mut files = 0usize;
+        let mut calls = 0u64;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("case {}: {e}", case.id))?.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("case {}: {}: {e}", case.id, path.display()))?;
+            calls += calls_to(&text, &glob)
+                .map_err(|e| format!("case {}: {}: {e}", case.id, path.display()))?;
+        }
+        if files == 0 {
+            return Err(format!(
+                "case {}: no Callgrind output in {}",
+                case.id,
+                dir.display()
+            ));
+        }
+        out.push((case.id, glob, calls));
+    }
+    Ok(out)
+}
+
+/// The summed `calls=` of the calls to functions matching `glob` in one Callgrind output file
+/// (`cfn=<callee>` and then `calls=<count> <position>`; names uncompressed, as gungraun writes
+/// them, or `(<n>) <name>` where a name is first given).
+fn calls_to(text: &str, glob: &str) -> Result<u64, String> {
+    let mut callee_matches = false;
+    let mut total = 0u64;
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("cfn=") {
+            let name = match name
+                .strip_prefix('(')
+                .and_then(|rest| rest.split_once(") "))
+            {
+                Some((_, named)) => named,
+                None => name,
+            };
+            callee_matches = glob_matches(glob, name);
+        } else if let Some(rest) = line.strip_prefix("calls=") {
+            if callee_matches {
+                let count = rest.split_whitespace().next().unwrap_or_default();
+                total += count
+                    .parse::<u64>()
+                    .map_err(|_| format!("unreadable `calls={rest}`"))?;
+            }
+            callee_matches = false;
+        }
+    }
+    Ok(total)
+}
+
+/// Callgrind's glob: `*` matches any run of characters, `?` one character.
+fn glob_matches(glob: &str, text: &str) -> bool {
+    let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), text.chars().collect());
+    let (mut gi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match g.get(gi) {
+            Some('*') => {
+                star = Some((gi, ti));
+                gi += 1;
+            }
+            Some(&c) if c == '?' || c == t[ti] => {
+                gi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some((sg, st)) => {
+                    gi = sg + 1;
+                    ti = st + 1;
+                    star = Some((sg, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    g[gi..].iter().all(|&c| c == '*')
 }
 
 /// Checks that a harness file includes `cases.rs` and expands it for `harness`.
@@ -231,13 +345,14 @@ impl Parse for CaseList {
         let harness = input.call(Ident::parse_any)?;
         input.parse::<Token![;]>()?;
         let mut cases = Vec::new();
+        let mut setups = Vec::new();
         while !input.is_empty() {
             let id: Ident = input.parse()?;
             input.parse::<Token![=>]>()?;
             let path: syn::Path = input.parse()?;
             let content;
             syn::braced!(content in input);
-            let run = run_body(&content)?;
+            let Parts { setup, run, worker } = run_body(&content)?;
             if defines_items(run.clone()) {
                 return Err(syn::Error::new(
                     id.span(),
@@ -255,17 +370,104 @@ impl Parse for CaseList {
                     .collect(),
                 path: path.segments.iter().map(|s| s.ident.to_string()).collect(),
                 calls: calls(run),
+                worker,
             });
+            setups.push((id, setup));
         }
+        check_worker_setups(&cases, &setups)?;
         Ok(CaseList { harness, cases })
     }
 }
 
-/// Parses `setup: expr, run: |arg: Ty| body [,]` and returns the tokens of `body`.
-fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
+/// One case's `{ .. }`, read.
+struct Parts {
+    setup: TokenStream,
+    run: TokenStream,
+    worker: Option<String>,
+}
+
+/// Refuses a `worker:` case whose `setup` calls (`f(..)`, `T::f(..)` or `x.f(..)`, anywhere in it,
+/// macro arguments included) a function that a `worker:` case of the file benchmarks (the last
+/// segment of its path). `pl_bench::benches!` counts every call of the worker function, so a
+/// setup that runs one (typically copied from a case without `worker:`) inflates the case.
+/// A call made through a helper function is not seen; the bench gate's `calls=` check is.
+fn check_worker_setups(cases: &[Case], setups: &[(Ident, TokenStream)]) -> syn::Result<()> {
+    let worked: Vec<&str> = cases
+        .iter()
+        .filter(|c| c.worker.is_some())
+        .filter_map(|c| c.path.last().map(String::as_str))
+        .collect();
+    for (case, (id, setup)) in cases.iter().zip(setups) {
+        if case.worker.is_none() {
+            continue;
+        }
+        if let Some(f) = calls_any(setup.clone(), &worked) {
+            return Err(syn::Error::new(
+                id.span(),
+                format!(
+                    "case {id}: its setup calls `{f}`, which a worker: case benchmarks; every call of the worker function is counted, so write the data another way (SQL, say)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first name of `names` called in `tokens` (an identifier right before a `( .. )` group),
+/// looking into every group.
+fn calls_any(tokens: TokenStream, names: &[&str]) -> Option<String> {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            TokenTree::Ident(id) => {
+                let called = matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+                if called && names.iter().any(|n| id == n) {
+                    return Some(id.to_string());
+                }
+            }
+            TokenTree::Group(g) => {
+                if let Some(f) = calls_any(g.stream(), names) {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Checks a `worker:` glob's shape: `*::` and then a plain path (`a::b::f`) whose last segment is
+/// the function's own name. A trailing `*` would also match functions nested in the job (a
+/// closure, `f_x`), which switch Callgrind's collection off for their duration; spaces never
+/// occur in a demangled Rust path.
+fn check_worker_glob(glob: &syn::LitStr) -> syn::Result<String> {
+    let value = glob.value();
+    let ok = value.strip_prefix("*::").is_some_and(|path| {
+        path.split("::").all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    if ok {
+        Ok(value)
+    } else {
+        Err(syn::Error::new(
+            glob.span(),
+            format!(
+                "worker glob `{value}`: write `*::` and then the function's path, ending in its name (`*::module::function`), with no other `*` and no spaces"
+            ),
+        ))
+    }
+}
+
+/// Parses `setup: expr, run: |arg: Ty| body [, worker: "<glob>"] [,]`.
+fn run_body(input: ParseStream) -> syn::Result<Parts> {
     keyword(input, "setup")?;
     input.parse::<Token![:]>()?;
-    input.parse::<syn::Expr>()?;
+    let setup: syn::Expr = input.parse()?;
     input.parse::<Token![,]>()?;
     keyword(input, "run")?;
     input.parse::<Token![:]>()?;
@@ -276,10 +478,23 @@ fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
     input.parse::<Token![|]>()?;
     let body: syn::Expr = input.parse()?;
     input.parse::<Option<Token![,]>>()?;
+    // `worker: "<glob>"` (pl_bench::benches!: also collect a function that runs on another
+    // thread): a string literal, nothing a call could hide in.
+    let mut worker = None;
+    if !input.is_empty() && input.peek(Ident) {
+        keyword(input, "worker")?;
+        input.parse::<Token![:]>()?;
+        worker = Some(check_worker_glob(&input.parse::<syn::LitStr>()?)?);
+        input.parse::<Option<Token![,]>>()?;
+    }
     if !input.is_empty() {
         return Err(input.error("unexpected tokens after the run body"));
     }
-    Ok(body.to_token_stream())
+    Ok(Parts {
+        setup: setup.to_token_stream(),
+        run: body.to_token_stream(),
+        worker,
+    })
 }
 
 fn keyword(input: ParseStream, word: &str) -> syn::Result<()> {
@@ -456,6 +671,234 @@ mod tests {
             found[4].calls,
             vec![segs("pl_bench::block_on"), segs("pl_x::a")]
         );
+    }
+
+    #[test]
+    fn reads_a_worker_glob_after_the_run_body() {
+        let found = cases(&wrap(
+            "w => pl_x::w { setup: pl_x::S, run: |s: &pl_x::S| pl_x::w(s), worker: \"*::pl_x::job\" }\n\
+             t => pl_x::t { setup: (), run: |u: ()| pl_x::t(), worker: \"*::job_2\", }\n\
+             n => pl_x::n { setup: (), run: |u: ()| pl_x::n() }",
+        ))
+        .unwrap();
+        let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["w", "t", "n"]);
+        assert_eq!(found[0].calls, vec![segs("pl_x::w")], "the glob is no call");
+        assert_eq!(found[0].worker.as_deref(), Some("*::pl_x::job"));
+        assert_eq!(found[1].worker.as_deref(), Some("*::job_2"));
+        assert_eq!(found[2].worker, None);
+    }
+
+    #[test]
+    fn refuses_a_worker_that_is_not_a_string_literal_and_any_other_key() {
+        for case in [
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: pl_x::glob() }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: 7 }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), teardown: \"x\" }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: \"*::a\", worker: \"*::b\" }",
+        ] {
+            assert!(cases(&wrap(case)).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_worker_glob_of_another_shape() {
+        for glob in [
+            "*::pl_x::job*",
+            "*::job*",
+            "pl_x::job",
+            "*pl_x::job",
+            "*::",
+            "*::pl_x::",
+            "*::pl_x::*::job",
+            "*::pl x::job",
+            "*::pl_x::job ",
+            "*::pl_x::job::{{closure}}",
+            "*::9job",
+        ] {
+            let case =
+                format!("w => pl_x::w {{ setup: (), run: |u: ()| pl_x::w(), worker: {glob:?} }}");
+            let err = cases(&wrap(&case)).unwrap_err();
+            assert!(err.contains("worker glob"), "{glob}: {err}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_worker_setup_that_calls_a_worker_function() {
+        // The realistic mistake: a setup copied from a case without `worker:` that fills the
+        // store by calling the function another worker case measures.
+        let copied = "a => pl_x::S::apply_generation { setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }\n\
+             s => pl_x::S::set_doc_state { setup: { let store = pl_x::S::open(); store.apply_generation(pl_x::change()).unwrap(); store }, run: |s: &pl_x::S| pl_x::S::set_doc_state(s), worker: \"*::pl_x::job\" }";
+        let err = cases(&wrap(copied)).unwrap_err();
+        assert!(
+            err.contains("case s: its setup calls `apply_generation`"),
+            "{err}"
+        );
+        for setup in [
+            "pl_x::S::apply_generation(&pl_x::S, pl_x::change())",
+            "{ let v = vec![pl_x::S.set_doc_state()]; v }",
+            "{ let s = pl_x::S::open(); s.set_doc_state(); s }",
+        ] {
+            let case = format!(
+                "a => pl_x::S::apply_generation {{ setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }}\n\
+                 s => pl_x::S::set_doc_state {{ setup: {setup}, run: |s: &pl_x::S| pl_x::S::set_doc_state(s), worker: \"*::pl_x::job\" }}"
+            );
+            assert!(cases(&wrap(&case)).is_err(), "{setup}");
+        }
+    }
+
+    #[test]
+    fn a_setup_may_call_worker_functions_when_its_case_has_no_worker_or_only_names_them() {
+        let found = cases(&wrap(
+            "a => pl_x::S::apply_generation { setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }\n\
+             f => pl_x::S::files_of { setup: { let s = pl_x::S::open(); s.apply_generation(pl_x::change()).unwrap(); s }, run: |s: &pl_x::S| pl_x::S::files_of(s) }\n\
+             o => pl_x::S::open { setup: { let named = pl_x::S::apply_generation; (named, \"apply_generation(\") }, run: |s: &(fn(), &str)| pl_x::S::open(s), worker: \"*::pl_x::job\" }",
+        ))
+        .unwrap();
+        assert_eq!(found.len(), 3);
+    }
+
+    /// One Callgrind output file in which `pl_x::run` calls `callee` `calls` times.
+    fn callgrind(dir: &std::path::Path, file: &str, callee: &str, calls: u64) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(file),
+            format!("version: 1\ncreator: callgrind-3.25.1\nevents: Ir\n\nfn=pl_x::run\n0 5\ncfn={callee}\ncalls={calls} 0\n0 100\nfn={callee}\n0 100\n"),
+        )
+        .unwrap();
+    }
+
+    const WORKER_CASES: &str = "w => pl_x::S::apply { setup: (), run: |u: ()| pl_x::S::apply(), worker: \"*::pl_x::job\" }\n\
+         n => pl_x::S::read { setup: (), run: |u: ()| pl_x::S::read() }";
+
+    #[test]
+    fn worker_calls_sums_the_calls_of_every_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(&case, "callgrind.w.case.t1.p1.out", "pl_x::other", 4);
+        callgrind(&case, "callgrind.w.case.t2.p1.out", "crate_x::pl_x::job", 1);
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out.old",
+            "crate_x::pl_x::job",
+            7,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap(),
+            vec![("w".to_owned(), "*::pl_x::job".to_owned(), 1)],
+            "one call; an earlier run's .old file and a case without worker: are not read"
+        );
+        // A setup that ran the job on another thread, as a second store's writer would.
+        callgrind(&case, "callgrind.w.case.t3.p1.out", "crate_x::pl_x::job", 1);
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            2
+        );
+    }
+
+    #[test]
+    fn worker_calls_reads_a_saved_baseline_when_asked() {
+        // `--save-baseline=base` (bench-gate, for a crate whose gungraun bench is new) writes only
+        // `*.out.base@base` files.
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out.base@base",
+            "crate_x::pl_x::job",
+            1,
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t3.p1.out.base@other",
+            "crate_x::pl_x::job",
+            5,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            1,
+            "only that baseline's files"
+        );
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        assert!(
+            err.contains("no Callgrind output"),
+            "a plain run's files are *.out: {err}"
+        );
+        callgrind(&case, "callgrind.w.case.t2.p1.out", "crate_x::pl_x::job", 2);
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            2
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            1
+        );
+    }
+
+    #[test]
+    fn worker_calls_matches_the_glob_exactly_and_reads_compressed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out",
+            "crate_x::pl_x::job_x",
+            1,
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t3.p1.out",
+            "pl_x::job::{{closure}}",
+            1,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            0
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t4.p1.out",
+            "(12) crate::pl_x::job",
+            3,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            3
+        );
+    }
+
+    #[test]
+    fn worker_calls_refuses_a_case_without_output_and_an_unreadable_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        assert!(err.starts_with("case w: "), "{err}");
+        let case = dir.path().join("w.case");
+        std::fs::create_dir_all(&case).unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        assert!(err.contains("no Callgrind output"), "{err}");
+        std::fs::write(
+            case.join("callgrind.w.case.t1.p1.out"),
+            "cfn=crate_x::pl_x::job\ncalls=x 0\n",
+        )
+        .unwrap();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        assert!(err.contains("unreadable `calls=x 0`"), "{err}");
+    }
+
+    #[test]
+    fn glob_matching_follows_callgrind() {
+        assert!(glob_matches(
+            "*::catalogue::writer::job_batch",
+            "pl_store::catalogue::writer::job_batch"
+        ));
+        assert!(!glob_matches(
+            "*::catalogue::writer::job_batch",
+            "pl_store::catalogue::writer::job_batch_x"
+        ));
+        assert!(glob_matches("*::job*", "a::job::{{closure}}"));
+        assert!(glob_matches("a?c", "abc"));
+        assert!(!glob_matches("a?c", "ac"));
+        assert!(glob_matches("*", ""));
     }
 
     #[test]

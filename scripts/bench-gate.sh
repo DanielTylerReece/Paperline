@@ -28,6 +28,8 @@
 #   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
 #   - a benchmark of the working tree measured 0 Callgrind instructions (its function never ran);
 #   - a run's output does not match its cases.rs.
+#   - a `worker:` case did not run its worker function exactly once (`cargo xtask worker-calls`, read from the
+#     Callgrind output of the working-tree run): a setup or a drop that also ran it inflates the case.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
 # Usage: scripts/bench-gate.sh <base-rev>
@@ -299,6 +301,21 @@ check_compared() {
     }' "$3" "$4" "$5"
 }
 
+# check_worker_calls <checkout> <package> <cases.rs> <gungraun benches dir> [<saved baseline>]: every `worker:` case of
+# <cases.rs> ran its worker function exactly once in its last run (`cargo xtask worker-calls`, read from the Callgrind
+# output; with <saved baseline>, from the files `--save-baseline=<saved baseline>` wrote instead); a setup or a drop that
+# also ran it would inflate the case. Returns 1 when one did not, so the comparison is incomplete.
+check_worker_calls() {
+  local status=0
+  local -a saved=()
+  if [[ -n "${5:-}" ]]; then saved=(--saved-baseline "$5"); fi
+  (cd "$1" && cargo run --locked --quiet -p xtask -- worker-calls "${saved[@]}" "$3" "$4") || status=$?
+  if ((status != 0)); then
+    echo "bench-gate: $2: a worker: case did not run its worker function exactly once (worker-calls exit $status)"
+    return 1
+  fi
+}
+
 # check_limits <package> <base_benchmarks output> <log of the working-tree run>: applies the limits of the header
 # comment to each benchmark of the run that also ran at the base: Callgrind instructions, and the DHAT metrics the
 # base reported. Prints each regression as `old -> new (+change, +percent)` with the rule it broke, and each
@@ -564,6 +581,9 @@ for package in "${head_packages[@]}"; do
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
+    if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" base; then
+      incomplete=1
+    fi
     # No base benchmarks, so nothing is compared; this still catches a stale bench-removed.toml entry.
     : >"$work/$package.base.tsv"
     if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
@@ -588,6 +608,7 @@ for package in "${head_packages[@]}"; do
     4) status=3 incomplete=1 ;; # both summary lines print; the exit is 1
     *) incomplete=1 ;;
   esac
+  check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" || incomplete=1
 done
 if ((status == 3)); then
   echo "bench-gate: REGRESSION against $base_rev" >&2

@@ -65,35 +65,74 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// the teardown closure's parameter the function's return type, which is error E0562 (`impl
 /// Trait` is not allowed in closure parameters). Returning the value has the same effect.
 ///
+/// **Work on another thread (`worker:`, gungraun only).** Callgrind counts each thread on its own
+/// and gungraun collects only inside the benchmark function, so a call that hands its work to a
+/// long-lived thread (a store's writer) counts only the hand-off and the wait for the answer. A
+/// case opts in with a glob naming the function that does one job on that thread, after `run:`:
+///
+/// ```text
+/// id => path { setup: expr, run: |arg: Ty| body, worker: "*::catalogue::writer::job_batch" }
+/// ```
+///
+/// That case's Callgrind run then also collects every call of the matching function, on every
+/// thread, for the whole run (`--toggle-collect=<glob>`): the job `body` causes, all of it,
+/// including what the worker finishes after `body` returns. The calling thread is counted as
+/// before (only inside the benchmark function), so its wait for the answer is its own few
+/// instructions and the job is not counted twice. Rules:
+/// - nothing but `body` may call the function: not `setup` (write the data a case needs some
+///   other way, for example with SQL, or have `body` make the call), and nothing that runs
+///   after the benchmark function returns (dropping the returned value, say: keep shutdown
+///   work out of the function). Each of those calls would be counted. Callgrind's
+///   `--zero-before` cannot discard them: with gungraun's arguments it zeroes nothing;
+/// - the function is `#[inline(never)]` (an inlined function has no symbol to toggle on);
+/// - the function does one job and returns, and is never on the calling thread's stack (a
+///   toggle that fires inside the benchmark function would switch the calling thread's
+///   collection off);
+/// - the glob starts with `*::` and ends in the function's own name, with no `*` after it
+///   (`cargo xtask bench-cases` checks the shape). Valgrind matches the demangled name, which is
+///   the plain path here (`pl_store::catalogue::writer::job_batch`). A trailing `*` would also
+///   match `job_batch_x` or `job_batch::{{closure}}`: a matching function that runs inside the
+///   job toggles collection off for its own duration (Callgrind toggles on every entry), so the
+///   job would be undercounted. The same nesting hazard rules out a glob that matches both the
+///   job and anything it calls.
+///
+/// DHAT counts the worker's heap too: the case's DHAT run adds the glob as a frame
+/// (`Dhat::frames`), so an allocation whose stack holds the function is counted, on any thread.
+/// Frames match by stack inclusion rather than by toggling, so only the `setup` and after-return
+/// rules above apply to DHAT. Other cases and crates are unchanged. divan measures wall time,
+/// which already includes the wait.
+///
 /// Every gungraun case also runs DHAT. Each case `id` prints as `gungraun::benches::id case`
 /// (`cargo xtask bench-cases`, `scripts/bench-gate.sh`).
 #[macro_export]
 macro_rules! benches {
     // One case, read into one of three input modes. `&'a T` has to be matched before `&T`: `$ty:ty`
-    // cannot start with a lifetime, and a fragment that fails to parse ends the expansion.
+    // cannot start with a lifetime, and a fragment that fails to parse ends the expansion. An
+    // optional `worker: "<glob>"` follows the run body.
     (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : & $lt:lifetime mut $($rest:tt)* }) => {
         compile_error!(concat!("pl_bench::benches!: case `", stringify!($id), "`: a by-value reference input must be shared (`&'a T`); borrow the value with `&mut T` instead"));
     };
-    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : & $lt:lifetime $ty:ty| $body:expr $(,)? }) => {
-        $crate::benches!(@emit $h owned $id $path [$setup] [$arg] [& $lt $ty] [$body]);
+    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : & $lt:lifetime $ty:ty| $body:expr $(, worker: $worker:literal)? $(,)? }) => {
+        $crate::benches!(@emit $h owned $id $path [$setup] [$arg] [& $lt $ty] [$body] [$($worker)?]);
     };
-    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : &mut $ty:ty| $body:expr $(,)? }) => {
-        $crate::benches!(@emit $h mut $id $path [$setup] [$arg] [$ty] [$body]);
+    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : &mut $ty:ty| $body:expr $(, worker: $worker:literal)? $(,)? }) => {
+        $crate::benches!(@emit $h mut $id $path [$setup] [$arg] [$ty] [$body] [$($worker)?]);
     };
-    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : & $ty:ty| $body:expr $(,)? }) => {
-        $crate::benches!(@emit $h ref $id $path [$setup] [$arg] [$ty] [$body]);
+    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : & $ty:ty| $body:expr $(, worker: $worker:literal)? $(,)? }) => {
+        $crate::benches!(@emit $h ref $id $path [$setup] [$arg] [$ty] [$body] [$($worker)?]);
     };
     // `&&` is one token, so `& $ty` would not match it and the case would read as owned.
     (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : && $($rest:tt)* }) => {
         compile_error!(concat!("pl_bench::benches!: case `", stringify!($id), "`: write `& &T` to borrow a `&T` input"));
     };
-    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : $ty:ty| $body:expr $(,)? }) => {
-        $crate::benches!(@emit $h owned $id $path [$setup] [$arg] [$ty] [$body]);
+    (@case $h:ident $id:ident $path:path { setup: $setup:expr, run: |$arg:ident : $ty:ty| $body:expr $(, worker: $worker:literal)? $(,)? }) => {
+        $crate::benches!(@emit $h owned $id $path [$setup] [$arg] [$ty] [$body] [$($worker)?]);
     };
 
     // divan: `bench_local_values` and `bench_local_refs` drop outputs, and the refs form drops its
-    // inputs, after each sample (divan defers them out of the timed loop).
-    (@emit divan owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
+    // inputs, after each sample (divan defers them out of the timed loop). A `worker:` changes
+    // nothing here: wall time already includes the wait for the other thread.
+    (@emit divan owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
         #[divan::bench(name = stringify!($path))]
         fn $id(bencher: divan::Bencher) {
             let _ = $path;
@@ -102,7 +141,7 @@ macro_rules! benches {
                 .bench_local_values(|$arg: $ty| $body);
         }
     };
-    (@emit divan ref $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
+    (@emit divan ref $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
         #[divan::bench(name = stringify!($path))]
         fn $id(bencher: divan::Bencher) {
             let _ = $path;
@@ -114,7 +153,7 @@ macro_rules! benches {
                 });
         }
     };
-    (@emit divan mut $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
+    (@emit divan mut $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
         #[divan::bench(name = stringify!($path))]
         fn $id(bencher: divan::Bencher) {
             let _ = $path;
@@ -134,8 +173,8 @@ macro_rules! benches {
     // without it a function whose result the compiler can compute (a constant accessor borrowing
     // a `static` input) has its call folded away, Callgrind never enters it and counts 0
     // (`scripts/bench-gate.sh` refuses a benchmark that measured 0 instructions).
-    (@emit gungraun owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
-        #[gungraun::library_benchmark]
+    (@emit gungraun owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
+        #[gungraun::library_benchmark $( (config = $crate::benches!(@worker $worker)) )?]
         #[bench::case($setup)]
         fn $id($arg: $ty) -> impl Sized {
             let _ = $path;
@@ -143,8 +182,8 @@ macro_rules! benches {
             $body
         }
     };
-    (@emit gungraun ref $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
-        #[gungraun::library_benchmark]
+    (@emit gungraun ref $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
+        #[gungraun::library_benchmark $( (config = $crate::benches!(@worker $worker)) )?]
         #[bench::case($setup)]
         fn $id(input: $ty) -> impl Sized {
             let _ = $path;
@@ -156,8 +195,8 @@ macro_rules! benches {
             (input, output)
         }
     };
-    (@emit gungraun mut $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
-        #[gungraun::library_benchmark]
+    (@emit gungraun mut $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr] [$($worker:literal)?]) => {
+        #[gungraun::library_benchmark $( (config = $crate::benches!(@worker $worker)) )?]
         #[bench::case($setup)]
         fn $id(mut input: $ty) -> impl Sized {
             let _ = $path;
@@ -168,6 +207,14 @@ macro_rules! benches {
             };
             (input, output)
         }
+    };
+    // The gungraun configuration of a case's `worker:` (see the doc comment above), used as
+    // `#[library_benchmark(config = ..)]`: collect the worker function on every thread, in
+    // Callgrind (a toggle) and DHAT (a frame).
+    (@worker $worker:literal) => {
+        gungraun::LibraryBenchmarkConfig::default()
+            .tool(gungraun::Callgrind::with_args([concat!("--toggle-collect=", $worker)]))
+            .tool(gungraun::Dhat::default().frames([$worker]))
     };
 
     (@main divan $($id:ident)+) => {};
