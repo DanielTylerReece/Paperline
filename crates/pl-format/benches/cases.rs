@@ -37,7 +37,7 @@ macro_rules! cases {
             }
             rm_parse => pl_format::rm::file::RmFile::parse {
                 setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x7e, i, i, i, i]); } v },
-                run: |bytes: &Vec<u8>| pl_format::rm::file::RmFile::parse(bytes).map(|f| f.blocks().len()),
+                run: |bytes: &Vec<u8>| pl_format::rm::file::RmFile::parse(bytes),
             }
             rm_encode => pl_format::rm::file::RmFile::encode {
                 setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x7e, i, i, i, i]); } pl_format::rm::file::RmFile::parse(&v) },
@@ -73,11 +73,11 @@ macro_rules! cases {
             // harness measures dropping a 1,000-entry Index inside the case.
             index_parse => pl_format::index::Index::parse {
                 setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } s.into_bytes() },
-                run: |bytes: &Vec<u8>| pl_format::index::Index::parse(bytes).map(|i| i.lines().len()),
+                run: |bytes: &Vec<u8>| pl_format::index::Index::parse(bytes),
             }
             index_parse_verified => pl_format::index::Index::parse_verified {
                 setup: { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } let bytes = s.into_bytes(); let name = pl_format::ids::Hash::of(&bytes); (bytes, name) },
-                run: |input: &(Vec<u8>, pl_format::ids::Hash)| pl_format::index::Index::parse_verified(&input.0, &input.1).map(|i| i.lines().len()),
+                run: |input: &(Vec<u8>, pl_format::ids::Hash)| pl_format::index::Index::parse_verified(&input.0, &input.1),
             }
             index_schema => pl_format::index::Index::schema {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
@@ -89,7 +89,7 @@ macro_rules! cases {
             }
             index_serialize => pl_format::index::Index::serialize {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
-                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::serialize(i, pl_format::index::Schema::V3).len()),
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::serialize(i, pl_format::index::Schema::V3)),
             }
             index_name => pl_format::index::Index::name {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
@@ -111,7 +111,7 @@ macro_rules! cases {
             // --- a6: json ---
             metadata_parse => pl_format::json::Metadata::parse {
                 setup: br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#.to_vec(),
-                run: |bytes: &Vec<u8>| pl_format::json::Metadata::parse(bytes).is_ok(),
+                run: |bytes: &Vec<u8>| pl_format::json::Metadata::parse(bytes),
             }
             metadata_to_bytes => pl_format::json::Metadata::to_bytes {
                 setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
@@ -119,7 +119,7 @@ macro_rules! cases {
             }
             metadata_visible_name => pl_format::json::Metadata::visible_name {
                 setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
-                run: |m: &Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.as_ref().ok().map(|m| pl_format::json::Metadata::visible_name(m).as_str().len()),
+                run: |m: &Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.as_ref().ok().map(|m| pl_format::json::Metadata::visible_name(m)),
             }
             metadata_parent => pl_format::json::Metadata::parent {
                 setup: pl_format::json::Metadata::parse(br#"{"parent":"bbbbbbbb-0000-4000-8000-000000000001"}"#),
@@ -159,7 +159,7 @@ macro_rules! cases {
             }
             content_parse => pl_format::json::Content::parse {
                 setup: { let pages: Vec<String> = (0..500u32).map(|i| format!(r#"{{"id":"cccccccc-0000-4000-8000-{i:012}","idx":{{"timestamp":"1:2","value":"b{}{}"}},"redir":{{"timestamp":"1:2","value":{i}}},"template":{{"timestamp":"1:2","value":"Blank"}}}}"#, char::from(b'a' + (i / 26 % 26) as u8), char::from(b'a' + (i % 26) as u8))).collect(); format!(r#"{{"cPages":{{"pages":[{}]}},"fileType":"pdf","formatVersion":2,"pageCount":500}}"#, pages.join(",")).into_bytes() },
-                run: |bytes: &Vec<u8>| pl_format::json::Content::parse(bytes).is_ok(),
+                run: |bytes: &Vec<u8>| pl_format::json::Content::parse(bytes),
             }
             content_to_bytes => pl_format::json::Content::to_bytes {
                 setup: pl_format::json::Content::parse(br#"{"fileType":"notebook"}"#),
@@ -175,15 +175,15 @@ macro_rules! cases {
             }
             content_pages => pl_format::json::Content::pages {
                 setup: { let pages: Vec<String> = (0..500u32).map(|i| format!(r#"{{"id":"cccccccc-0000-4000-8000-{i:012}","idx":{{"timestamp":"1:2","value":"b{}{}"}},"redir":{{"timestamp":"1:2","value":{i}}},"template":{{"timestamp":"1:2","value":"Blank"}}}}"#, char::from(b'a' + (i / 26 % 26) as u8), char::from(b'a' + (i % 26) as u8))).collect(); pl_format::json::Content::parse(format!(r#"{{"cPages":{{"pages":[{}]}},"fileType":"pdf","formatVersion":2,"pageCount":500}}"#, pages.join(",")).as_bytes()) },
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::pages(c).len()),
+                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::pages(c)),
             }
             content_tags => pl_format::json::Content::tags {
                 setup: pl_format::json::Content::parse(br#"{"tags":[{"name":"Reading","timestamp":1767225600000},"Legacy"]}"#),
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::tags(c).len()),
+                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::tags(c)),
             }
             content_page_tags => pl_format::json::Content::page_tags {
                 setup: pl_format::json::Content::parse(br#"{"pageTags":[{"name":"Marked","pageId":"aaaaaaaa-0000-4000-8000-000000000001","timestamp":1767225600000}]}"#),
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::page_tags(c).len()),
+                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::page_tags(c)),
             }
             content_orientation => pl_format::json::Content::orientation {
                 setup: pl_format::json::Content::parse(br#"{"orientation":"portrait"}"#),
@@ -195,11 +195,11 @@ macro_rules! cases {
             }
             content_document_title => pl_format::json::Content::document_title {
                 setup: pl_format::json::Content::parse(br#"{"documentMetadata":{"title":"Placeholder Title"}}"#),
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::document_title(c).is_some()),
+                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::document_title(c)),
             }
             content_document_authors => pl_format::json::Content::document_authors {
                 setup: pl_format::json::Content::parse(br#"{"documentMetadata":{"authors":["A. Writer","B. Writer"]}}"#),
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::document_authors(c).len()),
+                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::document_authors(c)),
             }
             content_cover_page => pl_format::json::Content::cover_page {
                 setup: pl_format::json::Content::parse(br#"{"coverPageNumber":-1}"#),
@@ -209,21 +209,21 @@ macro_rules! cases {
             // --- a7: template ---
             template_parse => pl_format::template::Template::parse {
                 setup: br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#.to_vec(),
-                run: |bytes: &Vec<u8>| pl_format::template::Template::parse(bytes).is_ok(),
+                run: |bytes: &Vec<u8>| pl_format::template::Template::parse(bytes),
             }
             template_evaluate => pl_format::template::Template::evaluate {
                 setup: pl_format::template::Template::parse(br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#),
-                run: |t: &Result<pl_format::template::Template, pl_format::ids::FormatError>| t.as_ref().ok().map(|t| pl_format::template::Template::evaluate(t, &pl_format::template::TemplateEnv { template_width: 1404.0, template_height: 1872.0, parent_width: 1404.0 }).map(|p| p.len())),
+                run: |t: &Result<pl_format::template::Template, pl_format::ids::FormatError>| t.as_ref().ok().map(|t| pl_format::template::Template::evaluate(t, &pl_format::template::TemplateEnv { template_width: 1404.0, template_height: 1872.0, parent_width: 1404.0 })),
             }
             // --- end a7 ---
             // --- a8: rmdoc ---
             rmdoc_read => pl_format::rmdoc::read_rmdoc {
                 setup: pl_format::rmdoc::write_rmdoc(&(0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<_>>()).expect("writer"),
-                run: |bytes: &Vec<u8>| pl_format::rmdoc::read_rmdoc(bytes).map(|e| e.len()),
+                run: |bytes: &Vec<u8>| pl_format::rmdoc::read_rmdoc(bytes),
             }
             rmdoc_write => pl_format::rmdoc::write_rmdoc {
                 setup: (0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<(String, Vec<u8>)>>(),
-                run: |entries: &Vec<(String, Vec<u8>)>| pl_format::rmdoc::write_rmdoc(entries).map(|z| z.len()),
+                run: |entries: &Vec<(String, Vec<u8>)>| pl_format::rmdoc::write_rmdoc(entries),
             }
             // --- end a8 ---
             // --- a9: fixtures ---

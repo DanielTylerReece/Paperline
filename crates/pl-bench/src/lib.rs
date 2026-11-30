@@ -39,16 +39,30 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// | `\|x: T\| ..` | `T` | `T` by value | by `body`: inside the measurement unless `body` moves it into its result |
 /// | `\|x: &'a T\| ..` | `&'a T` | `&'a T` by value (for example a value built once in a `static`) | never (a reference) |
 ///
-/// So a case that only reads its input borrows it, and a case whose function consumes the input
-/// takes it by value. `&&T` is refused (write `& &T` to borrow a `&T`), and so is `&'a mut T`.
+/// `&&T` is refused (write `& &T` to borrow a `&T`), and so is `&'a mut T`.
 ///
 /// Measured, in both harnesses: `body` only. Not measured: `setup`, dropping a borrowed input, and
 /// dropping the value `body` returns (divan drops outputs and borrowed inputs after each sample;
 /// the gungraun function returns them, so they are dropped by gungraun's caller, outside the
 /// Callgrind/DHAT entry point). What a by-value input leaves behind when `body` neither consumes
-/// it nor returns it is dropped inside `body`, and that drop is measured. In gungraun a borrowed
-/// input is moved back out of the measured function with the result, which costs a copy of its
-/// inline bytes (`size_of::<T>()`, not the heap it owns). `body`'s result may not borrow the input.
+/// it nor returns it is dropped inside `body`, and that drop is measured; so is any value `body`
+/// builds and does not return. In gungraun a borrowed input is moved back out of the measured
+/// function with the result, which costs a copy of its inline bytes (`size_of::<T>()`, not the heap
+/// it owns). `body`'s result may not borrow the input.
+///
+/// So that no case measures a drop it did not ask for, every case follows two rules:
+/// - **Borrow what it only reads**: `|x: &T|` (or `&mut T` when it only mutates). Take the input
+///   by value only when the function consumes it, or when it is `Copy` without drop glue (nothing
+///   to drop, and borrowing would only add the copy back out).
+/// - **Return what it builds**: return the function's result (`Content::parse(bytes)`, not
+///   `Content::parse(bytes).is_ok()`; `c.tags()`, not `c.tags().len()`). Reduce it only when the
+///   result borrows the input (`f.blocks().len()`, a slice) and so cannot be returned; a reference
+///   has nothing to drop. Build anything else the call needs (a path argument, say) in `setup`.
+///
+/// gungraun's `teardown` is not used for the drops: the gungraun function's return type has to be
+/// `impl Sized` (a case does not write its result type), and gungraun 0.20.1's perf runner gives
+/// the teardown closure's parameter the function's return type, which is error E0562 (`impl
+/// Trait` is not allowed in closure parameters). Returning the value has the same effect.
 ///
 /// Every gungraun case also runs DHAT. Each case `id` prints as `gungraun::benches::id case`
 /// (`cargo xtask bench-cases`, `scripts/bench-gate.sh`).
@@ -114,9 +128,8 @@ macro_rules! benches {
     // gungraun after it. The result needs no `black_box`: gungraun calls the function through an
     // `#[inline(never)]` shim that `black_box`es the return value, and spilling it to the stack only
     // to read it back would add instructions to every case. `impl Sized` because the result type
-    // is not written in the case; gungraun's `teardown` cannot be used with it (its perf runner
-    // annotates the teardown closure's parameter with the function's return type, and `impl Trait`
-    // is not allowed there).
+    // is not written in the case; gungraun's `teardown` cannot be used with it (E0562, see the doc
+    // comment above).
     (@emit gungraun owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
         #[gungraun::library_benchmark]
         #[bench::case($setup)]
