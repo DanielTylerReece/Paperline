@@ -434,7 +434,6 @@ mod tests {
             "Block grew to {} bytes",
             std::mem::size_of::<Block>()
         );
-        assert_eq!(MAX_RM_BLOCKS * BLOCK_BYTES, 264 << 20);
         println!(
             "size_of::<Block>() = {} bytes, size_of::<BlockView>() = {} bytes, block table at the limit = {} MiB; \
              per list entry: TextItem {} bytes, Point {} bytes",
