@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # gungraun regression gate (spec §16.3 `bench-gate`). Benchmarks <base-rev> and the working tree
-# in one run, then fails if the working tree regresses any benchmark by more than:
-#   Callgrind instructions (ir) +2 %, DHAT total bytes +2 %, DHAT total blocks +2 %.
+# in one run, then fails (exit 3) if the working tree regresses any benchmark:
+#   Callgrind instructions (ir): a rise over BOTH +2 % AND +16 instructions. A rise over +2 % that is not over +16
+#     instructions passes and is printed as a notice; a rise of 2 % or less passes silently. On a case of about 100
+#     instructions 2 % is 2 instructions, below binary-layout noise (glibc's memcmp takes another path when a key
+#     literal moves across a page boundary). gungraun's own limits are percent or absolute, not both, so the gate
+#     applies this rule itself to the numbers it reads from gungraun's output.
+#   DHAT total bytes and total blocks: a rise over +2 % (allocations are deterministic). gungraun enforces these
+#     (--dhat-limits) and the gate checks them again, so every regression line reads `old -> new (+change, +percent)`.
+# A value the gate has to compare but cannot read fails closed (exit 1).
 # Crates are the gungraun packages of each tree (crates/*/benches/gungraun.rs), compared by package
 # name; a package renamed in place (same crate directory) is compared under its new name. A crate whose
 # bench is new in the working tree records a baseline, is reported as "new, not compared" and can never
@@ -19,6 +26,7 @@
 #   - bench-removed.toml lists a benchmark that still runs in the working tree (a stale entry), or a
 #     package that has no gungraun bench in the working tree;
 #   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
+#   - a benchmark of the working tree measured 0 Callgrind instructions (its function never ran);
 #   - a run's output does not match its cases.rs.
 #   - a `worker:` case did not run its worker function exactly once (`cargo xtask worker-calls`, read from the
 #     Callgrind output of the working-tree run): a setup or a drop that also ran it inflates the case.
@@ -29,7 +37,12 @@
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
 set -euo pipefail
 
-limits=(--callgrind-limits='ir=2%' --dhat-limits='totalbytes=2%,totalblocks=2%')
+# The limits of the header comment. gungraun gets only the DHAT ones: given --callgrind-limits it would fail an
+# instruction rise on the percentage alone. check_limits applies all of them.
+ir_limit_pct=2
+ir_limit_abs=16
+dhat_limit_pct=2
+limits=(--dhat-limits="totalbytes=${dhat_limit_pct}%,totalblocks=${dhat_limit_pct}%")
 
 # gungraun-runner 0.20.1 terminal output (src/runner/format.rs): a benchmark starts with an unindented header
 # `<module path>[ <id>[:<args>]]`, here `gungraun::benches::<case> case:(<setup>)`. The args are display text,
@@ -61,6 +74,19 @@ function sides(line,   v) {
 '
 header_re='^[^[:space:]:]+(::[^[:space:]:]+)+( |$)'
 headline_re='^[[:space:]]+=+ [^ =]+ =+'
+# scan_awk: the one copy of the rules that read the benchmarks of a gungraun log (format above), shared by
+# base_benchmarks, check_compared and check_limits. For each benchmark they set id, seen[id], core (its Callgrind
+# Instructions line, "" when it has none) and dhat[<field>] (its DHAT `Total bytes` and `Total blocks` lines), and count
+# headers. They call finish(), which the program defines, when the next benchmark starts and at the summary line; the
+# program's END calls it once more. Rules of the program that must see other input files come before these.
+# shellcheck disable=SC2016 # awk source, not shell expansions
+scan_awk='
+$0 ~ header_re { finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; split("", dhat); next }
+/^Gungraun result:/ { finish(); next }
+id != "" && $0 ~ headline_re { tool = tool_of($0); next }
+id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
+id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ { dhat[field_of($0)] = $0 }
+'
 
 # benchmark_ids <log>: the id of every benchmark in the output of one gungraun run, one per line.
 benchmark_ids() {
@@ -72,15 +98,19 @@ benchmark_ids() {
 # separated) the limited DHAT metrics, `Total bytes` and `Total blocks`, it reported with a value.
 base_benchmarks() {
   awk -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
-    function flush() { if (id != "") print id "\t" got; id = "" }
-    $0 ~ header_re { flush(); id = benchmark_id($0); tool = "CALLGRIND"; got = ""; next }
-    /^Gungraun result:/ { flush(); next }
-    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
-    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
-      sides($0)
-      if (side_new ~ /^[0-9]+$/) got = got (got == "" ? "" : ",") field_of($0)
+    function finish(   i, got) {
+      if (id == "") return
+      got = ""
+      for (i = 1; i <= 2; i++) {
+        if (!(metric[i] in dhat)) continue
+        sides(dhat[metric[i]])
+        if (side_new ~ /^[0-9]+$/) got = got (got == "" ? "" : ",") metric[i]
+      }
+      print id "\t" got
+      id = ""
     }
-    END { flush() }' "$1"
+    BEGIN { metric[1] = "Total bytes"; metric[2] = "Total blocks" }'"$scan_awk"'
+    END { finish() }' "$1"
 }
 
 # check_run <label> <declared ids> <log>: checks one run against the cases its cases.rs declares (`cargo xtask
@@ -188,7 +218,10 @@ check_removed_packages() {
 # (listed for <package>) or not compared, and each listed entry that still runs (stale) or ran at neither revision
 # (deletable; also a ::notice annotation under GitHub Actions). A base benchmark is compared when its Callgrind
 # Instructions line has numbers on both sides; it must also still report each limited DHAT metric it reported at the
-# base. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT metric, or a stale entry.
+# base. A benchmark of the run, new or compared, that measured 0 Callgrind instructions never entered its benchmark
+# function (Callgrind counts from its entry), typically because the compiler folded a call whose result it could
+# compute; it measures nothing. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT
+# metric, a benchmark that measured 0 instructions, or a stale entry.
 check_compared() {
   awk -v package="$1" -v base_sha="$2" -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
     function short(why) { print "bench-gate: " package ": " why; bad = 1 }
@@ -202,6 +235,10 @@ check_compared() {
     }
     function finish(   line, n, i, m) {
       if (id == "") return
+      if (core != "") {
+        sides(core)
+        if (side_new == "0") short(id " measured 0 Callgrind instructions: its benchmark function never ran, so it measures nothing (was its call folded away?)")
+      }
       if (!(id in base)) {
         note(id " is new, not compared")
       } else {
@@ -218,7 +255,10 @@ check_compared() {
         }
         n = split(dhat_needed[id], m, ",")
         for (i = 1; i <= n; i++) {
-          if (!(m[i] in dhat)) short(id " reported DHAT " m[i] " at " base_sha ", but the working tree does not")
+          if (m[i] in dhat) sides(dhat[m[i]])
+          if (!(m[i] in dhat) || side_new !~ /^[0-9]+$/) {
+            short(id " reported DHAT " m[i] " at " base_sha ", but the working tree does not")
+          }
         }
       }
       id = ""
@@ -231,18 +271,7 @@ check_compared() {
       split($0, entry, "\t")
       if (entry[1] == package) { reason[entry[2]] = entry[3]; listed[++nlisted] = entry[2] }
       next
-    }
-    $0 ~ header_re {
-      finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; split("", dhat)
-      next
-    }
-    /^Gungraun result:/ { finish(); next }
-    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
-    id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
-    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
-      sides($0)
-      if (side_new ~ /^[0-9]+$/) dhat[field_of($0)] = 1
-    }
+    }'"$scan_awk"'
     END {
       finish()
       expected = 0
@@ -282,6 +311,100 @@ check_worker_calls() {
     echo "bench-gate: $2: a worker: case did not run its worker function exactly once (worker-calls exit $status)"
     return 1
   fi
+}
+
+# check_limits <package> <base_benchmarks output> <log of the working-tree run>: applies the limits of the header
+# comment to each benchmark of the run that also ran at the base: Callgrind instructions, and the DHAT metrics the
+# base reported. Prints each regression as `old -> new (+change, +percent)` with the rule it broke, and each
+# instruction rise over the percentage that the +16-instruction floor waived as a notice; both are also annotations
+# under GitHub Actions. A rise within the percentage, or a fall, prints nothing (GitHub shows at most 10 annotations
+# of a kind per step, so only meaningful ones are made). Returns 4 when a value it has to compare cannot be read (fail
+# closed) and something also regressed, 1 when only a value cannot be read, 3 when only something regressed, else 0.
+check_limits() {
+  awk -v package="$1" -v ir_pct="$ir_limit_pct" -v ir_abs="$ir_limit_abs" -v dhat_pct="$dhat_limit_pct" \
+    -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
+    function annotate(level, message) {
+      if (ENVIRON["GITHUB_ACTIONS"] != "true") return
+      gsub(/%/, "%25", message)
+      print "::" level " title=bench-gate::" message
+    }
+    function change(old, new,   d) {
+      d = new - old
+      return old " -> " new " (+" d ", " (old > 0 ? sprintf("+%.2f %%", d * 100 / old) : "from 0") ")"
+    }
+    # old and new are numbers. A rise over pct percent regresses when it is also over floor instructions (floor < 0:
+    # no floor); one the floor waived is a notice; anything else prints nothing.
+    function judge(metric, old, new, pct, floor,   d, message) {
+      d = new - old
+      if (d <= 0 || d * 100 <= pct * old) return
+      if (floor < 0 || d > floor) {
+        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over " (floor < 0 ? "+" pct " %" : "both +" pct " % and +" floor " instructions")
+        regressed = 1
+        print "bench-gate: " message
+        annotate("error", message)
+      } else {
+        message = package ": notice: " id ": " metric " " change(old, new) ", over +" pct " % but not over +" floor " instructions, so not a regression"
+        print "bench-gate: " message
+        annotate("notice", message)
+      }
+    }
+    function unreadable(what, line) {
+      sub(/^[[:space:]]+/, "", line); gsub(/[[:space:]]+/, " ", line)
+      print "bench-gate: " package ": " id ": cannot read " what ", so its limits cannot be applied: " line
+      bad = 1
+    }
+    function finish(   n, i, m) {
+      if (id == "" || !(id in base)) { id = ""; return }
+      if (core == "") {
+        unreadable("a Callgrind Instructions line", "(none)")
+      } else {
+        sides(core)
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          judge("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, ir_abs)
+        } else {
+          unreadable("the Callgrind Instructions line", core)
+        }
+      }
+      n = split(dhat_needed[id], m, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(m[i] in dhat)) { unreadable("DHAT " m[i], "(none)"); continue }
+        sides(dhat[m[i]])
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          judge("DHAT " tolower(m[i]), side_old + 0, side_new + 0, dhat_pct, -1)
+        } else {
+          unreadable("DHAT " m[i], dhat[m[i]])
+        }
+      }
+      id = ""
+    }
+    BEGIN { ir_pct += 0; ir_abs += 0; dhat_pct += 0 } # numbers, never strings, in every comparison
+    FILENAME == ARGV[1] {
+      if ($0 != "") { split($0, f, "\t"); base[f[1]] = 1; dhat_needed[f[1]] = f[2] }
+      next
+    }'"$scan_awk"'
+    END { finish(); exit bad ? (regressed ? 4 : 1) : (regressed ? 3 : 0) }' "$2" "$3"
+}
+
+# judge_run <package> <base sha> <declared ids> <base_benchmarks output> <read_removed output> <log>: checks one
+# working-tree run that was compared against the base: check_run, check_compared and check_limits, each printing its
+# findings. Returns 4 when the comparison fell short (any check found something it could not compare or read) and a
+# limit was also exceeded, 1 when it only fell short, 3 when a limit was only exceeded, else 0. The caller reports
+# both an INCOMPLETE comparison and a REGRESSION for 4.
+judge_run() {
+  local short=0 regressed=0 verdict=0
+  check_run "$1 (working tree)" "$3" "$6" || short=1
+  check_compared "$1" "$2" "$4" "$5" "$6" || short=1
+  check_limits "$1" "$4" "$6" || verdict=$?
+  case "$verdict" in
+    0) ;;
+    3) regressed=1 ;;
+    4) short=1 regressed=1 ;;
+    *) short=1 ;;
+  esac
+  if ((short && regressed)); then return 4; fi
+  if ((short)); then return 1; fi
+  if ((regressed)); then return 3; fi
+  return 0
 }
 
 # The [package] name in Cargo.toml $1, tolerating spacing and comments; prints nothing if there is none.
@@ -468,21 +591,21 @@ for package in "${head_packages[@]}"; do
   echo "bench-gate: compare $package (working tree) against base"
   if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "${limits[@]}") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
-      status=3
+      status=3 # a DHAT limit; check_limits names it below
     else
       echo "bench-gate: $package failed for a reason other than a regression" >&2
       exit 1
     fi
   fi
-  if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
-    incomplete=1
-  fi
-  if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches"; then
-    incomplete=1
-  fi
-  if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
-    incomplete=1
-  fi
+  verdict=0
+  judge_run "$package" "$base_sha" "$work/$package.declared" "$work/$package.base.tsv" "$removed" "$log" || verdict=$?
+  case "$verdict" in
+    0) ;;
+    3) status=3 ;;
+    4) status=3 incomplete=1 ;; # both summary lines print; the exit is 1
+    *) incomplete=1 ;;
+  esac
+  check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" || incomplete=1
 done
 if ((status == 3)); then
   echo "bench-gate: REGRESSION against $base_rev" >&2

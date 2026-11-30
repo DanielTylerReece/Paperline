@@ -9,11 +9,12 @@ macro_rules! cases {
                 setup: vec![7u8; 32],
                 run: |bytes: Vec<u8>| pl_secrets::secret::Secret::new(bytes),
             }
-            // Inputs are built in `setup` and borrowed by `run`, so each run measures only the
-            // call it names: no construction, zeroing or freeing of a secret inside the measurement.
+            // Inputs are built in `setup` (once, in a `static`, where the result borrows them) and
+            // borrowed by `run`, so each run measures only the call it names: no construction,
+            // zeroing or freeing of a secret inside the measurement.
             secret_expose => pl_secrets::secret::Secret::expose {
-                setup: pl_secrets::secret::Secret::new(vec![7u8; 32]),
-                run: |s: &pl_secrets::secret::Secret| pl_secrets::secret::Secret::expose(s).len(),
+                setup: { static S: std::sync::OnceLock<pl_secrets::secret::Secret> = std::sync::OnceLock::new(); S.get_or_init(|| pl_secrets::secret::Secret::new(vec![7u8; 32])) },
+                run: |s: &'static pl_secrets::secret::Secret| pl_secrets::secret::Secret::expose(s),
             }
             memory_new => pl_secrets::memory::MemoryStore::new {
                 setup: (),
@@ -32,8 +33,8 @@ macro_rules! cases {
                 run: |s: &(tokio::runtime::Runtime, pl_secrets::memory::MemoryStore, pl_secrets::secret::SecretKey)| pl_bench::block_on(&s.0, pl_secrets::memory::MemoryStore::delete(&s.1, &s.2)),
             }
             memory_backend_name => pl_secrets::memory::MemoryStore::backend_name {
-                setup: pl_secrets::memory::MemoryStore::new(),
-                run: |store: &pl_secrets::memory::MemoryStore| pl_secrets::memory::MemoryStore::backend_name(store).len(),
+                setup: { static M: std::sync::OnceLock<pl_secrets::memory::MemoryStore> = std::sync::OnceLock::new(); M.get_or_init(|| pl_secrets::memory::MemoryStore::new()) },
+                run: |store: &'static pl_secrets::memory::MemoryStore| pl_secrets::memory::MemoryStore::backend_name(store),
             }
             memory_persistent => pl_secrets::memory::MemoryStore::persistent {
                 setup: pl_secrets::memory::MemoryStore::new(),
