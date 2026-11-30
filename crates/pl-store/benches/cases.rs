@@ -82,6 +82,22 @@ macro_rules! cases {
                 },
                 run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths)| { let store = pl_store::catalogue::StoreHandle::open(&s.1); (s, store) },
             }
+            // The same 1,000 documents with 10 pages each, so the integrity_check every open runs
+            // walks a populated pages table.
+            catalogue_open_1000_with_pages => pl_store::catalogue::StoreHandle::open {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let pages: Vec<String> = (0..10u32).map(|i| format!(r#"{{"id":"00000000-0000-4000-8000-{i:012x}","idx":{{"timestamp":"1:2","value":"a{i:06}"}}}}"#)).collect();
+                    let content = pl_format::json::Content::parse(format!(r#"{{"fileType":"notebook","formatVersion":2,"cPages":{{"pages":[{}]}}}}"#, pages.join(",")).as_bytes()).ok().map(|c| pl_store::catalogue::ContentRows::from(&c));
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: content.clone(), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() }).unwrap();
+                    drop(store);
+                    (dir, paths)
+                },
+                run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths)| { let store = pl_store::catalogue::StoreHandle::open(&s.1); (s, store) },
+            }
             catalogue_snapshot => pl_store::catalogue::StoreHandle::snapshot {
                 setup: {
                     let dir = tempfile::tempdir().unwrap();
