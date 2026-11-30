@@ -100,7 +100,7 @@ pub enum FormatError {
         /// 1-based line number.
         line: usize,
     },
-    /// A hash is not 64 lowercase hex characters.
+    /// A hash is not 64 lowercase hex characters, or bytes do not match their claimed name (`Index::parse_verified`).
     #[error("bad hash")]
     BadHash,
     /// A schema 4 index summary disagrees with its entries.
