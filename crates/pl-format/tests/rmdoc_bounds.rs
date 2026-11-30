@@ -1,81 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Memory bounds of the `.rmdoc` reader on hostile archives. A `.rmdoc` is a file users import,
 //! so its end records, sizes and signatures are all attacker-chosen. Each test hand-assembles
-//! one hostile shape and measures the reader with a counting allocator that keeps one tally per
-//! thread (the harness of `vectors.rs`; a global allocator belongs to one test binary, so this
-//! file carries its own).
+//! one hostile shape and measures the reader with the counting allocator in `support/`.
 
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
+use counting_alloc::peak_bytes;
 use pl_format::ids::FormatError;
 use pl_format::rmdoc::{read_rmdoc, write_rmdoc};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-/// The system allocator, counting the bytes each thread has live and the peak since a reset.
-struct Counting;
-
-thread_local! {
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-fn count(delta: isize) {
-    // `try_with` because the allocator also runs while a thread's locals are torn down.
-    let _ = LIVE.try_with(|live| {
-        let now = live.get() + delta;
-        live.set(now);
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
-    });
-}
-
-// SAFETY: every call is forwarded unchanged to `System`; the tally is plain thread-local
-// arithmetic that never allocates.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: same contract as the caller's.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            count(layout.size() as isize);
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: same contract as the caller's.
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
-            count(layout.size() as isize);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as the caller's.
-        unsafe { System.dealloc(ptr, layout) };
-        count(-(layout.size() as isize));
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: same contract as the caller's.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            count(new_size as isize - layout.size() as isize);
-        }
-        p
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
-
-/// Runs `f` and returns its result with the most bytes this thread had allocated at once while it
-/// ran, above what was live when it started (the result's own heap is included).
-fn peak_bytes<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let base = LIVE.with(Cell::get);
-    PEAK.with(|p| p.set(base));
-    let r = f();
-    let peak = PEAK.with(Cell::get);
-    (r, usize::try_from(peak - base).unwrap_or(0))
-}
 
 /// What refusing a hostile shape may cost: the reader's own fixed buffers (an 8 KiB read buffer,
 /// the inflater, three 64 KiB header fields), never anything sized by the input's claims.
@@ -234,8 +167,8 @@ fn a_flood_of_zip64_end_record_signatures_is_not_indexed() {
         "{peak} bytes allocated refusing a {}-byte signature flood",
         zip.len()
     );
-    // Its entry counts read as 0x0606_4b50_0606_4b50.
-    assert_eq!(r, Err(FormatError::TooLarge));
+    // Its record size reads as 0x0606_4b50_0606_4b50, not 44 (no extensible data sector).
+    assert_eq!(r, Err(FormatError::Zip));
 }
 
 #[test]
@@ -289,4 +222,99 @@ fn a_valid_archive_costs_memory_in_proportion_to_its_data() {
     assert!(read == entries, "the archive reads back as written");
     let kept: usize = read.iter().map(|(_, d)| d.capacity()).sum();
     assert_eq!(kept, data, "the returned buffers hold no spare capacity");
+}
+
+/// `records` zip64 end records near the start of `total` bytes of zeros, each sized to end at its
+/// own locator in the tail, so each one's "extensible data sector" spans most of the input. Each
+/// declares one entry in a directory at offset 0 (zeros), so zip would copy the sector, fail on
+/// the directory, and fall back to the next end record.
+fn zip64_sector_flood(total: usize, records: usize) -> Vec<u8> {
+    let tail = 42 * records; // a locator and a zip32 end record per zip64 end record
+    let mut zip = vec![0u8; total - tail];
+    let tail_start = zip.len();
+    for i in 0..records {
+        let (at, locator) = (64 + 64 * i, tail_start + 42 * i);
+        let mut r = ZIP64_END.to_vec();
+        r.extend_from_slice(&((locator - at - 12) as u64).to_le_bytes()); // ends at its locator
+        r.extend_from_slice(&[45, 0, 45, 0]); // version made by, version needed
+        r.extend_from_slice(&[0; 8]); // this disk, disk with the central directory
+        r.extend_from_slice(&1u64.to_le_bytes()); // entries on this disk
+        r.extend_from_slice(&1u64.to_le_bytes()); // entries
+        r.extend_from_slice(&[0; 16]); // directory size and offset
+        zip[at..at + r.len()].copy_from_slice(&r);
+    }
+    for i in 0..records {
+        zip.extend_from_slice(LOCATOR);
+        zip.extend_from_slice(&[0; 4]);
+        zip.extend_from_slice(&((64 + 64 * i) as u64).to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend(end32(u16::MAX, u32::MAX, u32::MAX));
+    }
+    assert_eq!(zip.len(), total);
+    zip
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "builds megabyte inputs")]
+fn a_zip64_end_record_with_an_extensible_data_sector_is_refused_before_it_is_copied() {
+    let (r, peak) = measure(
+        "zip64 end record with a 4 MiB sector",
+        &zip64_sector_flood(4 << 20, 1),
+    );
+    assert!(
+        peak <= HOSTILE,
+        "{peak} bytes allocated refusing a 4 MiB sector"
+    );
+    assert_eq!(r, Err(FormatError::Zip));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "builds megabyte inputs")]
+fn a_flood_of_zip64_end_records_with_sectors_is_refused_at_once() {
+    let zip = zip64_sector_flood(2 << 20, 1500);
+    let started = std::time::Instant::now();
+    let (r, peak) = measure("1,500 zip64 end records with 2 MiB sectors", &zip);
+    eprintln!("  refused in {:?}", started.elapsed());
+    assert!(
+        peak <= HOSTILE,
+        "{peak} bytes allocated refusing 1,500 sectors"
+    );
+    assert_eq!(r, Err(FormatError::Zip));
+}
+
+/// `copies` central directory entries (`00.rm`, `01.rm`, …) that all point at the one local
+/// header holding `data` deflated, so the archive stays the size of one entry.
+fn overlapping(copies: usize, data: &[u8]) -> Vec<u8> {
+    let one = write_rmdoc(&[("00.rm".to_owned(), data.to_vec())]).unwrap();
+    let end = one.len() - 22;
+    let cd = u32::from_le_bytes(one[end + 16..end + 20].try_into().unwrap()) as usize;
+    let record = &one[cd..end];
+    let mut zip = one[..cd].to_vec();
+    for i in 0..copies {
+        let mut r = record.to_vec();
+        let at = r.windows(5).position(|w| w == b"00.rm").unwrap();
+        r[at..at + 5].copy_from_slice(format!("{i:02}.rm").as_bytes());
+        zip.extend(r);
+    }
+    let cd_size = (zip.len() - cd) as u32;
+    zip.extend(end32(copies as u16, cd_size, cd as u32));
+    zip
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "builds megabyte inputs")]
+fn entries_that_share_their_data_are_refused_before_inflating() {
+    let zip = overlapping(16, &vec![0u8; 1 << 20]);
+    assert_eq!(
+        read_rmdoc(&overlapping(1, b"ink")).map(|e| e.len()),
+        Ok(1),
+        "control: one copy"
+    );
+    let (r, peak) = measure("16 entries sharing one 1 MiB deflate stream", &zip);
+    assert!(
+        peak <= HOSTILE,
+        "{peak} bytes allocated for {} input bytes",
+        zip.len()
+    );
+    assert_eq!(r, Err(FormatError::Zip));
 }
