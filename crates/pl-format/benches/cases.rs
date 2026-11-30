@@ -380,6 +380,55 @@ macro_rules! cases {
             }
             // --- end a8 ---
             // --- a9: fixtures ---
+            fx_notebook => pl_format::fixtures::notebook {
+                setup: pl_format::fixtures::PageSpec { strokes: 20, points_per_stroke: 40, layers: 1, text: false, template: "Blank" },
+                run: |spec: pl_format::fixtures::PageSpec| pl_format::fixtures::notebook(7, 10, &spec),
+            }
+            fx_folder => pl_format::fixtures::folder {
+                setup: "Synthetic folder".to_owned(),
+                run: |name: &String| pl_format::fixtures::folder(7, name, pl_format::json::Parent::Root),
+            }
+            fx_pdf_shell => pl_format::fixtures::pdf_shell {
+                // 2,400 pages (index Global Constraints, "Scale and device assumptions").
+                setup: b"%PDF-1.7 placeholder".to_vec(),
+                run: |pdf: Vec<u8>| pl_format::fixtures::pdf_shell(7, pdf, 2400, &[0, 1200, 2399]),
+            }
+            fx_epub_shell => pl_format::fixtures::epub_shell {
+                setup: (b"PK placeholder epub".to_vec(), b"%PDF-1.7 placeholder".to_vec()),
+                run: |pair: (Vec<u8>, Vec<u8>)| pl_format::fixtures::epub_shell(7, pair.0, Some(pair.1), 40),
+            }
+            fx_pen_matrix_page => pl_format::fixtures::pen_matrix_page {
+                setup: 7u64,
+                run: |seed: u64| pl_format::fixtures::pen_matrix_page(seed),
+            }
+            fx_dense_page => pl_format::fixtures::dense_page {
+                setup: 20_000u32,
+                run: |points: u32| pl_format::fixtures::dense_page(7, points),
+            }
+            fx_pen_page => pl_format::fixtures::pen_page {
+                setup: 200u32,
+                run: |strokes: u32| pl_format::fixtures::pen_page(7, 15, strokes, 100),
+            }
+            fx_typed_text_page => pl_format::fixtures::typed_text_page {
+                setup: 7u64,
+                run: |seed: u64| pl_format::fixtures::typed_text_page(seed),
+            }
+            fx_image_page => pl_format::fixtures::image_page {
+                setup: 7u64,
+                run: |seed: u64| pl_format::fixtures::image_page(seed),
+            }
+            fx_library => pl_format::fixtures::library {
+                setup: pl_format::fixtures::LibraryShape { notebooks: 10, pdfs: 5, epubs: 2, folders: 3 },
+                run: |shape: pl_format::fixtures::LibraryShape| pl_format::fixtures::library(7, &shape, &|_, _, _| b"%PDF-1.7 placeholder".to_vec()),
+            }
+            fx_doc_index => pl_format::fixtures::doc_index {
+                setup: pl_format::fixtures::notebook(7, 10, &pl_format::fixtures::PageSpec { strokes: 20, points_per_stroke: 40, layers: 1, text: false, template: "Blank" }),
+                run: |doc: &pl_format::fixtures::FixtureDoc| pl_format::fixtures::doc_index(doc, pl_format::index::Schema::V4),
+            }
+            fx_root_index => pl_format::fixtures::root_index {
+                setup: (0..1000u128).map(|i| (pl_format::ids::DocId(uuid::Uuid::from_u128(i)), pl_format::ids::Hash::EMPTY_SHA256, 3u32, 1000u64)).collect::<Vec<_>>(),
+                run: |docs: &Vec<(pl_format::ids::DocId, pl_format::ids::Hash, u32, u64)>| pl_format::fixtures::root_index(docs, pl_format::index::Schema::V3),
+            }
             // --- end a9 ---
         }
     };
