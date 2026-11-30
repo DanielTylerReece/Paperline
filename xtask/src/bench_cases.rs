@@ -44,6 +44,8 @@ pub struct Case {
     pub path: Vec<String>,
     /// Paths called in the run body, generic arguments dropped, in order.
     pub calls: Vec<Vec<String>>,
+    /// The case's `worker:` glob, if it has one.
+    pub worker: Option<String>,
 }
 
 const SHAPE: &str = "cases.rs: `macro_rules! cases` must be exactly `($h:ident) => { pl_bench::benches! { $h; .. } }`";
@@ -233,13 +235,14 @@ impl Parse for CaseList {
         let harness = input.call(Ident::parse_any)?;
         input.parse::<Token![;]>()?;
         let mut cases = Vec::new();
+        let mut setups = Vec::new();
         while !input.is_empty() {
             let id: Ident = input.parse()?;
             input.parse::<Token![=>]>()?;
             let path: syn::Path = input.parse()?;
             let content;
             syn::braced!(content in input);
-            let run = run_body(&content)?;
+            let Parts { setup, run, worker } = run_body(&content)?;
             if defines_items(run.clone()) {
                 return Err(syn::Error::new(
                     id.span(),
@@ -257,17 +260,104 @@ impl Parse for CaseList {
                     .collect(),
                 path: path.segments.iter().map(|s| s.ident.to_string()).collect(),
                 calls: calls(run),
+                worker,
             });
+            setups.push((id, setup));
         }
+        check_worker_setups(&cases, &setups)?;
         Ok(CaseList { harness, cases })
     }
 }
 
-/// Parses `setup: expr, run: |arg: Ty| body [,]` and returns the tokens of `body`.
-fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
+/// One case's `{ .. }`, read.
+struct Parts {
+    setup: TokenStream,
+    run: TokenStream,
+    worker: Option<String>,
+}
+
+/// Refuses a `worker:` case whose `setup` calls (`f(..)`, `T::f(..)` or `x.f(..)`, anywhere in it,
+/// macro arguments included) a function that a `worker:` case of the file benchmarks (the last
+/// segment of its path). `pl_bench::benches!` counts every call of the worker function, so a
+/// setup that runs one (typically copied from a case without `worker:`) inflates the case.
+/// A call made through a helper function is not seen; the bench gate's `calls=` check is.
+fn check_worker_setups(cases: &[Case], setups: &[(Ident, TokenStream)]) -> syn::Result<()> {
+    let worked: Vec<&str> = cases
+        .iter()
+        .filter(|c| c.worker.is_some())
+        .filter_map(|c| c.path.last().map(String::as_str))
+        .collect();
+    for (case, (id, setup)) in cases.iter().zip(setups) {
+        if case.worker.is_none() {
+            continue;
+        }
+        if let Some(f) = calls_any(setup.clone(), &worked) {
+            return Err(syn::Error::new(
+                id.span(),
+                format!(
+                    "case {id}: its setup calls `{f}`, which a worker: case benchmarks; every call of the worker function is counted, so write the data another way (SQL, say)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first name of `names` called in `tokens` (an identifier right before a `( .. )` group),
+/// looking into every group.
+fn calls_any(tokens: TokenStream, names: &[&str]) -> Option<String> {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            TokenTree::Ident(id) => {
+                let called = matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+                if called && names.iter().any(|n| id == n) {
+                    return Some(id.to_string());
+                }
+            }
+            TokenTree::Group(g) => {
+                if let Some(f) = calls_any(g.stream(), names) {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Checks a `worker:` glob's shape: `*::` and then a plain path (`a::b::f`) whose last segment is
+/// the function's own name. A trailing `*` would also match functions nested in the job (a
+/// closure, `f_x`), which switch Callgrind's collection off for their duration; spaces never
+/// occur in a demangled Rust path.
+fn check_worker_glob(glob: &syn::LitStr) -> syn::Result<String> {
+    let value = glob.value();
+    let ok = value.strip_prefix("*::").is_some_and(|path| {
+        path.split("::").all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    if ok {
+        Ok(value)
+    } else {
+        Err(syn::Error::new(
+            glob.span(),
+            format!(
+                "worker glob `{value}`: write `*::` and then the function's path, ending in its name (`*::module::function`), with no other `*` and no spaces"
+            ),
+        ))
+    }
+}
+
+/// Parses `setup: expr, run: |arg: Ty| body [, worker: "<glob>"] [,]`.
+fn run_body(input: ParseStream) -> syn::Result<Parts> {
     keyword(input, "setup")?;
     input.parse::<Token![:]>()?;
-    input.parse::<syn::Expr>()?;
+    let setup: syn::Expr = input.parse()?;
     input.parse::<Token![,]>()?;
     keyword(input, "run")?;
     input.parse::<Token![:]>()?;
@@ -280,16 +370,21 @@ fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
     input.parse::<Option<Token![,]>>()?;
     // `worker: "<glob>"` (pl_bench::benches!: also collect a function that runs on another
     // thread): a string literal, nothing a call could hide in.
+    let mut worker = None;
     if !input.is_empty() && input.peek(Ident) {
         keyword(input, "worker")?;
         input.parse::<Token![:]>()?;
-        input.parse::<syn::LitStr>()?;
+        worker = Some(check_worker_glob(&input.parse::<syn::LitStr>()?)?);
         input.parse::<Option<Token![,]>>()?;
     }
     if !input.is_empty() {
         return Err(input.error("unexpected tokens after the run body"));
     }
-    Ok(body.to_token_stream())
+    Ok(Parts {
+        setup: setup.to_token_stream(),
+        run: body.to_token_stream(),
+        worker,
+    })
 }
 
 fn keyword(input: ParseStream, word: &str) -> syn::Result<()> {
@@ -471,14 +566,17 @@ mod tests {
     #[test]
     fn reads_a_worker_glob_after_the_run_body() {
         let found = cases(&wrap(
-            "w => pl_x::w { setup: pl_x::S, run: |s: &pl_x::S| pl_x::w(s), worker: \"*::pl_x::job*\" }\n\
-             t => pl_x::t { setup: (), run: |u: ()| pl_x::t(), worker: \"*::job*\", }",
+            "w => pl_x::w { setup: pl_x::S, run: |s: &pl_x::S| pl_x::w(s), worker: \"*::pl_x::job\" }\n\
+             t => pl_x::t { setup: (), run: |u: ()| pl_x::t(), worker: \"*::job_2\", }\n\
+             n => pl_x::n { setup: (), run: |u: ()| pl_x::n() }",
         ))
         .unwrap();
         let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["w", "t"]);
+        assert_eq!(ids, vec!["w", "t", "n"]);
         assert_eq!(found[0].calls, vec![segs("pl_x::w")], "the glob is no call");
-        assert_eq!(found[1].calls, vec![segs("pl_x::t")]);
+        assert_eq!(found[0].worker.as_deref(), Some("*::pl_x::job"));
+        assert_eq!(found[1].worker.as_deref(), Some("*::job_2"));
+        assert_eq!(found[2].worker, None);
     }
 
     #[test]
@@ -487,10 +585,67 @@ mod tests {
             "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: pl_x::glob() }",
             "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: 7 }",
             "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), teardown: \"x\" }",
-            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: \"*a*\", worker: \"*b*\" }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: \"*::a\", worker: \"*::b\" }",
         ] {
             assert!(cases(&wrap(case)).is_err(), "{case}");
         }
+    }
+
+    #[test]
+    fn refuses_a_worker_glob_of_another_shape() {
+        for glob in [
+            "*::pl_x::job*",
+            "*::job*",
+            "pl_x::job",
+            "*pl_x::job",
+            "*::",
+            "*::pl_x::",
+            "*::pl_x::*::job",
+            "*::pl x::job",
+            "*::pl_x::job ",
+            "*::pl_x::job::{{closure}}",
+            "*::9job",
+        ] {
+            let case =
+                format!("w => pl_x::w {{ setup: (), run: |u: ()| pl_x::w(), worker: {glob:?} }}");
+            let err = cases(&wrap(&case)).unwrap_err();
+            assert!(err.contains("worker glob"), "{glob}: {err}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_worker_setup_that_calls_a_worker_function() {
+        // The realistic mistake: a setup copied from a case without `worker:` that fills the
+        // store by calling the function another worker case measures.
+        let copied = "a => pl_x::S::apply_generation { setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }\n\
+             s => pl_x::S::set_doc_state { setup: { let store = pl_x::S::open(); store.apply_generation(pl_x::change()).unwrap(); store }, run: |s: &pl_x::S| pl_x::S::set_doc_state(s), worker: \"*::pl_x::job\" }";
+        let err = cases(&wrap(copied)).unwrap_err();
+        assert!(
+            err.contains("case s: its setup calls `apply_generation`"),
+            "{err}"
+        );
+        for setup in [
+            "pl_x::S::apply_generation(&pl_x::S, pl_x::change())",
+            "{ let v = vec![pl_x::S.set_doc_state()]; v }",
+            "{ let s = pl_x::S::open(); s.set_doc_state(); s }",
+        ] {
+            let case = format!(
+                "a => pl_x::S::apply_generation {{ setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }}\n\
+                 s => pl_x::S::set_doc_state {{ setup: {setup}, run: |s: &pl_x::S| pl_x::S::set_doc_state(s), worker: \"*::pl_x::job\" }}"
+            );
+            assert!(cases(&wrap(&case)).is_err(), "{setup}");
+        }
+    }
+
+    #[test]
+    fn a_setup_may_call_worker_functions_when_its_case_has_no_worker_or_only_names_them() {
+        let found = cases(&wrap(
+            "a => pl_x::S::apply_generation { setup: pl_x::change(), run: |c: pl_x::C| pl_x::S::apply_generation(&pl_x::S, c), worker: \"*::pl_x::job\" }\n\
+             f => pl_x::S::files_of { setup: { let s = pl_x::S::open(); s.apply_generation(pl_x::change()).unwrap(); s }, run: |s: &pl_x::S| pl_x::S::files_of(s) }\n\
+             o => pl_x::S::open { setup: { let named = pl_x::S::apply_generation; (named, \"apply_generation(\") }, run: |s: &(fn(), &str)| pl_x::S::open(s), worker: \"*::pl_x::job\" }",
+        ))
+        .unwrap();
+        assert_eq!(found.len(), 3);
     }
 
     #[test]
