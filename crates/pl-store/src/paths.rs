@@ -27,8 +27,9 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
-/// The directory name of one account: `hex(sha256(origin + "\n" + account id))[..32]`. Built only
-/// by `AccountKey::derive` (the field is public by contract C2).
+/// The directory name of one account: `hex(sha256(origin + "\n" + account id))[..32]`. Built by
+/// `AccountKey::derive`, or from stored text only after checking it is 32 lowercase hex characters
+/// (the field is public by contract C2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AccountKey(pub String);
 
@@ -88,9 +89,10 @@ impl Paths {
         }
     }
 
-    /// The locations of one account; creates nothing. Keys come only from `AccountKey::derive`
-    /// (32 lowercase hex characters); never build one from stored or server text, since any
-    /// other string (`..`, an absolute path) would lead outside `data` and `cache`.
+    /// The locations of one account; creates nothing. Keys come from `AccountKey::derive`, or from
+    /// stored text only after checking it is 32 lowercase hex characters; never from unchecked
+    /// stored or server text, since any other string (`..`, an absolute path) would lead outside
+    /// `data` and `cache`.
     pub fn account_dir(&self, account: &AccountKey) -> AccountPaths {
         debug_assert!(
             account.0.len() == 32
