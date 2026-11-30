@@ -65,8 +65,10 @@ macro_rules! cases {
                 run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::RmFile::encode(f)),
             }
             rm_blocks => pl_format::rm::file::RmFile::blocks {
-                setup: pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER),
-                run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::RmFile::blocks(f).len()),
+                // Returns the slice itself: the file is built once in a `static`, so the result may
+                // borrow it and there is nothing to drop.
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); F.get_or_init(|| pl_format::rm::file::RmFile::parse(pl_format::rm::file::HEADER)) },
+                run: |f: &'static Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::RmFile::blocks(f)),
             }
             rm_is_newer => pl_format::rm::file::RmFile::is_newer_than_catalogue {
                 // 64 valid MigrationInfo blocks at the catalogued version: `any` checks every one.
@@ -89,12 +91,14 @@ macro_rules! cases {
                 run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::Block::header(&f.blocks()[0])),
             }
             block_raw => pl_format::rm::file::Block::raw {
-                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 0x7e, 9]); pl_format::rm::file::RmFile::parse(&v) },
-                run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::Block::raw(&f.blocks()[0]).len()),
+                // Returns the payload slice itself, borrowed from a file built once in a `static`.
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); F.get_or_init(|| { let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 0x7e, 9]); pl_format::rm::file::RmFile::parse(&v) }) },
+                run: |f: &'static Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::Block::raw(&f.blocks()[0])),
             }
             block_view => pl_format::rm::file::Block::view {
-                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 0x7e, 9]); pl_format::rm::file::RmFile::parse(&v) },
-                run: |f: &Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::Block::view(&f.blocks()[0]).is_some()),
+                // Returns the `Option<&BlockView>` itself, borrowed from a file built once in a `static`.
+                setup: { static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); F.get_or_init(|| { let mut v = pl_format::rm::file::HEADER.to_vec(); v.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 0x7e, 9]); pl_format::rm::file::RmFile::parse(&v) }) },
+                run: |f: &'static Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.as_ref().ok().map(|f| pl_format::rm::file::Block::view(&f.blocks()[0])),
             }
             // --- end a2 ---
             // --- a3: block views ---
