@@ -55,9 +55,10 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 ///   by value only when the function consumes it, or when it is `Copy` without drop glue (nothing
 ///   to drop, and borrowing would only add the copy back out).
 /// - **Return what it builds**: return the function's result (`Content::parse(bytes)`, not
-///   `Content::parse(bytes).is_ok()`; `c.tags()`, not `c.tags().len()`). Reduce it only when the
-///   result borrows the input (`f.blocks().len()`, a slice) and so cannot be returned; a reference
-///   has nothing to drop. Build anything else the call needs (a path argument, say) in `setup`.
+///   `Content::parse(bytes).is_ok()`; `c.tags()`, not `c.tags().len()`). When the result borrows
+///   the input (`Index::lines(i)`, a slice), a `&T` input cannot return it: build the input once
+///   in a `static` in `setup` and take `|x: &'static T|`, which returns the borrow and copies
+///   nothing back out. Build anything else the call needs (a path argument, say) in `setup`.
 ///
 /// gungraun's `teardown` is not used for the drops: the gungraun function's return type has to be
 /// `impl Sized` (a case does not write its result type), and gungraun 0.20.1's perf runner gives

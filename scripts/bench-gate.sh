@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # gungraun regression gate (spec §16.3 `bench-gate`). Benchmarks <base-rev> and the working tree
-# in one run, then fails if the working tree regresses any benchmark by more than:
-#   Callgrind instructions (ir) +2 %, DHAT total bytes +2 %, DHAT total blocks +2 %.
+# in one run, then fails (exit 3) if the working tree regresses any benchmark:
+#   Callgrind instructions (ir): a rise over BOTH +2 % AND +16 instructions. A rise under either limit passes and is
+#     printed as a notice: on a case of about 100 instructions 2 % is 2 instructions, below binary-layout noise (glibc's
+#     memcmp takes another path when a key literal moves across a page boundary). gungraun's own limits are percent
+#     or absolute, not both, so the gate applies this rule itself to the numbers it reads from gungraun's output.
+#   DHAT total bytes and total blocks: a rise over +2 % (allocations are deterministic). gungraun enforces these
+#     (--dhat-limits) and the gate checks them again, so every regression line reads `old -> new (+change, +percent)`.
+# A value the gate has to compare but cannot read fails closed (exit 1).
 # Crates are the gungraun packages of each tree (crates/*/benches/gungraun.rs), compared by package
 # name; a package renamed in place (same crate directory) is compared under its new name. A crate whose
 # bench is new in the working tree records a baseline, is reported as "new, not compared" and can never
@@ -27,7 +33,12 @@
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
 set -euo pipefail
 
-limits=(--callgrind-limits='ir=2%' --dhat-limits='totalbytes=2%,totalblocks=2%')
+# The limits of the header comment. gungraun gets only the DHAT ones: given --callgrind-limits it would fail an
+# instruction rise on the percentage alone. check_limits applies all of them.
+ir_limit_pct=2
+ir_limit_abs=16
+dhat_limit_pct=2
+limits=(--dhat-limits="totalbytes=${dhat_limit_pct}%,totalblocks=${dhat_limit_pct}%")
 
 # gungraun-runner 0.20.1 terminal output (src/runner/format.rs): a benchmark starts with an unindented header
 # `<module path>[ <id>[:<args>]]`, here `gungraun::benches::<case> case:(<setup>)`. The args are display text,
@@ -270,6 +281,84 @@ check_compared() {
     }' "$3" "$4" "$5"
 }
 
+# check_limits <package> <base_benchmarks output> <log of the working-tree run>: applies the limits of the header
+# comment to each benchmark of the run that also ran at the base: Callgrind instructions, and the DHAT metrics the
+# base reported. Prints each regression and each smaller rise (a notice) as `old -> new (+change, +percent)`, also as
+# an annotation under GitHub Actions; a fall prints nothing. Returns 1 when a value it has to compare cannot be read
+# (fail closed; it still prints every regression it found), else 3 when anything regressed, else 0.
+check_limits() {
+  awk -v package="$1" -v ir_pct="$ir_limit_pct" -v ir_abs="$ir_limit_abs" -v dhat_pct="$dhat_limit_pct" \
+    -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
+    function annotate(level, message) {
+      if (ENVIRON["GITHUB_ACTIONS"] != "true") return
+      gsub(/%/, "%25", message)
+      print "::" level " title=bench-gate::" message
+    }
+    function change(old, new,   d) {
+      d = new - old
+      return old " -> " new " (+" d ", " (old > 0 ? sprintf("+%.2f %%", d * 100 / old) : "from 0") ")"
+    }
+    # A rise is reported; it is a regression when over says so.
+    function judge(metric, old, new, over,   message) {
+      if (new <= old) return
+      if (over) {
+        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over " rule[metric]
+        regressed = 1
+        print "bench-gate: " message
+        annotate("error", message)
+      } else {
+        message = package ": notice: " id ": " metric " " change(old, new) ", not a regression (the limit is over " rule[metric] ")"
+        print "bench-gate: " message
+        annotate("notice", message)
+      }
+    }
+    function unreadable(what, line) {
+      sub(/^[[:space:]]+/, "", line); gsub(/[[:space:]]+/, " ", line)
+      print "bench-gate: " package ": " id ": cannot read " what ", so its limits cannot be applied: " line
+      bad = 1
+    }
+    function finish(   n, i, m, d) {
+      if (id == "" || !(id in base)) { id = ""; return }
+      if (core == "") {
+        unreadable("a Callgrind Instructions line", "(none)")
+      } else {
+        sides(core)
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          d = side_new - side_old
+          judge("Callgrind instructions", side_old + 0, side_new + 0, d * 100 > ir_pct * side_old && d > ir_abs)
+        } else {
+          unreadable("the Callgrind Instructions line", core)
+        }
+      }
+      n = split(dhat_needed[id], m, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(m[i] in dhat)) { unreadable("DHAT " m[i], "(none)"); continue }
+        sides(dhat[m[i]])
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          d = side_new - side_old
+          judge("DHAT " tolower(m[i]), side_old + 0, side_new + 0, d * 100 > dhat_pct * side_old)
+        } else {
+          unreadable("DHAT " m[i], dhat[m[i]])
+        }
+      }
+      id = ""
+    }
+    BEGIN {
+      rule["Callgrind instructions"] = "both +" ir_pct " % and +" ir_abs " instructions"
+      rule["DHAT total bytes"] = rule["DHAT total blocks"] = "+" dhat_pct " %"
+    }
+    FILENAME == ARGV[1] {
+      if ($0 != "") { split($0, f, "\t"); base[f[1]] = 1; dhat_needed[f[1]] = f[2] }
+      next
+    }
+    $0 ~ header_re { finish(); id = benchmark_id($0); tool = "CALLGRIND"; core = ""; split("", dhat); next }
+    /^Gungraun result:/ { finish(); next }
+    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
+    id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
+    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ { dhat[field_of($0)] = $0 }
+    END { finish(); exit bad ? 1 : (regressed ? 3 : 0) }' "$2" "$3"
+}
+
 # The [package] name in Cargo.toml $1, tolerating spacing and comments; prints nothing if there is none.
 package_name() {
   awk -F'"' '
@@ -451,7 +540,7 @@ for package in "${head_packages[@]}"; do
   echo "bench-gate: compare $package (working tree) against base"
   if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "${limits[@]}") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
-      status=3
+      status=3 # a DHAT limit; check_limits names it below
     else
       echo "bench-gate: $package failed for a reason other than a regression" >&2
       exit 1
@@ -463,6 +552,13 @@ for package in "${head_packages[@]}"; do
   if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
     incomplete=1
   fi
+  verdict=0
+  check_limits "$package" "$work/$package.base.tsv" "$log" || verdict=$?
+  case "$verdict" in
+    0) ;;
+    3) status=3 ;;
+    *) incomplete=1 ;;
+  esac
 done
 if ((status == 3)); then
   echo "bench-gate: REGRESSION against $base_rev" >&2
