@@ -1379,6 +1379,7 @@ fn spawn_child(test: &str, var: &str, value: &Path) -> std::process::Child {
             "--test-threads=1",
         ])
         .env(var, value)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap()
@@ -1402,12 +1403,14 @@ fn child_says(stdout: &mut impl std::io::BufRead, marker: &str) -> String {
 #[test]
 fn open_waits_for_a_lock_another_process_holds() {
     if let Some(catalogue) = std::env::var_os(CHILD_LOCK) {
-        // The child: hold an exclusive SQLite lock on the catalogue for half a second.
+        // The child: hold an exclusive SQLite lock on the catalogue until the parent closes this
+        // process's stdin (or exits).
         let conn = rusqlite::Connection::open(catalogue).unwrap();
         conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 1;")
             .unwrap();
         println!("child-lock: held");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut until_closed = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut until_closed).unwrap();
         return;
     }
     // Review minor 4: the inspection connection waits (rows::BUSY) like every other connection.
@@ -1419,6 +1422,7 @@ fn open_waits_for_a_lock_another_process_holds() {
         &paths.catalogue,
     );
     let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let release = child.stdin.take().unwrap();
     assert_eq!(child_says(&mut stdout, "child-lock: "), "held");
     let impatient = raw(&paths);
     impatient.busy_timeout(std::time::Duration::ZERO).unwrap(); // rusqlite's own default is 5 s
@@ -1428,7 +1432,17 @@ fn open_waits_for_a_lock_another_process_holds() {
         matches!(&probe, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
         "positive control: the lock is held, so a connection that does not wait fails: {probe:?}"
     );
+    // The child lets go only when told: 300 ms after this thread starts opening, so the lock is
+    // still held when `open` first tries it, however late this thread runs.
+    let (opening, told) = crossbeam_channel::bounded::<()>(1);
+    let releaser = std::thread::spawn(move || {
+        told.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(release);
+    });
+    opening.send(()).unwrap();
     let opened = StoreHandle::open(&paths);
+    releaser.join().unwrap();
     std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
     assert!(child.wait().unwrap().success());
     let store = opened.unwrap();
