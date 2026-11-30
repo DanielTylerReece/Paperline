@@ -113,17 +113,18 @@ macro_rules! cases {
                         argb: None, move_id: None,
                     }),
                 }),
-                run: |view: pl_format::rm::blocks::BlockView| pl_format::rm::blocks::encode_block(&view, 0x05, 2, 2),
+                run: |view: &pl_format::rm::blocks::BlockView| pl_format::rm::blocks::encode_block(view, 0x05, 2, 2),
             }
             rm_author_index => pl_format::rm::file::RmFile::author_index {
+                // Setup parses a one-author file and builds the UUID; only the lookup is measured.
                 setup: {
                     let author = uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000a);
                     let table = pl_format::rm::blocks::BlockView::AuthorIds(pl_format::rm::blocks::AuthorIds { authors: vec![(1, author)] });
                     let mut v = pl_format::rm::file::HEADER.to_vec();
                     v.extend_from_slice(&pl_format::rm::blocks::encode_block(&table, 0x09, 1, 1).unwrap_or_default());
-                    v
+                    (pl_format::rm::file::RmFile::parse(&v), author)
                 },
-                run: |bytes: Vec<u8>| pl_format::rm::file::RmFile::parse(&bytes).map(|f| pl_format::rm::file::RmFile::author_index(&f, uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000a))),
+                run: |c: &(Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>, uuid::Uuid)| c.0.as_ref().ok().map(|f| pl_format::rm::file::RmFile::author_index(f, c.1)),
             }
             // --- end a3 ---
             // --- a4: scene ---
