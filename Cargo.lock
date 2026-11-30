@@ -2603,6 +2603,7 @@ dependencies = [
  "fail",
  "gungraun",
  "hex",
+ "libc",
  "memmap2",
  "pl-bench",
  "pl-format",
