@@ -217,6 +217,14 @@ macro_rules! cases {
             }
             // --- end a7 ---
             // --- a8: rmdoc ---
+            rmdoc_read => pl_format::rmdoc::read_rmdoc {
+                setup: pl_format::rmdoc::write_rmdoc(&(0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<_>>()).expect("writer"),
+                run: |bytes: Vec<u8>| pl_format::rmdoc::read_rmdoc(&bytes).map(|e| e.len()),
+            }
+            rmdoc_write => pl_format::rmdoc::write_rmdoc {
+                setup: (0..20u8).map(|i| (format!("doc/{i:02}.rm"), vec![i; 16 << 10])).collect::<Vec<(String, Vec<u8>)>>(),
+                run: |entries: Vec<(String, Vec<u8>)>| pl_format::rmdoc::write_rmdoc(&entries).map(|z| z.len()),
+            }
             // --- end a8 ---
             // --- a9: fixtures ---
             // --- end a9 ---
