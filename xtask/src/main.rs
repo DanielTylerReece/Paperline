@@ -201,6 +201,23 @@ mod tests {
     }
 
     #[test]
+    fn bench_cases_prints_cases_that_borrow_their_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = cases_rs(
+            "r => pl_x::r { setup: vec![1u8], run: |v: &Vec<u8>| pl_x::r(v) } \
+             m => pl_x::m { setup: vec![1u8], run: |v: &mut Vec<u8>| pl_x::m(v) }",
+        );
+        assert_eq!(
+            bench_cases(dir.path(), "cases.rs", Some(&source)),
+            (
+                0,
+                "gungraun::benches::r case\ngungraun::benches::m case\n".to_owned(),
+                String::new()
+            )
+        );
+    }
+
+    #[test]
     fn bench_cases_prints_nothing_for_an_empty_case_list() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
