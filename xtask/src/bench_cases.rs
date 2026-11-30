@@ -11,7 +11,9 @@
 //! `as`, a `#[global_allocator]` static and `fn main` (anything else could shadow the crate or
 //! the macros the cases name).
 //!
-//! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `Ty` is any type, so a
+//! A case `id => path { setup: .., run: |arg: Ty| body }`, optionally followed by
+//! `worker: "<glob>"` (a string literal: `pl_bench::benches!` also collects that function on
+//! another thread), declares `path`. `Ty` is any type, so a
 //! case that borrows its input (`&T`, `&mut T` in `pl_bench::benches!`) reads like one that owns
 //! it. `body` may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a
 //! path in it cannot be bent to a local item. Its calls are the paths in `body` that are called
@@ -276,6 +278,14 @@ fn run_body(input: ParseStream) -> syn::Result<TokenStream> {
     input.parse::<Token![|]>()?;
     let body: syn::Expr = input.parse()?;
     input.parse::<Option<Token![,]>>()?;
+    // `worker: "<glob>"` (pl_bench::benches!: also collect a function that runs on another
+    // thread): a string literal, nothing a call could hide in.
+    if !input.is_empty() && input.peek(Ident) {
+        keyword(input, "worker")?;
+        input.parse::<Token![:]>()?;
+        input.parse::<syn::LitStr>()?;
+        input.parse::<Option<Token![,]>>()?;
+    }
     if !input.is_empty() {
         return Err(input.error("unexpected tokens after the run body"));
     }
@@ -456,6 +466,31 @@ mod tests {
             found[4].calls,
             vec![segs("pl_bench::block_on"), segs("pl_x::a")]
         );
+    }
+
+    #[test]
+    fn reads_a_worker_glob_after_the_run_body() {
+        let found = cases(&wrap(
+            "w => pl_x::w { setup: pl_x::S, run: |s: &pl_x::S| pl_x::w(s), worker: \"*::pl_x::job*\" }\n\
+             t => pl_x::t { setup: (), run: |u: ()| pl_x::t(), worker: \"*::job*\", }",
+        ))
+        .unwrap();
+        let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["w", "t"]);
+        assert_eq!(found[0].calls, vec![segs("pl_x::w")], "the glob is no call");
+        assert_eq!(found[1].calls, vec![segs("pl_x::t")]);
+    }
+
+    #[test]
+    fn refuses_a_worker_that_is_not_a_string_literal_and_any_other_key() {
+        for case in [
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: pl_x::glob() }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: 7 }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), teardown: \"x\" }",
+            "w => pl_x::w { setup: (), run: |u: ()| pl_x::w(), worker: \"*a*\", worker: \"*b*\" }",
+        ] {
+            assert!(cases(&wrap(case)).is_err(), "{case}");
+        }
     }
 
     #[test]
