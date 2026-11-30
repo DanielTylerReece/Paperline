@@ -37,6 +37,14 @@ macro_rules! cases {
             // --- a6: json ---
             // --- end a6 ---
             // --- a7: template ---
+            template_parse => pl_format::template::Template::parse {
+                setup: br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#.to_vec(),
+                run: |bytes: Vec<u8>| pl_format::template::Template::parse(&bytes).is_ok(),
+            }
+            template_evaluate => pl_format::template::Template::evaluate {
+                setup: pl_format::template::Template::parse(br#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#),
+                run: |t: Result<pl_format::template::Template, pl_format::ids::FormatError>| t.and_then(|t| pl_format::template::Template::evaluate(&t, &pl_format::template::TemplateEnv { template_width: 1404.0, template_height: 1872.0, parent_width: 1404.0 }).map(|p| p.len())),
+            }
             // --- end a7 ---
             // --- a8: rmdoc ---
             // --- end a8 ---
