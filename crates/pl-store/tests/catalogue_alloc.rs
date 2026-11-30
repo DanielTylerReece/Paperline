@@ -137,7 +137,7 @@ fn sampled(f: impl FnOnce()) -> Sample {
             (all_bytes2 - all_bytes) - (my_bytes2 - my_bytes),
         ),
         slots,
-        recent: std::array::from_fn(|s| slot_recent_sizes(s)),
+        recent: std::array::from_fn(slot_recent_sizes),
         mine: this_thread_slot(),
     }
 }
