@@ -56,6 +56,33 @@ reason = "drives a future inside a benchmark case; it runs inside every async ca
 # --- pl-store ---
 
 # --- pl-secrets ---
+[[exempt]]
+path = "pl_secrets::store::open_default"
+reason = "connects to the user's real session bus and keyring, which no benchmark may touch (keyring isolation, Task A13); its work is a few D-Bus round trips that the private-bus tests in service.rs exercise"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 1
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Service); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 2
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Collection); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 3
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Item); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 4
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Prompt); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
 
 # --- pl-sync ---
 
