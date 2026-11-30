@@ -27,7 +27,8 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
-/// The directory name of one account: `hex(sha256(origin + "\n" + account id))[..32]`.
+/// The directory name of one account: `hex(sha256(origin + "\n" + account id))[..32]`. Built only
+/// by `AccountKey::derive` (the field is public by contract C2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AccountKey(pub String);
 
@@ -87,8 +88,18 @@ impl Paths {
         }
     }
 
-    /// The locations of one account; creates nothing.
+    /// The locations of one account; creates nothing. Keys come only from `AccountKey::derive`
+    /// (32 lowercase hex characters); never build one from stored or server text, since any
+    /// other string (`..`, an absolute path) would lead outside `data` and `cache`.
     pub fn account_dir(&self, account: &AccountKey) -> AccountPaths {
+        debug_assert!(
+            account.0.len() == 32
+                && account
+                    .0
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "an AccountKey must come from AccountKey::derive"
+        );
         let data_dir = self.data.join(&account.0);
         let cache = self.cache.join(&account.0);
         AccountPaths {
@@ -281,5 +292,21 @@ mod tests {
             paths.settings_file(),
             Path::new("/r/config/paperline/settings.toml")
         );
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "the guard is a debug_assert")]
+    #[should_panic(expected = "AccountKey::derive")]
+    fn account_dir_refuses_a_key_that_could_leave_the_data_dir() {
+        let paths = Paths::for_tests(Path::new("/r"));
+        let _ = paths.account_dir(&AccountKey("../../escape".to_owned()));
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "the guard is a debug_assert")]
+    #[should_panic(expected = "AccountKey::derive")]
+    fn account_dir_refuses_an_uppercase_key() {
+        let paths = Paths::for_tests(Path::new("/r"));
+        let _ = paths.account_dir(&AccountKey("BD0AF14D90FE22C38BB756B5DAAC25FF".to_owned()));
     }
 }

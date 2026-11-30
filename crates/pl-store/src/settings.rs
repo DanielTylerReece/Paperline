@@ -10,9 +10,9 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -153,24 +153,46 @@ fn parent_mut<'d>(
     parent_mut(child.as_table_like_mut()?, child_inline, rest)
 }
 
-/// The bytes of `path`, or `None` when it does not exist. Anything but a regular file is refused
-/// before it is opened (a FIFO would block), and at most `MAX_SETTINGS_BYTES + 1` bytes are read,
-/// so a file that grows after the size check still cannot make the read allocate without bound.
+/// The bytes of `path`, or `None` when it does not exist. Anything but a regular file of at most
+/// `MAX_SETTINGS_BYTES` is refused twice: by a stat before opening (so a device is normally never
+/// opened at all), and again on the opened descriptor, because the path can be swapped between
+/// the two. The open uses `O_NONBLOCK | O_NOCTTY`, so a FIFO or terminal swapped in is refused
+/// instead of blocking or becoming the controlling terminal. At most `MAX_SETTINGS_BYTES + 1`
+/// bytes are read, so a file that grows after the checks cannot make the read allocate without
+/// bound.
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     match fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(StoreError::Corrupt("settings path is not a regular file"));
-        }
-        Ok(meta) if meta.len() > MAX_SETTINGS_BYTES => return Err(StoreError::Corrupt(TOO_LARGE)),
-        Ok(_) => {}
+        Ok(meta) => check_regular(&meta)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let file = match File::open(path) {
+    read_opened(path)
+}
+
+/// Refuses anything but a regular file of at most `MAX_SETTINGS_BYTES`.
+fn check_regular(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if !meta.is_file() {
+        return Err(StoreError::Corrupt("settings path is not a regular file"));
+    }
+    if meta.len() > MAX_SETTINGS_BYTES {
+        return Err(StoreError::Corrupt(TOO_LARGE));
+    }
+    Ok(())
+}
+
+/// Opens `path` without blocking, checks the opened descriptor and reads it (`None` when it does
+/// not exist).
+fn read_opened(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    check_regular(&file.metadata()?)?;
     let mut bytes = Vec::new();
     file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
@@ -181,20 +203,43 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
 
 /// Keeps the file at `path` under the first free name `<name>.unreadable`, `<name>.unreadable.1`,
 /// … before `save` renames a new file over it. A hard link: nothing is copied, an earlier copy is
-/// never replaced, and `path` keeps pointing at the old file until the rename.
+/// never replaced, and `path` keeps pointing at the old file until the rename. Idempotent: when
+/// one of the names already is that file (same device and inode, e.g. a save whose install failed
+/// is retried), no further name is added.
 fn keep_unreadable(path: &Path, dir: &Path, name: &OsStr) -> Result<(), StoreError> {
-    for n in 0..MAX_UNREADABLE_COPIES {
-        let mut copy = name.to_owned();
-        copy.push(".unreadable");
-        if n > 0 {
-            copy.push(format!(".{n}"));
-        }
-        match fs::hard_link(path, dir.join(copy)) {
+    let original = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let is_original = |copy: &Path| {
+        fs::symlink_metadata(copy)
+            .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+    };
+    let copies: Vec<_> = (0..MAX_UNREADABLE_COPIES)
+        .map(|n| {
+            let mut copy = name.to_owned();
+            copy.push(".unreadable");
+            if n > 0 {
+                copy.push(format!(".{n}"));
+            }
+            dir.join(copy)
+        })
+        .collect();
+    if copies.iter().any(|copy| is_original(copy)) {
+        return Ok(());
+    }
+    for (n, copy) in copies.iter().enumerate() {
+        match fs::hard_link(path, copy) {
             Ok(()) => {
                 tracing::warn!(
                     copy = n,
                     "settings: kept the unreadable settings file under a new name"
                 );
+                return Ok(());
+            }
+            // Another save may have kept the same file under this name meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_original(copy) => {
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -260,8 +305,13 @@ impl Settings {
 
     /// Writes `path` atomically with mode 0600: a temp file in the same directory, fsync, rename,
     /// fsync of the directory (created 0700 if missing). A file at `path` that `load` cannot read
-    /// is kept under a new name first.
+    /// is kept under a new name first. A document that would serialise to more than 1 MiB (which
+    /// `load` would refuse) is `StoreError::Corrupt`, and then nothing on disk is touched.
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
+        let text = self.doc.to_string();
+        if text.len() as u64 > MAX_SETTINGS_BYTES {
+            return Err(StoreError::Corrupt("settings would be larger than 1 MiB"));
+        }
         let dir = path
             .parent()
             .ok_or(StoreError::Corrupt("settings path has no parent"))?;
@@ -276,7 +326,7 @@ impl Settings {
         let mut tmp_name = name.to_owned();
         tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp = dir.join(tmp_name);
-        let result = install(&self.doc.to_string(), &tmp, path, dir);
+        let result = install(&text, &tmp, path, dir);
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -775,6 +825,137 @@ mod tests {
                 "settings.toml.unreadable.1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_document_over_1_mib_is_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, HAND_EDITED).unwrap();
+        let mut s = Settings::load(&path).unwrap();
+        s.set_str("ui.note", &"x".repeat(1 << 20));
+        assert!(matches!(s.save(&path), Err(StoreError::Corrupt(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), HAND_EDITED);
+        assert_eq!(
+            names(path.parent().unwrap()),
+            vec!["settings.toml".to_owned()],
+            "no temp file, no copy"
+        );
+        let fresh = dir.path().join("new").join("settings.toml");
+        assert!(matches!(s.save(&fresh), Err(StoreError::Corrupt(_))));
+        assert!(
+            !fresh.parent().unwrap().exists(),
+            "refused before the directory is created"
+        );
+    }
+
+    /// `mkfifo path`; false (and the caller skips) only when `mkfifo` is not installed.
+    fn mkfifo(path: &Path) -> bool {
+        match std::process::Command::new("mkfifo").arg(path).status() {
+            Ok(status) => {
+                assert!(status.success(), "mkfifo failed: {status}");
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping: mkfifo is not installed");
+                false
+            }
+            Err(e) => panic!("mkfifo: {e}"),
+        }
+    }
+
+    /// Runs `f` on its own thread and fails the test if it has not returned within 10 s.
+    fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("blocked on the FIFO")
+    }
+
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if !mkfifo(&path) {
+            return;
+        }
+        let p = path.clone();
+        assert!(matches!(
+            within_10s(move || Settings::load(&p)),
+            Err(StoreError::Corrupt(_))
+        ));
+        let p = path.clone();
+        assert!(
+            matches!(
+                within_10s(move || read_opened(&p)),
+                Err(StoreError::Corrupt(_))
+            ),
+            "a path swapped to a FIFO after the stat is refused by the opened descriptor"
+        );
+    }
+
+    #[test]
+    fn keeping_an_unreadable_file_twice_adds_no_second_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        let parent = path.parent().unwrap();
+        let name = path.file_name().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        fs::write(&path, "[ui\n").unwrap();
+        keep_unreadable(&path, parent, name).unwrap();
+        keep_unreadable(&path, parent, name).unwrap();
+        assert_eq!(
+            names(parent),
+            vec![
+                "settings.toml".to_owned(),
+                "settings.toml.unreadable".to_owned()
+            ],
+            "a retried save (first install failed) keeps one copy"
+        );
+        fs::remove_file(parent.join("settings.toml.unreadable")).unwrap();
+        fs::hard_link(&path, parent.join("settings.toml.unreadable.5")).unwrap();
+        keep_unreadable(&path, parent, name).unwrap();
+        assert_eq!(
+            names(parent),
+            vec![
+                "settings.toml".to_owned(),
+                "settings.toml.unreadable.5".to_owned()
+            ],
+            "a copy under any of the names counts"
+        );
+    }
+
+    #[test]
+    fn the_hundredth_kept_copy_is_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        fs::write(&path, "[ui\n").unwrap();
+        let copy = |n: u32| {
+            parent.join(if n == 0 {
+                "settings.toml.unreadable".to_owned()
+            } else {
+                format!("settings.toml.unreadable.{n}")
+            })
+        };
+        for n in 0..100 {
+            fs::write(copy(n), format!("copy {n}")).unwrap();
+        }
+        let before = names(parent);
+        assert_eq!(before.len(), 101);
+        let mut s = Settings::default();
+        s.set_str("ui.theme", "dark");
+        assert!(matches!(s.save(&path), Err(StoreError::Corrupt(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ui\n");
+        for n in 0..100 {
+            assert_eq!(fs::read_to_string(copy(n)).unwrap(), format!("copy {n}"));
+        }
+        assert_eq!(names(parent), before, "no new name and no temp file");
     }
 
     #[test]

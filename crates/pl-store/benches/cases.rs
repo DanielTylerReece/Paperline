@@ -41,6 +41,10 @@ macro_rules! cases {
                 setup: { let dir = tempfile::tempdir().unwrap(); let mut st = pl_store::settings::Settings::default(); st.set_str("server.url", "https://cloud.example.test"); st.set_i64("sync.interval_min", 15); st.set_str("ui.theme", "dark"); st.set_str("library.view.files.sort", "modified"); st.set_shortcut("find", Some("Ctrl+F")); let path = dir.path().join("settings.toml"); (dir, st, path) },
                 run: |s: (tempfile::TempDir, pl_store::settings::Settings, std::path::PathBuf)| { let ok = pl_store::settings::Settings::save(&s.1, &s.2).is_ok(); (s, ok) },
             }
+            settings_save_over_existing => pl_store::settings::Settings::save {
+                setup: { let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.toml"); std::fs::write(&path, "[server]\nkind = \"rmfakecloud\"\nurl = \"https://cloud.example.test\"\n\n[sync]\ninterval_min = 15\nat_startup = true\n\n[ui]\ntheme = \"dark\"   # dark\nreopen_windows = true\n\n[library]\nlayout = \"grid\"\ngrid_zoom = 100\n\n[library.view.files]\nsort = \"modified\"\ndescending = true\n\n[shortcuts]\nfind = \"Ctrl+F\"\n").unwrap(); let mut st = pl_store::settings::Settings::load(&path).unwrap(); st.set_str("ui.theme", "light"); (dir, st, path) },
+                run: |s: (tempfile::TempDir, pl_store::settings::Settings, std::path::PathBuf)| { let ok = pl_store::settings::Settings::save(&s.1, &s.2).is_ok(); (s, ok) },
+            }
             settings_get_str => pl_store::settings::Settings::get_str {
                 setup: { let mut st = pl_store::settings::Settings::default(); st.set_str("ui.theme", "dark"); st.set_str("library.view.files.sort", "modified"); st },
                 run: |st: pl_store::settings::Settings| { let v = pl_store::settings::Settings::get_str(&st, "library.view.files.sort"); (st, v) },
