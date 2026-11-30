@@ -14,9 +14,10 @@
 //! A case `id => path { setup: .., run: |arg: Ty| body }` declares `path`. `Ty` is any type, so a
 //! case that borrows its input (`&T`, `&mut T` in `pl_bench::benches!`) reads like one that owns
 //! it. `body` may not define items (`mod`, `fn`, `use`, `impl`, `extern`, `macro_rules`), so a
-//! path in it cannot be bent to a local item. Its calls are the paths in `body` that are called right where they are written
-//! (`p(..)`), read from identifier and punctuation tokens only: string literals, macro invocations
-//! (`stringify!(..)`, `format!(..)`) and paths that are only named do not count.
+//! path in it cannot be bent to a local item. Its calls are the paths in `body` that are called
+//! right where they are written (`p(..)`), read from identifier and punctuation tokens only: string
+//! literals, macro invocations (`stringify!(..)`, `format!(..)`) and paths that are only named do
+//! not count.
 //!
 //! Residuals a token check cannot catch: a call that never runs, in a branch never taken
 //! (`if false { pl_x::f() }`) or in a closure never called (`let _ = || pl_x::f();`). Nested
