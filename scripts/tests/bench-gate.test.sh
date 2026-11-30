@@ -270,7 +270,8 @@ expect 1 "an unreadable DHAT value fails closed" "cannot read DHAT Total bytes" 
 { printf 'gungraun::benches::alpha case:(())\n  ======= DHAT =====\n  Total bytes:    64|64    (No change)\n  Total blocks:    1|1    (No change)\n'; bench beta '200|200' -; summary; } >no-core.log
 expect 1 "a base benchmark without a Callgrind Instructions line fails closed" "gungraun::benches::alpha case: cannot read a Callgrind Instructions line" limits_gate no-core.log
 { bench alpha 'abc|100'; bench beta '260|200' -; summary; } >bad-and-up.log
-expect 1 "an unreadable value fails closed even when another benchmark regressed" "REGRESSION gungraun::benches::beta case" limits_gate bad-and-up.log
+expect 4 "an unreadable value with a regression in the same run is 4 (both)" "REGRESSION gungraun::benches::beta case" limits_gate bad-and-up.log
+expect 4 "and names the unreadable value" "gungraun::benches::alpha case: cannot read the Callgrind Instructions line" limits_gate bad-and-up.log
 
 limits_on_github() { local GITHUB_ACTIONS=true; export GITHUB_ACTIONS; limits_gate "$@"; }
 ir '343|333'
@@ -283,8 +284,8 @@ expect 3 "a regression is an error annotation on GitHub Actions" "::error title=
 expect 3 "and neither outside it" "" limits_gate ir.log
 lacks "no annotation outside GitHub Actions" "title=bench-gate::"
 
-# One compared run as the main loop judges it: 1 (INCOMPLETE) when any check could not compare or read a value, even
-# if a limit was also exceeded; else 3 (REGRESSION) when a limit was exceeded; else 0.
+# One compared run as the main loop judges it: 0; 3 when a limit was exceeded (REGRESSION); 1 when a check could not
+# compare or read a value (INCOMPLETE); 4 when both, so the loop reports a REGRESSION and an INCOMPLETE comparison.
 run_judged() { judge_run pl-format d2f3ceb base.ids base-dhat.tsv none.tsv "$1"; } # <log>
 expect 0 "a run within the limits is judged 0" "2 of 2 benchmarks at d2f3ceb compared" run_judged same.log
 ir '583|566'
@@ -293,7 +294,11 @@ expect 3 "a run over the limits is judged 3 (REGRESSION)" "REGRESSION gungraun::
 expect 1 "a value only check_limits cannot read makes the run 1 (INCOMPLETE)" "gungraun::benches::alpha case: cannot read DHAT Total bytes" run_judged old-dhat-bad.log
 lacks "although check_compared compared it" "not compared"
 { bench alpha '100|100' '103|x'; bench beta '260|200' -; summary; } >bad-and-regressed.log
-expect 1 "an unreadable value outranks a regression in the same run (INCOMPLETE)" "REGRESSION gungraun::benches::beta case" run_judged bad-and-regressed.log
+expect 4 "an unreadable value and a regression in the same run are 4 (REGRESSION and INCOMPLETE)" "REGRESSION gungraun::benches::beta case" run_judged bad-and-regressed.log
+expect 4 "and the unreadable value is named too" "gungraun::benches::alpha case: cannot read DHAT Total bytes" run_judged bad-and-regressed.log
+{ bench alpha '583|566'; bench beta '200|200'; printf '\nGungraun result: Regressed. 1 without regressions; 1 regressed; 0 filtered; 3 benchmarks finished in 0.9s\n'; } >short-and-regressed.log
+expect 4 "a run that is short in another check and over a limit is 4" "gungraun finished 3 benchmarks, but 2 were printed" run_judged short-and-regressed.log
+expect 4 "and its regression is named" "REGRESSION gungraun::benches::alpha case" run_judged short-and-regressed.log
 expect 1 "a run that does not match its cases.rs is 1" "gungraun finished 3 benchmarks, but 2 were printed" run_judged count.log
 
 # A crate new in the working tree: no base ids, so every benchmark is new and nothing is compared.

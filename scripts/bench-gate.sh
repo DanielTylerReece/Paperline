@@ -304,8 +304,8 @@ check_compared() {
 # base reported. Prints each regression as `old -> new (+change, +percent)` with the rule it broke, and each
 # instruction rise over the percentage that the +16-instruction floor waived as a notice; both are also annotations
 # under GitHub Actions. A rise within the percentage, or a fall, prints nothing (GitHub shows at most 10 annotations
-# of a kind per step, so only meaningful ones are made). Returns 1 when a value it has to compare cannot be read (fail
-# closed; it still prints every regression it found), else 3 when anything regressed, else 0.
+# of a kind per step, so only meaningful ones are made). Returns 4 when a value it has to compare cannot be read (fail
+# closed) and something also regressed, 1 when only a value cannot be read, 3 when only something regressed, else 0.
 check_limits() {
   awk -v package="$1" -v ir_pct="$ir_limit_pct" -v ir_abs="$ir_limit_abs" -v dhat_pct="$dhat_limit_pct" \
     -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
@@ -368,20 +368,29 @@ check_limits() {
       if ($0 != "") { split($0, f, "\t"); base[f[1]] = 1; dhat_needed[f[1]] = f[2] }
       next
     }'"$scan_awk"'
-    END { finish(); exit bad ? 1 : (regressed ? 3 : 0) }' "$2" "$3"
+    END { finish(); exit bad ? (regressed ? 4 : 1) : (regressed ? 3 : 0) }' "$2" "$3"
 }
 
 # judge_run <package> <base sha> <declared ids> <base_benchmarks output> <read_removed output> <log>: checks one
 # working-tree run that was compared against the base: check_run, check_compared and check_limits, each printing its
-# findings. Returns 1 when the comparison fell short (any check found something it could not compare or read, even
-# if a limit was also exceeded), else 3 when a limit was exceeded, else 0.
+# findings. Returns 4 when the comparison fell short (any check found something it could not compare or read) and a
+# limit was also exceeded, 1 when it only fell short, 3 when a limit was only exceeded, else 0. The caller reports
+# both an INCOMPLETE comparison and a REGRESSION for 4.
 judge_run() {
-  local short=0 verdict=0
+  local short=0 regressed=0 verdict=0
   check_run "$1 (working tree)" "$3" "$6" || short=1
   check_compared "$1" "$2" "$4" "$5" "$6" || short=1
   check_limits "$1" "$4" "$6" || verdict=$?
-  if ((short || (verdict != 0 && verdict != 3))); then return 1; fi
-  return "$verdict"
+  case "$verdict" in
+    0) ;;
+    3) regressed=1 ;;
+    4) short=1 regressed=1 ;;
+    *) short=1 ;;
+  esac
+  if ((short && regressed)); then return 4; fi
+  if ((short)); then return 1; fi
+  if ((regressed)); then return 3; fi
+  return 0
 }
 
 # The [package] name in Cargo.toml $1, tolerating spacing and comments; prints nothing if there is none.
@@ -576,6 +585,7 @@ for package in "${head_packages[@]}"; do
   case "$verdict" in
     0) ;;
     3) status=3 ;;
+    4) status=3 incomplete=1 ;; # both summary lines print; the exit is 1
     *) incomplete=1 ;;
   esac
 done
