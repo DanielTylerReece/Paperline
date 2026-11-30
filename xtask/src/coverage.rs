@@ -386,6 +386,33 @@ mod tests {
     }
 
     #[test]
+    fn a_case_that_borrows_its_input_covers_its_function() {
+        for case_b in [
+            "b => pl_x::T::b { setup: pl_x::T, run: |t: &pl_x::T| pl_x::T::b(t) }",
+            "b => pl_x::T::b { setup: pl_x::T, run: |t: &mut pl_x::T| pl_x::T::b(t) }",
+        ] {
+            let report = check_src(AB, &format!("{CASE_A}\n{case_b}"), &[]);
+            assert!(report.is_clean(), "{case_b}\n{report}");
+            assert_eq!(report.public, 2);
+        }
+        let report = check_src(
+            AB,
+            &format!(
+                "{CASE_A}\nb => pl_x::T::b {{ setup: pl_x::T, run: |t: &pl_x::T| pl_x::a() }}"
+            ),
+            &[],
+        );
+        assert_eq!(report.missing, vec!["pl_x::T::b"]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("case b declares pl_x::T::b")),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn unbenched_function_is_missing() {
         let report = check_src(AB, CASE_A, &[]);
         assert_eq!(report.missing, vec!["pl_x::T::b"]);
