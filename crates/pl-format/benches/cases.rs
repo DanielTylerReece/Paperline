@@ -81,7 +81,7 @@ macro_rules! cases {
             }
             index_schema => pl_format::index::Index::schema {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
-                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::schema(i) == pl_format::index::Schema::V4),
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::schema(i)),
             }
             index_lines => pl_format::index::Index::lines {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },

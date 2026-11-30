@@ -214,7 +214,8 @@ expect 0 "and not elsewhere" "" gate gamma.tsv same.log
 lacks "no annotation outside GitHub Actions" "::notice"
 
 # --- regression limits ----------------------------------------------------------------------------------------------
-# Callgrind instructions regress only over BOTH +2 % and +16 instructions; DHAT total bytes and blocks over +2 %.
+# Callgrind instructions regress only over BOTH +2 % and +16 instructions, and a rise over +2 % that the floor waived is
+# a notice; DHAT total bytes and blocks regress over +2 %. A rise within +2 % prints nothing.
 # base-dhat.tsv: alpha reported both DHAT metrics at the base, beta none.
 # shellcheck disable=SC2154 # limits is set by the sourced bench-gate.sh
 expect 0 "gungraun gets only the DHAT limits; the gate applies the instruction rule" "" \
@@ -223,20 +224,26 @@ limits_gate() { check_limits pl-format base-dhat.tsv "$1"; } # <log>
 ir() { { bench alpha "$1"; bench beta '200|200' -; summary; } >ir.log; } # <alpha Instructions new|old>
 
 ir '343|333'
-expect 0 "+3 % and +10 instructions passes" "bench-gate: pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 333 -> 343 (+10, +3.00 %), not a regression (the limit is over both +2 % and +16 instructions)" limits_gate ir.log
+expect 0 "+3 % and +10 instructions passes with a notice" "bench-gate: pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 333 -> 343 (+10, +3.00 %), over +2 % but not over +16 instructions, so not a regression" limits_gate ir.log
 lacks "and is not called a regression" "REGRESSION"
 ir '583|566'
 expect 3 "+3 % and +17 instructions fails" "bench-gate: pl-format: REGRESSION gungraun::benches::alpha case: Callgrind instructions 566 -> 583 (+17, +3.00 %), over both +2 % and +16 instructions" limits_gate ir.log
+ir '1100|1000'
+expect 3 "+10 % and +100 instructions fails (numbers compare as numbers)" "Callgrind instructions 1000 -> 1100 (+100, +10.00 %), over both +2 % and +16 instructions" limits_gate ir.log
 ir '505000|500000'
-expect 0 "+1 % and +5,000 instructions passes" "notice: gungraun::benches::alpha case: Callgrind instructions 500000 -> 505000 (+5000, +1.00 %), not a regression" limits_gate ir.log
+expect 0 "+1 % and +5,000 instructions passes" "" limits_gate ir.log
+lacks "silently" "alpha"
 ir '116|100'
-expect 0 "exactly +16 instructions is not over the absolute limit" "Callgrind instructions 100 -> 116 (+16, +16.00 %), not a regression" limits_gate ir.log
+expect 0 "exactly +16 instructions is not over the absolute limit" "Callgrind instructions 100 -> 116 (+16, +16.00 %), over +2 % but not over +16 instructions" limits_gate ir.log
 ir '867|850'
-expect 0 "exactly +2 % is not over the percentage limit" "Callgrind instructions 850 -> 867 (+17, +2.00 %), not a regression" limits_gate ir.log
+expect 0 "exactly +2 % is not over the percentage limit" "" limits_gate ir.log
+lacks "and passes silently" "alpha"
 ir '868|850'
 expect 3 "just over both limits fails" "Callgrind instructions 850 -> 868 (+18, +2.12 %), over both" limits_gate ir.log
 ir '17|0'
 expect 3 "a rise from 0 over +16 instructions fails" "Callgrind instructions 0 -> 17 (+17, from 0), over both" limits_gate ir.log
+ir '16|0'
+expect 0 "a rise from 0 of +16 instructions passes with a notice" "Callgrind instructions 0 -> 16 (+16, from 0), over +2 % but not over +16 instructions" limits_gate ir.log
 ir '90|100'
 expect 0 "a fall passes" "" limits_gate ir.log
 lacks "and prints nothing" "alpha"
@@ -248,7 +255,8 @@ lacks "and prints nothing" "gamma"
 expect 3 "a DHAT rise over +2 % still fails" "bench-gate: pl-format: REGRESSION gungraun::benches::alpha case: DHAT total bytes 100 -> 103 (+3, +3.00 %), over +2 %" limits_gate dhat-up.log
 expect 3 "and names each DHAT metric" "DHAT total blocks 100 -> 103 (+3, +3.00 %), over +2 %" limits_gate dhat-up.log
 { bench alpha '100|100' '102|100'; bench beta '200|200' -; summary; } >dhat-small.log
-expect 0 "a DHAT rise of exactly +2 % passes with a notice" "notice: gungraun::benches::alpha case: DHAT total bytes 100 -> 102 (+2, +2.00 %), not a regression (the limit is over +2 %)" limits_gate dhat-small.log
+expect 0 "a DHAT rise of exactly +2 % passes" "" limits_gate dhat-small.log
+lacks "silently" "alpha"
 { bench alpha '100|100' '103|N/A'; bench beta '200|200' '999|1'; summary; } >dhat-new.log
 expect 1 "a DHAT metric the base reported must be readable on both sides" "gungraun::benches::alpha case: cannot read DHAT Total bytes, so its limits cannot be applied: Total bytes: 103|N/A (No change)" limits_gate dhat-new.log
 lacks "and a DHAT metric the base did not report is not judged" "beta"
@@ -266,11 +274,27 @@ expect 1 "an unreadable value fails closed even when another benchmark regressed
 
 limits_on_github() { local GITHUB_ACTIONS=true; export GITHUB_ACTIONS; limits_gate "$@"; }
 ir '343|333'
-expect 0 "a rise under the limits is a notice annotation on GitHub Actions" "::notice title=bench-gate::pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 333 -> 343 (+10, +3.00 %25)" limits_on_github ir.log
+expect 0 "a rise the floor waived is a notice annotation on GitHub Actions" "::notice title=bench-gate::pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 333 -> 343 (+10, +3.00 %25)" limits_on_github ir.log
+ir '505000|500000'
+expect 0 "a rise within +2 % is no annotation" "" limits_on_github ir.log
+lacks "on GitHub Actions either" "title=bench-gate::"
 ir '583|566'
 expect 3 "a regression is an error annotation on GitHub Actions" "::error title=bench-gate::pl-format: REGRESSION gungraun::benches::alpha case: Callgrind instructions 566 -> 583 (+17, +3.00 %25)" limits_on_github ir.log
 expect 3 "and neither outside it" "" limits_gate ir.log
 lacks "no annotation outside GitHub Actions" "title=bench-gate::"
+
+# One compared run as the main loop judges it: 1 (INCOMPLETE) when any check could not compare or read a value, even
+# if a limit was also exceeded; else 3 (REGRESSION) when a limit was exceeded; else 0.
+run_judged() { judge_run pl-format d2f3ceb base.ids base-dhat.tsv none.tsv "$1"; } # <log>
+expect 0 "a run within the limits is judged 0" "2 of 2 benchmarks at d2f3ceb compared" run_judged same.log
+ir '583|566'
+expect 3 "a run over the limits is judged 3 (REGRESSION)" "REGRESSION gungraun::benches::alpha case" run_judged ir.log
+{ bench alpha '100|100' '103|x'; bench beta '200|200' -; summary; } >old-dhat-bad.log
+expect 1 "a value only check_limits cannot read makes the run 1 (INCOMPLETE)" "gungraun::benches::alpha case: cannot read DHAT Total bytes" run_judged old-dhat-bad.log
+lacks "although check_compared compared it" "not compared"
+{ bench alpha '100|100' '103|x'; bench beta '260|200' -; summary; } >bad-and-regressed.log
+expect 1 "an unreadable value outranks a regression in the same run (INCOMPLETE)" "REGRESSION gungraun::benches::beta case" run_judged bad-and-regressed.log
+expect 1 "a run that does not match its cases.rs is 1" "gungraun finished 3 benchmarks, but 2 were printed" run_judged count.log
 
 # A crate new in the working tree: no base ids, so every benchmark is new and nothing is compared.
 : >new.ids
