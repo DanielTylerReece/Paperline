@@ -35,7 +35,7 @@ macro_rules! cases {
                 setup: pl_format::crdt::CrdtId::ANCHOR_TOP,
                 run: |id: pl_format::crdt::CrdtId| pl_format::crdt::CrdtId::is_sentinel(&id),
             }
-            rm_parse => pl_format::rm::file::RmFile::parse {
+            rm_parse_page => pl_format::rm::file::RmFile::parse {
                 // 64 stroke blocks of 100 v2 points (the P3/P12 input shape), typed views included.
                 setup: {
                     let mut v = pl_format::rm::file::HEADER.to_vec();
@@ -69,7 +69,19 @@ macro_rules! cases {
                 run: |f: Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.map(|f| pl_format::rm::file::RmFile::blocks(&f).len()),
             }
             rm_is_newer => pl_format::rm::file::RmFile::is_newer_than_catalogue {
-                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x7e, i, i, i, i]); } pl_format::rm::file::RmFile::parse(&v) },
+                // 64 valid MigrationInfo blocks at the catalogued version: `any` checks every one.
+                setup: {
+                    let mut v = pl_format::rm::file::HEADER.to_vec();
+                    for i in 0..64u64 {
+                        let migration = pl_format::rm::blocks::BlockView::Migration(pl_format::rm::blocks::MigrationInfo {
+                            migration_id: pl_format::crdt::CrdtId { author: 1, counter: 1 + i },
+                            is_device: true,
+                            unknown: Some(false),
+                        });
+                        v.extend_from_slice(&pl_format::rm::blocks::encode_block(&migration, 0x00, 1, 1).unwrap_or_default());
+                    }
+                    pl_format::rm::file::RmFile::parse(&v)
+                },
                 run: |f: Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.map(|f| pl_format::rm::file::RmFile::is_newer_than_catalogue(&f)),
             }
             block_header => pl_format::rm::file::Block::header {

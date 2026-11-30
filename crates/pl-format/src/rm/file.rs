@@ -24,7 +24,8 @@ pub const MAX_RM_BYTES: usize = 1 << 31;
 /// group placement, tombstone) and per tree node, after a fixed preamble of four blocks
 /// (R3 §2.3), so the count follows what is drawn on one page; 2^20 is far beyond any page drawn
 /// by hand. The limit bounds the block table: a block header is only eight bytes, so without it
-/// a 2 GiB file of empty blocks would allocate 2^28 `Block`s.
+/// a 2 GiB file of empty blocks would allocate 2^28 `Block`s. With it the table is at most
+/// 2^20 × 264 bytes (each `Block` holds its typed view inline), about 264 MiB.
 pub(crate) const MAX_RM_BLOCKS: usize = 1 << 20;
 
 /// True if a file of `len` bytes exceeds [`MAX_RM_BYTES`].
@@ -200,14 +201,16 @@ impl RmFile {
     }
 
     /// The index of `author` in this file's author table (R3 §2.4), if registered with an index
-    /// that fits a `CrdtId` (1..=255).
+    /// that fits a `CrdtId` (1..=255). Index 0 is the implicit initial author, never a
+    /// registration, so an entry claiming it is ignored.
     pub fn author_index(&self, author: uuid::Uuid) -> Option<u8> {
         self.blocks.iter().find_map(|b| match b.view() {
             Some(BlockView::AuthorIds(table)) => table
                 .authors
                 .iter()
                 .find(|(_, uuid)| *uuid == author)
-                .and_then(|(index, _)| u8::try_from(*index).ok()),
+                .and_then(|(index, _)| u8::try_from(*index).ok())
+                .filter(|index| *index >= 1),
             _ => None,
         })
     }
@@ -218,7 +221,7 @@ mod tests {
     use super::*;
     use crate::ids::FormatError;
     use crate::rm::testutil::{
-        file, image_info_payload, line_payload, migration_payload, page_info_payload,
+        any_damage, file, image_info_payload, line_payload, migration_payload, page_info_payload,
         tree_node_payload,
     };
 
@@ -415,13 +418,23 @@ mod tests {
         assert!(RmFile::parse(&file(&[(1, 1, 0x00, &[])])).is_err());
     }
 
+    /// `size_of::<Block>()` when typed views landed (A3): the view is held inline (216 bytes)
+    /// beside the header, the payload handle and the clock. Boxing it was rejected (it still
+    /// costs the view's size per typed block, plus an allocation per stroke on the hot path).
+    const BLOCK_BYTES: usize = 264;
+
     #[test]
     fn the_block_table_stays_bounded_with_views_inline() {
-        // Each Block holds its typed view inline, so the block-count limit bounds the table at
-        // MAX_RM_BLOCKS × size_of::<Block>(), reached by a file of empty blocks (eight bytes
-        // each). Guard against a view growing until that table costs more than a quarter of the
-        // largest file the parser accepts.
+        // The block-count limit bounds the table at MAX_RM_BLOCKS × size_of::<Block>(), reached
+        // by a file of empty blocks (eight bytes each): 264 B × 2^20 = 264 MiB. A Block that
+        // grows past BLOCK_BYTES fails here, so the bound is revisited, not drifted past.
         let table = MAX_RM_BLOCKS * std::mem::size_of::<Block>();
+        assert!(
+            std::mem::size_of::<Block>() <= BLOCK_BYTES,
+            "Block grew to {} bytes",
+            std::mem::size_of::<Block>()
+        );
+        assert_eq!(MAX_RM_BLOCKS * BLOCK_BYTES, 264 << 20);
         println!(
             "size_of::<Block>() = {} bytes, size_of::<BlockView>() = {} bytes, block table at the limit = {} MiB; \
              per list entry: TextItem {} bytes, Point {} bytes",
@@ -430,10 +443,6 @@ mod tests {
             table >> 20,
             std::mem::size_of::<crate::rm::blocks::TextItem>(),
             std::mem::size_of::<crate::rm::blocks::Point>(),
-        );
-        assert!(
-            table <= MAX_RM_BYTES / 4,
-            "block table at the limit: {table} bytes"
         );
     }
 
@@ -484,27 +493,6 @@ mod tests {
         }
     }
 
-    /// One change to a well-framed file, applied after its 43-byte header.
-    #[derive(Debug, Clone)]
-    enum Damage {
-        /// XOR one byte with a non-zero mask.
-        Flip(proptest::sample::Index, u8),
-        /// Cut the file short (possibly at a block boundary).
-        Truncate(proptest::sample::Index),
-        /// Append bytes.
-        Extend(Vec<u8>),
-    }
-
-    fn any_damage() -> impl proptest::strategy::Strategy<Value = Damage> {
-        use proptest::prelude::*;
-        prop_oneof![
-            (any::<proptest::sample::Index>(), 1..=255u8)
-                .prop_map(|(at, mask)| Damage::Flip(at, mask)),
-            any::<proptest::sample::Index>().prop_map(Damage::Truncate),
-            proptest::collection::vec(any::<u8>(), 1..32).prop_map(Damage::Extend),
-        ]
-    }
-
     /// Damaged files never panic, and every one that still parses re-encodes to exactly its
     /// input. A deterministic runner counts the outcomes, so the test also proves that damaged
     /// bytes really do get past the framing into the block scan and the round-trip check.
@@ -528,17 +516,7 @@ mod tests {
                     .map(|(min, cur, kind, p)| (*min, *cur, *kind, p.as_slice()))
                     .collect();
                 let original = file(&framed);
-                let mut bytes = original.clone();
-                let body = bytes.len() - HEADER.len();
-                match damage {
-                    Damage::Flip(at, mask) if body > 0 => {
-                        let i = HEADER.len() + at.index(body);
-                        bytes[i] ^= mask;
-                    }
-                    Damage::Flip(..) => {}
-                    Damage::Truncate(at) => bytes.truncate(HEADER.len() + at.index(body + 1)),
-                    Damage::Extend(tail) => bytes.extend_from_slice(&tail),
-                }
+                let bytes = damage.apply(&original);
                 match RmFile::parse(&bytes) {
                     Ok(f) => {
                         proptest::prop_assert_eq!(f.encode(), bytes.clone());

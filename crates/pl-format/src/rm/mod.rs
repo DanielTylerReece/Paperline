@@ -26,6 +26,46 @@ pub(crate) mod testutil {
         CrdtId { author, counter }
     }
 
+    /// One change to a well-framed file, applied after its 43-byte header.
+    #[derive(Debug, Clone)]
+    pub(crate) enum Damage {
+        /// XOR one byte with a non-zero mask.
+        Flip(proptest::sample::Index, u8),
+        /// Cut the file short (possibly at a block boundary).
+        Truncate(proptest::sample::Index),
+        /// Append bytes.
+        Extend(Vec<u8>),
+    }
+
+    impl Damage {
+        /// `original` with this change applied.
+        pub(crate) fn apply(&self, original: &[u8]) -> Vec<u8> {
+            let mut bytes = original.to_vec();
+            let body = bytes.len() - HEADER.len();
+            match self {
+                Damage::Flip(at, mask) if body > 0 => {
+                    let i = HEADER.len() + at.index(body);
+                    bytes[i] ^= mask;
+                }
+                Damage::Flip(..) => {}
+                Damage::Truncate(at) => bytes.truncate(HEADER.len() + at.index(body + 1)),
+                Damage::Extend(tail) => bytes.extend_from_slice(tail),
+            }
+            bytes
+        }
+    }
+
+    /// Any [`Damage`].
+    pub(crate) fn any_damage() -> impl proptest::strategy::Strategy<Value = Damage> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (any::<proptest::sample::Index>(), 1..=255u8)
+                .prop_map(|(at, mask)| Damage::Flip(at, mask)),
+            any::<proptest::sample::Index>().prop_map(Damage::Truncate),
+            proptest::collection::vec(any::<u8>(), 1..32).prop_map(Damage::Extend),
+        ]
+    }
+
     /// A file made of the header and the given `(min, cur, kind, payload)` blocks.
     pub(crate) fn file(blocks: &[(u8, u8, u8, &[u8])]) -> Vec<u8> {
         let mut out = HEADER.to_vec();

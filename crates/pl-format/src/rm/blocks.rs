@@ -123,7 +123,7 @@ pub struct TreeNode {
     pub anchor_type: Option<Lww<u8>>,
     /// Anchor threshold (R3 §2.4).
     pub anchor_threshold: Option<Lww<f32>>,
-    /// The group's x origin, usually text `pos_x + 4`.
+    /// The group's x origin (R3 §2.4).
     pub anchor_origin_x: Option<Lww<f32>>,
 }
 
@@ -382,6 +382,106 @@ mod tests {
     }
 
     #[test]
+    fn author_index_zero_is_the_implicit_author_and_never_returned() {
+        // Index 0 is the implicit initial author (R3 §2.4); a table entry claiming it is not a
+        // registration, so `author_index` keeps to 1..=255 as documented.
+        let mut w = Writer::new();
+        w.varuint(2);
+        for (bytes, index) in [([7u8; 16], 0u16), ([8; 16], 255)] {
+            w.sub(0, |s| {
+                s.varuint(16);
+                s.raw(&bytes);
+                s.u16(index);
+            });
+        }
+        let f = view_of(&one(1, 1, 0x09, &w.into_bytes()));
+        assert_eq!(f.author_index(uuid::Uuid::from_bytes([7; 16])), None);
+        assert_eq!(f.author_index(uuid::Uuid::from_bytes([8; 16])), Some(255));
+    }
+
+    #[test]
+    fn what_follows_untagged_sub_block_contents_still_feeds_the_clock() {
+        // Fix round 1: paper size, RootText position, glyph rectangles, an image quad and an
+        // author entry are read as raw values; fields after those values are stepped over too.
+        let mut w = Writer::new();
+        w.sub(5, |s| {
+            s.u32(1404);
+            s.u32(1872);
+            s.id(3, id(1, 77));
+        });
+        let f = view_of(&one(0, 1, 0x0d, &w.into_bytes()));
+        assert!(
+            matches!(f.blocks()[0].view(), Some(BlockView::SceneInfo(s)) if s.paper_size == Some((1404, 1872)))
+        );
+        assert_eq!(f.blocks()[0].max_counter(), 77, "paper size");
+
+        let mut w = Writer::new();
+        w.id(1, CrdtId::NULL);
+        w.sub(3, |p| {
+            p.f64(-468.0);
+            p.f64(234.0);
+            p.id(3, id(1, 78));
+        });
+        w.f32f(4, 936.0);
+        let f = view_of(&one(1, 1, 0x07, &w.into_bytes()));
+        assert!(matches!(f.blocks()[0].view(), Some(BlockView::RootText(t)) if t.pos_y == 234.0));
+        assert_eq!(f.blocks()[0].max_counter(), 78, "text position");
+
+        let mut w = Writer::new();
+        envelope(&mut w, id(0, 11), A, CrdtId::NULL, CrdtId::NULL, 0);
+        w.sub(6, |v| {
+            v.u8(0x01);
+            v.u32f(4, 9);
+            v.sub(5, |s| {
+                s.varuint(0);
+                s.u8(1);
+            });
+            v.sub(6, |r| {
+                r.varuint(1);
+                for f in [1.0f64, 2.0, 3.0, 4.0] {
+                    r.f64(f);
+                }
+                r.id(3, id(1, 79));
+            });
+        });
+        let f = view_of(&one(1, 1, 0x03, &w.into_bytes()));
+        assert!(
+            matches!(f.blocks()[0].view(), Some(BlockView::Glyph(g)) if g.glyph.as_ref().is_some_and(|g| g.rects.len() == 1))
+        );
+        assert_eq!(f.blocks()[0].max_counter(), 79, "glyph rectangles");
+
+        let mut w = Writer::new();
+        envelope(&mut w, id(0, 11), A, CrdtId::NULL, CrdtId::NULL, 0);
+        w.sub(6, |v| {
+            v.u8(0x07);
+            v.sub(1, |s| s.raw(&[0x42; 16]));
+            v.sub(3, |q| {
+                q.varuint(2);
+                q.f32(0.5);
+                q.f32(1.5);
+                q.id(3, id(1, 85));
+            });
+        });
+        let f = view_of(&one(2, 2, 0x0f, &w.into_bytes()));
+        assert!(
+            matches!(f.blocks()[0].view(), Some(BlockView::Image(i)) if i.image.as_ref().is_some_and(|i| i.quad == [0.5, 1.5]))
+        );
+        assert_eq!(f.blocks()[0].max_counter(), 85, "image quad");
+
+        let mut w = Writer::new();
+        w.varuint(1);
+        w.sub(0, |s| {
+            s.varuint(16);
+            s.raw(&[7; 16]);
+            s.u16(1);
+            s.id(3, id(1, 86));
+        });
+        let f = view_of(&one(1, 1, 0x09, &w.into_bytes()));
+        assert_eq!(f.author_index(uuid::Uuid::from_bytes([7; 16])), Some(1));
+        assert_eq!(f.blocks()[0].max_counter(), 86, "author entry");
+    }
+
+    #[test]
     fn scene_info_reads_by_tag_and_tolerates_a_missing_field_5() {
         // rmscene PR #59: 3.27 can omit field 5 and still write 6+. Field 9 is a byte, not a bool.
         let mut w = Writer::new();
@@ -463,14 +563,14 @@ mod tests {
                     p.f32(-10.0 + f32::from(i));
                     p.f32(20.5);
                     p.u16(3);
-                    p.u16(120);
+                    p.u16(112);
                     p.u8(64);
                     p.u8(200);
                 }
             });
             v.id(6, id(1, 77));
             v.id(7, id(1, 5));
-            v.u32f(8, 0xffff_ed75);
+            v.u32f(8, 0xff12_3456);
         });
         let bytes = one(2, 2, 0x05, &w.into_bytes());
         let f = view_of(&bytes);
@@ -504,13 +604,13 @@ mod tests {
                 x: -9.0,
                 y: 20.5,
                 speed: 3,
-                width: 120,
+                width: 112,
                 direction: 64,
                 pressure: 200
             }
         );
         assert_eq!(line.move_id, Some(id(1, 5)));
-        assert_eq!(line.argb, Some(0xffff_ed75));
+        assert_eq!(line.argb, Some(0xff12_3456));
         assert_eq!(
             f.blocks()[0].max_counter(),
             77,
@@ -545,11 +645,7 @@ mod tests {
             (p.x, p.y, p.speed, p.width, p.pressure),
             (1.0, 2.0, 10, 16, 127)
         );
-        assert!(
-            (126..=128).contains(&p.direction),
-            "π maps to half of 255: {}",
-            p.direction
-        );
+        assert_eq!(p.direction, 127, "π maps to half of 255, truncated");
     }
 
     #[test]
@@ -561,7 +657,7 @@ mod tests {
             id(1, 100),
             CrdtId::NULL,
             CrdtId::NULL,
-            1677,
+            1000,
         );
         let no_value = one(2, 2, 0x05, &w.into_bytes());
         let f = view_of(&no_value);
@@ -569,8 +665,8 @@ mod tests {
             panic!()
         };
         assert!(item.line.is_none());
-        assert_eq!(item.envelope.deleted_length, 1677);
-        assert_eq!(f.blocks()[0].max_counter(), 100 + 1677 - 1);
+        assert_eq!(item.envelope.deleted_length, 1000);
+        assert_eq!(f.blocks()[0].max_counter(), 100 + 1000 - 1);
 
         // A zero-length value sub-block on a deleted item (rmscene issue #17).
         let mut w = Writer::new();
@@ -636,7 +732,7 @@ mod tests {
         });
         w.sub(10, |s| {
             s.id(1, id(1, 40));
-            s.f32f(2, -464.0);
+            s.f32f(2, -460.0);
         });
         let f = view_of(&one(1, 2, 0x02, &w.into_bytes()));
         let Some(BlockView::TreeNode(n)) = f.blocks()[0].view() else {
@@ -663,7 +759,7 @@ mod tests {
         );
         assert_eq!(n.anchor_type.map(|a| a.value), Some(2));
         assert_eq!(n.anchor_threshold.map(|a| a.value), Some(32.5));
-        assert_eq!(n.anchor_origin_x.map(|a| a.value), Some(-464.0));
+        assert_eq!(n.anchor_origin_x.map(|a| a.value), Some(-460.0));
         assert_eq!(
             f.blocks()[0].max_counter(),
             40,
@@ -754,7 +850,7 @@ mod tests {
         envelope(&mut w, id(0, 11), A, CrdtId::NULL, CrdtId::NULL, 0);
         w.sub(6, |v| {
             v.u8(0x01);
-            v.u32f(2, 120);
+            v.u32f(2, 37);
             v.u32f(3, 5);
             v.u32f(4, 9);
             v.sub(5, |s| {
@@ -771,7 +867,7 @@ mod tests {
             v.id(7, id(1, 60));
             v.id(8, id(1, 60));
             v.byte(9, 1);
-            v.u32f(10, 0xffff_ed75);
+            v.u32f(10, 0xff12_3456);
         });
         let f = view_of(&one(1, 1, 0x03, &w.into_bytes()));
         let Some(BlockView::Glyph(g)) = f.blocks()[0].view() else {
@@ -780,10 +876,10 @@ mod tests {
         let g = g.glyph.as_ref().unwrap();
         assert_eq!(
             (g.start, g.length, g.color, g.text.as_str()),
-            (Some(120), Some(5), 9, "lorem")
+            (Some(37), Some(5), 9, "lorem")
         );
         assert_eq!(g.rects, vec![[1.0, 2.0, 30.0, 4.0]]);
-        assert_eq!(g.argb, Some(0xffff_ed75));
+        assert_eq!(g.argb, Some(0xff12_3456));
         assert_eq!(f.blocks()[0].max_counter(), 60);
     }
 
@@ -876,7 +972,7 @@ mod tests {
                     styles.id(1, id(1, 15));
                     styles.sub(2, |v| {
                         v.byte(1, 1);
-                        v.id(7, id(1, 120));
+                        v.id(7, id(1, 121));
                     });
                 });
             });
@@ -890,7 +986,7 @@ mod tests {
         assert!(
             matches!(f.blocks()[0].view(), Some(BlockView::RootText(t)) if t.styles.len() == 1)
         );
-        assert_eq!(f.blocks()[0].max_counter(), 120, "style value sub-block");
+        assert_eq!(f.blocks()[0].max_counter(), 121, "style value sub-block");
     }
 
     #[test]
@@ -1259,7 +1355,7 @@ mod tests {
                         color: 9,
                         text: "ab".to_owned(),
                         rects: vec![[0.0, 1.0, 2.0, 3.0]],
-                        argb: Some(0xffff_ed75),
+                        argb: Some(0xff12_3456),
                     }),
                 }),
                 0x03,
@@ -1395,5 +1491,418 @@ mod tests {
         // Field 5 is not in the view, so the re-encoded block is shorter and its clock lower.
         assert!(again.blocks()[0].raw().len() < original.blocks()[0].raw().len());
         assert_eq!(again.blocks()[0].max_counter(), 32);
+    }
+
+    /// Synthetic typed views for the round-trip properties: every encodable variant, with
+    /// arbitrary ids, strings and finite numbers (NaN would make `==` fail on equal bytes).
+    mod arbitrary {
+        use super::*;
+        use proptest::collection::vec;
+        use proptest::option::of;
+        use proptest::prelude::*;
+
+        /// A view with the block header it is encoded under. `Debug` prints the encoded block,
+        /// since the views carrying text have no `Debug`.
+        pub(super) struct Case {
+            pub(super) view: BlockView,
+            pub(super) kind: u8,
+            pub(super) min: u8,
+            pub(super) cur: u8,
+        }
+
+        impl std::fmt::Debug for Case {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let block = encode_block(&self.view, self.kind, self.min, self.cur);
+                write!(
+                    f,
+                    "{:#04x} ({}, {}): {block:02x?}",
+                    self.kind, self.min, self.cur
+                )
+            }
+        }
+
+        fn crdt() -> impl Strategy<Value = CrdtId> {
+            (any::<u8>(), any::<u64>()).prop_map(|(author, counter)| CrdtId { author, counter })
+        }
+
+        fn f32s() -> impl Strategy<Value = f32> {
+            -1.0e6f32..1.0e6
+        }
+
+        fn f64s() -> impl Strategy<Value = f64> {
+            -1.0e9f64..1.0e9
+        }
+
+        fn lww<T: std::fmt::Debug>(
+            value: impl Strategy<Value = T>,
+        ) -> impl Strategy<Value = Lww<T>> {
+            (crdt(), value).prop_map(|(ts, value)| Lww { ts, value })
+        }
+
+        fn envelope() -> impl Strategy<Value = ItemEnvelope> {
+            (crdt(), crdt(), crdt(), crdt(), any::<u32>()).prop_map(
+                |(parent, id, left, right, deleted_length)| ItemEnvelope {
+                    parent,
+                    id,
+                    left,
+                    right,
+                    deleted_length,
+                },
+            )
+        }
+
+        fn point() -> impl Strategy<Value = Point> {
+            (
+                f32s(),
+                f32s(),
+                any::<u16>(),
+                any::<u16>(),
+                any::<u8>(),
+                any::<u8>(),
+            )
+                .prop_map(|(x, y, speed, width, direction, pressure)| Point {
+                    x,
+                    y,
+                    speed,
+                    width,
+                    direction,
+                    pressure,
+                })
+        }
+
+        fn case(view: BlockView, kind: u8, min: u8, cur: u8) -> Case {
+            Case {
+                view,
+                kind,
+                min,
+                cur,
+            }
+        }
+
+        fn header_views() -> impl Strategy<Value = Case> {
+            prop_oneof![
+                vec((any::<u16>(), any::<[u8; 16]>()), 0..4).prop_map(|a| case(
+                    BlockView::AuthorIds(AuthorIds {
+                        authors: a
+                            .into_iter()
+                            .map(|(i, b)| (i, uuid::Uuid::from_bytes(b)))
+                            .collect()
+                    }),
+                    0x09,
+                    1,
+                    1
+                )),
+                (crdt(), any::<bool>(), of(any::<bool>())).prop_map(|(m, d, u)| case(
+                    BlockView::Migration(MigrationInfo {
+                        migration_id: m,
+                        is_device: d,
+                        unknown: u
+                    }),
+                    0x00,
+                    1,
+                    1
+                )),
+                (any::<[u32; 4]>(), of(any::<u32>())).prop_map(|([l, m, c, t], folio)| case(
+                    BlockView::PageInfo(PageInfo {
+                        loads_count: l,
+                        merges_count: m,
+                        text_chars_count: c,
+                        text_lines_count: t,
+                        type_folio_use_count: folio
+                    }),
+                    0x0a,
+                    0,
+                    1
+                )),
+                (
+                    of(lww(crdt())),
+                    of(lww(any::<bool>())),
+                    of(lww(any::<bool>())),
+                    of(any::<(u32, u32)>())
+                )
+                    .prop_map(|(layer, bg, root, paper)| case(
+                        BlockView::SceneInfo(SceneInfo {
+                            current_layer: layer,
+                            background_visible: bg,
+                            root_document_visible: root,
+                            paper_size: paper
+                        }),
+                        0x0d,
+                        0,
+                        1
+                    )),
+                (crdt(), crdt(), any::<bool>(), crdt()).prop_map(|(t, n, u, p)| case(
+                    BlockView::SceneTree(SceneTreeOp {
+                        tree_id: t,
+                        node_id: n,
+                        is_update: u,
+                        parent_id: p
+                    }),
+                    0x01,
+                    1,
+                    1
+                )),
+                (
+                    crdt(),
+                    of(lww(any::<String>())),
+                    of(lww(any::<bool>())),
+                    of(lww(crdt())),
+                    of(lww(any::<u8>())),
+                    of(lww(f32s())),
+                    of(lww(f32s()))
+                )
+                    .prop_map(
+                        |(node_id, label, visible, a_id, a_type, a_th, a_x)| case(
+                            BlockView::TreeNode(TreeNode {
+                                node_id,
+                                label,
+                                visible,
+                                anchor_id: a_id,
+                                anchor_type: a_type,
+                                anchor_threshold: a_th,
+                                anchor_origin_x: a_x
+                            }),
+                            0x02,
+                            1,
+                            2
+                        )
+                    ),
+            ]
+        }
+
+        fn item_views() -> impl Strategy<Value = Case> {
+            let line = (
+                any::<u32>(),
+                any::<u32>(),
+                f64s(),
+                f32s(),
+                vec(point(), 0..6),
+                of(any::<u32>()),
+                of(crdt()),
+            )
+                .prop_map(
+                    |(tool, color, thickness_scale, starting_length, points, argb, move_id)| Line {
+                        tool,
+                        color,
+                        thickness_scale,
+                        starting_length,
+                        points,
+                        argb,
+                        move_id,
+                    },
+                );
+            // `Glyph` has no Debug, so a strategy cannot yield one: carry its parts as a tuple
+            // until the case is built.
+            let glyph = (
+                of(any::<u32>()),
+                of(any::<u32>()),
+                any::<u32>(),
+                any::<String>(),
+                vec([f64s(), f64s(), f64s(), f64s()], 0..3),
+                of(any::<u32>()),
+            );
+            prop_oneof![
+                (envelope(), of(crdt())).prop_map(|(envelope, node)| case(
+                    BlockView::GroupItem(GroupItem { envelope, node }),
+                    0x04,
+                    1,
+                    1
+                )),
+                (envelope(), of(line)).prop_map(|(envelope, line)| case(
+                    BlockView::Line(LineItem { envelope, line }),
+                    0x05,
+                    2,
+                    2
+                )),
+                (envelope(), of(glyph)).prop_map(|(envelope, glyph)| case(
+                    BlockView::Glyph(GlyphItem {
+                        envelope,
+                        glyph: glyph.map(|(start, length, color, text, rects, argb)| Glyph {
+                            start,
+                            length,
+                            color,
+                            text,
+                            rects,
+                            argb
+                        })
+                    }),
+                    0x03,
+                    1,
+                    1
+                )),
+                envelope().prop_map(|envelope| case(
+                    BlockView::Tombstone(TombstoneItem { envelope }),
+                    0x08,
+                    1,
+                    1
+                )),
+            ]
+        }
+
+        fn root_text() -> impl Strategy<Value = Case> {
+            let value = prop_oneof![
+                any::<String>().prop_map(|s| (Some(s), None)),
+                any::<u32>().prop_map(|c| (None, Some(c))),
+            ];
+            let item = (crdt(), crdt(), crdt(), any::<u32>(), value);
+            let style = (
+                crdt(),
+                crdt(),
+                any::<u8>(),
+                of(any::<u8>()),
+                of(any::<u32>()),
+            );
+            (
+                crdt(),
+                vec(item, 0..5),
+                vec(style, 0..4),
+                f64s(),
+                f64s(),
+                f32s(),
+            )
+                .prop_map(|(block_id, items, styles, pos_x, pos_y, width)| {
+                    let items = items
+                        .into_iter()
+                        .map(|(id, left, right, deleted_length, value)| TextItem {
+                            id,
+                            left,
+                            right,
+                            deleted_length,
+                            value: match value {
+                                (Some(text), _) => TextValue::Text(text),
+                                (None, code) => TextValue::Format(code.unwrap_or_default()),
+                            },
+                        })
+                        .collect();
+                    let styles = styles
+                        .into_iter()
+                        .map(|(char_id, ts, style, f2, f3)| TextStyle {
+                            char_id,
+                            ts,
+                            style,
+                            f2,
+                            f3,
+                        })
+                        .collect();
+                    case(
+                        BlockView::RootText(RootText {
+                            block_id,
+                            items,
+                            styles,
+                            pos_x,
+                            pos_y,
+                            width,
+                        }),
+                        0x07,
+                        1,
+                        1,
+                    )
+                })
+        }
+
+        /// Any encodable view (images and `Unknown` are not encodable).
+        pub(super) fn any_case() -> impl Strategy<Value = Case> {
+            prop_oneof![header_views(), item_views(), root_text()]
+        }
+
+        /// The same view: same variant, equal contents.
+        pub(super) fn same(a: &BlockView, b: &BlockView) -> bool {
+            match (a, b) {
+                (BlockView::AuthorIds(x), BlockView::AuthorIds(y)) => x == y,
+                (BlockView::Migration(x), BlockView::Migration(y)) => x == y,
+                (BlockView::PageInfo(x), BlockView::PageInfo(y)) => x == y,
+                (BlockView::SceneInfo(x), BlockView::SceneInfo(y)) => x == y,
+                (BlockView::SceneTree(x), BlockView::SceneTree(y)) => x == y,
+                (BlockView::TreeNode(x), BlockView::TreeNode(y)) => x == y,
+                (BlockView::RootText(x), BlockView::RootText(y)) => x == y,
+                (BlockView::GroupItem(x), BlockView::GroupItem(y)) => x == y,
+                (BlockView::Line(x), BlockView::Line(y)) => x == y,
+                (BlockView::Glyph(x), BlockView::Glyph(y)) => x == y,
+                (BlockView::Tombstone(x), BlockView::Tombstone(y)) => x == y,
+                (BlockView::ImageInfo(x), BlockView::ImageInfo(y)) => x == y,
+                (BlockView::Image(x), BlockView::Image(y)) => x == y,
+                (BlockView::Unknown, BlockView::Unknown) => true,
+                _ => false,
+            }
+        }
+
+        /// The file of `cases`, block by block.
+        pub(super) fn encode_all(cases: &[Case]) -> Vec<u8> {
+            let mut bytes = HEADER.to_vec();
+            for c in cases {
+                bytes.extend_from_slice(&encode_block(&c.view, c.kind, c.min, c.cur).unwrap());
+            }
+            bytes
+        }
+    }
+
+    proptest::proptest! {
+        /// Fix round 1: any encodable view parses back to an equal view, and the parsed view
+        /// re-encodes to exactly the block's bytes.
+        #[test]
+        fn typed_views_round_trip_through_encode_and_parse(
+            cases in proptest::collection::vec(arbitrary::any_case(), 1..8)
+        ) {
+            let bytes = arbitrary::encode_all(&cases);
+            let f = RmFile::parse(&bytes).unwrap();
+            proptest::prop_assert_eq!(f.blocks().len(), cases.len());
+            proptest::prop_assert_eq!(f.encode(), bytes.clone());
+            proptest::prop_assert!(!f.is_newer_than_catalogue());
+            for (block, c) in f.blocks().iter().zip(&cases) {
+                let view = block.view().unwrap();
+                proptest::prop_assert!(arbitrary::same(view, &c.view), "{c:?}");
+                let again = encode_block(view, c.kind, c.min, c.cur).unwrap();
+                proptest::prop_assert_eq!(&again[8..], block.raw());
+            }
+        }
+    }
+
+    /// Damaged typed files never panic, and every one that still parses re-encodes to exactly
+    /// its input. A deterministic runner counts the outcomes, so the test also proves damage
+    /// reaches the typed parsers (rejections) and that many damaged files still read.
+    #[test]
+    fn damaged_typed_files_never_panic_and_round_trip_whenever_they_parse() {
+        use crate::rm::testutil::any_damage;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::cell::Cell;
+        const CASES: u32 = 1024;
+        let config = Config {
+            cases: CASES,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        let mut runner =
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+        let (parsed_damaged, parsed_same, rejected) =
+            (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+        let strategy = (
+            proptest::collection::vec(arbitrary::any_case(), 1..6),
+            any_damage(),
+        );
+        runner
+            .run(&strategy, |(cases, damage)| {
+                let original = arbitrary::encode_all(&cases);
+                let bytes = damage.apply(&original);
+                match RmFile::parse(&bytes) {
+                    Ok(f) => {
+                        proptest::prop_assert_eq!(f.encode(), bytes.clone());
+                        let counter = if bytes == original {
+                            &parsed_same
+                        } else {
+                            &parsed_damaged
+                        };
+                        counter.set(counter.get() + 1);
+                    }
+                    Err(_) => rejected.set(rejected.get() + 1),
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (damaged, same, rejected) = (parsed_damaged.get(), parsed_same.get(), rejected.get());
+        println!(
+            "{CASES} damaged typed files: {damaged} parsed although changed, {same} unchanged, {rejected} rejected"
+        );
+        assert!(damaged >= CASES / 8, "changed files that parsed: {damaged}");
+        assert!(rejected >= CASES / 8, "rejected files: {rejected}");
     }
 }

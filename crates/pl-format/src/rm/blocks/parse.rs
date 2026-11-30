@@ -3,12 +3,14 @@
 //!
 //! Every block parser is a loop over tags ("parse by tag, never by position", spec §7.1): known
 //! `(index, type)` pairs are read, any other field is stepped over (its ids still reach the
-//! clock), and bytes that are not a field end the loop and stay raw. Sub-blocks a view reads
-//! only partly have their remaining fields stepped over too, so the clock sees every CrdtId in
-//! every field (spec §7.2 W7).
+//! clock), and bytes that are not a field end the loop and stay raw. Every sub-block a view
+//! reads only partly, or reads as raw values (paper size, text position, glyph rectangles, an
+//! image quad, author entries), has the fields after what it read stepped over too, so the
+//! clock sees every CrdtId in every field (spec §7.2 W7).
 //!
 //! Allocations follow the payload's length, never a count read from the file: a list count is
-//! first checked against the bytes its smallest records would need ([`count`]).
+//! first checked against the bytes its smallest records would need ([`count`]), and the list is
+//! reserved fallibly ([`reserve`]), so a failed allocation is an error, never an abort.
 
 use super::{
     AuthorIds, BlockView, Glyph, GlyphItem, GroupItem, Image, ImageInfo, ImageItem, ItemEnvelope,
@@ -103,6 +105,15 @@ fn count(r: &mut Reader<'_>, min_bytes: usize) -> R<usize> {
         .ok_or(FormatError::BadTag { at })
 }
 
+/// An empty list with room for `n` entries (a count already bounded by [`count`] or a length).
+/// An allocation that cannot be made is `TooLarge`, never an abort.
+fn reserve<T>(n: usize) -> R<Vec<T>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(n)
+        .map_err(|_| FormatError::TooLarge)?;
+    Ok(list)
+}
+
 fn typed(h: BlockHeader, r: &mut Reader<'_>) -> R<BlockView> {
     Ok(match h.kind {
         0x09 => BlockView::AuthorIds(author_ids(r)?),
@@ -193,7 +204,7 @@ fn string(mut s: Reader<'_>) -> R<(String, Option<u32>)> {
 
 fn author_ids(r: &mut Reader<'_>) -> R<AuthorIds> {
     let n = count(r, MIN_AUTHOR)?;
-    let mut authors = Vec::with_capacity(n);
+    let mut authors = reserve(n)?;
     for _ in 0..n {
         let mut s = r.sub(0)?;
         let at = s.offset();
@@ -202,6 +213,7 @@ fn author_ids(r: &mut Reader<'_>) -> R<AuthorIds> {
         }
         let bytes = <[u8; 16]>::try_from(s.take(16)?).map_err(|_| FormatError::BadTag { at })?;
         let index = s.u16()?;
+        fields(&mut s);
         // RFC 4122 big-endian byte order (R3 §2.4). Never `from_bytes_le`.
         authors.push((index, uuid::Uuid::from_bytes(bytes)));
     }
@@ -272,6 +284,7 @@ fn scene_info(r: &mut Reader<'_>) -> R<SceneInfo> {
             (5, TagType::Sub) => {
                 let mut s = r.sub(5)?;
                 info.paper_size = Some((s.u32()?, s.u32()?));
+                fields(&mut s);
             }
             // Fields 6-9 (3.27) stay raw; skip_field reads their register timestamps.
             _ => {
@@ -463,7 +476,7 @@ fn line_points(mut p: Reader<'_>, cur_version: u8) -> R<Vec<Point>> {
     if !p.remaining().is_multiple_of(size) {
         return Err(FormatError::BadTag { at: p.offset() });
     }
-    let mut points = Vec::with_capacity(p.remaining() / size);
+    let mut points = reserve(p.remaining() / size)?;
     while !p.at_end() {
         points.push(if cur_version == 2 {
             Point {
@@ -526,10 +539,11 @@ fn glyph_value(v: &mut Reader<'_>) -> R<Glyph> {
 /// Glyph rectangles: `varuint n, n × {f64 x, y, w, h}`.
 fn rects(mut s: Reader<'_>) -> R<Vec<[f64; 4]>> {
     let n = count(&mut s, MIN_RECT)?;
-    let mut rects = Vec::with_capacity(n);
+    let mut rects = reserve(n)?;
     for _ in 0..n {
         rects.push([s.f64()?, s.f64()?, s.f64()?, s.f64()?]);
     }
+    fields(&mut s);
     Ok(rects)
 }
 
@@ -538,7 +552,7 @@ fn rects(mut s: Reader<'_>) -> R<Vec<[f64; 4]>> {
 fn image_info(r: &mut Reader<'_>) -> R<ImageInfo> {
     let mut list = r.sub(1)?;
     let n = count(&mut list, MIN_ASSET)?;
-    let mut assets = Vec::with_capacity(n);
+    let mut assets = reserve(n)?;
     for _ in 0..n {
         let mut s = list.sub(0)?;
         let at = s.offset();
@@ -594,10 +608,11 @@ fn asset_register(mut s: Reader<'_>) -> R<[u8; 16]> {
 /// `varuint n; n × f32`.
 fn floats(mut s: Reader<'_>) -> R<Vec<f32>> {
     let n = count(&mut s, 4)?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = reserve(n)?;
     for _ in 0..n {
         out.push(s.f32()?);
     }
+    fields(&mut s);
     Ok(out)
 }
 
@@ -614,7 +629,7 @@ fn root_text(r: &mut Reader<'_>) -> R<RootText> {
                 let mut text = body.sub(1)?;
                 let mut list = text.sub(1)?;
                 let n = count(&mut list, MIN_TEXT_ITEM)?;
-                items = Vec::with_capacity(n);
+                items = reserve(n)?;
                 for _ in 0..n {
                     items.push(text_item(list.sub(0)?)?);
                 }
@@ -623,7 +638,7 @@ fn root_text(r: &mut Reader<'_>) -> R<RootText> {
                 let mut style = body.sub(2)?;
                 let mut list = style.sub(1)?;
                 let m = count(&mut list, MIN_STYLE)?;
-                styles = Vec::with_capacity(m);
+                styles = reserve(m)?;
                 for _ in 0..m {
                     styles.push(text_style(&mut list)?);
                 }
@@ -634,6 +649,7 @@ fn root_text(r: &mut Reader<'_>) -> R<RootText> {
             (3, TagType::Sub) => {
                 let mut s = r.sub(3)?;
                 pos = Some((s.f64()?, s.f64()?));
+                fields(&mut s);
             }
             (4, TagType::Byte4) => width = Some(r.f32f(4)?),
             // Field 5: `5:sub { 1:sub { 1:id ts, 2:b4 f32 } }`. Kept raw; its timestamp is a
@@ -727,4 +743,26 @@ fn text_style(list: &mut Reader<'_>) -> R<TextStyle> {
         f2,
         f3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_allocation_that_cannot_be_made_is_an_error_not_an_abort() {
+        // Fix round 1: reserving goes through `try_reserve_exact`, so a list that cannot be
+        // allocated is `TooLarge`. usize::MAX entries overflow the capacity computation, which
+        // fails deterministically without touching the allocator.
+        assert_eq!(
+            reserve::<u64>(usize::MAX).err(),
+            Some(FormatError::TooLarge)
+        );
+        assert_eq!(
+            reserve::<Point>(usize::MAX / 2).err(),
+            Some(FormatError::TooLarge)
+        );
+        let small: Vec<u8> = reserve(16).unwrap();
+        assert!(small.is_empty() && small.capacity() >= 16);
+    }
 }
