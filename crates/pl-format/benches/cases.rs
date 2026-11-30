@@ -36,7 +36,28 @@ macro_rules! cases {
                 run: |id: pl_format::crdt::CrdtId| pl_format::crdt::CrdtId::is_sentinel(&id),
             }
             rm_parse => pl_format::rm::file::RmFile::parse {
-                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x7e, i, i, i, i]); } v },
+                // 64 stroke blocks of 100 v2 points (the P3/P12 input shape), typed views included.
+                setup: {
+                    let mut v = pl_format::rm::file::HEADER.to_vec();
+                    for i in 0..64u64 {
+                        let stroke = pl_format::rm::blocks::BlockView::Line(pl_format::rm::blocks::LineItem {
+                            envelope: pl_format::rm::blocks::ItemEnvelope {
+                                parent: pl_format::crdt::CrdtId { author: 0, counter: 11 },
+                                id: pl_format::crdt::CrdtId { author: 1, counter: 20 + i },
+                                left: pl_format::crdt::CrdtId { author: 1, counter: 19 + i },
+                                right: pl_format::crdt::CrdtId::NULL,
+                                deleted_length: 0,
+                            },
+                            line: Some(pl_format::rm::blocks::Line {
+                                tool: 15, color: 0, thickness_scale: 2.0, starting_length: 0.0,
+                                points: vec![pl_format::rm::blocks::Point { x: 1.0, y: 2.0, speed: 3, width: 16, direction: 5, pressure: 128 }; 100],
+                                argb: None, move_id: None,
+                            }),
+                        });
+                        v.extend_from_slice(&pl_format::rm::blocks::encode_block(&stroke, 0x05, 2, 2).unwrap_or_default());
+                    }
+                    v
+                },
                 run: |bytes: Vec<u8>| pl_format::rm::file::RmFile::parse(&bytes).map(|f| f.blocks().len()),
             }
             rm_encode => pl_format::rm::file::RmFile::encode {
@@ -48,7 +69,7 @@ macro_rules! cases {
                 run: |f: Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.map(|f| pl_format::rm::file::RmFile::blocks(&f).len()),
             }
             rm_is_newer => pl_format::rm::file::RmFile::is_newer_than_catalogue {
-                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x00, i, i, i, i]); } pl_format::rm::file::RmFile::parse(&v) },
+                setup: { let mut v = pl_format::rm::file::HEADER.to_vec(); for i in 0..64u8 { v.extend_from_slice(&[4, 0, 0, 0, 0, 1, 1, 0x7e, i, i, i, i]); } pl_format::rm::file::RmFile::parse(&v) },
                 run: |f: Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>| f.map(|f| pl_format::rm::file::RmFile::is_newer_than_catalogue(&f)),
             }
             block_header => pl_format::rm::file::Block::header {
@@ -65,6 +86,33 @@ macro_rules! cases {
             }
             // --- end a2 ---
             // --- a3: block views ---
+            encode_block => pl_format::rm::blocks::encode_block {
+                setup: pl_format::rm::blocks::BlockView::Line(pl_format::rm::blocks::LineItem {
+                    envelope: pl_format::rm::blocks::ItemEnvelope {
+                        parent: pl_format::crdt::CrdtId { author: 0, counter: 11 },
+                        id: pl_format::crdt::CrdtId { author: 1, counter: 20 },
+                        left: pl_format::crdt::CrdtId::NULL,
+                        right: pl_format::crdt::CrdtId::NULL,
+                        deleted_length: 0,
+                    },
+                    line: Some(pl_format::rm::blocks::Line {
+                        tool: 15, color: 0, thickness_scale: 2.0, starting_length: 0.0,
+                        points: vec![pl_format::rm::blocks::Point { x: 1.0, y: 2.0, speed: 3, width: 16, direction: 5, pressure: 128 }; 100],
+                        argb: None, move_id: None,
+                    }),
+                }),
+                run: |view: pl_format::rm::blocks::BlockView| pl_format::rm::blocks::encode_block(&view, 0x05, 2, 2),
+            }
+            rm_author_index => pl_format::rm::file::RmFile::author_index {
+                setup: {
+                    let author = uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000a);
+                    let table = pl_format::rm::blocks::BlockView::AuthorIds(pl_format::rm::blocks::AuthorIds { authors: vec![(1, author)] });
+                    let mut v = pl_format::rm::file::HEADER.to_vec();
+                    v.extend_from_slice(&pl_format::rm::blocks::encode_block(&table, 0x09, 1, 1).unwrap_or_default());
+                    v
+                },
+                run: |bytes: Vec<u8>| pl_format::rm::file::RmFile::parse(&bytes).map(|f| pl_format::rm::file::RmFile::author_index(&f, uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000a))),
+            }
             // --- end a3 ---
             // --- a4: scene ---
             // --- end a4 ---
