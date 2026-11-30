@@ -90,8 +90,11 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// - the glob ends in `*` and starts with `*::` (Valgrind matches demangled names, which may
 ///   carry a crate hash or a `::h<hash>` suffix).
 ///
-/// DHAT still measures the calling thread only: the worker's heap is not in its numbers. Other
-/// cases and crates are unchanged. divan measures wall time, which already includes the wait.
+/// DHAT counts the worker's heap too: the case's DHAT run adds the glob as a frame
+/// (`Dhat::frames`), so an allocation whose stack holds the function is counted, on any thread.
+/// Frames match by stack inclusion rather than by toggling, so only the `setup` and after-return
+/// rules above apply to DHAT. Other cases and crates are unchanged. divan measures wall time,
+/// which already includes the wait.
 ///
 /// Every gungraun case also runs DHAT. Each case `id` prints as `gungraun::benches::id case`
 /// (`cargo xtask bench-cases`, `scripts/bench-gate.sh`).
@@ -193,11 +196,13 @@ macro_rules! benches {
             (input, output)
         }
     };
-    // The Callgrind configuration of a case's `worker:` (see the doc comment above), used as
-    // `#[library_benchmark(config = ..)]`: collect the worker function on every thread.
+    // The gungraun configuration of a case's `worker:` (see the doc comment above), used as
+    // `#[library_benchmark(config = ..)]`: collect the worker function on every thread, in
+    // Callgrind (a toggle) and DHAT (a frame).
     (@worker $worker:literal) => {
         gungraun::LibraryBenchmarkConfig::default()
             .tool(gungraun::Callgrind::with_args([concat!("--toggle-collect=", $worker)]))
+            .tool(gungraun::Dhat::default().frames([$worker]))
     };
 
     (@main divan $($id:ident)+) => {};
