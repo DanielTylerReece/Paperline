@@ -22,8 +22,8 @@ macro_rules! cases {
                 run: |s: String| pl_format::ids::DocName::new::<String>(s),
             }
             doc_name_as_str => pl_format::ids::DocName::as_str {
-                setup: pl_format::ids::DocName::new("Synthetic notebook"),
-                run: |n: &pl_format::ids::DocName| pl_format::ids::DocName::as_str(n).len(),
+                setup: { static N: std::sync::OnceLock<pl_format::ids::DocName> = std::sync::OnceLock::new(); N.get_or_init(|| pl_format::ids::DocName::new("Synthetic notebook")) },
+                run: |n: &'static pl_format::ids::DocName| pl_format::ids::DocName::as_str(n),
             }
             // --- end a1 ---
             // --- a2: rm container ---
@@ -146,11 +146,11 @@ macro_rules! cases {
             }
             index_schema => pl_format::index::Index::schema {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
-                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::schema(i) == pl_format::index::Schema::V4),
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::schema(i)),
             }
             index_lines => pl_format::index::Index::lines {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
-                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::lines(i).len()),
+                run: |i: &'static Result<pl_format::index::Index, pl_format::ids::FormatError>| i.as_ref().map(|i| pl_format::index::Index::lines(i)),
             }
             index_serialize => pl_format::index::Index::serialize {
                 setup: { static I: std::sync::OnceLock<Result<pl_format::index::Index, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); I.get_or_init(|| { let mut s = String::from("4\n0:.:1000:1000\n"); for i in 0..1000u32 { s.push_str(&format!("{i:064x}:0:{i:08x}-0000-4000-8000-000000000000:3:1\n")); } pl_format::index::Index::parse(s.as_bytes()) }) },
@@ -179,8 +179,8 @@ macro_rules! cases {
                 run: |bytes: &Vec<u8>| pl_format::json::Metadata::parse(bytes),
             }
             metadata_to_bytes => pl_format::json::Metadata::to_bytes {
-                setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
-                run: |m: &Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.as_ref().ok().map(|m| pl_format::json::Metadata::to_bytes(m).len()),
+                setup: { static M: std::sync::OnceLock<Result<pl_format::json::Metadata, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); M.get_or_init(|| pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#)) },
+                run: |m: &'static Result<pl_format::json::Metadata, pl_format::ids::FormatError>| m.as_ref().ok().map(|m| pl_format::json::Metadata::to_bytes(m)),
             }
             metadata_visible_name => pl_format::json::Metadata::visible_name {
                 setup: pl_format::json::Metadata::parse(br#"{"createdTime":"1767225600000","lastModified":"1767225600000","lastOpened":"1767225600000","lastOpenedPage":3,"parent":"","pinned":true,"type":"DocumentType","visibleName":"Synthetic"}"#),
@@ -227,8 +227,8 @@ macro_rules! cases {
                 run: |bytes: &Vec<u8>| pl_format::json::Content::parse(bytes),
             }
             content_to_bytes => pl_format::json::Content::to_bytes {
-                setup: pl_format::json::Content::parse(br#"{"fileType":"notebook"}"#),
-                run: |c: &Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::to_bytes(c).len()),
+                setup: { static C: std::sync::OnceLock<Result<pl_format::json::Content, pl_format::ids::FormatError>> = std::sync::OnceLock::new(); C.get_or_init(|| pl_format::json::Content::parse(br#"{"fileType":"notebook"}"#)) },
+                run: |c: &'static Result<pl_format::json::Content, pl_format::ids::FormatError>| c.as_ref().ok().map(|c| pl_format::json::Content::to_bytes(c)),
             }
             content_file_type => pl_format::json::Content::file_type {
                 setup: pl_format::json::Content::parse(br#"{"fileType":"pdf"}"#),
