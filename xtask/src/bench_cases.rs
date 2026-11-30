@@ -103,13 +103,20 @@ pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
 /// How often each `worker:` case's function ran in the case's last gungraun run: the `calls=`
 /// of every call to a function the glob matches, summed over the case's Callgrind output files
 /// (`<benches_dir>/<id>.case/callgrind.<id>.case*.out`, one per thread; earlier runs' `.old`
-/// files are skipped). `pl_bench::benches!` counts every call of a worker function, so a case
-/// must run it exactly once, for the job its body causes. Returns `(id, glob, calls)` for every
-/// `worker:` case of `source`, in order; a case without output is an error.
+/// files are skipped). A run with `--save-baseline=<name>` writes `*.out.base@<name>` files
+/// instead; `saved_baseline: Some(name)` reads those. `pl_bench::benches!` counts every call of a
+/// worker function, so a case must run it exactly once, for the job its body causes. Returns
+/// `(id, glob, calls)` for every `worker:` case of `source`, in order; a case without output is
+/// an error.
 pub fn worker_calls(
     source: &str,
     benches_dir: &std::path::Path,
+    saved_baseline: Option<&str>,
 ) -> Result<Vec<(String, String, u64)>, String> {
+    let suffix = match saved_baseline {
+        Some(name) => format!(".out.base@{name}"),
+        None => ".out".to_owned(),
+    };
     let mut out = Vec::new();
     for case in cases(source)? {
         let Some(glob) = case.worker else { continue };
@@ -125,7 +132,7 @@ pub fn worker_calls(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            if !(name.starts_with(&prefix) && name.ends_with(".out")) {
+            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
                 continue;
             }
             files += 1;
@@ -777,15 +784,54 @@ mod tests {
             7,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap(),
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap(),
             vec![("w".to_owned(), "*::pl_x::job".to_owned(), 1)],
             "one call; an earlier run's .old file and a case without worker: are not read"
         );
         // A setup that ran the job on another thread, as a second store's writer would.
         callgrind(&case, "callgrind.w.case.t3.p1.out", "crate_x::pl_x::job", 1);
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
             2
+        );
+    }
+
+    #[test]
+    fn worker_calls_reads_a_saved_baseline_when_asked() {
+        // `--save-baseline=base` (bench-gate, for a crate whose gungraun bench is new) writes only
+        // `*.out.base@base` files.
+        let dir = tempfile::tempdir().unwrap();
+        let case = dir.path().join("w.case");
+        callgrind(
+            &case,
+            "callgrind.w.case.t2.p1.out.base@base",
+            "crate_x::pl_x::job",
+            1,
+        );
+        callgrind(
+            &case,
+            "callgrind.w.case.t3.p1.out.base@other",
+            "crate_x::pl_x::job",
+            5,
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            1,
+            "only that baseline's files"
+        );
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        assert!(
+            err.contains("no Callgrind output"),
+            "a plain run's files are *.out: {err}"
+        );
+        callgrind(&case, "callgrind.w.case.t2.p1.out", "crate_x::pl_x::job", 2);
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            2
+        );
+        assert_eq!(
+            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            1
         );
     }
 
@@ -806,7 +852,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
             0
         );
         callgrind(
@@ -816,7 +862,7 @@ mod tests {
             3,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
             3
         );
     }
@@ -824,18 +870,18 @@ mod tests {
     #[test]
     fn worker_calls_refuses_a_case_without_output_and_an_unreadable_count() {
         let dir = tempfile::tempdir().unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
         assert!(err.starts_with("case w: "), "{err}");
         let case = dir.path().join("w.case");
         std::fs::create_dir_all(&case).unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
         assert!(err.contains("no Callgrind output"), "{err}");
         std::fs::write(
             case.join("callgrind.w.case.t1.p1.out"),
             "cfn=crate_x::pl_x::job\ncalls=x 0\n",
         )
         .unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path()).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
         assert!(err.contains("unreadable `calls=x 0`"), "{err}");
     }
 

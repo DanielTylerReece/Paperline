@@ -334,6 +334,9 @@ cargo() { echo "cargo $*" >>cargo.calls; return "$stub_exit"; }
 stub_exit=0
 expect 0 "worker-calls finding every worker case ran once passes" "" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
 expect 0 "check_worker_calls passes the cases file and the benches directory" "" grep -qF "cargo run --locked --quiet -p xtask -- worker-calls crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches" cargo.calls
+: >cargo.calls
+expect 0 "the call after a new package's --save-baseline=base run passes" "" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches base
+expect 0 "that call reads the saved baseline's files (--saved-baseline base)" "" grep -qxF "cargo run --locked --quiet -p xtask -- worker-calls --saved-baseline base crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches" cargo.calls
 stub_exit=1
 expect 1 "a worker case that ran its worker another number of times makes the comparison incomplete" "pl-x: a worker: case did not run its worker function exactly once (worker-calls exit 1)" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
 stub_exit=2

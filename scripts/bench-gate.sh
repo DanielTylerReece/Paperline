@@ -301,12 +301,15 @@ check_compared() {
     }' "$3" "$4" "$5"
 }
 
-# check_worker_calls <checkout> <package> <cases.rs> <gungraun benches dir>: every `worker:` case of <cases.rs> ran its
-# worker function exactly once in its last run (`cargo xtask worker-calls`, read from the Callgrind output); a setup or
-# a drop that also ran it would inflate the case. Returns 1 when one did not, so the comparison is incomplete.
+# check_worker_calls <checkout> <package> <cases.rs> <gungraun benches dir> [<saved baseline>]: every `worker:` case of
+# <cases.rs> ran its worker function exactly once in its last run (`cargo xtask worker-calls`, read from the Callgrind
+# output; with <saved baseline>, from the files `--save-baseline=<saved baseline>` wrote instead); a setup or a drop that
+# also ran it would inflate the case. Returns 1 when one did not, so the comparison is incomplete.
 check_worker_calls() {
   local status=0
-  (cd "$1" && cargo run --locked --quiet -p xtask -- worker-calls "$3" "$4") || status=$?
+  local -a saved=()
+  if [[ -n "${5:-}" ]]; then saved=(--saved-baseline "$5"); fi
+  (cd "$1" && cargo run --locked --quiet -p xtask -- worker-calls "${saved[@]}" "$3" "$4") || status=$?
   if ((status != 0)); then
     echo "bench-gate: $2: a worker: case did not run its worker function exactly once (worker-calls exit $status)"
     return 1
@@ -578,7 +581,7 @@ for package in "${head_packages[@]}"; do
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
-    if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches"; then
+    if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" base; then
       incomplete=1
     fi
     # No base benchmarks, so nothing is compared; this still catches a stale bench-removed.toml entry.
