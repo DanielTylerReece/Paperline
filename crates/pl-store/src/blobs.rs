@@ -43,6 +43,11 @@ const STREAM_BUFFER: usize = 256 * 1024;
 const CHUNK: usize = 64 * 1024;
 /// Why an install was refused.
 const DIFFERENT: &str = "a different blob is already cached under this name";
+/// Why a writer refuses more work: a write failed, so the file holds an unknown prefix.
+const WRITER_DONE: &str = "a blob writer is unusable after a failed write";
+/// Names [`temp_in`] tries before giving up (a name can be taken by another process that had the
+/// same pid, in another PID namespace such as a Flatpak sandbox or a container).
+const TEMP_ATTEMPTS: u64 = 8;
 
 /// Makes temp names unique inside one process.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -93,6 +98,13 @@ pub struct BlobWriter {
     limit: u64,
 }
 
+// B2 commits a writer on a blocking task (CR-B9: `BlobWriter: Send`); fail the build if a field
+// ever makes it `!Send`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<BlobWriter>();
+};
+
 /// One cached blob, as the eviction walk sees it.
 struct Entry {
     hash: Hash,
@@ -132,20 +144,62 @@ fn sync_parent(dir: &Path) -> Result<(), StoreError> {
 
 /// A new 0600 temp file `<stem>.<pid>.<seq>.part` in `dir`.
 fn temp_in(dir: &Path, stem: &str) -> Result<(PathBuf, File), StoreError> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("{stem}.{}.{seq}.part", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    Ok((path, file))
+    temp_in_with(dir, stem, &TMP_SEQ)
 }
 
-/// True when the regular file at `path` holds exactly the `len` bytes that `other` yields. Reads
-/// in fixed chunks: neither length sizes an allocation.
-fn same_content(path: &Path, len: u64, mut other: impl Read) -> Result<bool, StoreError> {
-    let mut file = File::open(path)?;
+/// [`temp_in`] with its sequence counter passed in, so a test can predict the names. A name that
+/// is taken (`create_new` never reuses one) moves on to the next sequence number, up to
+/// [`TEMP_ATTEMPTS`] names.
+fn temp_in_with(dir: &Path, stem: &str, seq: &AtomicU64) -> Result<(PathBuf, File), StoreError> {
+    let pid = std::process::id();
+    let mut attempt = 1;
+    loop {
+        let n = seq.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{stem}.{pid}.{n}.part"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < TEMP_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// What a cached name holds, compared with the bytes about to be installed under it.
+enum Existing {
+    /// The same bytes.
+    Same,
+    /// Other bytes, or not a regular file.
+    Different,
+    /// Nothing any more: evicted after it was seen.
+    Gone,
+}
+
+/// Compares the file at `path` with the `len` bytes that `other` yields. Reads in fixed chunks:
+/// neither length sizes an allocation. The failpoint `blobs::compare` lets a test evict `path`
+/// just before it is opened.
+fn compare_existing(path: &Path, len: u64, other: impl Read) -> Result<Existing, StoreError> {
+    fail::fail_point!("blobs::compare");
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Existing::Gone),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(if same_content(file, len, other)? {
+        Existing::Same
+    } else {
+        Existing::Different
+    })
+}
+
+/// True when the regular file `file` holds exactly the `len` bytes that `other` yields.
+fn same_content(mut file: File, len: u64, mut other: impl Read) -> Result<bool, StoreError> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != len {
         return Ok(false);
@@ -171,7 +225,8 @@ fn same_content(path: &Path, len: u64, mut other: impl Read) -> Result<bool, Sto
 /// Gives the synced temp file `tmp` the name `dest` with a hard link, which never replaces an
 /// existing name, then fsyncs the prefix directory, and its parent first when the prefix is new.
 /// A `dest` that already holds the same bytes is success; other bytes are `Corrupt`, and the
-/// cached file stays as it is. The caller removes `tmp`.
+/// cached file stays as it is. A `dest` evicted between the link and the compare is linked once
+/// more. The caller removes `tmp`.
 fn install(tmp: &Path, dest: &Path) -> Result<(), StoreError> {
     let prefix = dest
         .parent()
@@ -190,18 +245,72 @@ fn install(tmp: &Path, dest: &Path) -> Result<(), StoreError> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
-    match fs::hard_link(tmp, dest) {
-        Ok(()) => sync_dir(prefix),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let len = fs::metadata(tmp)?.len();
-            if same_content(dest, len, File::open(tmp)?)? {
-                Ok(())
-            } else {
-                Err(StoreError::Corrupt(DIFFERENT))
+    for _ in 0..2 {
+        match fs::hard_link(tmp, dest) {
+            Ok(()) => return sync_dir(prefix),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let len = fs::metadata(tmp)?.len();
+                match compare_existing(dest, len, File::open(tmp)?)? {
+                    Existing::Same => return Ok(()),
+                    Existing::Different => return Err(StoreError::Corrupt(DIFFERENT)),
+                    Existing::Gone => {}
+                }
             }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
     }
+    Err(StoreError::Io(io::Error::other(
+        "a cached blob was evicted twice while its name was installed",
+    )))
+}
+
+/// [`private_dir`], then fsyncs the parent of every directory it created, top down, so the new
+/// entries survive a crash (as [`install`] does for a prefix directory). When a parent sync
+/// fails, the directories it created are removed again, so the next call syncs once more.
+fn durable_private_dir(dir: &Path) -> Result<(), StoreError> {
+    let mut created = Vec::new();
+    let mut next = Some(dir);
+    while let Some(d) = next.filter(|d| !d.as_os_str().is_empty()) {
+        match fs::symlink_metadata(d) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => created.push(d),
+            Err(e) => return Err(e.into()),
+        }
+        next = d.parent();
+    }
+    private_dir(dir)?;
+    for d in created.iter().rev() {
+        let parent = d
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Err(error) = sync_parent(parent) {
+            for d in &created {
+                let _ = fs::remove_dir(d);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Total size of the regular files directly in `dir` (0 when it does not exist).
+fn files_bytes(dir: &Path) -> Result<u64, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        match entry?.metadata() {
+            Ok(meta) if meta.is_file() => total = total.saturating_add(meta.len()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(total)
 }
 
 /// Gives the synced file `tmp` the name `dest` unless `dest` exists: the first quarantined copy
@@ -264,15 +373,15 @@ fn remove_stale_temps(dir: &Path, age: Duration) -> Result<(), StoreError> {
 }
 
 impl BlobCache {
-    /// Opens the cache rooted at `dir`, creating it, `tmp/` and `index/` (0700) if needed, and
-    /// removes temp files that a crashed process left behind.
+    /// Opens the cache rooted at `dir`, creating it (and missing parents), `tmp/` and `index/`
+    /// (0700) if needed, each made durable in its parent, and removes temp files that a crashed
+    /// process left behind.
     pub fn open(dir: &Path) -> Result<BlobCache, StoreError> {
-        private_dir(dir)?;
+        durable_private_dir(dir)?;
         let tmp = dir.join(TMP_DIR);
-        private_dir(&tmp)?;
-        private_dir(&dir.join(INDEX_DIR))?;
+        durable_private_dir(&tmp)?;
+        durable_private_dir(&dir.join(INDEX_DIR))?;
         remove_stale_temps(&tmp, STALE_TMP)?;
-        sync_dir(dir)?;
         Ok(BlobCache {
             root: dir.to_path_buf(),
         })
@@ -300,27 +409,33 @@ impl BlobCache {
         self.map_in(Kind::Index, name)
     }
 
-    /// Stores the file blob `bytes`, which the caller has verified against `hash` (SHA-256).
-    /// A cached blob of that name with the same bytes is kept as it is; other bytes are
-    /// `Corrupt`. Over 2 GiB: `TooLarge`.
+    /// Stores the file blob `bytes` after checking that their SHA-256 is `hash`; anything else is
+    /// `HashMismatch` (a hash-of-hashes index name in particular, which belongs in
+    /// [`BlobCache::put_index`]). A cached blob of that name with the same bytes is kept as it
+    /// is; other bytes (a cached copy damaged on disk) are `Corrupt`. Over 2 GiB: `TooLarge`.
     pub fn put_verified(&self, hash: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         self.put_with_limit(hash, bytes, MAX_BLOB_BYTES)
     }
 
     fn put_with_limit(&self, hash: &Hash, bytes: &[u8], limit: u64) -> Result<(), StoreError> {
+        if !u64::try_from(bytes.len()).is_ok_and(|n| n <= limit) {
+            return Err(StoreError::Format(FormatError::TooLarge));
+        }
+        if Hash::of(bytes) != *hash {
+            return Err(StoreError::HashMismatch);
+        }
         self.put_in(Kind::File, hash, bytes, limit)
     }
 
-    /// Stores an index blob after checking its name itself: either the SHA-256 of `bytes` (also
-    /// for an index this build cannot parse, so it can be quarantined) or, through
-    /// `Index::parse_verified`, its hash of hashes. Any other name is `HashMismatch`. A cached
-    /// index of that name with the same bytes is kept as it is; other bytes (a second text with
-    /// the same child hashes) are `Corrupt`. Over 64 MiB: `TooLarge`.
+    /// Stores an index blob after checking it with `Index::parse_verified`: it must parse, and
+    /// `name` must be its SHA-256 or its hash of hashes. Anything else is `HashMismatch`. A
+    /// cached index of that name with the same bytes is kept as it is; other bytes (a second text
+    /// with the same child hashes) are `Corrupt`. Over 64 MiB: `TooLarge`, before any parsing.
     pub fn put_index(&self, name: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         if !u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_INDEX_BYTES) {
             return Err(StoreError::Format(FormatError::TooLarge));
         }
-        if Hash::of(bytes) != *name && Index::parse_verified(bytes, name).is_err() {
+        if Index::parse_verified(bytes, name).is_err() {
             return Err(StoreError::HashMismatch);
         }
         self.put_in(Kind::Index, name, bytes, MAX_INDEX_BYTES)
@@ -366,7 +481,8 @@ impl BlobCache {
 
     /// Removes least-recently-used blobs of either namespace for which `keep` is false until the
     /// cache holds at most `max_bytes`; returns the bytes freed (0 when the cache already fits).
-    /// `keep` protects a name in both namespaces.
+    /// `keep` protects a name in both namespaces. Temp files count towards the total but are
+    /// never removed here: one may belong to a stream in flight (`open` sweeps stale ones).
     pub fn evict_to(
         &self,
         max_bytes: u64,
@@ -375,7 +491,9 @@ impl BlobCache {
         let mut entries = self.entries()?;
         let mut total = entries
             .iter()
-            .fold(0u64, |sum, e| sum.saturating_add(e.size));
+            .fold(files_bytes(&self.root.join(TMP_DIR))?, |sum, e| {
+                sum.saturating_add(e.size)
+            });
         if total <= max_bytes {
             return Ok(0);
         }
@@ -400,12 +518,15 @@ impl BlobCache {
         Ok(freed)
     }
 
-    /// Total size of the cached blobs of both namespaces, in bytes.
+    /// Total size in bytes of the cached blobs of both namespaces and of the temp files (streams
+    /// in flight, leftovers not swept yet). Foreign files are not counted.
     pub fn size_bytes(&self) -> Result<u64, StoreError> {
         Ok(self
             .entries()?
             .iter()
-            .fold(0u64, |sum, e| sum.saturating_add(e.size)))
+            .fold(files_bytes(&self.root.join(TMP_DIR))?, |sum, e| {
+                sum.saturating_add(e.size)
+            }))
     }
 
     /// The directory holding the prefix directories of `kind`.
@@ -453,8 +574,12 @@ impl BlobCache {
         }
         let dest = self.path_in(kind, hash);
         match fs::symlink_metadata(&dest) {
-            Ok(_) if same_content(&dest, len, bytes)? => return Ok(()),
-            Ok(_) => return Err(StoreError::Corrupt(DIFFERENT)),
+            Ok(_) => match compare_existing(&dest, len, bytes)? {
+                Existing::Same => return Ok(()),
+                Existing::Different => return Err(StoreError::Corrupt(DIFFERENT)),
+                // Evicted since the check: absent, so it is written below.
+                Existing::Gone => {}
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -477,7 +602,8 @@ impl BlobCache {
     ) -> Result<(), StoreError> {
         let cached = self.path_in(kind, hash);
         let mut src = File::open(&cached)?;
-        private_dir(quarantine_dir)?;
+        durable_private_dir(quarantine_dir)?;
+        remove_stale_temps(quarantine_dir, STALE_TMP)?;
         let stem = kind.quarantine_stem(hash);
         let blob_dest = quarantine_dir.join(format!("{stem}.blob"));
         if !blob_dest.exists() {
@@ -573,7 +699,9 @@ impl BlobCache {
 }
 
 impl BlobWriter {
-    /// Appends `chunk`. More than 2 GiB in total is `TooLarge`.
+    /// Appends `chunk`. More than 2 GiB in total is `TooLarge`. A write that fails leaves an
+    /// unknown part of the chunk in the file, while the hash covers only whole chunks, so after
+    /// any write error the writer accepts nothing more and its commit fails.
     pub fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
         let len =
             u64::try_from(chunk.len()).map_err(|_| StoreError::Format(FormatError::TooLarge))?;
@@ -582,11 +710,11 @@ impl BlobWriter {
             .checked_add(len)
             .filter(|t| *t <= self.limit)
             .ok_or(StoreError::Format(FormatError::TooLarge))?;
-        let out = self
-            .out
-            .as_mut()
-            .ok_or(StoreError::Corrupt("blob writer already finished"))?;
-        write_chunk(out, chunk)?;
+        let out = self.out.as_mut().ok_or(StoreError::Corrupt(WRITER_DONE))?;
+        if let Err(error) = write_chunk(out, chunk) {
+            self.out = None;
+            return Err(error);
+        }
         self.hasher.update(chunk);
         self.written = total;
         Ok(())
@@ -596,10 +724,7 @@ impl BlobWriter {
     /// SHA-256 that differs is `HashMismatch`, and nothing is installed. A blob of that name
     /// already cached with the same bytes is kept, and the commit succeeds.
     pub fn commit(mut self) -> Result<(), StoreError> {
-        let out = self
-            .out
-            .take()
-            .ok_or(StoreError::Corrupt("blob writer already finished"))?;
+        let out = self.out.take().ok_or(StoreError::Corrupt(WRITER_DONE))?;
         let file = out
             .into_inner()
             .map_err(|e| StoreError::Io(e.into_error()))?;
@@ -835,12 +960,8 @@ mod tests {
     }
 
     #[test]
-    fn put_index_accepts_either_kind_of_name_and_refuses_any_other() {
+    fn put_index_accepts_exactly_the_names_parse_verified_accepts() {
         let (_dir, cache) = cache();
-        // Named by SHA-256, even when this build cannot parse it (a newer schema): it can still
-        // be cached and quarantined.
-        let newer = b"5\nwritten by a newer schema".to_vec();
-        cache.put_index(&Hash::of(&newer), &newer).unwrap();
         // Named by the hash of hashes (schema 3, rmfakecloud's root), or by its SHA-256.
         let v3 = v3_text(&[(Hash::of(b"x"), "a.content", 1)]);
         cache.put_index(&hoh(&v3), &v3).unwrap();
@@ -850,10 +971,13 @@ mod tests {
             &cache.get_index(&Hash::of(&v3)).unwrap().unwrap()[..],
             &v3[..]
         );
-        assert_eq!(
-            &cache.get_index(&Hash::of(&newer)).unwrap().unwrap()[..],
-            &newer[..]
-        );
+        // Bytes that do not parse as an index are refused, even under their own SHA-256.
+        let newer = b"5\nwritten by a newer schema".to_vec();
+        assert!(matches!(
+            cache.put_index(&Hash::of(&newer), &newer),
+            Err(StoreError::HashMismatch)
+        ));
+        assert!(cache.get_index(&Hash::of(&newer)).unwrap().is_none());
         let wrong = Hash::of(b"another name");
         assert!(matches!(
             cache.put_index(&wrong, &v3),
@@ -934,12 +1058,71 @@ mod tests {
         let (_dir, cache) = cache();
         let hash = Hash::of(b"right");
         cache.put_verified(&hash, b"right").unwrap();
+        // Damaged on disk after the install (the cache itself never writes a blob twice).
+        fs::write(cache.path_of(&hash), b"wrong").unwrap();
+        let damaged = ino(&cache.path_of(&hash));
         assert!(matches!(
-            cache.put_verified(&hash, b"wrong"),
+            cache.put_verified(&hash, b"right"),
             Err(StoreError::Corrupt(_))
         ));
-        assert_eq!(&cache.get(&hash).unwrap().unwrap()[..], b"right");
+        assert_eq!(
+            fs::read(cache.path_of(&hash)).unwrap(),
+            b"wrong",
+            "never replaced: verify_library quarantines it"
+        );
+        assert_eq!(ino(&cache.path_of(&hash)), damaged);
         assert_eq!(tmp_entries(&cache), 0);
+    }
+
+    #[test]
+    fn put_verified_refuses_bytes_that_do_not_match_the_name() {
+        let (_dir, cache) = cache();
+        let claimed = Hash::of(b"what the index says");
+        assert!(matches!(
+            cache.put_verified(&claimed, b"what the server sent"),
+            Err(StoreError::HashMismatch)
+        ));
+        assert!(!cache.contains(&claimed));
+        // A schema-3 index named by its hash of hashes is not a file blob: the empty index `3\n`
+        // is named e3b0c442…, which is not its SHA-256, so it never enters the file namespace.
+        assert!(matches!(
+            cache.put_verified(&Hash::EMPTY_SHA256, b"3\n"),
+            Err(StoreError::HashMismatch)
+        ));
+        assert!(!cache.contains(&Hash::EMPTY_SHA256));
+        assert_eq!(tmp_entries(&cache), 0);
+    }
+
+    // --- temp names survive a reused pid ---
+
+    #[test]
+    fn temp_in_skips_names_that_are_already_taken() {
+        let (_dir, cache) = cache();
+        let tmp = cache.root.join(TMP_DIR);
+        let pid = std::process::id();
+        for i in 0..3 {
+            fs::write(
+                tmp.join(format!("x.{pid}.{i}.part")),
+                b"another process, same pid",
+            )
+            .unwrap();
+        }
+        let seq = AtomicU64::new(0);
+        let (path, _file) = temp_in_with(&tmp, "x", &seq).unwrap();
+        assert_eq!(path, tmp.join(format!("x.{pid}.3.part")));
+    }
+
+    #[test]
+    fn temp_in_gives_up_when_every_attempt_is_taken() {
+        let (_dir, cache) = cache();
+        let tmp = cache.root.join(TMP_DIR);
+        let pid = std::process::id();
+        for i in 0..TEMP_ATTEMPTS {
+            fs::write(tmp.join(format!("x.{pid}.{i}.part")), b"taken").unwrap();
+        }
+        let seq = AtomicU64::new(0);
+        let err = temp_in_with(&tmp, "x", &seq).unwrap_err();
+        assert!(matches!(err, StoreError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
     }
 
     // --- streams (item 3e: commit returns no byte count, CR-B9) ---
@@ -1146,10 +1329,34 @@ mod tests {
         let hash = Hash::of(b"r");
         cache.put_verified(&hash, b"r").unwrap();
         let q = dir.path().join("q");
-        cache.quarantine(&hash, &"é".repeat(40_000), &q).unwrap();
-        let report = fs::read(q.join(format!("{}.report.txt", hash.to_hex()))).unwrap();
-        assert_eq!(report.len(), 65_536);
-        assert!(String::from_utf8(report).is_ok());
+        // One ASCII byte first: byte 65,536 then falls inside a two-byte character, so the cut
+        // has to step back one byte.
+        let report = format!("x{}", "é".repeat(40_000));
+        cache.quarantine(&hash, &report, &q).unwrap();
+        let kept = fs::read(q.join(format!("{}.report.txt", hash.to_hex()))).unwrap();
+        assert_eq!(kept.len(), 65_535);
+        assert!(String::from_utf8(kept).is_ok());
+    }
+
+    #[test]
+    fn quarantine_sweeps_stale_temp_files_from_its_directory() {
+        let (dir, cache) = cache();
+        let hash = Hash::of(b"q");
+        cache.put_verified(&hash, b"q").unwrap();
+        let q = dir.path().join("q");
+        fs::create_dir(&q).unwrap();
+        fs::write(q.join("old.1.1.part"), b"x").unwrap();
+        touch(&q.join("old.1.1.part"), 1_000);
+        fs::write(q.join("fresh.1.2.part"), b"y").unwrap();
+        cache.quarantine(&hash, "r", &q).unwrap();
+        assert!(
+            !q.join("old.1.1.part").exists(),
+            "left by a crashed process"
+        );
+        assert!(
+            q.join("fresh.1.2.part").exists(),
+            "may be another quarantine in progress"
+        );
     }
 
     // --- eviction and size ---
@@ -1217,16 +1424,34 @@ mod tests {
     }
 
     #[test]
-    fn size_bytes_counts_blobs_and_ignores_temp_and_foreign_files() {
+    fn evict_to_counts_temp_files_but_never_removes_them() {
+        let (_dir, cache) = cache();
+        let file = vec![3u8; 1000];
+        let hash = Hash::of(&file);
+        cache.put_verified(&hash, &file).unwrap();
+        let part = cache.root.join(TMP_DIR).join("x.1.1.part");
+        fs::write(&part, vec![0u8; 500]).unwrap();
+        assert_eq!(cache.size_bytes().unwrap(), 1500);
+        assert_eq!(cache.evict_to(1200, &|_: &Hash| false).unwrap(), 1000);
+        assert!(!cache.contains(&hash));
+        assert!(
+            part.exists(),
+            "a temp file may belong to a stream in flight"
+        );
+    }
+
+    #[test]
+    fn size_bytes_counts_blobs_and_temp_files_and_ignores_foreign_files() {
         let (_dir, cache) = cache();
         cache.put_verified(&Hash::of(b"abc"), b"abc").unwrap();
         cache.put_verified(&Hash::of(b"defgh"), b"defgh").unwrap();
         cache.put_index(&Hash::EMPTY_SHA256, b"3\n").unwrap();
+        // Temp files take disk space too: streams in flight and leftovers not swept yet.
         fs::write(cache.root.join(TMP_DIR).join("x.1.1.part"), vec![0u8; 100]).unwrap();
         fs::write(cache.root.join("README"), vec![0u8; 100]).unwrap();
         fs::write(cache.root.join(INDEX_DIR).join("README"), vec![0u8; 100]).unwrap();
         fs::create_dir(cache.root.join("zz")).unwrap();
         fs::write(cache.root.join("zz").join("not-a-hash"), vec![0u8; 100]).unwrap();
-        assert_eq!(cache.size_bytes().unwrap(), 10);
+        assert_eq!(cache.size_bytes().unwrap(), 110);
     }
 }

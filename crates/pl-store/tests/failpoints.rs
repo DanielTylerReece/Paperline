@@ -87,3 +87,102 @@ fn a_new_prefix_directory_is_made_durable_in_its_parent() {
     assert_eq!(tmp_entries(&root), 0);
     scenario.teardown();
 }
+
+#[test]
+fn a_failed_write_poisons_the_writer_so_commit_cannot_install_partial_bytes() {
+    let scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blobs");
+    let cache = BlobCache::open(&root).unwrap();
+    let bytes = b"one chunk";
+    let hash = Hash::of(bytes);
+    let mut writer = cache.put_stream(&hash).unwrap();
+    // One failure only: a retry of the same chunk would reach the disk.
+    fail::cfg("blobs::write", "1*return").unwrap();
+    let err = writer.write(bytes).unwrap_err();
+    assert!(storage_full(&err), "{err:?}");
+    // After a failed write the file holds an unknown prefix of the stream, so nothing more is
+    // accepted and nothing is installed.
+    assert!(writer.write(bytes).is_err());
+    assert!(writer.commit().is_err());
+    assert!(!cache.contains(&hash));
+    assert_eq!(tmp_entries(&root), 0);
+    scenario.teardown();
+}
+
+#[test]
+fn new_cache_and_quarantine_directories_are_made_durable_in_their_parents() {
+    let scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("account").join("blobs");
+
+    fail::cfg("blobs::sync_parent", "return").unwrap();
+    let err = BlobCache::open(&root).unwrap_err();
+    assert!(matches!(&err, StoreError::Io(_)), "{err:?}");
+    assert!(
+        !dir.path().join("account").exists(),
+        "directories whose parent sync failed are taken away again"
+    );
+    fail::remove("blobs::sync_parent");
+    let cache = BlobCache::open(&root).unwrap();
+    let hash = Hash::of(b"q");
+    cache.put_verified(&hash, b"q").unwrap();
+
+    // Nothing new to create: opening again and quarantining into an existing directory never
+    // reach the parent sync. A new quarantine directory does.
+    fail::cfg("blobs::sync_parent", "return").unwrap();
+    let cache = BlobCache::open(&root).unwrap();
+    let q = dir.path().join("quarantine");
+    let err = cache.quarantine(&hash, "r", &q).unwrap_err();
+    assert!(matches!(&err, StoreError::Io(_)), "{err:?}");
+    assert!(!q.exists());
+    assert!(cache.contains(&hash), "a failed quarantine keeps the blob");
+    fail::remove("blobs::sync_parent");
+    fs::create_dir(&q).unwrap();
+    fail::cfg("blobs::sync_parent", "return").unwrap();
+    cache.quarantine(&hash, "r", &q).unwrap();
+    assert!(!cache.contains(&hash));
+    scenario.teardown();
+}
+
+#[test]
+fn a_put_that_races_an_eviction_of_its_name_installs_the_blob() {
+    let scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blobs");
+    let cache = BlobCache::open(&root).unwrap();
+    let hash = Hash::of(b"raced");
+    cache.put_verified(&hash, b"raced").unwrap();
+    // Evicted between the existence check and the compare.
+    let dest = cache.path_of(&hash);
+    fail::cfg_callback("blobs::compare", move || {
+        let _ = fs::remove_file(&dest);
+    })
+    .unwrap();
+    cache.put_verified(&hash, b"raced").unwrap();
+    assert_eq!(&cache.get(&hash).unwrap().unwrap()[..], b"raced");
+    assert_eq!(tmp_entries(&root), 0);
+    scenario.teardown();
+}
+
+#[test]
+fn a_commit_that_races_an_eviction_of_its_name_installs_the_blob() {
+    let scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blobs");
+    let cache = BlobCache::open(&root).unwrap();
+    let hash = Hash::of(b"raced");
+    cache.put_verified(&hash, b"raced").unwrap();
+    let mut writer = cache.put_stream(&hash).unwrap();
+    writer.write(b"raced").unwrap();
+    // The link finds the name taken, and the blob is evicted before the compare opens it.
+    let dest = cache.path_of(&hash);
+    fail::cfg_callback("blobs::compare", move || {
+        let _ = fs::remove_file(&dest);
+    })
+    .unwrap();
+    writer.commit().unwrap();
+    assert_eq!(&cache.get(&hash).unwrap().unwrap()[..], b"raced");
+    assert_eq!(tmp_entries(&root), 0);
+    scenario.teardown();
+}
