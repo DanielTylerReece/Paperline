@@ -465,6 +465,41 @@ mod tests {
         assert!(notebook(7, 3, &SPEC) != notebook(8, 3, &SPEC));
         assert_eq!(pen_matrix_page(1), pen_matrix_page(1));
         assert_eq!(typed_text_page(2), typed_text_page(2));
+        assert_eq!(image_page(3), image_page(3));
+        assert_ne!(image_page(3), image_page(4));
+        assert_eq!(dense_page(3, 500), dense_page(3, 500));
+        assert_ne!(dense_page(3, 500), dense_page(4, 500));
+        assert_eq!(pen_page(3, 18, 4, 20), pen_page(3, 18, 4, 20));
+        assert_ne!(pen_page(3, 18, 4, 20), pen_page(4, 18, 4, 20));
+        let pdf = || b"%PDF-1.7 synthetic placeholder".to_vec();
+        assert!(pdf_shell(5, pdf(), 6, &[1, 4]) == pdf_shell(5, pdf(), 6, &[1, 4]));
+        assert!(pdf_shell(5, pdf(), 6, &[1, 4]) != pdf_shell(6, pdf(), 6, &[1, 4]));
+        let epub = || b"PK synthetic epub".to_vec();
+        assert!(epub_shell(5, epub(), Some(pdf()), 6) == epub_shell(5, epub(), Some(pdf()), 6));
+        assert!(epub_shell(5, epub(), Some(pdf()), 6) != epub_shell(6, epub(), Some(pdf()), 6));
+        let payload = |_: PayloadKind, seed: u64, pages: u32| {
+            format!("%PDF placeholder {seed} {pages}").into_bytes()
+        };
+        let shape = LibraryShape {
+            notebooks: 3,
+            pdfs: 2,
+            epubs: 1,
+            folders: 2,
+        };
+        let lib = library(9, &shape, &payload);
+        assert!(lib == library(9, &shape, &payload));
+        assert!(lib != library(10, &shape, &payload));
+        let doc = notebook(7, 3, &SPEC);
+        for schema in [Schema::V3, Schema::V4] {
+            assert_eq!(
+                doc_index(&doc, schema),
+                doc_index(&notebook(7, 3, &SPEC), schema)
+            );
+            assert_ne!(
+                doc_index(&doc, schema),
+                doc_index(&notebook(8, 3, &SPEC), schema)
+            );
+        }
     }
 
     #[test]
@@ -671,6 +706,20 @@ mod tests {
             f.blocks().iter().any(|b| b.header().kind == 0x0e)
                 && f.blocks().iter().any(|b| b.header().kind == 0x0f)
         );
+        for b in f
+            .blocks()
+            .iter()
+            .filter(|b| matches!(b.header().kind, 0x0e | 0x0f))
+        {
+            assert!(
+                matches!(
+                    b.view(),
+                    Some(BlockView::ImageInfo(_) | BlockView::Image(_))
+                ),
+                "kind {:#04x} parses to a typed image view, not the raw fallback",
+                b.header().kind
+            );
+        }
         let scene = f.scene().unwrap();
         assert!(scene.flags().has_images);
         assert_eq!(

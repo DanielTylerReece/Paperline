@@ -55,12 +55,15 @@ const DIRS: [(f32, f32); 16] = [
 ];
 
 /// Every view built here is a catalogued type at its catalogue version, so `encode_block` cannot
-/// fail; the fixture tests would catch an empty block (every page must parse).
+/// fail; if it ever does, that is a generator bug and the fixture panics rather than dropping
+/// the block.
+#[allow(clippy::expect_used)] // generator bug, test support only
 fn block(view: &BlockView, kind: u8, min: u8, cur: u8) -> Vec<u8> {
-    encode_block(view, kind, min, cur).unwrap_or_default()
+    encode_block(view, kind, min, cur).expect("encode_block")
 }
 
 fn raw_block(min: u8, cur: u8, kind: u8, payload: &[u8]) -> Vec<u8> {
+    // Image payloads are a few hundred bytes by construction, far below `u32::MAX`.
     let mut out = u32::try_from(payload.len())
         .unwrap_or(u32::MAX)
         .to_le_bytes()
@@ -385,6 +388,8 @@ impl Page {
                 });
             });
         });
+        // Every value written is small by construction (one asset, short name), so the
+        // overflow flag `into_bytes` ignores can never be set.
         self.images
             .extend(raw_block(3, 3, 0x0e, &info.into_bytes()));
         let id = self.alloc(1, 1);
@@ -415,6 +420,8 @@ impl Page {
                 }
             });
         });
+        // Small by construction (ids, a 16-float quad), so `into_bytes`'s ignored overflow flag
+        // can never be set.
         self.append(parent, id, 1, raw_block(2, 2, 0x0f, &w.into_bytes()));
         id
     }
