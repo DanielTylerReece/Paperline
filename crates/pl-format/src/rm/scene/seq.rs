@@ -23,8 +23,9 @@
 //! uses the same priority key but one global ready heap, so a continuation can lose to a
 //! sibling that was already waiting: B (2:20) and C (1:21) after A, D (1:25) after B gives
 //! A B C D there and A B D C here. Its heap is a determinism choice (it matches its earlier
-//! `sorted()` waves), not a device observation; YATA-style integration (Yjs `Item.integrate`,
-//! higher author first on ties) keeps a continuation with its run, as the stack does. Pinned by
+//! `sorted()` waves), not a device observation; YATA-style integration (Yjs `Item.integrate`
+//! with its tie direction reversed to higher author first) keeps a continuation with its run, as
+//! the stack does. Pinned by
 //! `a_continuation_is_placed_before_a_sibling_already_waiting`.
 //!
 //! RISK: the sibling rule and the traversal are on the on-device check list (spec §7.4). A wrong
@@ -383,9 +384,9 @@ mod tests {
     #[test]
     fn a_continuation_is_placed_before_a_sibling_already_waiting() {
         // B (2:20) and C (1:21) both follow A; D (1:25) was typed after B. The stack places D
-        // right after B (YATA-style integration, Yjs `Item.integrate`): A B D C. rmscene's global
-        // ready heap would take C (1, 21) before D (1, 25) and give A B C D. On-device check
-        // list (spec §7.4).
+        // right after B (YATA-style integration, Yjs `Item.integrate` with ties reversed to
+        // higher author first): A B D C. rmscene's global ready heap would take C (1, 21)
+        // before D (1, 25) and give A B C D. On-device check list (spec §7.4).
         let a = e(1, 10, 1, N, N);
         let b = e(2, 20, 1, id(1, 10), N);
         let c = e(1, 21, 1, id(1, 10), N);
