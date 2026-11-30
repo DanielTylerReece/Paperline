@@ -3,11 +3,28 @@
 //! collection with attributes `{application: "paperline", kind, scope}`, a "plain" session,
 //! unlocking through asynchronous prompts. Calls table and error mapping: Task A13.
 //!
-//! What the service sends is bounded before Paperline acts on it: zbus refuses messages over
-//! 128 MiB and allocates only for data that actually arrived; on top of that a secret longer than
-//! `MAX_SECRET_BYTES` is refused (and zeroed), one `delete` acts on at most `MAX_ITEMS` items, at
-//! most `MAX_COMM_BYTES` of the owner's process name are read, and every call, the connection
-//! handshake and an unlock prompt have a timeout.
+//! **Bounds.** What the service sends is bounded before it is deserialized. zbus refuses messages
+//! over 128 MiB and reads each into one allocation of its exact length. Every reply whose type
+//! holds an array or a variant (`OpenSession`, `SearchItems`, `Unlock`, `GetSecrets`,
+//! `Properties.Get`), and every `Completed` signal, is refused when its body is over
+//! `MAX_REPLY_BYTES`, before anything in it is deserialized (`call_checked`, `within_limit`).
+//! Replies of fixed shape (`o`, `(oo)`, nothing) allocate no more than their own size. On top of
+//! that a secret is at most `MAX_SECRET_BYTES` (64 KiB) either way, one `delete` acts on at most
+//! `MAX_ITEMS` items, at most `MAX_COMM_BYTES` of the owner's process name are read, and every
+//! call, the connection handshake and an unlock prompt have a timeout.
+//!
+//! **Copies of a secret that are never zeroed.** Everything Paperline itself holds is
+//! `Zeroizing`. What remains is inside zbus and outside the process:
+//! - `get`: the reply's message buffer, one copy (zbus reads a message into a single allocation of
+//!   its exact length), freed un-zeroed when the reply is dropped at the end of `get_once`. The
+//!   value is deserialized borrowed from that buffer and copied once, at its length, into the
+//!   returned `Secret`.
+//! - `set`: zbus serializes the call's body into a growing buffer, then copies it into the message
+//!   buffer. That body buffer, any reallocation of it made after the secret was written (each one
+//!   frees the previous copy), and the message buffer are freed un-zeroed. Avoiding them would
+//!   need zbus's `unsafe` raw-body builder.
+//! - Outside this process the bus daemon and the keyring daemon necessarily see the value, as the
+//!   session is "plain" (open decision #17, option (a)).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -15,18 +32,18 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
-use zbus::proxy::CacheProperties;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, Variant};
-use zeroize::Zeroizing;
 
 use crate::proxies::{CollectionProxy, ItemProxy, PromptProxy, ServiceProxy};
 use crate::secret::{Secret, SecretKey};
-use crate::store::{BoxFuture, SecretError, SecretStore};
+use crate::store::{BoxFuture, MAX_SECRET_BYTES, SecretError, SecretStore, limits_exceeded};
 
 #[cfg(test)]
 mod fake;
 
 const BUS_NAME: &str = "org.freedesktop.secrets";
+const COLLECTION_INTERFACE: &str = "org.freedesktop.Secret.Collection";
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const LABEL_PROPERTY: &str = "org.freedesktop.Secret.Item.Label";
 const ATTRIBUTES_PROPERTY: &str = "org.freedesktop.Secret.Item.Attributes";
 const NO_OBJECT: &str = "/";
@@ -38,17 +55,22 @@ const TIMEOUTS: Timeouts = Timeouts {
     call: Duration::from_secs(10),
     prompt: Duration::from_secs(300),
 };
-/// Longest secret Paperline stores, or accepts from a service: the M1 token-response limit.
-/// Device tokens, passwords and keys are far smaller.
-const MAX_SECRET_BYTES: usize = 64 * 1024;
-/// Most items one `delete` acts on. `CreateItem` with `replace` keeps one item per key, so more
-/// means a misbehaving service; refusing bounds the calls one operation makes.
+/// Most items one `delete` removes. `CreateItem` with `replace` keeps one item per key, so more
+/// means a keyring that kept duplicates; each call then removes this many and makes progress.
 const MAX_ITEMS: usize = 64;
+/// Longest reply (or signal) body Paperline deserializes: 256 KiB, four times `MAX_SECRET_BYTES`.
+/// The largest legitimate replies are `GetSecrets` for one item (at most `MAX_SECRET_BYTES` plus a
+/// few hundred bytes of paths and content type) and `SearchItems` naming `MAX_ITEMS` items (64
+/// paths at a generous 1 KiB each, both lists: 128 KiB). The headroom also lets `SearchItems` name
+/// a few thousand duplicates, so `delete` can work through them. A reply under the cap allocates at
+/// most a small multiple of its size when deserialized.
+const MAX_REPLY_BYTES: usize = 4 * MAX_SECRET_BYTES;
 /// Most bytes read from `/proc/<pid>/comm` (the kernel writes at most 16).
 const MAX_COMM_BYTES: u64 = 64;
-/// The standard D-Bus error name for an exceeded limit, reported when a secret or a service's
-/// reply exceeds one of the limits above.
-const LIMITS_EXCEEDED: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+
+/// A secret on the bus, borrowed from the reply that carries it: (session, parameters, value,
+/// content type), signature `(oayays)`.
+type WireSecret<'m> = (ObjectPath<'m>, &'m [u8], &'m [u8], &'m str);
 
 #[derive(Clone, Copy)]
 struct Timeouts {
@@ -93,11 +115,12 @@ impl Session {
         }
     }
 
-    /// The secret in the `parameters` and `value` fields of a struct from the service (`plain`
-    /// sends no parameters).
-    fn decode(&self, _parameters: Vec<u8>, value: Vec<u8>) -> Secret {
+    /// The secret in the `parameters` and `value` fields of a struct from the service, both still
+    /// borrowed from the reply: one copy, allocated at its length, into the `Secret` (`plain` sends
+    /// no parameters).
+    fn decode(&self, _parameters: &[u8], value: &[u8]) -> Secret {
         match self.transfer {
-            Transfer::Plain => Secret::new(value),
+            Transfer::Plain => Secret::new(value.to_vec()),
         }
     }
 }
@@ -165,8 +188,28 @@ fn fatal(fail: Fail) -> SecretError {
     }
 }
 
-fn limits_exceeded() -> SecretError {
-    SecretError::Dbus(LIMITS_EXCEEDED.to_owned())
+/// Refuses `message` when its body is over `MAX_REPLY_BYTES`; nothing in it has been read.
+fn within_limit(message: &zbus::Message) -> Result<(), Fail> {
+    if message.body().len() > MAX_REPLY_BYTES {
+        Err(Fail::Fatal(limits_exceeded()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Calls `method` on `proxy` and returns the reply once `within_limit` has passed it, for every
+/// call whose reply holds an array or a variant.
+async fn call_checked<B>(
+    proxy: &zbus::Proxy<'_>,
+    method: &str,
+    body: &B,
+) -> Result<zbus::Message, Fail>
+where
+    B: zbus::export::serde::Serialize + zbus::DynamicType,
+{
+    let reply = proxy.call_method(method, body).await?;
+    within_limit(&reply)?;
+    Ok(reply)
 }
 
 /// The attributes of `key` (spec §12.2).
@@ -269,10 +312,12 @@ impl SecretService {
     /// Opens a session (`OpenSession`); the one place a session's transfer is negotiated.
     async fn open_session(&self) -> Result<Session, Fail> {
         let transfer = Transfer::Plain;
-        let (_output, path) = ServiceProxy::new(&self.conn)
-            .await?
-            .open_session(transfer.algorithm(), &Variant::from(""))
-            .await?;
+        let service = ServiceProxy::new(&self.conn).await?;
+        let input = (transfer.algorithm(), Variant::from(""));
+        let reply = call_checked(service.inner(), "OpenSession", &input).await?;
+        let body = reply.body();
+        // `plain` answers with an empty output; only the session path is kept.
+        let (_output, path): (Variant<'_>, OwnedObjectPath) = body.deserialize()?;
         Ok(Session { path, transfer })
     }
 
@@ -300,6 +345,26 @@ impl SecretService {
         Ok(path)
     }
 
+    /// The collection's `Locked` property, read uncached through `Properties.Get`.
+    async fn collection_locked(&self, path: &OwnedObjectPath) -> Result<bool, Fail> {
+        let properties =
+            zbus::Proxy::new(&self.conn, BUS_NAME, path.as_ref(), PROPERTIES_INTERFACE).await?;
+        let reply = call_checked(&properties, "Get", &(COLLECTION_INTERFACE, "Locked")).await?;
+        let body = reply.body();
+        let locked: Variant<'_> = body.deserialize()?;
+        Ok(bool::try_from(&locked)?)
+    }
+
+    /// `SearchItems` for `key`: the unlocked and the locked matching items.
+    async fn search(
+        &self,
+        key: &SecretKey,
+    ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), Fail> {
+        let service = ServiceProxy::new(&self.conn).await?;
+        let reply = call_checked(service.inner(), "SearchItems", &attributes(key)).await?;
+        Ok(reply.body().deserialize()?)
+    }
+
     /// Shows a prompt and waits for its `Completed` signal without blocking a thread.
     async fn run_prompt(&self, path: OwnedObjectPath) -> Result<(), Fail> {
         let prompt = PromptProxy::new(&self.conn, path).await?;
@@ -314,6 +379,7 @@ impl SecretService {
             return Err(Fail::Fatal(SecretError::Locked));
         };
         let signal = signal.ok_or(Fail::Fatal(SecretError::Unavailable))?;
+        within_limit(signal.message())?;
         if *signal.args()?.dismissed() {
             Err(Fail::Fatal(SecretError::Locked))
         } else {
@@ -323,7 +389,13 @@ impl SecretService {
 
     async fn unlock(&self, objects: &[OwnedObjectPath]) -> Result<(), Fail> {
         let refs: Vec<ObjectPath<'_>> = objects.iter().map(|p| p.as_ref()).collect();
-        let (_unlocked, prompt) = ServiceProxy::new(&self.conn).await?.unlock(&refs).await?;
+        let service = ServiceProxy::new(&self.conn).await?;
+        let prompt = {
+            let reply = call_checked(service.inner(), "Unlock", &refs).await?;
+            let body = reply.body();
+            let (_unlocked, prompt): (Vec<ObjectPath<'_>>, OwnedObjectPath) = body.deserialize()?;
+            prompt
+        };
         if prompt.as_str() == NO_OBJECT {
             Ok(())
         } else {
@@ -332,8 +404,7 @@ impl SecretService {
     }
 
     async fn get_once(&self, state: &mut State, key: &SecretKey) -> Result<Option<Secret>, Fail> {
-        let service = ServiceProxy::new(&self.conn).await?;
-        let (unlocked, locked) = service.search_items(attributes(key)).await?;
+        let (unlocked, locked) = self.search(key).await?;
         let item = match (unlocked.into_iter().next(), locked.into_iter().next()) {
             (Some(item), _) => item,
             (None, Some(item)) => {
@@ -343,26 +414,24 @@ impl SecretService {
             (None, None) => return Ok(None),
         };
         let session = self.session(state).await?;
-        let secrets = service
-            .get_secrets(&[item.as_ref()], &session.path.as_ref())
-            .await?;
-        // Every value is zeroed when dropped, including any the service sent unasked.
-        let mut wanted = None;
-        for (path, (_session, parameters, value, _content_type)) in secrets {
-            let value = Zeroizing::new(value);
-            if path == item {
-                wanted = Some((parameters, value));
-            }
-        }
+        let service = ServiceProxy::new(&self.conn).await?;
+        let request = (vec![item.as_ref()], session.path.as_ref());
+        let reply = call_checked(service.inner(), "GetSecrets", &request).await?;
+        let body = reply.body();
+        // Borrowed from the reply's buffer: values the service sent unasked are never copied, and
+        // the wanted one is copied only into the `Secret`.
+        let secrets: HashMap<ObjectPath<'_>, WireSecret<'_>> = body.deserialize()?;
+        let wanted = secrets
+            .iter()
+            .find(|(path, _)| path.as_str() == item.as_str());
         match wanted {
             None => Ok(None),
-            Some((_, value)) if value.len() > MAX_SECRET_BYTES => {
+            Some((_, (_, _, value, _))) if value.len() > MAX_SECRET_BYTES => {
                 Err(Fail::Fatal(limits_exceeded()))
             }
-            // Moves the buffer into the `Secret`: no copy is left behind.
-            Some((parameters, mut value)) => Ok(Some(
-                session.decode(parameters, std::mem::take(&mut *value)),
-            )),
+            Some((_, (_session, parameters, value, _content_type))) => {
+                Ok(Some(session.decode(parameters, value)))
+            }
         }
     }
 
@@ -373,14 +442,10 @@ impl SecretService {
         value: &Secret,
     ) -> Result<(), Fail> {
         let path = self.collection(state).await?;
-        let collection = CollectionProxy::builder(&self.conn)
-            .path(path.clone())
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await?;
-        if collection.locked().await? {
+        if self.collection_locked(&path).await? {
             self.unlock(std::slice::from_ref(&path)).await?;
         }
+        let collection = CollectionProxy::new(&self.conn, path.as_ref()).await?;
         let session = self.session(state).await?;
         let label = key.label();
         let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
@@ -400,14 +465,23 @@ impl SecretService {
         Ok(())
     }
 
+    /// Deletes up to `MAX_ITEMS` matching items. More can match only on a keyring that kept
+    /// duplicates; each call then removes a bounded batch, and the next call the rest.
     async fn delete_once(&self, key: &SecretKey) -> Result<(), Fail> {
-        let (unlocked, locked) = ServiceProxy::new(&self.conn)
-            .await?
-            .search_items(attributes(key))
-            .await?;
-        if unlocked.len().saturating_add(locked.len()) > MAX_ITEMS {
-            return Err(Fail::Fatal(limits_exceeded()));
+        let (unlocked, locked) = self.search(key).await?;
+        let found = unlocked.len().saturating_add(locked.len());
+        if found > MAX_ITEMS {
+            tracing::warn!(
+                found,
+                deleting = MAX_ITEMS,
+                "more matching keyring items than one delete removes; the rest remain until the next delete"
+            );
         }
+        let unlocked: Vec<OwnedObjectPath> = unlocked.into_iter().take(MAX_ITEMS).collect();
+        let locked: Vec<OwnedObjectPath> = locked
+            .into_iter()
+            .take(MAX_ITEMS.saturating_sub(unlocked.len()))
+            .collect();
         if !locked.is_empty() {
             self.unlock(&locked).await?;
         }
@@ -849,8 +923,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn more_matching_items_than_the_limit_are_refused_before_any_is_deleted() {
-        let (bus, _server, state) = fake(FakeState::default()).await;
+    async fn delete_removes_at_most_the_limit_per_call_and_the_next_call_the_rest() {
+        let (bus, server, state) = fake(FakeState::default()).await;
         let store = SecretService::connect(Some(bus.address.as_str()))
             .await
             .unwrap();
@@ -859,14 +933,91 @@ mod tests {
             .into_iter()
             .map(|(a, v)| (a.to_owned(), v.to_owned()))
             .collect();
-        for _ in 0..=MAX_ITEMS {
-            state
-                .lock()
-                .unwrap()
-                .insert(owned.clone(), b"password".to_vec());
+        // A keyring that ignored `replace` and kept duplicates.
+        for _ in 0..MAX_ITEMS + 5 {
+            fake::insert_served(&server, &state, owned.clone(), b"password".to_vec()).await;
         }
-        assert_eq!(store.delete(&k).await.unwrap_err(), limits_exceeded());
-        assert_eq!(state.lock().unwrap().items.len(), MAX_ITEMS + 1);
+        store.delete(&k).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().items.len(),
+            5,
+            "one call deletes MAX_ITEMS"
+        );
+        store.delete(&k).await.unwrap();
+        assert!(
+            state.lock().unwrap().items.is_empty(),
+            "the next call deletes the rest"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_search_reply_is_refused_before_it_is_read() {
+        let (bus, _server, state) = fake(FakeState::default()).await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let k = key(SecretKind::DeviceToken, SCOPE);
+        store.set(&k, Secret::new(b"token".to_vec())).await.unwrap();
+        // About 330 KiB of junk paths after the real item, well over the reply cap. Read without
+        // the cap, the reply would still name the real item first and `get` would succeed.
+        state.lock().unwrap().pad_search = 6_000;
+        assert_eq!(store.get(&k).await.err(), Some(limits_exceeded()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_secrets_reply_is_refused_before_it_is_read() {
+        let (bus, _server, state) = fake(FakeState::default()).await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let k = key(SecretKind::DeviceToken, SCOPE);
+        store.set(&k, Secret::new(b"token".to_vec())).await.unwrap();
+        // 300 unasked 1 KiB entries beside the real one, well over the reply cap.
+        state.lock().unwrap().pad_secrets = 300;
+        assert_eq!(store.get(&k).await.err(), Some(limits_exceeded()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_prompt_result_is_refused_before_it_is_read() {
+        let (bus, _server, state) = fake(FakeState {
+            locked: true,
+            pad_completed: 300 * 1024,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let err = store
+            .set(
+                &key(SecretKind::DeviceToken, SCOPE),
+                Secret::new(b"token".to_vec()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, limits_exceeded());
+        assert!(state.lock().unwrap().items.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_test_bus_can_start_no_service() {
+        // No service directories in its configuration: nothing outside the test, a keyring
+        // daemon least of all, can be activated on the private bus.
+        let bus = TestBus::start();
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .unwrap();
+        let names: Vec<String> = zbus::fdo::DBusProxy::new(&conn)
+            .await
+            .unwrap()
+            .list_activatable_names()
+            .await
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        assert_eq!(names, vec!["org.freedesktop.DBus".to_owned()]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

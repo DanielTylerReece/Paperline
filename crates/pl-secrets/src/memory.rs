@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use crate::secret::{Secret, SecretKey};
-use crate::store::{BoxFuture, SecretError, SecretStore};
+use crate::store::{BoxFuture, MAX_SECRET_BYTES, SecretError, SecretStore, limits_exceeded};
 
 /// Secrets for this session only.
 pub struct MemoryStore {
@@ -49,6 +49,10 @@ impl SecretStore for MemoryStore {
         value: Secret,
     ) -> BoxFuture<'a, Result<(), SecretError>> {
         Box::pin(async move {
+            // The same limit as the Secret Service backend, so both stores accept the same values.
+            if value.expose().len() > MAX_SECRET_BYTES {
+                return Err(limits_exceeded());
+            }
             let mut items = self.items.lock().map_err(|_| SecretError::Unavailable)?;
             items.insert(key.clone(), value);
             Ok(())
@@ -82,6 +86,29 @@ mod tests {
             kind,
             scope: scope.to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_value_above_64_kib_is_refused_like_the_keyring() {
+        let store = MemoryStore::new();
+        let k = key(SecretKind::DeviceToken, "a");
+        store
+            .set(&k, Secret::new(vec![7; 64 * 1024]))
+            .await
+            .unwrap();
+        let refused = store
+            .set(&k, Secret::new(vec![8; 64 * 1024 + 1]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            SecretError::Dbus("org.freedesktop.DBus.Error.LimitsExceeded".to_owned())
+        );
+        let kept = store.get(&k).await.unwrap().unwrap();
+        assert!(
+            kept.expose().len() == 64 * 1024 && kept.expose().iter().all(|&b| b == 7),
+            "the stored value is unchanged"
+        );
     }
 
     #[tokio::test]

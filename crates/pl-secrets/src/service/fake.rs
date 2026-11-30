@@ -106,6 +106,12 @@ pub(super) struct FakeState {
     pub(super) prompts_dismissed: u32,
     /// `CreateItem` fails with an error whose message echoes the secret it was given.
     pub(super) reject_create: bool,
+    /// `SearchItems` appends this many junk paths to its second list (oversized replies).
+    pub(super) pad_search: usize,
+    /// `GetSecrets` adds this many unasked entries of 1 KiB each (oversized replies).
+    pub(super) pad_secrets: usize,
+    /// `Completed` carries a result of this many bytes instead of an empty string.
+    pub(super) pad_completed: usize,
     // Visible because the tests build states with `..FakeState::default()`, which needs every
     // field in scope.
     pub(super) next: u32,
@@ -123,27 +129,51 @@ impl Default for FakeState {
             prompts_shown: 0,
             prompts_dismissed: 0,
             reject_create: false,
+            pad_search: 0,
+            pad_secrets: 0,
+            pad_completed: 0,
             next: 0,
         }
     }
 }
 
-impl FakeState {
-    /// Adds an item straight to the state (no `Item` object is served for it), for tests that
-    /// need contents `CreateItem` would not produce.
-    pub(super) fn insert(&mut self, attributes: HashMap<String, String>, secret: Vec<u8>) {
-        self.next += 1;
-        let path = format!("{COLLECTION}/i{}", self.next);
-        self.items.push(FakeItem {
-            path,
+pub(super) type Shared = Arc<Mutex<FakeState>>;
+
+/// Adds an item and serves its `Item` object, as `CreateItem` without `replace` would: for tests
+/// that need duplicates, which the client itself never creates.
+pub(super) async fn insert_served(
+    server: &zbus::Connection,
+    state: &Shared,
+    attributes: HashMap<String, String>,
+    secret: Vec<u8>,
+) {
+    let item = {
+        let mut s = state.lock().unwrap();
+        s.next += 1;
+        let item = format!("{COLLECTION}/i{}", s.next);
+        s.items.push(FakeItem {
+            path: item.clone(),
             attributes,
             label: String::new(),
             secret,
         });
-    }
+        item
+    };
+    let served = Item {
+        state: Arc::clone(state),
+        path: item.clone(),
+    };
+    let _ = server
+        .object_server()
+        .at(item.as_str(), served)
+        .await
+        .expect("serve the item");
 }
 
-pub(super) type Shared = Arc<Mutex<FakeState>>;
+/// `n` junk object paths, about 50 bytes each on the wire.
+fn junk(n: usize) -> impl Iterator<Item = OwnedObjectPath> {
+    (0..n).map(|i| path(&format!("{COLLECTION}/junk{i:06}")))
+}
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.Secret.Error")]
@@ -208,9 +238,12 @@ impl Service {
             .map(|i| path(&i.path))
             .collect();
         if s.locked {
-            (Vec::new(), found)
+            (
+                Vec::new(),
+                found.into_iter().chain(junk(s.pad_search)).collect(),
+            )
         } else {
-            (found, Vec::new())
+            (found, junk(s.pad_search).collect())
         }
     }
 
@@ -267,6 +300,17 @@ impl Service {
                     )
                 })
             })
+            .chain(junk(s.pad_secrets).map(|unasked| {
+                (
+                    unasked,
+                    (
+                        session.clone(),
+                        Vec::new(),
+                        vec![0u8; 1024],
+                        "application/octet-stream".to_owned(),
+                    ),
+                )
+            }))
             .collect())
     }
 
@@ -367,19 +411,25 @@ impl Prompt {
         _window_id: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), FakeError> {
-        let dismissed = {
+        let (dismissed, pad) = {
             let mut s = self.state.lock().unwrap();
             s.prompts_shown += 1;
-            match s.answer {
+            let dismissed = match s.answer {
                 PromptAnswer::Accept => {
                     s.locked = false;
                     false
                 }
                 PromptAnswer::Dismiss => true,
                 PromptAnswer::Ignore => return Ok(()),
-            }
+            };
+            (dismissed, s.pad_completed)
         };
-        Self::completed(&emitter, dismissed, Variant::from(""))
+        let result = if pad == 0 {
+            Variant::from("")
+        } else {
+            Variant::from(vec![0u8; pad])
+        };
+        Self::completed(&emitter, dismissed, result)
             .await
             .map_err(FakeError::ZBus)
     }

@@ -12,6 +12,19 @@ use crate::service::SecretService;
 /// A boxed, sendable future: keeps `SecretStore` object-safe without `async-trait`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Longest secret any store keeps (64 KiB, the M1 token-response limit); device tokens,
+/// passwords and keys are far smaller. Every store applies it, so one that accepts a value never
+/// hands back a value another store would refuse.
+pub(crate) const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+/// The standard D-Bus error name for an exceeded limit, which Paperline also reports for its own.
+const LIMITS_EXCEEDED: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+
+/// The error for a value or a service reply over one of Paperline's limits.
+pub(crate) fn limits_exceeded() -> SecretError {
+    SecretError::Dbus(LIMITS_EXCEEDED.to_owned())
+}
+
 /// Why a keyring call failed. Texts carry fixed words and D-Bus error names only.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SecretError {
@@ -21,7 +34,9 @@ pub enum SecretError {
     /// No Secret Service answers on the session bus.
     #[error("no keyring available")]
     Unavailable,
-    /// The service returned another D-Bus error (its error name).
+    /// A D-Bus error, by name only: one the service returned, or
+    /// `org.freedesktop.DBus.Error.LimitsExceeded` when a value to store, or a reply from the
+    /// service, is over Paperline's own limits (a 64 KiB secret; a bounded reply size).
     #[error("keyring error: {0}")]
     Dbus(String),
 }
@@ -30,7 +45,8 @@ pub enum SecretError {
 pub trait SecretStore: Send + Sync {
     /// The secret for `key`, if one is stored.
     fn get<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<Option<Secret>, SecretError>>;
-    /// Stores (or replaces) the secret for `key`.
+    /// Stores (or replaces) the secret for `key`. Every store refuses a value longer than 64 KiB
+    /// with `SecretError::Dbus("org.freedesktop.DBus.Error.LimitsExceeded")` and keeps what it held.
     fn set<'a>(
         &'a self,
         key: &'a SecretKey,
