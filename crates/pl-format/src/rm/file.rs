@@ -11,7 +11,6 @@
 
 use crate::ids::FormatError;
 use crate::rm::blocks::BlockView;
-use crate::rm::wire::Reader;
 use bytes::Bytes;
 use std::cell::Cell;
 
@@ -25,7 +24,8 @@ pub const MAX_RM_BYTES: usize = 1 << 31;
 /// group placement, tombstone) and per tree node, after a fixed preamble of four blocks
 /// (R3 §2.3), so the count follows what is drawn on one page; 2^20 is far beyond any page drawn
 /// by hand. The limit bounds the block table: a block header is only eight bytes, so without it
-/// a 2 GiB file of empty blocks would allocate 2^28 `Block`s, about 14 GiB.
+/// a 2 GiB file of empty blocks would allocate 2^28 `Block`s. With it the table is at most
+/// 2^20 × 264 bytes (each `Block` holds its typed view inline), about 264 MiB.
 pub(crate) const MAX_RM_BLOCKS: usize = 1 << 20;
 
 /// True if a file of `len` bytes exceeds [`MAX_RM_BYTES`].
@@ -52,6 +52,14 @@ pub struct BlockHeader {
     pub kind: u8,
 }
 
+impl BlockHeader {
+    /// True if the type is outside the catalogue, or the current or minimum version is above
+    /// it. The one test behind both `RmFile::is_newer_than_catalogue` and the view rule.
+    pub(crate) fn is_newer_than_catalogue(&self) -> bool {
+        catalogue_cur(self.kind).is_none_or(|cur| self.cur_version > cur || self.min_version > cur)
+    }
+}
+
 /// One block: its header, its raw payload and, when the type is known, a typed view.
 pub struct Block {
     header: BlockHeader,
@@ -75,20 +83,12 @@ pub(crate) fn catalogue_cur(kind: u8) -> Option<u8> {
 
 impl Block {
     fn new(header: BlockHeader, raw: Bytes, payload_offset: usize) -> Result<Block, FormatError> {
-        // Until typed views exist (A3) every block is scanned generically: top-level ids and
-        // register timestamps. A payload that is not a tag sequence stops the scan; that is fine
-        // because the scan is best effort here and A3 replaces it for every catalogued type.
         let max = Cell::new(0u64);
-        let mut reader = Reader::new(&raw, payload_offset, &max);
-        while !reader.at_end() {
-            if reader.skip_field().is_err() {
-                break;
-            }
-        }
+        let view = crate::rm::blocks::parse_view(header, &raw, payload_offset, &max)?;
         Ok(Block {
             header,
             raw,
-            view: None,
+            view,
             max_counter: max.get(),
         })
     }
@@ -103,8 +103,15 @@ impl Block {
         &self.raw
     }
 
-    /// The typed view: `Some(BlockView::Unknown)` for a type outside the catalogue, `None` when a
-    /// catalogued type could not be read as its known layout (a newer version).
+    /// The typed view (R3 §2.4):
+    /// - `Some(BlockView::Unknown)` for a type outside the catalogue;
+    /// - `Some(typed)` for a catalogued type that parses;
+    /// - `None` for a catalogued type that does not parse and is marked newer than the catalogue
+    ///   (current or minimum version above it; the page is read-only), or for an image block
+    ///   (`0x0E`/`0x0F`, layout unverified) that does not parse.
+    ///
+    /// A catalogued type that is not newer and does not parse makes `RmFile::parse` fail
+    /// (spec §13.1 "Malformed file").
     pub fn view(&self) -> Option<&BlockView> {
         self.view.as_ref()
     }
@@ -188,9 +195,23 @@ impl RmFile {
     /// it (spec §7.3: such a page is read-only, VIEW-12). A minimum version above the catalogue
     /// means the writer says this build cannot read the block, so it errs on the read-only side.
     pub fn is_newer_than_catalogue(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            catalogue_cur(b.header.kind)
-                .is_none_or(|cur| b.header.cur_version > cur || b.header.min_version > cur)
+        self.blocks
+            .iter()
+            .any(|b| b.header.is_newer_than_catalogue())
+    }
+
+    /// The index of `author` in this file's author table (R3 §2.4), if registered with an index
+    /// that fits a `CrdtId` (1..=255). Index 0 is the implicit initial author, never a
+    /// registration, so an entry claiming it is ignored.
+    pub fn author_index(&self, author: uuid::Uuid) -> Option<u8> {
+        self.blocks.iter().find_map(|b| match b.view() {
+            Some(BlockView::AuthorIds(table)) => table
+                .authors
+                .iter()
+                .find(|(_, uuid)| *uuid == author)
+                .and_then(|(index, _)| u8::try_from(*index).ok())
+                .filter(|index| *index >= 1),
+            _ => None,
         })
     }
 }
@@ -199,17 +220,10 @@ impl RmFile {
 mod tests {
     use super::*;
     use crate::ids::FormatError;
-
-    /// A file made of the header and the given `(min, cur, kind, payload)` blocks.
-    pub(crate) fn file(blocks: &[(u8, u8, u8, &[u8])]) -> Vec<u8> {
-        let mut out = HEADER.to_vec();
-        for (min, cur, kind, payload) in blocks {
-            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            out.extend_from_slice(&[0, *min, *cur, *kind]);
-            out.extend_from_slice(payload);
-        }
-        out
-    }
+    use crate::rm::testutil::{
+        any_damage, file, image_info_payload, line_payload, migration_payload, page_info_payload,
+        tree_node_payload,
+    };
 
     #[test]
     fn the_header_is_43_bytes_ending_in_ten_spaces() {
@@ -247,12 +261,14 @@ mod tests {
 
     #[test]
     fn blocks_keep_their_header_and_raw_payload_byte_for_byte() {
-        // Unknown type 0x7e with bytes that are not valid tags, a zero-length block, and a line
-        // block with the pre-3.2 min version (1,2) that rmscene would normalise to (2,2) (R3 §3.2).
+        // Unknown type 0x7e with bytes that are not valid tags, a zero-length block (of an
+        // unknown type: a catalogued one has required fields), and a line block with the pre-3.2
+        // min version (1,2) that rmscene would normalise to (2,2) (R3 §3.2).
+        let line = line_payload(2);
         let bytes = file(&[
             (3, 9, 0x7e, &[0x12, 0xff, 0x00]),
-            (1, 1, 0x00, &[]),
-            (1, 2, 0x05, &[0x1f, 0x00, 0x01]),
+            (1, 1, 0x7f, &[]),
+            (1, 2, 0x05, &line),
         ]);
         let f = RmFile::parse(&bytes).unwrap();
         assert_eq!(f.blocks().len(), 3);
@@ -271,18 +287,19 @@ mod tests {
         assert_eq!(
             f.blocks()[2].header(),
             BlockHeader {
-                len: 3,
+                len: line.len() as u32,
                 min_version: 1,
                 cur_version: 2,
                 kind: 0x05
             }
         );
+        assert_eq!(f.blocks()[2].raw(), line.as_slice());
         assert_eq!(f.encode(), bytes);
     }
 
     #[test]
     fn a_block_running_past_the_end_is_truncated() {
-        let mut bytes = file(&[(1, 1, 0x00, &[1, 2, 3, 4])]);
+        let mut bytes = file(&[(1, 1, 0x00, &migration_payload())]);
         bytes.pop();
         assert_eq!(
             RmFile::parse(&bytes).err(),
@@ -299,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_nonzero_reserved_byte_is_a_bad_header() {
-        let mut bytes = file(&[(1, 1, 0x00, &[])]);
+        let mut bytes = file(&[(1, 1, 0x00, &migration_payload())]);
         bytes[43 + 4] = 1;
         assert_eq!(RmFile::parse(&bytes).err(), Some(FormatError::BadHeader));
     }
@@ -332,15 +349,25 @@ mod tests {
     #[test]
     fn newer_means_an_unknown_type_or_a_version_above_the_catalogue() {
         let known = file(&[
-            (1, 1, 0x00, &[]),
-            (1, 2, 0x02, &[]),
-            (2, 2, 0x05, &[]),
-            (3, 3, 0x0e, &[]),
+            (1, 1, 0x00, &migration_payload()),
+            (1, 2, 0x02, &tree_node_payload()),
+            (2, 2, 0x05, &line_payload(2)),
+            (3, 3, 0x0e, &image_info_payload()),
         ]);
-        assert!(!RmFile::parse(&known).unwrap().is_newer_than_catalogue());
+        let f = RmFile::parse(&known).unwrap();
+        assert!(!f.is_newer_than_catalogue());
+        assert!(
+            f.blocks().iter().all(|b| b.view().is_some()),
+            "every block reads as its layout"
+        );
         // Older versions of a known type are not "newer".
-        let old = file(&[(1, 1, 0x05, &[]), (0, 1, 0x0a, &[])]);
-        assert!(!RmFile::parse(&old).unwrap().is_newer_than_catalogue());
+        let old = file(&[
+            (1, 1, 0x05, &line_payload(1)),
+            (0, 1, 0x0a, &page_info_payload()),
+        ]);
+        let f = RmFile::parse(&old).unwrap();
+        assert!(!f.is_newer_than_catalogue());
+        assert!(f.blocks().iter().all(|b| b.view().is_some()));
         let unknown_type = file(&[(1, 1, 0x7e, &[])]);
         assert!(
             RmFile::parse(&unknown_type)
@@ -348,19 +375,19 @@ mod tests {
                 .is_newer_than_catalogue()
         );
         let newer_version = file(&[(2, 3, 0x05, &[])]);
-        assert!(
-            RmFile::parse(&newer_version)
-                .unwrap()
-                .is_newer_than_catalogue()
-        );
+        let f = RmFile::parse(&newer_version).unwrap();
+        assert!(f.is_newer_than_catalogue());
+        assert!(f.blocks()[0].view().is_none());
     }
 
     #[test]
     fn a_minimum_version_above_the_catalogue_is_newer() {
         // The current version is one this build reads, but the writer says readers below
-        // version 3 cannot read the block: treat the page as newer (read-only).
+        // version 3 cannot read the block: treat the page as newer (read-only). Its opaque
+        // payload has no view rather than failing the file.
         let f = RmFile::parse(&file(&[(3, 2, 0x05, &[])])).unwrap();
         assert!(f.is_newer_than_catalogue());
+        assert!(f.blocks()[0].view().is_none());
     }
 
     #[test]
@@ -386,9 +413,36 @@ mod tests {
     }
 
     #[test]
-    fn views_are_absent_until_typed_parsing_exists() {
-        let f = RmFile::parse(&file(&[(1, 1, 0x00, &[])])).unwrap();
-        assert!(f.blocks()[0].view().is_none());
+    fn an_empty_catalogued_block_is_malformed() {
+        // An empty MigrationInfo at a catalogued version lacks its required fields.
+        assert!(RmFile::parse(&file(&[(1, 1, 0x00, &[])])).is_err());
+    }
+
+    /// `size_of::<Block>()` when typed views landed (A3): the view is held inline (216 bytes)
+    /// beside the header, the payload handle and the clock. Boxing it was rejected (it still
+    /// costs the view's size per typed block, plus an allocation per stroke on the hot path).
+    const BLOCK_BYTES: usize = 264;
+
+    #[test]
+    fn the_block_table_stays_bounded_with_views_inline() {
+        // The block-count limit bounds the table at MAX_RM_BLOCKS × size_of::<Block>(), reached
+        // by a file of empty blocks (eight bytes each): 264 B × 2^20 = 264 MiB. A Block that
+        // grows past BLOCK_BYTES fails here, so the bound is revisited, not drifted past.
+        let table = MAX_RM_BLOCKS * std::mem::size_of::<Block>();
+        assert!(
+            std::mem::size_of::<Block>() <= BLOCK_BYTES,
+            "Block grew to {} bytes",
+            std::mem::size_of::<Block>()
+        );
+        println!(
+            "size_of::<Block>() = {} bytes, size_of::<BlockView>() = {} bytes, block table at the limit = {} MiB; \
+             per list entry: TextItem {} bytes, Point {} bytes",
+            std::mem::size_of::<Block>(),
+            std::mem::size_of::<BlockView>(),
+            table >> 20,
+            std::mem::size_of::<crate::rm::blocks::TextItem>(),
+            std::mem::size_of::<crate::rm::blocks::Point>(),
+        );
     }
 
     /// Up to 16 blocks of any header bytes (reserved byte 0) and payloads of up to 64 bytes.
@@ -408,6 +462,17 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn every_well_framed_file_round_trips_byte_for_byte(blocks in any_blocks()) {
+            // Random bytes are not the layout of a catalogued block at a version this build
+            // reads (such a block is malformed, tested in rm::blocks): move those to an unknown
+            // type, and keep unknown types and catalogued types marked newer.
+            let blocks: Vec<(u8, u8, u8, Vec<u8>)> = blocks
+                .into_iter()
+                .map(|(min, cur, kind, payload)| {
+                    let header = BlockHeader { len: 0, min_version: min, cur_version: cur, kind };
+                    let kind = if header.is_newer_than_catalogue() { kind } else { kind | 0x40 };
+                    (min, cur, kind, payload)
+                })
+                .collect();
             let framed: Vec<(u8, u8, u8, &[u8])> =
                 blocks.iter().map(|(min, cur, kind, p)| (*min, *cur, *kind, p.as_slice())).collect();
             let bytes = file(&framed);
@@ -425,27 +490,6 @@ mod tests {
             }
             proptest::prop_assert_eq!(f.encode(), bytes);
         }
-    }
-
-    /// One change to a well-framed file, applied after its 43-byte header.
-    #[derive(Debug, Clone)]
-    enum Damage {
-        /// XOR one byte with a non-zero mask.
-        Flip(proptest::sample::Index, u8),
-        /// Cut the file short (possibly at a block boundary).
-        Truncate(proptest::sample::Index),
-        /// Append bytes.
-        Extend(Vec<u8>),
-    }
-
-    fn any_damage() -> impl proptest::strategy::Strategy<Value = Damage> {
-        use proptest::prelude::*;
-        prop_oneof![
-            (any::<proptest::sample::Index>(), 1..=255u8)
-                .prop_map(|(at, mask)| Damage::Flip(at, mask)),
-            any::<proptest::sample::Index>().prop_map(Damage::Truncate),
-            proptest::collection::vec(any::<u8>(), 1..32).prop_map(Damage::Extend),
-        ]
     }
 
     /// Damaged files never panic, and every one that still parses re-encodes to exactly its
@@ -471,17 +515,7 @@ mod tests {
                     .map(|(min, cur, kind, p)| (*min, *cur, *kind, p.as_slice()))
                     .collect();
                 let original = file(&framed);
-                let mut bytes = original.clone();
-                let body = bytes.len() - HEADER.len();
-                match damage {
-                    Damage::Flip(at, mask) if body > 0 => {
-                        let i = HEADER.len() + at.index(body);
-                        bytes[i] ^= mask;
-                    }
-                    Damage::Flip(..) => {}
-                    Damage::Truncate(at) => bytes.truncate(HEADER.len() + at.index(body + 1)),
-                    Damage::Extend(tail) => bytes.extend_from_slice(&tail),
-                }
+                let bytes = damage.apply(&original);
                 match RmFile::parse(&bytes) {
                     Ok(f) => {
                         proptest::prop_assert_eq!(f.encode(), bytes.clone());

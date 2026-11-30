@@ -63,7 +63,6 @@ pub(crate) struct Reader<'a> {
     max: &'a Cell<u64>,
 }
 
-#[allow(dead_code)] // the typed block readers (A3) call the rest; A3 removes this
 impl<'a> Reader<'a> {
     /// A reader over `buf`, whose first byte sits at file offset `base`; `max` collects the clock.
     pub(crate) fn new(buf: &'a [u8], base: usize, max: &'a Cell<u64>) -> Reader<'a> {
@@ -304,7 +303,6 @@ pub(crate) struct Writer {
     overflow: bool,
 }
 
-#[allow(dead_code)] // the block encoders (A3) call these; A3 removes this
 impl Writer {
     /// An empty writer.
     pub(crate) fn new() -> Writer {
@@ -315,7 +313,10 @@ impl Writer {
     }
 
     /// The bytes written, ignoring the overflow flag. Only for callers whose values are small by
-    /// construction (tests, fixtures); an encoder uses [`Writer::finish`].
+    /// construction (tests, fixtures); an encoder uses [`Writer::finish`]. It does not exist in
+    /// a build without tests or fixtures, so product code cannot skip the check.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[cfg_attr(not(test), allow(dead_code))] // the fixtures (A9) call it; A9 removes this
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.out
     }
