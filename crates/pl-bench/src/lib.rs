@@ -55,9 +55,10 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 ///   by value only when the function consumes it, or when it is `Copy` without drop glue (nothing
 ///   to drop, and borrowing would only add the copy back out).
 /// - **Return what it builds**: return the function's result (`Content::parse(bytes)`, not
-///   `Content::parse(bytes).is_ok()`; `c.tags()`, not `c.tags().len()`). Reduce it only when the
-///   result borrows the input (`f.blocks().len()`, a slice) and so cannot be returned; a reference
-///   has nothing to drop. Build anything else the call needs (a path argument, say) in `setup`.
+///   `Content::parse(bytes).is_ok()`; `c.tags()`, not `c.tags().len()`). When the result borrows
+///   the input (`Index::lines(i)`, a slice), a `&T` input cannot return it: build the input once
+///   in a `static` in `setup` and take `|x: &'static T|`, which returns the borrow and copies
+///   nothing back out. Build anything else the call needs (a path argument, say) in `setup`.
 ///
 /// gungraun's `teardown` is not used for the drops: the gungraun function's return type has to be
 /// `impl Sized` (a case does not write its result type), and gungraun 0.20.1's perf runner gives
@@ -129,12 +130,16 @@ macro_rules! benches {
     // `#[inline(never)]` shim that `black_box`es the return value, and spilling it to the stack only
     // to read it back would add instructions to every case. `impl Sized` because the result type
     // is not written in the case; gungraun's `teardown` cannot be used with it (E0562, see the doc
-    // comment above).
+    // comment above). `black_box(())` costs no instruction but gives the function a side effect:
+    // without it a function whose result the compiler can compute (a constant accessor borrowing
+    // a `static` input) has its call folded away, Callgrind never enters it and counts 0
+    // (`scripts/bench-gate.sh` refuses a benchmark that measured 0 instructions).
     (@emit gungraun owned $id:ident $path:path [$setup:expr] [$arg:ident] [$ty:ty] [$body:expr]) => {
         #[gungraun::library_benchmark]
         #[bench::case($setup)]
         fn $id($arg: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             $body
         }
     };
@@ -143,6 +148,7 @@ macro_rules! benches {
         #[bench::case($setup)]
         fn $id(input: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             let output = {
                 let $arg: &$ty = &input;
                 $body
@@ -155,6 +161,7 @@ macro_rules! benches {
         #[bench::case($setup)]
         fn $id(mut input: $ty) -> impl Sized {
             let _ = $path;
+            std::hint::black_box(());
             let output = {
                 let $arg: &mut $ty = &mut input;
                 $body
