@@ -465,6 +465,10 @@ fn answer<T: Send + 'static>(
     }));
 }
 
+/// The writer's loop: waits for a command and hands it, with whatever queued behind it, to
+/// [`job_batch`]. A `Shutdown` that arrives on its own (the last handle dropped while the writer
+/// is idle) is answered here, so it is no job: closing the connection is not counted where
+/// benchmarks collect the writer's jobs.
 fn run(
     mut conn: Connection,
     mut model: Model,
@@ -473,34 +477,55 @@ fn run(
     subscribers: &Mutex<Vec<Sender<()>>>,
 ) {
     while let Ok(first) = rx.recv() {
-        let mut replies: Replies = Vec::new();
-        let mut changed = false;
-        let mut shutdown = None;
-        let mut next = Some(first);
-        let mut handled = 0usize;
-        while let Some(cmd) = next.take() {
-            if let Cmd::Shutdown(reply) = cmd {
-                shutdown = Some(reply);
-                break;
-            }
-            changed |= handle(&mut conn, &mut model, cmd, &mut replies);
-            handled = handled.saturating_add(1);
-            if handled < BATCH {
-                next = rx.try_recv().ok();
-            }
-        }
-        if changed {
-            publish(&model, snapshot, subscribers);
-        }
-        for reply in replies {
-            reply();
-        }
+        let shutdown = match first {
+            Cmd::Shutdown(reply) => Some(reply),
+            cmd => job_batch(&mut conn, &mut model, cmd, rx, snapshot, subscribers),
+        };
         if let Some(reply) = shutdown {
             drop(conn);
             let _ = reply.send(Ok(()));
             return;
         }
     }
+}
+
+/// One job of the writer: `first` and the commands queued behind it (up to `BATCH` in all), one
+/// publish when anything changed, then the replies. Returns the reply of a `Shutdown` that came
+/// in the batch (the commands before it are done; none after it is read). Never inlined: the
+/// benchmarks collect the writer's work by this function's name (`worker:` in
+/// `pl_bench::benches!`), and its idle wait in `run` stays out.
+#[inline(never)]
+fn job_batch(
+    conn: &mut Connection,
+    model: &mut Model,
+    first: Cmd,
+    rx: &Receiver<Cmd>,
+    snapshot: &ArcSwap<CatalogueSnapshot>,
+    subscribers: &Mutex<Vec<Sender<()>>>,
+) -> Option<Reply<()>> {
+    let mut replies: Replies = Vec::new();
+    let mut changed = false;
+    let mut shutdown = None;
+    let mut next = Some(first);
+    let mut handled = 0usize;
+    while let Some(cmd) = next.take() {
+        if let Cmd::Shutdown(reply) = cmd {
+            shutdown = Some(reply);
+            break;
+        }
+        changed |= handle(conn, model, cmd, &mut replies);
+        handled = handled.saturating_add(1);
+        if handled < BATCH {
+            next = rx.try_recv().ok();
+        }
+    }
+    if changed {
+        publish(model, snapshot, subscribers);
+    }
+    for reply in replies {
+        reply();
+    }
+    shutdown
 }
 
 /// Handles one command; true when the model changed and a snapshot is due.
