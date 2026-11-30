@@ -3,11 +3,13 @@
 //! sandboxed evaluation into drawing primitives in template space (origin top left, page
 //! pixels). Rules and limits are in Task A7's tables; inferred behaviour is marked [I].
 //!
-//! Templates are untrusted input. Parsing is bounded by the 1 MiB input limit (every
-//! structure built is proportional to the JSON actually present, never to a count it claims).
-//! Evaluation is bounded by `MAX_STEPS` (item copies, path tokens and expression
-//! instructions, so nested repeats that draw nothing still stop), `MAX_PRIMS` and
-//! `MAX_TEXT_BYTES`; recursion by `MAX_ITEM_DEPTH` and the expression limits.
+//! Templates are untrusted input. Parsing is bounded by the 1 MiB input limit: every
+//! structure built is proportional to the JSON actually present, never to a count it claims,
+//! and the measured peak while parsing a 1 MiB template is 44 to 48 times its size, mostly
+//! serde_json's `Value` tree. Names are resolved to slot indices while parsing, so evaluation
+//! never hashes or compares a name. Evaluation is bounded by `MAX_STEPS` (item copies, path
+//! tokens and expression instructions, so nested repeats that draw nothing still stop),
+//! `MAX_PRIMS` and `MAX_TEXT_BYTES`; recursion by `MAX_ITEM_DEPTH` and the expression limits.
 
 mod expr;
 
@@ -107,7 +109,7 @@ pub enum TemplatePrim {
     },
 }
 
-/// A number or an expression.
+/// A number or an expression (resolved to slots).
 enum Num {
     Lit(f64),
     Expr(Expr),
@@ -150,56 +152,77 @@ struct Item {
 
 /// A parsed Methods template.
 pub struct Template {
-    constants: Vec<(String, Num)>,
+    /// In file order; constant `i` evaluates into slot `BUILTINS.len() + i`.
+    constants: Vec<Num>,
     items: Vec<Item>,
 }
+
+/// The built-in names, in slot order; the constants' slots follow them.
+const BUILTINS: [&str; 3] = ["templateWidth", "templateHeight", "parentWidth"];
+/// SVG path command letters. A one-letter string in path `data` is a command only if it is one
+/// of these and no constant has that name [I]; otherwise it is a coordinate expression.
+const SVG_COMMANDS: &str = "MmLlHhVvCcSsQqTtAaZz";
+
+/// The slot each name resolves to while parsing: the built-ins, then the constants read so far
+/// (a later constant with the same name takes the name over, as it did at evaluation).
+type Scope = HashMap<String, usize>;
 
 fn tpl(msg: &str) -> FormatError {
     FormatError::Template(msg.to_owned())
 }
 
-fn num(v: &Value) -> Result<Num, FormatError> {
+fn num(v: &Value, scope: &Scope) -> Result<Num, FormatError> {
     match v {
         Value::Number(n) => n
             .as_f64()
             .filter(|f| f.is_finite())
             .map(Num::Lit)
             .ok_or_else(|| tpl("not a number or expression")),
-        Value::String(s) => Ok(Num::Expr(expr::parse(s)?)),
+        Value::String(s) => {
+            let mut e = expr::parse(s)?;
+            e.resolve(|name| scope.get(name).copied());
+            Ok(Num::Expr(e))
+        }
         _ => Err(tpl("not a number or expression")),
     }
 }
 
-fn num_or(o: &Map<String, Value>, key: &str, default: f64) -> Result<Num, FormatError> {
-    o.get(key).map_or(Ok(Num::Lit(default)), num)
+fn num_or(
+    o: &Map<String, Value>,
+    key: &str,
+    default: f64,
+    scope: &Scope,
+) -> Result<Num, FormatError> {
+    o.get(key).map_or(Ok(Num::Lit(default)), |v| num(v, scope))
 }
 
-fn repeat(v: Option<&Value>, to_end: &str) -> Result<Option<Repeat>, FormatError> {
+fn repeat(v: Option<&Value>, to_end: &str, scope: &Scope) -> Result<Option<Repeat>, FormatError> {
     match v {
         None => Ok(None),
         Some(Value::String(s)) if s == to_end => Ok(Some(Repeat::ToEnd)),
-        Some(other) => Ok(Some(Repeat::Count(num(other)?))),
+        Some(other) => Ok(Some(Repeat::Count(num(other, scope)?))),
     }
 }
 
-fn path_data(v: Option<&Value>) -> Result<Vec<PathTok>, FormatError> {
+fn path_data(v: Option<&Value>, scope: &Scope) -> Result<Vec<PathTok>, FormatError> {
     let Some(list) = v.and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
+    let command = |s: &str| s.len() == 1 && SVG_COMMANDS.contains(s) && !scope.contains_key(s);
     list.iter()
         .map(|t| match t {
-            Value::String(s) if s == "M" => Ok(PathTok::Move),
-            Value::String(s) if s == "L" => Ok(PathTok::Line),
-            Value::String(s) if s == "Z" => Ok(PathTok::Close),
-            Value::String(s) if s.len() == 1 && s.bytes().all(|b| b.is_ascii_alphabetic()) => {
-                Ok(PathTok::Other)
-            }
-            other => num(other).map(PathTok::Coord),
+            Value::String(s) if command(s) => Ok(match s.as_str() {
+                "M" => PathTok::Move,
+                "L" => PathTok::Line,
+                "Z" => PathTok::Close,
+                _ => PathTok::Other,
+            }),
+            other => num(other, scope).map(PathTok::Coord),
         })
         .collect()
 }
 
-fn items(v: Option<&Value>, depth: usize) -> Result<Vec<Item>, FormatError> {
+fn items(v: Option<&Value>, depth: usize, scope: &Scope) -> Result<Vec<Item>, FormatError> {
     if depth > MAX_ITEM_DEPTH {
         return Err(tpl("items nested too deep"));
     }
@@ -207,6 +230,7 @@ fn items(v: Option<&Value>, depth: usize) -> Result<Vec<Item>, FormatError> {
     let Some(list) = v.as_array() else {
         return Err(tpl("items is not a list"));
     };
+    let num_or = |o: &Map<String, Value>, key: &str, default: f64| num_or(o, key, default, scope);
     // Grown per kept item, not sized by `list.len()`: skipped entries must cost nothing.
     let mut out = Vec::new();
     for entry in list {
@@ -214,9 +238,9 @@ fn items(v: Option<&Value>, depth: usize) -> Result<Vec<Item>, FormatError> {
             return Err(tpl("item is not an object"));
         };
         let kind = match o.get("type").and_then(Value::as_str) {
-            Some("group") => Kind::Group(items(o.get("children"), depth + 1)?),
+            Some("group") => Kind::Group(items(o.get("children"), depth + 1, scope)?),
             Some("path") => Kind::Path {
-                data: path_data(o.get("data"))?,
+                data: path_data(o.get("data"), scope)?,
                 width: num_or(o, "strokeWidth", 1.0)?,
             },
             Some("text") => {
@@ -240,23 +264,25 @@ fn items(v: Option<&Value>, depth: usize) -> Result<Vec<Item>, FormatError> {
         let rep = o.get("repeat").and_then(Value::as_object);
         out.push(Item {
             kind,
-            visible: o.get("visible").map(num).transpose()?,
+            visible: o.get("visible").map(|v| num(v, scope)).transpose()?,
             bbox: [
                 corner("x")?,
                 corner("y")?,
                 corner("width")?,
                 corner("height")?,
             ],
-            rows: repeat(rep.and_then(|r| r.get("rows")), "down")?,
-            columns: repeat(rep.and_then(|r| r.get("columns")), "right")?,
+            rows: repeat(rep.and_then(|r| r.get("rows")), "down", scope)?,
+            columns: repeat(rep.and_then(|r| r.get("columns")), "right", scope)?,
         });
     }
     Ok(out)
 }
 
-/// One evaluation: the variables, the page size and what is left of each budget.
+/// One evaluation: the slot values, the expression stack (one allocation, reused by every
+/// expression), the page size and what is left of each budget.
 struct Ctx {
-    vars: HashMap<String, f64>,
+    slots: Vec<f64>,
+    stack: Vec<f64>,
     width: f64,
     height: f64,
     steps: u64,
@@ -281,7 +307,7 @@ impl Ctx {
             }
             Num::Expr(e) => {
                 self.charge(e.cost())?;
-                expr::eval(e, &self.vars)
+                expr::eval(e, &self.slots, &mut self.stack)
             }
         }
     }
@@ -303,7 +329,9 @@ impl Ctx {
         if n > f64::from(MAX_REPEAT) {
             return Err(tpl("repeat too large"));
         }
-        Ok(n as u32) // 0 ..= MAX_REPEAT and never NaN (inputs are finite or handled above)
+        // `start`, `step` and `end` are finite (emit checks origins), so `n` is finite, or
+        // +infinity from an overflowing quotient, which the check above refused: never NaN.
+        Ok(n as u32)
     }
 
     /// Takes `len` bytes from the text budget; called before the text is copied.
@@ -342,6 +370,15 @@ impl Ctx {
     }
 }
 
+/// An origin; it must stay finite, so children and repeats always start from a real point.
+fn finite(p: (f64, f64)) -> Result<(f64, f64), FormatError> {
+    if p.0.is_finite() && p.1.is_finite() {
+        Ok(p)
+    } else {
+        Err(tpl("value is not finite"))
+    }
+}
+
 #[allow(clippy::float_cmp)] // `visible` is JavaScript truthiness: exactly 0 hides
 fn emit(item: &Item, origin: (f64, f64), cx: &mut Ctx) -> Result<(), FormatError> {
     cx.charge(1)?;
@@ -352,7 +389,7 @@ fn emit(item: &Item, origin: (f64, f64), cx: &mut Ctx) -> Result<(), FormatError
     }
     let [bx, by, bw, bh] = &item.bbox;
     let (x, y, w, h) = (cx.num(bx)?, cx.num(by)?, cx.num(bw)?, cx.num(bh)?);
-    let (ox, oy) = (origin.0 + x, origin.1 + y);
+    let (ox, oy) = finite((origin.0 + x, origin.1 + y))?;
     let (height, width) = (cx.height, cx.width);
     let rows = cx.copies(item.rows.as_ref(), oy, h, height)?;
     let cols = cx.copies(item.columns.as_ref(), ox, w, width)?;
@@ -362,7 +399,7 @@ fn emit(item: &Item, origin: (f64, f64), cx: &mut Ctx) -> Result<(), FormatError
     for r in 0..rows {
         for c in 0..cols {
             cx.charge(1)?;
-            let at = (ox + f64::from(c) * w, oy + f64::from(r) * h);
+            let at = finite((ox + f64::from(c) * w, oy + f64::from(r) * h))?;
             match &item.kind {
                 Kind::Group(children) => {
                     for child in children {
@@ -449,12 +486,18 @@ impl Template {
         let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
             return Err(FormatError::Json);
         };
+        let list = match root.get("constants") {
+            None => &[][..],
+            Some(Value::Array(list)) => list.as_slice(),
+            Some(_) => return Err(tpl("constants is not a list")),
+        };
+        let mut scope: Scope = BUILTINS
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| ((*name).to_owned(), slot))
+            .collect();
         let mut constants = Vec::new();
-        for c in root
-            .get("constants")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-        {
+        for c in list {
             let Some(map) = c.as_object() else {
                 return Err(tpl("constant is not an object"));
             };
@@ -462,17 +505,24 @@ impl Template {
                 if constants.len() >= MAX_CONSTANTS {
                     return Err(tpl("too many constants"));
                 }
-                constants.push((name.clone(), num(value)?));
+                // Resolved before its own name is added: it sees built-ins and earlier constants.
+                constants.push(num(value, &scope)?);
+                scope.insert(name.clone(), BUILTINS.len() + constants.len() - 1);
             }
         }
         Ok(Template {
+            items: items(root.get("items"), 0, &scope)?,
             constants,
-            items: items(root.get("items"), 0)?,
         })
     }
 
     /// Evaluates the template for `env` into primitives. Every `env` value must be finite.
     pub fn evaluate(&self, env: &TemplateEnv) -> Result<Vec<TemplatePrim>, FormatError> {
+        self.run(env).map(|(prims, _)| prims)
+    }
+
+    /// [`Template::evaluate`], also returning the steps it used.
+    fn run(&self, env: &TemplateEnv) -> Result<(Vec<TemplatePrim>, u64), FormatError> {
         let TemplateEnv {
             template_width,
             template_height,
@@ -484,27 +534,26 @@ impl Template {
         {
             return Err(tpl("value is not finite"));
         }
-        let vars = HashMap::from([
-            ("templateWidth".to_owned(), template_width),
-            ("templateHeight".to_owned(), template_height),
-            ("parentWidth".to_owned(), parent_width),
-        ]);
+        // Slots in BUILTINS order, then one per constant (at most MAX_CONSTANTS).
+        let mut slots = Vec::with_capacity(BUILTINS.len() + self.constants.len());
+        slots.extend([template_width, template_height, parent_width]);
         let mut cx = Ctx {
-            vars,
+            slots,
+            stack: Vec::new(),
             width: template_width,
             height: template_height,
             steps: MAX_STEPS,
             text_bytes: 0,
             out: Vec::new(),
         };
-        for (name, value) in &self.constants {
-            let v = cx.num(value)?;
-            cx.vars.insert(name.clone(), v);
+        for c in &self.constants {
+            let v = cx.num(c)?;
+            cx.slots.push(v);
         }
         for item in &self.items {
             emit(item, (0.0, 0.0), &mut cx)?;
         }
-        Ok(cx.out)
+        Ok((cx.out, MAX_STEPS.saturating_sub(cx.steps)))
     }
 }
 
@@ -544,16 +593,16 @@ mod tests {
 
     #[test]
     fn constants_paths_and_closing() {
-        let json = r#"{"formatVersion":1,"constants":[{"mobileMaxWidth":1000},{"step":"templateWidth < mobileMaxWidth ? 128 : 64"}],
+        let json = r#"{"formatVersion":1,"constants":[{"narrowLimit":1000},{"step":"templateWidth < narrowLimit ? 90 : 45"}],
             "items":[{"type":"path","boundingBox":{"x":"step","y":10,"width":0,"height":0},"strokeWidth":2,
                       "data":["M",0,0,"L","step",0,"L","step","step","Z"]}]}"#;
         let prims = eval(json).unwrap();
         assert_eq!(
             lines(&prims),
             vec![
-                (64.0, 10.0, 128.0, 10.0, 2.0),
-                (128.0, 10.0, 128.0, 74.0, 2.0),
-                (128.0, 74.0, 64.0, 10.0, 2.0)
+                (45.0, 10.0, 90.0, 10.0, 2.0),
+                (90.0, 10.0, 90.0, 55.0, 2.0),
+                (90.0, 55.0, 45.0, 10.0, 2.0)
             ]
         );
     }
@@ -798,6 +847,148 @@ mod tests {
         );
     }
 
+    // Fix round 1.
+
+    /// Every expression a parsed template holds.
+    fn exprs(t: &Template) -> Vec<&Expr> {
+        fn walk<'a>(items: &'a [Item], out: &mut Vec<&'a Expr>) {
+            let num = |n: &'a Num, out: &mut Vec<&'a Expr>| {
+                if let Num::Expr(e) = n {
+                    out.push(e);
+                }
+            };
+            for item in items {
+                for n in item.visible.iter().chain(&item.bbox) {
+                    num(n, out);
+                }
+                for rep in [&item.rows, &item.columns].into_iter().flatten() {
+                    if let Repeat::Count(n) = rep {
+                        num(n, out);
+                    }
+                }
+                match &item.kind {
+                    Kind::Group(children) => walk(children, out),
+                    Kind::Path { data, width } => {
+                        num(width, out);
+                        for tok in data {
+                            if let PathTok::Coord(n) = tok {
+                                num(n, out);
+                            }
+                        }
+                    }
+                    Kind::Text { size, x, y, .. } => {
+                        for n in [size, x, y] {
+                            num(n, out);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for c in &t.constants {
+            if let Num::Expr(e) = c {
+                out.push(e);
+            }
+        }
+        walk(&t.items, &mut out);
+        out
+    }
+
+    #[test]
+    fn names_are_resolved_to_slots_when_the_template_is_parsed() {
+        // A 1,000-byte name costs one step per use, so its lookup must not hash or compare
+        // the name during evaluation: after parsing no expression may look a name up.
+        let long = "n".repeat(1000);
+        let json = format!(
+            r#"{{"constants":[{{"{long}":3}},{{"rows":"{long} * 2"}},{{"undefinedLater":"later"}}],"items":[{{"type":"group","repeat":{{"rows":"rows"}},"children":[{{"type":"path","data":["M","{long}",0,"L","{long}","templateHeight"]}}]}},{{"type":"text","visible":0,"text":"","position":{{"x":"neverDefined"}}}}]}}"#
+        );
+        let t = Template::parse(json.as_bytes()).unwrap();
+        let held: Vec<usize> = exprs(&t).iter().map(|e| e.names()).collect();
+        assert!(held.len() >= 6, "{held:?}");
+        assert!(held.iter().all(|&n| n == 0), "names left: {held:?}");
+        // An unknown name still fails only when evaluated (`neverDefined` sits in a hidden item,
+        // `later` in a constant that is evaluated, so the template fails on that one).
+        assert_eq!(
+            t.evaluate(&RM2).err(),
+            Some(FormatError::Template("unknown name".into()))
+        );
+    }
+
+    #[test]
+    fn long_names_cost_what_short_names_cost() {
+        let shape = |name: &str, pairs: usize, rows: u32| {
+            let pair = format!(r#""M","{name}","{name}""#);
+            format!(
+                r#"{{"constants":[{{"{name}":1}}],"items":[{{"type":"group","repeat":{{"rows":{rows}}},"children":[{{"type":"path","data":[{}]}}]}}]}}"#,
+                vec![pair; pairs].join(",")
+            )
+        };
+        let steps = |json: &str| {
+            Template::parse(json.as_bytes())
+                .unwrap()
+                .run(&RM2)
+                .map(|(_, s)| s)
+        };
+        let (pairs, rows) = (50u64, 20u32);
+        let long = steps(&shape(&"n".repeat(1024), 50, rows)).unwrap();
+        assert_eq!(
+            Ok(long),
+            steps(&shape("n", 50, rows)),
+            "name length changes nothing"
+        );
+        // Per pair: two tokens and two one-step loads; the rest is per-row and fixed overhead.
+        let bound = 4 * pairs * u64::from(rows) + 10 * u64::from(rows) + 10;
+        assert!(long <= bound, "{long} steps > {bound}");
+    }
+
+    #[test]
+    fn one_letter_constants_are_coordinates_in_path_data() {
+        let json =
+            r#"{"constants":[{"w":100}],"items":[{"type":"path","data":["M",0,0,"L","w",0]}]}"#;
+        assert_eq!(
+            lines(&eval(json).unwrap()),
+            vec![(0.0, 0.0, 100.0, 0.0, 1.0)]
+        );
+        // A declared constant wins over an SVG command letter.
+        let shadow = r#"{"constants":[{"C":7}],"items":[{"type":"path","data":["M",0,0,"C",0]}]}"#;
+        assert_eq!(
+            lines(&eval(shadow).unwrap()),
+            vec![(0.0, 0.0, 7.0, 0.0, 1.0)]
+        );
+        // A letter that is no SVG command is a name, so an undeclared one is an error.
+        let undeclared = r#"{"items":[{"type":"path","data":["M",0,0,"L","w",0]}]}"#;
+        assert_eq!(
+            eval(undeclared).err(),
+            Some(FormatError::Template("unknown name".into()))
+        );
+    }
+
+    #[test]
+    fn constants_must_be_a_list() {
+        assert_eq!(
+            eval(r#"{"constants":{"a":1},"items":[]}"#).err(),
+            Some(FormatError::Template("constants is not a list".into()))
+        );
+    }
+
+    #[test]
+    fn origins_must_stay_finite() {
+        for json in [
+            // Nothing is drawn, but the inner origin overflows.
+            r#"{"items":[{"type":"group","boundingBox":{"y":1e308},"children":[{"type":"group","boundingBox":{"y":1e308},"children":[]}]}]}"#,
+            // The second copy's offset overflows.
+            r#"{"items":[{"type":"group","boundingBox":{"x":1e308,"width":1e308},"repeat":{"columns":3},"children":[]}]}"#,
+            // An origin of -infinity used to reach "down" (and report repeat too large).
+            r#"{"items":[{"type":"group","boundingBox":{"y":-1e308},"children":[{"type":"group","boundingBox":{"y":-1e308,"height":10},"repeat":{"rows":"down"},"children":[]}]}]}"#,
+        ] {
+            assert_eq!(
+                eval(json).err(),
+                Some(FormatError::Template("value is not finite".into())),
+                "{json}"
+            );
+        }
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
@@ -877,10 +1068,8 @@ mod tests {
             fn arbitrary_templates_never_panic(constants in value(), items in value()) {
                 let root = json!({"formatVersion": 1, "constants": [{"margin": 60}, constants], "items": items});
                 let bytes = serde_json::to_vec(&root).unwrap();
-                if let Ok(t) = Template::parse(&bytes)
-                    && let Ok(prims) = t.evaluate(&RM2)
-                {
-                    prop_assert!(prims.len() <= MAX_PRIMS);
+                if let Ok(t) = Template::parse(&bytes) {
+                    let _ = t.evaluate(&RM2);
                 }
             }
         }

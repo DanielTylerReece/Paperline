@@ -7,10 +7,11 @@
 //! The parser compiles a source to flat postfix code with forward-only jumps, and [`eval`]
 //! runs it in a loop: no recursion, so the stack use of an evaluation does not grow with the
 //! expression, and every instruction runs at most once ([`Expr::cost`]). The parser recurses
-//! only through nesting, which `MAX_DEPTH` bounds.
+//! only through nesting, which `MAX_DEPTH` bounds. Names are resolved to slot indices once,
+//! when the template is parsed ([`Expr::resolve`]), so each instruction does O(1) work
+//! whatever the length of a name.
 
 use crate::ids::FormatError;
-use std::collections::HashMap;
 
 /// Longest expression source accepted.
 pub(crate) const MAX_SOURCE: usize = 1024;
@@ -28,14 +29,38 @@ impl Expr {
     pub(crate) fn cost(&self) -> u64 {
         u64::try_from(self.code.len()).unwrap_or(u64::MAX)
     }
+
+    /// Replaces every name with the slot `slot` gives it. A name it does not know becomes an
+    /// instruction that fails with "unknown name" when it runs, so (as in JavaScript) an
+    /// unknown name in a branch that is never taken is not an error.
+    pub(crate) fn resolve(&mut self, slot: impl Fn(&str) -> Option<usize>) {
+        for ins in &mut self.code {
+            if let Ins::Name(n) = ins {
+                *ins = slot(n).map_or(Ins::Unknown, Ins::Slot);
+            }
+        }
+    }
+
+    /// Instructions that still look a name up by its text (tests only).
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> usize {
+        self.code
+            .iter()
+            .filter(|i| matches!(i, Ins::Name(_)))
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ins {
     /// Push a literal.
     Num(f64),
-    /// Push a variable.
+    /// A name as written; [`Expr::resolve`] replaces it, and unresolved it fails as unknown.
     Name(String),
+    /// Push the value in a slot.
+    Slot(usize),
+    /// A name with no slot: fails with "unknown name" when it runs.
+    Unknown,
     /// Replace the top value.
     Unary(UnOp),
     /// Replace the top two values (`a` below `b`) with `a op b`.
@@ -375,17 +400,19 @@ fn malformed() -> FormatError {
     err("malformed expression")
 }
 
-/// Evaluates `e` with `vars`; every value pushed must be finite. Runs at most `e.cost()`
-/// instructions, because every jump goes forward.
+/// Evaluates a resolved `e` with the slot values `slots`, using `stack` as scratch (cleared
+/// first; the caller keeps it to reuse its allocation). Every value pushed must be finite.
+/// Runs at most `e.cost()` instructions, because every jump goes forward.
 #[allow(clippy::float_cmp)] // JavaScript equality on numbers is exact
-pub(crate) fn eval(e: &Expr, vars: &HashMap<String, f64>) -> R<f64> {
-    let mut stack: Vec<f64> = Vec::with_capacity(8);
+pub(crate) fn eval(e: &Expr, slots: &[f64], stack: &mut Vec<f64>) -> R<f64> {
+    stack.clear();
     let mut pc = 0usize;
     while let Some(ins) = e.code.get(pc) {
         pc += 1;
         let v = match ins {
             Ins::Num(v) => *v,
-            Ins::Name(n) => *vars.get(n).ok_or_else(|| err("unknown name"))?,
+            Ins::Slot(i) => *slots.get(*i).ok_or_else(|| err("unknown name"))?,
+            Ins::Name(_) | Ins::Unknown => return Err(err("unknown name")),
             Ins::Unary(op) => {
                 let x = stack.pop().ok_or_else(malformed)?;
                 match op {
@@ -448,9 +475,12 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Parses `src`, gives each name the slot of its position in `vars` and evaluates it.
     fn run(src: &str, vars: &[(&str, f64)]) -> Result<f64, FormatError> {
-        let vars: HashMap<String, f64> = vars.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
-        eval(&parse(src)?, &vars)
+        let mut e = parse(src)?;
+        e.resolve(|n| vars.iter().position(|(k, _)| *k == n));
+        let slots: Vec<f64> = vars.iter().map(|(_, v)| *v).collect();
+        eval(&e, &slots, &mut Vec::new())
     }
 
     fn msg(r: Result<f64, FormatError>) -> String {
@@ -481,14 +511,14 @@ mod tests {
 
     #[test]
     fn ternaries_nest_to_the_right_and_use_names() {
-        let r3 = "templateWidth < mobileMaxWidth ? 128 : 64"; // R3 §5.2 example
+        let pick = "templateWidth < narrowLimit ? 90 : 45";
         assert_eq!(
-            run(r3, &[("templateWidth", 1404.0), ("mobileMaxWidth", 1000.0)]).unwrap(),
-            64.0
+            run(pick, &[("templateWidth", 1404.0), ("narrowLimit", 1000.0)]).unwrap(),
+            45.0
         );
         assert_eq!(
-            run(r3, &[("templateWidth", 800.0), ("mobileMaxWidth", 1000.0)]).unwrap(),
-            128.0
+            run(pick, &[("templateWidth", 800.0), ("narrowLimit", 1000.0)]).unwrap(),
+            90.0
         );
         let nested = "x > 1 ? x > 2 ? 3 : 2 : 1";
         for (x, want) in [(3.0, 3.0), (2.0, 2.0), (0.0, 1.0)] {
@@ -601,6 +631,199 @@ mod tests {
         #[cfg_attr(miri, ignore = "slow under miri")]
         fn arbitrary_text_never_panics(src in "\\PC{0,200}") {
             let _ = run(&src, &[("templateWidth", 1404.0), ("x", 0.0)]);
+        }
+    }
+
+    /// Differential oracle (from the A7 review): random trees are printed fully parenthesised
+    /// and minimally parenthesised, compiled to postfix code and compared bit for bit against
+    /// a direct tree evaluator with JavaScript number semantics.
+    mod oracle {
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum E {
+            N(f64),
+            V(usize),
+            U(u8, Box<E>),
+            B(u8, Box<E>, Box<E>),
+            T(Box<E>, Box<E>, Box<E>),
+        }
+        const VARS: [&str; 3] = ["a", "b", "c"];
+        // Binary operators by index: 0 || 1 && 2 == 3 != 4 < 5 <= 6 > 7 >= 8 + 9 - 10 * 11 / 12 %.
+        const BOPS: [&str; 13] = [
+            "||", "&&", "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%",
+        ];
+
+        fn blevel(op: u8) -> u8 {
+            match op {
+                0 => 1,
+                1 => 2,
+                2 | 3 => 3,
+                4..=7 => 4,
+                8 | 9 => 5,
+                _ => 6,
+            }
+        }
+
+        fn level(e: &E) -> u8 {
+            match e {
+                E::T(..) => 0,
+                E::B(op, ..) => blevel(*op),
+                E::U(..) => 7,
+                _ => 8,
+            }
+        }
+
+        fn fin(v: f64) -> Option<f64> {
+            v.is_finite().then_some(v)
+        }
+
+        fn t(b: bool) -> f64 {
+            if b { 1.0 } else { 0.0 }
+        }
+
+        #[allow(clippy::float_cmp)] // JavaScript equality on numbers is exact
+        fn reval(e: &E, vars: &[f64; 3]) -> Option<f64> {
+            match e {
+                E::N(v) => fin(*v),
+                E::V(i) => fin(vars[*i]),
+                E::U(op, x) => {
+                    let x = reval(x, vars)?;
+                    fin(match op {
+                        0 => -x,
+                        1 => x,
+                        _ => t(x == 0.0),
+                    })
+                }
+                E::B(0, a, b) => {
+                    let a = reval(a, vars)?;
+                    if a != 0.0 { Some(a) } else { reval(b, vars) }
+                }
+                E::B(1, a, b) => {
+                    let a = reval(a, vars)?;
+                    if a == 0.0 { Some(a) } else { reval(b, vars) }
+                }
+                E::B(op, a, b) => {
+                    let (a, b) = (reval(a, vars)?, reval(b, vars)?);
+                    fin(match op {
+                        2 => t(a == b),
+                        3 => t(a != b),
+                        4 => t(a < b),
+                        5 => t(a <= b),
+                        6 => t(a > b),
+                        7 => t(a >= b),
+                        8 => a + b,
+                        9 => a - b,
+                        10 => a * b,
+                        11 => a / b,
+                        _ => a % b,
+                    })
+                }
+                E::T(c, y, n) => {
+                    if reval(c, vars)? != 0.0 {
+                        reval(y, vars)
+                    } else {
+                        reval(n, vars)
+                    }
+                }
+            }
+        }
+
+        fn full(e: &E) -> String {
+            match e {
+                E::N(v) => format!("{v:?}"),
+                E::V(i) => VARS[*i].to_owned(),
+                E::U(op, x) => format!("({} {})", ["-", "+", "!"][*op as usize], full(x)),
+                E::B(op, a, b) => format!("({} {} {})", full(a), BOPS[*op as usize], full(b)),
+                E::T(c, y, n) => format!("({} ? {} : {})", full(c), full(y), full(n)),
+            }
+        }
+
+        fn par(s: String, yes: bool) -> String {
+            if yes { format!("({s})") } else { s }
+        }
+
+        fn min(e: &E) -> String {
+            match e {
+                E::N(v) => format!("{v:?}"),
+                E::V(i) => VARS[*i].to_owned(),
+                E::U(op, x) => format!(
+                    "{} {}",
+                    ["-", "+", "!"][*op as usize],
+                    par(min(x), level(x) < 7)
+                ),
+                E::B(op, a, b) => {
+                    let p = blevel(*op);
+                    format!(
+                        "{} {} {}",
+                        par(min(a), level(a) < p),
+                        BOPS[*op as usize],
+                        par(min(b), level(b) <= p)
+                    )
+                }
+                E::T(c, y, n) => {
+                    format!("{} ? {} : {}", par(min(c), level(c) == 0), min(y), min(n))
+                }
+            }
+        }
+
+        fn tree() -> impl Strategy<Value = E> {
+            let leaf = prop_oneof![
+                prop_oneof![
+                    Just(0.0),
+                    Just(1.0),
+                    Just(2.0),
+                    Just(3.0),
+                    Just(0.5),
+                    Just(1e308),
+                    0.0f64..10.0
+                ]
+                .prop_map(E::N),
+                (0usize..3).prop_map(E::V),
+            ];
+            leaf.prop_recursive(5, 40, 3, |inner| {
+                prop_oneof![
+                    (0u8..3, inner.clone()).prop_map(|(o, x)| E::U(o, Box::new(x))),
+                    (0u8..13, inner.clone(), inner.clone()).prop_map(|(o, a, b)| E::B(
+                        o,
+                        Box::new(a),
+                        Box::new(b)
+                    )),
+                    (inner.clone(), inner.clone(), inner).prop_map(|(c, y, n)| E::T(
+                        Box::new(c),
+                        Box::new(y),
+                        Box::new(n)
+                    )),
+                ]
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 20_000, ..ProptestConfig::default() })]
+            #[test]
+            #[cfg_attr(miri, ignore = "slow under miri")]
+            fn postfix_matches_a_tree_evaluator(
+                e in tree(),
+                a in prop_oneof![Just(0.0), Just(1.0), Just(-2.0), Just(-0.0)],
+                b in prop_oneof![Just(0.0), Just(3.0)],
+                c in prop_oneof![Just(0.0), Just(5.0), Just(1e308)],
+            ) {
+                let vars = [a, b, c];
+                let want = reval(&e, &vars);
+                for src in [full(&e), min(&e)] {
+                    if src.len() > MAX_SOURCE {
+                        continue;
+                    }
+                    let mut x = parse(&src).map_err(|err| TestCaseError::fail(format!("parse {src}: {err:?}")))?;
+                    x.resolve(|n| VARS.iter().position(|v| *v == n));
+                    let got = eval(&x, &vars, &mut Vec::new());
+                    match (want, &got) {
+                        (Some(w), Ok(g)) => prop_assert!(w.to_bits() == g.to_bits(), "{src}: want {w:?} got {g:?}"),
+                        (None, Err(FormatError::Template(m))) => prop_assert_eq!(m.as_str(), "value is not finite", "{}", src),
+                        _ => prop_assert!(false, "{src}: want {want:?} got {got:?}"),
+                    }
+                }
+            }
         }
     }
 }
