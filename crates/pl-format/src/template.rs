@@ -159,9 +159,12 @@ pub struct Template {
 
 /// The built-in names, in slot order; the constants' slots follow them.
 const BUILTINS: [&str; 3] = ["templateWidth", "templateHeight", "parentWidth"];
-/// SVG path command letters. A one-letter string in path `data` is a command only if it is one
-/// of these and no constant has that name [I]; otherwise it is a coordinate expression.
-const SVG_COMMANDS: &str = "MmLlHhVvCcSsQqTtAaZz";
+/// The format's own path commands (R3 §5.2): always commands, whatever the constants.
+const FORMAT_COMMANDS: &str = "MLZ";
+/// The other SVG path command letters. One of these in path `data` is a command (it ends the
+/// path) unless a constant has that name, which makes it a coordinate [I]; any other one-letter
+/// string is a coordinate expression.
+const OTHER_SVG_COMMANDS: &str = "mlHhVvCcSsQqTtAaz";
 
 /// The slot each name resolves to while parsing: the built-ins, then the constants read so far
 /// (a later constant with the same name takes the name over, as it did at evaluation).
@@ -208,7 +211,11 @@ fn path_data(v: Option<&Value>, scope: &Scope) -> Result<Vec<PathTok>, FormatErr
     let Some(list) = v.and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
-    let command = |s: &str| s.len() == 1 && SVG_COMMANDS.contains(s) && !scope.contains_key(s);
+    let command = |s: &str| {
+        s.len() == 1
+            && (FORMAT_COMMANDS.contains(s)
+                || (OTHER_SVG_COMMANDS.contains(s) && !scope.contains_key(s)))
+    };
     list.iter()
         .map(|t| match t {
             Value::String(s) if command(s) => Ok(match s.as_str() {
@@ -487,7 +494,7 @@ impl Template {
             return Err(FormatError::Json);
         };
         let list = match root.get("constants") {
-            None => &[][..],
+            None | Some(Value::Null) => &[][..],
             Some(Value::Array(list)) => list.as_slice(),
             Some(_) => return Err(tpl("constants is not a list")),
         };
@@ -899,46 +906,66 @@ mod tests {
         // A 1,000-byte name costs one step per use, so its lookup must not hash or compare
         // the name during evaluation: after parsing no expression may look a name up.
         let long = "n".repeat(1000);
-        let json = format!(
-            r#"{{"constants":[{{"{long}":3}},{{"rows":"{long} * 2"}},{{"undefinedLater":"later"}}],"items":[{{"type":"group","repeat":{{"rows":"rows"}},"children":[{{"type":"path","data":["M","{long}",0,"L","{long}","templateHeight"]}}]}},{{"type":"text","visible":0,"text":"","position":{{"x":"neverDefined"}}}}]}}"#
-        );
-        let t = Template::parse(json.as_bytes()).unwrap();
+        let json = |extra: &str| {
+            format!(
+                r#"{{"constants":[{{"{long}":3}},{{"rows":"{long} * 2"}}{extra}],"items":[{{"type":"group","repeat":{{"rows":"rows"}},"children":[{{"type":"path","data":["M","{long}",0,"L","{long}","templateHeight"]}}]}},{{"type":"text","visible":0,"text":"","position":{{"x":"neverDefined"}}}}]}}"#
+            )
+        };
+        let t = Template::parse(json("").as_bytes()).unwrap();
         let held: Vec<usize> = exprs(&t).iter().map(|e| e.names()).collect();
         assert!(held.len() >= 6, "{held:?}");
         assert!(held.iter().all(|&n| n == 0), "names left: {held:?}");
-        // An unknown name still fails only when evaluated (`neverDefined` sits in a hidden item,
-        // `later` in a constant that is evaluated, so the template fails on that one).
+        // An unknown name fails only when evaluated: `neverDefined` sits in a hidden item, so
+        // this template draws its 6 lines ...
+        assert_eq!(t.evaluate(&RM2).map(|p| p.len()), Ok(6));
+        // ... while one in a constant, which is always evaluated, fails the template.
+        let failing = Template::parse(json(r#",{"undefinedLater":"later"}"#).as_bytes()).unwrap();
         assert_eq!(
-            t.evaluate(&RM2).err(),
+            failing.evaluate(&RM2).err(),
             Some(FormatError::Template("unknown name".into()))
         );
     }
 
     #[test]
-    fn long_names_cost_what_short_names_cost() {
-        let shape = |name: &str, pairs: usize, rows: u32| {
-            let pair = format!(r#""M","{name}","{name}""#);
+    fn step_accounting_is_exact_and_ignores_name_length() {
+        let template = |k: &str| {
             format!(
-                r#"{{"constants":[{{"{name}":1}}],"items":[{{"type":"group","repeat":{{"rows":{rows}}},"children":[{{"type":"path","data":[{}]}}]}}]}}"#,
-                vec![pair; pairs].join(",")
+                r#"{{"constants":[{{"{k}":"1 + 2"}}],"items":[{{"type":"group","repeat":{{"rows":2}},"children":[{{"type":"path","data":["M",0,0,"L","{k}",0]}}]}}]}}"#
             )
         };
         let steps = |json: &str| {
             Template::parse(json.as_bytes())
                 .unwrap()
                 .run(&RM2)
-                .map(|(_, s)| s)
+                .map(|(p, s)| (p.len(), s))
         };
-        let (pairs, rows) = (50u64, 20u32);
-        let long = steps(&shape(&"n".repeat(1024), 50, rows)).unwrap();
-        assert_eq!(
-            Ok(long),
-            steps(&shape("n", 50, rows)),
-            "name length changes nothing"
-        );
-        // Per pair: two tokens and two one-step loads; the rest is per-row and fixed overhead.
-        let bound = 4 * pairs * u64::from(rows) + 10 * u64::from(rows) + 10;
-        assert!(long <= bound, "{long} steps > {bound}");
+        // Constant `1 + 2`: 3 instructions.
+        // Group: visit 1 + bbox 4 literals + rows literal 1 = 6.
+        // Each of its 2 copies: copy 1 + path visit 1 + bbox 4 + path copy 1 + width 1
+        //   + `M` 1 + pair (1 token step + 2 literals) 3 + `L` 1 + pair (1 + slot load 1 + 1) 3
+        //   = 16.
+        let want = 3 + 6 + 2 * 16;
+        assert_eq!(steps(&template("k")), Ok((2, want)));
+        // A name's length costs nothing at evaluation: it was resolved to a slot while parsing.
+        assert_eq!(steps(&template(&"k".repeat(1024))), Ok((2, want)));
+    }
+
+    #[test]
+    fn m_l_and_z_stay_commands_whatever_the_constants() {
+        // The format's own commands (R3 §5.2) are never taken over by a constant.
+        let json = |name: &str| {
+            format!(
+                r#"{{"constants":[{{"{name}":5}}],"items":[{{"type":"path","data":["M",0,0,"L",10,0,"L",10,10,"Z"]}}]}}"#
+            )
+        };
+        let want = vec![
+            (0.0, 0.0, 10.0, 0.0, 1.0),
+            (10.0, 0.0, 10.0, 10.0, 1.0),
+            (10.0, 10.0, 0.0, 0.0, 1.0),
+        ];
+        for name in ["M", "L", "Z"] {
+            assert_eq!(lines(&eval(&json(name)).unwrap()), want, "constant {name}");
+        }
     }
 
     #[test]
@@ -969,6 +996,8 @@ mod tests {
             eval(r#"{"constants":{"a":1},"items":[]}"#).err(),
             Some(FormatError::Template("constants is not a list".into()))
         );
+        // `null` is treated like an absent key.
+        assert_eq!(eval(r#"{"constants":null,"items":[]}"#), Ok(Vec::new()));
     }
 
     #[test]
