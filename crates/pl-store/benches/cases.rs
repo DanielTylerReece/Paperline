@@ -66,6 +66,136 @@ macro_rules! cases {
             }
             // --- end a11 ---
             // --- a12: catalogue ---
+            catalogue_open => pl_store::catalogue::StoreHandle::open {
+                setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); (dir, paths) },
+                run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths)| { let store = pl_store::catalogue::StoreHandle::open(&s.1); (s, store) },
+            }
+            catalogue_open_1000 => pl_store::catalogue::StoreHandle::open {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: pl_format::json::Content::parse(br#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[]}}"#).ok().map(|c| pl_store::catalogue::ContentRows::from(&c)), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() }).unwrap();
+                    drop(store);
+                    (dir, paths)
+                },
+                run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths)| { let store = pl_store::catalogue::StoreHandle::open(&s.1); (s, store) },
+            }
+            catalogue_snapshot => pl_store::catalogue::StoreHandle::snapshot {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: pl_format::json::Content::parse(br#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[]}}"#).ok().map(|c| pl_store::catalogue::ContentRows::from(&c)), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() }).unwrap();
+                    (dir, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let n = pl_store::catalogue::StoreHandle::snapshot(&s.1).docs.len(); (s, n) },
+            }
+            catalogue_apply_1000 => pl_store::catalogue::StoreHandle::apply_generation {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: pl_format::json::Content::parse(br#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[]}}"#).ok().map(|c| pl_store::catalogue::ContentRows::from(&c)), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() })
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let ok = pl_store::catalogue::StoreHandle::apply_generation(&store, change).is_ok(); (dir, store, ok) },
+            }
+            catalogue_apply_2400_pages => pl_store::catalogue::StoreHandle::apply_generation {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let pages: Vec<String> = (0..2400u32).map(|i| format!(r#"{{"id":"00000000-0000-4000-8000-{i:012x}","idx":{{"timestamp":"1:2","value":"a{i:06}"}}}}"#)).collect();
+                    let content = pl_format::json::Content::parse(format!(r#"{{"fileType":"pdf","formatVersion":2,"cPages":{{"pages":[{}]}}}}"#, pages.join(",")).as_bytes()).ok().map(|c| pl_store::catalogue::ContentRows::from(&c));
+                    let big = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"big"), files: Vec::new(), metadata: pl_format::json::Metadata::parse(br#"{"visibleName":"Big","type":"DocumentType","parent":""}"#).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![big], removed: Vec::new() })
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let ok = pl_store::catalogue::StoreHandle::apply_generation(&store, change).is_ok(); (dir, store, ok) },
+            }
+            catalogue_apply_one_beside_2400_pages => pl_store::catalogue::StoreHandle::apply_generation {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let pages: Vec<String> = (0..2400u32).map(|i| format!(r#"{{"id":"00000000-0000-4000-8000-{i:012x}","idx":{{"timestamp":"1:2","value":"a{i:06}"}}}}"#)).collect();
+                    let content = pl_format::json::Content::parse(format!(r#"{{"fileType":"pdf","formatVersion":2,"cPages":{{"pages":[{}]}}}}"#, pages.join(",")).as_bytes()).ok().map(|c| pl_store::catalogue::ContentRows::from(&c));
+                    let big = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"big"), files: Vec::new(), metadata: pl_format::json::Metadata::parse(br#"{"visibleName":"Big","type":"DocumentType","parent":""}"#).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![big], removed: Vec::new() }).unwrap();
+                    let small = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(2)), index_hash: pl_format::ids::Hash::of(b"small"), files: Vec::new(), metadata: pl_format::json::Metadata::parse(br#"{"visibleName":"Small","type":"DocumentType","parent":""}"#).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: None, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    (dir, store, pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root 2")), generation: 2, schema: 4, fetched_ms: 2 }, upserts: vec![small], removed: Vec::new() })
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle, pl_store::catalogue::GenerationChange)| { let (dir, store, change) = s; let ok = pl_store::catalogue::StoreHandle::apply_generation(&store, change).is_ok(); (dir, store, ok) },
+            }
+            catalogue_set_doc_state => pl_store::catalogue::StoreHandle::set_doc_state {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: pl_format::json::Content::parse(br#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[]}}"#).ok().map(|c| pl_store::catalogue::ContentRows::from(&c)), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() }).unwrap();
+                    (dir, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let ok = pl_store::catalogue::StoreHandle::set_doc_state(&s.1, pl_format::ids::DocId(uuid::Uuid::from_u128(500)), pl_store::catalogue::DocState::Downloading { done: 1, total: 10 }).is_ok(); (s, ok) },
+            }
+            catalogue_record_local_open => pl_store::catalogue::StoreHandle::record_local_open {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let upserts = (1..=1000u128).map(|i| pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(i)), index_hash: pl_format::ids::Hash::of(&i.to_le_bytes()), files: vec![pl_store::catalogue::FileRow { name: format!("{i}.metadata"), hash: pl_format::ids::Hash::of(&i.to_be_bytes()), size: 300, cached: false }], metadata: pl_format::json::Metadata::parse(format!(r#"{{"visibleName":"Doc {i}","type":"DocumentType","parent":"","lastModified":"1700000000000"}}"#).as_bytes()).ok().map(|m| pl_store::catalogue::MetadataRows::from(&m)), content: pl_format::json::Content::parse(br#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[]}}"#).ok().map(|c| pl_store::catalogue::ContentRows::from(&c)), state: pl_store::catalogue::DocState::MetadataOnly, retry: None }).collect();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts, removed: Vec::new() }).unwrap();
+                    (dir, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let ok = pl_store::catalogue::StoreHandle::record_local_open(&s.1, pl_format::ids::DocId(uuid::Uuid::from_u128(500)), 3, 1_800_000_000_000).is_ok(); (s, ok) },
+            }
+            catalogue_files_of => pl_store::catalogue::StoreHandle::files_of {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let files = (0..8u8).map(|i| pl_store::catalogue::FileRow { name: format!("00000000-0000-4000-8000-000000000001/{i}.rm"), hash: pl_format::ids::Hash::of(&[i]), size: 4096, cached: false }).collect();
+                    let one = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"one"), files, metadata: None, content: None, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![one], removed: Vec::new() }).unwrap();
+                    (dir, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let n = pl_store::catalogue::StoreHandle::files_of(&s.1, pl_format::ids::DocId(uuid::Uuid::from_u128(1))).map(|f| f.len()).ok(); (s, n) },
+            }
+            catalogue_root => pl_store::catalogue::StoreHandle::root {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: Vec::new(), removed: Vec::new() }).unwrap();
+                    (dir, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let r = pl_store::catalogue::StoreHandle::root(&s.1).ok().flatten(); (s, r) },
+            }
+            catalogue_install_author => pl_store::catalogue::StoreHandle::install_author {
+                setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap(); (dir, store) },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let a = pl_store::catalogue::StoreHandle::install_author(&s.1).ok(); (s, a) },
+            }
+            catalogue_subscribe => pl_store::catalogue::StoreHandle::subscribe {
+                setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap(); (dir, store) },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let rx = pl_store::catalogue::StoreHandle::subscribe(&s.1); (s, rx) },
+            }
+            catalogue_was_rebuilt => pl_store::catalogue::StoreHandle::was_rebuilt {
+                setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap(); (dir, store) },
+                run: |s: (tempfile::TempDir, pl_store::catalogue::StoreHandle)| { let r = pl_store::catalogue::StoreHandle::was_rebuilt(&s.1); (s, r) },
+            }
+            catalogue_wipe => pl_store::catalogue::StoreHandle::wipe {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let one = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"one"), files: Vec::new(), metadata: None, content: None, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![one], removed: Vec::new() }).unwrap();
+                    (dir, paths, store)
+                },
+                run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths, pl_store::catalogue::StoreHandle)| { let (dir, paths, store) = s; let ok = pl_store::catalogue::StoreHandle::wipe(store, &paths).is_ok(); (dir, paths, ok) },
+            }
             // --- end a12 ---
             // --- a14: paths and settings ---
             paths_for_tests => pl_store::paths::Paths::for_tests {
