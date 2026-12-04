@@ -31,12 +31,15 @@ export GIT_NO_REPLACE_OBJECTS=1
 export LC_ALL=C
 # The address rules (PCRE, case-insensitive). An IPv4 match may not touch a digit, or a dot next to a digit, on either
 # side, so octet boundaries hold while a word's dot (see.<address>, app.<address>.nip.io) hides nothing; every octet
-# may carry leading zeros (001, 010). An IPv6 match may not follow a hex digit, nor a colon that follows a hex digit or
-# a colon: such a group is not its address's first group (2001:db8:fd00::1, 2001:db8::fd00:0:1), while a key's colon
-# (addr:<address>) hides nothing. scripts/tests/privacy-scan.test.sh assembles each case at run time.
+# may carry leading zeros (001, 010). An IPv6 match may not follow a hex digit, nor `::`, nor a colon after a whole
+# word of one to four hex digits: such a group is not its address's first group (2001:db8:fd00::1, 2001:db8::fd00:0:1),
+# while a key's colon (addr:, ipv6:, inet6:, remote:, id: before an address) hides nothing. Residual: a key that is
+# itself an all-hex word of up to four characters (cafe:, add:, bad:) reads as an address group, so the address after
+# it is missed. scripts/tests/privacy-scan.test.sh assembles each case at run time.
 octet='0*(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
 private_v4='(?<![0-9])(?<![0-9]\.)0*(?:10\.'"$octet"'|172\.0*(?:1[6-9]|2[0-9]|3[01])|192\.0*168|100\.0*(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|169\.0*254)\.'"$octet"'\.'"$octet"'(?![0-9]|\.[0-9])'
-private_v6='(?<![0-9a-f])(?<![0-9a-f:]:)(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,7}'
+word='(?<![0-9a-z_])' # the hex group that follows it starts a word
+private_v6='(?<![0-9a-f])(?<!::)(?<!'"$word"'[0-9a-f]:)(?<!'"$word"'[0-9a-f]{2}:)(?<!'"$word"'[0-9a-f]{3}:)(?<!'"$word"'[0-9a-f]{4}:)(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,7}'
 addresses="(?i)(?:$private_v4|$private_v6)"
 usage="usage: scripts/privacy-scan.sh --patterns <file> [<rev-range>]"
 patterns=""

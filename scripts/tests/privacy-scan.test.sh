@@ -126,7 +126,8 @@ private=("$(dot 10 1 2 3)" "$(dot 10 255 255 255)" "$(dot 172 16 0 1)" "$(dot 17
   "$(dot 100 64 0 1)" "$(dot 100 127 255 254)" "$(dot 169 254 1 1)" "$(printf 'f%s00::1' c)" "$(printf 'f%s12:3456::1' d)"
   "$(printf 'fe%s0::1' 8)" "$(printf 'feb%s::2' f)" "$(printf 'F%s12:ABCD:0:0:0:0:0:9' D)"
   "$(dot 192 168 001 010)" "$(dot 010 001 002 003)" "see.$(dot 10 1 2 3)" "app.$(dot 10 0 0 1).nip.io"
-  "addr:$(printf 'f%s00::1' d)")
+  "addr:$(printf 'f%s00::1' d)" "ipv6:$(printf 'f%s00::1' d)" "remote:$(printf 'f%s00::1' d)"
+  "inet6:$(printf 'fe%s0::1' 8)")
 missed=0
 for addr in "${private[@]}"; do
   printf 'server = http://[%s]:3000/ ok\n' "$addr" > "$repo3/c.txt" && git -C "$repo3" add c.txt && git -C "$repo3" commit -q -m "add c"
