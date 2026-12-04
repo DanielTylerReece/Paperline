@@ -451,7 +451,8 @@ async fn transient_failures_never_discard_the_device_token() {
             .respond_with(ResponseTemplate::new(status))
             .mount(&server)
             .await;
-        advance(9_000_000);
+        // Past the cached token's expiry: while it is valid a failed refresh is not an error (Round 2).
+        advance(10_000_000);
         let result = auth.user_token().await;
         if status == 429 {
             assert!(
@@ -500,7 +501,8 @@ async fn a_401_from_user_new_is_unauthorized_and_keeps_the_device_token() {
         .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
-    advance(9_000_000);
+    // Past the cached token's expiry, so the refresh's answer reaches the caller.
+    advance(10_000_000);
     assert!(matches!(
         auth.user_token().await,
         Err(SyncError::Unauthorized)
@@ -520,7 +522,8 @@ async fn a_failed_refresh_is_shared_and_remembered_for_30_s() {
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    advance(9_000_000);
+    // Past the cached token's expiry, so the refresh's answer reaches the callers.
+    advance(10_000_000);
     let results = futures_util::future::join_all((0..8).map(|_| auth.user_token())).await;
     assert!(
         results
@@ -551,6 +554,125 @@ async fn a_failed_refresh_is_shared_and_remembered_for_30_s() {
         hits(&server, "/token/json/2/user/new").await,
         2,
         "after 30 s the next call refreshes again"
+    );
+}
+
+/// Mounts a `user/new` that answers 503 and nothing else.
+async fn failing_user_new(server: &MockServer) {
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_failed_refresh_keeps_serving_the_valid_token_without_another_post() {
+    let (server, _store, auth) = paired().await;
+    let original = user_jwt("intgr docedit sync:tortoise");
+    failing_user_new(&server).await;
+    advance(8_000_000);
+    assert_eq!(
+        auth.user_token().await.unwrap().expose(),
+        original.as_bytes(),
+        "the refresh at 80 % failed, the token is still valid: the call succeeds with it"
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "the refresh was tried"
+    );
+    advance(29_999);
+    assert_eq!(
+        auth.user_token().await.unwrap().expose(),
+        original.as_bytes()
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "inside the failure memory: no POST"
+    );
+    advance(1);
+    auth.user_token().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "after 30 s the refresh is tried again"
+    );
+    // Once a refresh works, its token replaces the old one.
+    server.reset().await;
+    let renewed = jwt_of(
+        json!({"sub": "plreader", "scopes": "sync:tortoise", "device-id": DEVICE.to_string(), "iat": 0, "exp": 20_000}),
+    );
+    mount_pairing(&server, renewed.clone()).await;
+    advance(30_000);
+    assert_eq!(
+        auth.user_token().await.unwrap().expose(),
+        renewed.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn after_the_tokens_expiry_a_failing_refresh_is_an_error() {
+    let (server, _store, auth) = paired().await;
+    failing_user_new(&server).await;
+    // The 10,000 s token is served until 30 s before it expires (EXPIRY_MARGIN_MS).
+    advance(9_969_999);
+    assert!(auth.user_token().await.is_ok(), "1 ms before the margin");
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
+    advance(1);
+    assert!(
+        matches!(auth.user_token().await, Err(SyncError::Status(503))),
+        "no valid token remains: the refresh's error"
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "the failure 1 ms ago is still remembered: no POST"
+    );
+    advance(30_000);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Status(503))
+    ));
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 2);
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_one_failed_refresh_while_the_token_is_valid() {
+    let (server, _store, auth) = paired().await;
+    let original = user_jwt("intgr docedit sync:tortoise");
+    failing_user_new(&server).await;
+    advance(8_000_000);
+    let results = futures_util::future::join_all((0..16).map(|_| auth.user_token())).await;
+    for result in results {
+        assert_eq!(result.unwrap().expose(), original.as_bytes());
+    }
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "sixteen callers, one failed POST"
+    );
+}
+
+#[tokio::test]
+async fn a_token_the_server_rejected_is_not_served_after_a_failed_refresh() {
+    let (server, _store, auth) = paired().await;
+    failing_user_new(&server).await;
+    advance(8_000_000);
+    auth.user_token().await.unwrap();
+    assert!(
+        matches!(auth.on_unauthorized().await, Err(SyncError::Status(503))),
+        "after a 401 the token is not valid, whatever its expiry"
+    );
+    assert!(
+        matches!(auth.user_token().await, Err(SyncError::Status(503))),
+        "nor is it served again"
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "both answered by the remembered failure"
     );
 }
 
@@ -689,6 +811,30 @@ fn jwt_payloads_are_read_leniently_but_need_an_account() {
         brief.lifetime_ms(),
         jwt::MIN_LIFETIME_MS,
         "a lifetime of seconds is clamped"
+    );
+}
+
+#[test]
+fn validity_follows_the_tokens_own_life_without_the_refresh_clamp() {
+    let claims = |v: serde_json::Value| jwt::decode_unverified(jwt_of(v).as_bytes()).unwrap();
+    let brief = claims(json!({"sub": "s", "iat": 0, "exp": 1}));
+    assert_eq!(
+        (brief.lifetime_ms(), brief.valid_for_ms()),
+        (jwt::MIN_LIFETIME_MS, 1_000),
+        "the 60 s clamp paces refreshes only"
+    );
+    assert_eq!(
+        claims(json!({"sub": "s", "iat": 5, "exp": 5})).valid_for_ms(),
+        0,
+        "no life claimed: never served past a failed refresh"
+    );
+    assert_eq!(
+        claims(json!({"sub": "s"})).valid_for_ms(),
+        jwt::DEFAULT_LIFETIME_MS
+    );
+    assert_eq!(
+        claims(json!({"sub": "s", "iat": i64::MIN, "exp": i64::MAX})).valid_for_ms(),
+        i64::MAX
     );
 }
 

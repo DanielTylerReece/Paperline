@@ -3,6 +3,14 @@
 //! Pairing and tokens (spec §6.1; R2 §2). The device token lives in the keyring and survives
 //! every transient failure (S12); the user token is cached, refreshed at 80 % of its lifetime and
 //! after a 401, one refresh at a time.
+//!
+//! **A failed refresh never fails a call the current token can still serve.** When the refresh due at
+//! 80 % fails, callers keep getting the cached user token until its expiry less [`EXPIRY_MARGIN_MS`]
+//! (30 s), both counted from the local time the token arrived (its own `exp − iat`; clock skew only
+//! shifts timing, R2 §2.5). The failure is remembered for [`FAILED_REFRESH_MS`] (30 s), so the refresh
+//! is retried at most once per 30 s however many calls come in. Only when no valid token remains does a
+//! caller get the refresh's error. A token the server answered 401 to is not valid whatever its expiry:
+//! `on_unauthorized` drops it before refreshing, so it is never served again.
 
 mod jwt;
 #[cfg(test)]
@@ -32,6 +40,9 @@ const MAX_HEALTH_BYTES: u64 = 4096;
 const FRESH_MS: i64 = 1_000;
 /// A failed refresh is repeated, without a POST or a keyring read, for this long.
 const FAILED_REFRESH_MS: i64 = 30_000;
+/// After a failed refresh the cached user token is served until this long before it expires, so a request
+/// sent with it still arrives in time.
+const EXPIRY_MARGIN_MS: i64 = 30_000;
 
 /// `now` lies in `[start, start + window)`. A wall clock stepped back puts `now` before `start`, which is
 /// outside: a step back never stretches a reuse or a remembered failure.
@@ -167,9 +178,30 @@ struct Cached {
     token: Secret,
     /// 80 % of its lifetime after it arrived.
     refresh_at_ms: i64,
+    /// Its expiry less [`EXPIRY_MARGIN_MS`] (local clock): served past a failed refresh until then.
+    valid_until_ms: i64,
     /// When it arrived (local clock).
     obtained_ms: i64,
     info: AccountInfo,
+}
+
+impl Cached {
+    /// What a caller gets from it: a copy of the token, or `Sync10` for a sync 1.0 account.
+    fn answer(&self) -> Result<Secret, SyncError> {
+        if self.info.sync15 {
+            Ok(copy(&self.token))
+        } else {
+            Err(SyncError::Sync10)
+        }
+    }
+}
+
+/// One `user/new` answer: the token, its account, and when to refresh and stop serving it.
+struct Fetched {
+    token: Secret,
+    info: AccountInfo,
+    refresh_at_ms: i64,
+    valid_until_ms: i64,
 }
 
 fn now_ms() -> i64 {
@@ -298,18 +330,15 @@ impl Auth {
             .ok_or(SyncError::NotPaired)
     }
 
-    /// The cached user token, refreshed at 80 % of its lifetime. `Sync10` for a sync 1.0 account, so nothing
-    /// under `/sync` is ever requested for one.
+    /// The cached user token, refreshed at 80 % of its lifetime; while that refresh fails, the cached token
+    /// until 30 s before it expires (module doc). `Sync10` for a sync 1.0 account, so nothing under `/sync` is
+    /// ever requested for one.
     pub async fn user_token(&self) -> Result<Secret, SyncError> {
         let mut state = self.state.lock().await;
         if let Some(cached) = &state.user
             && (self.clock)() < cached.refresh_at_ms
         {
-            return if cached.info.sync15 {
-                Ok(copy(&cached.token))
-            } else {
-                Err(SyncError::Sync10)
-            };
+            return cached.answer();
         }
         self.refresh_locked(&mut state).await
     }
@@ -373,48 +402,67 @@ impl Auth {
 
     /// One refresh, under the state lock the caller holds: refreshes are serialised and concurrent callers
     /// share one (single-flight). A failure (keyring read or `user/new`) is remembered for
-    /// `FAILED_REFRESH_MS` and repeated without asking again. Never clears `state.device`.
+    /// `FAILED_REFRESH_MS` and repeated without asking again. While the refresh fails, the cached token answers
+    /// until its `valid_until_ms`; only then does the caller get the error (`pair` and `on_unauthorized` drop
+    /// the cached token first, so they never fall back to it). Never clears `state.device`.
     async fn refresh_locked(&self, state: &mut State) -> Result<Secret, SyncError> {
         let now = (self.clock)();
-        if let Some(failed) = &state.failed
-            && within(failed.at_ms, now, FAILED_REFRESH_MS)
-        {
-            return Err(failed.error.to_error());
-        }
-        let (token, info, refresh_at_ms) = match self.fetch_locked(state, now).await {
-            Ok(fetched) => fetched,
-            Err(SyncError::NotPaired) => return Err(SyncError::NotPaired),
-            Err(error) => {
-                state.failed = Some(Failed {
-                    at_ms: now,
-                    error: Remembered::of(&error),
-                });
-                return Err(error);
-            }
+        let remembered = state
+            .failed
+            .as_ref()
+            .filter(|failed| within(failed.at_ms, now, FAILED_REFRESH_MS))
+            .map(|failed| failed.error.to_error());
+        let error = match remembered {
+            Some(error) => error,
+            None => match self.fetch_locked(state, now).await {
+                Ok(fetched) => return self.install_locked(state, fetched, now),
+                Err(SyncError::NotPaired) => return Err(SyncError::NotPaired),
+                Err(error) => {
+                    state.failed = Some(Failed {
+                        at_ms: now,
+                        error: Remembered::of(&error),
+                    });
+                    if state
+                        .user
+                        .as_ref()
+                        .is_some_and(|cached| now < cached.valid_until_ms)
+                    {
+                        tracing::warn!(%error, "user token refresh failed; the current token stays in use until it expires");
+                    }
+                    error
+                }
+            },
         };
-        state.failed = None;
-        let sync15 = info.sync15;
-        self.set_info(Some(info.clone()));
-        state.user = Some(Cached {
-            token: copy(&token),
-            refresh_at_ms,
-            obtained_ms: now,
-            info,
-        });
-        if sync15 {
-            Ok(token)
-        } else {
-            Err(SyncError::Sync10)
+        match &state.user {
+            Some(cached) if now < cached.valid_until_ms => cached.answer(),
+            _ => Err(error),
         }
     }
 
-    /// The device token (memory, else the keyring), then one `user/new` POST: the user token, its account
-    /// and when to refresh it.
-    async fn fetch_locked(
+    /// Caches a fetched token (clearing a remembered failure) and answers with it.
+    fn install_locked(
         &self,
         state: &mut State,
+        fetched: Fetched,
         now: i64,
-    ) -> Result<(Secret, AccountInfo, i64), SyncError> {
+    ) -> Result<Secret, SyncError> {
+        state.failed = None;
+        self.set_info(Some(fetched.info.clone()));
+        let cached = Cached {
+            token: fetched.token,
+            refresh_at_ms: fetched.refresh_at_ms,
+            valid_until_ms: fetched.valid_until_ms,
+            obtained_ms: now,
+            info: fetched.info,
+        };
+        let answer = cached.answer();
+        state.user = Some(cached);
+        answer
+    }
+
+    /// The device token (memory, else the keyring), then one `user/new` POST: the user token, its account,
+    /// when to refresh it and how long to serve it if that refresh fails.
+    async fn fetch_locked(&self, state: &mut State, now: i64) -> Result<Fetched, SyncError> {
         if state.device.is_none() {
             state.device = self.secrets.get(&self.key).await?;
         }
@@ -439,6 +487,13 @@ impl Auth {
         {
             tracing::warn!("the user token names a different device id (S11)");
         }
-        Ok((token, info, claims.refresh_at_ms(now)))
+        Ok(Fetched {
+            token,
+            info,
+            refresh_at_ms: claims.refresh_at_ms(now),
+            valid_until_ms: now
+                .saturating_add(claims.valid_for_ms())
+                .saturating_sub(EXPIRY_MARGIN_MS),
+        })
     }
 }

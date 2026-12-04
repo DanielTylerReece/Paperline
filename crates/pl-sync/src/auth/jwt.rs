@@ -91,6 +91,17 @@ impl Claims {
         }
     }
 
+    /// How long the token is valid by its own claims, from its arrival: `exp − iat` with no minimum (the
+    /// clamp in [`Claims::lifetime_ms`] only paces refreshes), [`DEFAULT_LIFETIME_MS`] without both, 0 when
+    /// `exp` is not after `iat` (a token that claims no life is never served past a failed refresh).
+    pub(crate) fn valid_for_ms(&self) -> i64 {
+        match (self.exp, self.iat) {
+            (Some(exp), Some(iat)) if exp > iat => exp.saturating_sub(iat).saturating_mul(1000),
+            (Some(_), Some(_)) => 0,
+            _ => DEFAULT_LIFETIME_MS,
+        }
+    }
+
     /// 80 % of the lifetime after `now` (the local arrival time).
     pub(crate) fn refresh_at_ms(&self, now: i64) -> i64 {
         now.saturating_add(self.lifetime_ms() / 10 * 8)
