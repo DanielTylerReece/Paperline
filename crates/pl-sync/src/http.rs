@@ -355,7 +355,9 @@ impl StallGuard {
 }
 
 /// The body, at most `max` bytes, read under `stall`. A known length is reserved once (it is at most `max`), so a
-/// 64 MiB index is not copied through doubling buffers.
+/// 64 MiB index is not copied through doubling buffers. Trade-off: a hostile `Content-Length` reserves up to `max`
+/// before any body byte arrives (bounded per kind, ended by the stall guard and the deadline); with glibc's lazily
+/// committed `mmap` the resident size still follows the bytes actually received.
 async fn read_limited(
     mut reply: reqwest::Response,
     max: u64,
