@@ -47,7 +47,7 @@ pub enum Fault {
     },
 }
 
-/// The running proxy; dropping it stops it.
+/// The running proxy; dropping it stops it and closes every connection it has open.
 pub struct FaultProxy {
     addr: SocketAddr,
     fired: Arc<AtomicU32>,
@@ -99,18 +99,20 @@ const NOT_FORWARDED: [&str; 9] = [
 ];
 
 impl FaultProxy {
-    /// Starts the proxy on `127.0.0.1:0` in front of `upstream`. Panics if it cannot bind
-    /// (test support: a test cannot continue without it).
+    /// Starts the proxy on `127.0.0.1:0` in front of `upstream`. Panics if it cannot bind, and
+    /// refuses (panics on) an upstream that is not plain `http` to a loopback IP literal: the proxy
+    /// forwards every method, so it may only ever front a server the test started (test support:
+    /// a test cannot continue without it).
     pub async fn start(upstream: &Url, faults: Vec<Fault>) -> FaultProxy {
+        if let Err(refused) = crate::seed::guard::check_loopback(upstream) {
+            panic!("FaultProxy: upstream must be plain http to a loopback IP literal ({refused})");
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("FaultProxy: bind 127.0.0.1:0");
         let addr = listener.local_addr().expect("FaultProxy: local address");
         let fired = Arc::new(AtomicU32::new(0));
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("FaultProxy: HTTP client");
+        let client = crate::cloud::http_client().expect("FaultProxy: HTTP client");
         let shared = Arc::new(Shared {
             upstream: upstream.clone(),
             client,
@@ -118,14 +120,19 @@ impl FaultProxy {
             fired: fired.clone(),
         });
         let task = tokio::spawn(async move {
+            // Connection tasks live in a set owned by this task: aborting it (`Drop`) drops the
+            // set, which aborts every connection, so no pooled keep-alive connection outlives
+            // the proxy.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
+                while connections.try_join_next().is_some() {}
                 let Ok((stream, _)) = listener.accept().await else {
                     // A lasting accept error (out of file descriptors) must not spin a core.
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     continue;
                 };
                 let shared = shared.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let service = hyper::service::service_fn(move |incoming| {
                         handle(shared.clone(), incoming)
                     });

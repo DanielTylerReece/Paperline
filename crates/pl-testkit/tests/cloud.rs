@@ -28,10 +28,15 @@ fn small_library() -> Vec<pl_format::fixtures::FixtureDoc> {
     )
 }
 
+/// Test client: never through a proxy the environment names (reqwest honours `HTTP_PROXY` even for loopback).
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
 async fn device_token(cloud: &FakeCloud, user: &pl_testkit::cloud::TestUser) -> String {
     let code = cloud.mint_code(user).await.unwrap();
     let body = serde_json::json!({"code": code, "deviceDesc": "desktop-linux", "deviceID": SEED_DEVICE.to_string()});
-    let reply = reqwest::Client::new()
+    let reply = client()
         .post(cloud.base.join("token/json/2/device/new").unwrap())
         .header("authorization", "Bearer")
         .header("content-type", "application/json")
@@ -44,7 +49,7 @@ async fn device_token(cloud: &FakeCloud, user: &pl_testkit::cloud::TestUser) -> 
 }
 
 async fn user_new_status(cloud: &FakeCloud, device: &str) -> u16 {
-    reqwest::Client::new()
+    client()
         .post(cloud.base.join("token/json/2/user/new").unwrap())
         .header("authorization", format!("Bearer {device}"))
         .send()
@@ -60,7 +65,9 @@ async fn start_serves_health_on_loopback_only() {
     require_protocol_env();
     let cloud = FakeCloud::start().await.unwrap();
     assert_eq!(cloud.base.host_str(), Some("127.0.0.1"));
-    let body = reqwest::get(cloud.base.join("health").unwrap())
+    let body = client()
+        .get(cloud.base.join("health").unwrap())
+        .send()
         .await
         .unwrap()
         .bytes()
@@ -158,7 +165,7 @@ async fn stop_removes_the_container() {
     let cloud = FakeCloud::start().await.unwrap();
     let health = cloud.base.join("health").unwrap();
     cloud.stop().await;
-    assert!(reqwest::get(health).await.is_err());
+    assert!(client().get(health).send().await.is_err());
 }
 
 #[tokio::test]

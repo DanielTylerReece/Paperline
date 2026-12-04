@@ -105,10 +105,7 @@ impl DevAccount {
             let path = format!("{}/", base.path());
             base.set_path(&path);
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| TestkitError::Network)?;
+        let http = super::http_client()?;
         Ok(DevAccount {
             base,
             account: file.account,

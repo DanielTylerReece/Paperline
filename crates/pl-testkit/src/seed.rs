@@ -3,7 +3,7 @@
 //! Global Constraints). It exists to put synthetic fixture libraries into a throwaway
 //! [`FakeCloud`]; every request is checked by the refusal rule (`guard`) first.
 
-mod guard;
+pub(crate) mod guard;
 
 use base64::Engine as _;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -14,7 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::cloud::{
-    FakeCloud, INDEX_BODY, SMALL_BODY, TestUser, TestkitError, our_ports, read_body,
+    FakeCloud, INDEX_BODY, SMALL_BODY, TestUser, TestkitError, http_client, our_ports, read_body,
 };
 
 const FILES: &str = "sync/v3/files/";
@@ -33,10 +33,7 @@ impl SeedClient {
         user: &TestUser,
         device_id: Uuid,
     ) -> Result<SeedClient, TestkitError> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| TestkitError::Network)?;
+        let http = http_client()?;
         let mut seed = SeedClient {
             http,
             base: cloud.base.clone(),

@@ -192,6 +192,99 @@ pub(crate) async fn read_body(
     Ok(out)
 }
 
+/// Total deadline of one harness request (connect, upload, answer and body): long enough for any
+/// synthetic blob, short enough that a server that accepts and stalls cannot hang a test.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Connect deadline of one harness request.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest single `/health` probe; `wait_healthy` also never waits past its own deadline.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The one HTTP client constructor of the harness (`SeedClient`, `FakeCloud`, `DevAccount`,
+/// `FaultProxy`). No redirects, so a 3xx cannot move a request elsewhere; no proxy, because reqwest
+/// otherwise sends requests through `HTTP_PROXY`/`ALL_PROXY` even for loopback, which would carry
+/// a URL the refusal rule approved (with its bearer token and body) to wherever the environment
+/// points; and a deadline on every request.
+pub(crate) fn http_client() -> Result<reqwest::Client, TestkitError> {
+    client_with_timeout(REQUEST_TIMEOUT)
+}
+
+fn client_with_timeout(timeout: Duration) -> Result<reqwest::Client, TestkitError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        .build()
+        .map_err(|_| TestkitError::Network)
+}
+
+/// Polls `<base>health` until it answers `Working…` or `limit` has passed. Each probe is cut at
+/// `PROBE_TIMEOUT` and at the deadline, so a server that accepts and stalls cannot stretch `limit`.
+async fn wait_healthy(
+    http: &reqwest::Client,
+    base: &Url,
+    limit: Duration,
+) -> Result<(), TestkitError> {
+    let health = base
+        .join("health")
+        .map_err(|_| TestkitError::Format("health URL"))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(TestkitError::Timeout("rmfakecloud /health"));
+        }
+        let probe = async {
+            let reply = http.get(health.as_str()).send().await.ok()?;
+            if !reply.status().is_success() {
+                return None;
+            }
+            read_body(reply, SMALL_BODY).await.ok()
+        };
+        if let Ok(Some(body)) = tokio::time::timeout(left.min(PROBE_TIMEOUT), probe).await
+            && body.starts_with(b"Working")
+        {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+    }
+}
+
+/// Server variables the harness sets itself and a caller may not override (the last duplicate in
+/// an env file wins, so an override would replace the random secret, the data dir or the port).
+const RESERVED_ENV: [&str; 3] = ["JWT_SECRET_KEY", "DATADIR", "PORT"];
+
+/// Checks extra server environment before it is written to the env file: keys are
+/// `[A-Z_][A-Z0-9_]*` and not reserved, values carry no line break or NUL (each would start a
+/// new env-file line or cut the value).
+fn check_env(env: &[(&str, &str)]) -> Result<(), TestkitError> {
+    for (key, value) in env {
+        let mut bytes = key.bytes();
+        let plain_key = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+            && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if !plain_key {
+            return Err(TestkitError::Refused(
+                "server variable names are [A-Z_][A-Z0-9_]*",
+            ));
+        }
+        if RESERVED_ENV.contains(key) {
+            return Err(TestkitError::Refused(
+                "JWT_SECRET_KEY, DATADIR and PORT are set by the harness",
+            ));
+        }
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(TestkitError::Refused(
+                "server variable values carry no line break or NUL",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl FakeCloud {
     /// Starts a container with a fresh data directory and a random secret.
     pub async fn start() -> Result<FakeCloud, TestkitError> {
@@ -200,6 +293,7 @@ impl FakeCloud {
 
     /// As [`FakeCloud::start`], with extra server environment (e.g. `HASH_SCHEMA_VERSION=4`).
     pub async fn start_with_env(env: &[(&str, &str)]) -> Result<FakeCloud, TestkitError> {
+        check_env(env)?;
         let data = tempfile::Builder::new().prefix("pl-fakecloud-").tempdir()?;
         let env = env
             .iter()
@@ -248,10 +342,7 @@ impl FakeCloud {
         let run_dir = tempfile::Builder::new()
             .prefix("pl-fakecloud-run-")
             .tempdir()?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| TestkitError::Network)?;
+        let http = http_client()?;
         // Reserved last, so every later error path goes through `Drop`, which releases it.
         let port = reserve_port(free_loopback_port)?;
         let Ok(base) = Url::parse(&format!("http://127.0.0.1:{port}/")) else {
@@ -293,26 +384,7 @@ impl FakeCloud {
                 &[&self.secret],
             )
             .await?;
-        self.wait_healthy(Duration::from_secs(30)).await
-    }
-
-    async fn wait_healthy(&self, limit: Duration) -> Result<(), TestkitError> {
-        let health = self
-            .base
-            .join("health")
-            .map_err(|_| TestkitError::Format("health URL"))?;
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if let Ok(reply) = self.http.get(health.as_str()).send().await
-                && reply.status().is_success()
-                && let Ok(body) = read_body(reply, SMALL_BODY).await
-                && body.starts_with(b"Working")
-            {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Err(TestkitError::Timeout("rmfakecloud /health"))
+        wait_healthy(&self.http, &self.base, Duration::from_secs(30)).await
     }
 
     /// Creates a user through the server CLI (`setuser`, sync 1.5 when `sync15`).
@@ -355,9 +427,12 @@ impl FakeCloud {
         std::fs::read(path).unwrap_or_default()
     }
 
-    /// The server's own output so far (index CA34): one gin `[GIN] … | <status> | … | <METHOD> "<path>"` line per
-    /// request on stdout and logrus lines on stderr, including `[auth-middleware] UserId: … deviceId: <id> …` for
-    /// every request with a user token (rmfakecloud v0.0.32 `internal/app`). Used by the end-to-end read-only proof (F4).
+    /// The server's own output so far (index CA34): container stdout, then stderr. In rmfakecloud v0.0.32 gin writes
+    /// through logrus (`gin.DefaultWriter` is the logrus writer, `cmd/rmfakecloud/main.go`), so each request is a logrus
+    /// Info entry on stderr, `time=… level=info msg="[GIN] … | <status> | … | <METHOD> \"<path>\""` with the inner
+    /// quotes escaped, next to `[auth-middleware] UserId: … deviceId: <id> …` for every request with a user token
+    /// (`internal/app`). The harness sets `LOGLEVEL=info`, which these lines need. Used by the end-to-end read-only
+    /// proof (F4), whose parser must unwrap the logrus `msg="…"` field.
     pub async fn server_log(&self) -> Result<String, TestkitError> {
         self.engine.logs(&self.container).await
     }
@@ -373,8 +448,8 @@ impl FakeCloud {
 
     /// Removes the container (the owned data directory goes with `self`).
     pub async fn stop(mut self) {
-        let _ = self.engine.remove(&self.container).await;
-        self.stopped = true;
+        // A failed remove leaves `stopped` false, so `Drop` tries `remove_blocking` once more.
+        self.stopped = self.engine.remove(&self.container).await.is_ok();
     }
 }
 
@@ -449,7 +524,12 @@ mod body_tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; len]))
             .mount(&server)
             .await;
-        let reply = reqwest::get(format!("{}/b", server.uri())).await.unwrap();
+        let reply = http_client()
+            .unwrap()
+            .get(format!("{}/b", server.uri()))
+            .send()
+            .await
+            .unwrap();
         (server, reply)
     }
 
@@ -471,7 +551,12 @@ mod body_tests {
             let reply = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n6\r\n012345\r\n4\r\n6789\r\n0\r\n\r\n";
             stream.write_all(reply).await.unwrap();
         });
-        let reply = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let reply = http_client()
+            .unwrap()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(
             reply.content_length(),
             None,
@@ -528,5 +613,199 @@ mod port_tests {
         release_port(1);
         release_port(2);
         assert!(!our_ports().contains(&1) && !our_ports().contains(&2));
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Set only in the child process the parent test starts.
+    const CHILD: &str = "PL_TESTKIT_PROXY_CHILD";
+    const CHILD_TEST: &str = "cloud::proxy_tests::child_reaches_its_target_directly";
+
+    /// reqwest reads `HTTP_PROXY`/`ALL_PROXY` (no loopback exemption), so without `no_proxy` a
+    /// request the refusal rule approved for 127.0.0.1 would go to whatever proxy the environment
+    /// names. The probe runs in a child process of this test binary with the proxy variables set
+    /// (mutating this process's environment would race other tests' threads); a counting listener
+    /// stands in for the proxy and must see no connection while the child reaches its targets.
+    #[test]
+    fn harness_clients_ignore_the_proxy_environment() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let counter = {
+            let (seen, done) = (seen.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    match proxy.accept() {
+                        Ok((stream, _)) => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        counter.join().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the child must reach its targets directly:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "no harness client may connect to the proxy the environment names"
+        );
+    }
+
+    /// The child half of `harness_clients_ignore_the_proxy_environment`; a no-op unless that test
+    /// starts it with the proxy variables set.
+    #[tokio::test]
+    async fn child_reaches_its_target_directly() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let target = MockServer::start().await;
+        Mock::given(path("/t"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&target)
+            .await;
+        let http = http_client().unwrap();
+        let direct = http
+            .get(format!("{}/t", target.uri()))
+            .send()
+            .await
+            .expect("the harness client reaches the target");
+        assert_eq!(direct.status().as_u16(), 200);
+        let fault_proxy =
+            crate::fault::FaultProxy::start(&target.uri().parse().unwrap(), Vec::new()).await;
+        let forwarded = http
+            .get(fault_proxy.url().join("t").unwrap())
+            .send()
+            .await
+            .expect("FaultProxy forwards directly");
+        assert_eq!(forwarded.status().as_u16(), 200);
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A server that accepts connections, holds them and never answers.
+    async fn stalling_server() -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_stalled_server_times_out() {
+        let base = stalling_server().await;
+        let http = client_with_timeout(Duration::from_millis(300)).unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), http.get(base.as_str()).send()).await;
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "the client's own timeout fires, long before 10 s"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_healthy_keeps_its_deadline_against_a_server_that_stalls() {
+        let base = stalling_server().await;
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_healthy(&http_client().unwrap(), &base, Duration::from_secs(1)),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Err(TestkitError::Timeout(_)))),
+            "the 1 s deadline holds"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn wait_healthy_returns_once_the_server_is_working() {
+        let server = MockServer::start().await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Working, 0 clients"))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/", server.uri())).unwrap();
+        wait_healthy(&http_client().unwrap(), &base, Duration::from_secs(5))
+            .await
+            .expect("positive control");
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_with_env_refuses_bad_or_reserved_variables_before_starting_anything() {
+        let refused: [(&str, &str); 9] = [
+            ("JWT_SECRET_KEY", "x"),
+            ("DATADIR", "/elsewhere"),
+            ("PORT", "1"),
+            ("lowercase", "1"),
+            ("1LEADING_DIGIT", "1"),
+            ("HAS-DASH", "1"),
+            ("", "1"),
+            ("HASH_SCHEMA_VERSION", "4\nJWT_SECRET_KEY=x"),
+            ("LOGLEVEL", "info\rdebug"),
+        ];
+        for (key, value) in refused {
+            assert!(
+                matches!(
+                    FakeCloud::start_with_env(&[(key, value)]).await,
+                    Err(TestkitError::Refused(_))
+                ),
+                "{key:?} must be refused before an engine is looked for"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_variables_pass_the_check() {
+        check_env(&[
+            ("HASH_SCHEMA_VERSION", "4"),
+            ("LOGLEVEL", "debug"),
+            ("_X1", ""),
+        ])
+        .expect("positive control");
     }
 }

@@ -6,6 +6,11 @@ use pl_testkit::fault::{Fault, FaultProxy};
 use wiremock::matchers::{header, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// Test client: never through a proxy the environment names (reqwest honours `HTTP_PROXY` even for loopback).
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
 fn hash(byte: u8) -> Hash {
     Hash([byte; 32])
 }
@@ -32,7 +37,7 @@ async fn get(
     proxy: &FaultProxy,
     p: &str,
 ) -> Result<(u16, Option<String>, Vec<u8>), reqwest::Error> {
-    let reply = reqwest::Client::new()
+    let reply = client()
         .get(proxy.url().join(p.trim_start_matches('/')).unwrap())
         .header("rm-filename", "doc.pdf")
         .send()
@@ -130,7 +135,7 @@ async fn drops_the_connection_the_given_number_of_times() {
 async fn answers_a_websocket_upgrade_with_501() {
     let up = MockServer::start().await;
     let proxy = FaultProxy::start(&up.uri().parse().unwrap(), Vec::new()).await;
-    let reply = reqwest::Client::new()
+    let reply = client()
         .get(proxy.url().join("notifications/ws/json/1").unwrap())
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
@@ -155,4 +160,52 @@ async fn faults_apply_only_to_their_own_blob() {
     .await;
     assert_eq!(get(&proxy, &blob_path(&b)).await.unwrap().2, b"bbbb");
     assert_eq!(get(&proxy, &blob_path(&a)).await.unwrap().2, b"a");
+}
+
+#[tokio::test]
+async fn dropping_the_proxy_closes_its_open_connections() {
+    let h = hash(8);
+    let up = upstream(&h, b"ok").await;
+    let proxy = FaultProxy::start(&up.uri().parse().unwrap(), Vec::new()).await;
+    let url = proxy
+        .url()
+        .join(blob_path(&h).trim_start_matches('/'))
+        .unwrap();
+    let keep_alive = client();
+    let first = keep_alive
+        .get(url.clone())
+        .header("rm-filename", "doc.pdf")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status().as_u16(),
+        200,
+        "positive control: the proxy answers while it lives"
+    );
+    first.bytes().await.unwrap();
+    drop(proxy);
+    // Task abort is asynchronous: let the runtime run the cancelled tasks.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let second = keep_alive
+        .get(url)
+        .header("rm-filename", "doc.pdf")
+        .send()
+        .await;
+    assert!(
+        second.is_err(),
+        "a pooled connection must not outlive the proxy"
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "FaultProxy: upstream")]
+async fn refuses_an_upstream_that_is_not_a_loopback_ip_literal() {
+    let _ = FaultProxy::start(&"http://192.0.2.1:80/".parse().unwrap(), Vec::new()).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "FaultProxy: upstream")]
+async fn refuses_an_https_or_named_upstream() {
+    let _ = FaultProxy::start(&"https://rm.example.invalid/".parse().unwrap(), Vec::new()).await;
 }

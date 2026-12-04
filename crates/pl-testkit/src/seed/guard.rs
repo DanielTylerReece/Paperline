@@ -12,6 +12,18 @@ use crate::cloud::TestkitError;
 
 /// `Ok(())` only for `http://<loopback IP>:<port>/…` with `port` in `started`.
 pub(crate) fn check_target(url: &Url, started: &HashSet<u16>) -> Result<(), TestkitError> {
+    check_loopback(url)?;
+    match url.port() {
+        Some(port) if started.contains(&port) => Ok(()),
+        _ => Err(TestkitError::Refused(
+            "seeding only to a container this process started",
+        )),
+    }
+}
+
+/// The address half of the rule, also used for `FaultProxy`'s upstream: plain `http` to a loopback
+/// IP literal, with no userinfo, query or fragment (any port).
+pub(crate) fn check_loopback(url: &Url) -> Result<(), TestkitError> {
     if url.scheme() != "http" {
         return Err(TestkitError::Refused(
             "seeding only over plain http to a local test container",
@@ -36,12 +48,7 @@ pub(crate) fn check_target(url: &Url, started: &HashSet<u16>) -> Result<(), Test
             "seeding only to a loopback IP literal",
         ));
     }
-    match url.port() {
-        Some(port) if started.contains(&port) => Ok(()),
-        _ => Err(TestkitError::Refused(
-            "seeding only to a container this process started",
-        )),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
