@@ -89,6 +89,90 @@ reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.P
 
 # --- pl-sync ---
 
+[[exempt]]
+path = "pl_sync::transport::HttpTransport::with_cpu"
+reason = "TEMPORARY (Task B2 -> B3): HttpTransport has no public constructor until B3 adds HttpTransport::new; B3 removes this entry and benches it"
+
+[[exempt]]
+path = "<pl_sync::transport::HttpTransport as pl_sync::transport::Transport>::get_root"
+reason = "TEMPORARY (Task B2 -> B3): HttpTransport has no public constructor until B3 adds HttpTransport::new; B3 removes this entry and benches it"
+
+[[exempt]]
+path = "<pl_sync::transport::HttpTransport as pl_sync::transport::Transport>::get_blob"
+reason = "TEMPORARY (Task B2 -> B3): HttpTransport has no public constructor until B3 adds HttpTransport::new; B3 removes this entry and benches it"
+
+[[exempt]]
+path = "<pl_sync::transport::HttpTransport as pl_sync::transport::Transport>::get_blob_to_cache"
+reason = "TEMPORARY (Task B2 -> B3): HttpTransport has no public constructor until B3 adds HttpTransport::new; B3 removes this entry and benches it"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::new"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::with_latency"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::install"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_named"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::set_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_roots"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::peak_in_flight"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_to_cache"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
 # --- pl-render ---
 
 # --- pl-device ---

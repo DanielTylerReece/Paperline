@@ -48,6 +48,8 @@ rayon.workspace = true
 tracing.workspace = true
 time.workspace = true
 fail.workspace = true
+# The Authorization value is assembled in a zeroized buffer (http.rs).
+zeroize.workspace = true
 
 [dev-dependencies]
 pl-testkit.workspace = true
