@@ -30,7 +30,7 @@ pub use cpu::CpuHandoff;
 pub use fake::{FakeFault, FakeRequest, FakeTransport};
 
 use crate::error::SyncError;
-use crate::http::{Http, HttpBody, HttpReply, StallGuard};
+use crate::http::{Http, HttpBody, HttpReply};
 use crate::server::ServerKind;
 
 /// `rm-filename` of the root index (R2 §3.1).
@@ -163,24 +163,40 @@ impl HttpTransport {
         self
     }
 
+    /// Sends with the current bearer; on a 401, one token refresh and one more send (spec §6.1 step 5). A second
+    /// 401 is `Unauthorized`. `status` reads a reply's status; the 401 reply is dropped before the second send.
+    async fn with_bearer<T, F, Fut>(
+        &self,
+        send: F,
+        status: impl Fn(&T) -> u16,
+    ) -> Result<T, SyncError>
+    where
+        F: Fn(Secret) -> Fut,
+        Fut: Future<Output = Result<T, SyncError>>,
+    {
+        let first = send(self.tokens.bearer().await?).await?;
+        if status(&first) != 401 {
+            return Ok(first);
+        }
+        drop(first);
+        let second = send(self.tokens.refresh().await?).await?;
+        if status(&second) == 401 {
+            Err(SyncError::Unauthorized)
+        } else {
+            Ok(second)
+        }
+    }
+
     async fn authed_get(
         &self,
         url: &Url,
         headers: &[(&str, &str)],
         max: u64,
     ) -> Result<HttpReply, SyncError> {
-        let token = self.tokens.bearer().await?;
-        let reply = self.http.get(url, Some(&token), headers, max).await?;
-        if reply.status != 401 {
-            return Ok(reply);
-        }
-        let token = self.tokens.refresh().await?;
-        let reply = self.http.get(url, Some(&token), headers, max).await?;
-        if reply.status == 401 {
-            Err(SyncError::Unauthorized)
-        } else {
-            Ok(reply)
-        }
+        let send =
+            |token: Secret| async move { self.http.get(url, Some(&token), headers, max).await };
+        self.with_bearer(send, |reply: &HttpReply| reply.status)
+            .await
     }
 
     async fn authed_stream(
@@ -188,18 +204,8 @@ impl HttpTransport {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<HttpBody, SyncError> {
-        let token = self.tokens.bearer().await?;
-        let body = self.http.get_stream(url, &token, headers).await?;
-        if body.status() != 401 {
-            return Ok(body);
-        }
-        let token = self.tokens.refresh().await?;
-        let body = self.http.get_stream(url, &token, headers).await?;
-        if body.status() == 401 {
-            Err(SyncError::Unauthorized)
-        } else {
-            Ok(body)
-        }
+        let send = |token: Secret| async move { self.http.get_stream(url, &token, headers).await };
+        self.with_bearer(send, HttpBody::status).await
     }
 
     async fn root_once(&self) -> Result<RootPointer, SyncError> {
@@ -270,7 +276,7 @@ impl HttpTransport {
         let mut writer = cache.put_stream(hash)?;
         let mut crc = 0u32;
         let mut total = 0u64;
-        let mut stall = StallGuard::new();
+        let mut stall = self.http.stall_guard();
         while let Some(chunk) = body.chunk().await? {
             total += chunk.len() as u64;
             if total > MAX_PAYLOAD {

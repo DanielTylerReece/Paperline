@@ -97,7 +97,6 @@ impl ServerKind {
         }
     }
 
-    #[allow(dead_code)] // B3 (auth) builds the token URLs with it
     pub(crate) fn auth_url(&self, path: &str) -> Result<Url, SyncError> {
         match self {
             ServerKind::RmFakeCloud { base } => join(base, path),

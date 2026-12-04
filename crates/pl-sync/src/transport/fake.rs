@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An in-memory sync server for tests and benches (feature `fake`): a blob map, a root pointer,
-//! per-blob faults, scripted root statuses and a request log. It verifies exactly like
-//! `HttpTransport` (same `verify` code) but never retries, so a test sees one failure per bad blob.
+//! per-blob faults, scripted root faults and a request log. It verifies exactly like
+//! `HttpTransport` (same `verify` code) but never retries, so a test sees one failure per bad blob. A 401 is
+//! `Unauthorized`, which is what `HttpTransport` returns once its one token refresh is answered 401 again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -18,17 +19,44 @@ use pl_store::blobs::BlobCache;
 use super::{BlobKind, RootPointer, Transport, VerifiedBlob, verify};
 use crate::error::SyncError;
 
-/// A fault on one blob; holds until replaced.
+/// A fault on one blob (holds until replaced) or on one root request (`fail_next_root`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeFault {
-    /// Serve the bytes with one bit flipped.
+    /// Serve the bytes with one bit flipped (a blob: `HashMismatch`); a root: `CrcMismatch`.
     WrongBytes,
     /// Answer 404.
     Missing,
-    /// Answer this status.
+    /// Answer this status: 401 is `Unauthorized`, 429 is `TooManyRequests` without a `Retry-After`.
     Status(u16),
     /// Answer 429 with this `Retry-After` in seconds (as the transport would clamp it).
     TooManyRequests(Option<u32>),
+}
+
+/// The error `HttpTransport` returns for an unexpected status: a 401 is `Unauthorized` (its one refresh was
+/// refused too), anything else as `SyncError::from_status`.
+fn status_error(status: u16) -> SyncError {
+    if status == 401 {
+        SyncError::Unauthorized
+    } else {
+        SyncError::from_status(status, None)
+    }
+}
+
+/// One blob request counted in flight from `enter` until dropped, so a cancelled request is uncounted too.
+struct InFlight<'a>(&'a AtomicU32);
+
+impl<'a> InFlight<'a> {
+    fn enter(in_flight: &'a AtomicU32, peak: &AtomicU32) -> InFlight<'a> {
+        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        InFlight(in_flight)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// One request the fake answered (`hash: None` = the root pointer).
@@ -44,7 +72,7 @@ struct State {
     root: RootPointer,
     blobs: HashMap<Hash, Bytes>,
     faults: HashMap<Hash, FakeFault>,
-    root_statuses: VecDeque<u16>,
+    root_faults: VecDeque<FakeFault>,
     log: Vec<FakeRequest>,
 }
 
@@ -74,7 +102,7 @@ impl FakeTransport {
             root,
             blobs: HashMap::new(),
             faults: HashMap::new(),
-            root_statuses: VecDeque::new(),
+            root_faults: VecDeque::new(),
             log: Vec::new(),
         };
         FakeTransport {
@@ -159,9 +187,17 @@ impl FakeTransport {
         self.state().faults.remove(hash);
     }
 
-    /// The next `get_root` calls answer these statuses, in order.
+    /// The next `get_root` calls answer these statuses, in order (as `FakeFault::Status`).
     pub fn fail_next_roots(&self, statuses: &[u16]) {
-        self.state().root_statuses.extend(statuses.iter().copied());
+        self.state()
+            .root_faults
+            .extend(statuses.iter().map(|status| FakeFault::Status(*status)));
+    }
+
+    /// The next `get_root` call not already scripted answers `fault`: a 429 with its `Retry-After`, a status, a
+    /// 404 (`Missing`) or bytes that fail the transfer checksum (`WrongBytes`).
+    pub fn fail_next_root(&self, fault: FakeFault) {
+        self.state().root_faults.push_back(fault);
     }
 
     /// Requests answered so far.
@@ -185,12 +221,13 @@ impl FakeTransport {
         rm_filename: &str,
         kind: BlobKind,
     ) -> Result<VerifiedBlob, SyncError> {
-        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(now, Ordering::SeqCst);
-        if !self.latency.is_zero() {
-            tokio::time::sleep(self.latency).await;
+        {
+            // Counted while it waits; the guard also uncounts a request cancelled during the wait.
+            let _in_flight = InFlight::enter(&self.in_flight, &self.peak);
+            if !self.latency.is_zero() {
+                tokio::time::sleep(self.latency).await;
+            }
         }
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         let (fault, stored, strict_v4) = {
             let mut state = self.state();
             state.log.push(FakeRequest {
@@ -207,9 +244,7 @@ impl FakeTransport {
             (Some(FakeFault::Missing), _) | (None, None) | (Some(FakeFault::WrongBytes), None) => {
                 return Err(SyncError::Status(404));
             }
-            (Some(FakeFault::Status(status)), _) => {
-                return Err(SyncError::from_status(status, None));
-            }
+            (Some(FakeFault::Status(status)), _) => return Err(status_error(status)),
             (Some(FakeFault::TooManyRequests(retry_after_s)), _) => {
                 return Err(SyncError::TooManyRequests { retry_after_s });
             }
@@ -235,9 +270,14 @@ impl Transport for FakeTransport {
                 hash: None,
                 rm_filename: String::new(),
             });
-            match state.root_statuses.pop_front() {
-                Some(status) => Err(SyncError::from_status(status, None)),
+            match state.root_faults.pop_front() {
                 None => Ok(state.root.clone()),
+                Some(FakeFault::Status(status)) => Err(status_error(status)),
+                Some(FakeFault::TooManyRequests(retry_after_s)) => {
+                    Err(SyncError::TooManyRequests { retry_after_s })
+                }
+                Some(FakeFault::Missing) => Err(SyncError::Status(404)),
+                Some(FakeFault::WrongBytes) => Err(SyncError::CrcMismatch),
             }
         })
     }

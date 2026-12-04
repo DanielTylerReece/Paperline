@@ -56,11 +56,11 @@ macro_rules! cases {
                         .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("a.b.c"))
                         .mount(&server));
                     let http = pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client");
-                    let url = url::Url::parse(&server.uri()).expect("wiremock URL").join("token/json/2/user/new").expect("token URL");
-                    (rt, server, http, url, pl_secrets::secret::Secret::new(b"device".to_vec()))
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    (rt, server, http, configured, pl_secrets::secret::Secret::new(b"device".to_vec()))
                 },
-                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::http::Http, url::Url, pl_secrets::secret::Secret)| {
-                    pl_bench::block_on(&input.0, pl_sync::http::Http::post_token(&input.2, &input.3, Some(&input.4), None))
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::http::Http, pl_sync::server::ServerKind, pl_secrets::secret::Secret)| {
+                    pl_bench::block_on(&input.0, pl_sync::http::Http::post_token(&input.2, &input.3, pl_sync::http::TokenPath::User, Some(&input.4), None))
                 },
             }
             http_log => pl_sync::http::Http::log {
@@ -92,12 +92,19 @@ macro_rules! cases {
                 run: |log: &'static pl_sync::http::TransportLog| pl_sync::http::TransportLog::entries(log),
             }
             validate_ca_pem => pl_sync::http::validate_ca_pem {
-                // The first certificate of the system bundle (Arch and Ubuntu path): one real CA.
+                // The first system root that `validate_ca_pem` accepts, PEM-encoded: one real CA on any distribution
+                // (`rustls_native_certs` finds the bundle, `SSL_CERT_FILE`/`SSL_CERT_DIR` included).
                 setup: {
-                    let bundle = std::fs::read("/etc/ssl/certs/ca-certificates.crt").expect("system CA bundle (Arch and Ubuntu path)");
-                    let end = b"-----END CERTIFICATE-----";
-                    let at = bundle.windows(end.len()).position(|w| w == end).expect("a certificate in the bundle");
-                    bundle[..at + end.len()].to_vec()
+                    rustls_native_certs::load_native_certs()
+                        .certs
+                        .iter()
+                        .map(|der| {
+                            let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der.as_ref());
+                            let lines: Vec<&str> = body.as_bytes().chunks(64).map(|line| std::str::from_utf8(line).expect("base64 is ASCII")).collect();
+                            format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n")).into_bytes()
+                        })
+                        .find(|pem| pl_sync::http::validate_ca_pem(pem).is_ok())
+                        .expect("a usable system root certificate")
                 },
                 run: |pem: &Vec<u8>| pl_sync::http::validate_ca_pem(pem),
             }

@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The only file in Paperline that names `reqwest` (index Global Constraints, "Read-only server").
 //! Its surface sends exactly three kinds of request: `GET`, the websocket upgrade, and `POST` to
-//! `/token/json/2/device/new` or `/token/json/2/user/new`. Any other POST is
-//! `SyncError::WriteBlocked` before a connection is opened, and no other sending method exists.
+//! `token/json/2/device/new` or `token/json/2/user/new` under the configured server. A POST
+//! takes no URL: [`Http::post_token`] gets the server and a [`TokenPath`] and builds the URL
+//! itself (`ServerKind::auth_url`), so no caller can POST anywhere else, a look-alike path
+//! included. No other sending method exists. Redirects are never followed (a 307 or 308 would
+//! re-send a POST to its `Location`): every reply, a redirect included, goes back to the caller.
 //! Every request sent is recorded in the [`TransportLog`] by method, path and status (never host,
 //! query, headers or body, spec §13.3). `cargo xtask readonly-gate` bans the identifiers that
 //! could build any other kind of request in this file (CA3).
 //!
-//! **Proxies.** The product client ([`Http::new`]) honours the system proxy environment
-//! (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lowercase forms, read once when the client
-//! is built; reqwest's default), so users behind a proxy can sync. Loopback addresses are not
-//! exempt. The allow-list is checked on the request URL before anything is handed to reqwest, so a
-//! proxy changes only where the connection goes: the server still receives nothing but the GETs
-//! and the two token POSTs, the log still records the request URL's path, and an HTTPS proxy
-//! additionally sees a `CONNECT` naming the server's host and port. The notification websocket
-//! (`Http::websocket`, tokio-tungstenite) connects directly and does not use the proxy. Tests
-//! and benches build their clients with `Http::new_without_proxy` (feature `fake`, never in a
-//! product build), so they reach only the 127.0.0.1 servers they started, whatever the
-//! developer's environment holds.
+//! **Proxies.** The product client ([`Http::new`]) honours the system proxy environment, read
+//! once when the client is built (reqwest's default): `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+//! the exclusions in `NO_PROXY`, each also in lowercase. Users behind a proxy can therefore sync.
+//! Loopback addresses are not exempt unless `NO_PROXY` lists them. A proxy changes only where the
+//! connection goes: the request itself (method, URL, the token-path rule) is decided here
+//! before reqwest sees it, so the server still receives nothing but the GETs and the two token
+//! POSTs, the log still records the request URL's path, and an HTTPS proxy additionally sees a
+//! `CONNECT` naming the server's host and port. The notification websocket (`Http::websocket`,
+//! tokio-tungstenite) connects directly and does not use the proxy. Tests and benches build
+//! their clients with `Http::new_without_proxy` (feature `fake`, never in a product build), so
+//! they reach only the 127.0.0.1 servers they started, whatever the developer's environment holds.
+//!
+//! **Tokens in memory.** The `Authorization` value is assembled in a zeroized buffer, but reqwest
+//! and tokio-tungstenite copy it into their own `HeaderValue` and connection buffers, which are
+//! never zeroed (a documented residual, like zbus's copies in `pl-secrets`).
 
 #[cfg(test)]
 mod tests;
@@ -31,18 +38,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use pl_format::ids::FormatError;
 use pl_secrets::secret::Secret;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, USER_AGENT};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::error::SyncError;
+use crate::server::ServerKind;
 
 /// Largest token reply read (index Global Constraints, size limits).
 pub(crate) const MAX_TOKEN_BYTES: u64 = 64 << 10;
 /// Largest websocket message accepted.
 const MAX_WS_MESSAGE: usize = 64 << 10;
-/// The only POST paths M1 sends (R2 §1.3).
-const TOKEN_PATHS: [&str; 2] = ["/token/json/2/device/new", "/token/json/2/user/new"];
 /// Entries the log keeps; counts cover the whole process lifetime.
 const LOG_CAPACITY: usize = 4096;
 /// Longest a whole-reply GET may take, from connecting to the last body byte (a 64 MiB index at about 1 Mbit/s
@@ -54,6 +61,48 @@ const TOKEN_DEADLINE: Duration = Duration::from_secs(60);
 pub(crate) const STALL_BYTES: u64 = 256 << 10;
 /// See [`STALL_BYTES`].
 pub(crate) const STALL_WINDOW: Duration = Duration::from_secs(30);
+
+/// The two token requests, the only POSTs M1 sends (R2 §1.3, §2.2-2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenPath {
+    /// `token/json/2/device/new`: pairing, with the one-time code as the JSON body.
+    Device,
+    /// `token/json/2/user/new`: a user token, with the device token as the bearer.
+    User,
+}
+
+impl TokenPath {
+    /// The path under the server's base URL.
+    fn path(self) -> &'static str {
+        match self {
+            TokenPath::Device => "token/json/2/device/new",
+            TokenPath::User => "token/json/2/user/new",
+        }
+    }
+}
+
+/// The time limits of one client: the constants above in the product; tests shrink them to prove each is wired in.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Overall deadline of a whole-reply GET ([`REPLY_DEADLINE`]).
+    pub(crate) reply_deadline: Duration,
+    /// Overall deadline of a token POST ([`TOKEN_DEADLINE`]).
+    pub(crate) token_deadline: Duration,
+    /// [`STALL_WINDOW`].
+    pub(crate) stall_window: Duration,
+    /// [`STALL_BYTES`].
+    pub(crate) stall_bytes: u64,
+}
+
+impl Limits {
+    /// The product's limits.
+    pub(crate) const PRODUCT: Limits = Limits {
+        reply_deadline: REPLY_DEADLINE,
+        token_deadline: TOKEN_DEADLINE,
+        stall_window: STALL_WINDOW,
+        stall_bytes: STALL_BYTES,
+    };
+}
 
 /// Client settings.
 #[derive(Clone)]
@@ -73,6 +122,7 @@ pub struct Http {
     user_agent: String,
     timeout: Duration,
     tls_failure: Arc<Mutex<Option<String>>>,
+    limits: Limits,
     log: TransportLog,
 }
 
@@ -140,11 +190,15 @@ fn bad_input(what: &'static str) -> SyncError {
 }
 
 /// `Bearer` alone (device registration, R2 §2.2) or `Bearer <token>`.
-fn bearer_bytes(bearer: Option<&Secret>) -> Vec<u8> {
-    let mut raw = b"Bearer".to_vec();
-    if let Some(secret) = bearer {
+/// The buffer is sized up front so it never reallocates (a reallocation would leave an un-zeroed copy) and is
+/// zeroed when dropped; the `HeaderValue` copies made from it are the residual the module doc names.
+fn bearer_bytes(bearer: Option<&Secret>) -> Zeroizing<Vec<u8>> {
+    let token = bearer.map_or(&[][..], Secret::expose);
+    let mut raw = Zeroizing::new(Vec::with_capacity(b"Bearer ".len() + token.len()));
+    raw.extend_from_slice(b"Bearer");
+    if bearer.is_some() {
         raw.push(b' ');
-        raw.extend_from_slice(secret.expose());
+        raw.extend_from_slice(token);
     }
     raw
 }
@@ -264,18 +318,19 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// Fails a body that delivers fewer than [`STALL_BYTES`] during a [`STALL_WINDOW`]: every single read can beat the
 /// read timeout while the reply never finishes, which would hold one of the mirror's 16 request permits for ever.
+/// [`Http::stall_guard`] makes one with the client's limits.
 pub(crate) struct StallGuard {
+    window: Duration,
+    min_bytes: u64,
     window_start: Instant,
     in_window: u64,
 }
 
 impl StallGuard {
-    pub(crate) fn new() -> StallGuard {
-        StallGuard::starting(Instant::now())
-    }
-
-    fn starting(at: Instant) -> StallGuard {
+    fn starting(at: Instant, window: Duration, min_bytes: u64) -> StallGuard {
         StallGuard {
+            window,
+            min_bytes,
             window_start: at,
             in_window: 0,
         }
@@ -288,8 +343,8 @@ impl StallGuard {
 
     fn feed_at(&mut self, n: usize, now: Instant) -> Result<(), SyncError> {
         self.in_window = self.in_window.saturating_add(n as u64);
-        if now.saturating_duration_since(self.window_start) >= STALL_WINDOW {
-            if self.in_window < STALL_BYTES {
+        if now.saturating_duration_since(self.window_start) >= self.window {
+            if self.in_window < self.min_bytes {
                 return Err(SyncError::Network);
             }
             self.window_start = now;
@@ -299,12 +354,19 @@ impl StallGuard {
     }
 }
 
-async fn read_limited(mut reply: reqwest::Response, max: u64) -> Result<Bytes, SyncError> {
-    if reply.content_length().is_some_and(|n| n > max) {
+/// The body, at most `max` bytes, read under `stall`. A known length is reserved once (it is at most `max`), so a
+/// 64 MiB index is not copied through doubling buffers.
+async fn read_limited(
+    mut reply: reqwest::Response,
+    max: u64,
+    mut stall: StallGuard,
+) -> Result<Bytes, SyncError> {
+    let declared = reply.content_length();
+    if declared.is_some_and(|n| n > max) {
         return Err(SyncError::TooLarge);
     }
-    let mut out = BytesMut::new();
-    let mut stall = StallGuard::new();
+    let reserve = declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    let mut out = BytesMut::with_capacity(reserve);
     while let Some(chunk) = reply.chunk().await.map_err(|_| SyncError::Network)? {
         if (out.len() + chunk.len()) as u64 > max {
             return Err(SyncError::TooLarge);
@@ -313,14 +375,6 @@ async fn read_limited(mut reply: reqwest::Response, max: u64) -> Result<Bytes, S
         out.extend_from_slice(&chunk);
     }
     Ok(out.freeze())
-}
-
-/// A suffix match, so an rmfakecloud base URL with a path prefix works (`…/rm/token/json/2/user/new`); whatever
-/// the prefix, only a token POST to one of the two paths can leave the process.
-fn is_token_path(url: &Url) -> bool {
-    url.query().is_none()
-        && url.fragment().is_none()
-        && TOKEN_PATHS.iter().any(|p| url.path().ends_with(p))
 }
 
 /// SHA-256 fingerprint (lowercase hex) of the first certificate of a user CA file, for Settings
@@ -366,8 +420,26 @@ impl Http {
             user_agent: cfg.user_agent.clone(),
             timeout: cfg.timeout,
             tls_failure,
+            limits: Limits::PRODUCT,
             log: TransportLog::new(),
         })
+    }
+
+    /// The client with other time limits (tests prove each limit is wired in with a short one).
+    #[cfg(test)]
+    pub(crate) fn with_limits(mut self, limits: Limits) -> Http {
+        self.limits = limits;
+        self
+    }
+
+    /// A [`StallGuard`] with this client's window, started now: for every body read whole here and for streamed
+    /// payloads in the transport.
+    pub(crate) fn stall_guard(&self) -> StallGuard {
+        StallGuard::starting(
+            Instant::now(),
+            self.limits.stall_window,
+            self.limits.stall_bytes,
+        )
     }
 
     /// The error for a request that got no reply: TLS when the verifier just rejected a
@@ -411,7 +483,10 @@ impl Http {
         headers: &[(&str, &str)],
         max_bytes: u64,
     ) -> Result<HttpReply, SyncError> {
-        let mut builder = self.client.get(url.as_str()).timeout(REPLY_DEADLINE);
+        let mut builder = self
+            .client
+            .get(url.as_str())
+            .timeout(self.limits.reply_deadline);
         if bearer.is_some() {
             builder = builder.header(AUTHORIZATION, bearer_value(bearer)?);
         }
@@ -419,7 +494,7 @@ impl Http {
         let status = reply.status().as_u16();
         let goog_hash = goog_hash(&reply);
         let retry_after_s = retry_after(reply.headers());
-        let body = read_limited(reply, max_bytes).await?;
+        let body = read_limited(reply, max_bytes, self.stall_guard()).await?;
         Ok(HttpReply {
             status,
             body,
@@ -450,32 +525,33 @@ impl Http {
         })
     }
 
-    /// POST to one of the two token paths; anything else is `WriteBlocked` and is not sent.
-    /// `bearer: None` sends the literal `Authorization: Bearer` (R2 §2.2).
+    /// POST to `which` under `server` (its auth host on the official cloud, its base URL on rmfakecloud): the only
+    /// POST there is. The URL is built here from the configured server, never taken from the caller, so nothing
+    /// else, a look-alike path included, can be POSTed. `bearer: None` sends the literal `Authorization: Bearer`
+    /// (R2 §2.2); `json_body` goes out as `application/json`.
     pub async fn post_token(
         &self,
-        url: &Url,
+        server: &ServerKind,
+        which: TokenPath,
         bearer: Option<&Secret>,
         json_body: Option<&[u8]>,
     ) -> Result<HttpReply, SyncError> {
-        if !is_token_path(url) {
-            return Err(SyncError::WriteBlocked);
-        }
+        let url = server.auth_url(which.path())?;
         let mut builder = self
             .client
             .post(url.as_str())
-            .timeout(TOKEN_DEADLINE)
+            .timeout(self.limits.token_deadline)
             .header(AUTHORIZATION, bearer_value(bearer)?);
         if let Some(body) = json_body {
             builder = builder
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.to_vec());
         }
-        let reply = self.send("POST", url, builder).await?;
+        let reply = self.send("POST", &url, builder).await?;
         let status = reply.status().as_u16();
         let goog_hash = goog_hash(&reply);
         let retry_after_s = retry_after(reply.headers());
-        let body = read_limited(reply, MAX_TOKEN_BYTES).await?;
+        let body = read_limited(reply, MAX_TOKEN_BYTES, self.stall_guard()).await?;
         Ok(HttpReply {
             status,
             body,
@@ -491,21 +567,16 @@ impl Http {
         url: &Url,
         bearer: &Secret,
     ) -> Result<WsStream, SyncError> {
-        use tokio_tungstenite::tungstenite::http::HeaderValue as WsHeaderValue;
-        use tokio_tungstenite::tungstenite::http::header::{
-            AUTHORIZATION as WS_AUTHORIZATION, USER_AGENT as WS_USER_AGENT,
-        };
+        // reqwest and tungstenite share one `http` crate, so the handshake takes the same header types.
         let mut handshake = url
             .as_str()
             .into_client_request()
             .map_err(|_| bad_input("the notifications URL"))?;
-        let mut auth = WsHeaderValue::from_bytes(&bearer_bytes(Some(bearer)))
-            .map_err(|_| bad_input("the token is not a valid header value"))?;
-        auth.set_sensitive(true);
-        handshake.headers_mut().insert(WS_AUTHORIZATION, auth);
-        let agent =
-            WsHeaderValue::from_str(&self.user_agent).map_err(|_| bad_input("user agent"))?;
-        handshake.headers_mut().insert(WS_USER_AGENT, agent);
+        handshake
+            .headers_mut()
+            .insert(AUTHORIZATION, bearer_value(Some(bearer))?);
+        let agent = HeaderValue::from_str(&self.user_agent).map_err(|_| bad_input("user agent"))?;
+        handshake.headers_mut().insert(USER_AGENT, agent);
         let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
             .max_frame_size(Some(MAX_WS_MESSAGE));
@@ -524,15 +595,10 @@ impl Http {
             Ok(Err(tokio_tungstenite::tungstenite::Error::Http(reply))) => {
                 let status = reply.status().as_u16();
                 self.log.record("WS", url.path(), status);
-                let wait = reply
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| parse_retry_after(v, unix_now_s()));
                 Err(if status == 401 {
                     SyncError::Unauthorized
                 } else {
-                    SyncError::from_status(status, wait)
+                    SyncError::from_status(status, retry_after(reply.headers()))
                 })
             }
             Ok(Err(_)) | Err(_) => {

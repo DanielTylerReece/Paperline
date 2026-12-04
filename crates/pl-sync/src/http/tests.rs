@@ -14,10 +14,16 @@ use wiremock::matchers::{body_bytes, header, header_exists, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{
-    Http, HttpConfig, LogEntry, MethodCounts, STALL_WINDOW, StallGuard, TransportLog,
-    parse_retry_after, tls, validate_ca_pem,
+    Http, HttpConfig, Limits, LogEntry, MethodCounts, STALL_BYTES, STALL_WINDOW, StallGuard,
+    TokenPath, TransportLog, parse_retry_after, tls, validate_ca_pem,
 };
 use crate::error::SyncError;
+use crate::server::ServerKind;
+
+/// The server configured at the wiremock server's root.
+fn root(server: &MockServer) -> ServerKind {
+    ServerKind::rmfakecloud(&server.uri()).unwrap()
+}
 
 fn config(extra_ca_pem: Option<Vec<u8>>) -> HttpConfig {
     HttpConfig {
@@ -178,7 +184,7 @@ fn retry_after_is_delta_seconds_or_an_http_date_clamped_to_an_hour() {
 #[test]
 fn a_trickling_body_is_a_stall() {
     let t0 = Instant::now();
-    let mut slow = StallGuard::starting(t0);
+    let mut slow = StallGuard::starting(t0, STALL_WINDOW, STALL_BYTES);
     assert!(
         slow.feed_at(1, t0 + Duration::from_secs(10)).is_ok(),
         "inside the first window"
@@ -187,7 +193,7 @@ fn a_trickling_body_is_a_stall() {
         matches!(slow.feed_at(1, t0 + STALL_WINDOW), Err(SyncError::Network)),
         "two bytes in a whole window"
     );
-    let mut steady = StallGuard::starting(t0);
+    let mut steady = StallGuard::starting(t0, STALL_WINDOW, STALL_BYTES);
     for second in 1..=120u64 {
         assert!(
             steady
@@ -242,28 +248,130 @@ async fn get_enforces_max_bytes() {
     );
 }
 
+/// Every path a POST reached, in order.
+async fn posted(server: &MockServer) -> Vec<String> {
+    let all = server.received_requests().await.unwrap();
+    all.iter()
+        .map(|r| (r.method.to_string(), r.url.path().to_owned()))
+        .filter(|(m, _)| m == "POST")
+        .map(|(_, p)| p)
+        .collect()
+}
+
 #[tokio::test]
-async fn post_is_blocked_everywhere_but_the_two_token_paths() {
+async fn a_token_post_goes_exactly_to_its_path_under_the_configured_base() {
     let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
     let http = http();
-    for p in [
-        "sync/v3/root",
-        "token/json/3/device/delete",
-        "doc/v2/files",
-        "sync/v2/sync-complete",
-        "token/json/2/device/new?x=1",
-        "token/json/2/user/new#f",
-    ] {
-        let result = http
-            .post_token(&at(&server, p), Some(&token("t")), Some(b"{}"))
-            .await;
-        assert!(matches!(result, Err(SyncError::WriteBlocked)), "{p}");
+    // The configured base, with or without a path prefix (an rmfakecloud behind a reverse proxy).
+    for (base, prefix) in [("", ""), ("rm", "/rm"), ("rm/;v=1/", "/rm/;v=1")] {
+        let configured = ServerKind::rmfakecloud(at(&server, base).as_str()).unwrap();
+        for (which, tail) in [
+            (TokenPath::Device, "/token/json/2/device/new"),
+            (TokenPath::User, "/token/json/2/user/new"),
+        ] {
+            assert_eq!(
+                http.post_token(&configured, which, Some(&token("t")), None)
+                    .await
+                    .unwrap()
+                    .status,
+                200
+            );
+            assert_eq!(
+                posted(&server).await.last().map(String::as_str),
+                Some(format!("{prefix}{tail}").as_str()),
+                "{base:?} {which:?}"
+            );
+        }
     }
-    assert!(
-        server.received_requests().await.unwrap().is_empty(),
-        "nothing may leave the process"
+    assert_eq!(posted(&server).await.len(), 6);
+    assert_eq!(
+        http.log().counts(),
+        MethodCounts {
+            get: 0,
+            post_token: 6,
+            ws_upgrade: 0,
+            other: 0
+        }
     );
-    assert_eq!(http.log().counts(), MethodCounts::default());
+}
+
+#[tokio::test]
+async fn a_look_alike_token_path_is_never_posted() {
+    let server = MockServer::start().await;
+    // Routes a suffix or prefix rule would let through: deeper paths, path parameters, a trailing slash.
+    for look_alike in [
+        "/sync/v3/files/x/token/json/2/user/new",
+        "/doc/v2/files;/token/json/2/user/new",
+        "/token/json/2/user/new;x=1",
+        "/token/json/2/user/new/",
+        "/xtoken/json/2/device/new",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(look_alike))
+            .respond_with(ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let http = http();
+    for which in [TokenPath::Device, TokenPath::User] {
+        assert_eq!(
+            http.post_token(&root(&server), which, None, None)
+                .await
+                .unwrap()
+                .status,
+            200,
+            "{which:?}"
+        );
+    }
+    assert_eq!(
+        posted(&server).await,
+        vec![
+            "/token/json/2/device/new".to_owned(),
+            "/token/json/2/user/new".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn on_the_official_cloud_a_token_post_goes_to_the_auth_host_and_never_to_the_sync_host() {
+    let auth = MockServer::start().await;
+    let sync = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&auth)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&sync)
+        .await;
+    let official = ServerKind::Official {
+        auth: Url::parse(&auth.uri()).unwrap(),
+        sync: Url::parse(&sync.uri()).unwrap(),
+    };
+    let http = http();
+    for which in [TokenPath::Device, TokenPath::User] {
+        assert_eq!(
+            http.post_token(&official, which, None, None)
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+    }
+    assert_eq!(posted(&auth).await.len(), 2);
+    assert!(
+        sync.received_requests().await.unwrap().is_empty(),
+        "another host receives nothing"
+    );
 }
 
 #[tokio::test]
@@ -280,7 +388,7 @@ async fn device_registration_sends_the_literal_bearer_header_and_the_json_body()
         .await;
     let http = http();
     let reply = http
-        .post_token(&at(&server, "token/json/2/device/new"), None, Some(body))
+        .post_token(&root(&server), TokenPath::Device, None, Some(body))
         .await
         .unwrap();
     assert_eq!(
@@ -310,7 +418,8 @@ async fn user_token_request_sends_the_device_token_and_no_body() {
         .await;
     let reply = http()
         .post_token(
-            &at(&server, "token/json/2/user/new"),
+            &root(&server),
+            TokenPath::User,
             Some(&token("device.jwt.token")),
             None,
         )
@@ -327,11 +436,7 @@ async fn token_replies_are_limited_to_64_kib() {
         .mount(&server)
         .await;
     let result = http()
-        .post_token(
-            &at(&server, "token/json/2/user/new"),
-            Some(&token("d")),
-            None,
-        )
+        .post_token(&root(&server), TokenPath::User, Some(&token("d")), None)
         .await;
     assert!(matches!(result, Err(SyncError::TooLarge)));
 }
@@ -353,13 +458,9 @@ async fn log_records_paths_without_host_or_query_and_counts_by_kind() {
             .await
             .unwrap();
     }
-    http.post_token(
-        &at(&server, "token/json/2/user/new"),
-        Some(&token("d")),
-        None,
-    )
-    .await
-    .unwrap();
+    http.post_token(&root(&server), TokenPath::User, Some(&token("d")), None)
+        .await
+        .unwrap();
     assert_eq!(
         http.log().counts(),
         MethodCounts {
@@ -668,49 +769,6 @@ async fn a_401_on_the_upgrade_is_unauthorized() {
     assert_eq!(http.log().entries().first().map(|e| e.status), Some(401));
 }
 
-#[tokio::test]
-async fn a_token_path_may_sit_under_a_base_path_and_nothing_else_passes() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/rm/token/json/2/user/new"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("u"))
-        .mount(&server)
-        .await;
-    let http = http();
-    // An rmfakecloud base URL with a path prefix: the suffix rule lets the token POST through.
-    assert_eq!(
-        http.post_token(
-            &at(&server, "rm/token/json/2/user/new"),
-            Some(&token("d")),
-            None
-        )
-        .await
-        .unwrap()
-        .status,
-        200
-    );
-    for p in [
-        "rm/xtoken/json/2/user/new",
-        "token/json/2/user/new/",
-        "token/json/2/user/newer",
-        "token/json/3/user/new",
-    ] {
-        assert!(
-            matches!(
-                http.post_token(&at(&server, p), Some(&token("d")), None)
-                    .await,
-                Err(SyncError::WriteBlocked)
-            ),
-            "{p}"
-        );
-    }
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        1,
-        "only the prefixed token POST was sent"
-    );
-}
-
 /// Serves every connection one chunked reply (no `Content-Length`) made of `chunks`, then closes it.
 async fn chunked_server(chunks: Vec<Vec<u8>>) -> Url {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -806,13 +864,13 @@ async fn proxy_child(role: &str) {
     let url = at(&server, "sync/v4/root");
     if role == "product" {
         let http = Http::new(&config(None)).unwrap();
-        let blocked = at(&server, "sync/v3/root");
         assert!(
             matches!(
-                http.post_token(&blocked, None, Some(b"{}")).await,
-                Err(SyncError::WriteBlocked)
+                http.post_token(&root(&server), TokenPath::User, None, None)
+                    .await,
+                Err(SyncError::Network)
             ),
-            "the allow-list holds behind a proxy"
+            "the token POST also goes to the proxy, which hangs up"
         );
         assert!(
             matches!(
@@ -831,7 +889,16 @@ async fn proxy_child(role: &str) {
             200,
             "straight to the server"
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let http = http();
+        let reply = http
+            .post_token(&root(&server), TokenPath::User, None, None)
+            .await;
+        assert_eq!(
+            reply.unwrap().status,
+            404,
+            "straight to the server, which has no token route"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
 
@@ -886,5 +953,171 @@ async fn test_clients_ignore_the_proxy_environment_and_the_product_client_honour
     assert!(
         connections.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "positive control: Http::new honours HTTP_PROXY"
+    );
+}
+
+#[tokio::test]
+async fn redirects_are_returned_and_never_followed() {
+    let target = MockServer::start().await;
+    Mock::given(path("/landing"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&target)
+        .await;
+    let elsewhere = at(&target, "landing");
+    let server = MockServer::start().await;
+    for (verb, route) in [("POST", "/token/json/2/user/new"), ("GET", "/sync/v4/root")] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", elsewhere.as_str()))
+            .mount(&server)
+            .await;
+    }
+    let http = http();
+    // A followed 307 would re-POST the body to the target, past the token-path rule.
+    assert_eq!(
+        http.post_token(
+            &root(&server),
+            TokenPath::User,
+            Some(&token("d")),
+            Some(b"{}")
+        )
+        .await
+        .unwrap()
+        .status,
+        307
+    );
+    assert_eq!(
+        http.get(&at(&server, "sync/v4/root"), None, &[], 1024)
+            .await
+            .unwrap()
+            .status,
+        307
+    );
+    assert_eq!(
+        http.get_stream(&at(&server, "sync/v4/root"), &token("u"), &[])
+            .await
+            .unwrap()
+            .status(),
+        307
+    );
+    assert!(
+        target.received_requests().await.unwrap().is_empty(),
+        "the redirect target receives nothing"
+    );
+}
+
+/// Answers every connection with a `Content-Length` reply whose body arrives one byte every `gap`.
+async fn trickle_server(body: Vec<u8>, gap: Duration) -> Url {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for byte in body {
+                    if stream.write_all(&[byte]).await.is_err() || stream.flush().await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(gap).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+/// The product limits with some replaced (`Limits` fields are crate-private so tests can shrink them).
+fn limits(change: impl FnOnce(&mut Limits)) -> Limits {
+    let mut limits = Limits::PRODUCT;
+    change(&mut limits);
+    limits
+}
+
+#[tokio::test]
+async fn a_whole_reply_that_trickles_is_a_stall() {
+    // 20 bytes, one every 50 ms: about 4 bytes in each 200 ms window.
+    let url = trickle_server(vec![b'x'; 20], Duration::from_millis(50))
+        .await
+        .join("sync/v4/root")
+        .unwrap();
+    let window = Duration::from_millis(200);
+    let strict = http().with_limits(limits(|l| (l.stall_window, l.stall_bytes) = (window, 100)));
+    assert!(
+        matches!(
+            strict.get(&url, None, &[], 1024).await,
+            Err(SyncError::Network)
+        ),
+        "under 100 bytes per window"
+    );
+    let lenient = http().with_limits(limits(|l| (l.stall_window, l.stall_bytes) = (window, 1)));
+    assert_eq!(
+        lenient.get(&url, None, &[], 1024).await.unwrap().body.len(),
+        20,
+        "positive control: 1 byte per window is enough"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_reply_must_finish_within_its_deadline() {
+    // 20 bytes, one every 50 ms: about a second, well inside every read timeout and stall window.
+    let url = trickle_server(vec![b'x'; 20], Duration::from_millis(50))
+        .await
+        .join("sync/v4/root")
+        .unwrap();
+    let late = http().with_limits(limits(|l| l.reply_deadline = Duration::from_millis(300)));
+    assert!(
+        matches!(
+            late.get(&url, None, &[], 1024).await,
+            Err(SyncError::Network)
+        ),
+        "past the deadline"
+    );
+    let timely = http().with_limits(limits(|l| l.reply_deadline = Duration::from_secs(30)));
+    assert_eq!(
+        timely.get(&url, None, &[], 1024).await.unwrap().body.len(),
+        20,
+        "positive control"
+    );
+}
+
+#[tokio::test]
+async fn a_token_post_must_finish_within_its_deadline() {
+    let base = trickle_server(vec![b't'; 20], Duration::from_millis(50)).await;
+    let server = ServerKind::rmfakecloud(base.as_str()).unwrap();
+    let late = http().with_limits(limits(|l| l.token_deadline = Duration::from_millis(300)));
+    assert!(
+        matches!(
+            late.post_token(&server, TokenPath::User, Some(&token("d")), None)
+                .await,
+            Err(SyncError::Network)
+        ),
+        "past the deadline"
+    );
+    let timely = http().with_limits(limits(|l| l.token_deadline = Duration::from_secs(30)));
+    assert_eq!(
+        timely
+            .post_token(&server, TokenPath::User, Some(&token("d")), None)
+            .await
+            .unwrap()
+            .body
+            .len(),
+        20,
+        "positive control"
     );
 }

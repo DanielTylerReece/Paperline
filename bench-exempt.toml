@@ -146,6 +146,10 @@ path = "pl_sync::transport::fake::FakeTransport::fail_next_roots"
 reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
 
 [[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
 path = "pl_sync::transport::fake::FakeTransport::requests"
 reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
 

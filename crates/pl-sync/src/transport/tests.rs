@@ -22,7 +22,7 @@ use super::{
     Transport, retry_once,
 };
 use crate::error::SyncError;
-use crate::http::{Http, HttpConfig};
+use crate::http::{Http, HttpConfig, Limits};
 use crate::server::ServerKind;
 
 /// Hands out `t1`, `t2`, … ; `refresh` moves to the next one.
@@ -783,4 +783,191 @@ async fn the_hand_off_admits_at_most_depth_jobs_at_once() {
         }
         assert_eq!(started.load(Ordering::SeqCst), 3);
     }
+}
+
+#[tokio::test]
+async fn a_streamed_401_refreshes_once_and_retries_with_the_new_token() {
+    let server = MockServer::start().await;
+    let payload = b"streamed payload".to_vec();
+    let h = Hash::of(&payload);
+    Mock::given(path(blob_path(&h)))
+        .and(header("authorization", "Bearer t1"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(path(blob_path(&h)))
+        .and(header("authorization", "Bearer t2"))
+        .respond_with(ok_blob(&payload))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::open(dir.path()).unwrap();
+    let (t, tokens) = transport(&server);
+    assert_eq!(
+        t.get_blob_to_cache(&h, "s.pdf", &cache).await.unwrap(),
+        payload.len() as u64
+    );
+    assert_eq!(tokens.0.load(Ordering::SeqCst), 2, "exactly one refresh");
+    assert!(cache.contains(&h));
+}
+
+#[tokio::test]
+async fn a_second_streamed_401_is_unauthorized() {
+    let server = MockServer::start().await;
+    let h = Hash::of(b"never");
+    Mock::given(path(blob_path(&h)))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::open(dir.path()).unwrap();
+    let (t, tokens) = transport(&server);
+    assert!(matches!(
+        t.get_blob_to_cache(&h, "s.pdf", &cache).await,
+        Err(SyncError::Unauthorized)
+    ));
+    assert_eq!(
+        (
+            tokens.0.load(Ordering::SeqCst),
+            hits(&server, &blob_path(&h)).await
+        ),
+        (2, 2),
+        "one refresh, no further retry"
+    );
+    assert!(!cache.contains(&h));
+}
+
+#[tokio::test]
+async fn a_streamed_payload_that_trickles_is_a_stall() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Every connection: the 20-byte payload, one byte every 50 ms (about 4 bytes in each 200 ms window).
+    let payload = vec![b'p'; 20];
+    let h = Hash::of(&payload);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let body = payload.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for byte in body {
+                    if stream.write_all(&[byte]).await.is_err() || stream.flush().await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+    let config = HttpConfig {
+        user_agent: "Paperline/0.0.0 (Linux)".to_owned(),
+        extra_ca_pem: None,
+        timeout: Duration::from_secs(5),
+    };
+    let transport_needing = |bytes: u64| {
+        let mut limits = Limits::PRODUCT;
+        (limits.stall_window, limits.stall_bytes) = (Duration::from_millis(200), bytes);
+        let http = Arc::new(
+            Http::new_without_proxy(&config)
+                .unwrap()
+                .with_limits(limits),
+        );
+        HttpTransport::with_tokens(
+            http,
+            ServerKind::rmfakecloud(&base).unwrap(),
+            Arc::new(Tokens(AtomicU32::new(1))),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::open(dir.path()).unwrap();
+    assert!(
+        matches!(
+            transport_needing(100)
+                .get_blob_to_cache(&h, "p.pdf", &cache)
+                .await,
+            Err(SyncError::Network)
+        ),
+        "under 100 bytes per window"
+    );
+    assert!(!cache.contains(&h));
+    assert_eq!(
+        transport_needing(1)
+            .get_blob_to_cache(&h, "p.pdf", &cache)
+            .await
+            .unwrap(),
+        20,
+        "positive control: 1 byte per window is enough"
+    );
+    assert!(cache.contains(&h));
+}
+
+#[tokio::test]
+async fn the_fake_answers_a_401_as_the_transport_does_after_its_refresh_and_scripts_root_faults() {
+    let fake = FakeTransport::new();
+    fake.fail_next_roots(&[401]);
+    assert!(matches!(
+        fake.get_root().await,
+        Err(SyncError::Unauthorized)
+    ));
+    let file = fake.insert_blob(b"x".to_vec());
+    fake.fault(file, FakeFault::Status(401));
+    assert!(matches!(
+        fake.get_blob(&file, "x", BlobKind::File).await,
+        Err(SyncError::Unauthorized)
+    ));
+    fake.fail_next_root(FakeFault::TooManyRequests(Some(30)));
+    fake.fail_next_root(FakeFault::WrongBytes);
+    fake.fail_next_root(FakeFault::Missing);
+    assert!(matches!(
+        fake.get_root().await,
+        Err(SyncError::TooManyRequests {
+            retry_after_s: Some(30)
+        })
+    ));
+    assert!(matches!(fake.get_root().await, Err(SyncError::CrcMismatch)));
+    assert!(matches!(fake.get_root().await, Err(SyncError::Status(404))));
+    assert_eq!(
+        fake.get_root().await.unwrap().generation,
+        0,
+        "each scripted fault answers once"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_fake_request_leaves_the_in_flight_count() {
+    let fake = Arc::new(FakeTransport::new().with_latency(Duration::from_millis(300)));
+    let h = fake.insert_blob(b"x".to_vec());
+    let abandoned = {
+        let f = fake.clone();
+        tokio::spawn(async move { f.get_blob(&h, "x", BlobKind::File).await.map(|b| b.bytes) })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    abandoned.abort();
+    assert!(abandoned.await.is_err(), "cancelled during its latency");
+    // Two at once afterwards: a count the cancelled request left behind would make the peak 3.
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            let f = fake.clone();
+            tokio::spawn(async move { f.get_blob(&h, "x", BlobKind::File).await.map(|b| b.bytes) })
+        })
+        .collect();
+    for job in jobs {
+        job.await.unwrap().unwrap();
+    }
+    assert_eq!(fake.peak_in_flight(), 2);
 }
