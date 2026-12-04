@@ -19,7 +19,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{AccountInfo, Auth, jwt};
 use crate::error::SyncError;
-use crate::http::{Http, HttpConfig};
+use crate::http::{Http, HttpConfig, Limits};
 use crate::server::ServerKind;
 use crate::transport::{HttpTransport, Transport};
 
@@ -451,10 +451,14 @@ async fn transient_failures_never_discard_the_device_token() {
             .respond_with(ResponseTemplate::new(status))
             .mount(&server)
             .await;
-        // Past the cached token's expiry: while it is valid a failed refresh is not an error (Round 2).
+        // Past the cached token's expiry: while it is valid a transient failure is not an error (Round 2).
         advance(10_000_000);
         let result = auth.user_token().await;
-        if status == 429 {
+        if status == 403 {
+            // A 403 from user/new revokes the device token for the caller ("re-pair needed"), yet the token is
+            // kept (Round 2, controller decision).
+            assert!(matches!(result, Err(SyncError::Unauthorized)), "403");
+        } else if status == 429 {
             assert!(
                 matches!(
                     result,
@@ -501,8 +505,7 @@ async fn a_401_from_user_new_is_unauthorized_and_keeps_the_device_token() {
         .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
-    // Past the cached token's expiry, so the refresh's answer reaches the caller.
-    advance(10_000_000);
+    advance(9_000_000);
     assert!(matches!(
         auth.user_token().await,
         Err(SyncError::Unauthorized)
@@ -673,6 +676,114 @@ async fn a_token_the_server_rejected_is_not_served_after_a_failed_refresh() {
         hits(&server, "/token/json/2/user/new").await,
         1,
         "both answered by the remembered failure"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_device_token_is_unauthorized_at_once_though_the_user_token_is_valid() {
+    for status in [401u16, 403] {
+        let (server, store, auth) = paired().await;
+        server.reset().await;
+        Mock::given(path("/token/json/2/user/new"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        advance(8_000_000);
+        assert!(
+            matches!(auth.user_token().await, Err(SyncError::Unauthorized)),
+            "{status} at 80 %: re-pair needed, the still-valid user token is not served"
+        );
+        assert_eq!(hits(&server, "/token/json/2/user/new").await, 1, "{status}");
+        advance(29_999);
+        assert!(
+            matches!(auth.user_token().await, Err(SyncError::Unauthorized)),
+            "{status}: the cached user token was dropped"
+        );
+        assert_eq!(
+            hits(&server, "/token/json/2/user/new").await,
+            1,
+            "{status}: inside the failure memory, no POST"
+        );
+        assert_eq!(
+            stored(&store).await.as_deref(),
+            Some(&b"device.tok.en"[..]),
+            "{status}: the device token is kept (unpair is the user's action)"
+        );
+        // The next refresh, 30 s on, is tried again with the kept device token.
+        server.reset().await;
+        mount_pairing(&server, user_jwt("sync:tortoise")).await;
+        advance(1);
+        auth.user_token().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
+    let original = user_jwt("intgr docedit sync:tortoise");
+    for (reply, transient) in [
+        (ResponseTemplate::new(500), true),
+        (ResponseTemplate::new(502), true),
+        (ResponseTemplate::new(503), true),
+        (ResponseTemplate::new(429), true),
+        (ResponseTemplate::new(404), false),
+        (ResponseTemplate::new(200).set_body_string("notajwt"), false),
+    ] {
+        let (server, _store, auth) = paired().await;
+        server.reset().await;
+        Mock::given(path("/token/json/2/user/new"))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+        advance(8_000_000);
+        let result = auth.user_token().await;
+        if transient {
+            assert_eq!(
+                result.unwrap().expose(),
+                original.as_bytes(),
+                "a transient failure at 80 % serves the cached token"
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "a definitive failure is the caller's at once"
+            );
+        }
+    }
+    // A network failure is transient too: a `user/new` that outlasts a 300 ms token deadline.
+    let server = MockServer::start().await;
+    mount_pairing(&server, original.clone()).await;
+    let short = Http::new_without_proxy(&HttpConfig {
+        user_agent: "Paperline/0.0.0 (Linux)".to_owned(),
+        extra_ca_pem: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap()
+    .with_limits(Limits {
+        token_deadline: Duration::from_millis(300),
+        ..Limits::PRODUCT
+    });
+    let auth = Auth::new(
+        Arc::new(short),
+        ServerKind::rmfakecloud(&server.uri()).unwrap(),
+        Arc::new(MemoryStore::new()),
+        "server-scope".to_owned(),
+        DEVICE,
+    )
+    .with_clock(clock);
+    auth.pair("abcdefgh").await.unwrap();
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    advance(8_000_000);
+    assert_eq!(
+        auth.user_token().await.unwrap().expose(),
+        original.as_bytes()
+    );
+    assert!(
+        matches!(auth.on_unauthorized().await, Err(SyncError::Network)),
+        "positive control: the refresh did fail with Network"
     );
 }
 
