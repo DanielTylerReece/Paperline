@@ -416,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "parses 2^20 blocks twice, slow under miri")]
     fn more_blocks_than_the_limit_is_too_large() {
         // Empty blocks are the cheapest way to make many blocks: eight bytes each.
         let empty = [0u8, 0, 0, 0, 0, 1, 1, 0x7e];
@@ -478,6 +479,7 @@ mod tests {
 
     proptest::proptest! {
         #[test]
+        #[cfg_attr(miri, ignore = "proptest's failure file calls getcwd, unsupported by miri")]
         fn every_well_framed_file_round_trips_byte_for_byte(blocks in any_blocks()) {
             // Random bytes are not the layout of a catalogued block at a version this build
             // reads (such a block is malformed, tested in rm::blocks): move those to an unknown
@@ -513,6 +515,7 @@ mod tests {
     /// input. A deterministic runner counts the outcomes, so the test also proves that damaged
     /// bytes really do get past the framing into the block scan and the round-trip check.
     #[test]
+    #[cfg_attr(miri, ignore = "1,024 proptest cases are slow under miri")]
     fn damaged_files_never_panic_and_round_trip_whenever_they_parse() {
         use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
         const CASES: u32 = 1024;

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Writes fuzz corpora seeded from the synthetic fixture generator (spec §15.1).
+//! Usage: cargo run -p pl-format --example fuzz_seed -- <corpus root>
+//! Creates <root>/rm_parse, <root>/index_parse and <root>/template_eval.
+
+use pl_format::fixtures::{self, LibraryShape, PageSpec};
+use pl_format::index::Schema;
+use std::fs;
+use std::path::PathBuf;
+
+/// Invented Methods templates (never device files; index Global Constraints, "Templates").
+const TEMPLATES: [&str; 3] = [
+    r#"{"formatVersion":1,"constants":[{"margin":"templateWidth < 1000 ? 60 : 120"},{"pitch":52}],"items":[{"type":"text","text":"Synthetic","fontSize":32,"position":{"x":"margin","y":40}},{"type":"path","data":["M","margin",0,"L","margin","templateHeight"]},{"type":"group","boundingBox":{"x":0,"y":120,"width":"templateWidth","height":"pitch"},"repeat":{"rows":"down"},"children":[{"type":"path","strokeWidth":1,"data":["M",0,0,"L","templateWidth",0]}]}]}"#,
+    r#"{"formatVersion":1,"constants":[{"cell":"parentWidth / 26"}],"items":[{"type":"group","boundingBox":{"x":0,"y":0,"width":"cell","height":"cell"},"repeat":{"rows":"down","columns":"right"},"children":[{"type":"path","data":["M",0,0,"L","cell",0,"L","cell","cell","Z"]}]}]}"#,
+    r#"{"formatVersion":1,"constants":[{"d":"templateWidth > 1500 && templateHeight > 2000 ? 64 : 48"}],"items":[{"type":"group","visible":"d > 0","boundingBox":{"x":"d / 2","y":"d / 2","width":"d","height":"d"},"repeat":{"rows":"down","columns":"right"},"children":[{"type":"path","strokeWidth":3,"data":["M",0,0,"L",1,0]}]}]}"#,
+];
+
+/// Expression sources for `template_eval`, which also reads each input as one expression.
+const EXPRESSIONS: [&str; 8] = [
+    "templateWidth < 1000 ? 60 : 120",
+    "parentWidth / 26",
+    "templateWidth > 1500 && templateHeight > 2000 ? 64 : 48",
+    "-(templateHeight - 2 * 52) % 7 + !0",
+    "templateWidth == 1404 || templateHeight != 1872 ? +3.5 : -0.5",
+    "((1 <= 2) >= 0) * (3 / 0)",
+    "neverDefined ? 1 : e",
+    "1e308 * 10",
+];
+
+fn main() -> std::io::Result<()> {
+    let root = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .ok_or_else(|| std::io::Error::other("usage: fuzz_seed <corpus root>"))?,
+    );
+    let (rm, index, template) = (
+        root.join("rm_parse"),
+        root.join("index_parse"),
+        root.join("template_eval"),
+    );
+    for dir in [&rm, &index, &template] {
+        fs::create_dir_all(dir)?;
+    }
+    let pages = [
+        fixtures::pen_matrix_page(1),
+        fixtures::dense_page(2, 2_000),
+        fixtures::typed_text_page(3),
+        fixtures::image_page(4),
+        pl_format::rm::file::HEADER.to_vec(),
+    ];
+    for (i, bytes) in pages.iter().enumerate() {
+        fs::write(rm.join(format!("page-{i}.rm")), bytes)?;
+    }
+    let spec = PageSpec {
+        strokes: 6,
+        points_per_stroke: 12,
+        layers: 2,
+        text: true,
+        template: "Blank",
+    };
+    let mut docs = fixtures::library(
+        5,
+        &LibraryShape {
+            notebooks: 3,
+            pdfs: 2,
+            epubs: 1,
+            folders: 2,
+        },
+        &|_, _, pages| format!("%PDF-1.7 placeholder {pages}").into_bytes(),
+    );
+    docs.push(fixtures::notebook(6, 2, &spec));
+    let mut n = 0;
+    let mut entries = Vec::new();
+    for doc in &docs {
+        for (name, bytes) in &doc.files {
+            if name.ends_with(".rm") {
+                fs::write(rm.join(format!("doc-{n}.rm")), bytes)?;
+                n += 1;
+            }
+        }
+        for schema in [Schema::V3, Schema::V4] {
+            let (hash, bytes) = fixtures::doc_index(doc, schema);
+            fs::write(index.join(hash.to_hex()), bytes)?;
+        }
+        let (v4, _) = fixtures::doc_index(doc, Schema::V4);
+        entries.push((
+            doc.id,
+            v4,
+            doc.files.len() as u32,
+            doc.files.iter().map(|(_, b)| b.len() as u64).sum::<u64>(),
+        ));
+    }
+    for schema in [Schema::V3, Schema::V4] {
+        let (hash, bytes) = fixtures::root_index(&entries, schema);
+        fs::write(index.join(hash.to_hex()), bytes)?;
+    }
+    for (i, json) in TEMPLATES.iter().enumerate() {
+        fs::write(template.join(format!("template-{i}.json")), json)?;
+    }
+    for (i, src) in EXPRESSIONS.iter().enumerate() {
+        fs::write(template.join(format!("expression-{i}.txt")), src)?;
+    }
+    println!(
+        "fuzz corpora: {} pages, {} indexes, {} templates, {} expressions in {}",
+        n + pages.len(),
+        2 * docs.len() + 2,
+        TEMPLATES.len(),
+        EXPRESSIONS.len(),
+        root.display()
+    );
+    Ok(())
+}

@@ -715,6 +715,7 @@ mod tests {
 
     proptest::proptest! {
         #[test]
+        #[cfg_attr(miri, ignore = "proptest's failure file calls getcwd, unsupported by miri")]
         fn every_u64_and_crdt_id_round_trips_through_the_writer(value: u64, author: u8) {
             let id = CrdtId { author, counter: value };
             let mut w = Writer::new();
@@ -729,6 +730,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore = "proptest's failure file calls getcwd, unsupported by miri")]
         fn skipping_arbitrary_bytes_never_panics_or_leaves_the_buffer(
             bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256)
         ) {
