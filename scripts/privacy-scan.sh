@@ -1,42 +1,58 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Pre-push privacy scan (index Global Constraints, "Privacy of everything committed"). Searches every tracked
-# file at HEAD and every commit of <rev-range> (message and patch, removed lines and binary files included) for
-# the fixed strings in the maintainer's private patterns file: host and account names, addresses, machine names,
-# anything that must never be public. The file lives outside the repository, mode 0600, one string per line, `#`
-# comments; blanks around a string are dropped and letter case is ignored (host and account names are
-# case-insensitive), so a sloppy line can only widen a match. Locations are printed, the matched text never is. The
-# maintainer's own user name and home path are patterns in that file like any other private string (the tablet's
-# /home/root paths in the spec and plans are not private). Private network addresses are refused whatever the file
-# says: IPv4 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT) and 169.254/16, IPv6 fc00/7 (ULA) and fe80/10
-# (link-local). Tests, fixtures and docs use the documentation ranges (RFC 5737, RFC 3849), loopback, 0.0.0.0 or ::,
-# which no rule matches; a run of octets inside a longer number (a version such as 110.10.1.5) is not an address.
-# Host names stay in the patterns file.
+# file at HEAD and every commit of <rev-range> (message and patch, removed lines and binary files included; a root
+# commit as a creation, a merge against its first parent, so a line only its resolution adds is seen) for the fixed
+# strings in the maintainer's private patterns file: host and account names, addresses, machine names, anything that
+# must never be public. The file lives outside the repository, mode 0600, one string per line, `#` comments; blanks
+# around a string are dropped and letter case is ignored (host and account names are case-insensitive), so a sloppy
+# line can only widen a match. A string holding \E is refused (git grep could not match it). Locations are printed,
+# the matched text never is. The maintainer's own user name and home path are patterns in that file like any other
+# private string (the tablet's /home/root paths in the spec and plans are not private). Private network addresses are
+# refused whatever the file says: IPv4 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT) and 169.254/16, zero-padded
+# octets included, IPv6 fc00/7 (ULA) and fe80/10 (link-local). Tests, fixtures and docs use the documentation ranges
+# (RFC 5737, RFC 3849), loopback, 0.0.0.0 or ::, which no rule matches; a run of octets inside a longer number (a
+# version such as 110.10.1.5) is not an address. Host names stay in the patterns file.
 # Fails closed like scripts/scan-history.sh: a range that does not resolve, a shallow clone, a git or grep error, a
 # temporary file it cannot write, or a scan that covers fewer commits than the range lists is never a pass.
+# What it cannot see (residuals):
+# - The tree scan reads HEAD, not the range's tip: run it from a checkout of the branch being pushed. The commit scan
+#   covers every change in the range either way.
+# - File paths are not searched at HEAD; a path added or renamed in the range is covered through its patch header.
+# - Matching is byte-wise: compressed content (zip and .rmdoc, gzip, PDF Flate streams, PNG zTXt/iTXt) and UTF-16
+#   text are unreadable to it, so binary fixtures (phase C golden PNGs, PDF fixtures) must stay synthetic.
 # Usage: scripts/privacy-scan.sh --patterns <file> [<rev-range>]   (default range: origin/main..HEAD)
-# Exit 0 clean, 1 findings, 2 usage error, unsafe patterns file, or an error or incomplete scan.
+# Exit 0 clean (or -h, which prints the usage line only), 1 findings, 2 usage error, unsafe patterns file, or an error
+# or incomplete scan.
 set -euo pipefail
 # Read every object as stored: a replace ref (refs/replace/) must not show the scan other content than the history holds.
 export GIT_NO_REPLACE_OBJECTS=1
 # Byte-wise matching: a binary or non-UTF-8 patch must not make the Perl-compatible address rules fail or skip.
 export LC_ALL=C
-# The address rules (PCRE, case-insensitive). An IPv4 match may not touch another digit or a dot followed by a digit
-# on either side, so octet boundaries hold; an IPv6 match may not follow a hex digit or a colon.
-octet='(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
-private_v4='(?<![0-9.])(?:10\.'"$octet"'|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168|100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|169\.254)\.'"$octet"'\.'"$octet"'(?![0-9]|\.[0-9])'
-private_v6='(?<![0-9a-f:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,7}'
+# The address rules (PCRE, case-insensitive). An IPv4 match may not touch a digit, or a dot next to a digit, on either
+# side, so octet boundaries hold while a word's dot (see.<address>, app.<address>.nip.io) hides nothing; every octet
+# may carry leading zeros (001, 010). An IPv6 match may not follow a hex digit, nor a colon that follows a hex digit or
+# a colon: such a group is not its address's first group (2001:db8:fd00::1, 2001:db8::fd00:0:1), while a key's colon
+# (addr:<address>) hides nothing. scripts/tests/privacy-scan.test.sh assembles each case at run time.
+octet='0*(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+private_v4='(?<![0-9])(?<![0-9]\.)0*(?:10\.'"$octet"'|172\.0*(?:1[6-9]|2[0-9]|3[01])|192\.0*168|100\.0*(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|169\.0*254)\.'"$octet"'\.'"$octet"'(?![0-9]|\.[0-9])'
+private_v6='(?<![0-9a-f])(?<![0-9a-f:]:)(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,7}'
 addresses="(?i)(?:$private_v4|$private_v6)"
+usage="usage: scripts/privacy-scan.sh --patterns <file> [<rev-range>]"
 patterns=""
+patterns_given=0
 range=""
 while (($#)); do
   case "$1" in
     --patterns)
       [[ $# -ge 2 ]] || { echo "privacy-scan: --patterns needs a file" >&2; exit 2; }
+      # One patterns file only: a second would silently replace the first.
+      ((!patterns_given)) || { echo "privacy-scan: one --patterns only" >&2; exit 2; }
       patterns=$2
+      patterns_given=1
       shift 2
       ;;
-    -h | --help) awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"; exit 0 ;;
+    -h | --help) echo "$usage"; exit 0 ;;
     *)
       # One range only: a second one would silently replace the first and narrow the scan.
       [[ -z "$range" ]] || { echo "privacy-scan: one <rev-range> only" >&2; exit 2; }
@@ -46,7 +62,7 @@ while (($#)); do
   esac
 done
 range=${range:-origin/main..HEAD}
-[[ -n "$patterns" && -f "$patterns" ]] || { echo "usage: scripts/privacy-scan.sh --patterns <file> [<rev-range>]" >&2; exit 2; }
+[[ -n "$patterns" && -f "$patterns" ]] || { echo "$usage" >&2; exit 2; }
 top=$(git rev-parse --show-toplevel) || { echo "privacy-scan: not inside a git work tree" >&2; exit 2; }
 real=$(realpath -- "$patterns") || { echo "privacy-scan: cannot resolve the patterns file" >&2; exit 2; }
 case "$real" in "$top"/*) echo "privacy-scan: the patterns file must live outside the repository" >&2; exit 2 ;; esac
@@ -57,9 +73,20 @@ cd "$top"
 tmp=$(mktemp -d) || { echo "privacy-scan: cannot create a temporary directory" >&2; exit 2; }
 trap 'rm -rf "$tmp"' EXIT
 clean=$tmp/patterns
-# One pattern per line, blanks around it dropped; comment and empty lines go.
-sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' -- "$real" > "$clean" ||
-  { echo "privacy-scan: cannot read the patterns file" >&2; exit 2; }
+# One pattern per line, blanks around it dropped; comment and empty lines go. git grep -F hands a pattern with
+# metacharacters to PCRE2 quoted as \Q...\E, so a literal \E would end the quoting early and the tree scan would never
+# match that pattern: such a line is refused by its number, never its text.
+status=0
+awk -v bad="$tmp/bad" '
+  { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+  $0 == "" || /^#/ { next }
+  index($0, "\\E") { print NR > bad; exit 3 }
+  { print }' < "$real" > "$clean" || status=$?
+if ((status == 3)) && read -r line < "$tmp/bad"; then
+  echo "privacy-scan: line $line of the patterns file contains \\E, which git grep cannot match; keep a part without it" >&2
+  exit 2
+fi
+((status == 0)) || { echo "privacy-scan: cannot read the patterns file" >&2; exit 2; }
 [[ -s "$clean" ]] || { echo "privacy-scan: the patterns file has no patterns" >&2; exit 2; }
 if ! listed=$(git rev-list --end-of-options "$range" --) || ! expected=$(git rev-list --count --end-of-options "$range" --); then
   echo "privacy-scan: cannot resolve the range $range" >&2
@@ -96,8 +123,9 @@ scanned=0
 while read -r sha; do
   [[ -n "$sha" ]] || continue
   # Written to a file, never piped into grep -q: under pipefail an early grep exit kills git show with SIGPIPE and the
-  # match would read as a clean commit. A merge is diffed against its first parent; binary patches are read as text.
-  git show --format='%B' --patch --diff-merges=first-parent --text --no-textconv --no-ext-diff --no-color "$sha" -- > "$tmp/commit" ||
+  # match would read as a clean commit. A root commit is shown as a creation whatever log.showRoot says; a merge is
+  # diffed against its first parent, which shows all it adds, its resolution included; binary patches are read as text.
+  git -c log.showRoot=true show --format='%B' --patch --diff-merges=first-parent --text --no-textconv --no-ext-diff --no-color "$sha" -- > "$tmp/commit" ||
     { echo "privacy-scan: cannot read commit $sha" >&2; exit 2; }
   if commit_has -i -F -f "$clean"; then
     echo "privacy-scan: commit $sha: matches a private pattern"
