@@ -620,7 +620,7 @@ mod port_tests {
 mod proxy_tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -638,21 +638,10 @@ mod proxy_tests {
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-        let seen = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let counter = {
-            let (seen, done) = (seen.clone(), done.clone());
-            std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    match proxy.accept() {
-                        Ok((stream, _)) => {
-                            seen.fetch_add(1, Ordering::SeqCst);
-                            drop(stream);
-                        }
-                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                    }
-                }
-            })
+            let done = done.clone();
+            std::thread::spawn(move || count_connections(&proxy, &done))
         };
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
@@ -666,7 +655,7 @@ mod proxy_tests {
             .output()
             .unwrap();
         done.store(true, Ordering::SeqCst);
-        counter.join().unwrap();
+        let seen = counter.join().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && stdout.contains("1 passed"),
@@ -674,9 +663,47 @@ mod proxy_tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(
-            seen.load(Ordering::SeqCst),
-            0,
+            seen, 0,
             "no harness client may connect to the proxy the environment names"
+        );
+    }
+
+    /// Counts connection attempts on the non-blocking `listener` until `done` is set and the
+    /// backlog is empty, so a connection whose handshake finished before `done` is still counted.
+    fn count_connections(listener: &std::net::TcpListener, done: &AtomicBool) -> usize {
+        let mut seen = 0;
+        loop {
+            // Read before accepting: once `done` was seen, the next empty accept proves the
+            // backlog held nothing more.
+            let stopping = done.load(Ordering::SeqCst);
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    seen += 1;
+                    drop(stream);
+                }
+                // A connection that arrived and was reset before it was accepted still came here.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => seen += 1,
+                Err(_) if stopping => return seen,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    #[test]
+    fn the_counter_drains_its_backlog_before_it_stops() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Three handshakes complete into the backlog before the counter runs, and it is already
+        // told to stop: it must still count them.
+        let _clients: Vec<_> = (0..3)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        assert_eq!(count_connections(&listener, &AtomicBool::new(true)), 3);
+        assert_eq!(
+            count_connections(&listener, &AtomicBool::new(true)),
+            0,
+            "positive control: an empty backlog counts nothing"
         );
     }
 
@@ -736,7 +763,7 @@ mod timeout_tests {
         let result =
             tokio::time::timeout(Duration::from_secs(10), http.get(base.as_str()).send()).await;
         assert!(
-            matches!(result, Ok(Err(_))),
+            matches!(&result, Ok(Err(e)) if e.is_timeout()),
             "the client's own timeout fires, long before 10 s"
         );
     }
@@ -775,9 +802,9 @@ mod timeout_tests {
 mod env_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn start_with_env_refuses_bad_or_reserved_variables_before_starting_anything() {
-        let refused: [(&str, &str); 9] = [
+    #[test]
+    fn bad_or_reserved_variables_are_refused() {
+        let refused: [(&str, &str); 10] = [
             ("JWT_SECRET_KEY", "x"),
             ("DATADIR", "/elsewhere"),
             ("PORT", "1"),
@@ -787,16 +814,25 @@ mod env_tests {
             ("", "1"),
             ("HASH_SCHEMA_VERSION", "4\nJWT_SECRET_KEY=x"),
             ("LOGLEVEL", "info\rdebug"),
+            ("LOGLEVEL", "info\0"),
         ];
         for (key, value) in refused {
             assert!(
-                matches!(
-                    FakeCloud::start_with_env(&[(key, value)]).await,
-                    Err(TestkitError::Refused(_))
-                ),
-                "{key:?} must be refused before an engine is looked for"
+                matches!(check_env(&[(key, value)]), Err(TestkitError::Refused(_))),
+                "{key:?} must be refused"
             );
         }
+    }
+
+    /// The one case through the public API: it proves `start_with_env` runs the check before it
+    /// looks for an engine. Only one, so a regression here cannot start a run of real containers
+    /// in a plain `cargo nextest run` on a host that has an engine.
+    #[tokio::test]
+    async fn start_with_env_checks_before_it_starts_anything() {
+        assert!(matches!(
+            FakeCloud::start_with_env(&[("JWT_SECRET_KEY", "x")]).await,
+            Err(TestkitError::Refused(_))
+        ));
     }
 
     #[test]

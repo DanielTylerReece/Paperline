@@ -198,14 +198,36 @@ async fn dropping_the_proxy_closes_its_open_connections() {
     );
 }
 
-#[tokio::test]
-#[should_panic(expected = "FaultProxy: upstream")]
-async fn refuses_an_upstream_that_is_not_a_loopback_ip_literal() {
-    let _ = FaultProxy::start(&"http://192.0.2.1:80/".parse().unwrap(), Vec::new()).await;
+/// Starts a proxy in front of `upstream` on its own task and returns the panic text it dies with.
+async fn upstream_refusal(upstream: &str) -> String {
+    let upstream: url::Url = upstream.parse().unwrap();
+    let died = tokio::spawn(async move {
+        let _ = FaultProxy::start(&upstream, Vec::new()).await;
+    })
+    .await
+    .expect_err("FaultProxy::start must refuse this upstream");
+    // `panic!` with format arguments carries a `String`, with a plain literal a `&'static str`.
+    match died.into_panic().downcast::<String>() {
+        Ok(text) => *text,
+        Err(payload) => (*payload
+            .downcast::<&'static str>()
+            .expect("a text panic message"))
+        .to_owned(),
+    }
+}
+
+/// The refusal names the upstream check, not the seeding guard it shares its address rule with.
+fn assert_upstream_refusal(text: &str) {
+    assert!(text.starts_with("FaultProxy: upstream"), "{text}");
+    assert!(!text.contains("seeding"), "{text}");
 }
 
 #[tokio::test]
-#[should_panic(expected = "FaultProxy: upstream")]
+async fn refuses_an_upstream_that_is_not_a_loopback_ip_literal() {
+    assert_upstream_refusal(&upstream_refusal("http://192.0.2.1:80/").await);
+}
+
+#[tokio::test]
 async fn refuses_an_https_or_named_upstream() {
-    let _ = FaultProxy::start(&"https://rm.example.invalid/".parse().unwrap(), Vec::new()).await;
+    assert_upstream_refusal(&upstream_refusal("https://rm.example.invalid/").await);
 }

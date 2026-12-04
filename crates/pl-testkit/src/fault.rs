@@ -104,8 +104,12 @@ impl FaultProxy {
     /// forwards every method, so it may only ever front a server the test started (test support:
     /// a test cannot continue without it).
     pub async fn start(upstream: &Url, faults: Vec<Fault>) -> FaultProxy {
-        if let Err(refused) = crate::seed::guard::check_loopback(upstream) {
-            panic!("FaultProxy: upstream must be plain http to a loopback IP literal ({refused})");
+        // The address half of the seeding guard; its error text speaks of seeding, so it is not quoted.
+        if crate::seed::guard::check_loopback(upstream).is_err() {
+            panic!(
+                "FaultProxy: upstream must be plain http to a loopback IP literal, with no userinfo, query or fragment \
+                 (the proxy forwards every method, so it fronts only a server the test started)"
+            );
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
