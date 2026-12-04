@@ -1,0 +1,812 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Auth tests (Task B3) against a wiremock server; the clock is injected (thread-local, so each
+//! current-thread test owns its own).
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use pl_secrets::memory::MemoryStore;
+use pl_secrets::secret::Secret;
+use pl_secrets::secret::{SecretKey, SecretKind};
+use pl_secrets::store::{BoxFuture, SecretError, SecretStore};
+use serde_json::json;
+use uuid::Uuid;
+use wiremock::matchers::{body_json, header, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::{AccountInfo, Auth, jwt};
+use crate::error::SyncError;
+use crate::http::{Http, HttpConfig};
+use crate::server::ServerKind;
+use crate::transport::{HttpTransport, Transport};
+
+const DEVICE: Uuid = uuid::uuid!("22222222-0000-4000-8000-000000000001");
+
+thread_local! {
+    static NOW: Cell<i64> = const { Cell::new(1_000_000) };
+}
+
+fn clock() -> i64 {
+    NOW.with(Cell::get)
+}
+
+fn advance(ms: i64) {
+    NOW.with(|now| now.set(now.get() + ms));
+}
+
+/// A JWT built at run time (a literal would trip the secret scanner, and these are not secrets).
+fn jwt_of(claims: serde_json::Value) -> String {
+    let enc = |v: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap())
+    };
+    format!(
+        "{}.{}.c2ln",
+        enc(json!({"alg": "HS256", "kid": "1"})),
+        enc(claims)
+    )
+}
+
+fn user_jwt(scopes: &str) -> String {
+    jwt_of(
+        json!({"sub": "plreader", "scopes": scopes, "level": "connect", "device-id": DEVICE.to_string(), "tectonic": "eu", "iat": 0, "exp": 10_000}),
+    )
+}
+
+fn key() -> SecretKey {
+    SecretKey {
+        kind: SecretKind::DeviceToken,
+        scope: "server-scope".to_owned(),
+    }
+}
+
+/// A client that ignores the developer's proxy variables (tests reach only their own 127.0.0.1 servers).
+fn http() -> Arc<Http> {
+    Arc::new(
+        Http::new_without_proxy(&HttpConfig {
+            user_agent: "Paperline/0.0.0 (Linux)".to_owned(),
+            extra_ca_pem: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
+}
+
+fn auth_for(uri: &str, store: Arc<dyn SecretStore>) -> Auth {
+    Auth::new(
+        http(),
+        ServerKind::rmfakecloud(uri).unwrap(),
+        store,
+        "server-scope".to_owned(),
+        DEVICE,
+    )
+    .with_clock(clock)
+}
+
+async fn mount_pairing(server: &MockServer, user_token: String) {
+    Mock::given(path("/token/json/2/device/new"))
+        .and(header("authorization", "Bearer"))
+        .and(body_json(
+            json!({"code": "abcdefgh", "deviceDesc": "desktop-linux", "deviceID": DEVICE.to_string()}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("device.tok.en"))
+        .mount(server)
+        .await;
+    Mock::given(path("/token/json/2/user/new"))
+        .and(header("authorization", "Bearer device.tok.en"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(user_token))
+        .mount(server)
+        .await;
+}
+
+async fn hits(server: &MockServer, p: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == p)
+        .count()
+}
+
+async fn stored(store: &MemoryStore) -> Option<Vec<u8>> {
+    store
+        .get(&key())
+        .await
+        .unwrap()
+        .map(|s| s.expose().to_vec())
+}
+
+async fn paired() -> (MockServer, Arc<MemoryStore>, Auth) {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("intgr docedit sync:tortoise")).await;
+    let store = Arc::new(MemoryStore::new());
+    let auth = auth_for(&server.uri(), store.clone());
+    auth.pair("abcdefgh").await.unwrap();
+    (server, store, auth)
+}
+
+/// A keyring that refuses everything (locked collection).
+struct LockedStore;
+
+impl SecretStore for LockedStore {
+    fn get<'a>(
+        &'a self,
+        _key: &'a SecretKey,
+    ) -> BoxFuture<'a, Result<Option<Secret>, SecretError>> {
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn set<'a>(
+        &'a self,
+        _key: &'a SecretKey,
+        _value: Secret,
+    ) -> BoxFuture<'a, Result<(), SecretError>> {
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn delete<'a>(&'a self, _key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn backend_name(&self) -> &str {
+        "locked test keyring"
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+/// A locked keyring that counts the reads it refuses (each one would be an unlock prompt).
+#[derive(Default)]
+struct CountingLockedStore(AtomicUsize);
+
+impl CountingLockedStore {
+    fn reads(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl SecretStore for CountingLockedStore {
+    fn get<'a>(
+        &'a self,
+        _key: &'a SecretKey,
+    ) -> BoxFuture<'a, Result<Option<Secret>, SecretError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn set<'a>(
+        &'a self,
+        _key: &'a SecretKey,
+        _value: Secret,
+    ) -> BoxFuture<'a, Result<(), SecretError>> {
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn delete<'a>(&'a self, _key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
+        Box::pin(async { Err(SecretError::Locked) })
+    }
+    fn backend_name(&self) -> &str {
+        "counting locked test keyring"
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn probe_recognises_rmfakecloud_and_never_probes_the_official_cloud() {
+    for (reply, expected) in [
+        (
+            ResponseTemplate::new(200).set_body_string("Working, 2 clients"),
+            true,
+        ),
+        (ResponseTemplate::new(200).set_body_string("OK"), false),
+        (ResponseTemplate::new(404), false),
+        // Some other web application's large page: an answer, not an error.
+        (
+            ResponseTemplate::new(200).set_body_string(format!("<html>{}", "x".repeat(8192))),
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path("/health"))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+        let result = Auth::probe(&http(), &ServerKind::rmfakecloud(&server.uri()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.is_rmfakecloud, expected);
+    }
+    let server = MockServer::start().await;
+    let url = url::Url::parse(&server.uri()).unwrap();
+    let official = ServerKind::Official {
+        auth: url.clone(),
+        sync: url,
+    };
+    assert!(
+        !Auth::probe(&http(), &official)
+            .await
+            .unwrap()
+            .is_rmfakecloud
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pairing_registers_with_the_literal_bearer_and_stores_the_device_token() {
+    let (server, store, auth) = paired().await;
+    let info = auth.account().await.unwrap().unwrap();
+    assert_eq!(
+        (info.account_id.as_str(), info.sync15, info.level.as_deref()),
+        ("plreader", true, Some("connect"))
+    );
+    assert_eq!(info.scopes, vec!["intgr", "docedit", "sync:tortoise"]);
+    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    assert_eq!(
+        (
+            hits(&server, "/token/json/2/device/new").await,
+            hits(&server, "/token/json/2/user/new").await
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn the_code_shape_is_checked_locally_and_upper_case_is_lowered() {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    let auth = auth_for(&server.uri(), Arc::new(MemoryStore::new()));
+    for bad in ["abc", "abcdefghi", "abcd efg", "abcdefg!"] {
+        assert!(
+            matches!(auth.pair(bad).await, Err(SyncError::Status(400))),
+            "{bad}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    auth.pair(" ABCDEFGH ").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_code_the_server_rejects_stores_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(path("/token/json/2/device/new"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    let store = Arc::new(MemoryStore::new());
+    let auth = auth_for(&server.uri(), store.clone());
+    assert!(matches!(
+        auth.pair("abcdefgh").await,
+        Err(SyncError::Status(400))
+    ));
+    assert_eq!(stored(&store).await, None);
+}
+
+#[tokio::test]
+async fn a_busy_server_during_pairing_is_too_many_requests_and_stores_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(path("/token/json/2/device/new"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+        .mount(&server)
+        .await;
+    let store = Arc::new(MemoryStore::new());
+    let auth = auth_for(&server.uri(), store.clone());
+    assert!(matches!(
+        auth.pair("abcdefgh").await,
+        Err(SyncError::TooManyRequests {
+            retry_after_s: Some(30)
+        })
+    ));
+    assert_eq!(stored(&store).await, None);
+    assert!(!auth.has_device_token().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_reply_that_is_not_a_token_never_loses_the_pairing() {
+    // A device reply that is not a token: nothing is stored and no user token is asked for.
+    for body in ["", " \n ", "dev\u{7}ice"] {
+        let server = MockServer::start().await;
+        Mock::given(path("/token/json/2/device/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let store = Arc::new(MemoryStore::new());
+        let auth = auth_for(&server.uri(), store.clone());
+        assert!(
+            matches!(auth.pair("abcdefgh").await, Err(SyncError::Format(_))),
+            "{body:?}"
+        );
+        assert_eq!(stored(&store).await, None, "{body:?}");
+        assert_eq!(hits(&server, "/token/json/2/user/new").await, 0);
+    }
+    // A user reply that is not a JWT after a good device reply: the single-use pairing is kept.
+    let server = MockServer::start().await;
+    mount_pairing(&server, "notajwt".to_owned()).await;
+    let store = Arc::new(MemoryStore::new());
+    let auth = auth_for(&server.uri(), store.clone());
+    assert!(matches!(
+        auth.pair("abcdefgh").await,
+        Err(SyncError::Format(_))
+    ));
+    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    assert!(auth.has_device_token().await.unwrap());
+}
+
+#[tokio::test]
+async fn the_user_token_is_cached_until_80_percent_of_its_lifetime() {
+    let (server, _store, auth) = paired().await;
+    auth.user_token().await.unwrap();
+    advance(7_999_000);
+    auth.user_token().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "still inside 80 % of 10,000 s"
+    );
+    advance(2_000);
+    auth.user_token().await.unwrap();
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 2);
+}
+
+#[tokio::test]
+async fn a_token_lifetime_of_seconds_is_clamped_to_a_minute() {
+    let server = MockServer::start().await;
+    mount_pairing(
+        &server,
+        jwt_of(json!({"sub": "plreader", "scopes": "sync:fox", "iat": 0, "exp": 1})),
+    )
+    .await;
+    let auth = auth_for(&server.uri(), Arc::new(MemoryStore::new()));
+    auth.pair("abcdefgh").await.unwrap();
+    advance(47_999);
+    auth.user_token().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "a 1 s token is refreshed at 80 % of 60 s, not of 1 s"
+    );
+    advance(1);
+    auth.user_token().await.unwrap();
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 2);
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_one_refresh() {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    let auth = Arc::new(auth_for(&server.uri(), Arc::new(MemoryStore::new())));
+    auth.pair("abcdefgh").await.unwrap();
+    advance(9_000_000);
+    let calls = (0..16).map(|_| {
+        let a = auth.clone();
+        async move { a.user_token().await.map(|_| ()) }
+    });
+    for result in futures_util::future::join_all(calls).await {
+        result.unwrap();
+    }
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "pairing + one shared refresh"
+    );
+}
+
+#[tokio::test]
+async fn on_unauthorized_refreshes_but_reuses_a_token_under_one_second_old() {
+    let (server, _store, auth) = paired().await;
+    advance(10_000);
+    auth.on_unauthorized().await.unwrap();
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 2);
+    advance(500);
+    auth.on_unauthorized().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "the burst of 401s one expiry causes refreshes once"
+    );
+    advance(2_000);
+    auth.on_unauthorized().await.unwrap();
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 3);
+}
+
+#[tokio::test]
+async fn a_clock_stepped_back_extends_neither_reuse_nor_a_remembered_failure() {
+    let (server, _store, auth) = paired().await;
+    advance(-3_600_000);
+    auth.on_unauthorized().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "a token from the clock's future is not under a second old"
+    );
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    advance(10_000);
+    assert!(matches!(
+        auth.on_unauthorized().await,
+        Err(SyncError::Status(503))
+    ));
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
+    advance(-3_600_000);
+    assert!(matches!(
+        auth.on_unauthorized().await,
+        Err(SyncError::Status(503))
+    ));
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "a failure from the clock's future is not remembered"
+    );
+}
+
+#[tokio::test]
+async fn transient_failures_never_discard_the_device_token() {
+    let (server, store, auth) = paired().await;
+    for status in [403u16, 429, 500, 502, 503] {
+        server.reset().await;
+        Mock::given(path("/token/json/2/user/new"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        advance(9_000_000);
+        let result = auth.user_token().await;
+        if status == 429 {
+            assert!(
+                matches!(
+                    result,
+                    Err(SyncError::TooManyRequests {
+                        retry_after_s: None
+                    })
+                ),
+                "429 without Retry-After"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(SyncError::Status(s)) if s == status),
+                "{status}"
+            );
+        }
+        assert_eq!(
+            stored(&store).await.as_deref(),
+            Some(&b"device.tok.en"[..]),
+            "{status}"
+        );
+    }
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let offline = auth_for(&format!("http://127.0.0.1:{closed}/"), store.clone());
+    assert!(matches!(
+        offline.user_token().await,
+        Err(SyncError::Network)
+    ));
+    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    server.reset().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    advance(30_000);
+    auth.user_token().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_401_from_user_new_is_unauthorized_and_keeps_the_device_token() {
+    let (server, store, auth) = paired().await;
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    advance(9_000_000);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Unauthorized)
+    ));
+    assert!(stored(&store).await.is_some());
+    server.reset().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    advance(30_000);
+    auth.user_token().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_shared_and_remembered_for_30_s() {
+    let (server, _store, auth) = paired().await;
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    advance(9_000_000);
+    let results = futures_util::future::join_all((0..8).map(|_| auth.user_token())).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(SyncError::Status(503))))
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "eight concurrent callers, one POST"
+    );
+    advance(29_999);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Status(503))
+    ));
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "remembered for 30 s: no POST"
+    );
+    advance(1);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Status(503))
+    ));
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        2,
+        "after 30 s the next call refreshes again"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_keyring_read_is_shared_and_remembered_for_30_s() {
+    let server = MockServer::start().await;
+    let store = Arc::new(CountingLockedStore::default());
+    let auth = auth_for(&server.uri(), store.clone());
+    let results = futures_util::future::join_all((0..8).map(|_| auth.user_token())).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(SyncError::Secret(SecretError::Locked))))
+    );
+    assert_eq!(
+        store.reads(),
+        1,
+        "eight callers, one keyring read (one unlock prompt)"
+    );
+    advance(29_999);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Secret(SecretError::Locked))
+    ));
+    assert_eq!(
+        store.reads(),
+        1,
+        "remembered for 30 s: the keyring is not asked"
+    );
+    advance(1);
+    assert!(matches!(
+        auth.user_token().await,
+        Err(SyncError::Secret(SecretError::Locked))
+    ));
+    assert_eq!(store.reads(), 2, "after 30 s the keyring is asked again");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn re_pairing_forgets_the_previous_account() {
+    let (server, _store, auth) = paired().await;
+    assert!(auth.account().await.unwrap().is_some());
+    server.reset().await;
+    Mock::given(path("/token/json/2/device/new"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("device.tok.en"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        auth.pair("abcdefgh").await,
+        Err(SyncError::Status(503))
+    ));
+    assert!(
+        matches!(auth.account().await, Err(SyncError::Status(503))),
+        "the account of the previous pairing is not reported for the new one"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_1_0_account_pairs_but_is_refused() {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("intgr docedit sync:default")).await;
+    let store = Arc::new(MemoryStore::new());
+    let auth = Arc::new(auth_for(&server.uri(), store.clone()));
+    let info = auth.pair("abcdefgh").await.unwrap();
+    assert!(!info.sync15);
+    assert!(matches!(auth.user_token().await, Err(SyncError::Sync10)));
+    assert!(stored(&store).await.is_some(), "the device token is kept");
+    let transport = HttpTransport::new(
+        http(),
+        ServerKind::rmfakecloud(&server.uri()).unwrap(),
+        auth,
+    );
+    assert!(matches!(transport.get_root().await, Err(SyncError::Sync10)));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.url.path().starts_with("/sync")),
+        "nothing under /sync is requested"
+    );
+}
+
+#[tokio::test]
+async fn every_sync_1_5_scope_is_accepted() {
+    for scope in ["sync:tortoise", "sync:fox", "sync:hare"] {
+        let server = MockServer::start().await;
+        mount_pairing(&server, user_jwt(scope)).await;
+        let auth = auth_for(&server.uri(), Arc::new(MemoryStore::new()));
+        assert!(auth.pair("abcdefgh").await.unwrap().sync15, "{scope}");
+        auth.user_token().await.unwrap();
+    }
+}
+
+#[test]
+fn jwt_payloads_are_read_leniently_but_need_an_account() {
+    assert!(jwt::decode_unverified(b"").is_err());
+    assert!(jwt::decode_unverified(b"onlyonepart").is_err());
+    assert!(jwt::decode_unverified(b"a.!!!.c").is_err());
+    let not_json = format!(
+        "a.{}.c",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("not json")
+    );
+    assert!(jwt::decode_unverified(not_json.as_bytes()).is_err());
+    let no_account =
+        jwt::decode_unverified(jwt_of(json!({"scopes": "sync:fox"})).as_bytes()).unwrap();
+    assert!(no_account.account_info(0).is_err());
+    let profile = jwt::decode_unverified(
+        jwt_of(json!({"auth0-profile": {"UserID": "alt"}, "exp": 100})).as_bytes(),
+    )
+    .unwrap();
+    let info = profile.account_info(0).unwrap();
+    assert_eq!(
+        (info.account_id.as_str(), info.expires_ms, info.sync15),
+        ("alt", 100_000, false)
+    );
+    assert_eq!(
+        profile.lifetime_ms(),
+        jwt::DEFAULT_LIFETIME_MS,
+        "exp without iat: assumed lifetime"
+    );
+    let full = jwt::decode_unverified(user_jwt("a  b\tsync:hare").as_bytes()).unwrap();
+    assert_eq!(full.scopes, vec!["a", "b", "sync:hare"]);
+    assert_eq!(
+        (full.tectonic.as_deref(), full.refresh_at_ms(0)),
+        (Some("eu"), 8_000_000)
+    );
+    let brief =
+        jwt::decode_unverified(jwt_of(json!({"sub": "s", "iat": 0, "exp": 1})).as_bytes()).unwrap();
+    assert_eq!(
+        brief.lifetime_ms(),
+        jwt::MIN_LIFETIME_MS,
+        "a lifetime of seconds is clamped"
+    );
+}
+
+#[test]
+fn hostile_numeric_claims_never_overflow() {
+    let extreme = jwt::decode_unverified(
+        jwt_of(json!({"sub": "s", "iat": i64::MIN, "exp": i64::MAX})).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(extreme.lifetime_ms(), i64::MAX);
+    assert_eq!(extreme.refresh_at_ms(i64::MAX), i64::MAX);
+    assert_eq!(extreme.account_info(0).unwrap().expires_ms, i64::MAX);
+    let past = jwt::decode_unverified(
+        jwt_of(json!({"sub": "s", "iat": i64::MAX, "exp": i64::MIN})).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(past.lifetime_ms(), jwt::DEFAULT_LIFETIME_MS);
+    assert_eq!(past.account_info(0).unwrap().expires_ms, i64::MIN);
+}
+
+#[test]
+fn a_token_over_the_reply_limit_is_refused_before_decoding() {
+    let token = jwt_of(json!({"sub": "s", "scopes": "sync:fox"}));
+    let (signed_part, _) = token.rsplit_once('.').unwrap();
+    // The signature is never read, so it pads the token to exactly the 64 KiB reply limit.
+    let fill = (64 << 10) - signed_part.len() - 1;
+    let at_limit = format!("{signed_part}.{}", "A".repeat(fill));
+    assert_eq!(at_limit.len(), 64 << 10);
+    assert!(
+        jwt::decode_unverified(at_limit.as_bytes()).is_ok(),
+        "a token at the limit is read"
+    );
+    let over = format!("{at_limit}A");
+    assert!(matches!(
+        jwt::decode_unverified(over.as_bytes()),
+        Err(SyncError::TooLarge)
+    ));
+}
+
+#[test]
+fn account_info_debug_hides_the_account_id() {
+    let info = AccountInfo {
+        account_id: "synthetic-account-q7".to_owned(),
+        scopes: vec!["sync:fox".to_owned()],
+        sync15: true,
+        level: None,
+        expires_ms: 0,
+    };
+    let text = format!("{info:?}");
+    assert!(
+        !text.contains("synthetic-account-q7") && text.contains("sync:fox"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn unpair_deletes_the_keyring_item_and_sends_nothing() {
+    let (server, store, auth) = paired().await;
+    let fresh = auth_for(&server.uri(), store.clone());
+    assert!(
+        fresh.has_device_token().await.unwrap(),
+        "a fresh Auth finds the paired token in the keyring"
+    );
+    let before = server.received_requests().await.unwrap().len();
+    auth.unpair().await.unwrap();
+    assert_eq!(stored(&store).await, None);
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+    assert!(matches!(auth.user_token().await, Err(SyncError::NotPaired)));
+    assert!(!auth.has_device_token().await.unwrap());
+}
+
+#[tokio::test]
+async fn without_a_device_token_nothing_is_requested() {
+    let server = MockServer::start().await;
+    let auth = auth_for(&server.uri(), Arc::new(MemoryStore::new()));
+    assert!(matches!(auth.user_token().await, Err(SyncError::NotPaired)));
+    assert_eq!(auth.account().await.unwrap(), None);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_locked_keyring_keeps_the_pairing_for_the_session() {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    let auth = auth_for(&server.uri(), Arc::new(LockedStore));
+    auth.pair("abcdefgh").await.unwrap();
+    advance(9_000_000);
+    auth.user_token().await.unwrap();
+    assert!(auth.has_device_token().await.unwrap());
+}
+
+#[tokio::test]
+async fn http_transport_refreshes_through_auth_after_a_401() {
+    let (server, store, _) = paired().await;
+    let auth = Arc::new(auth_for(&server.uri(), store));
+    auth.user_token().await.unwrap();
+    Mock::given(path("/sync/v4/root"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/sync/v4/root"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"generation":0,"schemaVersion":3}"#),
+        )
+        .mount(&server)
+        .await;
+    let transport = HttpTransport::new(
+        http(),
+        ServerKind::rmfakecloud(&server.uri()).unwrap(),
+        auth,
+    );
+    advance(5_000);
+    assert_eq!(transport.get_root().await.unwrap().generation, 0);
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        3,
+        "pairing, first token for this Auth, one refresh after the 401"
+    );
+}
