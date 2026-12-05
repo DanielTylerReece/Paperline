@@ -342,3 +342,30 @@ fn the_result_does_not_depend_on_the_number_of_threads() {
     assert!(one.meshes.len() >= 3);
     assert_eq!(one, on(3));
 }
+
+#[test]
+fn an_over_budget_page_keeps_the_same_strokes_on_any_number_of_threads() {
+    // Review I3: 1,900 strokes of 100 points (eight chunks) pass the page budget; which strokes
+    // survive must not depend on which chunk asked the shared budget first.
+    let bytes = fixtures::pen_page(10, 15, 1900, 100);
+    let file = RmFile::parse(&bytes).unwrap();
+    let scene = file.scene().unwrap();
+    let pens = PenRegistry::builtin();
+    let on = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| tessellate_page(&scene, &pens, 0.25, 5))
+    };
+    let one = on(1);
+    assert!(one.over_budget);
+    for _ in 0..3 {
+        let three = on(3);
+        assert!(three.over_budget);
+        assert!(
+            three == one,
+            "three threads kept different strokes than one"
+        );
+    }
+}

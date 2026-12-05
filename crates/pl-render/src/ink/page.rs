@@ -54,7 +54,10 @@ fn stale(current: &AtomicU64, epoch: u64) -> bool {
 }
 
 /// The ink of `scene`, or `None` as soon as `current` passes `epoch` (checked first and before
-/// every chunk).
+/// every chunk). Chunks run in parallel; if that pass ran out of budget, which strokes it kept
+/// depends on which chunk asked the shared budget first, so the page is redone in z-order on the
+/// calling thread (review I3): what an over-budget page keeps is the same on any pool. The first
+/// pass is dropped before the second starts, so the peak stays within the budget.
 pub(crate) fn run(
     scene: &SceneView<'_>,
     pens: &PenRegistry,
@@ -62,6 +65,25 @@ pub(crate) fn run(
     epoch: u64,
     current: &AtomicU64,
 ) -> Option<PageInk> {
+    let (ink, parallel) = pass(scene, pens, tol, epoch, current, true)?;
+    if !(ink.over_budget && parallel) {
+        return Some(ink);
+    }
+    drop(ink);
+    tracing::debug!("page over its ink budget in parallel; redone in z-order");
+    pass(scene, pens, tol, epoch, current, false).map(|(ink, _)| ink)
+}
+
+/// One tessellation of the page, its chunks in parallel when `parallel`; also says whether any
+/// batch actually ran in parallel.
+fn pass(
+    scene: &SceneView<'_>,
+    pens: &PenRegistry,
+    tol: f32,
+    epoch: u64,
+    current: &AtomicU64,
+    parallel: bool,
+) -> Option<(PageInk, bool)> {
     if stale(current, epoch) {
         return None;
     }
@@ -74,6 +96,8 @@ pub(crate) fn run(
         current,
         skipped_lines: 0,
         skipped_items: 0,
+        parallel,
+        ran_parallel: false,
     };
     for (index, layer) in scene.layers().iter().enumerate() {
         let layer_index = u8::try_from(index).unwrap_or(u8::MAX);
@@ -109,7 +133,7 @@ pub(crate) fn run(
         }
         page.flush(&mut batch, anchor, layer_index)?;
     }
-    Some(page.finish())
+    Some(page.finish(!parallel))
 }
 
 /// One page being tessellated.
@@ -122,6 +146,10 @@ struct Page<'p> {
     current: &'p AtomicU64,
     skipped_lines: u64,
     skipped_items: u64,
+    /// Chunks of one batch may run in parallel.
+    parallel: bool,
+    /// Some batch did.
+    ran_parallel: bool,
 }
 
 /// What one chunk made.
@@ -154,8 +182,11 @@ impl Page<'_> {
         // keeps it a property of this code, which the benchmark cases rely on, not of rayon's splitter.
         let chunks: Vec<Option<Chunk>> = if batch.len() <= LINES_PER_CHUNK {
             vec![job(batch)]
-        } else {
+        } else if self.parallel {
+            self.ran_parallel = true;
             batch.par_chunks(LINES_PER_CHUNK).map(job).collect()
+        } else {
+            batch.chunks(LINES_PER_CHUNK).map(job).collect()
         };
         batch.clear();
         let start = self.ink.meshes.len();
@@ -238,24 +269,26 @@ impl Page<'_> {
         });
     }
 
-    /// The page, with what was left out logged.
-    fn finish(mut self) -> PageInk {
-        if self.skipped_lines > 0 || self.skipped_items > 0 {
+    /// The page and whether a batch ran in parallel; what was left out is logged when `last` (the
+    /// pass whose result is returned), so a redone page logs once.
+    fn finish(mut self, last: bool) -> (PageInk, bool) {
+        self.ink.over_budget = self.budget.truncated();
+        let last = last || !(self.ink.over_budget && self.ran_parallel);
+        if last && (self.skipped_lines > 0 || self.skipped_items > 0) {
             tracing::debug!(
                 skipped = self.skipped_lines,
                 skipped_items = self.skipped_items,
                 "lines with no pen or no finite point, and unusable highlights or images, left out"
             );
         }
-        self.ink.over_budget = self.budget.truncated();
-        if self.ink.over_budget {
+        if last && self.ink.over_budget {
             tracing::warn!(
                 budget = PAGE_INK_BUDGET,
                 meshes = self.ink.meshes.len(),
                 "page ink over its memory budget; drawing what fits"
             );
         }
-        self.ink
+        (self.ink, self.ran_parallel)
     }
 }
 
@@ -323,6 +356,8 @@ mod tests {
             current,
             skipped_lines: 0,
             skipped_items: 0,
+            parallel: true,
+            ran_parallel: false,
         }
     }
 
