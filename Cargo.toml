@@ -51,7 +51,7 @@ tempfile = "3.27.0"
 toml = "1.2.3"
 # M1 pins (index table, crates.io state 2026-11-29). Never floated.
 uuid = { version = "=1.29.3", features = ["v4", "v5"] }
-sha2 = "=0.11.2"
+sha2 = "=0.11.3"
 crc32c = "=0.6.9"
 hex = "=0.4.3"
 base64 = "=0.23.1"
