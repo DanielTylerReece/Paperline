@@ -44,7 +44,6 @@ pub(crate) struct LineSpan {
 }
 
 impl PageText {
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn empty() -> PageText {
         PageText {
             chars: Vec::new(),
