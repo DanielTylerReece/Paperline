@@ -3,6 +3,42 @@
 
 use super::*;
 
+/// A download held back (while another download of the document or a pairing runs), to start when that ends.
+pub(super) enum Again {
+    /// A request, with the newest request's pages first.
+    Fetch(Vec<PageId>),
+    /// A retry (which refetches the payload too when it was requested).
+    Retry,
+}
+
+/// How a download ended when it did not fail.
+pub(super) enum Downloaded {
+    Done,
+    /// The device token names another account than the open one: nothing was downloaded.
+    OtherAccount(AccountInfo),
+}
+
+/// Runs a download for the account `key` only if the device token names it, as [`checked`] does for polls (B6
+/// re-review m1). A download needs no network when everything is cached, so the account the cached user token names is
+/// checked, and without a connection (no token to check) the download goes on: it cannot obtain a token the check did
+/// not see, since `Auth` repeats that failed refresh for 30 s, so it can only serve what is cached.
+async fn checked_download(
+    auth: &Auth,
+    origin: &str,
+    key: &AccountKey,
+    work: impl Future<Output = Result<(), SyncError>>,
+) -> Result<Downloaded, SyncError> {
+    match auth.account().await {
+        Ok(Some(info)) if AccountKey::derive(origin, &info.account_id) != *key => {
+            return Ok(Downloaded::OtherAccount(info));
+        }
+        Ok(Some(_)) | Err(SyncError::Network) => {}
+        Ok(None) => return Err(SyncError::NotPaired),
+        Err(error) => return Err(error),
+    }
+    work.await.map(|()| Downloaded::Done)
+}
+
 impl Engine {
     /// The open account's mirror, when it can sync.
     pub(super) fn mirror(&self) -> Option<Arc<Mirror>> {
@@ -12,17 +48,21 @@ impl Engine {
     }
 
     pub(super) fn start_fetch(&mut self, doc: DocId, pages: Vec<PageId>, background: bool) {
-        let Some(mirror) = self.mirror() else {
+        let Some((auth, mirror, key)) = self.account_job() else {
             self.emit(SyncEvent::PayloadFailed(doc));
             return;
         };
+        let origin = self.server.origin();
         let partial = !pages.is_empty();
         self.spawn(Job::Fetch { doc, background }, async move {
-            let result = if background {
-                mirror.fetch_payload_background(doc).await
-            } else {
-                mirror.fetch_payload(doc, &pages).await
+            let work = async {
+                if background {
+                    mirror.fetch_payload_background(doc).await
+                } else {
+                    mirror.fetch_payload(doc, &pages).await
+                }
             };
+            let result = checked_download(&auth, &origin, &key, work).await;
             Done::Fetch {
                 doc,
                 background,
@@ -51,10 +91,64 @@ impl Engine {
         }
     }
 
-    /// A priority download of `doc` ended: the request that came meanwhile runs now.
+    /// Refetches `doc` (cached blobs cost nothing: only what is missing or failed), and its payload too when it was
+    /// requested this session.
+    pub(super) fn start_retry(&mut self, doc: DocId) {
+        let Some((auth, mirror, key)) = self.account_job() else {
+            self.emit(SyncEvent::PayloadFailed(doc));
+            return;
+        };
+        let origin = self.server.origin();
+        let payload = self.requested.contains(&doc);
+        self.spawn(Job::Retry { doc }, async move {
+            let work = async {
+                mirror.refetch(doc).await?;
+                if payload {
+                    mirror.fetch_payload(doc, &[]).await?;
+                }
+                Ok(())
+            };
+            let result = checked_download(&auth, &origin, &key, work).await;
+            Done::Retry { doc, result }
+        });
+    }
+
+    /// Holds a request for `doc` back (another download of it, or a pairing, runs): a retry is kept over a request,
+    /// otherwise the newest request's pages win.
+    pub(super) fn hold(&mut self, doc: DocId, again: Again) {
+        if !matches!(self.fetch_again.get(&doc), Some(Again::Retry))
+            || matches!(again, Again::Retry)
+        {
+            self.fetch_again.insert(doc, again);
+        }
+    }
+
+    /// A priority download of `doc` ended: the request that came meanwhile runs now (unless a pairing runs, which
+    /// holds it until it ends).
     pub(super) fn fetch_follow_up(&mut self, doc: DocId) {
-        if let Some(pages) = self.fetch_again.remove(&doc) {
-            self.start_fetch(doc, pages, false);
+        if self.is_running(|job| job == Job::Pair) {
+            return;
+        }
+        match self.fetch_again.remove(&doc) {
+            Some(Again::Fetch(pages)) => self.start_fetch(doc, pages, false),
+            Some(Again::Retry) => self.start_retry(doc),
+            None => {}
+        }
+    }
+
+    /// Starts every held request whose document no longer downloads, once no pairing runs.
+    pub(super) fn resume_downloads(&mut self) {
+        if self.fetch_again.is_empty() || self.is_running(|job| job == Job::Pair) {
+            return;
+        }
+        let ready: Vec<DocId> = self
+            .fetch_again
+            .keys()
+            .copied()
+            .filter(|doc| !self.downloading(*doc))
+            .collect();
+        for doc in ready {
+            self.fetch_follow_up(doc);
         }
     }
 

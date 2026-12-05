@@ -2350,3 +2350,104 @@ fn a_pairing_an_unpair_overtakes_still_ends_with_an_event() {
     assert!(!rig.handle.status().paired);
     assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
 }
+
+fn pdf_blob(doc: &pl_format::fixtures::FixtureDoc) -> pl_format::ids::Hash {
+    pl_format::ids::Hash::of(
+        &doc.files
+            .iter()
+            .find(|(n, _)| n.ends_with(".pdf"))
+            .unwrap()
+            .1,
+    )
+}
+
+#[test]
+fn a_download_after_the_token_changed_account_never_lands_in_the_shown_library() {
+    // B6 re-review m1: a pending re-pairing left a device token of another account under the account file's library;
+    // the first download checks the token's account (as polls do) and switches instead of downloading with it.
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.cloud.set(|s| {
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.user_status = 503;
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the new device token", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::PairFailed(_) | SyncEvent::Paired(_))
+    });
+    stop(&rig);
+    rig.cloud.set(|s| s.user_status = 200);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the account file's library", || {
+        handle.store().is_some()
+    });
+    handle.fetch_payload(pdf.id, Vec::new());
+    let seen = events_until(&events, Duration::from_secs(10), paired_with(OTHER_ACCOUNT));
+    assert!(
+        seen.contains(&SyncEvent::PayloadFailed(pdf.id)),
+        "the request ends, nothing downloaded ({seen:?})"
+    );
+    assert!(!seen.contains(&SyncEvent::PayloadReady(pdf.id)), "{seen:?}");
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    let paths = Paths::for_tests(rig.dir.path())
+        .account_dir(&AccountKey::derive(&server.origin(), ACCOUNT));
+    assert!(
+        !pl_store::blobs::BlobCache::open(&paths.blobs)
+            .unwrap()
+            .contains(&pdf_blob(pdf)),
+        "nothing was downloaded into the shown library with the other account's token"
+    );
+}
+
+#[test]
+fn a_pairing_stops_running_downloads_and_holds_new_ones_until_it_ends() {
+    // B6 re-review m1: the device token may change under a download, as under a poll.
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    let blob = format!("/sync/v3/files/{}", pdf_blob(pdf).to_hex());
+    rig.cloud
+        .set(|s| s.blob_delay = Duration::from_millis(1500));
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    wait_until(Duration::from_secs(5), "the download in flight", || {
+        rig.hits(&blob) >= 1
+    });
+    rig.cloud.set(|s| {
+        s.blob_delay = Duration::ZERO;
+        s.device_delay = Duration::from_millis(800);
+    });
+    rig.handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadFailed(pdf.id),
+        "the running download stops when the pairing starts"
+    );
+    let before = rig.hits(&blob);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        rig.hits(&blob),
+        before,
+        "a new request waits for the pairing"
+    );
+    let seen = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::PayloadReady(_))
+    });
+    assert!(
+        seen.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "it ran once the pairing ended ({seen:?})"
+    );
+}

@@ -70,6 +70,8 @@ mod download;
 mod open;
 mod unpair;
 
+use download::{Again, Downloaded};
+
 /// Offline and busy retries back off to this (spec §13.1).
 const RETRY_CAP: Duration = Duration::from_secs(300);
 /// "Re-pair needed" retries hourly (spec §13.1).
@@ -169,11 +171,11 @@ enum Done {
         doc: DocId,
         background: bool,
         partial: bool,
-        result: Result<(), SyncError>,
+        result: Result<Downloaded, SyncError>,
     },
     Retry {
         doc: DocId,
-        result: Result<(), SyncError>,
+        result: Result<Downloaded, SyncError>,
     },
     Verify(Result<Checked<VerifyReport>, SyncError>),
     /// Whether the server is an rmfakecloud on the LAN (prefetch rule), resolved after startup.
@@ -285,7 +287,7 @@ pub(crate) struct Engine {
     requested: HashSet<DocId>,
     /// A newer request for a document whose priority download runs: started when that one ends (the newest
     /// request's pages; cached blobs cost nothing), so one document never downloads twice at once (B6 review M4).
-    fetch_again: HashMap<DocId, Vec<PageId>>,
+    fetch_again: HashMap<DocId, Again>,
     /// Documents waiting for a background download, in order, and the same set for lookups.
     background: VecDeque<DocId>,
     queued: HashSet<DocId>,
@@ -561,6 +563,14 @@ impl Engine {
     fn cancelled(&self, job: Option<Job>) {
         match job {
             Some(Job::Verify) => self.emit(SyncEvent::VerifyFailed),
+            // A request or a retry the GUI asked for ends with an event (a stopped prefetch does not).
+            Some(
+                Job::Fetch {
+                    doc,
+                    background: false,
+                }
+                | Job::Retry { doc },
+            ) => self.emit(SyncEvent::PayloadFailed(doc)),
             // Overtaken by an unpair (B6 re-review m6).
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             _ => {}
@@ -712,6 +722,7 @@ impl Engine {
         {
             self.start_poll(trigger);
         }
+        self.resume_downloads();
     }
 
     /// Publishes `fetching` and `downloads` when they changed (the tick calls it at most every 100 ms).
@@ -837,8 +848,9 @@ impl Engine {
             }
             Command::Fetch { doc, pages } => {
                 self.requested.insert(doc);
-                if self.downloading(doc) {
-                    self.fetch_again.insert(doc, pages);
+                // One priority download per document at a time, and none while a pairing may change the token.
+                if self.downloading(doc) || self.is_running(|job| job == Job::Pair) {
+                    self.hold(doc, Again::Fetch(pages));
                     return;
                 }
                 self.preempt_background(doc).await;
@@ -849,20 +861,12 @@ impl Engine {
                     // A download of it runs: its outcome answers the retry.
                     return;
                 }
-                let Some(mirror) = self.mirror() else {
-                    self.emit(SyncEvent::PayloadFailed(doc));
+                if self.is_running(|job| job == Job::Pair) {
+                    self.hold(doc, Again::Retry);
                     return;
-                };
+                }
                 self.preempt_background(doc).await;
-                let payload = self.requested.contains(&doc);
-                self.spawn(Job::Retry { doc }, async move {
-                    // Cached blobs cost nothing: only what is missing or failed is fetched again.
-                    let mut result = mirror.refetch(doc).await;
-                    if result.is_ok() && payload {
-                        result = mirror.fetch_payload(doc, &[]).await;
-                    }
-                    Done::Retry { doc, result }
-                });
+                self.start_retry(doc);
             }
             Command::Verify => {
                 // One at a time: the running one's outcome answers this request too.
@@ -903,12 +907,18 @@ impl Engine {
             return;
         };
         // The pairing can replace the device token, so nothing may be reading under /sync with it meanwhile: the
-        // running poll and verify stop (a stopped poll runs again afterwards, as a follow-up).
+        // running poll, verify and downloads stop (a stopped poll runs again afterwards, as a follow-up; a stopped
+        // request ends with `PayloadFailed`), and new ones wait for the pairing (B6 re-review m1).
         if self.is_running(|job| job == Job::Poll) {
             self.poll_again = Some(Trigger::Strong);
         }
-        self.cancel_jobs(|job| matches!(job, Job::Poll | Job::Verify))
-            .await;
+        self.cancel_jobs(|job| {
+            matches!(
+                job,
+                Job::Poll | Job::Verify | Job::Fetch { .. } | Job::Retry { .. }
+            )
+        })
+        .await;
         let server = self.server.clone();
         self.spawn(Job::Pair, async move {
             Done::Pair(pair_flow(http, server, auth, code).await)
@@ -1000,12 +1010,16 @@ impl Engine {
                 result,
             } => {
                 match result {
-                    Ok(()) => {
+                    Ok(Downloaded::Done) => {
                         self.emit(SyncEvent::PayloadReady(doc));
                         if partial {
                             // The rest of the document, at background priority, before any prefetch.
                             self.queue_background(doc, true);
                         }
+                    }
+                    Ok(Downloaded::OtherAccount(info)) => {
+                        self.emit(SyncEvent::PayloadFailed(doc));
+                        self.switch_to(info).await;
                     }
                     Err(error) => self.download_failed(doc, error),
                 }
@@ -1016,10 +1030,14 @@ impl Engine {
             }
             Done::Retry { doc, result } => {
                 match result {
-                    Ok(()) if self.requested.contains(&doc) => {
+                    Ok(Downloaded::Done) if self.requested.contains(&doc) => {
                         self.emit(SyncEvent::PayloadReady(doc));
                     }
-                    Ok(()) => {}
+                    Ok(Downloaded::Done) => {}
+                    Ok(Downloaded::OtherAccount(info)) => {
+                        self.emit(SyncEvent::PayloadFailed(doc));
+                        self.switch_to(info).await;
+                    }
                     Err(error) => self.download_failed(doc, error),
                 }
                 self.fetch_follow_up(doc);
