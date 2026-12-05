@@ -29,7 +29,7 @@ async fn open_local(paths: AccountPaths) -> Result<(StoreHandle, BlobCache), Sto
 impl Engine {
     pub(super) async fn startup(&mut self) {
         if self.auth.is_none() {
-            self.status.notice = Some(SyncNotice::TlsUntrusted {
+            self.raise(SyncNotice::TlsUntrusted {
                 fingerprint_sha256: String::new(),
             });
             self.halted = true;
@@ -191,14 +191,14 @@ impl Engine {
                     supported,
                     "the account's local data is from a newer Paperline: nothing is synced"
                 );
-                self.status.notice = Some(SyncNotice::LocalDataNewer { found, supported });
+                self.raise(SyncNotice::LocalDataNewer { found, supported });
                 self.halted = true;
                 self.publish();
                 self.open_failed();
             }
             Err(error) => {
                 tracing::error!(%error, "the account's local data could not be opened");
-                self.status.notice = Some(SyncNotice::LocalDataUnavailable);
+                self.raise(SyncNotice::LocalDataUnavailable);
                 self.publish();
                 self.open_failed();
             }
@@ -229,9 +229,7 @@ impl Engine {
             // An unusable CA file: the cached library is still shown (ACC-08); nothing is synced.
             _ => None,
         };
-        if self.status.notice == Some(SyncNotice::LocalDataUnavailable) {
-            self.status.notice = None;
-        }
+        self.lower(|n| *n == SyncNotice::LocalDataUnavailable);
         self.publish();
         self.shared.local.store(Some(Arc::new(Local {
             store,
@@ -264,24 +262,26 @@ impl Engine {
         self.reset_retry();
         if !info.sync15 {
             // S15: the device token is kept (S12), nothing under /sync is ever asked.
-            self.status.notice = Some(SyncNotice::Sync10);
+            self.raise(SyncNotice::Sync10);
             self.halted = true;
             self.publish();
             self.emit(SyncEvent::PairFailed(PairError::Sync10));
             return;
         }
-        if matches!(
-            self.status.notice,
-            Some(
+        self.lower(|n| {
+            matches!(
+                n,
                 SyncNotice::Sync10
                     | SyncNotice::RePairNeeded
                     | SyncNotice::ServerBusy
                     | SyncNotice::TlsUntrusted { .. }
+                    | SyncNotice::UnpairFailed
             )
-        ) {
-            self.status.notice = None;
-        }
-        if !matches!(self.status.notice, Some(SyncNotice::LocalDataNewer { .. })) {
+        });
+        // An unnamed deletion belonged to the account before this pairing; it no longer applies.
+        self.unnamed_wipe = false;
+        self.update_wipe_notice();
+        if !self.has_notice(|n| matches!(n, SyncNotice::LocalDataNewer { .. })) {
             self.halted = false;
         }
         self.announced = true;
@@ -296,7 +296,7 @@ impl Engine {
     /// The token's account is open: reported once per run, then polled.
     pub(super) fn report_adoption(&mut self, info: AccountInfo) {
         if !info.sync15 {
-            self.status.notice = Some(SyncNotice::Sync10);
+            self.raise(SyncNotice::Sync10);
             self.halted = true;
             self.publish();
             self.emit(SyncEvent::Sync10Refused);

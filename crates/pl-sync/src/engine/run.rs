@@ -263,6 +263,10 @@ pub(crate) struct Engine {
     unpairing: Option<bool>,
     /// A pairing asked for while an unpair ran: started once it answered.
     pair_waiting: Option<String>,
+    /// Every notice that applies; `status.notice` shows the one [`precedence`] puts first (B6 re-review m3).
+    notices: Vec<SyncNotice>,
+    /// The last unpair was asked to delete the account's data but nothing named the account (B6 re-review m4).
+    unnamed_wipe: bool,
     notifications: Option<(Notifications, mpsc::Receiver<NotifyEvent>)>,
     timer: PollTimer,
     lan: bool,
@@ -292,6 +296,23 @@ pub(crate) struct Engine {
     background: VecDeque<DocId>,
     queued: HashSet<DocId>,
     next_progress: Option<Instant>,
+}
+
+/// Which notice the one slot shows: what stops syncing first, so the reason nothing syncs stays visible while `halted`
+/// is set; then what the user has to act on; then what only informs. A notice hidden by another shows again once that
+/// one clears (B6 re-review m3).
+fn precedence(notice: &SyncNotice) -> u8 {
+    match notice {
+        SyncNotice::LocalDataNewer { .. } => 0,
+        SyncNotice::TlsUntrusted { .. } => 1,
+        SyncNotice::Sync10 => 2,
+        SyncNotice::RePairNeeded => 3,
+        SyncNotice::UnpairFailed => 4,
+        SyncNotice::CacheNotDeleted => 5,
+        SyncNotice::LocalDataUnavailable => 6,
+        SyncNotice::ServerBusy => 7,
+        SyncNotice::EmptyAccount => 8,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -434,6 +455,8 @@ impl Engine {
             wipe_delay: WIPE_RETRY_FIRST,
             unpairing: None,
             pair_waiting: None,
+            notices: Vec::new(),
+            unnamed_wipe: false,
             notifications: None,
             timer: PollTimer::new(cfg.schedule, Instant::now()),
             lan: false,
@@ -496,6 +519,29 @@ impl Engine {
             }
         }
         self.shutdown().await;
+    }
+
+    /// Raises `notice` (replacing one of its kind); the status then shows whichever applies first. Publishing is the
+    /// caller's.
+    fn raise(&mut self, notice: SyncNotice) {
+        let kind = std::mem::discriminant(&notice);
+        self.notices.retain(|n| std::mem::discriminant(n) != kind);
+        self.notices.push(notice);
+        self.show_notice();
+    }
+
+    /// Clears every notice `which` selects.
+    fn lower(&mut self, which: impl Fn(&SyncNotice) -> bool) {
+        self.notices.retain(|n| !which(n));
+        self.show_notice();
+    }
+
+    fn has_notice(&self, which: impl Fn(&SyncNotice) -> bool) -> bool {
+        self.notices.iter().any(which)
+    }
+
+    fn show_notice(&mut self) {
+        self.status.notice = self.notices.iter().min_by_key(|n| precedence(n)).cloned();
     }
 
     fn publish(&self) {
@@ -812,9 +858,9 @@ impl Engine {
         self.busy_streak = self.busy_streak.saturating_add(1);
         tracing::info!(%error, busy_in_a_row = self.busy_streak, retry_in_ms = millis(delay), "poll failed");
         if self.busy_streak >= BUSY_NOTICE_AFTER
-            && self.status.notice != Some(SyncNotice::ServerBusy)
+            && !self.has_notice(|n| *n == SyncNotice::ServerBusy)
         {
-            self.status.notice = Some(SyncNotice::ServerBusy);
+            self.raise(SyncNotice::ServerBusy);
             self.publish();
         }
     }
@@ -828,13 +874,13 @@ impl Engine {
                 self.halted = false;
                 self.retry_at = None;
                 self.repair_at = None;
-                if matches!(self.status.notice, Some(SyncNotice::TlsUntrusted { .. }))
+                if self.has_notice(|n| matches!(n, SyncNotice::TlsUntrusted { .. }))
                     && self.http.is_some()
                 {
-                    self.status.notice = None;
+                    self.lower(|n| matches!(n, SyncNotice::TlsUntrusted { .. }));
                     self.publish();
                 }
-                if matches!(self.status.notice, Some(SyncNotice::LocalDataNewer { .. })) {
+                if self.has_notice(|n| matches!(n, SyncNotice::LocalDataNewer { .. })) {
                     // Newer local data stays refused until a restart with a newer build.
                     self.halted = true;
                 }
@@ -982,9 +1028,7 @@ impl Engine {
                 // not the open one.
                 tracing::warn!(%error, "paired, but the first user token failed: the account is adopted later");
                 self.status.paired = true;
-                if self.status.notice == Some(SyncNotice::RePairNeeded) {
-                    self.status.notice = None;
-                }
+                self.lower(|n| *n == SyncNotice::RePairNeeded);
                 // The new token is tried with the retry, not after the old one's hour.
                 self.repair_at = None;
                 self.publish();
@@ -1114,22 +1158,24 @@ impl Engine {
         self.status.connected = true;
         self.offline_announced = false;
         self.reset_retry();
-        if matches!(
-            self.status.notice,
-            Some(
-                SyncNotice::ServerBusy | SyncNotice::RePairNeeded | SyncNotice::TlsUntrusted { .. }
+        // A refused unpair was reported; once syncing works on, its notice no longer applies.
+        self.lower(|n| {
+            matches!(
+                n,
+                SyncNotice::ServerBusy
+                    | SyncNotice::RePairNeeded
+                    | SyncNotice::TlsUntrusted { .. }
+                    | SyncNotice::UnpairFailed
             )
-        ) {
-            self.status.notice = None;
-        }
+        });
         match outcome {
-            MirrorOutcome::EmptyAccount => self.status.notice = Some(SyncNotice::EmptyAccount),
-            _ if self.status.notice == Some(SyncNotice::EmptyAccount) => {
+            MirrorOutcome::EmptyAccount => self.raise(SyncNotice::EmptyAccount),
+            _ if self.has_notice(|n| *n == SyncNotice::EmptyAccount) => {
                 let has_docs = self
                     .catalogue()
                     .is_some_and(|snapshot| !snapshot.docs.is_empty());
                 if has_docs {
-                    self.status.notice = None;
+                    self.lower(|n| *n == SyncNotice::EmptyAccount);
                 }
             }
             _ => {}
@@ -1171,7 +1217,7 @@ impl Engine {
             SyncError::Tls { fingerprint_sha256 } => {
                 // Only the user can accept a certificate: no automatic retry until Sync now or a new config.
                 tracing::warn!("poll failed: the server's certificate is not trusted");
-                self.status.notice = Some(SyncNotice::TlsUntrusted { fingerprint_sha256 });
+                self.raise(SyncNotice::TlsUntrusted { fingerprint_sha256 });
                 self.status.connected = false;
                 self.halted = true;
                 self.retry_at = None;
@@ -1186,7 +1232,7 @@ impl Engine {
             SyncError::Unauthorized => {
                 // S12: the device token is kept; "Re-pair needed", retried hourly.
                 tracing::warn!("poll failed: the device token was refused");
-                self.status.notice = Some(SyncNotice::RePairNeeded);
+                self.raise(SyncNotice::RePairNeeded);
                 self.retry_at = None;
                 self.repair_at = Some(Instant::now() + REPAIR_RETRY);
                 self.publish();
@@ -1199,7 +1245,7 @@ impl Engine {
             SyncError::TooManyRequests { .. } => self.server_busy(&error),
             SyncError::Sync10 => {
                 tracing::warn!("poll refused: the account uses sync 1.0");
-                self.status.notice = Some(SyncNotice::Sync10);
+                self.raise(SyncNotice::Sync10);
                 self.halted = true;
                 self.retry_at = None;
                 self.repair_at = None;
@@ -1512,6 +1558,35 @@ mod tests {
         assert_eq!(events.try_recv(), Ok(SyncEvent::Sync10Refused));
         engine.notified(NotifyEvent::RemoteChanged);
         assert!(engine.running.is_empty());
+    }
+
+    #[test]
+    fn notices_show_by_precedence_and_a_hidden_one_comes_back() {
+        // B6 re-review m3: what stops syncing wins, and lowering it shows the next one again.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        engine.raise(SyncNotice::EmptyAccount);
+        engine.raise(SyncNotice::CacheNotDeleted);
+        assert_eq!(engine.status.notice, Some(SyncNotice::CacheNotDeleted));
+        engine.raise(SyncNotice::UnpairFailed);
+        engine.raise(SyncNotice::TlsUntrusted {
+            fingerprint_sha256: "ab".to_owned(),
+        });
+        assert!(matches!(
+            engine.status.notice,
+            Some(SyncNotice::TlsUntrusted { .. })
+        ));
+        engine.raise(SyncNotice::TlsUntrusted {
+            fingerprint_sha256: "cd".to_owned(),
+        });
+        assert_eq!(engine.notices.len(), 4, "one of each kind");
+        engine.lower(|n| matches!(n, SyncNotice::TlsUntrusted { .. }));
+        assert_eq!(engine.status.notice, Some(SyncNotice::UnpairFailed));
+        engine.lower(|n| matches!(n, SyncNotice::UnpairFailed | SyncNotice::CacheNotDeleted));
+        assert_eq!(engine.status.notice, Some(SyncNotice::EmptyAccount));
+        engine.lower(|_| true);
+        assert_eq!(engine.status.notice, None);
     }
 
     #[test]

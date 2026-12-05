@@ -94,7 +94,7 @@ impl Engine {
             Ok(()) => self.finish_unpair(delete_cache).await,
             Err(error) => {
                 tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
-                self.status.notice = Some(SyncNotice::UnpairFailed);
+                self.raise(SyncNotice::UnpairFailed);
                 self.publish();
                 self.emit(SyncEvent::UnpairFailed);
                 // Nothing was stopped; only what waited for the answer goes on (`resume` starts a deferred poll).
@@ -160,11 +160,19 @@ impl Engine {
             tracing::warn!(%error, "unpair: the account file was not removed");
         }
         self.release_account().await;
+        self.unnamed_wipe = delete_cache && wipe.is_none();
+        if self.unnamed_wipe {
+            // No account open or opening and no account file: there is no key to delete by (B6 re-review m4).
+            tracing::error!(
+                "unpair: no account names the data to delete (none open or opening, no account file); nothing was deleted"
+            );
+        }
         self.status = SyncStatusSnapshot {
             server_label: self.status.server_label.clone(),
-            notice: self.wipe_notice(),
             ..SyncStatusSnapshot::default()
         };
+        self.notices.clear();
+        self.update_wipe_notice();
         self.announced = false;
         self.halted = false;
         self.offline_announced = false;
@@ -230,21 +238,29 @@ impl Engine {
                 }
             }
         }
-        let notice = self.wipe_notice();
-        let shown = self.status.notice == Some(SyncNotice::CacheNotDeleted);
-        if notice.is_some() && self.status.notice.is_none() || notice.is_none() && shown {
-            self.status.notice = notice;
+        let before = self.status.notice.clone();
+        self.update_wipe_notice();
+        if self.status.notice != before {
             self.publish();
         }
         self.schedule_wipes();
     }
 
-    /// `CacheNotDeleted` while a requested deletion has failed or has waited longer than [`OPEN_WAIT`].
-    pub(super) fn wipe_notice(&self) -> Option<SyncNotice> {
-        self.wipes
-            .values()
-            .any(|wiping| wiping.failed || wiping.since.elapsed() >= OPEN_WAIT)
-            .then_some(SyncNotice::CacheNotDeleted)
+    /// `CacheNotDeleted` applies while a requested deletion has failed or has waited longer than [`OPEN_WAIT`], or
+    /// when the last unpair could not name the account to delete. Publishing is the caller's.
+    pub(super) fn update_wipe_notice(&mut self) {
+        let stuck = self.unnamed_wipe
+            || self
+                .wipes
+                .values()
+                .any(|wiping| wiping.failed || wiping.since.elapsed() >= OPEN_WAIT);
+        if stuck {
+            if !self.has_notice(|n| *n == SyncNotice::CacheNotDeleted) {
+                self.raise(SyncNotice::CacheNotDeleted);
+            }
+        } else {
+            self.lower(|n| *n == SyncNotice::CacheNotDeleted);
+        }
     }
 
     /// The next attempt (backing off from 50 ms to 5 s), while any deletion is left and none runs.

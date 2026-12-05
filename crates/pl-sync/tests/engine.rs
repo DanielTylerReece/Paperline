@@ -2543,3 +2543,81 @@ fn re_pairing_the_account_whose_deletion_was_held_up_starts_from_an_empty_librar
     );
     assert_eq!(wipe_markers(rig.dir.path()), 0);
 }
+
+#[test]
+fn a_refused_unpair_does_not_hide_why_nothing_syncs() {
+    // B6 re-review m3: notices do not hide each other; what stops syncing wins.
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    keyring.refuse_deletes(true);
+    let mut cfg = config(
+        rig_server(&rig.cloud),
+        rig.dir.path(),
+        keyring.clone(),
+        MANUAL,
+    );
+    cfg.http.extra_ca_pem = Some(b"not a certificate".to_vec());
+    let handle = start(rig.rt.handle(), cfg);
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    let untrusted = Some(SyncNotice::TlsUntrusted {
+        fingerprint_sha256: String::new(),
+    });
+    assert_eq!(handle.status().notice, untrusted);
+    handle.unpair(false);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::UnpairFailed)
+    });
+    assert_eq!(
+        handle.status().notice,
+        untrusted,
+        "the reason nothing syncs stays shown"
+    );
+}
+
+#[test]
+fn unpair_failed_goes_with_the_next_successful_poll() {
+    // B6 re-review m3: `UnpairFailed` is cleared once it no longer applies.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    keyring.refuse_deletes(true);
+    handle.unpair(false);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::UnpairFailed)
+    });
+    assert_eq!(handle.status().notice, Some(SyncNotice::UnpairFailed));
+    handle.sync_now();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(handle.status().notice, None);
+}
+
+#[test]
+fn a_deletion_whose_account_cannot_be_named_is_shown() {
+    // B6 re-review m4: no account open or opening and no account file (here: removed, and the account could not be
+    // adopted at this start): nothing can be deleted, and the user is told.
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    for file in walk(rig.dir.path())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "account"))
+    {
+        std::fs::remove_file(file).unwrap();
+    }
+    rig.cloud.set(|s| s.user_status = 503);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(handle.store().is_none(), "no account could be opened");
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    wait_until(Duration::from_secs(2), "CacheNotDeleted", || {
+        handle.status().notice == Some(SyncNotice::CacheNotDeleted)
+    });
+}

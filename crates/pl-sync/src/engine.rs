@@ -164,7 +164,9 @@ impl std::fmt::Debug for SyncStatusSnapshot {
     }
 }
 
-/// A persistent notice.
+/// A persistent notice. Several can apply at once; `SyncStatusSnapshot::notice` shows one, in this order: what stops
+/// syncing (`LocalDataNewer`, `TlsUntrusted`, `Sync10`), then `RePairNeeded`, `UnpairFailed`, `CacheNotDeleted`,
+/// `LocalDataUnavailable`, `ServerBusy`, `EmptyAccount`. A notice another hides shows again once that one clears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncNotice {
     /// Three 403/429/5xx in a row: "Server busy, retrying".
@@ -182,9 +184,11 @@ pub enum SyncNotice {
     },
     /// "The documents of the unpaired account could not be deleted yet": a deletion the user asked for has not
     /// completed after 10 s (something still holds the catalogue) or failed. It is retried while the engine runs and
-    /// at every start, and the notice goes once it completes.
+    /// at every start, and the notice goes once it completes. Also shown when nothing named the account to delete (no
+    /// account open or opening, no account file), until the next pairing.
     CacheNotDeleted,
-    /// "Unpairing failed: the keyring did not delete the device token": still paired.
+    /// "Unpairing failed: the keyring did not delete the device token": still paired. Shown until the next successful
+    /// poll, pairing or unpair.
     UnpairFailed,
     /// "The library on this computer could not be opened": the account's catalogue failed to open (not a newer
     /// Paperline's, which is `LocalDataNewer`); opening is tried again with the next adoption.
