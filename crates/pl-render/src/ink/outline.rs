@@ -219,14 +219,29 @@ impl Out {
         grow_bbox(&mut self.current().bbox, lo, hi);
     }
 
-    /// Appends one whole fill, cutting its triangles into runs of at most `limit` vertices: a
-    /// triangle goes to the current run while its new vertices fit, else a new run starts, and a
-    /// vertex shared across runs is copied into each. `remap` (lyon id → (run generation, local
-    /// id)) has room for every vertex (the caller charged it). A fill is kept whole or not at all:
-    /// when the budget refuses, what it appended is taken back and false returned.
+    /// True when the fill fits one mesh (`limit` vertices), so no triangle has to be cut.
+    fn fits(&self, sink: &Sink) -> bool {
+        sink.vertices.len() <= self.limit
+    }
+
+    /// Appends one whole fill. A fill that fits one mesh goes into the current run, or into a new
+    /// one when the current run cannot take it (fast path, [`Out::append_whole`]). A larger fill
+    /// has its triangles cut into runs of at most `limit` vertices: a triangle goes to the current
+    /// run while its new vertices fit, else a new run starts, and a vertex shared across runs is
+    /// copied into each; `remap` (lyon id → (run generation, local id)) then has room for every
+    /// vertex (the caller charged it). A fill is kept whole or not at all: when the budget refuses,
+    /// what it appended is taken back and false returned.
     fn append(&mut self, sink: &Sink, remap: &mut Vec<(u32, u16)>) -> bool {
         if sink.vertices.is_empty() {
             return true;
+        }
+        if self.fits(sink) {
+            let limit = self.limit;
+            let used = self.current().vertices.len();
+            if used > 0 && used + sink.vertices.len() > limit {
+                self.open();
+            }
+            return self.append_whole(sink);
         }
         let tail = self.tail.len();
         let current = self.current();
@@ -243,6 +258,45 @@ impl Out {
         run.indices.truncate(mark.1);
         run.bbox = mark.2;
         false
+    }
+
+    /// [`Out::append`] for a fill that fits the current run: lyon's vertices in lyon's order and its
+    /// ids shifted by the run's vertex count. Nothing is appended when the budget refuses.
+    fn append_whole(&mut self, sink: &Sink) -> bool {
+        let limit = self.limit;
+        let run = self.current();
+        let base = run.vertices.len();
+        let n = sink.vertices.len();
+        if !grow(&run.budget, &mut run.vertices, n, limit)
+            || !grow(
+                &run.budget,
+                &mut run.indices,
+                sink.indices.len(),
+                usize::MAX,
+            )
+        {
+            return false;
+        }
+        let mark = run.indices.len();
+        for &id in &sink.indices {
+            // lyon's ids are below `n`, and `base + n <= limit <= 65,535`: never refused.
+            let local = Some(id as usize)
+                .filter(|&id| id < n)
+                .and_then(|id| u16::try_from(base + id).ok());
+            let Some(local) = local else {
+                run.indices.truncate(mark);
+                return false;
+            };
+            run.indices.push(local);
+        }
+        let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+        for v in &sink.vertices {
+            lo = [lo[0].min(v.p0[0]), lo[1].min(v.p0[1])];
+            hi = [hi[0].max(v.p0[0]), hi[1].max(v.p0[1])];
+        }
+        run.vertices.extend_from_slice(&sink.vertices);
+        grow_bbox(&mut run.bbox, lo, hi);
+        true
     }
 
     /// The work of [`Out::append`], without the rollback.
@@ -546,10 +600,11 @@ impl Work {
         Work::hold(&self.budget, &mut self.held_lyon, bytes)
     }
 
-    /// Moves the sink's fill into `out`, charging the id map first. False when the budget refuses.
+    /// Moves the sink's fill into `out`, charging the id map first when the fill has to be cut
+    /// (a fill that fits one mesh needs none). False when the budget refuses.
     fn emit(&mut self, out: &mut Out) -> bool {
         let bytes = self.sink.vertices.len() as u64 * REMAP_BYTES_PER_VERTEX;
-        Work::hold(&self.budget, &mut self.held_remap, bytes)
+        (out.fits(&self.sink) || Work::hold(&self.budget, &mut self.held_remap, bytes))
             && out.append(&self.sink, &mut self.remap)
     }
 
@@ -1191,6 +1246,60 @@ mod tests {
     use crate::ink::{Blend, InkVertex};
     use crate::pens::InkClass;
     use crate::pens::models::{Cap, Seg, StrokeGeom};
+
+    /// A hand-made lyon output of `n` vertices at x = 0..n and the given triangles.
+    fn sink(n: usize, indices: &[u32]) -> Sink {
+        Sink {
+            vertices: (0..n)
+                .map(|x| InkVertex {
+                    p0: [x as f32, 1.0],
+                    p1: [x as f32, 1.0],
+                    r0: 0.0,
+                    r1: 0.0,
+                    rgba: 0,
+                    corner: 0,
+                })
+                .collect(),
+            indices: indices.to_vec(),
+            corner: 0,
+            budget: None,
+            held: 0,
+            cap: MAX_FILL_VERTICES,
+            endpoints: 0,
+            refused: None,
+        }
+    }
+
+    #[test]
+    fn a_fill_that_fits_one_mesh_is_appended_whole_in_lyons_order() {
+        let mut head = Run::new(InkClass::Translucent, Blend::Multiply, &None);
+        let before = sink(2, &[]);
+        head.vertices.extend_from_slice(&before.vertices);
+        head.indices.extend_from_slice(&[0, 1, 0]);
+        let mut out = Out {
+            head,
+            tail: Vec::new(),
+            limit: 8,
+        };
+        let mut remap = Vec::new();
+        // Fits the current mesh (2 + 4 <= 8): lyon's vertices in lyon's order, ids shifted by 2,
+        // and no id map is needed.
+        let fill = sink(4, &[3, 2, 1, 1, 0, 3]);
+        assert!(out.append(&fill, &mut remap));
+        assert!(out.tail.is_empty());
+        assert_eq!(out.head.vertices[2..], fill.vertices[..]);
+        assert_eq!(out.head.indices[3..], [5, 4, 3, 3, 2, 5]);
+        assert_eq!(remap.capacity(), 0);
+        let b = out.head.bbox.unwrap();
+        assert_eq!((b.x, b.y, b.w, b.h), (0.0, 1.0, 3.0, 0.0));
+        // Fits only an empty mesh (6 + 4 > 8): the current one is closed first, nothing is cut.
+        assert!(out.append(&fill, &mut remap));
+        assert_eq!(out.head.vertices.len(), 6);
+        assert_eq!(out.tail.len(), 1);
+        assert_eq!(out.tail[0].vertices[..], fill.vertices[..]);
+        assert_eq!(out.tail[0].indices, [3, 2, 1, 1, 0, 3]);
+        assert_eq!(remap.capacity(), 0);
+    }
 
     /// A translucent chain through `pts` with constant radius `r`.
     fn chain(pts: &[[f32; 2]], r: f32, cap: Cap) -> StrokeGeom {

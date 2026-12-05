@@ -179,20 +179,24 @@ impl PenModel for Pen {
 
     fn emit(&self, line: &LineView<'_>, out: &mut MeshBuilder) {
         let style = style(&self.cfg, self.kind);
+        // Segment lists are charged against the page budget before they are built (at most one
+        // segment per point), so a stroke the page cannot hold is refused first.
+        let points = line.line.points.len();
         if style.class == InkClass::Translucent || style.area {
             // Held by the builder until its run closes: a list of exactly this stroke's size.
-            let mut segs = Vec::new();
+            let Some(mut segs) = out.segments(points) else {
+                return;
+            };
             if fill_segs(&self.cfg, self.kind, line.line, &mut segs) {
-                let g = style.geom(segs);
-                if g.area {
-                    out.push_area(g);
-                } else {
-                    out.push_outline(g);
-                }
+                out.queue(style.geom(segs));
+            } else {
+                out.give_back(segs);
             }
         } else {
             // Capsules become vertices at once: the builder's list is reused stroke after stroke.
-            let mut segs = out.take_scratch();
+            let Some(mut segs) = out.scratch_for(points) else {
+                return;
+            };
             if fill_segs(&self.cfg, self.kind, line.line, &mut segs) {
                 let g = style.geom(segs);
                 out.push_capsules(&g);

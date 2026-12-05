@@ -53,11 +53,11 @@ fn peak_since(base: usize) -> usize {
     PEAK.load(SeqCst).saturating_sub(base)
 }
 
-/// A page with one highlighter stroke of `points` points zigzagging 12 units across, over and
+/// A page with one stroke of pen `tool` and `points` points zigzagging 12 units across, over and
 /// over the same 1,500 units: every point is kept, every point turns sharply (a disc), and the
 /// stroke crosses itself everywhere, all inside the drawable range.
-fn hostile_page(points: usize) -> Vec<u8> {
-    let bytes = fixtures::pen_page(30, 18, 1, 2);
+fn hostile_page(tool: u32, points: usize) -> Vec<u8> {
+    let bytes = fixtures::pen_page(30, tool, 1, 2);
     let file = RmFile::parse(&bytes).unwrap();
     let mut out = bytes[..43].to_vec();
     for b in file.blocks() {
@@ -91,16 +91,16 @@ fn hostile_page(points: usize) -> Vec<u8> {
     out
 }
 
-/// What one point costs before tessellation can refuse it: the pen model's segment list (C5),
-/// 28 bytes per point, made before the builder decides whether the budget holds it.
-const SEGMENT_BYTES: usize = 28;
+/// The highlighter (translucent outline) and the ballpoint (capsules).
+const HIGHLIGHTER: u32 = 18;
+const BALLPOINT: u32 = 15;
 /// Allowance for what is neither budgeted nor proportional to the stroke: the builder and rayon
 /// bookkeeping and logging. Small on purpose: without lyon's reservation the peaks below rise
 /// about 1.9 MB past the budget, and this must not hide that.
 const SLACK: usize = 512 << 10;
 
-fn measure(points: usize) -> (usize, pl_render::ink::PageInk) {
-    let bytes = hostile_page(points);
+fn measure(tool: u32, points: usize) -> (usize, pl_render::ink::PageInk) {
+    let bytes = hostile_page(tool, points);
     let file = RmFile::parse(&bytes).unwrap();
     let scene = file.scene().unwrap();
     let pens = PenRegistry::builtin();
@@ -122,10 +122,10 @@ fn a_hostile_translucent_stroke_never_allocates_past_the_page_budget() {
     drop(big);
 
     let budget = PAGE_INK_BUDGET as usize;
-    // A million points: the queued segment list alone passes the budget, so the stroke is
-    // refused before anything else is allocated for it.
-    let (peak, ink) = measure(1_000_000);
-    let bound = budget + 1_000_000 * SEGMENT_BYTES + SLACK;
+    // A million points: the segment list alone (28 B a point) passes the budget, so the stroke
+    // is refused before the pen model builds anything for it (fix round 2).
+    let (peak, ink) = measure(HIGHLIGHTER, 1_000_000);
+    let bound = budget + SLACK;
     println!(
         "1,000,000 points: peak {peak} B (bound {bound} B), meshes {}",
         ink.meshes.len()
@@ -137,7 +137,7 @@ fn a_hostile_translucent_stroke_never_allocates_past_the_page_budget() {
     // either refused before lyon (no room for a call) or split into pieces of at most 16,384
     // endpoints until the budget is spent. Either way the peak stays within the budget.
     for points in [100_000, 200_000] {
-        let (peak, ink) = measure(points);
+        let (peak, ink) = measure(HIGHLIGHTER, points);
         let bound = budget + SLACK;
         println!(
             "{points} points: peak {peak} B (bound {bound} B), meshes {}",
@@ -219,4 +219,27 @@ fn lyon_memory_is_reserved_before_a_call_on_a_nearly_full_page() {
         .map(|m| m.vertices.len() / 4)
         .sum();
     assert_eq!(quads, 1590 * 99, "every capsule stroke is drawn");
+}
+
+#[test]
+fn a_hostile_capsule_stroke_never_allocates_past_the_page_budget() {
+    let bound = PAGE_INK_BUDGET as usize + SLACK;
+    // A million points: the segment list the pen model lends capsule strokes would pass the
+    // budget on its own, so the stroke is refused before it is built.
+    let (peak, ink) = measure(BALLPOINT, 1_000_000);
+    println!(
+        "capsules, 1,000,000 points: peak {peak} B (bound {bound} B), meshes {}",
+        ink.meshes.len()
+    );
+    assert!(peak <= bound, "{peak} > {bound}");
+    assert!(ink.over_budget && ink.meshes.is_empty());
+    // 400,000 points: the segment list (11.2 MB) is charged, then quads are drawn until the budget
+    // is spent; the list and the meshes together stay within it.
+    let (peak, ink) = measure(BALLPOINT, 400_000);
+    println!(
+        "capsules, 400,000 points: peak {peak} B (bound {bound} B), meshes {}",
+        ink.meshes.len()
+    );
+    assert!(peak <= bound, "{peak} > {bound}");
+    assert!(ink.over_budget && !ink.meshes.is_empty());
 }

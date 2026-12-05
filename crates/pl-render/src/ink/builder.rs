@@ -221,7 +221,8 @@ pub struct MeshBuilder {
     epoch: u64,
     open: Option<Run>,
     done: Vec<InkMesh>,
-    /// Segment list lent to pen models for capsule strokes, kept between strokes.
+    /// Segment list lent to pen models for capsule strokes, kept between strokes; its capacity
+    /// counts against the budget (taken in [`MeshBuilder::scratch_for`], given back by `finish`).
     scratch: Vec<Seg>,
     /// Memory this builder's meshes may hold (shared by a page's builders); `None` = unbounded.
     budget: Budget,
@@ -289,6 +290,7 @@ impl MeshBuilder {
         if let Some(run) = self.open.take() {
             self.close_run(run);
         }
+        release(&self.budget, std::mem::take(&mut self.scratch));
         self.done
     }
 
@@ -341,25 +343,57 @@ impl MeshBuilder {
 
     /// Queues a translucent stroke; its outline is tessellated when its run closes. Its segment
     /// list counts against the budget while it waits; one the budget cannot hold is dropped.
+    #[cfg(test)]
     pub(crate) fn push_outline(&mut self, g: StrokeGeom) {
-        self.strokes += 1;
-        if !charge(&self.budget, queued_bytes(&g)) {
-            return;
+        if charge(&self.budget, queued_bytes(&g)) {
+            self.queue(g);
+        } else {
+            self.strokes += 1;
         }
+    }
+
+    /// Queues an erase-area polygon; it is filled when its run closes (budgeted like an outline).
+    #[cfg(test)]
+    pub(crate) fn push_area(&mut self, g: StrokeGeom) {
+        self.push_outline(g);
+    }
+
+    /// Queues a translucent stroke or an erase area (the run is told apart by `g` itself) whose
+    /// segment list came from [`MeshBuilder::segments`], so it is already charged; `outline::fill`
+    /// gives the charge back when it has drawn (or left out) the stroke.
+    pub(crate) fn queue(&mut self, g: StrokeGeom) {
+        self.strokes += 1;
         let mut run = self.run_for(&g, true);
         run.pending.push(g);
         self.open = Some(run);
     }
 
-    /// Queues an erase-area polygon; it is filled when its run closes (budgeted like an outline).
-    pub(crate) fn push_area(&mut self, g: StrokeGeom) {
-        self.strokes += 1;
-        if !charge(&self.budget, queued_bytes(&g)) {
-            return;
+    /// An empty segment list with room for `points` segments, charged against the budget BEFORE it
+    /// is allocated, so a stroke the page cannot hold is refused before any of it is built.
+    /// `None` when the budget (or the allocator) refuses: the stroke counts as handed over, and the
+    /// budget records that it was left out.
+    pub(crate) fn segments(&mut self, points: usize) -> Option<Vec<Seg>> {
+        let bytes = (points as u64).saturating_mul(std::mem::size_of::<Seg>() as u64);
+        if !charge(&self.budget, bytes) {
+            self.strokes += 1;
+            return None;
         }
-        let mut run = self.run_for(&g, true);
-        run.pending.push(g);
-        self.open = Some(run);
+        let mut segs = Vec::new();
+        if segs.try_reserve_exact(points).is_err() {
+            refund(&self.budget, bytes);
+            if let Some(b) = &self.budget {
+                b.mark_truncated();
+            }
+            tracing::warn!(points, "no memory for a stroke's segments; it is not drawn");
+            self.strokes += 1;
+            return None;
+        }
+        Some(segs)
+    }
+
+    /// Gives back a list from [`MeshBuilder::segments`] that was not queued (its charge with it).
+    pub(crate) fn give_back(&mut self, segs: Vec<Seg>) {
+        release(&self.budget, segs);
     }
 
     /// The open run if `g` may join it (same class and blend, and queued strokes only with queued
@@ -428,12 +462,20 @@ impl MeshBuilder {
         });
     }
 
-    /// Lends the reusable segment list to a pen model; [`MeshBuilder::restore_scratch`] returns it.
-    pub(crate) fn take_scratch(&mut self) -> Vec<Seg> {
-        std::mem::take(&mut self.scratch)
+    /// Lends the reusable segment list to a pen model, with room for `points` segments;
+    /// [`MeshBuilder::restore_scratch`] returns it. A list too small is given back and a new one
+    /// charged before it is allocated (see [`MeshBuilder::segments`]); `None` when that is refused.
+    pub(crate) fn scratch_for(&mut self, points: usize) -> Option<Vec<Seg>> {
+        let scratch = std::mem::take(&mut self.scratch);
+        if scratch.capacity() >= points {
+            return Some(scratch);
+        }
+        release(&self.budget, scratch);
+        self.segments(points)
     }
 
-    /// Takes the segment list back, keeping its allocation for the next capsule stroke.
+    /// Takes the segment list back, keeping its allocation (and its charge) for the next capsule
+    /// stroke.
     pub(crate) fn restore_scratch(&mut self, mut segs: Vec<Seg>) {
         segs.clear();
         self.scratch = segs;
@@ -1172,5 +1214,56 @@ mod tests {
             b.push_outline(translucent());
         }
         assert_eq!(b.open.as_ref().map(|r| r.pending.len()), Some(100));
+    }
+
+    #[test]
+    fn segment_lists_are_charged_before_they_are_built_and_refused_past_the_budget() {
+        let budget = InkBudget::new(10_000);
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        // 1,000 segments need 28 kB: refused before allocating, and recorded.
+        assert!(b.segments(1000).is_none());
+        assert!(budget.truncated());
+        assert_eq!(left(&budget), 10_000);
+        assert_eq!(
+            b.strokes(),
+            1,
+            "a refused stroke still counts as handed over"
+        );
+        // 100 segments: charged exactly (2,800 B), and given back whole.
+        let segs = b.segments(100).unwrap();
+        assert_eq!((segs.len(), segs.capacity()), (0, 100));
+        assert_eq!(left(&budget), 10_000 - 2_800);
+        b.give_back(segs);
+        assert_eq!(left(&budget), 10_000);
+    }
+
+    #[test]
+    fn the_capsule_scratch_list_counts_against_the_budget_until_finish() {
+        let budget = InkBudget::new(100_000);
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        let segs = b.scratch_for(1000).unwrap();
+        assert!(segs.capacity() >= 1000);
+        assert_eq!(left(&budget), 100_000 - 28_000);
+        b.restore_scratch(segs);
+        // A shorter stroke reuses the list: nothing more is charged.
+        let segs = b.scratch_for(500).unwrap();
+        assert_eq!(left(&budget), 100_000 - 28_000);
+        b.restore_scratch(segs);
+        // A longer one gives the old list back and charges the new one.
+        let segs = b.scratch_for(2000).unwrap();
+        assert_eq!(left(&budget), 100_000 - 56_000);
+        b.restore_scratch(segs);
+        // Past the budget: refused, the old list given back.
+        assert!(b.scratch_for(5000).is_none());
+        assert_eq!(left(&budget), 100_000);
+        assert!(b.finish().is_empty());
+        assert_eq!(left(&budget), 100_000);
+        // finish gives back a list that was kept.
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        let segs = b.scratch_for(1000).unwrap();
+        b.restore_scratch(segs);
+        assert_eq!(left(&budget), 100_000 - 28_000);
+        b.finish();
+        assert_eq!(left(&budget), 100_000);
     }
 }
