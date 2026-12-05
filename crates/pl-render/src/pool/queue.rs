@@ -23,11 +23,9 @@ use crate::geom::DocKey;
 use crate::pool::Priority;
 
 /// Most jobs one lane holds.
-#[allow(dead_code)] // used by Task C2b, which removes this line
 pub(crate) const LANE_CAP: usize = 1024;
 
 /// What a job does.
-#[allow(dead_code)] // used by Task C2b, which removes this line
 pub(crate) enum JobKind {
     /// Render these tiles of the page at `level`.
     Tiles { level: i8, tiles: Vec<(u16, u16)> },
@@ -43,7 +41,6 @@ pub(crate) enum JobKind {
 
 impl JobKind {
     /// Jobs replace each other only within one tag.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn tag(&self) -> u8 {
         match self {
             JobKind::Tiles { .. } => 0,
@@ -56,7 +53,6 @@ impl JobKind {
 }
 
 /// One unit of worker work.
-#[allow(dead_code)] // used by Task C2b, which removes this line
 pub(crate) struct Job {
     pub(crate) doc: DocKey,
     pub(crate) page: u32,
@@ -68,7 +64,6 @@ pub(crate) struct Job {
 
 /// Three latest-wins FIFO lanes, served Visible, then Prefetch, then Thumbnail.
 #[derive(Default)]
-#[allow(dead_code)] // used by Task C2b, which removes this line
 pub(crate) struct JobQueue {
     lanes: [VecDeque<Job>; 3],
 }
@@ -85,7 +80,6 @@ impl JobQueue {
     /// A job with the same `doc`, `page` and [`JobKind::tag`] already waiting in the lane is
     /// overwritten in place: the newer payload wins and keeps the older one's queue position, so a
     /// page asked for repeatedly is not starved.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn push(&mut self, job: Job) -> bool {
         let Some(lane) = self.lanes.get_mut(job.priority as usize) else {
             return false;
@@ -110,7 +104,6 @@ impl JobQueue {
     }
 
     /// The next job; skips the Prefetch lane when `prefetch_paused`.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn pop(&mut self, prefetch_paused: bool) -> Option<Job> {
         let skip = prefetch_paused.then_some(Priority::Prefetch as usize);
         self.lanes
@@ -121,19 +114,16 @@ impl JobQueue {
     }
 
     /// Removes jobs of `doc` whose epoch is below `current`; returns how many.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn drop_stale(&mut self, doc: DocKey, current: u64) -> usize {
         self.retain(|j| !(j.doc == doc && j.epoch.is_some_and(|e| e < current)))
     }
 
     /// Removes every job of `doc`.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn drop_doc(&mut self, doc: DocKey) -> usize {
         self.retain(|j| j.doc != doc)
     }
 
     /// Empties one lane.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn drop_lane(&mut self, priority: Priority) -> usize {
         self.lanes.get_mut(priority as usize).map_or(0, |lane| {
             let n = lane.len();
@@ -149,7 +139,6 @@ impl JobQueue {
     }
 
     /// Keeps the jobs `keep` accepts in every lane, in order; returns how many were removed.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     fn retain(&mut self, mut keep: impl FnMut(&Job) -> bool) -> usize {
         self.lanes
             .iter_mut()
@@ -164,20 +153,17 @@ impl JobQueue {
 
 /// The current view epoch per document, shared by the pool front and every worker.
 #[derive(Default)]
-#[allow(dead_code)] // used by Task C2b, which removes this line
 pub(crate) struct Epochs {
     map: Mutex<HashMap<DocKey, u64>>,
 }
 
 impl Epochs {
     /// The map, recovered if a panicking job poisoned the lock (spec §8.2 per-job isolation).
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     fn map(&self) -> MutexGuard<'_, HashMap<DocKey, u64>> {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Raises the epoch of `doc` to `epoch` if it is higher; returns whether it moved.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn raise(&self, doc: DocKey, epoch: u64) -> bool {
         let mut map = self.map();
         let cur = map.entry(doc).or_insert(0);
@@ -189,19 +175,16 @@ impl Epochs {
     }
 
     /// The current epoch of `doc`; 0 for a document never raised (or removed).
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn current(&self, doc: DocKey) -> u64 {
         self.map().get(&doc).copied().unwrap_or(0)
     }
 
     /// Whether a job made under `epoch` is out of date; `None` never is.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn is_stale(&self, doc: DocKey, epoch: Option<u64>) -> bool {
         epoch.is_some_and(|e| e < self.current(doc))
     }
 
     /// Forgets `doc` (closed).
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn remove(&self, doc: DocKey) {
         self.map().remove(&doc);
     }

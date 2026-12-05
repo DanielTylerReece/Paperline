@@ -34,7 +34,6 @@ struct FreeList {
 
 impl BufferPool {
     /// A pool that keeps at most `max_free` returned allocations (the kept limit starts there).
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn new(max_free: usize) -> Arc<BufferPool> {
         Arc::new(BufferPool {
             free: Mutex::new(FreeList {
@@ -52,7 +51,6 @@ impl BufferPool {
 
     /// A zero-filled `Vec` of exactly `len` bytes, reusing the smallest free allocation of at least
     /// that capacity (best fit, so a small edge tile does not take a full tile's buffer).
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn take(&self, len: usize) -> Vec<u8> {
         if len == 0 {
             // Needs no allocation, so it must not spend a kept one.
@@ -113,7 +111,6 @@ impl BufferPool {
     /// `give`, so 0 frees every kept buffer now and every buffer returned until it is raised:
     /// for when every window is hidden or the system reports memory pressure (spec §13.1).
     /// Raising it (back to `max_free` when a window shows) restores normal reuse.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn set_kept_limit(&self, limit: usize) -> usize {
         let freed = {
             let mut free = self.free();
