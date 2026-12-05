@@ -185,8 +185,9 @@ jobs:
     env:
       ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-      # No CXXFLAGS here: PAPERLINE_SANITIZE hands the sanitizer flags to the bridge C++ that cargo
-      # compiles through CXXFLAGS_<target triple> (corrosion_set_env_vars in CMakeLists.txt).
+      # No CFLAGS or CXXFLAGS here: PAPERLINE_SANITIZE hands the sanitizer flags to what cargo compiles with
+      # the cc crate, the bridge C++ through CXXFLAGS_<target triple> and the C of the -sys crates (MuPDF)
+      # through CFLAGS_<target triple> (corrosion_set_env_vars in CMakeLists.txt).
     steps:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

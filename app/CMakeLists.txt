@@ -19,6 +19,9 @@ target_link_libraries(paperline_ui PUBLIC Qt::Quick pl_bridge paperline_style)
 # Paperline_StylePlugin).
 function(paperline_link_ui target)
   target_link_libraries(${target} PRIVATE paperline_ui paperline_uiplugin paperline_styleplugin paperline_bridge_qml)
+  # The root CMakeLists.txt checks the dynamic symbol table of every executable registered here (exports_<target>),
+  # because each one links the bridge archive and pl_bridge's --exclude-libs option must hold for it.
+  set_property(GLOBAL APPEND PROPERTY PAPERLINE_BRIDGE_EXECUTABLES ${target})
 endfunction()
 
 qt_add_executable(paperline src/main.cpp)
