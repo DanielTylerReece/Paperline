@@ -59,7 +59,6 @@ pub(crate) enum Cap {
 pub(crate) struct StrokeGeom {
     pub(crate) class: InkClass,
     pub(crate) blend: Blend,
-    #[allow(dead_code)] // used by Task C6, which removes this line
     pub(crate) cap: Cap,
     /// 0..=1 grain strength, sampled in page space by the shader and by the CPU path.
     pub(crate) grain: f32,
@@ -165,6 +164,12 @@ impl Pens {
         let kind = *self.by_tool.get(&tool)?;
         self.pens.iter().find(|p| p.kind == kind)
     }
+
+    /// A GlyphRange highlight's colour: colour code `code` (or `argb`) with the highlighter's opacity,
+    /// rounded like the highlighter's own strokes (Task C6).
+    pub(crate) fn highlight_rgba(&self, code: u32, argb: Option<u32>) -> u32 {
+        with_opacity(palette::rgba(code, argb), self.cfg.highlighter.opacity)
+    }
 }
 
 impl PenModel for Pen {
@@ -174,20 +179,24 @@ impl PenModel for Pen {
 
     fn emit(&self, line: &LineView<'_>, out: &mut MeshBuilder) {
         let style = style(&self.cfg, self.kind);
+        // Segment lists are charged against the page budget before they are built (at most one
+        // segment per point), so a stroke the page cannot hold is refused first.
+        let points = line.line.points.len();
         if style.class == InkClass::Translucent || style.area {
             // Held by the builder until its run closes: a list of exactly this stroke's size.
-            let mut segs = Vec::new();
+            let Some(mut segs) = out.segments(points) else {
+                return;
+            };
             if fill_segs(&self.cfg, self.kind, line.line, &mut segs) {
-                let g = style.geom(segs);
-                if g.area {
-                    out.push_area(g);
-                } else {
-                    out.push_outline(g);
-                }
+                out.queue(style.geom(segs));
+            } else {
+                out.give_back(segs);
             }
         } else {
             // Capsules become vertices at once: the builder's list is reused stroke after stroke.
-            let mut segs = out.take_scratch();
+            let Some(mut segs) = out.scratch_for(points) else {
+                return;
+            };
             if fill_segs(&self.cfg, self.kind, line.line, &mut segs) {
                 let g = style.geom(segs);
                 out.push_capsules(&g);
