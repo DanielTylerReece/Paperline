@@ -18,6 +18,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use mupdf::pdf::{PdfDocument, PdfObject};
 use mupdf::{Colorspace, Cookie, Device, DisplayList, Document, IRect, Matrix, Pixmap, Rect};
@@ -51,7 +52,7 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
             Ok(())
         }
         JobKind::Text => {
-            let entry = page_entry(open, job.page)?;
+            let entry = page_entry(open, job.page, shared)?;
             let text = jobs_text::text(&entry.list, entry.bounds)?;
             shared.send(RenderEvent::Text {
                 doc: job.doc,
@@ -62,7 +63,7 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
             Ok(())
         }
         JobKind::Search(needle) => {
-            let entry = page_entry(open, job.page)?;
+            let entry = page_entry(open, job.page, shared)?;
             let quads = jobs_text::search(&entry.list, entry.bounds, needle)?;
             shared.send(RenderEvent::SearchHits {
                 doc: job.doc,
@@ -86,6 +87,11 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
     }
 }
 
+/// The largest page side Info reports, in points (about 3.5 km). Real pages are far smaller (PDF
+/// itself recommends at most 14,400 units a side); a hostile box or `/UserUnit` can state up to
+/// about 1.7e38 points, which would break any layout that sums or divides page sizes.
+const MAX_PAGE_PT: f32 = 1.0e7;
+
 /// MuPDF's page number for `page`.
 fn page_index(page: u32) -> Result<i32, RenderError> {
     i32::try_from(page).map_err(|_| RenderError::MuPdf("page index".into()))
@@ -93,13 +99,18 @@ fn page_index(page: u32) -> Result<i32, RenderError> {
 
 /// The page's display list (annotations included, as every viewer shows them) and bounds, from
 /// the document's LRU or freshly recorded into it.
-fn page_entry(open: &mut OpenDoc, page: u32) -> Result<Rc<PageEntry>, RenderError> {
+fn page_entry(
+    open: &mut OpenDoc,
+    page: u32,
+    shared: &Shared,
+) -> Result<Rc<PageEntry>, RenderError> {
     if let Some(entry) = open.lists.get(&page) {
         return Ok(Rc::clone(entry));
     }
     let p = open.doc.load_page(page_index(page)?)?;
     let bounds = p.bounds()?;
     let list = p.to_display_list(true)?;
+    shared.lists_recorded.fetch_add(1, Ordering::Relaxed);
     let entry = Rc::new(PageEntry { list, bounds });
     open.lists.insert(page, Rc::clone(&entry));
     Ok(entry)
@@ -109,6 +120,25 @@ fn page_entry(open: &mut OpenDoc, page: u32) -> Result<Rc<PageEntry>, RenderErro
 /// saturates, so an absurd page cannot overflow (and every tile past `i32::MAX` is skipped).
 fn raster_px(extent: f32, scale: f32) -> i32 {
     (extent * scale).ceil() as i32
+}
+
+/// The page raster `(width, height)` in pixels at `scale` pixels per point, or why the page
+/// cannot be rasterised: bounds (or the translation that moves them to the origin) that are not
+/// finite, or an empty raster (MuPDF lays a page with `/UserUnit 0` out as 0 × 0). Either is a
+/// job error, so the request is answered with a `PageError` instead of no event at all.
+fn raster(bounds: Rect, scale: f32) -> Result<(i32, i32), RenderError> {
+    let (w, h) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+    let finite = [w, h, bounds.x0 * scale, bounds.y0 * scale]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite {
+        return Err(RenderError::MuPdf("the page bounds are not finite".into()));
+    }
+    let (w_px, h_px) = (raster_px(w, scale), raster_px(h, scale));
+    if w_px <= 0 || h_px <= 0 {
+        return Err(RenderError::MuPdf("the page has no area".into()));
+    }
+    Ok((w_px, h_px))
 }
 
 /// Renders the requested tiles of one page at `level`, re-checking the job's epoch before each.
@@ -123,10 +153,10 @@ fn tiles_job(
         // A request that only replaced an older one in the queue (latest wins).
         return Ok(());
     }
-    let entry = page_entry(open, job.page)?;
+    let entry = page_entry(open, job.page, shared)?;
     let b = entry.bounds;
     let s = level_scale(level) * UNITS_PER_PT;
-    let (w_px, h_px) = (raster_px(b.x1 - b.x0, s), raster_px(b.y1 - b.y0, s));
+    let (w_px, h_px) = raster(b, s)?;
     let ctm = Matrix::new(s, 0.0, 0.0, s, -b.x0 * s, -b.y0 * s);
     let edge = TILE_PX as i32;
     for &(tx, ty) in tiles {
@@ -210,7 +240,9 @@ fn copy_out(pix: &Pixmap, shared: &Shared) -> Result<PooledBuffer, RenderError> 
 /// stays cheap on documents of thousands of pages. Each box is what MuPDF lays the page out
 /// with (`pdf_page_obj_transform_box` at the pinned MuPDF), so it matches the tiles: the crop box
 /// clipped to the media box, MuPDF's fallbacks for missing or degenerate boxes, `/UserUnit`, and
-/// `/Rotate` snapped to the nearest multiple of 90 as MuPDF does.
+/// `/Rotate` snapped to the nearest multiple of 90 as MuPDF does. Every size is finite and
+/// between 1 point and [`MAX_PAGE_PT`]; a `/UserUnit` that is 0 or not a number counts as 1 (MuPDF
+/// cannot render such a page: its tile requests are answered with a `PageError`).
 fn page_info(doc: &Document) -> Result<PdfInfo, RenderError> {
     // The same document (a reference, not a reopen), seen as a PDF: the build opens only PDFs.
     let pdf = PdfDocument::try_from(doc.clone())?;
@@ -242,19 +274,37 @@ fn page_box(page: &PdfObject) -> Result<PdfPageBox, RenderError> {
     } else {
         used
     };
+    // MuPDF scales by `/UserUnit` as it is; a negative one lays out at its size, so does Info.
+    // One that is 0 (MuPDF: a 0 × 0 page, whose tiles answer with a page error) or not a number
+    // counts as 1.
     let unit = match page.get_dict("UserUnit")? {
-        Some(u) if u.is_number()? => u.as_float()?,
+        Some(u) if u.is_number()? => u.as_float()?.abs(),
         _ => 1.0,
+    };
+    let unit = if unit.is_finite() && unit > 0.0 {
+        unit
+    } else {
+        1.0
     };
     let rotate = match page.get_dict_inheritable("Rotate")? {
         Some(r) => snap_rotation(r.as_int()?),
         None => 0,
     };
     Ok(PdfPageBox {
-        crop_w_pt: (used.x1 - used.x0) * unit.abs(),
-        crop_h_pt: (used.y1 - used.y0) * unit.abs(),
+        crop_w_pt: page_size((used.x1 - used.x0) * unit),
+        crop_h_pt: page_size((used.y1 - used.y0) * unit),
         rotate,
     })
+}
+
+/// A page side as Info reports it: at least 1 point (MuPDF's own smallest box, before
+/// `/UserUnit`) and at most [`MAX_PAGE_PT`], so every size is finite and positive.
+fn page_size(points: f32) -> f32 {
+    if points.is_nan() {
+        1.0
+    } else {
+        points.clamp(1.0, MAX_PAGE_PT)
+    }
 }
 
 /// `pdf_to_rect`: a non-array is the empty rectangle, a missing or non-number element reads 0,
@@ -386,9 +436,10 @@ mod tests {
         ("[0 0 300 400]", "", "2147483647", "", 90, (300.0, 400.0)),
         ("[0 0 300 400]", "", "", "2", 0, (600.0, 800.0)),
         ("[0 0 300 400]", "", "90.6", "0.5", 90, (150.0, 200.0)), // a real /Rotate rounds
-        // MuPDF's "infinite" media box: the crop box is used as it is, not clipped to it.
-        ("[-2147483648 -2147483648 2147483520 2147483520]", "[-3000000000 0 100 200]", "", "", 0,
-            (3_000_000_100.0, 200.0)),
+        // MuPDF's "infinite" media box: the crop box is used as it is, even outside it (5e8 pt
+        // wide, capped); clipped, it would be empty and fall back to letter size.
+        ("[-2147483648 -2147483648 2147483520 2147483520]", "[-3000000000 0 -2500000000 200]", "",
+            "", 0, (MAX_PAGE_PT, 200.0)),
     ];
 
     fn edge_case_pdf() -> Vec<u8> {
@@ -459,6 +510,8 @@ mod tests {
             } else {
                 (b.x1 - b.x0, b.y1 - b.y0)
             };
+            // Info is MuPDF's layout, held between 1 point and MAX_PAGE_PT.
+            let (w, h) = (w.clamp(1.0, MAX_PAGE_PT), h.clamp(1.0, MAX_PAGE_PT));
             let close = |a: f32, b: f32| (a - b).abs() <= 1e-3 + b.abs() * 1e-6;
             assert!(
                 close(got.crop_w_pt, w) && close(got.crop_h_pt, h),
@@ -468,5 +521,172 @@ mod tests {
             );
             assert_eq!((got.crop_w_pt, got.crop_h_pt), want_size, "page {i}: size");
         }
+    }
+
+    /// The largest integer MuPDF reads (its integers are 64-bit; a real with ten or more digits
+    /// before the point wraps through a 32-bit int instead, so this is the largest value a PDF
+    /// can give a box or `/UserUnit`).
+    const I64_MAX: &str = "9223372036854775807";
+
+    /// Hostile page dictionaries: `(MediaBox, UserUnit)` as PDF source ("" = absent).
+    fn degenerate_pdf() -> Vec<u8> {
+        let huge = format!("[-{I64_MAX} 0 {I64_MAX} 400]");
+        let pages = [
+            ("[0 0 300 400]".to_owned(), "0"),
+            (huge.clone(), ""),
+            (huge.clone(), "0"),
+            ("[0 0 300 400]".to_owned(), I64_MAX),
+            ("[0 0 300 400]".to_owned(), "-2"),
+            (
+                "[0 0 300 400]".to_owned(),
+                "0.000000000000000000000000000001",
+            ), // 1e-30
+            ("[0 0 300 400]".to_owned(), "/NotANumber"),
+            ("[0 0 300 400]".to_owned(), ""), // an ordinary page
+            (huge, I64_MAX), // the largest size a PDF can state: about 1.7e38, still finite
+        ];
+        let mut doc = PdfDocument::new();
+        for (media, unit) in &pages {
+            let page = doc.new_page((612.0, 792.0)).unwrap();
+            let mut dict = page.object();
+            dict.dict_put("MediaBox", doc.new_object_from_str(media).unwrap())
+                .unwrap();
+            if !unit.is_empty() {
+                dict.dict_put("UserUnit", doc.new_object_from_str(unit).unwrap())
+                    .unwrap();
+            }
+        }
+        let mut out = Vec::new();
+        doc.write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn info_sizes_stay_finite_positive_and_bounded_for_hostile_boxes() {
+        let doc = Document::from_copied_bytes(&degenerate_pdf(), "application/pdf").unwrap();
+        let info = page_info(&doc).unwrap();
+        let sizes: Vec<(f32, f32)> = info
+            .pages
+            .iter()
+            .map(|p| (p.crop_w_pt, p.crop_h_pt))
+            .collect();
+        let m = MAX_PAGE_PT;
+        assert_eq!(
+            sizes,
+            [
+                (300.0, 400.0), // /UserUnit 0 counts as 1
+                (m, 400.0),     // a width of about 1.8e19 points is capped
+                (m, 400.0),     // and with /UserUnit 0 is neither 0 nor NaN
+                (m, m),         // 300 × 9.2e18 is capped
+                (600.0, 800.0), // a negative /UserUnit scales by its size, as MuPDF does
+                (1.0, 1.0),     // a side under a point is one point
+                (300.0, 400.0), // a /UserUnit that is not a number counts as 1
+                (300.0, 400.0),
+                (m, m),
+            ]
+        );
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            assert!(
+                w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0,
+                "page {i}: {w}x{h}"
+            );
+        }
+        let b = doc.load_page(4).unwrap().bounds().unwrap();
+        assert_eq!(
+            (b.x1 - b.x0, b.y1 - b.y0),
+            (600.0, 800.0),
+            "MuPDF lays page 4 out the same"
+        );
+        let b = doc.load_page(8).unwrap().bounds().unwrap();
+        assert!(
+            (b.x1 - b.x0).is_finite(),
+            "MuPDF's own bounds stay finite for the largest page"
+        );
+    }
+
+    #[test]
+    fn a_page_raster_needs_finite_bounds_and_an_area() {
+        let s = UNITS_PER_PT;
+        assert_eq!(
+            raster(Rect::new(0.0, 0.0, 612.0, 792.0), s).unwrap(),
+            (1921, 2486)
+        );
+        assert_eq!(
+            raster(Rect::new(0.0, 0.0, 1e19, 400.0), s).unwrap(),
+            (i32::MAX, 1256),
+            "saturates"
+        );
+        let refused = [
+            (Rect::new(0.0, 0.0, 0.0, 0.0), "the page has no area"),
+            (Rect::new(0.0, 10.0, 300.0, 10.0), "the page has no area"),
+            (
+                Rect::new(0.0, 0.0, f32::INFINITY, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                Rect::new(f32::NEG_INFINITY, 0.0, 0.0, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                Rect::new(0.0, f32::NAN, 300.0, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                Rect::new(f32::MAX, 0.0, f32::MAX, 400.0),
+                "the page bounds are not finite",
+            ),
+        ];
+        for (bounds, why) in refused {
+            let err = raster(bounds, s).unwrap_err();
+            assert!(
+                matches!(&err, RenderError::MuPdf(m) if m == why),
+                "{bounds:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tile_request_for_a_page_without_area_is_answered_with_a_page_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hostile.pdf");
+        std::fs::write(&path, degenerate_pdf()).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let pool = crate::pool::RenderPool::new(1, 16 << 20, tx);
+        let doc = crate::geom::DocKey(1);
+        pool.open(doc, path, None);
+        // Pages 0 and 2 (/UserUnit 0): MuPDF lays them out 0 × 0. Pages 1 and 7: a huge but
+        // finite page and a normal one, the positive controls. Each is its own job.
+        for page in [0, 1, 2, 7] {
+            pool.request_tiles(crate::pool::TileRequest {
+                doc,
+                page,
+                level: 0,
+                tiles: vec![(0, 0)],
+                priority: crate::pool::Priority::Visible,
+                epoch: 0,
+            });
+        }
+        let wait = std::time::Duration::from_secs(20);
+        let answers: Vec<String> = (0..4)
+            .map(
+                |_| match rx.recv_timeout(wait).expect("every request is answered") {
+                    RenderEvent::Tile { key, .. } => format!("tile {}", key.page),
+                    RenderEvent::PageError { page, reason, .. } => {
+                        format!("error {page}: {reason}")
+                    }
+                    _ => "other".to_owned(),
+                },
+            )
+            .collect();
+        let no_area = |p: u32| format!("error {p}: MuPDF: the page has no area");
+        assert_eq!(
+            answers,
+            [
+                no_area(0),
+                "tile 1".to_owned(),
+                no_area(2),
+                "tile 7".to_owned()
+            ]
+        );
     }
 }

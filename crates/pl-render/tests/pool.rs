@@ -106,27 +106,41 @@ fn edge_tiles_are_cropped_to_the_page_raster() {
         (buf.width(), buf.height()),
         (1921 - 3 * 512, 2486 - 4 * 512)
     );
-    pool.request_tiles(tile(0, 0, (4, 0), 0)); // outside the page: nothing, then the next request answers
-    pool.request_tiles(tile(0, 0, (0, 1), 0));
+    // One job, so latest-wins cannot drop the outside tile: (4, 0) lies past the page and is
+    // skipped (no event, no page error), then (0, 1) renders.
+    pool.request_tiles(TileRequest {
+        tiles: vec![(4, 0), (0, 1)],
+        ..tile(0, 0, (0, 0), 0)
+    });
     let (key, _) = next_tile(&rx);
     assert_eq!((key.tx, key.ty), (0, 1));
 }
 
 #[test]
 fn requests_older_than_the_current_epoch_are_skipped() {
+    // Two pages on one worker, so latest-wins never merges the stale request into the fresh one:
+    // both reach the worker, which must skip the stale one.
     let dir = tempfile::tempdir().unwrap();
-    let path = write(&dir, "text.pdf", pdf::text_pdf(1, 612.0, 792.0, 1));
+    let path = write(&dir, "text.pdf", pdf::text_pdf(2, 612.0, 792.0, 1));
     let (pool, rx) = pool(1);
     pool.open(DOC, path, None);
     pool.set_epoch(DOC, 5);
     pool.request_tiles(tile(0, 0, (1, 1), 4));
-    pool.request_tiles(tile(0, 0, (2, 2), 5));
+    pool.request_tiles(tile(1, 0, (2, 2), 5));
     let (key, _) = next_tile(&rx);
     assert_eq!(
-        (key.tx, key.ty),
-        (2, 2),
+        (key.page, key.tx, key.ty),
+        (1, 2, 2),
         "the epoch-4 request never rendered"
     );
+    // A text job has no per-tile check: only the stale check before a job starts skips it.
+    pool.request_text(DOC, 0, 4);
+    pool.request_text(DOC, 1, 5);
+    let (page, epoch) = next(&rx, |ev| match ev {
+        RenderEvent::Text { page, epoch, .. } => Some((page, epoch)),
+        _ => None,
+    });
+    assert_eq!((page, epoch), (1, 5), "the epoch-4 text request never ran");
 }
 
 #[test]

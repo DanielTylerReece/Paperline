@@ -36,8 +36,12 @@ use crate::pool::{MemoryMode, RenderEvent, jobs};
 /// Display lists kept per document per worker (spec §8.3); half of it while hidden or under
 /// memory pressure.
 pub(crate) const LIST_CAP: usize = 32;
-/// Failures in a row that make a worker reopen a document (spec §8.2).
+/// Failures in a row that make a worker reopen a document the first time (spec §8.2).
 pub(crate) const REOPEN_AFTER: u32 = 3;
+/// Each reopen attempt doubles the failures in a row the next one needs (3, 6, 12, ...), up to
+/// `REOPEN_AFTER << MAX_REOPEN_DOUBLINGS` (3,072): a damaged document whose pages keep failing
+/// (prefetch walking a broken region, say) is reparsed a few times, not every third page.
+const MAX_REOPEN_DOUBLINGS: u32 = 10;
 
 /// State shared by the pool front and every worker.
 pub(crate) struct Shared {
@@ -54,6 +58,8 @@ pub(crate) struct Shared {
     pub(crate) page_errors: AtomicU64,
     /// Jobs a full queue lane dropped (its oldest; latest-wins makes it the stalest request).
     pub(crate) queue_drops: AtomicU64,
+    /// Display lists recorded: page-entry cache misses.
+    pub(crate) lists_recorded: AtomicU64,
 }
 
 impl Shared {
@@ -95,6 +101,8 @@ pub(crate) struct OpenDoc {
     pub(crate) password: Option<Zeroizing<String>>,
     pub(crate) locked: bool,
     pub(crate) failures: u32,
+    /// Reopen attempts since the caller opened the document; sets the next threshold.
+    pub(crate) reopen_attempts: u32,
     pub(crate) lists: quick_cache::unsync::Cache<u32, Rc<PageEntry>>,
 }
 
@@ -226,6 +234,7 @@ fn apply(
                         password,
                         locked,
                         failures: 0,
+                        reopen_attempts: 0,
                         lists: list_cache(*mode),
                     },
                 );
@@ -290,18 +299,26 @@ fn run_job(job: &Job, docs: &mut HashMap<DocKey, OpenDoc>, shared: &Shared, inde
     if !matches!(job.kind, JobKind::Info) {
         open.lists.remove(&job.page);
     }
-    report(shared, job, error);
     open.failures = open.failures.saturating_add(1);
-    if open.failures >= REOPEN_AFTER {
+    if open.failures >= reopen_threshold(open.reopen_attempts) {
         reopen(job.doc, open, shared, index);
     }
+    // After any reopen: whoever sees this error sees the worker's state after it.
+    report(shared, job, error);
 }
 
-/// Reopens (and re-authenticates) a document that failed [`REOPEN_AFTER`] times in a row and
-/// empties its display lists; keeps the open one if the file no longer opens. Either way the
-/// count starts again, so a document that keeps failing is retried every few failures.
+/// The failures in a row that trigger the next reopen after `attempts` earlier ones.
+fn reopen_threshold(attempts: u32) -> u32 {
+    REOPEN_AFTER << attempts.min(MAX_REOPEN_DOUBLINGS)
+}
+
+/// Reopens (and re-authenticates) a document that failed [`reopen_threshold`] times in a row and
+/// empties its display lists; keeps the open one if the file no longer opens. Either way the run
+/// of failures starts again and the next reopen needs twice as many; a success restarts the run
+/// but not the doubling, which only a new `open` from the caller resets.
 fn reopen(key: DocKey, open: &mut OpenDoc, shared: &Shared, index: usize) {
     open.failures = 0;
+    open.reopen_attempts = open.reopen_attempts.saturating_add(1);
     match open_document(&open.path, open.password.as_deref().map(String::as_str)) {
         Ok((doc, locked)) => {
             open.lists.clear();
@@ -422,6 +439,12 @@ mod tests {
         assert_eq!(lists.len(), LIST_CAP, "room for LIST_CAP again");
         assert_eq!(list_cache(MemoryMode::Hidden).capacity(), 16);
         assert_eq!(list_cache(MemoryMode::Normal).capacity(), 32);
+    }
+
+    #[test]
+    fn the_reopen_threshold_doubles_and_stops_doubling() {
+        let got: Vec<u32> = [0, 1, 2, 10, 11, u32::MAX].map(reopen_threshold).to_vec();
+        assert_eq!(got, [3, 6, 12, 3072, 3072, 3072]);
     }
 
     #[test]

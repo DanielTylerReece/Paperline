@@ -35,7 +35,7 @@ macro_rules! cases {
                     let (tx, rx) = crossbeam_channel::bounded(64);
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx, path)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>, std::path::PathBuf)| pl_render::pool::RenderPool::open(&s.1, pl_render::geom::DocKey(1), s.3.clone(), None),
@@ -49,7 +49,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::close(&s.1, pl_render::geom::DocKey(1)),
@@ -63,7 +63,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
@@ -81,7 +81,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
@@ -99,7 +99,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
@@ -117,7 +117,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
@@ -135,7 +135,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
@@ -153,7 +153,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::set_epoch(&s.1, pl_render::geom::DocKey(1), 5),
@@ -167,7 +167,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::set_memory_mode(&s.1, pl_render::pool::MemoryMode::Hidden),
@@ -181,7 +181,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::workers(&s.1),
@@ -195,7 +195,7 @@ macro_rules! cases {
                     let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
                     pool.open(pl_render::geom::DocKey(1), path, None);
                     pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
-                    rx.recv().unwrap();
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
                     (dir, pool, rx)
                 },
                 run: |s: (tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| { let (dir, pool, rx) = s; pl_render::pool::RenderPool::shutdown(pool); (dir, rx) },

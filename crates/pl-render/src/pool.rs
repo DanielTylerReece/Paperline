@@ -267,6 +267,9 @@ const DEFAULT_STORE_BYTES: usize = 192 << 20;
 /// Returned tile allocations kept for reuse while a window shows (none while hidden or under
 /// memory pressure).
 const KEPT_BUFFERS: usize = 64;
+/// The smallest MuPDF store a worker gets, whatever the total: MuPDF reads a store of 0 as
+/// unlimited, and a smaller one would evict glyphs and images on every tile.
+const MIN_STORE_BYTES: usize = 4 << 20;
 /// More workers than this is a caller bug: the count is clamped (the default is cores − 1).
 const MAX_WORKERS: usize = 1024;
 
@@ -279,6 +282,8 @@ pub(crate) struct Stats {
     pub(crate) page_errors: u64,
     /// Jobs a full queue lane dropped.
     pub(crate) queue_drops: u64,
+    /// Display lists recorded (each a cache miss).
+    pub(crate) lists_recorded: u64,
 }
 
 /// K MuPDF worker threads (spec §8.2): each has its own MuPDF context family, its own handle on
@@ -295,8 +300,8 @@ pub struct RenderPool {
 
 impl RenderPool {
     /// Starts K worker threads named `pl-mupdf-<i>`; `workers == 0` means K = max(1, cores − 1)
-    /// (spec §5.5). Each worker's MuPDF store gets `store_total_bytes / K` bytes; 0 means 192 MiB
-    /// in total. A worker whose thread cannot start is left out, so [`RenderPool::workers`] is the
+    /// (spec §5.5). Each worker's MuPDF store gets `store_total_bytes / K` bytes, but at least
+    /// 4 MiB (MuPDF reads 0 as unlimited); 0 means 192 MiB in total. A worker whose thread cannot start is left out, so [`RenderPool::workers`] is the
     /// real count; with none, every request is answered at once with an error.
     pub fn new(workers: usize, store_total_bytes: usize, out: Sender<RenderEvent>) -> RenderPool {
         let k = if workers == 0 {
@@ -333,10 +338,11 @@ impl RenderPool {
             reopens: AtomicU64::new(0),
             page_errors: AtomicU64::new(0),
             queue_drops: AtomicU64::new(0),
+            lists_recorded: AtomicU64::new(0),
         });
         let mut handles = Vec::with_capacity(k);
         for i in 0..k {
-            match spawn(i, total / k, Arc::clone(&shared)) {
+            match spawn(i, (total / k).max(MIN_STORE_BYTES), Arc::clone(&shared)) {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
                     tracing::warn!(worker = i, kind = ?e.kind(), "render worker did not start")
@@ -470,8 +476,10 @@ impl RenderPool {
     }
 
     /// Asks for the hits of `needle` on a page; answered with [`RenderEvent::SearchHits`] unless
-    /// `epoch` is stale. Find runs behind visible work (the Prefetch lane), so it pauses under
-    /// memory pressure.
+    /// `epoch` is stale. Find runs behind visible work (the Prefetch lane): under
+    /// [`MemoryMode::Pressure`] the searches already queued are dropped without an answer and later
+    /// ones wait until the mode is `Normal` or `Hidden` again, so a find in progress must ask again
+    /// for the pages it has not heard back from.
     pub fn request_search(&self, doc: DocKey, page: u32, needle: String, epoch: u64) {
         self.enqueue(
             self.worker_for(page),
@@ -572,6 +580,7 @@ impl RenderPool {
             reopens: self.shared.reopens.load(Ordering::Relaxed),
             page_errors: self.shared.page_errors.load(Ordering::Relaxed),
             queue_drops: self.shared.queue_drops.load(Ordering::Relaxed),
+            lists_recorded: self.shared.lists_recorded.load(Ordering::Relaxed),
         }
     }
 }
@@ -711,7 +720,9 @@ mod tests {
                 epoch: 0,
             });
             loop {
-                if let RenderEvent::PageError { page: 50, .. } = rx.recv().unwrap() {
+                if let RenderEvent::PageError { page: 50, .. } =
+                    rx.recv_timeout(WAIT).expect("an event before the deadline")
+                {
                     break;
                 }
             }
@@ -724,7 +735,10 @@ mod tests {
             priority: Priority::Visible,
             epoch: 0,
         });
-        while !matches!(rx.recv().unwrap(), RenderEvent::Tile { .. }) {}
+        while !matches!(
+            rx.recv_timeout(WAIT).expect("an event before the deadline"),
+            RenderEvent::Tile { .. }
+        ) {}
         assert_eq!(pool.stats().reopens, 1);
         assert_eq!(pool.stats().page_errors, 3);
     }
@@ -900,5 +914,102 @@ mod tests {
             ]
         );
         pool.shutdown();
+    }
+
+    // --- Added in fix round 1 (review M1, M2, M5).
+
+    #[test]
+    fn a_reopen_authenticates_again_and_records_fresh_display_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.pdf");
+        std::fs::write(&path, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();
+        let (tx, rx) = bounded(64);
+        let pool = RenderPool::new(1, 16 << 20, tx);
+        pool.open(
+            DocKey(1),
+            path,
+            Some(Zeroizing::new("synthetic-pass".to_owned())),
+        );
+        for _ in 0..2 {
+            pool.request_tiles(tiles(0, Priority::Visible));
+            next_tile(&rx);
+        }
+        assert_eq!(
+            pool.stats().lists_recorded,
+            1,
+            "the second tile used the cached display list"
+        );
+        for _ in 0..worker::REOPEN_AFTER {
+            pool.request_tiles(tiles(50, Priority::Visible));
+            assert_eq!(next_error(&rx).0, 50);
+        }
+        assert_eq!(pool.stats().reopens, 1);
+        pool.request_tiles(tiles(0, Priority::Visible));
+        next_tile(&rx); // a page error here: the reopened document was not authenticated
+        assert_eq!(
+            pool.stats().lists_recorded,
+            2,
+            "the reopen emptied the display-list cache"
+        );
+    }
+
+    #[test]
+    fn every_worker_gets_a_bounded_store_never_zero() {
+        let shares = |k: usize, total: usize| {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let (tx, _rx) = bounded(1);
+            let record = |_: usize, bytes: usize, _: Arc<Shared>| {
+                seen.lock().unwrap().push(bytes);
+                Err(std::io::Error::other("no threads"))
+            };
+            drop(RenderPool::start(k, total, tx, record));
+            seen.into_inner().unwrap()
+        };
+        assert_eq!(shares(4, 64 << 20), vec![16 << 20; 4]);
+        assert_eq!(
+            shares(3, 2),
+            vec![MIN_STORE_BYTES; 3],
+            "never 0, which MuPDF reads as unlimited"
+        );
+        assert_eq!(shares(2, 1 << 20), vec![MIN_STORE_BYTES; 2]);
+    }
+
+    #[test]
+    fn reopens_back_off_while_a_document_keeps_failing() {
+        let (dir, pool, rx) = open_pool(1);
+        let fail = |n: u32| {
+            for _ in 0..n {
+                pool.request_tiles(tiles(50, Priority::Visible));
+                assert_eq!(next_error(&rx).0, 50);
+            }
+        };
+        let reopens = || pool.stats().reopens;
+        fail(3);
+        assert_eq!(
+            reopens(),
+            1,
+            "the first reopen comes after 3 failures in a row"
+        );
+        fail(5);
+        assert_eq!(reopens(), 1, "the next one waits for twice as many");
+        fail(1);
+        assert_eq!(reopens(), 2);
+        pool.request_tiles(tiles(0, Priority::Visible));
+        next_tile(&rx);
+        fail(11);
+        assert_eq!(
+            reopens(),
+            2,
+            "a success restarts the run of failures, not the back-off"
+        );
+        fail(1);
+        assert_eq!(reopens(), 3);
+        pool.open(DocKey(1), dir.path().join("a.pdf"), None);
+        fail(3);
+        assert_eq!(
+            reopens(),
+            4,
+            "opening the document again starts the back-off again"
+        );
     }
 }
