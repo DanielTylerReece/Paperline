@@ -443,13 +443,22 @@ fn focus_polls_at_most_once_per_30_seconds() {
 fn the_interval_polls_and_manual_does_not() {
     let rig = Rig::paired(MANUAL);
     let start = rig.hits("/sync/v4/root");
+    let began = Instant::now();
     rig.handle.set_schedule(PollSchedule {
         interval: Some(Duration::from_millis(300)),
         at_startup: false,
     });
-    std::thread::sleep(Duration::from_millis(1300));
+    // Counted against the time that passed, not a fixed window (B6 review M10): a loaded host may poll later, never
+    // more often than once an interval.
+    wait_until(Duration::from_secs(5), "three interval polls", || {
+        rig.hits("/sync/v4/root") - start >= 3
+    });
+    let elapsed = began.elapsed();
     let timed = rig.hits("/sync/v4/root") - start;
-    assert!((3..=5).contains(&timed), "{timed} interval polls in 1.3 s");
+    assert!(
+        timed as u128 <= elapsed.as_millis() / 300 + 1,
+        "{timed} interval polls in {elapsed:?}"
+    );
     rig.handle.set_schedule(MANUAL);
     std::thread::sleep(Duration::from_millis(400));
     let settled = rig.hits("/sync/v4/root");
@@ -564,19 +573,23 @@ fn a_429_waits_at_least_its_retry_after() {
 
 #[test]
 fn a_root_index_that_fails_verification_backs_off_instead_of_refetching() {
+    let mut index = String::new();
     let rig = Rig::with(MANUAL, |cloud| {
-        cloud.install(&library(), Schema::V3);
+        let root = cloud.install(&library(), Schema::V3);
+        index = format!("/sync/v3/files/{}", root.to_hex());
         cloud.set(|s| {
-            let (root, _, _) = s.root.expect("installed");
             s.blobs
                 .insert(root, b"3\nthis is not an index line\n".to_vec());
         });
     });
     rig.handle.pair(CODE.to_owned());
-    wait(&rig.events, Duration::from_secs(10), |e| {
-        matches!(e, SyncEvent::Paired(_))
+    // Waited for, not assumed after a fixed sleep (B6 review M10): the first poll read the root pointer and then the
+    // index that fails.
+    wait_until(Duration::from_secs(5), "the first poll's index", || {
+        rig.hits(&index) >= 1
     });
-    std::thread::sleep(Duration::from_millis(150));
+    // Its failure is handled well within this, and the retry it schedules is at least 500 ms away.
+    std::thread::sleep(Duration::from_millis(200));
     let polls = rig.hits("/sync/v4/root");
     assert_eq!(
         polls, 1,
@@ -589,11 +602,9 @@ fn a_root_index_that_fails_verification_backs_off_instead_of_refetching() {
         polls,
         "while a retry is scheduled, focus starts no poll"
     );
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        rig.hits("/sync/v4/root") > polls,
-        "the backoff retry polls again"
-    );
+    wait_until(Duration::from_secs(5), "the backoff retry", || {
+        rig.hits("/sync/v4/root") > polls
+    });
 }
 
 #[test]

@@ -472,11 +472,12 @@ macro_rules! cases {
             // --- b6: engine ---
             // Each engine runs on a current-thread runtime the case never drives, so `run` measures exactly the call:
             // the start (building the HTTP client, which reads the machine's CA certificates like `http_new`, and
-            // queueing the engine task) or the O(1) enqueue or `arc-swap` load of a handle method. The handle cases
-            // share one engine per case, built once in a `static`; it never runs, so its data directory (which does not
-            // exist) is never touched, and a queue that fills in a long divan run measures the dropped-command path
-            // (gungraun measures the first call). Inputs are borrowed or returned, so the runtime, the engine and the
-            // temp directory are dropped outside the measurement.
+            // queueing the engine task) or the O(1) enqueue or `arc-swap` load of a handle method. An engine never
+            // runs, so its data directory (which does not exist) is never touched. The reading cases share one engine
+            // per case, built once in a `static`; the sending cases hand out an engine for at most 200 sends, so the
+            // command queue (256) never fills and divan measures the enqueue, not the dropped-command path. Inputs are
+            // borrowed or returned, so the runtime, the engine and the temp directory are dropped outside the
+            // measurement.
             engine_start => pl_sync::engine::SyncEngine::start {
                 // Consumes the configuration and returns the handle with the runtime and the directory.
                 setup: {
@@ -503,111 +504,165 @@ macro_rules! cases {
             }
             handle_pair => pl_sync::engine::SyncHandle::pair {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::pair(&input.1, "abcdefgh".to_owned()),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::pair(&input.1, "abcdefgh".to_owned()),
             }
             handle_unpair => pl_sync::engine::SyncHandle::unpair {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::unpair(&input.1, true),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::unpair(&input.1, true),
             }
             handle_sync_now => pl_sync::engine::SyncHandle::sync_now {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::sync_now(&input.1),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::sync_now(&input.1),
             }
             handle_window_focused => pl_sync::engine::SyncHandle::window_focused {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::window_focused(&input.1),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::window_focused(&input.1),
             }
             handle_fetch_payload => pl_sync::engine::SyncHandle::fetch_payload {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::fetch_payload(&input.1, pl_format::ids::DocId(uuid::Uuid::nil()), Vec::new()),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::fetch_payload(&input.1, pl_format::ids::DocId(uuid::Uuid::nil()), Vec::new()),
             }
             handle_retry => pl_sync::engine::SyncHandle::retry {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::retry(&input.1, pl_format::ids::DocId(uuid::Uuid::nil())),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::retry(&input.1, pl_format::ids::DocId(uuid::Uuid::nil())),
             }
             handle_verify_library => pl_sync::engine::SyncHandle::verify_library {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::verify_library(&input.1),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::verify_library(&input.1),
             }
             handle_set_schedule => pl_sync::engine::SyncHandle::set_schedule {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::set_schedule(&input.1, pl_sync::notify::PollSchedule::default()),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::set_schedule(&input.1, pl_sync::notify::PollSchedule::default()),
             }
             handle_shutdown => pl_sync::engine::SyncHandle::shutdown {
                 setup: {
-                    static H: std::sync::OnceLock<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)> = std::sync::OnceLock::new();
-                    H.get_or_init(|| {
+                    // A fresh engine after every 200 sends, so its queue (256) never fills and every call measures
+                    // the enqueue, in divan's long runs too (B6 review M10); the old one is dropped here, unmeasured.
+                    static H: std::sync::Mutex<Option<(std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>, u32)>> = std::sync::Mutex::new(None);
+                    let mut slot = H.lock().expect("bench engine");
+                    if slot.as_ref().is_none_or(|(_, sent)| *sent >= 200) {
                         let rt = pl_bench::rt();
                         let cfg = pl_sync::engine::EngineConfig { server: pl_sync::server::ServerKind::rmfakecloud("http://127.0.0.1:9/").expect("server"), http: pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(1) }, paths: pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent/paperline-bench")), secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), device_id: uuid::Uuid::nil(), schedule: pl_sync::notify::PollSchedule { interval: None, at_startup: false }, cpu: None };
                         let handle = pl_sync::engine::SyncEngine::start_without_proxy(rt.handle(), cfg);
-                        (rt, handle)
-                    })
+                        *slot = Some((std::sync::Arc::new((rt, handle)), 0));
+                    }
+                    let (engine, sent) = slot.as_mut().expect("an engine");
+                    *sent += 1;
+                    std::sync::Arc::clone(engine)
                 },
-                run: |input: &'static (tokio::runtime::Runtime, pl_sync::engine::SyncHandle)| pl_sync::engine::SyncHandle::shutdown(&input.1),
+                run: |input: &std::sync::Arc<(tokio::runtime::Runtime, pl_sync::engine::SyncHandle)>| pl_sync::engine::SyncHandle::shutdown(&input.1),
             }
             handle_events => pl_sync::engine::SyncHandle::events {
                 setup: {
