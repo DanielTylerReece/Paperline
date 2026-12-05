@@ -160,15 +160,15 @@ reason = "test double behind the fake feature, never in a product build; exercis
 # --- pl-render ---
 [[exempt]]
 path = "pl_render::pool::PooledBuffer::as_slice"
-reason = "returns a reference to a field; it is measured inside the request_tiles case (Task C2b), which reads every tile it renders"
+reason = "returns a slice of the buffer's private pixel field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
 
 [[exempt]]
 path = "pl_render::pool::PooledBuffer::width"
-reason = "returns a u32 field; measured inside the request_tiles case (Task C2b)"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
 
 [[exempt]]
 path = "pl_render::pool::PooledBuffer::height"
-reason = "returns a u32 field; measured inside the request_tiles case (Task C2b)"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
 
 # --- pl-device ---
 

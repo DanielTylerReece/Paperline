@@ -36,8 +36,48 @@ pub const MIN_LEVEL: i8 = -12;
 pub const MAX_LEVEL: i8 = 12;
 
 /// Pixels per page unit at `level`: `1.25^level` (spec §8.3 "Zoom levels step by ×1.25").
+///
+/// Levels `MIN_LEVEL..=MAX_LEVEL` read a table computed at compile time, so the tile planner and
+/// the workers get the same bits for a level; other levels use the same arithmetic at run time.
 pub fn level_scale(level: i8) -> f32 {
-    1.25_f32.powi(i32::from(level))
+    usize::try_from(i16::from(level) - i16::from(MIN_LEVEL))
+        .ok()
+        .and_then(|i| LEVEL_SCALES.get(i))
+        .copied()
+        .unwrap_or_else(|| scale_at(level))
+}
+
+/// How many zoom levels there are (`MIN_LEVEL..=MAX_LEVEL`).
+const LEVELS: usize = (MAX_LEVEL as i16 - MIN_LEVEL as i16 + 1) as usize;
+
+/// [`level_scale`] of every level from `MIN_LEVEL` to `MAX_LEVEL`, evaluated at compile time.
+const LEVEL_SCALES: [f32; LEVELS] = {
+    let mut table = [0.0_f32; LEVELS];
+    let mut rest: &mut [f32] = &mut table;
+    let mut level = MIN_LEVEL;
+    while let [slot, tail @ ..] = rest {
+        *slot = scale_at(level);
+        level += 1;
+        rest = tail;
+    }
+    table
+};
+
+/// `1.25^level` from basic IEEE operations only: repeated multiplication by 1.25 in `f64` (exact
+/// up to `1.25^22`, since `5^22 < 2^53`), the reciprocal for a negative level, one rounding to
+/// `f32`. `f32::powi`'s precision is documented as platform- and call-dependent; this gives the
+/// same bits at compile time, at run time and on every platform.
+const fn scale_at(level: i8) -> f32 {
+    let mut scale = 1.0_f64;
+    let mut n = level.unsigned_abs();
+    while n > 0 {
+        scale *= 1.25;
+        n -= 1;
+    }
+    if level < 0 {
+        scale = 1.0 / scale;
+    }
+    scale as f32
 }
 
 /// Which queue lane a job waits in. Declaration order is service order.
@@ -229,6 +269,42 @@ mod type_tests {
         for level in MIN_LEVEL..MAX_LEVEL {
             let step = level_scale(level + 1) / level_scale(level);
             assert!((step - 1.25).abs() < 1e-5, "level {level} steps by {step}");
+        }
+    }
+
+    #[test]
+    fn every_level_reads_its_compile_time_table_entry_within_half_an_ulp_of_1_25_pow_level() {
+        assert_eq!(LEVEL_SCALES.len(), 25);
+        for (level, &entry) in (MIN_LEVEL..=MAX_LEVEL).zip(LEVEL_SCALES.iter()) {
+            assert_eq!(
+                level_scale(level).to_bits(),
+                entry.to_bits(),
+                "level {level}"
+            );
+            // 1.25^n = 5^n / 4^n, from exact integers: exact in f64 for n <= 12, one rounding for
+            // the reciprocal. A correctly rounded f32 is within half an ulp, at most 2^-24 × value.
+            let n = u32::from(level.unsigned_abs());
+            let (five, four) = (5_u64.pow(n) as f64, 4_u64.pow(n) as f64);
+            let exact = if level < 0 { four / five } else { five / four };
+            let err = (f64::from(entry) - exact).abs();
+            assert!(
+                err <= exact * (2_f64.powi(-24) + 2_f64.powi(-50)),
+                "level {level}: {entry} is {err} from {exact}"
+            );
+        }
+        assert_eq!(level_scale(4), 625.0 / 256.0, "exact in f32");
+    }
+
+    #[test]
+    fn levels_outside_the_range_use_the_same_arithmetic() {
+        let above = level_scale(MAX_LEVEL + 1);
+        let exact = 5_u64.pow(13) as f64 / 4_u64.pow(13) as f64;
+        assert!((f64::from(above) - exact).abs() <= exact * 2_f64.powi(-24));
+        assert!((above / level_scale(MAX_LEVEL) - 1.25).abs() < 1e-6);
+        assert!((level_scale(MIN_LEVEL) / level_scale(MIN_LEVEL - 1) - 1.25).abs() < 1e-6);
+        for extreme in [i8::MIN, i8::MAX] {
+            let s = level_scale(extreme);
+            assert!(s.is_finite() && s > 0.0, "level {extreme} gives {s}");
         }
     }
 

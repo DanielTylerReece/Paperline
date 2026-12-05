@@ -74,8 +74,8 @@ pub(crate) struct JobQueue {
 }
 
 impl JobQueue {
-    /// An empty queue.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
+    /// An empty queue. Test-only: the pool builds its queues through `Default`.
+    #[cfg(test)]
     pub(crate) fn new() -> JobQueue {
         JobQueue::default()
     }
@@ -100,7 +100,9 @@ impl JobQueue {
         }
         let mut dropped = false;
         if lane.len() >= LANE_CAP {
-            // The front of a full lane is its oldest, so its stalest, job.
+            // Drop the front: the position queued longest. It is not always the stalest request,
+            // because a refreshed job keeps its place (and so may carry the newest epoch), but
+            // evicting it keeps the lane bounded; the `true` lets the caller count the drop.
             dropped = lane.pop_front().is_some();
         }
         lane.push_back(job);
@@ -140,8 +142,8 @@ impl JobQueue {
         })
     }
 
-    /// Jobs waiting in all lanes.
-    #[allow(dead_code)] // used by Task C2b, which removes this line
+    /// Jobs waiting in all lanes. Test-only: nothing outside the tests needs the count.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lanes.iter().map(VecDeque::len).sum()
     }
@@ -326,6 +328,32 @@ mod tests {
         );
         assert_eq!(q.len(), LANE_CAP);
         assert_eq!(q.pop(false).unwrap().page, 1, "page 0 was the oldest");
+    }
+
+    #[test]
+    fn a_replacement_never_reports_a_drop_even_into_a_full_lane() {
+        let mut q = JobQueue::new();
+        q.push(tiles(1, 0, Priority::Visible, 1, 0));
+        assert!(
+            !q.push(tiles(1, 0, Priority::Visible, 2, 3)),
+            "a plain refresh drops nothing"
+        );
+        for page in 1..LANE_CAP as u32 {
+            assert!(!q.push(tiles(1, page, Priority::Visible, 1, 0)));
+        }
+        assert_eq!(q.len(), LANE_CAP);
+        assert!(
+            !q.push(tiles(1, 0, Priority::Visible, 3, 7)),
+            "replacing in a full lane drops nothing"
+        );
+        assert_eq!(q.len(), LANE_CAP);
+        let first = q.pop(false).unwrap();
+        assert_eq!(
+            (first.page, first.epoch, tile_of(&first)),
+            (0, Some(3), 7),
+            "page 0 kept its place"
+        );
+        assert_eq!(q.pop(false).unwrap().page, 1);
     }
 
     #[test]
