@@ -3,8 +3,9 @@
 # An executable that links the Rust bridge staticlib must not export the C libraries MuPDF vendors inside it
 # (FreeType, zlib, libjpeg, jbig2dec, MuPDF itself). If it does, the dynamic linker binds the system libraries' calls
 # (libQt6Gui, libfontconfig, libharfbuzz, libfreetype itself, libpng, libQt6Core...) to MuPDF's copies instead of
-# /usr/lib, so two library versions mix in one process. The link option `--exclude-libs,<the bridge archive>`
-# (app/CMakeLists.txt, paperline_link_ui) keeps MuPDF's copies internal; this check fails if anything brings them back.
+# /usr/lib, so two library versions mix in one process. The link option `--exclude-libs,<the bridge archive>` (an
+# interface option of pl_bridge, root CMakeLists.txt) keeps MuPDF's copies internal; this check fails if anything
+# brings them back.
 # Fails (exit 1) when the executable's dynamic symbol table defines
 #   - a strong symbol (any nm type other than the weak and unique C++ vague-linkage kinds u, V, W, v, w) that the
 #     bridge archive also defines, or
@@ -15,6 +16,8 @@
 # statics that the archive defines too; one copy per program is what the toolchain emits for them.
 # Usage: tests/check-exports.sh <nm> <executable> <bridge archive>
 set -euo pipefail
+# sort, comm and grep must agree on byte order whatever the caller's locale.
+export LC_ALL=C
 
 if (($# != 3)); then
   echo "usage: tests/check-exports.sh <nm> <executable> <bridge archive>" >&2

@@ -19,13 +19,8 @@ target_link_libraries(paperline_ui PUBLIC Qt::Quick pl_bridge paperline_style)
 # Paperline_StylePlugin).
 function(paperline_link_ui target)
   target_link_libraries(${target} PRIVATE paperline_ui paperline_uiplugin paperline_styleplugin paperline_bridge_qml)
-  # The bridge staticlib carries MuPDF and the C libraries MuPDF vendors (FreeType, zlib, libjpeg, jbig2dec). Without
-  # this option the linker exports every one of their symbols that a system library references, and at run time
-  # libQt6Gui, libfontconfig, libharfbuzz, libfreetype itself, libpng and libQt6Core bind to MuPDF's copies instead of
-  # /usr/lib. --exclude-libs keeps all of that archive's symbols out of the dynamic symbol table; MuPDF still calls its
-  # own copies, and the system libraries call theirs.
-  target_link_options(${target} PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:pl_bridge-static>")
-  # tests/CMakeLists.txt checks the dynamic symbol table of every executable registered here (exports_<target>).
+  # The root CMakeLists.txt checks the dynamic symbol table of every executable registered here (exports_<target>),
+  # because each one links the bridge archive and pl_bridge's --exclude-libs option must hold for it.
   set_property(GLOBAL APPEND PROPERTY PAPERLINE_BRIDGE_EXECUTABLES ${target})
 endfunction()
 
