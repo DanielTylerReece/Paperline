@@ -835,7 +835,7 @@ async fn a_revoked_device_token_is_unauthorized_at_once_though_the_user_token_is
 #[tokio::test]
 async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
     let original = user_jwt("intgr docedit sync:tortoise");
-    for reply in [500u16, 502, 503, 429] {
+    for reply in [500u16, 502, 503, 429, 408] {
         let (server, _store, auth) = paired().await;
         server.reset().await;
         Mock::given(path("/token/json/2/user/new"))
@@ -917,13 +917,14 @@ async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
 
 #[tokio::test]
 async fn a_401_burst_behind_a_slow_refresh_makes_one_post() {
-    // The POST takes 500 ms of real time, 2 s of clock: longer than the 1 s reuse window.
+    // The POST takes 1.5 s (real time = clock): longer than the 1 s reuse window, which the queued callers
+    // reach with about 1 s of real margin (room for a loaded machine).
     let renewed =
         jwt_of(json!({"sub": "plreader", "scopes": "sync:tortoise", "iat": 0, "exp": 20_000}));
     let (server, auth) = paired_live(
-        4,
+        1,
         ResponseTemplate::new(200).set_body_string(renewed.clone()),
-        Duration::from_millis(500),
+        Duration::from_millis(1_500),
     )
     .await;
     advance(10_000);
@@ -943,9 +944,9 @@ async fn a_401_burst_behind_a_slow_refresh_makes_one_post() {
 
 #[tokio::test]
 async fn a_slow_failing_refresh_burst_makes_one_post_within_the_memory() {
-    // The failing POST takes 600 ms of real time, 60 s of clock: longer than the 30 s failure memory.
-    let (server, auth) =
-        paired_live(100, ResponseTemplate::new(503), Duration::from_millis(600)).await;
+    // The failing POST takes 4 s of real time, 40 s of clock: longer than the 30 s failure memory, which the
+    // queued callers reach with about 3 s of real margin.
+    let (server, auth) = paired_live(10, ResponseTemplate::new(503), Duration::from_secs(4)).await;
     advance(10_000_000);
     let results = futures_util::future::join_all((0..8).map(|_| auth.user_token())).await;
     assert!(
@@ -988,14 +989,51 @@ async fn a_valid_token_is_served_without_waiting_for_a_slow_refresh() {
 
 #[tokio::test]
 async fn no_expired_token_is_served_after_a_long_failing_refresh() {
-    // The failing POST takes 1 s of real time, 50 s of clock.
-    let (server, auth) = paired_live(50, ResponseTemplate::new(503), Duration::from_secs(1)).await;
-    // 10 s before the token stops being served (its expiry less 30 s): it expires during the POST.
+    // The failing POST takes 4 s of real time, 20 s of clock.
+    let (server, auth) = paired_live(5, ResponseTemplate::new(503), Duration::from_secs(4)).await;
+    // 10 s of clock (2 s of real margin) before the token stops being served (its expiry less 30 s): it
+    // expires during the POST.
     advance(9_960_000);
     assert!(
         matches!(auth.user_token().await, Err(SyncError::Status(503))),
         "a token that expired while the refresh ran is not served"
     );
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
+}
+
+#[tokio::test]
+async fn a_token_rejected_during_a_refresh_is_not_handed_out_from_the_copy() {
+    let original = user_jwt("intgr docedit sync:tortoise");
+    let renewed =
+        jwt_of(json!({"sub": "plreader", "scopes": "sync:tortoise", "iat": 0, "exp": 20_000}));
+    let (server, auth) = paired_live(
+        1,
+        ResponseTemplate::new(200).set_body_string(renewed.clone()),
+        Duration::from_millis(1_500),
+    )
+    .await;
+    // At 80 % a proactive refresh takes the mutex for 1.5 s.
+    advance(8_000_000);
+    let refreshing = auth.user_token();
+    // Meanwhile a data endpoint rejects the cached token: the transport calls `on_unauthorized`.
+    let rejected = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        auth.on_unauthorized().await
+    };
+    // Then another request asks for a token while the mutex is still held.
+    let contended = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        auth.user_token().await
+    };
+    let (refreshing, rejected, contended) = tokio::join!(refreshing, rejected, contended);
+    assert!(same(&refreshing.unwrap(), &renewed), "the refresh's token");
+    assert!(same(&rejected.unwrap(), &renewed), "the 401 shares it");
+    let contended = contended.unwrap();
+    assert!(
+        !same(&contended, &original),
+        "the token the server just rejected is not handed out from the copy"
+    );
+    assert!(same(&contended, &renewed), "it waits for the new token");
     assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
 }
 

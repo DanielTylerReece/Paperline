@@ -5,7 +5,7 @@
 //! after a 401, one refresh at a time.
 //!
 //! **A transient refresh failure never fails a call the current token can still serve.** When the
-//! refresh due at 80 % fails transiently (network, 5xx, 429, the keyring), callers keep getting the
+//! refresh due at 80 % fails transiently (network, 5xx, 408, 429, the keyring), callers keep getting the
 //! cached user token until its expiry less [`EXPIRY_MARGIN_MS`] (30 s), both counted from the local
 //! time the token arrived (its own `exp − iat`; clock skew only shifts timing, R2 §2.5). The failure is
 //! remembered for [`FAILED_REFRESH_MS`] (30 s), so the refresh is retried at most once per 30 s however
@@ -13,8 +13,10 @@
 //!
 //! **A refresh in flight never stalls the data path.** A copy of the cached token and its validity is
 //! kept outside the token mutex: `user_token` callers that find the mutex held (a slow or hung
-//! `user/new`) take the copy while it is valid instead of waiting. The 1 s reuse and the 30 s failure
-//! memory are stamped when the POST ends, so callers queued behind a slow POST share its answer.
+//! `user/new`) take the copy while it is valid instead of waiting. `on_unauthorized` withdraws the copy
+//! before it waits for the mutex, so the copy never hands out a token a data endpoint just rejected. The
+//! 1 s reuse and the 30 s failure memory are stamped when the POST ends, so callers queued behind a slow
+//! POST share its answer.
 //!
 //! **A revoked device token is definitive.** A 401 or 403 from `user/new` is `Unauthorized` ("re-pair
 //! needed"): the cached user token is dropped and every caller gets `Unauthorized` at once (remembered
@@ -63,13 +65,13 @@ const FAILED_REFRESH_MS: i64 = 30_000;
 /// sent with it still arrives in time.
 const EXPIRY_MARGIN_MS: i64 = 30_000;
 
-/// A refresh failure the cached user token may ride out (module doc): the network, a 5xx, a 429 or the
-/// keyring. A revoked device token (`Unauthorized`), a TLS rejection, a reply that is not a token and any
-/// other status are not.
+/// A refresh failure the cached user token may ride out (module doc): the network, a 5xx, a 429, a 408
+/// (Request Timeout) or the keyring. A revoked device token (`Unauthorized`), a TLS rejection, a reply
+/// that is not a token and any other status are not.
 fn transient(error: &SyncError) -> bool {
     match error {
         SyncError::Network | SyncError::TooManyRequests { .. } | SyncError::Secret(_) => true,
-        SyncError::Status(status) => (500..=599).contains(status),
+        SyncError::Status(status) => *status == 408 || (500..=599).contains(status),
         _ => false,
     }
 }
@@ -423,12 +425,20 @@ impl Auth {
 
     /// A fresh user token after a 401 from a data endpoint. A token obtained under a second ago is
     /// returned as it is: the 401 was for the one before it (the burst one expiry causes refreshes once).
+    /// The published copy is withdrawn first, before waiting for the mutex, so `user_token` callers that
+    /// find the mutex held (a refresh in flight) never get the token a data endpoint just rejected.
     pub async fn on_unauthorized(&self) -> Result<Secret, SyncError> {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let mut state = self.state.lock().await;
         if let Some(cached) = &state.user
             && cached.info.sync15
             && within(cached.obtained_ms, (self.clock)(), FRESH_MS)
         {
+            // A token issued after the rejected one: publish it again (the withdrawal may have taken it).
+            self.publish(state.user.as_ref());
             return Ok(copy(&cached.token));
         }
         self.set_user(&mut state, None);
@@ -482,15 +492,20 @@ impl Auth {
 
     /// Sets the cached user token (under the mutex, which `state` proves) and its published copy together.
     fn set_user(&self, state: &mut State, user: Option<Cached>) {
+        self.publish(user.as_ref());
+        state.user = user;
+    }
+
+    /// Replaces the published copy with a copy of `user`, or withdraws it.
+    fn publish(&self, user: Option<&Cached>) {
         *self
             .published
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = user.as_ref().map(|cached| Published {
+            .unwrap_or_else(PoisonError::into_inner) = user.map(|cached| Published {
             token: copy(&cached.token),
             valid_until_ms: cached.valid_until_ms,
             sync15: cached.info.sync15,
         });
-        state.user = user;
     }
 
     /// The published copy's answer at `now`, when it is still valid.
