@@ -27,8 +27,10 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 pub const CODE: &str = "abcdefgh";
 /// The device token the mock hands out.
 pub const DEVICE_TOKEN: &str = "mock.device.token";
-/// The account the mock's user tokens name.
+/// The account the mock's user tokens name unless a test changes [`State::account`].
 pub const ACCOUNT: &str = "plengine";
+/// A second account, for tests where the device token comes to name another account.
+pub const OTHER_ACCOUNT: &str = "plother";
 /// `lastModified` of every document [`library`] serves: long before any test runs, so no document is
 /// recent enough for prefetch unless a test makes it so ([`touched`]).
 pub const OLD_MS: i64 = 1_600_000_000_000;
@@ -47,6 +49,8 @@ pub struct State {
     pub retry_after: Option<String>,
     /// The user token's `scopes` claim.
     pub scopes: String,
+    /// The user token's `sub` claim: the account the device token belongs to.
+    pub account: String,
     /// The body of `/health`.
     pub health: String,
     /// Delay of every root answer (a slow poll).
@@ -98,8 +102,13 @@ struct Reply {
     kind: Kind,
 }
 
-/// A synthetic user token (built at run time: a literal would trip the secret scanner).
+/// A synthetic user token for [`ACCOUNT`] (built at run time: a literal would trip the secret scanner).
 pub fn jwt(scopes: &str) -> String {
+    jwt_for(ACCOUNT, scopes)
+}
+
+/// A synthetic user token for `account`.
+pub fn jwt_for(account: &str, scopes: &str) -> String {
     let enc = |v: Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap())
     };
@@ -107,7 +116,7 @@ pub fn jwt(scopes: &str) -> String {
         "{}.{}.c2ln",
         enc(json!({"alg": "HS256", "kid": "1"})),
         enc(
-            json!({"sub": ACCOUNT, "scopes": scopes, "level": "connect", "iat": 0, "exp": 4_102_444_800i64})
+            json!({"sub": account, "scopes": scopes, "level": "connect", "iat": 0, "exp": 4_102_444_800i64})
         )
     )
 }
@@ -130,7 +139,9 @@ impl Respond for Reply {
                 }
             }
             Kind::UserNew if state.user_status != 200 => ResponseTemplate::new(state.user_status),
-            Kind::UserNew => ResponseTemplate::new(200).set_body_string(jwt(&state.scopes)),
+            Kind::UserNew => {
+                ResponseTemplate::new(200).set_body_string(jwt_for(&state.account, &state.scopes))
+            }
             Kind::Root if state.root_status != 200 => {
                 let reply = ResponseTemplate::new(state.root_status).set_delay(state.root_delay);
                 match &state.retry_after {
@@ -238,6 +249,7 @@ impl MockCloud {
             root_status: 200,
             retry_after: None,
             scopes: "intgr docedit sync:tortoise".to_owned(),
+            account: ACCOUNT.to_owned(),
             health: "Working, 0 clients".to_owned(),
             root_delay: Duration::ZERO,
             blob_delay: Duration::ZERO,
@@ -391,9 +403,18 @@ pub fn touched(mut docs: Vec<FixtureDoc>, ms: i64) -> Vec<FixtureDoc> {
 
 /// 3 notebooks, 2 PDFs, 1 EPUB, 2 folders, all last modified long ago ([`OLD_MS`]).
 pub fn library() -> Vec<FixtureDoc> {
+    library_from(41)
+}
+
+/// The same shape with other documents (other ids and contents): another account's library.
+pub fn other_library() -> Vec<FixtureDoc> {
+    library_from(97)
+}
+
+fn library_from(seed: u64) -> Vec<FixtureDoc> {
     touched(
         fixtures::library(
-            41,
+            seed,
             &LibraryShape {
                 notebooks: 3,
                 pdfs: 2,

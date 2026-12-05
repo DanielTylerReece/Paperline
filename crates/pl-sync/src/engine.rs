@@ -172,6 +172,9 @@ pub enum SyncNotice {
         /// SHA-256 of the rejected certificate.
         fingerprint_sha256: String,
     },
+    /// "The library on this computer could not be opened": the account's catalogue failed to open (not a newer
+    /// Paperline's, which is `LocalDataNewer`); opening is tried again with the next adoption.
+    LocalDataUnavailable,
     /// Local data written by a newer Paperline (ACC-09) (CR-B4).
     LocalDataNewer {
         /// Schema on disk.

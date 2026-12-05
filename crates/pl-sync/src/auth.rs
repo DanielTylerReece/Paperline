@@ -37,6 +37,7 @@ mod jwt;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,6 +136,9 @@ pub struct Auth {
     published: StdMutex<Option<Published>>,
     /// The account the last user token named, outside `state` so `account` does not wait behind a refresh.
     info: StdMutex<Option<AccountInfo>>,
+    /// Counts the device tokens `pair` has installed, so a caller can tell a pairing that failed after
+    /// `device/new` replaced the token (B6) from one that changed nothing.
+    device_generation: AtomicU64,
     /// Milliseconds on `CLOCK_BOOTTIME` ([`boottime_ms`]); tests inject theirs.
     clock: fn() -> i64,
 }
@@ -305,6 +309,7 @@ impl Auth {
             state: Mutex::new(State::default()),
             published: StdMutex::new(None),
             info: StdMutex::new(None),
+            device_generation: AtomicU64::new(0),
             clock: boottime_ms,
         }
     }
@@ -383,6 +388,7 @@ impl Auth {
         let device = token_from_body(&reply.body)?;
         let mut state = self.state.lock().await;
         state.device = Some(copy(&device));
+        self.device_generation.fetch_add(1, Ordering::AcqRel);
         self.set_user(&mut state, None);
         state.failed = None;
         self.set_info(None);
@@ -470,6 +476,12 @@ impl Auth {
         *state = State::default();
         self.set_info(None);
         Ok(())
+    }
+
+    /// How many device tokens `pair` has installed: a pairing that changed it and then failed (on the first user
+    /// token) still replaced the device token.
+    pub(crate) fn device_generation(&self) -> u64 {
+        self.device_generation.load(Ordering::Acquire)
     }
 
     /// Whether a device token is held (memory or keyring).

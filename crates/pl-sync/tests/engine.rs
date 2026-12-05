@@ -27,7 +27,10 @@ use pl_sync::mirror::MirrorOutcome;
 use pl_sync::notify::PollSchedule;
 use pl_sync::server::ServerKind;
 use pl_testkit::fault::{Fault, FaultProxy};
-use support::{ACCOUNT, CODE, DEVICE_TOKEN, Logs, MockCloud, TestKeyring, library, touched};
+use support::{
+    ACCOUNT, CODE, DEVICE_TOKEN, Logs, MockCloud, OTHER_ACCOUNT, TestKeyring, library,
+    other_library, touched,
+};
 
 const DEVICE: uuid::Uuid = uuid::uuid!("22222222-0000-4000-8000-000000000001");
 const OTHER_DEVICE: &str = "33333333-0000-4000-8000-000000000003";
@@ -1675,4 +1678,187 @@ fn an_unusable_ca_file_still_shows_the_cached_library() {
     handle.sync_now();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(rig.requests(), requests, "nothing is synced");
+}
+
+/// The document ids of a fixture library.
+fn ids(docs: &[pl_format::fixtures::FixtureDoc]) -> std::collections::BTreeSet<DocId> {
+    docs.iter().map(|doc| doc.id).collect()
+}
+
+/// The document ids a catalogue holds.
+fn ids_in(store: &StoreHandle) -> std::collections::BTreeSet<DocId> {
+    store.snapshot().docs.iter().map(|row| row.id).collect()
+}
+
+/// The catalogue of `account` on `server` under `dir`, opened once the engines have let go of it.
+fn catalogue_of(dir: &Path, server: &ServerKind, account: &str) -> StoreHandle {
+    let paths = Paths::for_tests(dir).account_dir(&AccountKey::derive(&server.origin(), account));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match StoreHandle::open(&paths) {
+            Ok(store) => return store,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// Every event up to the first `want` within `limit` (that one last); panics listing them if it never came.
+fn events_until(
+    events: &Receiver<SyncEvent>,
+    limit: Duration,
+    want: impl Fn(&SyncEvent) -> bool,
+) -> Vec<SyncEvent> {
+    let deadline = Instant::now() + limit;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match events.recv_timeout(left) {
+            Ok(event) => {
+                let done = want(&event);
+                seen.push(event);
+                if done {
+                    return seen;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    panic!("no matching event within {limit:?}; saw {seen:?}");
+}
+
+fn paired_with(account: &str) -> impl Fn(&SyncEvent) -> bool + '_ {
+    move |e| matches!(e, SyncEvent::Paired(info) if info.account_id == account)
+}
+
+#[test]
+fn a_re_pairing_whose_user_token_fails_never_mirrors_the_new_account_into_the_old_library() {
+    // B6 review I1 (a): `device/new` replaced the device token, then `user/new` failed. That is a pairing left
+    // pending, not a failed one, and the new token names another account: the first poll that gets a user token
+    // (here the next start's, since a failed refresh is repeated for 30 s) finds that out before reading anything
+    // under /sync and switches to that account's library.
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.cloud.set(|s| {
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.user_status = 503;
+    });
+    rig.cloud.install(&other_library(), Schema::V3);
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the new device token", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(
+            e,
+            SyncEvent::PairFailed(_) | SyncEvent::MirrorDone(_) | SyncEvent::Paired(_)
+        )
+    });
+    assert!(rig.handle.status().paired);
+    stop(&rig);
+    rig.cloud.set(|s| s.user_status = 200);
+    let handle = rig.restart(AT_STARTUP);
+    let events = handle.events();
+    let seen = events_until(&events, Duration::from_secs(10), paired_with(OTHER_ACCOUNT));
+    assert!(
+        !seen.iter().any(|e| matches!(e, SyncEvent::MirrorDone(_))),
+        "nothing was mirrored before the switch ({seen:?})"
+    );
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(ids_in(&handle.store().unwrap()), ids(&other_library()));
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    assert_eq!(
+        ids_in(&catalogue_of(rig.dir.path(), &server, ACCOUNT)),
+        ids(&library()),
+        "the old account's library never received the new account's documents"
+    );
+}
+
+#[test]
+fn an_account_file_that_names_another_account_than_the_token_is_corrected_before_anything_is_mirrored()
+ {
+    // B6 review I1 (b): a re-pairing to another account whose account file could not be written leaves the old
+    // file; the next start opens that account's library from it, and its first poll finds that the token names the
+    // other account before reading anything under /sync.
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let servers = Paths::for_tests(rig.dir.path()).data.join("servers");
+    rig.wait_for_socket();
+    let sockets = rig.cloud.sockets_accepted();
+    rig.cloud.set(|s| s.account = OTHER_ACCOUNT.to_owned());
+    rig.cloud.install(&other_library(), Schema::V3);
+    std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o500)).unwrap();
+    rig.handle.pair(CODE.to_owned());
+    wait(
+        &rig.events,
+        Duration::from_secs(10),
+        paired_with(OTHER_ACCOUNT),
+    );
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "a notification socket for the new account (M3)",
+        || rig.cloud.sockets_accepted() > sockets,
+    );
+    stop(&rig);
+    let handle = rig.restart(AT_STARTUP);
+    let events = handle.events();
+    let seen = events_until(&events, Duration::from_secs(10), paired_with(OTHER_ACCOUNT));
+    assert!(
+        !seen.iter().any(|e| matches!(e, SyncEvent::MirrorDone(_))),
+        "nothing was mirrored into the account file's library ({seen:?})"
+    );
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(
+        handle.account_paths().unwrap().data_dir,
+        Paths::for_tests(rig.dir.path())
+            .account_dir(&AccountKey::derive(&server.origin(), OTHER_ACCOUNT))
+            .data_dir
+    );
+    assert_eq!(ids_in(&handle.store().unwrap()), ids(&other_library()));
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        ids_in(&catalogue_of(rig.dir.path(), &server, ACCOUNT)),
+        ids(&library()),
+        "the account file's library never received the other account's documents"
+    );
+}
+
+#[test]
+fn a_pairing_whose_library_cannot_be_opened_is_still_reported_as_paired() {
+    // B6 review M7: the device token is stored, so the pairing worked; the library that did not open is a notice,
+    // not a PairFailed next to `paired: true`.
+    let rig = Rig::new(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let data_dir = Paths::for_tests(rig.dir.path())
+        .account_dir(&AccountKey::derive(&server.origin(), ACCOUNT))
+        .data_dir;
+    std::fs::create_dir_all(data_dir.parent().unwrap()).unwrap();
+    std::fs::write(&data_dir, b"a file where the account's directory goes").unwrap();
+    rig.handle.pair(CODE.to_owned());
+    let event = wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))
+    });
+    assert!(matches!(event, SyncEvent::Paired(_)), "{event:?}");
+    let status = rig.handle.status();
+    assert!(status.paired);
+    assert_eq!(status.notice, Some(SyncNotice::LocalDataUnavailable));
+    assert!(rig.handle.store().is_none());
 }

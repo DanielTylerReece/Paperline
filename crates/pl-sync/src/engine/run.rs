@@ -20,7 +20,11 @@
 //!
 //! **Accounts.** A pairing whose first user token fails after the device token was stored is "paired, user
 //! token pending" (B3): the engine adopts the account (one `Auth::account` call) on the next trigger,
-//! as it does at startup for a device token without an account file. Opening an account's catalogue is a
+//! as it does at startup for a device token without an account file. Before a poll or a verify reads anything
+//! under `/sync`, it checks that the device token names the open account (`AccountKey::derive` of the token's
+//! account): a re-pairing to another account, or a keyring that changed under the account file, switches to
+//! that account's catalogue instead of mirroring one account into another. A pairing stops the running poll and
+//! verify, and polls wait for it, so the device token cannot change under one. Opening an account's catalogue is a
 //! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
 //! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
 
@@ -119,6 +123,13 @@ enum PairFailure {
     Pending(SyncError),
 }
 
+/// What an account job (poll, verify) found: its result, or that the device token names another account than the
+/// open one (then nothing under `/sync` was read).
+enum Checked<T> {
+    Done(T, AccountInfo),
+    OtherAccount(AccountInfo),
+}
+
 /// A finished job.
 enum Done {
     /// Whether a device token is stored.
@@ -130,8 +141,8 @@ enum Done {
     },
     Pair(Result<AccountInfo, PairFailure>),
     Adopt(Result<AccountInfo, SyncError>),
-    /// The outcome and, when the token names one, the account (announced once per run).
-    Poll(Result<(MirrorOutcome, Option<AccountInfo>), SyncError>),
+    /// The outcome and the account (announced once per run).
+    Poll(Result<Checked<MirrorOutcome>, SyncError>),
     Fetch {
         doc: DocId,
         partial: bool,
@@ -141,7 +152,7 @@ enum Done {
         doc: DocId,
         result: Result<(), SyncError>,
     },
-    Verify(Result<VerifyReport, SyncError>),
+    Verify(Result<Checked<VerifyReport>, SyncError>),
     /// Whether the server is an rmfakecloud on the LAN (prefetch rule), resolved after startup.
     Lan(bool),
 }
@@ -269,15 +280,32 @@ async fn pair_flow(
             Err(error) => return Err(PairFailure::Refused(pair_error(error))),
         }
     }
-    // A re-pairing keeps the earlier pairing whatever happens, so only a first pairing can be left pending.
-    let had_token = auth.has_device_token().await.unwrap_or(false);
+    // A first pairing and a re-pairing alike: once `device/new` has answered, its token replaced any earlier one,
+    // so a failure after that leaves the new device token in place (paired, its account still to learn).
+    let before = auth.device_generation();
     match auth.pair(&code).await {
         Ok(info) => Ok(info),
-        Err(error) if !had_token && auth.has_device_token().await.unwrap_or(false) => {
-            Err(PairFailure::Pending(error))
-        }
+        Err(error) if auth.device_generation() != before => Err(PairFailure::Pending(error)),
         Err(error) => Err(PairFailure::Refused(pair_error(error))),
     }
+}
+
+/// Runs `work` (a poll, a verify) for the account `key` only if the device token names that account
+/// (`AccountKey::derive` of the account the user token names): a token from a re-pairing, or a keyring that changed
+/// under the account file, is never used to mirror one account into another account's catalogue.
+async fn checked<T>(
+    auth: &Auth,
+    origin: &str,
+    key: &AccountKey,
+    work: impl Future<Output = Result<T, SyncError>>,
+) -> Result<Checked<T>, SyncError> {
+    // Sync10, NotPaired and Unauthorized come from here, before anything under /sync is asked.
+    auth.user_token().await?;
+    let info = auth.account().await?.ok_or(SyncError::NotPaired)?;
+    if AccountKey::derive(origin, &info.account_id) != *key {
+        return Ok(Checked::OtherAccount(info));
+    }
+    Ok(Checked::Done(work.await?, info))
 }
 
 async fn next_notify(
@@ -619,6 +647,8 @@ impl Engine {
             }
             Err(error) => {
                 tracing::error!(%error, "the account's local data could not be opened");
+                self.status.notice = Some(SyncNotice::LocalDataUnavailable);
+                self.publish();
                 self.open_failed();
             }
         }
@@ -648,6 +678,9 @@ impl Engine {
             // An unusable CA file: the cached library is still shown (ACC-08); nothing is synced.
             _ => None,
         };
+        if self.status.notice == Some(SyncNotice::LocalDataUnavailable) {
+            self.status.notice = None;
+        }
         self.publish();
         self.shared.local.store(Some(Arc::new(Local {
             store,
@@ -657,12 +690,12 @@ impl Engine {
         self.account = Some(Account { key, paths, mirror });
     }
 
-    /// The account did not open: a pairing that waited for it is still a failed one (B6 review M7 changes this),
-    /// an adoption is tried again by the next trigger.
+    /// The account did not open (its notice says why). A pairing that waited for it is still reported: the device
+    /// token is stored, so `paired` is true and `Paired` says so (B6 review M7); an adoption is tried again by the
+    /// next trigger.
     fn open_failed(&mut self) {
-        if let Some(AfterOpen::Paired(_)) = self.after_open.take() {
-            self.publish();
-            self.emit(SyncEvent::PairFailed(PairError::Other(0)));
+        if let Some(AfterOpen::Paired(info)) = self.after_open.take() {
+            self.report_pairing(info);
         }
     }
 
@@ -697,12 +730,16 @@ impl Engine {
         ) {
             self.status.notice = None;
         }
-        self.halted = false;
+        if !matches!(self.status.notice, Some(SyncNotice::LocalDataNewer { .. })) {
+            self.halted = false;
+        }
         self.announced = true;
         self.publish();
         self.emit(SyncEvent::Paired(info));
-        self.start_notifications();
-        self.start_poll(Trigger::Strong);
+        if self.account.is_some() {
+            self.start_notifications();
+            self.start_poll(Trigger::Strong);
+        }
     }
 
     /// The token's account is open: reported once per run, then polled.
@@ -747,18 +784,32 @@ impl Engine {
             return;
         }
         if self.account.is_some() || self.opening.is_some() {
-            // Another account on the same server: nothing of the old one may run on.
+            // Another account on the same server: nothing of the old one may run on, and the notification socket is
+            // authenticated as the old account's user (B6 review M3).
             self.cancel_jobs(|job| job.uses_account() || job == Job::Open)
                 .await;
             self.opening = None;
             self.poll_again = None;
             self.clear_background();
             self.requested.clear();
+            self.stop_notifications();
             self.release_account().await;
+            // The new account is announced.
+            self.announced = false;
         }
         let (file, written) = (self.account_file.clone(), key.clone());
         if let Err(error) = blocking(move || account::write(&file, &written)).await {
-            tracing::warn!(%error, "the account file was not written; the next start adopts the account online");
+            // An older account file would make the next start show that account's library first (its first poll's
+            // check then switches back here); without one, the next start adopts the account online.
+            let file = self.account_file.clone();
+            match blocking(move || account::remove(&file)).await {
+                Ok(()) => {
+                    tracing::warn!(%error, "the account file was not written; the next start adopts the account online")
+                }
+                Err(_) => {
+                    tracing::warn!(%error, "the account file was not written and the old one stays; the next start corrects the account with its first poll")
+                }
+            }
         }
         self.after_open = Some(then);
         self.start_open(key);
@@ -803,9 +854,12 @@ impl Engine {
         if trigger == Trigger::Weak && self.waiting() {
             return;
         }
-        // While the startup is settling, a catalogue opens or a poll runs, the trigger waits as one follow-up (as
-        // strong as the strongest that asked); `resume` starts it.
-        if self.starting || self.opening.is_some() || self.is_running(|job| job == Job::Poll) {
+        // While the startup is settling, a catalogue opens, a poll runs or a pairing may change the device token,
+        // the trigger waits as one follow-up (as strong as the strongest that asked); `resume` starts it.
+        if self.starting
+            || self.opening.is_some()
+            || self.is_running(|job| matches!(job, Job::Poll | Job::Pair))
+        {
             self.poll_again = Some(match self.poll_again {
                 Some(Trigger::Strong) => Trigger::Strong,
                 _ => trigger,
@@ -816,29 +870,26 @@ impl Engine {
             self.start_adopt();
             return;
         }
-        let (Some(auth), Some(mirror)) = (
-            self.auth.clone(),
-            self.account
-                .as_ref()
-                .and_then(|account| account.mirror.clone()),
-        ) else {
+        let Some((auth, mirror, key)) = self.account_job() else {
             return;
         };
         // This poll answers every trigger before it.
         self.poll_again = None;
         self.timer.polled(Instant::now());
+        let origin = self.server.origin();
         self.spawn(Job::Poll, async move {
-            let outcome = async {
-                // Sync10, NotPaired and Unauthorized come from here, before anything under /sync is asked.
-                auth.user_token().await?;
-                let outcome = mirror.poll().await?;
-                // The account the token names (cached with it): announced once per run.
-                let info = auth.account().await.ok().flatten();
-                Ok((outcome, info))
-            }
-            .await;
-            Done::Poll(outcome)
+            Done::Poll(checked(&auth, &origin, &key, mirror.poll()).await)
         });
+    }
+
+    /// What a poll or a verify of the open account needs.
+    fn account_job(&self) -> Option<(Arc<Auth>, Arc<Mirror>, AccountKey)> {
+        let account = self.account.as_ref()?;
+        Some((
+            self.auth.clone()?,
+            account.mirror.clone()?,
+            account.key.clone(),
+        ))
     }
 
     fn start_adopt(&mut self) {
@@ -964,7 +1015,7 @@ impl Engine {
         if self.poll_again.is_some()
             && !self.starting
             && self.opening.is_none()
-            && !self.is_running(|job| job == Job::Poll)
+            && !self.is_running(|job| matches!(job, Job::Poll | Job::Pair))
             && let Some(trigger) = self.poll_again.take()
         {
             self.start_poll(trigger);
@@ -1063,7 +1114,7 @@ impl Engine {
 
     async fn command(&mut self, command: Command) {
         match command {
-            Command::Pair(code) => self.pair(code),
+            Command::Pair(code) => self.pair(code).await,
             Command::Unpair { delete_cache } => self.unpair(delete_cache).await,
             Command::SyncNow => {
                 // The only command that overrides the backoff (`retry_attempt` and the busy count are kept).
@@ -1107,14 +1158,16 @@ impl Engine {
                 });
             }
             Command::Verify => {
-                if self.is_running(|job| job == Job::Verify) {
+                // One at a time; none while a pairing may change the device token.
+                if self.is_running(|job| matches!(job, Job::Verify | Job::Pair)) {
                     return;
                 }
-                let Some(mirror) = self.mirror() else {
+                let Some((auth, mirror, key)) = self.account_job() else {
                     return;
                 };
+                let origin = self.server.origin();
                 self.spawn(Job::Verify, async move {
-                    Done::Verify(mirror.verify_library().await)
+                    Done::Verify(checked(&auth, &origin, &key, mirror.verify_library()).await)
                 });
             }
             Command::Schedule(schedule) => self.timer.set(schedule),
@@ -1122,7 +1175,7 @@ impl Engine {
         }
     }
 
-    fn pair(&mut self, code: String) {
+    async fn pair(&mut self, code: String) {
         if self.is_running(|job| job == Job::Pair) {
             tracing::debug!("a pairing is already running; the new code is ignored");
             return;
@@ -1131,6 +1184,13 @@ impl Engine {
             self.emit(SyncEvent::PairFailed(PairError::Other(0)));
             return;
         };
+        // The pairing can replace the device token, so nothing may be reading under /sync with it meanwhile: the
+        // running poll and verify stop (a stopped poll runs again afterwards, as a follow-up).
+        if self.is_running(|job| job == Job::Poll) {
+            self.poll_again = Some(Trigger::Strong);
+        }
+        self.cancel_jobs(|job| matches!(job, Job::Poll | Job::Verify))
+            .await;
         let server = self.server.clone();
         self.spawn(Job::Pair, async move {
             Done::Pair(pair_flow(http, server, auth, code).await)
@@ -1187,10 +1247,16 @@ impl Engine {
                 self.emit(SyncEvent::PairFailed(error));
             }
             Done::Pair(Err(PairFailure::Pending(error))) => {
-                // The code was used and the device token is stored: paired, the account follows with the first
-                // user token (on the retry this schedules, or the next trigger).
+                // The code was used and the new device token is in place: paired, the account follows with the first
+                // user token (on the retry this schedules, or the next trigger), whose check switches to it if it is
+                // not the open one.
                 tracing::warn!(%error, "paired, but the first user token failed: the account is adopted later");
                 self.status.paired = true;
+                if self.status.notice == Some(SyncNotice::RePairNeeded) {
+                    self.status.notice = None;
+                }
+                // The new token is tried with the retry, not after the old one's hour.
+                self.repair_at = None;
                 self.publish();
                 self.poll_failed(error);
                 if !self.waiting() && !self.halted {
@@ -1203,7 +1269,8 @@ impl Engine {
             Done::Adopt(Err(error)) => self.poll_failed(error),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Done::Poll(result) => match result {
-                Ok((outcome, info)) => self.poll_succeeded(outcome, info),
+                Ok(Checked::Done(outcome, info)) => self.poll_succeeded(outcome, info),
+                Ok(Checked::OtherAccount(info)) => self.switch_to(info).await,
                 Err(error) => self.poll_failed(error),
             },
             Done::Fetch {
@@ -1236,7 +1303,8 @@ impl Engine {
                     self.emit(SyncEvent::PayloadFailed(doc));
                 }
             },
-            Done::Verify(Ok(report)) => self.emit(SyncEvent::Verified(report)),
+            Done::Verify(Ok(Checked::Done(report, _))) => self.emit(SyncEvent::Verified(report)),
+            Done::Verify(Ok(Checked::OtherAccount(info))) => self.switch_to(info).await,
             Done::Verify(Err(error)) => self.poll_failed(error),
             Done::Lan(lan) => self.lan = lan,
         }
@@ -1269,7 +1337,16 @@ impl Engine {
         }
     }
 
-    fn poll_succeeded(&mut self, outcome: MirrorOutcome, info: Option<AccountInfo>) {
+    /// The device token names another account than the open one: its catalogue replaces the open one (nothing was
+    /// mirrored), then it is announced and polled.
+    async fn switch_to(&mut self, info: AccountInfo) {
+        tracing::warn!(
+            "the device token names another account than the open library: switching to that account's library"
+        );
+        self.adopt(&info, AfterOpen::Adopted(info.clone())).await;
+    }
+
+    fn poll_succeeded(&mut self, outcome: MirrorOutcome, info: AccountInfo) {
         let came_back = self.offline_announced;
         self.status.connected = true;
         self.offline_announced = false;
@@ -1302,9 +1379,7 @@ impl Engine {
         // B5 ends the notification task on a dead device token or a refused account; a poll that works again
         // brings it back.
         self.start_notifications();
-        if let Some(info) = info {
-            self.announce(info);
-        }
+        self.announce(info);
         let updated = matches!(outcome, MirrorOutcome::Updated { .. });
         self.emit(SyncEvent::MirrorDone(outcome));
         if updated && self.lan {
