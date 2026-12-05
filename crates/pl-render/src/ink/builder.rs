@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `MeshBuilder`: one layer's ink meshes in draw order, split before 16-bit indices overflow.
-//! Capsule quads by Task C5; outline fills (in `outline.rs`) by C6.
+//! Capsule quads by Task C5; outline fills (in `outline.rs`) and the memory budget by C6.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -17,6 +17,9 @@
     )
 )]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use crate::geom::Rect;
 use crate::ink::{Blend, InkMesh, InkVertex, MAX_MESH_VERTICES, corner, outline};
 use crate::pens::InkClass;
@@ -27,6 +30,178 @@ const QUAD_VERTICES: usize = MAX_MESH_VERTICES / 4 * 4;
 /// Indices of those quads.
 const QUAD_INDICES: usize = QUAD_VERTICES / 4 * 6;
 
+/// Bytes of mesh memory a page's ink may hold (Task C6): the capacity of every vertex, index,
+/// highlight and image list plus one [`InkMesh`] header per mesh. Shared by every builder of one
+/// [`crate::ink::tessellate_page`] call; a builder from [`MeshBuilder::new`] has no limit.
+pub(crate) struct InkBudget {
+    left: AtomicU64,
+    truncated: AtomicBool,
+}
+
+impl InkBudget {
+    /// A budget of `bytes`.
+    pub(crate) fn new(bytes: u64) -> Arc<InkBudget> {
+        Arc::new(InkBudget {
+            left: AtomicU64::new(bytes),
+            truncated: AtomicBool::new(false),
+        })
+    }
+
+    /// Takes `bytes`; false, taking nothing, when fewer are left.
+    fn take(&self, bytes: u64) -> bool {
+        self.left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    /// Takes `bytes` for something that must be kept (one mesh header); false, and the ink is
+    /// marked truncated, when fewer are left.
+    pub(crate) fn charge(&self, bytes: u64) -> bool {
+        let ok = self.take(bytes);
+        if !ok {
+            self.mark_truncated();
+        }
+        ok
+    }
+
+    /// Gives back `bytes` that were taken.
+    pub(crate) fn refund(&self, bytes: u64) {
+        // Saturating: a refund never exceeds what was taken, so this never really clamps.
+        self.left
+            .update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.saturating_add(bytes)
+            });
+    }
+
+    /// Records that something was left out (budget or memory exhausted).
+    pub(crate) fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Release);
+    }
+
+    /// True once anything was left out.
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Acquire)
+    }
+
+    /// Makes room in `list` for `additional` more items, never past `limit` items: doubles the
+    /// capacity when the budget allows, else grows to exactly what is needed, and takes the
+    /// capacity it adds from the budget. False (and the ink marked truncated) when neither the
+    /// budget nor the allocator can give that much, or the result would pass `limit`.
+    pub(crate) fn grow<T>(&self, list: &mut Vec<T>, additional: usize, limit: usize) -> bool {
+        let (len, cap) = (list.len(), list.capacity());
+        let Some(need) = len.checked_add(additional).filter(|&n| n <= limit) else {
+            self.mark_truncated();
+            return false;
+        };
+        if need <= cap {
+            return true;
+        }
+        let doubled = cap.saturating_mul(2).max(need).min(limit);
+        if (doubled > need && self.reserve(list, doubled)) || self.reserve(list, need) {
+            return true;
+        }
+        self.mark_truncated();
+        false
+    }
+
+    /// Grows `list`'s capacity to `target` items when the budget and the allocator both allow it.
+    fn reserve<T>(&self, list: &mut Vec<T>, target: usize) -> bool {
+        let (len, cap) = (list.len(), list.capacity());
+        let size = std::mem::size_of::<T>() as u64;
+        let bytes = target.saturating_sub(cap) as u64 * size;
+        if !self.take(bytes) {
+            return false;
+        }
+        if list.try_reserve_exact(target.saturating_sub(len)).is_err() {
+            self.refund(bytes);
+            return false;
+        }
+        // The allocator may round up: count what it really gave, even past the budget (bytes).
+        let extra = list.capacity().saturating_sub(target) as u64 * size;
+        if extra > 0 {
+            self.left
+                .update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.saturating_sub(extra)
+                });
+        }
+        true
+    }
+
+    /// Releases a list's spare capacity when it exceeds a quarter of its length (geometric growth
+    /// can leave up to half of it unused) and gives it back to the budget; a nearly full list is
+    /// kept as it is.
+    pub(crate) fn trim<T>(&self, list: &mut Vec<T>) {
+        let (len, cap) = (list.len(), list.capacity());
+        if cap - len > len / 4 {
+            list.shrink_to_fit();
+            let freed = cap.saturating_sub(list.capacity());
+            self.refund(freed as u64 * std::mem::size_of::<T>() as u64);
+        }
+    }
+
+    /// Drops `list`, giving its capacity back.
+    pub(crate) fn release<T>(&self, list: Vec<T>) {
+        self.refund(list.capacity() as u64 * std::mem::size_of::<T>() as u64);
+    }
+}
+
+/// What a run's lists count against: one page's shared budget, or nothing (a builder from
+/// [`MeshBuilder::new`]: bounded only by its strokes, and costing nothing to make).
+pub(crate) type Budget = Option<Arc<InkBudget>>;
+
+/// [`InkBudget::grow`], or without a budget the same growth bounded only by `limit` and memory.
+/// Without a budget a refusal is logged here (a budgeted page logs once, at its end).
+pub(crate) fn grow<T>(budget: &Budget, list: &mut Vec<T>, additional: usize, limit: usize) -> bool {
+    if let Some(b) = budget {
+        return b.grow(list, additional, limit);
+    }
+    let (len, cap) = (list.len(), list.capacity());
+    let Some(need) = len.checked_add(additional).filter(|&n| n <= limit) else {
+        return false;
+    };
+    if need <= cap {
+        return true;
+    }
+    let target = cap.saturating_mul(2).max(need).min(limit);
+    let ok =
+        list.try_reserve_exact(target - len).is_ok() || list.try_reserve_exact(need - len).is_ok();
+    if !ok {
+        tracing::warn!("no memory for an ink mesh; the rest of the stroke is not drawn");
+    }
+    ok
+}
+
+/// [`InkBudget::trim`], or without a budget the same trim.
+pub(crate) fn trim<T>(budget: &Budget, list: &mut Vec<T>) {
+    match budget {
+        Some(b) => b.trim(list),
+        None => {
+            if list.capacity() - list.len() > list.len() / 4 {
+                list.shrink_to_fit();
+            }
+        }
+    }
+}
+
+/// Drops `list`, giving its capacity back to the budget if there is one.
+pub(crate) fn release<T>(budget: &Budget, list: Vec<T>) {
+    if let Some(b) = budget {
+        b.release(list);
+    }
+}
+
+/// [`InkBudget::charge`]; always true without a budget.
+pub(crate) fn charge(budget: &Budget, bytes: u64) -> bool {
+    budget.as_ref().is_none_or(|b| b.charge(bytes))
+}
+
+/// True once the budget left something out; never without one.
+pub(crate) fn truncated(budget: &Budget) -> bool {
+    budget.as_ref().is_some_and(|b| b.truncated())
+}
+
 /// Accumulates one layer's meshes in draw order (spec §8.4: per page, layer and chunk).
 pub struct MeshBuilder {
     layer: u8,
@@ -36,6 +211,10 @@ pub struct MeshBuilder {
     done: Vec<InkMesh>,
     /// Segment list lent to pen models for capsule strokes, kept between strokes.
     scratch: Vec<Seg>,
+    /// Memory this builder's meshes may hold (shared by a page's builders); `None` = unbounded.
+    budget: Budget,
+    /// Strokes handed to the builder so far, of any kind.
+    strokes: u64,
 }
 
 /// The mesh being filled: class and blend fixed; translucent geometry is kept until `finish`.
@@ -46,12 +225,31 @@ pub(crate) struct Run {
     pub(crate) indices: Vec<u16>,
     pub(crate) bbox: Option<Rect>,
     pub(crate) pending: Vec<StrokeGeom>,
+    /// Further meshes `outline::fill` produced when this one filled up, in draw order.
+    pub(crate) overflow: Vec<Run>,
+    /// Where the run's list capacity is counted (`None`: nowhere).
+    pub(crate) budget: Budget,
 }
 
 impl MeshBuilder {
     /// An empty builder for layer `layer`; `tolerance` (page units) is the outline flattening
-    /// tolerance, `epoch` the view epoch every mesh is stamped with.
+    /// tolerance, `epoch` the view epoch every mesh is stamped with. Its meshes are bounded only by
+    /// the strokes it is given; [`crate::ink::tessellate_page`] bounds a whole page.
     pub fn new(layer: u8, tolerance: f32, epoch: u64) -> MeshBuilder {
+        MeshBuilder::build(layer, tolerance, epoch, None)
+    }
+
+    /// A builder whose meshes count against `budget` (one page's builders share one).
+    pub(crate) fn with_budget(
+        layer: u8,
+        tolerance: f32,
+        epoch: u64,
+        budget: Arc<InkBudget>,
+    ) -> MeshBuilder {
+        MeshBuilder::build(layer, tolerance, epoch, Some(budget))
+    }
+
+    fn build(layer: u8, tolerance: f32, epoch: u64, budget: Budget) -> MeshBuilder {
         MeshBuilder {
             layer,
             tolerance,
@@ -59,12 +257,19 @@ impl MeshBuilder {
             open: None,
             done: Vec::new(),
             scratch: Vec::new(),
+            budget,
+            strokes: 0,
         }
     }
 
     /// Meshes closed so far (the one being filled is not counted).
     pub fn mesh_count(&self) -> u32 {
         u32::try_from(self.done.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Strokes handed to the builder so far (a pen model that draws nothing adds none).
+    pub(crate) fn strokes(&self) -> u64 {
+        self.strokes
     }
 
     /// Closes the mesh being filled and returns every mesh in draw order.
@@ -77,24 +282,25 @@ impl MeshBuilder {
 
     /// Appends one capsule quad per segment of `g` (spec §8.4 vertex contract): four vertices with
     /// the segment's ends, radii and colour and `corner = index | grain << 8`, indices
-    /// `[b, b+1, b+2, b+2, b+1, b+3]`. A mesh is closed before it would pass 65,535 vertices.
+    /// `[b, b+1, b+2, b+2, b+1, b+3]`. A mesh is closed before it would pass 65,535 vertices. When
+    /// the budget (or memory) runs out the rest of the stroke is left out.
     pub(crate) fn push_capsules(&mut self, g: &StrokeGeom) {
+        self.strokes += 1;
         let mut run = self.run_for(g, false);
         let [c0, c1, c2, c3] = [0, 1, 2, 3].map(|i| corner(i, g.grain));
         let mut lo = [f32::INFINITY; 2];
         let mut hi = [f32::NEG_INFINITY; 2];
         for (done, s) in g.segs.iter().enumerate() {
             if run.vertices.len() + 4 > QUAD_VERTICES {
-                grow(&mut run.bbox, lo, hi);
+                grow_bbox(&mut run.bbox, lo, hi);
                 (lo, hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
                 self.close_run(run);
-                run = Run::new(g.class, g.blend);
+                run = Run::new(g.class, g.blend, &self.budget);
             }
             if (run.vertices.len() + 4 > run.vertices.capacity()
                 || run.indices.len() + 6 > run.indices.capacity())
                 && !reserve(&mut run, g.segs.len() - done)
             {
-                tracing::warn!("no memory for an ink mesh; the rest of the stroke is not drawn");
                 break;
             }
             let Ok(b) = u16::try_from(run.vertices.len()) else {
@@ -117,19 +323,21 @@ impl MeshBuilder {
             lo = [lo[0].min(x0.min(x1) - r), lo[1].min(y0.min(y1) - r)];
             hi = [hi[0].max(x0.max(x1) + r), hi[1].max(y0.max(y1) + r)];
         }
-        grow(&mut run.bbox, lo, hi);
+        grow_bbox(&mut run.bbox, lo, hi);
         self.open = Some(run);
     }
 
-    /// Queues a translucent stroke; its outline is tessellated when its run closes (Task C6).
+    /// Queues a translucent stroke; its outline is tessellated when its run closes.
     pub(crate) fn push_outline(&mut self, g: StrokeGeom) {
+        self.strokes += 1;
         let mut run = self.run_for(&g, true);
         run.pending.push(g);
         self.open = Some(run);
     }
 
-    /// Queues an erase-area polygon; it is filled when its run closes (Task C6).
+    /// Queues an erase-area polygon; it is filled when its run closes.
     pub(crate) fn push_area(&mut self, g: StrokeGeom) {
+        self.strokes += 1;
         let mut run = self.run_for(&g, true);
         run.pending.push(g);
         self.open = Some(run);
@@ -150,30 +358,53 @@ impl MeshBuilder {
                 if let Some(run) = other {
                     self.close_run(run);
                 }
-                Run::new(g.class, g.blend)
+                Run::new(g.class, g.blend, &self.budget)
             }
         }
     }
 
-    /// Tessellates a run's queued strokes (Task C6) and keeps it as a mesh if it drew anything.
+    /// Tessellates a run's queued strokes (`outline::fill`) and keeps the run, and every further
+    /// mesh the fill filled, as meshes in order.
     fn close_run(&mut self, run: Run) {
-        let mut run = if run.pending.is_empty() {
-            run
-        } else {
-            outline::fill(run, self.tolerance)
-        };
-        if run.vertices.is_empty() {
+        if run.pending.is_empty() {
+            // Capsules: one mesh, never an overflow.
+            self.keep(run);
             return;
         }
-        trim(&mut run.vertices);
-        trim(&mut run.indices);
+        let mut run = outline::fill(run, self.tolerance);
+        let overflow = std::mem::take(&mut run.overflow);
+        self.keep(run);
+        for more in overflow {
+            self.keep(more);
+        }
+    }
+
+    /// Turns a closed run into a mesh if it drew anything and its header fits the budget.
+    #[inline]
+    fn keep(&mut self, run: Run) {
+        let Run {
+            class,
+            blend,
+            mut vertices,
+            mut indices,
+            bbox,
+            budget,
+            ..
+        } = run;
+        if vertices.is_empty() || !charge(&budget, MESH_HEADER) {
+            release(&budget, vertices);
+            release(&budget, indices);
+            return;
+        }
+        trim(&budget, &mut vertices);
+        trim(&budget, &mut indices);
         self.done.push(InkMesh {
-            vertices: run.vertices,
-            indices: run.indices,
-            bbox: run.bbox.unwrap_or_default(),
-            class: run.class,
+            vertices,
+            indices,
+            bbox: bbox.unwrap_or_default(),
+            class,
             layer: self.layer,
-            blend: run.blend,
+            blend,
             epoch: self.epoch,
         });
     }
@@ -190,8 +421,12 @@ impl MeshBuilder {
     }
 }
 
+/// Budget bytes one mesh's header takes (the [`InkMesh`] itself, outside its lists).
+const MESH_HEADER: u64 = std::mem::size_of::<InkMesh>() as u64;
+
 impl Run {
-    fn new(class: InkClass, blend: Blend) -> Run {
+    /// An empty run whose lists count against `budget`.
+    pub(crate) fn new(class: InkClass, blend: Blend, budget: &Budget) -> Run {
         Run {
             class,
             blend,
@@ -199,44 +434,43 @@ impl Run {
             indices: Vec::new(),
             bbox: None,
             pending: Vec::new(),
+            overflow: Vec::new(),
+            budget: budget.clone(),
+        }
+    }
+
+    /// A run of queued strokes `geoms`, as a builder hands it to `outline::fill`, with a page's
+    /// budget (`crate::ink::PAGE_INK_BUDGET`).
+    #[cfg(test)]
+    pub(crate) fn pending(class: InkClass, blend: Blend, geoms: Vec<StrokeGeom>) -> Run {
+        Run {
+            pending: geoms,
+            ..Run::new(
+                class,
+                blend,
+                &Some(InkBudget::new(crate::ink::PAGE_INK_BUDGET)),
+            )
         }
     }
 }
 
 /// Makes room in a capsule run for the next quad, sized for the `segs` quads still to come and
 /// grown geometrically across strokes, but never past one mesh: a stroke longer than a mesh does
-/// not reserve for its whole length. False when the allocation fails.
+/// not reserve for its whole length. False when the budget or the allocation refuses.
 fn reserve(run: &mut Run, segs: usize) -> bool {
     let len = run.vertices.len();
     let need = len
         .saturating_add(segs.saturating_mul(4))
         .min(QUAD_VERTICES);
-    let target = need
-        .max(run.vertices.capacity().saturating_mul(2))
-        .min(QUAD_VERTICES);
-    run.vertices
-        .try_reserve_exact(target.saturating_sub(len))
-        .is_ok()
-        && run
-            .indices
-            .try_reserve_exact(
-                (target / 4 * 6)
-                    .min(QUAD_INDICES)
-                    .saturating_sub(run.indices.len()),
-            )
-            .is_ok()
-}
-
-/// Releases a closed mesh's spare capacity when it exceeds a quarter of its length (geometric
-/// growth can leave up to half of it unused); a nearly full list is kept as it is.
-fn trim<T>(list: &mut Vec<T>) {
-    if list.capacity() - list.len() > list.len() / 4 {
-        list.shrink_to_fit();
-    }
+    let more = need.saturating_sub(len);
+    let index_need = (need / 4 * 6).min(QUAD_INDICES);
+    let index_more = index_need.saturating_sub(run.indices.len());
+    grow(&run.budget, &mut run.vertices, more, QUAD_VERTICES)
+        && grow(&run.budget, &mut run.indices, index_more, QUAD_INDICES)
 }
 
 /// Grows `bbox` to cover the box `lo..hi`; an empty box (nothing added) leaves it unchanged.
-fn grow(bbox: &mut Option<Rect>, lo: [f32; 2], hi: [f32; 2]) {
+pub(crate) fn grow_bbox(bbox: &mut Option<Rect>, lo: [f32; 2], hi: [f32; 2]) {
     let ([lx, ly], [hx, hy]) = (lo, hi);
     if !(lx <= hx && ly <= hy) {
         return;
@@ -742,5 +976,149 @@ mod tests {
             b.scratch.capacity() >= 9_999,
             "the list stays with the builder"
         );
+    }
+
+    // Task C6: the memory budget.
+
+    fn left(b: &InkBudget) -> u64 {
+        b.left.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn the_budget_grows_lists_by_doubling_charges_their_capacity_and_refunds_trims() {
+        let budget = InkBudget::new(1000);
+        let mut list: Vec<u64> = Vec::new();
+        assert!(budget.grow(&mut list, 10, 100));
+        assert_eq!((list.capacity(), left(&budget)), (10, 1000 - 80));
+        list.extend([0; 10]);
+        // Doubled to 20: 10 more items, 80 bytes.
+        assert!(budget.grow(&mut list, 1, 100));
+        assert_eq!((list.capacity(), left(&budget)), (20, 840));
+        // 105 more would pass the limit of 100 items: refused, nothing taken, marked truncated.
+        assert!(!budget.truncated());
+        assert!(!budget.grow(&mut list, 95, 100));
+        assert_eq!((list.capacity(), left(&budget)), (20, 840));
+        assert!(budget.truncated());
+        // From empty: 200 items (1,600 bytes) cannot be had; 120 (960 bytes) can.
+        let other = InkBudget::new(1000);
+        let mut big: Vec<u64> = Vec::with_capacity(0);
+        assert!(!other.grow(&mut big, 200, 1000), "1,600 bytes > 1,000");
+        assert_eq!((big.capacity(), left(&other)), (0, 1000));
+        assert!(other.grow(&mut big, 120, 1000), "960 bytes fit exactly");
+        assert_eq!(left(&other), 40);
+        // Trim: 10 of 20 used wastes more than a quarter; shrinking refunds 80 bytes.
+        budget.trim(&mut list);
+        assert_eq!((list.capacity(), left(&budget)), (10, 920));
+        budget.release(list);
+        assert_eq!(left(&budget), 1000);
+    }
+
+    #[test]
+    fn when_doubling_does_not_fit_the_budget_grows_to_exactly_what_is_needed() {
+        let budget = InkBudget::new(8 * 30);
+        let mut list: Vec<u64> = Vec::new();
+        assert!(budget.grow(&mut list, 16, 1000));
+        list.extend([0; 16]);
+        // Doubling to 32 needs 128 more bytes; only 112 are left, so it grows to exactly 17.
+        assert!(budget.grow(&mut list, 1, 1000));
+        assert_eq!((list.capacity(), left(&budget)), (17, 8 * 30 - 8 * 17));
+        assert!(!budget.truncated());
+    }
+
+    #[test]
+    fn a_builder_over_its_budget_keeps_what_fits_and_never_holds_more() {
+        // Positive control: an unbounded builder draws all 1,000 quads.
+        let mut b = MeshBuilder::new(0, 0.25, 0);
+        b.push_capsules(&chain(1000, 0xFF));
+        assert_eq!(
+            b.finish().iter().map(|m| m.vertices.len()).sum::<usize>(),
+            4000
+        );
+        // A budget of 300 quads' worth (140 bytes each, headers aside): fewer quads, all valid,
+        // and the lists' capacity within the budget.
+        let bytes = 300 * 140;
+        let budget = InkBudget::new(bytes);
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        b.push_capsules(&chain(1000, 0xFF));
+        for _ in 0..50 {
+            b.push_capsules(&chain(10, 0xFF));
+        }
+        let meshes = b.finish();
+        let quads: usize = meshes.iter().map(|m| m.vertices.len() / 4).sum();
+        assert!(quads > 0 && quads <= 300, "{quads}");
+        let held: u64 = meshes
+            .iter()
+            .map(|m| {
+                m.vertices.capacity() as u64 * 32 + m.indices.capacity() as u64 * 2 + MESH_HEADER
+            })
+            .sum();
+        assert!(held <= bytes, "{held} > {bytes}");
+        assert!(budget.truncated());
+        assert!(
+            meshes
+                .iter()
+                .all(|m| m.indices.iter().all(|&i| usize::from(i) < m.vertices.len()))
+        );
+    }
+
+    #[test]
+    fn outline_fills_count_against_the_budget_too() {
+        let translucent = |n: usize| {
+            let mut g = chain(n, 0xFF);
+            g.class = InkClass::Translucent;
+            g.blend = Blend::Multiply;
+            for (i, s) in g.segs.iter_mut().enumerate() {
+                // A zigzag, so the outline keeps its points.
+                s.p0[1] = (i % 2) as f32 * 3.0;
+                s.p1[1] = ((i + 1) % 2) as f32 * 3.0;
+            }
+            g
+        };
+        // One stroke's fill, unbounded: the unit of this test.
+        let mut b = MeshBuilder::new(0, 0.25, 0);
+        b.push_outline(translucent(30));
+        let one = b.finish().remove(0);
+        let (v1, i1) = (one.vertices.len(), one.indices.len());
+        let stroke_bytes = (v1 * 32 + i1 * 2) as u64;
+        // Positive control: unbounded, 40 strokes are all drawn.
+        let mut b = MeshBuilder::new(0, 0.25, 0);
+        for _ in 0..40 {
+            b.push_outline(translucent(30));
+        }
+        let all: usize = b.finish().iter().map(|m| m.vertices.len()).sum();
+        assert_eq!(all, 40 * v1);
+        // Room for three and a half strokes: exactly three are drawn (a fill is appended whole or
+        // not at all), and the lists hold no more than the budget.
+        let bytes = 3 * stroke_bytes + stroke_bytes / 2 + MESH_HEADER;
+        let budget = InkBudget::new(bytes);
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        for _ in 0..40 {
+            b.push_outline(translucent(30));
+        }
+        let meshes = b.finish();
+        assert_eq!(
+            meshes.iter().map(|m| m.vertices.len()).sum::<usize>(),
+            3 * v1
+        );
+        let held: u64 = meshes
+            .iter()
+            .map(|m| {
+                m.vertices.capacity() as u64 * 32 + m.indices.capacity() as u64 * 2 + MESH_HEADER
+            })
+            .sum();
+        assert!(held <= bytes, "{held} > {bytes}");
+        assert!(budget.truncated());
+    }
+
+    #[test]
+    fn strokes_counts_every_kind_of_push() {
+        let mut b = MeshBuilder::new(0, 0.25, 0);
+        b.push_capsules(&chain(2, 0xFF));
+        let mut t = chain(2, 0xFF);
+        t.class = InkClass::Translucent;
+        b.push_outline(t.clone());
+        t.area = true;
+        b.push_area(t);
+        assert_eq!(b.strokes(), 3);
     }
 }

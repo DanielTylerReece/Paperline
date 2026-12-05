@@ -59,7 +59,6 @@ pub(crate) enum Cap {
 pub(crate) struct StrokeGeom {
     pub(crate) class: InkClass,
     pub(crate) blend: Blend,
-    #[allow(dead_code)] // used by Task C6, which removes this line
     pub(crate) cap: Cap,
     /// 0..=1 grain strength, sampled in page space by the shader and by the CPU path.
     pub(crate) grain: f32,
@@ -164,6 +163,12 @@ impl Pens {
     pub(crate) fn pen(&self, tool: u32) -> Option<&Pen> {
         let kind = *self.by_tool.get(&tool)?;
         self.pens.iter().find(|p| p.kind == kind)
+    }
+
+    /// A GlyphRange highlight's colour: colour code `code` (or `argb`) with the highlighter's opacity,
+    /// rounded like the highlighter's own strokes (Task C6).
+    pub(crate) fn highlight_rgba(&self, code: u32, argb: Option<u32>) -> u32 {
+        with_opacity(palette::rgba(code, argb), self.cfg.highlighter.opacity)
     }
 }
 
