@@ -329,12 +329,20 @@ async fn run(
                 let since = Instant::now();
                 let ended = serve(stream, first, &own, &events, &cancel, &timing).await;
                 first = false;
+                let lasted = since.elapsed();
+                // Why, and after how long: tells a keepalive death (`Dead`, e.g. a server that never answers
+                // pings, B8's checklist) from a server's close or a broken socket. Ids and numbers only.
+                tracing::debug!(
+                    ended = ?ended,
+                    lasted_ms = u64::try_from(lasted.as_millis()).unwrap_or(u64::MAX),
+                    "notification socket ended"
+                );
                 if ended == Ended::Stopped
                     || !emit(&events, &cancel, NotifyEvent::Disconnected).await
                 {
                     return;
                 }
-                attempt = attempt_after(attempt, since.elapsed(), timing.stable);
+                attempt = attempt_after(attempt, lasted, timing.stable);
                 None
             }
             Err(Failure::Token(error)) if ends_task(&error) => {

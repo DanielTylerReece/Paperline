@@ -1016,6 +1016,9 @@ fn the_poll_timer_never_overflows() {
 #[tokio::test]
 async fn a_socket_that_stops_answering_is_found_dead_and_replaced() {
     let (url, mut conns) = server(0).await;
+    // Taken before the task exists: its keepalive clock starts later, so the 700 ms below is a true lower
+    // bound whatever the scheduler does.
+    let started = Instant::now();
     let (_n, mut events) = spawn_timed(http(), url, Tokens::new(false), keepalive(300, 400));
     // Accepted, then never read again: no pong, no FIN, no RST.
     let mut silent = accept(&mut conns).await;
@@ -1023,16 +1026,20 @@ async fn a_socket_that_stops_answering_is_found_dead_and_replaced() {
         next(&mut events, Duration::from_secs(2)).await,
         Some(NotifyEvent::Connected { first: true })
     );
-    let connected = Instant::now();
     assert_eq!(
         next(&mut events, Duration::from_secs(3)).await,
         Some(NotifyEvent::Disconnected),
         "300 ms of silence, a ping, then 400 ms without a frame: dead"
     );
+    let detected = started.elapsed();
+    eprintln!("dead socket detected {detected:?} after spawn (300 ms idle + 400 ms pong wait)");
     assert!(
-        connected.elapsed() >= Duration::from_millis(600),
-        "not before the ping's deadline: {:?}",
-        connected.elapsed()
+        detected >= Duration::from_millis(700),
+        "not before the ping's deadline: {detected:?}"
+    );
+    assert!(
+        detected < Duration::from_secs(2),
+        "within one keepalive cycle plus scheduling, not some later event: {detected:?}"
     );
     let _second = accept(&mut conns).await;
     assert_eq!(
@@ -1053,7 +1060,9 @@ async fn a_socket_that_stops_answering_is_found_dead_and_replaced() {
 async fn a_healthy_idle_socket_stays_open_across_ping_intervals() {
     let (url, mut conns) = server(0).await;
     let http = http();
-    let (_n, mut events) = spawn_timed(http.clone(), url, Tokens::new(false), keepalive(300, 400));
+    // A long pong wait costs nothing here (each pong comes back at once) and leaves no window for a false
+    // `Dead` on a loaded host (re-review N1).
+    let (_n, mut events) = spawn_timed(http.clone(), url, Tokens::new(false), keepalive(300, 2000));
     let mut conn = accept(&mut conns).await;
     assert_eq!(
         next(&mut events, Duration::from_secs(2)).await,
@@ -1140,4 +1149,91 @@ async fn a_close_from_the_server_is_answered() {
         next(&mut events, Duration::from_secs(2)).await,
         Some(NotifyEvent::Disconnected)
     );
+}
+
+// --- Fix round 2 (re-review N2: why a socket ended is logged) ---
+
+/// The events of the test's own thread as `LEVEL field=value …` lines (pl-sync has no tracing-subscriber; the
+/// same minimal subscriber as the mirror tests). The task runs on the test's thread (current-thread runtime).
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl Logs {
+    /// The "socket ended" lines, in order.
+    fn ended(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("notification socket ended"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        let mut line = event.metadata().level().to_string();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(line, " {}={value:?}", field.name());
+            },
+        );
+        self.0.lock().unwrap().push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn why_a_socket_ended_is_logged_without_url_or_token() {
+    let logs = Logs::default();
+    let _capture = tracing::subscriber::set_default(logs.clone());
+    let (url, mut conns) = server(0).await;
+    let (_n, mut events) = spawn_timed(http(), url, Tokens::new(false), keepalive(300, 400));
+    // First socket: never answers, so the keepalive finds it dead.
+    let _silent = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true })
+    );
+    assert_eq!(
+        next(&mut events, Duration::from_secs(3)).await,
+        Some(NotifyEvent::Disconnected)
+    );
+    // Second socket: the server closes it (what B8 must tell apart from a keepalive death).
+    let mut closing = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: false })
+    );
+    closing.ws.close(None).await.unwrap();
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Disconnected)
+    );
+    let ended = logs.ended();
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(
+        ended[0].starts_with("DEBUG")
+            && ended[0].contains("ended=Dead")
+            && ended[0].contains("lasted_ms="),
+        "{ended:?}"
+    );
+    assert!(ended[1].contains("ended=ClosedByServer"), "{ended:?}");
+    for line in logs.0.lock().unwrap().iter() {
+        assert!(
+            !line.contains("tok-") && !line.contains("127.0.0.1") && !line.contains("ws://"),
+            "no token, host or URL in any line: {line}"
+        );
+    }
 }
