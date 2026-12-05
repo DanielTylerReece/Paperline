@@ -120,6 +120,7 @@ fn before_info_arrives_pdf_pages_are_provisional() {
     let doc = fixtures::pdf_shell(2, b"%PDF placeholder".to_vec(), 2, &[]);
     let files = refs(&doc.files);
     let pages = describe_pages(KEY, &content_of(&doc.files), &as_refs(&files), None);
+    assert_eq!(pages.len(), 2);
     assert!(
         pages
             .iter()
@@ -210,17 +211,30 @@ fn methods_template_names_are_left_for_the_caller_to_resolve() {
 
 #[test]
 fn describing_2400_pages_is_linear_and_quick() {
-    let doc = fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), 2400, &[0, 1199, 2399]);
-    let files = refs(&doc.files);
-    let content = content_of(&doc.files);
-    let start = std::time::Instant::now();
-    let pages = describe_pages(KEY, &content, &as_refs(&files), Some(&boxes(2400)));
-    assert_eq!(pages.len(), 2400);
-    assert_eq!(pages.iter().filter(|p| p.rm.is_some()).count(), 3);
+    // The time grows with the page count, not faster: 2,400 pages against 240, each the fastest of
+    // five runs, with the fixture, `FileRef`s and Info built outside the timed region. Linear is a
+    // ratio near 10 (9.4 to 9.8 measured in a debug build); quadratic would be near 100. The bound
+    // leaves room for a loaded build host or CI runner.
+    let fastest = |n: u32| {
+        let doc = fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), n, &[0, n / 2 - 1, n - 1]);
+        let files = refs(&doc.files);
+        let file_refs = as_refs(&files);
+        let content = content_of(&doc.files);
+        let info = boxes(n as usize);
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let pages = describe_pages(KEY, &content, &file_refs, Some(&info));
+            best = best.min(start.elapsed());
+            assert_eq!(pages.len(), n as usize);
+            assert_eq!(pages.iter().filter(|p| p.rm.is_some()).count(), 3);
+        }
+        best
+    };
+    let (small, large) = (fastest(240), fastest(2400));
     assert!(
-        start.elapsed().as_millis() < 500,
-        "debug build: {:?}",
-        start.elapsed()
+        large < small * 20,
+        "2,400 pages took {large:?}, 240 pages {small:?}"
     );
 }
 
