@@ -6,14 +6,15 @@
 #             passes the clean history and finds the key once it is forced past the hook;
 #   bench:    scripts/bench-gate.sh passes the unchanged tree, exits 3 on a deliberate regression of >= +5 %
 #             instructions, exits 1 when a case that ran at the base is renamed (so never compared), passes a case
-#             removed and listed in bench-removed.toml, and passes a new case as new; `cargo xtask bench-coverage`
+#             removed and listed in bench-removed.toml, and passes a new case as new, each run restricted to pl-render
+#             (BENCH_GATE_ONLY_PACKAGE, which every CI job but guardrails refuses); `cargo xtask bench-coverage`
 #             passes the tree and fails a pub fn without a benchmark. scripts/tests/bench-gate.test.sh covers the
-#             gate's parsing (the removal list, new metrics and tools) with synthetic output;
+#             gate's parsing (the removal list, new metrics and tools) and package selection with synthetic output;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
 # The secret checks run with a no-rules GITLEAKS_CONFIG exported and the first bench-gate run with a GUNGRAUN_FILTER,
 # so the guards are also shown to ignore the environment.
-# Prints one PASS or FAIL line per check, 15 in all, then `guardrail self-test: <p> passed, <f> failed`.
+# Prints one PASS or FAIL line per check, 17 in all, then `guardrail self-test: <p> passed, <f> failed`.
 # Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
 # 2 = a setup step failed (nothing was proven).
 set -Eeuo pipefail
@@ -131,19 +132,30 @@ else
 fi
 reset_to_start
 
-# Bench gate. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
+# Bench gate. Every probe below edits only pl-render, so each run is restricted to it with BENCH_GATE_ONLY_PACKAGE
+# (bench_gate_only, which also checks the run said so). Every CI job but guardrails refuses that switch, so the CI
+# bench-gate job always compares every crate; the check after these runs shows it. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
 # to ignore the environment: it must still compare every case pl-render declares. The regression adds about eight
 # instructions per segment to stroke_polyline; the result is unchanged.
 mesh=crates/pl-render/src/mesh.rs
 cases=crates/pl-render/benches/cases.rs
+restricted='bench-gate: restricted to pl-render (guardrail self-test only)'
+gate_runs=0
+unrestricted=0
+bench_gate_only() { # [<VAR=value>...]: `run scripts/bench-gate.sh HEAD` restricted to pl-render, with those variables;
+  # counts the run, and counts it as unrestricted when its log does not start with $restricted
+  run env "$@" BENCH_GATE_ONLY_PACKAGE=pl-render scripts/bench-gate.sh HEAD
+  gate_runs=$((gate_runs + 1))
+  if [[ "$(head -n 1 "$log")" != "$restricted" ]]; then unrestricted=$((unrestricted + 1)); fi
+}
 declared=$(cargo run --locked --quiet -p xtask -- bench-cases "$cases" | wc -l)
-run env GUNGRAUN_FILTER='*::test_mesh::*' scripts/bench-gate.sh HEAD
+bench_gate_only GUNGRAUN_FILTER='*::test_mesh::*'
 verdict "bench-gate compares every case of an unchanged tree, ignoring GUNGRAUN_FILTER" 0 \
   "bench-gate: pl-render: $declared of $declared benchmarks at"
 if [[ -f "$mesh" ]] &&
   sed -i 's|^        let len = (dx \* dx + dy \* dy).sqrt();$|&\n        let len = (0..8).fold(len, \|acc, _\| std::hint::black_box(acc));|' "$mesh" &&
   grep -q 'black_box(acc)' "$mesh"; then
-  run scripts/bench-gate.sh HEAD
+  bench_gate_only
   verdict "bench-gate fails a deliberate instruction regression" 3 "bench-gate: REGRESSION against HEAD"
   pct=$(grep -oE 'Instructions:.*\(\+[0-9.]+%\)' "$log" | grep -oE '\(\+[0-9.]+' | tr -d '(+' | sort -n | tail -n 1 || true)
   if awk -v p="${pct:-0}" 'BEGIN { exit !(p >= 5) }'; then
@@ -164,7 +176,7 @@ if [[ -f "$cases" ]] &&
   sed -i -e 's|^            stroke_polyline => |            stroke_polyline_renamed => |' \
     -e 's|^                setup: (0\.\.64)\.map(|                setup: (0..80).map(|' "$cases" &&
   grep -q '^            stroke_polyline_renamed => ' "$cases" && grep -q '^                setup: (0\.\.80)\.map(' "$cases"; then
-  run scripts/bench-gate.sh HEAD
+  bench_gate_only
   verdict "bench-gate fails a renamed case that hides a regression" 1 "gungraun::benches::stroke_polyline case ran at"
 else
   fail "bench-gate fails a renamed case that hides a regression (cannot rename the case in $cases)"
@@ -174,7 +186,7 @@ reset_to_start
 if [[ -f "$cases" ]] && sed -i '/^            test_mesh => /,/^            }$/d' "$cases" &&
   ! grep -q 'test_mesh' "$cases" &&
   printf '\n[[removed]]\npackage = "pl-render"\nid = "gungraun::benches::test_mesh case"\nreason = "guardrail self-test probe"\n' >>bench-removed.toml; then
-  run scripts/bench-gate.sh HEAD
+  bench_gate_only
   verdict "bench-gate passes a removal listed in bench-removed.toml" 0 \
     "test_mesh case ran at $(git rev-parse --short HEAD) and was removed on purpose (bench-removed.toml: guardrail self-test probe)"
 else
@@ -184,12 +196,20 @@ reset_to_start
 if [[ -f "$cases" ]] &&
   sed -i 's#^            test_mesh => #            stroke_polyline_wide => pl_render::mesh::stroke_polyline {\n                setup: (0..64).map(|i| [i as f32 * 10.0, (i % 7) as f32]).collect::<Vec<[f32; 2]>>(),\n                run: |points: Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(\&points, 4.0),\n            }\n&#' "$cases" &&
   grep -q '^            stroke_polyline_wide => ' "$cases"; then
-  run scripts/bench-gate.sh HEAD
+  bench_gate_only
   verdict "bench-gate passes a new case as new, not compared" 0 "bench-gate: pl-render: gungraun::benches::stroke_polyline_wide case is new, not compared"
 else
   fail "bench-gate passes a new case as new, not compared (cannot add a case to $cases)"
 fi
 reset_to_start
+if ((gate_runs > 0 && unrestricted == 0)); then
+  pass "every bench-gate run above ($gate_runs) was restricted to pl-render"
+else
+  fail "every bench-gate run above was restricted to pl-render ($unrestricted of $gate_runs did not start with \"$restricted\")"
+fi
+run env GITHUB_JOB=bench-gate BENCH_GATE_ONLY_PACKAGE=pl-render scripts/bench-gate.sh HEAD
+verdict "bench-gate refuses BENCH_GATE_ONLY_PACKAGE in the CI bench-gate job" 2 \
+  "BENCH_GATE_ONLY_PACKAGE=pl-render is refused in the CI bench-gate job"
 
 # Bench coverage. A public function with no benchmark case.
 run cargo xtask bench-coverage
