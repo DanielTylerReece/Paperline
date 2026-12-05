@@ -117,6 +117,17 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo nextest run --workspace --locked
+      - name: No workspace crate turns Tracy on in a default build (C13a)
+        # The proof test branches on cfg!(feature), so it cannot see a crate that enables `profiling` by default or
+        # through feature unification (pl_bridge, E1). The resolved workspace tree must not name Tracy at all.
+        shell: bash
+        run: |
+          cargo tree --locked --workspace -e normal,features > /tmp/workspace-tree.txt
+          test -s /tmp/workspace-tree.txt
+          if grep -qi tracy /tmp/workspace-tree.txt; then echo "a default workspace build pulls in Tracy:"; grep -i tracy /tmp/workspace-tree.txt; exit 1; fi
+      - name: The opt-in profiling build links Tracy and listens on loopback only (C13a)
+        # profiling-vm: GitHub runners may hide invariant TSC, which aborts the plain `profiling` client (spike #4).
+        run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client
       - run: cargo bench --locked -p pl-render --bench divan -- --test
       - run: scripts/tests/check-identity.test.sh
       - run: scripts/tests/check-spdx.test.sh
