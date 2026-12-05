@@ -19,7 +19,7 @@
 )]
 
 pub(crate) mod buffers;
-mod jobs;
+pub(crate) mod jobs;
 pub(crate) mod jobs_text;
 pub(crate) mod queue;
 pub mod tiles;

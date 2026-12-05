@@ -270,6 +270,58 @@ macro_rules! cases {
             // --- c6: ink ---
             // --- end c6 ---
             // --- c7: geometry ---
+            // A 2,400-page PDF document (pages 0, 1199 and 2399 annotated) with one Info box per
+            // page, built once in `static`s because the `FileRef`s borrow their names; `run` only
+            // describes it and returns the descriptors.
+            describe_pages_2400 => pl_render::geom::describe_pages {
+                setup: {
+                    static N: std::sync::OnceLock<Vec<(String, pl_format::ids::Hash)>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| {
+                        let doc = pl_format::fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), 2400, &[0, 1199, 2399]);
+                        let names = N.get_or_init(|| doc.files.iter().map(|(n, b)| (n.clone(), pl_format::ids::Hash::of(b))).collect());
+                        let content = pl_format::json::Content::parse(&doc.files.iter().find(|(n, _)| n.ends_with(".content")).unwrap().1).unwrap();
+                        let files = names.iter().map(|(n, h)| pl_render::geom::FileRef { name: n, hash: *h }).collect();
+                        let rotations = [0_u16, 90, 180, 270];
+                        let pages = (0..2400).map(|i| pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: rotations[i % 4] }).collect();
+                        (content, files, pl_render::geom::PdfInfo { pages })
+                    })
+                },
+                run: |s: &'static (pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)| pl_render::geom::describe_pages(pl_render::geom::DocKey(1), &s.0, &s.1, Some(&s.2)),
+            }
+            page_geometry_note => pl_render::geom::PageGeometry::note {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H) },
+            }
+            page_geometry_pdf_backed => pl_render::geom::PageGeometry::pdf_backed {
+                setup: pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 },
+                run: |b: &pl_render::geom::PdfPageBox| pl_render::geom::PageGeometry::pdf_backed(3, b),
+            }
+            page_geometry_epub_pending => pl_render::geom::PageGeometry::epub_pending {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::epub_pending() },
+            }
+            page_geometry_units_to_pt => pl_render::geom::PageGeometry::units_to_pt {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::units_to_pt(g, 500.5, 1800.25),
+            }
+            page_geometry_pt_to_units => pl_render::geom::PageGeometry::pt_to_units {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::pt_to_units(g, 306.5, 400.25),
+            }
+            page_geometry_page_rect => pl_render::geom::PageGeometry::page_rect {
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::page_rect(g),
+            }
+            page_geometry_extend_content => pl_render::geom::PageGeometry::extend_content {
+                // Ink below and left of the page: two edges move.
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &mut pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::extend_content(g, pl_render::geom::Rect { x: -900.0, y: 1800.0, w: 100.0, h: 900.0 }),
+            }
+            page_geometry_raster_px => pl_render::geom::PageGeometry::raster_px {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::raster_px(g, 4),
+            }
             // --- end c7 ---
             // --- c8: templates ---
             // --- end c8 ---

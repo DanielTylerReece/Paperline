@@ -95,8 +95,9 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
 /// constants, so it follows them (734,603 points at the time of writing, about 259 m; real pages
 /// are some 50 times smaller, PDF recommending at most 14,400 units a side). A hostile box or
 /// `/UserUnit` can state up to about 1.7e38 points, which would break any layout that sums or
-/// divides page sizes, and tiles past `u16` indices could not be asked for.
-const MAX_PAGE_PT: f32 = {
+/// divides page sizes, and tiles past `u16` indices could not be asked for. `PageGeometry` holds
+/// note pages to the same bound.
+pub(crate) const MAX_PAGE_PT: f32 = {
     // The table runs MIN_LEVEL..=MAX_LEVEL, so its last entry is MAX_LEVEL's.
     let [.., top] = LEVEL_SCALES;
     let address_px = (u16::MAX as u32 + 1) * TILE_PX;
@@ -134,11 +135,18 @@ fn raster_px(extent: f32, scale: f32) -> i32 {
     (extent * scale).ceil() as i32
 }
 
+/// Raster pixels per point at zoom `level`: the scale `tiles_job` renders a page with, and the
+/// one `PageGeometry::raster_px` sizes a page raster with, so the two agree to the pixel.
+pub(crate) fn tile_scale(level: i8) -> f32 {
+    level_scale(level) * UNITS_PER_PT
+}
+
 /// The page raster `(width, height)` in pixels at `scale` pixels per point, or why the page
 /// cannot be rasterised: bounds (or the translation that moves them to the origin) that are not
 /// finite, or an empty raster (MuPDF lays a page with `/UserUnit 0` out as 0 × 0). Either is a
 /// job error, so the request is answered with a `PageError` instead of no event at all.
-fn raster(bounds: Rect, scale: f32) -> Result<(i32, i32), RenderError> {
+/// `PageGeometry::raster_px` calls it too, so the tile planner sees the raster the pool renders.
+pub(crate) fn raster(bounds: Rect, scale: f32) -> Result<(i32, i32), RenderError> {
     let (w, h) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
     let finite = [w, h, bounds.x0 * scale, bounds.y0 * scale]
         .iter()
@@ -167,7 +175,7 @@ fn tiles_job(
     }
     let entry = page_entry(open, job.page, shared)?;
     let b = entry.bounds;
-    let s = level_scale(level) * UNITS_PER_PT;
+    let s = tile_scale(level);
     let (w_px, h_px) = raster(b, s)?;
     let ctm = Matrix::new(s, 0.0, 0.0, s, -b.x0 * s, -b.y0 * s);
     let edge = TILE_PX as i32;
@@ -255,7 +263,7 @@ fn copy_out(pix: &Pixmap, shared: &Shared) -> Result<PooledBuffer, RenderError> 
 /// `/Rotate` snapped to the nearest multiple of 90 as MuPDF does. Every size is finite and
 /// between 1 point and [`MAX_PAGE_PT`]; a `/UserUnit` that is 0 or not a number counts as 1 (MuPDF
 /// cannot render such a page: its tile requests are answered with a `PageError`).
-fn page_info(doc: &Document) -> Result<PdfInfo, RenderError> {
+pub(crate) fn page_info(doc: &Document) -> Result<PdfInfo, RenderError> {
     // The same document (a reference, not a reopen), seen as a PDF: the build opens only PDFs.
     let pdf = PdfDocument::try_from(doc.clone())?;
     let count = pdf.page_count()?;
@@ -310,8 +318,9 @@ fn page_box(page: &PdfObject) -> Result<PdfPageBox, RenderError> {
 }
 
 /// A page side as Info reports it: at least 1 point (MuPDF's own smallest box, before
-/// `/UserUnit`) and at most [`MAX_PAGE_PT`], so every size is finite and positive.
-fn page_size(points: f32) -> f32 {
+/// `/UserUnit`) and at most [`MAX_PAGE_PT`], so every size is finite and positive. `PageGeometry`
+/// holds every page it describes to the same bounds (Info's own sizes pass unchanged).
+pub(crate) fn page_size(points: f32) -> f32 {
     if points.is_nan() {
         1.0
     } else {
@@ -367,7 +376,8 @@ fn intersect(a: Rect, b: Rect) -> Rect {
 /// `/Rotate` as `pdf_page_obj_transform_box` uses it: a negative angle becomes `360 - (-r % 360)`
 /// (its negation wraps for `i32::MIN`, as MuPDF's does on this platform), an angle of 360 or more
 /// is taken modulo 360, and the result is rounded to the nearest multiple of 90 (360 is 0).
-fn snap_rotation(r: i32) -> u16 {
+/// `PageGeometry::pdf_backed` snaps a caller's rotation with it too.
+pub(crate) fn snap_rotation(r: i32) -> u16 {
     let mut r = r;
     if r < 0 {
         r = 360 - (r.wrapping_neg() % 360);
