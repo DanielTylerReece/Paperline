@@ -13,6 +13,10 @@ macro_rules! cases {
                 run: |unit: ()| { let () = unit; pl_render::mesh::test_mesh() },
             }
             // --- c2: render pool ---
+            level_scale => pl_render::pool::level_scale {
+                setup: (-12_i8..=12).collect::<Vec<i8>>(),
+                run: |levels: &Vec<i8>| levels.iter().map(|&l| pl_render::pool::level_scale(l)).sum::<f32>(),
+            }
             // --- end c2 ---
             // --- c3: tiles ---
             // --- end c3 ---
