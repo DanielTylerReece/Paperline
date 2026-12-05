@@ -236,6 +236,15 @@ impl HttpTransport {
             return Err(SyncError::CrcMismatch);
         }
         let pointer = verify::parse_root(&reply.body)?;
+        // For the official cloud's manual checklist (B8): ids and numbers, and `deletedImmutableAction` read
+        // only when debug logging is on (the fields are evaluated only then).
+        tracing::debug!(
+            schema = pointer.schema,
+            generation = pointer.generation,
+            empty = pointer.hash.is_none(),
+            deleted_immutable_action = ?verify::deleted_immutable_action(&reply.body),
+            "root pointer"
+        );
         self.strict_v4.store(
             pointer.schema >= 4 || !self.server.is_rmfakecloud(),
             Ordering::SeqCst,
