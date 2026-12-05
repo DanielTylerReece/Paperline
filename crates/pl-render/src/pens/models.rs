@@ -32,8 +32,9 @@ use crate::pens::{InkClass, PenModel};
 /// Widest stroke any pen draws, page units (about two thirds of a page's width). Hostile point
 /// widths, thicknesses or parameters can make a formula's width enormous or infinite (the
 /// mechanical pencil's `thickness²` overflows `f32` at a thickness of about 2e19); capping it keeps
-/// every radius finite, so outline offsets (Task C6) and every bounding box stay finite numbers. No
-/// real pen comes near it.
+/// every radius finite, so outline offsets (Task C6) and the corners of every bounding box stay
+/// finite. A box's width or height can still overflow to infinity for a stroke whose points span
+/// about ±3e38; consumers treat such a box as "everything". No real pen comes near the cap.
 pub(crate) const MAX_WIDTH: f32 = 1024.0;
 
 /// One capsule of a stroke: from `p0` (radius `r0`) to `p1` (radius `r1`), colour of its start point.
