@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Task C6, fix round 1 (review I1): a hostile translucent stroke cannot make page tessellation
 //! allocate past the page budget. The allocator below counts every heap byte of this process
-//! (its own test binary, so no other test shares the count), and the peak during
-//! `tessellate_page` is compared with `PAGE_INK_BUDGET`.
+//! (its own test binary, so no other crate's tests share the count), and the peak during
+//! `tessellate_page` is compared with `PAGE_INK_BUDGET`. The tests share the counters, so each
+//! holds [`SERIAL`] while it measures: under plain `cargo test` they are threads of one process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+/// Held by every test while it measures, so no other test allocates into its count.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 use pl_format::fixtures;
 use pl_format::rm::blocks::{BlockView, Line, Point, encode_block};
@@ -115,6 +120,9 @@ fn measure(tool: u32, points: usize) -> (usize, pl_render::ink::PageInk) {
 
 #[test]
 fn a_hostile_translucent_stroke_never_allocates_past_the_page_budget() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Positive control: the counter sees a large allocation inside a measurement.
     let base = start();
     let big = vec![1_u8; 64 << 20];
@@ -191,6 +199,9 @@ fn crowded_page(capsules: u32, points: usize) -> Vec<u8> {
 
 #[test]
 fn lyon_memory_is_reserved_before_a_call_on_a_nearly_full_page() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // About 22 MB of capsule meshes first (one thread: the strokes are drawn in z-order), then a
     // hostile highlighter. lyon would need about 8 MB for one 16,384-endpoint piece; the page has
     // about 1.5 MB left, so the call is refused before lyon allocates anything.
@@ -223,6 +234,9 @@ fn lyon_memory_is_reserved_before_a_call_on_a_nearly_full_page() {
 
 #[test]
 fn a_hostile_capsule_stroke_never_allocates_past_the_page_budget() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let bound = PAGE_INK_BUDGET as usize + SLACK;
     // A million points: the segment list the pen model lends capsule strokes would pass the
     // budget on its own, so the stroke is refused before it is built.

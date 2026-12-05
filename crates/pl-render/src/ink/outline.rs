@@ -608,29 +608,39 @@ impl Work {
             && out.append(&self.sink, &mut self.remap)
     }
 
-    /// An erase area: one closed polygon through every point, filled nonzero. One with more points
-    /// than a call takes (or than one mesh holds) is left out before its path is built. False when
-    /// the budget refuses.
+    /// An erase area: one closed polygon through its points, filled nonzero. One with more points
+    /// than a call takes is thinned before its path is built to its first point, every `step`-th
+    /// point after it and its last, so it fits: a dense lasso loses detail finer than `step` point
+    /// spacings instead of not erasing at all. False when the budget refuses.
     fn area(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
         let Some(first) = g.segs.first() else {
             return true;
         };
-        let points = g.segs.len() + 1;
-        if points > self.limits.path_endpoints.min(MAX_MESH_VERTICES) {
-            tracing::debug!(points, "erase area too complex for one call; not drawn");
-            return true;
+        let n = g.segs.len();
+        // At most `max` corners: the first point plus ceil(n / step) <= max - 1 segment ends.
+        let max = self.limits.path_endpoints.clamp(3, MAX_MESH_VERTICES);
+        let step = n.div_ceil(max - 1);
+        let kept = 1 + n.div_ceil(step);
+        if step > 1 {
+            tracing::debug!(points = n + 1, kept, "erase area thinned to fit one call");
         }
-        let corners = std::iter::once(first.p0).chain(g.segs.iter().map(|s| s.p1));
+        let corners = std::iter::once(first.p0).chain(
+            g.segs
+                .iter()
+                .enumerate()
+                .filter(move |&(i, _)| (i + 1) % step == 0 || i + 1 == n)
+                .map(|(_, s)| s.p1),
+        );
         if !corners.clone().all(within_limit) {
             tracing::debug!("erase area outside the drawable range; not drawn");
             return true;
         }
-        if !self.hold_lyon(points) {
+        if !self.hold_lyon(kept) {
             return false;
         }
         let attrs = channels(first.rgba);
         let mut b = Path::builder_with_attributes(4);
-        b.reserve(points, 0);
+        b.reserve(kept, 0);
         let mut started = false;
         for p in corners {
             if started {
@@ -642,11 +652,11 @@ impl Work {
         }
         b.end(true);
         let path = b.build();
-        match self.tessellate(&path, corner(CORNER_FILL, g.grain), points) {
+        match self.tessellate(&path, corner(CORNER_FILL, g.grain), kept) {
             Outcome::Done => self.emit(out),
             Outcome::Budget => false,
             Outcome::TooLarge | Outcome::Failed => {
-                tracing::debug!(points, "erase area too complex for one mesh; not drawn");
+                tracing::debug!(kept, "erase area too complex for one mesh; not drawn");
                 true
             }
         }
@@ -1511,6 +1521,66 @@ mod tests {
     }
 
     #[test]
+    fn an_erase_area_past_the_call_bound_is_thinned_and_still_erases() {
+        // 1,000 points around a 10 x 10 square against a 64-endpoint call bound: the polygon is
+        // thinned to at most 64 corners by one call and still covers the square, its corners cut
+        // by at most a chord of 16 point spacings (0.64 units each way).
+        let mut pts: Vec<[f32; 2]> = Vec::new();
+        for k in 0..1_000 {
+            let t = k as f32 * 0.04;
+            pts.push(match k / 250 {
+                0 => [t, 0.0],
+                1 => [10.0, t - 10.0],
+                2 => [30.0 - t, 10.0],
+                _ => [0.0, 40.0 - t],
+            });
+        }
+        let segs = pts
+            .windows(2)
+            .map(|w| Seg {
+                p0: w[0],
+                p1: w[1],
+                r0: 1.0,
+                r1: 1.0,
+                rgba: 0xFF,
+            })
+            .collect();
+        let g = StrokeGeom {
+            class: InkClass::Eraser,
+            blend: Blend::DestinationOut,
+            cap: Cap::Round,
+            grain: 0.0,
+            area: true,
+            segs,
+        };
+        calls::take();
+        let limits = Limits {
+            path_endpoints: 64,
+            ..Limits::DEFAULT
+        };
+        let run = fill_with(
+            Run::pending(InkClass::Eraser, Blend::DestinationOut, vec![g]),
+            0.25,
+            limits,
+        );
+        assert_eq!(calls::take().0, 1, "one lyon call for the thinned polygon");
+        let area: f32 = run
+            .indices
+            .chunks(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    run.vertices[t[0] as usize].p0,
+                    run.vertices[t[1] as usize].p0,
+                    run.vertices[t[2] as usize].p0,
+                );
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum();
+        assert!(run.vertices.len() <= 64, "{}", run.vertices.len());
+        assert!(area > 99.0 && area <= 100.01, "{area}");
+    }
+
+    #[test]
     fn a_stroke_too_large_for_one_mesh_is_split_and_indices_stay_in_range() {
         let pts: Vec<[f32; 2]> = (0..40_000)
             .map(|i| [(i as f32 * 0.37).sin() * 300.0, i as f32 * 0.5])
@@ -1971,7 +2041,7 @@ mod tests {
     }
 
     #[test]
-    fn an_erase_area_too_complex_for_one_mesh_is_left_out() {
+    fn a_large_erase_area_fills_its_disc_whole_or_thinned() {
         let ring = |n: usize| -> Vec<[f32; 2]> {
             (0..n)
                 .map(|i| {
@@ -1984,9 +2054,10 @@ mod tests {
         let (v, ix, _) = fill_all(area_geom(&ring(16_000)), 0.25);
         assert!(v.len() >= 16_000 && v.len() <= MAX_MESH_VERTICES);
         assert!((area_of(&v, &ix) / (PI * 1.0e6) - 1.0).abs() < 1e-3);
-        // 70,000 corners cannot: left out, nothing half-drawn.
+        // 70,000 corners are thinned to at most 16,384 and still fill the disc.
         let (v, ix, _) = fill_all(area_geom(&ring(70_000)), 0.25);
-        assert!(v.is_empty() && ix.is_empty());
+        assert!(!v.is_empty() && v.len() <= MAX_PATH_ENDPOINTS);
+        assert!((area_of(&v, &ix) / (PI * 1.0e6) - 1.0).abs() < 1e-3);
     }
 
     // Fix round 1 (review I1, I2): whole-stroke fills, partitioned output, bounded lyon calls.
@@ -2269,7 +2340,7 @@ mod tests {
     }
 
     #[test]
-    fn an_erase_area_over_65535_points_is_skipped_before_its_path_is_built() {
+    fn an_erase_area_over_the_call_bound_is_thinned_before_its_path_is_built() {
         let ring = |n: usize| -> Vec<[f32; 2]> {
             (0..n)
                 .map(|i| {
@@ -2287,8 +2358,13 @@ mod tests {
         run.pending = vec![area_geom(&ring(70_000))];
         calls::take();
         let run = fill(run, 0.25);
-        assert!(run.vertices.is_empty() && run.overflow.is_empty());
-        assert_eq!(calls::take().0, 0, "no path built, no lyon call");
+        assert_eq!(calls::take().0, 1, "one lyon call for the thinned polygon");
+        assert!(run.overflow.is_empty());
+        assert!(
+            !run.vertices.is_empty() && run.vertices.len() <= MAX_PATH_ENDPOINTS,
+            "thinned to the call bound: {}",
+            run.vertices.len()
+        );
         // Positive control: a small area is filled by one call.
         let (v, ..) = fill_all(area_geom(&ring(1_000)), 0.25);
         assert!(!v.is_empty());
