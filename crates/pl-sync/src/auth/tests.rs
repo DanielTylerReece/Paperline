@@ -1289,6 +1289,32 @@ fn account_info_debug_hides_the_account_id() {
     );
 }
 
+#[test]
+fn account_info_debug_shows_server_text_only_as_short_words_and_caps_the_scopes() {
+    // Spec §13.3 (B8 review I2): the engine's events carry an `AccountInfo`, so its Debug takes the same filter as
+    // the `user token claims` event.
+    let mut scopes = vec!["sync:fox".to_owned(), "person@mail.example".to_owned()];
+    scopes.extend((0..40).map(|i| format!("s{i}")));
+    let info = AccountInfo {
+        account_id: "x".to_owned(),
+        scopes,
+        sync15: true,
+        level: Some("Plan for person@mail.example".to_owned()),
+        expires_ms: 0,
+    };
+    let text = format!("{info:?}");
+    assert!(
+        text.contains(r#"scopes: ["sync:fox", Other, "s0", "#)
+            && text.contains(r#""s29"]"#)
+            && !text.contains("s30")
+            && text.contains("scopes_more: 10")
+            && text.contains("level: Some(Other)")
+            && !text.contains('@')
+            && !text.contains("Plan"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn unpair_deletes_the_keyring_item_and_sends_nothing() {
     let (server, store, auth) = paired().await;

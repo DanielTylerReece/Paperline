@@ -17,6 +17,189 @@ macro_rules! cases {
                 setup: (-12_i8..=12).collect::<Vec<i8>>(),
                 run: |levels: &Vec<i8>| levels.iter().map(|&l| pl_render::pool::level_scale(l)).sum::<f32>(),
             }
+            // Each case: a one-worker pool over a fresh two-page PDF, built in setup (opening is a
+            // control message, not a job). Setup then waits until the worker is idle with the
+            // document open: opening a missing file as DocKey(2) is answered (an Info error) once
+            // the control messages before it were applied, and runs no job. A request case
+            // causes exactly one job, measured on the worker through `worker:`, and returns its
+            // event; the pool's drop (joining the worker) and the temp dir's stay outside.
+            pool_new => pl_render::pool::RenderPool::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::pool::RenderPool::new(1, 64 << 20, crossbeam_channel::bounded(4).0) },
+            }
+            pool_open => pl_render::pool::RenderPool::open {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx, path)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>, std::path::PathBuf)| pl_render::pool::RenderPool::open(&s.1, pl_render::geom::DocKey(1), s.3.clone(), None),
+            }
+            pool_close => pl_render::pool::RenderPool::close {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::close(&s.1, pl_render::geom::DocKey(1)),
+            }
+            pool_request_tiles => pl_render::pool::RenderPool::request_tiles {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
+                    pl_render::pool::RenderPool::request_tiles(&s.1, pl_render::pool::TileRequest { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tiles: vec![(0, 0)], priority: pl_render::pool::Priority::Visible, epoch: 0 });
+                    s.2.recv_timeout(std::time::Duration::from_secs(60)).ok()
+                },
+                worker: "*::pool::jobs::run",
+            }
+            pool_request_text => pl_render::pool::RenderPool::request_text {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
+                    pl_render::pool::RenderPool::request_text(&s.1, pl_render::geom::DocKey(1), 0, 0);
+                    s.2.recv_timeout(std::time::Duration::from_secs(60)).ok()
+                },
+                worker: "*::pool::jobs::run",
+            }
+            pool_request_search => pl_render::pool::RenderPool::request_search {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
+                    pl_render::pool::RenderPool::request_search(&s.1, pl_render::geom::DocKey(1), 0, "placeholder".to_owned(), 0);
+                    s.2.recv_timeout(std::time::Duration::from_secs(60)).ok()
+                },
+                worker: "*::pool::jobs::run",
+            }
+            pool_request_info => pl_render::pool::RenderPool::request_info {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
+                    pl_render::pool::RenderPool::request_info(&s.1, pl_render::geom::DocKey(1));
+                    s.2.recv_timeout(std::time::Duration::from_secs(60)).ok()
+                },
+                worker: "*::pool::jobs::run",
+            }
+            pool_request_links => pl_render::pool::RenderPool::request_links {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| {
+                    pl_render::pool::RenderPool::request_links(&s.1, pl_render::geom::DocKey(1), 0);
+                    s.2.recv_timeout(std::time::Duration::from_secs(60)).ok()
+                },
+                worker: "*::pool::jobs::run",
+            }
+            pool_set_epoch => pl_render::pool::RenderPool::set_epoch {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::set_epoch(&s.1, pl_render::geom::DocKey(1), 5),
+            }
+            pool_set_memory_mode => pl_render::pool::RenderPool::set_memory_mode {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::set_memory_mode(&s.1, pl_render::pool::MemoryMode::Hidden),
+            }
+            pool_workers => pl_render::pool::RenderPool::workers {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| pl_render::pool::RenderPool::workers(&s.1),
+            }
+            pool_shutdown => pl_render::pool::RenderPool::shutdown {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.open(pl_render::geom::DocKey(2), dir.path().join("missing.pdf"), None);
+                    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                    (dir, pool, rx)
+                },
+                run: |s: (tempfile::TempDir, pl_render::pool::RenderPool, crossbeam_channel::Receiver<pl_render::pool::RenderEvent>)| { let (dir, pool, rx) = s; pl_render::pool::RenderPool::shutdown(pool); (dir, rx) },
+            }
             // --- end c2 ---
             // --- c3: tiles ---
             // --- end c3 ---
@@ -205,6 +388,58 @@ macro_rules! cases {
             }
             // --- end c6 ---
             // --- c7: geometry ---
+            // A 2,400-page PDF document (pages 0, 1199 and 2399 annotated) with one Info box per
+            // page, built once in `static`s because the `FileRef`s borrow their names; `run` only
+            // describes it and returns the descriptors.
+            describe_pages_2400 => pl_render::geom::describe_pages {
+                setup: {
+                    static N: std::sync::OnceLock<Vec<(String, pl_format::ids::Hash)>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| {
+                        let doc = pl_format::fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), 2400, &[0, 1199, 2399]);
+                        let names = N.get_or_init(|| doc.files.iter().map(|(n, b)| (n.clone(), pl_format::ids::Hash::of(b))).collect());
+                        let content = pl_format::json::Content::parse(&doc.files.iter().find(|(n, _)| n.ends_with(".content")).unwrap().1).unwrap();
+                        let files = names.iter().map(|(n, h)| pl_render::geom::FileRef { name: n, hash: *h }).collect();
+                        let rotations = [0_u16, 90, 180, 270];
+                        let pages = (0..2400).map(|i| pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: rotations[i % 4] }).collect();
+                        (content, files, pl_render::geom::PdfInfo { pages })
+                    })
+                },
+                run: |s: &'static (pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)| pl_render::geom::describe_pages(pl_render::geom::DocKey(1), &s.0, &s.1, Some(&s.2)),
+            }
+            page_geometry_note => pl_render::geom::PageGeometry::note {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H) },
+            }
+            page_geometry_pdf_backed => pl_render::geom::PageGeometry::pdf_backed {
+                setup: pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 },
+                run: |b: &pl_render::geom::PdfPageBox| pl_render::geom::PageGeometry::pdf_backed(3, b),
+            }
+            page_geometry_epub_pending => pl_render::geom::PageGeometry::epub_pending {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::epub_pending() },
+            }
+            page_geometry_units_to_pt => pl_render::geom::PageGeometry::units_to_pt {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::units_to_pt(g, 500.5, 1800.25),
+            }
+            page_geometry_pt_to_units => pl_render::geom::PageGeometry::pt_to_units {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::pt_to_units(g, 306.5, 400.25),
+            }
+            page_geometry_page_rect => pl_render::geom::PageGeometry::page_rect {
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::page_rect(g),
+            }
+            page_geometry_extend_content => pl_render::geom::PageGeometry::extend_content {
+                // Ink below and left of the page: two edges move.
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &mut pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::extend_content(g, pl_render::geom::Rect { x: -900.0, y: 1800.0, w: 100.0, h: 900.0 }),
+            }
+            page_geometry_raster_px => pl_render::geom::PageGeometry::raster_px {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::raster_px(g, 4),
+            }
             // --- end c7 ---
             // --- c8: templates ---
             // --- end c8 ---

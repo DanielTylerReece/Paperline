@@ -532,10 +532,10 @@ async fn a_refused_connection_is_network_and_is_logged_with_status_0() {
 }
 
 /// A CA and a leaf for 127.0.0.1 made with the openssl CLI at test time (never committed), served
-/// by `openssl s_server -www`.
-struct TlsServer {
+/// by `openssl s_server -www`. The notification tests (B5) also use it, as an untrusted `wss://` server.
+pub(crate) struct TlsServer {
     child: Child,
-    url: Url,
+    pub(crate) url: Url,
     ca_pem: Vec<u8>,
     leaf_pem: Vec<u8>,
     _dir: tempfile::TempDir,
@@ -561,7 +561,7 @@ fn openssl(dir: &Path, args: &[&str]) {
     );
 }
 
-fn tls_server() -> TlsServer {
+pub(crate) fn tls_server() -> TlsServer {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     openssl(
@@ -767,6 +767,24 @@ async fn a_401_on_the_upgrade_is_unauthorized() {
         Err(SyncError::Unauthorized)
     ));
     assert_eq!(http.log().entries().first().map(|e| e.status), Some(401));
+}
+
+#[tokio::test]
+async fn the_websocket_caps_what_it_reads_and_what_it_holds_to_write() {
+    let (url, _) = ws_listener(None).await;
+    let stream = http().websocket(&url, &token("user.jwt")).await.unwrap();
+    let config = stream.get_config();
+    assert_eq!(config.max_message_size, Some(64 << 10));
+    assert_eq!(config.max_frame_size, Some(64 << 10));
+    assert_eq!(
+        config.write_buffer_size, 0,
+        "every frame is handed to the socket at once"
+    );
+    assert_eq!(
+        config.max_write_buffer_size,
+        4 << 10,
+        "a server that sends pings and never reads cannot grow the pong backlog (B5 review I1)"
+    );
 }
 
 /// Serves every connection one chunked reply (no `Content-Length`) made of `chunks`, then closes it.

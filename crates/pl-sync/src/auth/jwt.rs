@@ -22,9 +22,8 @@ pub(crate) struct Claims {
     pub(crate) iat: Option<i64>,
     pub(crate) scopes: Vec<String>,
     pub(crate) device_id: Option<String>,
-    /// The region claim (`eu` on rmfakecloud). Read, never acted on: the sync host does not follow it
-    /// (B8; R2 §1.1 marks the claim-to-host link as inferred).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The region claim (`eu` on rmfakecloud). Logged for the official cloud's manual checklist, never acted
+    /// on: the sync host does not follow it (B8; R2 §1.1 marks the claim-to-host link as inferred).
     pub(crate) tectonic: Option<String>,
     pub(crate) level: Option<String>,
     pub(crate) account_id: Option<String>,

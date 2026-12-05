@@ -474,6 +474,22 @@ macro_rules! cases {
             // --- b7: protocol suite ---
             // --- end b7 ---
             // --- b8: server info ---
+            // Pure functions: each borrows what it reads and returns what it builds.
+            official_default => pl_sync::server::ServerKind::official_default {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_sync::server::ServerKind::official_default() },
+            }
+            official_with_overrides => pl_sync::server::ServerKind::official_with_overrides {
+                setup: ("https://auth.example.invalid", "https://sync.example.invalid/x"),
+                run: |hosts: &(&'static str, &'static str)| pl_sync::server::ServerKind::official_with_overrides(Some(hosts.0), Some(hosts.1)),
+            }
+            cloud_limit_warning => pl_sync::server::cloud_limit_warning {
+                setup: (
+                    pl_sync::server::ServerKind::official_default(),
+                    pl_sync::auth::AccountInfo { account_id: "a".to_owned(), scopes: vec!["intgr".to_owned(), "docedit".to_owned(), "sync:fox".to_owned()], sync15: true, level: Some("free".to_owned()), expires_ms: 0 },
+                ),
+                run: |input: &(pl_sync::server::ServerKind, pl_sync::auth::AccountInfo)| pl_sync::server::cloud_limit_warning(&input.0, &input.1),
+            }
             // --- end b8 ---
         }
     };
