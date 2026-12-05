@@ -13,9 +13,9 @@ members = [
     "crates/pl_bridge",
     "xtask",
 ]
-# cargo-fuzz targets have their own lock file. cargo-fuzz and miri use the dated toolchain
-# nightly-2026-11-27 (components miri, rust-src; Task A10 may fall back to the nearest earlier
-# date that ships miri and records it, index CA11), never the product toolchain.
+# cargo-fuzz targets have their own lock file (seeded from this one, see fuzz/Cargo.toml).
+# cargo-fuzz and miri use the dated toolchain nightly-2026-11-26 (components miri, rust-src;
+# 2026-11-27 has no nightly release, index CA11), never the product toolchain.
 exclude = ["fuzz"]
 
 [workspace.package]

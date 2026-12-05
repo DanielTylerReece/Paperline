@@ -729,15 +729,20 @@ mod tests {
             eval(&deep).err(),
             Some(FormatError::Template("items nested too deep".into()))
         );
-        let many = r#"{"items":[{"type":"group","repeat":{"rows":10000},"children":[{"type":"path","data":["M",0,0,"L",1,0,"L",2,0,"L",3,0,"L",4,0,"L",5,0,"L",6,0,"L",7,0,"L",8,0,"L",9,0,"L",10,0,"L",11,0]}]}]}"#;
-        assert_eq!(
-            eval(many).err(),
-            Some(FormatError::Template("too many primitives".into()))
-        );
         let huge = r#"{"items":[{"type":"path","data":["M",0,0,"L",1e308,0]}],"constants":[{"big":"1e308 * 10"}]}"#;
         assert_eq!(
             eval(huge).err(),
             Some(FormatError::Template("value is not finite".into()))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "100,000 primitives are slow under miri")]
+    fn too_many_primitives_are_an_error() {
+        let many = r#"{"items":[{"type":"group","repeat":{"rows":10000},"children":[{"type":"path","data":["M",0,0,"L",1,0,"L",2,0,"L",3,0,"L",4,0,"L",5,0,"L",6,0,"L",7,0,"L",8,0,"L",9,0,"L",10,0,"L",11,0]}]}]}"#;
+        assert_eq!(
+            eval(many).err(),
+            Some(FormatError::Template("too many primitives".into()))
         );
     }
 

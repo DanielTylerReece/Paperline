@@ -714,6 +714,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(crate::rm::testutil::proptest_config(16))]
         #[test]
         fn every_u64_and_crdt_id_round_trips_through_the_writer(value: u64, author: u8) {
             let id = CrdtId { author, counter: value };

@@ -416,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "parses 2^20 blocks twice, slow under miri")]
     fn more_blocks_than_the_limit_is_too_large() {
         // Empty blocks are the cheapest way to make many blocks: eight bytes each.
         let empty = [0u8, 0, 0, 0, 0, 1, 1, 0x7e];
@@ -477,6 +478,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(crate::rm::testutil::proptest_config(16))]
         #[test]
         fn every_well_framed_file_round_trips_byte_for_byte(blocks in any_blocks()) {
             // Random bytes are not the layout of a catalogued block at a version this build
@@ -515,7 +517,8 @@ mod tests {
     #[test]
     fn damaged_files_never_panic_and_round_trip_whenever_they_parse() {
         use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
-        const CASES: u32 = 1024;
+        // Fewer cases under miri, which interprets each one; the thresholds below scale.
+        const CASES: u32 = if cfg!(miri) { 64 } else { 1024 };
         let config = Config {
             cases: CASES,
             failure_persistence: None,
