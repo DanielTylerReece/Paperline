@@ -1,0 +1,1541 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! SyncEngine black-box tests (Task B6). Each test owns a 2-worker runtime (as the bridge does),
+//! a wiremock cloud and a temp data dir; the test thread plays the GUI thread. Engines are started
+//! with `SyncEngine::start_without_proxy`, so a developer's proxy variables change nothing; one test
+//! checks that `SyncEngine::start` itself honours them.
+
+mod support;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+use pl_format::ids::{DocId, PageId};
+use pl_format::index::Schema;
+use pl_secrets::memory::MemoryStore;
+use pl_secrets::secret::{SecretKey, SecretKind};
+use pl_secrets::store::SecretStore;
+use pl_store::catalogue::{DocState, StoreHandle};
+use pl_store::paths::{AccountKey, Paths};
+use pl_sync::engine::{
+    EngineConfig, PairError, SyncEngine, SyncEvent, SyncHandle, SyncNotice, SyncStatusSnapshot,
+};
+use pl_sync::http::HttpConfig;
+use pl_sync::mirror::MirrorOutcome;
+use pl_sync::notify::PollSchedule;
+use pl_sync::server::ServerKind;
+use pl_testkit::fault::{Fault, FaultProxy};
+use support::{ACCOUNT, CODE, DEVICE_TOKEN, Logs, MockCloud, library, touched};
+
+const DEVICE: uuid::Uuid = uuid::uuid!("22222222-0000-4000-8000-000000000001");
+const OTHER_DEVICE: &str = "33333333-0000-4000-8000-000000000003";
+const MANUAL: PollSchedule = PollSchedule {
+    interval: None,
+    at_startup: false,
+};
+const AT_STARTUP: PollSchedule = PollSchedule {
+    interval: None,
+    at_startup: true,
+};
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn http_config() -> HttpConfig {
+    HttpConfig {
+        user_agent: "Paperline/0.0.0 (Linux)".to_owned(),
+        extra_ca_pem: None,
+        timeout: Duration::from_secs(3),
+    }
+}
+
+fn config(
+    server: ServerKind,
+    dir: &Path,
+    secrets: Arc<MemoryStore>,
+    schedule: PollSchedule,
+) -> EngineConfig {
+    EngineConfig {
+        server,
+        http: http_config(),
+        paths: Paths::for_tests(dir),
+        secrets,
+        device_id: DEVICE,
+        schedule,
+        cpu: Some(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        )),
+    }
+}
+
+/// Every engine in these tests ignores the proxy environment (controller decision 2026-12-04).
+fn start(rt: &tokio::runtime::Handle, cfg: EngineConfig) -> SyncHandle {
+    SyncEngine::start_without_proxy(rt, cfg)
+}
+
+/// The first event matching `want` within `limit`; panics listing what arrived instead.
+fn wait(
+    events: &Receiver<SyncEvent>,
+    limit: Duration,
+    want: impl Fn(&SyncEvent) -> bool,
+) -> SyncEvent {
+    let deadline = Instant::now() + limit;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match events.recv_timeout(left) {
+            Ok(event) if want(&event) => return event,
+            Ok(event) => seen.push(event),
+            Err(_) => break,
+        }
+    }
+    panic!("no matching event within {limit:?}; saw {seen:?}");
+}
+
+fn quiet(events: &Receiver<SyncEvent>, limit: Duration, unwanted: impl Fn(&SyncEvent) -> bool) {
+    let deadline = Instant::now() + limit;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(event) = events.recv_timeout(left) {
+            assert!(!unwanted(&event), "unexpected {event:?}");
+        }
+    }
+}
+
+/// Waits (polling every 20 ms) until `done` holds; panics with `what` after `limit`.
+fn wait_until(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} within {limit:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Rig {
+    rt: tokio::runtime::Runtime,
+    cloud: MockCloud,
+    dir: tempfile::TempDir,
+    secrets: Arc<MemoryStore>,
+    handle: SyncHandle,
+    events: Receiver<SyncEvent>,
+}
+
+impl Rig {
+    fn new(schedule: PollSchedule) -> Rig {
+        Rig::with(schedule, |cloud| {
+            cloud.install(&library(), Schema::V3);
+        })
+    }
+
+    fn with(schedule: PollSchedule, prepare: impl FnOnce(&MockCloud)) -> Rig {
+        Rig::on(runtime(), schedule, prepare)
+    }
+
+    fn on(
+        rt: tokio::runtime::Runtime,
+        schedule: PollSchedule,
+        prepare: impl FnOnce(&MockCloud),
+    ) -> Rig {
+        let cloud = rt.block_on(MockCloud::start());
+        prepare(&cloud);
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemoryStore::new());
+        let handle = start(
+            rt.handle(),
+            config(rig_server(&cloud), dir.path(), secrets.clone(), schedule),
+        );
+        let events = handle.events();
+        Rig {
+            rt,
+            cloud,
+            dir,
+            secrets,
+            handle,
+            events,
+        }
+    }
+
+    fn paired(schedule: PollSchedule) -> Rig {
+        let rig = Rig::new(schedule);
+        rig.handle.pair(CODE.to_owned());
+        wait(&rig.events, Duration::from_secs(10), |e| {
+            matches!(e, SyncEvent::MirrorDone(_))
+        });
+        rig
+    }
+
+    fn hits(&self, prefix: &str) -> usize {
+        self.rt.block_on(self.cloud.hits(prefix))
+    }
+
+    fn requests(&self) -> usize {
+        self.rt
+            .block_on(self.cloud.server.received_requests())
+            .unwrap()
+            .len()
+    }
+
+    /// Another engine on the same data directory and keyring.
+    fn restart(&self, schedule: PollSchedule) -> SyncHandle {
+        start(
+            self.rt.handle(),
+            config(
+                rig_server(&self.cloud),
+                self.dir.path(),
+                self.secrets.clone(),
+                schedule,
+            ),
+        )
+    }
+
+    fn wait_for_socket(&self) {
+        wait_until(Duration::from_secs(5), "a notification socket", || {
+            self.cloud.sockets_open() == 1
+        });
+    }
+}
+
+fn rig_server(cloud: &MockCloud) -> ServerKind {
+    ServerKind::rmfakecloud(&cloud.uri()).unwrap()
+}
+
+fn scope(server: &ServerKind) -> String {
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(server.origin().as_bytes()));
+    digest[..32].to_owned()
+}
+
+fn keyring_has_a_device_token(
+    secrets: &MemoryStore,
+    rt: &tokio::runtime::Runtime,
+    server: &ServerKind,
+) -> bool {
+    rt.block_on(secrets.get(&SecretKey {
+        kind: SecretKind::DeviceToken,
+        scope: scope(server),
+    }))
+    .unwrap()
+    .is_some()
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn state_of(handle: &SyncHandle, doc: DocId) -> DocState {
+    handle
+        .store()
+        .unwrap()
+        .snapshot()
+        .docs
+        .iter()
+        .find(|r| r.id == doc)
+        .map(|r| r.state)
+        .unwrap()
+}
+
+fn pdf_doc(docs: &[pl_format::fixtures::FixtureDoc]) -> &pl_format::fixtures::FixtureDoc {
+    docs.iter()
+        .find(|d| d.files.iter().any(|(n, _)| n.ends_with(".pdf")))
+        .unwrap()
+}
+
+// --- The brief's tests (Task B6 step 1) ---
+
+#[test]
+fn pairing_mirrors_the_library_and_reports_it() {
+    let rig = Rig::new(MANUAL);
+    rig.handle.pair(CODE.to_owned());
+    let paired = wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    let SyncEvent::Paired(info) = paired else {
+        unreachable!()
+    };
+    assert_eq!((info.account_id.as_str(), info.sync15), (ACCOUNT, true));
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::MirrorDone(_)
+        )),
+        SyncEvent::MirrorDone(MirrorOutcome::Updated {
+            docs_changed: 8,
+            docs_removed: 0
+        })
+    );
+    let status = rig.handle.status();
+    assert!(status.paired && status.connected && status.last_sync_ms.is_some());
+    assert_eq!(rig.handle.store().unwrap().snapshot().docs.len(), 8);
+    assert!(
+        rig.handle
+            .account_paths()
+            .is_some_and(|p| p.catalogue.ends_with("catalogue.sqlite")),
+        "CA30"
+    );
+    let counts = rig.handle.transport_counts();
+    assert_eq!((counts.post_token, counts.other), (2, 0));
+}
+
+#[test]
+fn a_rejected_code_is_code_rejected() {
+    let rig = Rig::new(MANUAL);
+    rig.handle.pair("zzzzzzzz".to_owned());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::CodeRejected)
+    );
+    assert!(!rig.handle.status().paired);
+}
+
+#[test]
+fn a_server_that_is_not_rmfakecloud_is_refused_before_any_token_request() {
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.set(|s| s.health = "<html>nginx</html>".to_owned())
+    });
+    rig.handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::NotRmFakeCloud)
+    );
+    assert_eq!(rig.hits("/token/"), 0);
+}
+
+#[test]
+fn an_unreachable_server_is_unreachable() {
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server = ServerKind::rmfakecloud(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let handle = start(
+        rt.handle(),
+        config(server, dir.path(), Arc::new(MemoryStore::new()), MANUAL),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&events, Duration::from_secs(8), |e| matches!(
+            e,
+            SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::Unreachable)
+    );
+}
+
+#[test]
+fn a_sync_1_0_account_is_refused_and_never_read() {
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+        cloud.set(|s| s.scopes = "intgr docedit sync:default".to_owned());
+    });
+    rig.handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::Sync10)
+    );
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::Sync10));
+    rig.handle.sync_now();
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Sync10Refused)
+    });
+    assert_eq!(
+        rig.hits("/sync/"),
+        0,
+        "nothing under /sync is requested for a sync 1.0 account"
+    );
+}
+
+#[test]
+fn an_empty_account_shows_the_notice() {
+    let rig = Rig::with(MANUAL, |_| {});
+    rig.handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::MirrorDone(_)
+        )),
+        SyncEvent::MirrorDone(MirrorOutcome::EmptyAccount)
+    );
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::EmptyAccount));
+    rig.cloud.install(&library(), Schema::V3);
+    rig.handle.sync_now();
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(MirrorOutcome::Updated { .. }))
+    });
+    assert_eq!(rig.handle.status().notice, None);
+}
+
+#[test]
+fn sync_now_on_an_unchanged_root_is_one_request() {
+    let rig = Rig::paired(MANUAL);
+    let before = rig.requests();
+    rig.handle.sync_now();
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::MirrorDone(_)
+        )),
+        SyncEvent::MirrorDone(MirrorOutcome::Unchanged)
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let after = rig.requests();
+    assert_eq!(after - before, 1, "P16: one small request");
+}
+
+#[test]
+fn focus_polls_at_most_once_per_30_seconds() {
+    let rig = Rig::paired(MANUAL);
+    let before = rig.hits("/sync/v4/root");
+    rig.handle.window_focused();
+    rig.handle.window_focused();
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(rig.hits("/sync/v4/root") - before, 1);
+}
+
+#[test]
+fn the_interval_polls_and_manual_does_not() {
+    let rig = Rig::paired(MANUAL);
+    let start = rig.hits("/sync/v4/root");
+    rig.handle.set_schedule(PollSchedule {
+        interval: Some(Duration::from_millis(300)),
+        at_startup: false,
+    });
+    std::thread::sleep(Duration::from_millis(1300));
+    let timed = rig.hits("/sync/v4/root") - start;
+    assert!((3..=5).contains(&timed), "{timed} interval polls in 1.3 s");
+    rig.handle.set_schedule(MANUAL);
+    std::thread::sleep(Duration::from_millis(400));
+    let settled = rig.hits("/sync/v4/root");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        settled,
+        "manual: no timer, no poll"
+    );
+}
+
+#[test]
+fn offline_then_online_with_backoff() {
+    let rt = runtime();
+    let cloud = rt.block_on(MockCloud::start());
+    cloud.install(&library(), Schema::V3);
+    let upstream = url::Url::parse(&cloud.uri()).unwrap();
+    let proxy = rt.block_on(FaultProxy::start(
+        &upstream,
+        vec![Fault::DropConnection {
+            path_prefix: "/sync/v4/root".to_owned(),
+            times: 4,
+        }],
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let server = ServerKind::rmfakecloud(proxy.url().as_str()).unwrap();
+    let handle = start(
+        rt.handle(),
+        config(server, dir.path(), Arc::new(MemoryStore::new()), MANUAL),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Offline)
+    });
+    assert!(!handle.status().connected);
+    wait(&events, Duration::from_secs(12), |e| {
+        matches!(e, SyncEvent::Online)
+    });
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert!(handle.status().connected);
+}
+
+#[test]
+fn a_dead_device_token_asks_for_re_pairing_and_is_kept() {
+    let rig = Rig::paired(MANUAL);
+    rig.cloud.set(|s| {
+        s.user_status = 401;
+        s.root_status = 401;
+    });
+    rig.handle.sync_now();
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::AuthNeeded { .. }
+        )),
+        SyncEvent::AuthNeeded {
+            after_restart_hint: true
+        }
+    );
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::RePairNeeded));
+    let server = rig_server(&rig.cloud);
+    assert!(
+        keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
+        "S12: never discarded"
+    );
+}
+
+#[test]
+fn three_busy_answers_show_server_busy_and_recovery_clears_it() {
+    let rig = Rig::paired(MANUAL);
+    rig.cloud.set(|s| s.root_status = 503);
+    rig.handle.sync_now();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.handle.status().notice != Some(SyncNotice::ServerBusy) {
+        assert!(
+            Instant::now() < deadline,
+            "ServerBusy did not show after three 503s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    rig.cloud.set(|s| s.root_status = 200);
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(rig.handle.status().notice, None);
+}
+
+#[test]
+fn a_429_waits_at_least_its_retry_after() {
+    let rig = Rig::paired(MANUAL);
+    rig.cloud.set(|s| {
+        s.root_status = 429;
+        s.retry_after = Some("3".to_owned());
+    });
+    let before = rig.hits("/sync/v4/root");
+    rig.handle.sync_now();
+    std::thread::sleep(Duration::from_millis(2_000));
+    assert_eq!(
+        rig.hits("/sync/v4/root") - before,
+        1,
+        "inside the server's 3 s nothing polls (the engine's own first backoff is at most 1 s)"
+    );
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        rig.hits("/sync/v4/root") - before >= 2,
+        "after Retry-After the retry polls"
+    );
+}
+
+#[test]
+fn a_root_index_that_fails_verification_backs_off_instead_of_refetching() {
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+        cloud.set(|s| {
+            let (root, _, _) = s.root.expect("installed");
+            s.blobs
+                .insert(root, b"3\nthis is not an index line\n".to_vec());
+        });
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let polls = rig.hits("/sync/v4/root");
+    assert_eq!(
+        polls, 1,
+        "the first poll read the root pointer once and failed on its index"
+    );
+    rig.handle.window_focused();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        polls,
+        "while a retry is scheduled, focus starts no poll"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        rig.hits("/sync/v4/root") > polls,
+        "the backoff retry polls again"
+    );
+}
+
+#[test]
+fn a_payload_request_reports_ready() {
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    let pdf_hash = pl_format::ids::Hash::of(
+        &pdf.files
+            .iter()
+            .find(|(n, _)| n.ends_with(".pdf"))
+            .unwrap()
+            .1,
+    );
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadReady(pdf.id)
+    );
+    assert!(rig.handle.blobs().unwrap().contains(&pdf_hash));
+    assert_eq!(state_of(&rig.handle, pdf.id), DocState::Ready);
+}
+
+#[test]
+fn unpair_wipes_the_account_and_forgets_the_token() {
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let account_files = rig.dir.path().join("data").join("servers");
+    assert!(
+        std::fs::read_dir(&account_files)
+            .map(|d| d.count())
+            .unwrap_or(0)
+            >= 1
+            || rig.handle.store().is_some()
+    );
+    rig.handle.unpair(true);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(
+        rig.handle.store().is_none()
+            && rig.handle.blobs().is_none()
+            && rig.handle.account_paths().is_none()
+    );
+    assert!(!rig.handle.status().paired);
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    let leftovers: Vec<_> = walk(rig.dir.path())
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e == "sqlite" || e == "account")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn a_restart_against_another_origin_opens_no_account() {
+    let rig = Rig::paired(MANUAL);
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+    let accounts = walk(rig.dir.path())
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "account"))
+        .count();
+    assert_eq!(accounts, 1, "pairing wrote one account file");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let other = ServerKind::rmfakecloud(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let handle = start(
+        rig.rt.handle(),
+        config(other, rig.dir.path(), rig.secrets.clone(), AT_STARTUP),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        handle.store().is_none(),
+        "keys are per origin: another server's account is never opened"
+    );
+    assert!(
+        !handle.status().paired,
+        "and its keyring scope holds no token"
+    );
+}
+
+#[test]
+fn a_restart_against_the_same_server_opens_the_cache_first_and_announces_the_account() {
+    let rig = Rig::paired(MANUAL);
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+    rig.cloud.set(|s| s.root_status = 503);
+    let handle = rig.restart(AT_STARTUP);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.store().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the cached catalogue did not open before the network answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        handle.store().unwrap().snapshot().docs.len(),
+        8,
+        "offline browsing from the cache (ACC-08)"
+    );
+    assert!(handle.status().paired);
+    rig.cloud.set(|s| s.root_status = 200);
+    handle.sync_now();
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+}
+
+#[test]
+fn handle_calls_return_immediately() {
+    let rig = Rig::paired(MANUAL);
+    let started = Instant::now();
+    for _ in 0..10_000 {
+        rig.handle.window_focused();
+        let _ = rig.handle.status();
+        let _ = rig.handle.transport_counts();
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn shutdown_stops_all_requests() {
+    let rig = Rig::paired(PollSchedule {
+        interval: Some(Duration::from_millis(200)),
+        at_startup: false,
+    });
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(400));
+    let settled = rig.requests();
+    rig.handle.sync_now();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(rig.requests(), settled);
+    assert!(!rig.handle.status().connected);
+    assert_eq!(
+        rig.cloud.sockets_open(),
+        0,
+        "the notification socket closed"
+    );
+    assert!(
+        rig.handle.store().is_none(),
+        "the catalogue was closed for the next engine"
+    );
+}
+
+#[test]
+fn the_official_cloud_marks_a_missing_payload_archived() {
+    let rt = runtime();
+    let cloud = rt.block_on(MockCloud::start());
+    let docs = library();
+    cloud.install(&docs, Schema::V4);
+    let pdf = pdf_doc(&docs);
+    let content = pl_format::ids::Hash::of(
+        &pdf.files
+            .iter()
+            .find(|(n, _)| n.ends_with(".content"))
+            .unwrap()
+            .1,
+    );
+    cloud.set(|s| {
+        s.blobs.remove(&content);
+    });
+    let server =
+        ServerKind::official_with_overrides(Some(&cloud.uri()), Some(&cloud.uri())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let handle = start(
+        rt.handle(),
+        config(server, dir.path(), Arc::new(MemoryStore::new()), MANUAL),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(state_of(&handle, pdf.id), DocState::Archived);
+    assert_eq!(
+        rt.block_on(cloud.hits("/health")),
+        0,
+        "the official cloud is never probed"
+    );
+}
+
+// --- Notifications, triggers and the retry gate ---
+
+#[test]
+fn a_foreign_sync_complete_polls_once_and_own_ones_are_ignored() {
+    let rig = Rig::paired(MANUAL);
+    rig.wait_for_socket();
+    let before = rig.hits("/sync/v4/root");
+    rig.cloud.sync_complete(&DEVICE.to_string());
+    quiet(&rig.events, Duration::from_millis(1500), |e| {
+        matches!(e, SyncEvent::RemoteChanged | SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(rig.hits("/sync/v4/root"), before, "Paperline's own sync");
+    rig.cloud.sync_complete(OTHER_DEVICE);
+    rig.cloud.sync_complete(OTHER_DEVICE);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::RemoteChanged)
+    });
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::MirrorDone(_)
+        )),
+        SyncEvent::MirrorDone(MirrorOutcome::Unchanged)
+    );
+    quiet(&rig.events, Duration::from_millis(1500), |e| {
+        matches!(e, SyncEvent::RemoteChanged | SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(
+        rig.hits("/sync/v4/root") - before,
+        1,
+        "a burst is one RemoteChanged and one poll"
+    );
+}
+
+#[test]
+fn a_scheduled_retry_holds_back_remote_changed_and_focus_but_not_a_reconnect() {
+    let rig = Rig::paired(MANUAL);
+    rig.wait_for_socket();
+    rig.cloud.set(|s| {
+        s.root_status = 429;
+        s.retry_after = Some("30".to_owned());
+    });
+    let before = rig.hits("/sync/v4/root");
+    rig.handle.sync_now();
+    wait_until(Duration::from_secs(5), "the 429 poll", || {
+        rig.hits("/sync/v4/root") == before + 1
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    rig.cloud.sync_complete(OTHER_DEVICE);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::RemoteChanged)
+    });
+    rig.handle.window_focused();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        before + 1,
+        "RemoteChanged and focus wait for the 30 s retry"
+    );
+    rig.cloud.set(|s| s.root_status = 200);
+    let accepted = rig.cloud.sockets_accepted();
+    rig.cloud.close_sockets();
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(
+        rig.cloud.sockets_accepted(),
+        accepted + 1,
+        "the poll followed the reconnect"
+    );
+    assert_eq!(rig.hits("/sync/v4/root"), before + 2);
+    assert_eq!(rig.handle.status().notice, None);
+}
+
+#[test]
+fn sync_now_overrides_the_backoff_and_busy_answers_still_count() {
+    let rig = Rig::paired(MANUAL);
+    rig.cloud.set(|s| {
+        s.root_status = 429;
+        s.retry_after = Some("30".to_owned());
+    });
+    let before = rig.hits("/sync/v4/root");
+    for n in 1..=3 {
+        rig.handle.sync_now();
+        wait_until(Duration::from_secs(5), "a poll per Sync now", || {
+            rig.hits("/sync/v4/root") == before + n
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        if n < 3 {
+            assert_ne!(
+                rig.handle.status().notice,
+                Some(SyncNotice::ServerBusy),
+                "{n} busy answer(s)"
+            );
+        }
+    }
+    wait_until(Duration::from_secs(2), "ServerBusy after three", || {
+        rig.handle.status().notice == Some(SyncNotice::ServerBusy)
+    });
+}
+
+#[test]
+fn triggers_during_a_running_poll_coalesce_into_one_follow_up() {
+    let rig = Rig::paired(MANUAL);
+    rig.cloud.set(|s| s.root_delay = Duration::from_millis(600));
+    let before = rig.hits("/sync/v4/root");
+    rig.handle.sync_now();
+    wait_until(Duration::from_secs(5), "the slow poll started", || {
+        rig.hits("/sync/v4/root") == before + 1
+    });
+    for _ in 0..5 {
+        rig.handle.sync_now();
+    }
+    rig.handle.window_focused();
+    for _ in 0..2 {
+        wait(&rig.events, Duration::from_secs(5), |e| {
+            matches!(e, SyncEvent::MirrorDone(_))
+        });
+    }
+    quiet(&rig.events, Duration::from_millis(1500), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(rig.hits("/sync/v4/root") - before, 2);
+}
+
+// --- Pairing and accounts ---
+
+#[test]
+fn a_pairing_whose_first_user_token_fails_stays_paired_and_is_adopted_later() {
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+        cloud.set(|s| s.user_status = 503);
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "paired", || {
+        rig.handle.status().paired
+    });
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::PairFailed(_) | SyncEvent::Paired(_))
+    });
+    let server = rig_server(&rig.cloud);
+    assert!(keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    assert!(rig.handle.store().is_none(), "the account is not known yet");
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+    rig.cloud.set(|s| s.user_status = 200);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    let SyncEvent::Paired(info) = wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(info.account_id, ACCOUNT);
+    assert_eq!(
+        wait(&events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::MirrorDone(_)
+        )),
+        SyncEvent::MirrorDone(MirrorOutcome::Updated {
+            docs_changed: 8,
+            docs_removed: 0
+        })
+    );
+    assert_eq!(handle.store().unwrap().snapshot().docs.len(), 8);
+}
+
+#[test]
+fn the_account_file_holds_the_derived_key_and_a_malformed_one_opens_nothing() {
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let file = Paths::for_tests(rig.dir.path())
+        .data
+        .join("servers")
+        .join(format!("{}.account", scope(&server)));
+    let key = AccountKey::derive(&server.origin(), ACCOUNT);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{}\n", key.0)
+    );
+    let mode = |p: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    };
+    assert_eq!((mode(&file), mode(file.parent().unwrap())), (0o600, 0o700));
+    assert!(
+        rig.handle
+            .account_paths()
+            .is_some_and(|p| p.data_dir.ends_with(&key.0)),
+        "the catalogue lives under the derived key"
+    );
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&file, "../../../outside\n").unwrap();
+    let handle = rig.restart(MANUAL);
+    wait_until(Duration::from_secs(5), "the account adopted again", || {
+        handle.store().is_some()
+    });
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{}\n", key.0),
+        "rewritten from the server's answer"
+    );
+    assert!(
+        !rig.dir.path().join("outside").exists() && !rig.dir.path().join("data/outside").exists()
+    );
+}
+
+#[test]
+fn a_newer_catalogue_shows_local_data_newer_and_syncs_nothing() {
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.shutdown();
+    wait_until(Duration::from_secs(5), "the catalogue closed", || {
+        StoreHandle::open(&paths).is_ok()
+    });
+    // `user_version`, bytes 60..64 of the SQLite header, as a newer Paperline would leave it (a closed
+    // catalogue has no `-wal` that could hold a later header).
+    let mut wal = paths.catalogue.clone().into_os_string();
+    wal.push("-wal");
+    assert!(!Path::new(&wal).exists());
+    let mut bytes = std::fs::read(&paths.catalogue).unwrap();
+    bytes[60..64].copy_from_slice(&99u32.to_be_bytes());
+    std::fs::write(&paths.catalogue, bytes).unwrap();
+    let (root, tokens) = (rig.hits("/sync/"), rig.hits("/token/"));
+    let handle = rig.restart(AT_STARTUP);
+    wait_until(Duration::from_secs(5), "the notice", || {
+        handle.status().notice
+            == Some(SyncNotice::LocalDataNewer {
+                found: 99,
+                supported: 1,
+            })
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(handle.store().is_none());
+    assert_eq!(
+        (rig.hits("/sync/"), rig.hits("/token/")),
+        (root, tokens),
+        "nothing is synced into a newer catalogue"
+    );
+}
+
+#[test]
+fn an_unusable_ca_file_stops_the_engine_with_a_notice() {
+    let rig = Rig::new(MANUAL);
+    let mut cfg = config(
+        rig_server(&rig.cloud),
+        rig.dir.path(),
+        rig.secrets.clone(),
+        AT_STARTUP,
+    );
+    cfg.http.extra_ca_pem = Some(b"not a certificate".to_vec());
+    let handle = start(rig.rt.handle(), cfg);
+    let events = handle.events();
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Offline)
+    });
+    assert_eq!(
+        handle.status().notice,
+        Some(SyncNotice::TlsUntrusted {
+            fingerprint_sha256: String::new()
+        })
+    );
+    handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::Other(0))
+    );
+    handle.sync_now();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.requests(), 0);
+    assert_eq!(handle.transport_counts().get, 0);
+}
+
+#[test]
+fn unpair_waits_for_handles_held_elsewhere_before_deleting() {
+    let rig = Rig::paired(MANUAL);
+    let held = rig.handle.store().unwrap();
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.unpair(true);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(rig.handle.store().is_none());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        paths.catalogue.exists(),
+        "the GUI still holds the catalogue: not deleted under it"
+    );
+    drop(held);
+    wait_until(Duration::from_secs(5), "deleted once released", || {
+        !paths.catalogue.exists() && !paths.blobs.exists() && !paths.data_dir.exists()
+    });
+}
+
+#[test]
+fn unpair_without_delete_keeps_the_cache_for_the_next_pairing() {
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.unpair(false);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    let server = rig_server(&rig.cloud);
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    assert!(paths.catalogue.exists() && paths.blobs.exists());
+    assert!(
+        !walk(rig.dir.path())
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "account"))
+    );
+    rig.cloud.set(|s| s.root_delay = Duration::from_millis(500));
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    assert_eq!(
+        rig.handle.store().unwrap().snapshot().docs.len(),
+        8,
+        "the kept catalogue is open before the first poll answers"
+    );
+}
+
+#[test]
+fn a_restart_right_after_shutdown_waits_for_the_old_catalogue() {
+    let rig = Rig::paired(MANUAL);
+    let held = rig.handle.store().unwrap();
+    rig.handle.shutdown();
+    let handle = rig.restart(MANUAL);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        handle.store().is_none(),
+        "still open elsewhere: the new engine waits"
+    );
+    drop(held);
+    wait_until(Duration::from_secs(5), "opened once released", || {
+        handle.store().is_some()
+    });
+    assert_eq!(handle.store().unwrap().snapshot().docs.len(), 8);
+    assert!(
+        handle.status().paired,
+        "the status is published before the catalogue"
+    );
+}
+
+#[test]
+fn dropping_every_handle_stops_the_engine_and_closes_the_catalogue() {
+    let Rig {
+        rt,
+        cloud,
+        dir: _dir,
+        secrets: _secrets,
+        handle,
+        events: _events,
+    } = Rig::paired(PollSchedule {
+        interval: Some(Duration::from_millis(200)),
+        at_startup: false,
+    });
+    let paths = handle.account_paths().unwrap();
+    drop(handle);
+    wait_until(Duration::from_secs(5), "the catalogue closed", || {
+        StoreHandle::open(&paths).is_ok()
+    });
+    let requests = || rt.block_on(cloud.server.received_requests()).unwrap().len();
+    let settled = requests();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        requests(),
+        settled,
+        "no interval poll after the last handle"
+    );
+    assert_eq!(cloud.sockets_open(), 0);
+}
+
+// --- Payloads, prefetch, retry, verify, progress ---
+
+#[test]
+fn a_partial_payload_request_fetches_the_rest_in_the_background() {
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let notebook = docs
+        .iter()
+        .max_by_key(|d| d.files.iter().filter(|(n, _)| n.ends_with(".rm")).count())
+        .unwrap();
+    let prefix = format!("{}/", notebook.id.0);
+    let pages: Vec<PageId> = notebook
+        .files
+        .iter()
+        .filter_map(|(n, _)| n.strip_prefix(&prefix)?.strip_suffix(".rm"))
+        .map(|p| PageId(uuid::Uuid::parse_str(p).unwrap()))
+        .collect();
+    assert!(pages.len() >= 2, "a notebook with several pages");
+    rig.handle.fetch_payload(notebook.id, vec![pages[0]]);
+    for _ in 0..2 {
+        assert_eq!(
+            wait(&rig.events, Duration::from_secs(10), |e| matches!(
+                e,
+                SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+            )),
+            SyncEvent::PayloadReady(notebook.id),
+            "the requested page, then the rest"
+        );
+    }
+    assert_eq!(state_of(&rig.handle, notebook.id), DocState::Ready);
+}
+
+#[test]
+fn a_lan_server_prefetches_recently_modified_documents_in_the_background() {
+    let docs = library();
+    let recent: HashSet<DocId> = docs
+        .iter()
+        .filter(|d| d.files.iter().any(|(n, _)| n.ends_with(".pdf")))
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(recent.len(), 3, "two PDFs and the EPUB's PDF");
+    let day_ago = now_ms() - 86_400_000;
+    let docs: Vec<_> = docs
+        .into_iter()
+        .map(|d| {
+            if recent.contains(&d.id) {
+                touched(vec![d], day_ago).pop().unwrap()
+            } else {
+                d
+            }
+        })
+        .collect();
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&docs, Schema::V3);
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let mut ready = HashSet::new();
+    while ready.len() < recent.len() {
+        match wait(&rig.events, Duration::from_secs(10), |e| {
+            matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+        }) {
+            SyncEvent::PayloadReady(doc) => assert!(ready.insert(doc), "once each"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(ready, recent, "the 127.0.0.1 server is on the LAN");
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+    });
+    for id in &recent {
+        assert_eq!(state_of(&rig.handle, *id), DocState::Ready);
+    }
+    for notebook in docs
+        .iter()
+        .filter(|d| !recent.contains(&d.id) && d.files.iter().any(|(n, _)| n.ends_with(".rm")))
+    {
+        assert_eq!(
+            state_of(&rig.handle, notebook.id),
+            DocState::MetadataOnly,
+            "older documents wait for a request"
+        );
+    }
+}
+
+#[test]
+fn retry_refetches_a_document_and_its_requested_payload() {
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::PayloadReady(_))
+    });
+    rig.handle.retry(pdf.id);
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadReady(pdf.id),
+        "its payload was requested this session"
+    );
+    let other = docs
+        .iter()
+        .find(|d| d.id != pdf.id && d.files.iter().any(|(n, _)| n.ends_with(".rm")))
+        .unwrap();
+    rig.handle.retry(other.id);
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+    });
+    assert_eq!(state_of(&rig.handle, other.id), DocState::MetadataOnly);
+}
+
+#[test]
+fn verify_library_reports_the_library() {
+    let rig = Rig::paired(MANUAL);
+    rig.handle.verify_library();
+    let SyncEvent::Verified(report) = wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Verified(_))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(report.docs, 8);
+    assert!(report.blobs_checked > 0);
+    assert!(report.missing.is_empty() && report.corrupt.is_empty());
+}
+
+#[test]
+fn progress_is_published_while_transfers_run_and_never_while_idle() {
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+        cloud.set(|s| s.blob_delay = Duration::from_millis(250));
+    });
+    let started = Instant::now();
+    rig.handle.pair(CODE.to_owned());
+    let mut progress = 0u32;
+    let mut saw_fetching = false;
+    while wait(&rig.events, Duration::from_secs(15), |e| {
+        matches!(e, SyncEvent::Progress | SyncEvent::MirrorDone(_))
+    }) == SyncEvent::Progress
+    {
+        progress += 1;
+        saw_fetching |= rig.handle.status().fetching.is_some();
+    }
+    let elapsed = started.elapsed();
+    assert!(saw_fetching, "the mirror's (done, total) was shown");
+    let ceiling = u32::try_from(elapsed.as_millis() / 100).unwrap() + 2;
+    assert!(
+        progress <= ceiling,
+        "{progress} Progress events in {elapsed:?}: at most one per 100 ms"
+    );
+    wait_until(Duration::from_secs(2), "fetching cleared", || {
+        rig.handle.status().fetching.is_none()
+    });
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    let mut saw_download = false;
+    loop {
+        match wait(&rig.events, Duration::from_secs(15), |e| {
+            matches!(
+                e,
+                SyncEvent::Progress | SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+            )
+        }) {
+            SyncEvent::Progress => {
+                saw_download |= rig
+                    .handle
+                    .status()
+                    .downloads
+                    .iter()
+                    .any(|(doc, _, total)| *doc == pdf.id && *total > 0);
+            }
+            event => {
+                assert_eq!(event, SyncEvent::PayloadReady(pdf.id));
+                break;
+            }
+        }
+    }
+    assert!(saw_download, "the payload download was shown");
+    wait_until(Duration::from_secs(2), "downloads cleared", || {
+        rig.handle.status().downloads.is_empty()
+    });
+    // The clear itself is published with one last Progress when the download job ends (the engine does both in
+    // the step that handles the job's end); after that, idle means no Progress at all.
+    std::thread::sleep(Duration::from_millis(200));
+    while rig.events.try_recv().is_ok() {}
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::Progress)
+    });
+}
+
+// --- Logs, threads, proxies ---
+
+#[test]
+fn the_engine_logs_no_server_address_token_or_account() {
+    let logs = Logs::default();
+    let rig = Rig::on(logs.runtime(), MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+    });
+    rig.handle.pair("zzzzzzzz".to_owned());
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::PairFailed(_))
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    rig.cloud.set(|s| s.root_status = 503);
+    rig.handle.sync_now();
+    wait_until(Duration::from_secs(5), "a failed poll logged", || {
+        !logs.named("poll failed").is_empty()
+    });
+    rig.handle.unpair(true);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    let lines = logs.all();
+    assert!(!lines.is_empty());
+    for line in &lines {
+        for secret in [
+            "127.0.0.1",
+            "http",
+            DEVICE_TOKEN,
+            ACCOUNT,
+            CODE,
+            "c2ln",
+            "zzzzzzzz",
+        ] {
+            assert!(!line.contains(secret), "{secret:?} in {line}");
+        }
+    }
+}
+
+#[test]
+fn handles_events_and_status_cross_threads() {
+    fn send_sync<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+    send_sync::<SyncHandle>();
+    send_sync::<SyncEvent>();
+    send_sync::<SyncStatusSnapshot>();
+    send::<EngineConfig>();
+    let status = SyncStatusSnapshot {
+        server_label: "private.host.example:3000".to_owned(),
+        ..SyncStatusSnapshot::default()
+    };
+    assert!(
+        !format!("{status:?}").contains("private.host"),
+        "Debug redacts the server label"
+    );
+}
+
+/// Set in the copies of this test binary that the proxy test below starts: which engine the copy runs,
+/// `test` (`SyncEngine::start_without_proxy`) or `product` (`SyncEngine::start`).
+const PROXY_CHILD: &str = "PL_SYNC_ENGINE_PROXY_CHILD";
+/// Every variable reqwest reads a proxy from.
+const PROXY_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// The child's side: the proxy variables point at the parent's counting listener, which drops every connection.
+fn proxy_child(role: &str) {
+    let rt = runtime();
+    let cloud = rt.block_on(MockCloud::start());
+    cloud.install(&library(), Schema::V3);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(
+        rig_server(&cloud),
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        MANUAL,
+    );
+    let handle = if role == "product" {
+        SyncEngine::start(rt.handle(), cfg)
+    } else {
+        SyncEngine::start_without_proxy(rt.handle(), cfg)
+    };
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    let outcome = wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))
+    });
+    let received = rt.block_on(cloud.server.received_requests()).unwrap().len();
+    if role == "product" {
+        assert_eq!(
+            outcome,
+            SyncEvent::PairFailed(PairError::Unreachable),
+            "sent to the proxy, which hangs up"
+        );
+        assert_eq!(received, 0, "nothing reached the server directly");
+    } else {
+        assert!(matches!(outcome, SyncEvent::Paired(_)), "{outcome:?}");
+        assert!(received >= 3, "straight to the server");
+    }
+}
+
+#[test]
+fn the_product_engine_honours_the_proxy_environment_and_the_test_engine_ignores_it() {
+    if let Ok(role) = std::env::var(PROXY_CHILD) {
+        return proxy_child(&role);
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let run = |role: &str| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "the_product_engine_honours_the_proxy_environment_and_the_test_engine_ignores_it",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        for var in PROXY_VARS {
+            child.env(var, &proxy);
+        }
+        child
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env(PROXY_CHILD, role)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    };
+    assert!(
+        run("test").success(),
+        "the test engine paired with the server directly"
+    );
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the test engine connected to the proxy"
+    );
+    assert!(
+        run("product").success(),
+        "the product engine went through the proxy"
+    );
+    assert!(
+        connections.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "positive control: SyncEngine::start honours HTTP_PROXY"
+    );
+}
+
+#[test]
+fn a_stopped_engine_drops_commands_with_one_warning() {
+    let rig = Rig::paired(MANUAL);
+    rig.handle.shutdown();
+    std::thread::sleep(Duration::from_millis(400));
+    let logs = Logs::default();
+    let _capture = logs.capture_thread();
+    for _ in 0..100 {
+        rig.handle.sync_now();
+        rig.handle.window_focused();
+    }
+    assert_eq!(
+        logs.named("sync command dropped: the engine is stopped or its queue is full")
+            .len(),
+        1,
+        "the GUI thread logs once, not once per call"
+    );
+}

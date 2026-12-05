@@ -61,7 +61,6 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-#[allow(unused_imports)] // B6 (engine) names it `notify::PollTimer`
 pub(crate) use schedule::PollTimer;
 
 use crate::error::SyncError;
@@ -214,7 +213,6 @@ impl Notifications {
     /// Starts the task on `rt`: it connects to `url` (`ServerKind::notifications_url`) with the tokens of
     /// `tokens`, skips messages from `own_device`, and reports on the returned channel, which closes when
     /// the task ends (module doc, "When the task ends").
-    #[allow(dead_code)] // B6 (engine) starts it after pairing, at startup and after a successful poll
     pub(crate) fn spawn(
         rt: &tokio::runtime::Handle,
         http: Arc<Http>,
@@ -249,7 +247,6 @@ impl Notifications {
     }
 
     /// Closes the socket and ends the task.
-    #[allow(dead_code)] // B6 (engine) stops it on unpair and shutdown
     pub(crate) fn stop(&self) {
         self.cancel.cancel();
     }

@@ -117,7 +117,6 @@ impl ServerKind {
         }
     }
 
-    #[allow(dead_code)] // B5 (notifications) opens the websocket at it
     pub(crate) fn notifications_url(&self) -> Result<Url, SyncError> {
         let mut url = self.sync_url("notifications/ws/json/1")?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -127,7 +126,6 @@ impl ServerKind {
     }
 
     /// What the Sync card shows as the server (host and port, or "reMarkable cloud").
-    #[allow(dead_code)] // B6 (engine) publishes it in the status snapshot
     pub(crate) fn label(&self) -> String {
         match self {
             ServerKind::RmFakeCloud { base } => match (base.host_str(), base.port()) {
@@ -189,7 +187,6 @@ impl ServerKind {
     /// What a 404 for a blob the root lists means: `Incomplete` on rmfakecloud (spec §13.1); on the official
     /// cloud "cloud-only", `Archived` (VIEW-13). **\[I\]**: how the official cloud signals an archived document
     /// is not in R2; the manual checklist (`docs/validation/official-cloud-checklist.md`) records it.
-    #[allow(dead_code)] // B6 (engine) passes it to `Mirror::with_missing_state`
     pub(crate) fn missing_blob_state(&self) -> DocState {
         match self {
             ServerKind::RmFakeCloud { .. } => DocState::Incomplete,

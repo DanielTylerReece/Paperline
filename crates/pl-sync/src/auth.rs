@@ -473,7 +473,6 @@ impl Auth {
     }
 
     /// Whether a device token is held (memory or keyring).
-    #[allow(dead_code)] // B6 (engine) reports it in the status snapshot; B3 only tests it
     pub(crate) async fn has_device_token(&self) -> Result<bool, SyncError> {
         let mut state = self.state.lock().await;
         if state.device.is_none() {
