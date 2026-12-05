@@ -110,6 +110,8 @@ enum Job {
     Lan,
     /// One attempt at the requested deletions of accounts that are neither open nor opening.
     Wipe,
+    /// Unpair's keyring delete (it can wait on a wallet's unlock prompt).
+    Unpair,
 }
 
 impl Job {
@@ -178,6 +180,8 @@ enum Done {
     Lan(bool),
     /// Per account: deleted (`true`), still held elsewhere (`false`), or why not.
     Wipe(Vec<(AccountKey, Result<bool, SyncError>)>),
+    /// Whether the keyring deleted the device token.
+    Unpair(Result<(), SyncError>),
 }
 
 /// Why an account's catalogue was not opened.
@@ -252,6 +256,11 @@ pub(crate) struct Engine {
     wipes: HashMap<AccountKey, Wiping>,
     wipe_at: Option<Instant>,
     wipe_delay: Duration,
+    /// An unpair's keyring delete runs (with whether to delete the account's data): polls, adoption, the notification
+    /// socket and a new pairing wait for its answer.
+    unpairing: Option<bool>,
+    /// A pairing asked for while an unpair ran: started once it answered.
+    pair_waiting: Option<String>,
     notifications: Option<(Notifications, mpsc::Receiver<NotifyEvent>)>,
     timer: PollTimer,
     lan: bool,
@@ -421,6 +430,8 @@ impl Engine {
             wipes: HashMap::new(),
             wipe_at: None,
             wipe_delay: WIPE_RETRY_FIRST,
+            unpairing: None,
+            pair_waiting: None,
             notifications: None,
             timer: PollTimer::new(cfg.schedule, Instant::now()),
             lan: false,
@@ -548,13 +559,16 @@ impl Engine {
 
     /// A job `cancel_jobs` stopped: a verify the GUI asked for still ends with an event (B6 review M1).
     fn cancelled(&self, job: Option<Job>) {
-        if job == Some(Job::Verify) {
-            self.emit(SyncEvent::VerifyFailed);
+        match job {
+            Some(Job::Verify) => self.emit(SyncEvent::VerifyFailed),
+            // Overtaken by an unpair (B6 re-review m6).
+            Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
+            _ => {}
         }
     }
 
     fn start_notifications(&mut self) {
-        if self.notifications.is_some() {
+        if self.notifications.is_some() || self.unpairing.is_some() {
             return;
         }
         let (Some(http), Some(auth)) = (self.http.clone(), self.auth.clone()) else {
@@ -594,10 +608,7 @@ impl Engine {
         }
         // While the startup is settling, a catalogue opens, a poll runs or a pairing may change the device token,
         // the trigger waits as one follow-up (as strong as the strongest that asked); `resume` starts it.
-        if self.starting
-            || self.opening.is_some()
-            || self.is_running(|job| matches!(job, Job::Poll | Job::Pair))
-        {
+        if self.polls_wait() {
             self.poll_again = Some(match self.poll_again {
                 Some(Trigger::Strong) => Trigger::Strong,
                 _ => trigger,
@@ -632,6 +643,11 @@ impl Engine {
 
     fn start_adopt(&mut self) {
         if self.is_running(|job| job == Job::Adopt) {
+            return;
+        }
+        if self.unpairing.is_some() {
+            // After the unpair's answer, if it was refused.
+            self.poll_again = Some(Trigger::Strong);
             return;
         }
         let Some(auth) = self.auth.clone() else {
@@ -678,13 +694,20 @@ impl Engine {
         self.resume();
     }
 
+    /// A poll waits (as one follow-up) while the startup settles, a catalogue opens, a poll runs, a pairing may change
+    /// the device token, or an unpair waits for the keyring.
+    fn polls_wait(&self) -> bool {
+        self.starting
+            || self.opening.is_some()
+            || self.unpairing.is_some()
+            || self.is_running(|job| matches!(job, Job::Poll | Job::Pair))
+    }
+
     /// Starts the follow-up poll a trigger left while the startup settled, a catalogue opened or a poll ran, once
     /// none of that is the case any more.
     fn resume(&mut self) {
         if self.poll_again.is_some()
-            && !self.starting
-            && self.opening.is_none()
-            && !self.is_running(|job| matches!(job, Job::Poll | Job::Pair))
+            && !self.polls_wait()
             && let Some(trigger) = self.poll_again.take()
         {
             self.start_poll(trigger);
@@ -788,7 +811,7 @@ impl Engine {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Pair(code) => self.pair(code).await,
-            Command::Unpair { delete_cache } => self.unpair(delete_cache).await,
+            Command::Unpair { delete_cache } => self.unpair(delete_cache),
             Command::SyncNow => {
                 // The only command that overrides the backoff (`retry_attempt` and the busy count are kept).
                 self.halted = false;
@@ -870,6 +893,11 @@ impl Engine {
             tracing::debug!("a pairing is already running; the new code is ignored");
             return;
         }
+        if self.unpairing.is_some() {
+            // Paired after the unpair, whatever the keyring answers, not before it.
+            self.pair_waiting = Some(code);
+            return;
+        }
         let (Some(http), Some(auth)) = (self.http.clone(), self.auth.clone()) else {
             self.emit(SyncEvent::PairFailed(PairError::Other(0)));
             return;
@@ -930,6 +958,7 @@ impl Engine {
             }
             Done::Open { key, wiped, result } => self.opened(key, wiped, result).await,
             Done::Wipe(results) => self.wiped(results),
+            Done::Unpair(deleted) => self.unpair_answered(deleted).await,
             Done::Pair(Ok(info)) => {
                 self.status.paired = true;
                 self.adopt(&info, AfterOpen::Paired(info.clone())).await;
@@ -1025,6 +1054,13 @@ impl Engine {
                 self.startup_done();
             }
             Some(Job::Wipe) => self.schedule_wipes(),
+            // Handled as a refusal: nothing changed (a panic; Shutdown aborts without coming here).
+            Some(Job::Unpair) => {
+                self.deferred
+                    .push_back(Done::Unpair(Err(SyncError::Store(StoreError::Corrupt(
+                        "an engine task did not finish",
+                    )))))
+            }
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Some(Job::Poll) => {}

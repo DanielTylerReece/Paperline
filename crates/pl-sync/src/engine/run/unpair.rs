@@ -49,13 +49,59 @@ pub(super) async fn wipe_waiting(paths: AccountPaths, marker: PathBuf) -> Result
 }
 
 impl Engine {
-    pub(super) async fn unpair(&mut self, delete_cache: bool) {
+    /// Unpair: the keyring delete runs as a job ([`Job::Unpair`]), since a locked item's unlock prompt can hold it
+    /// for minutes; the loop serves every command meanwhile, Shutdown included (which leaves the pairing as it
+    /// was). Until it answers, nothing changes: polls, adoption and a new pairing wait for it, and the rest of the
+    /// unpair runs in [`Engine::finish_unpair`]. A second unpair while one runs joins it (deleting if either asked).
+    pub(super) fn unpair(&mut self, delete_cache: bool) {
+        if let Some(delete) = &mut self.unpairing {
+            *delete |= delete_cache;
+            return;
+        }
+        self.unpairing = Some(delete_cache);
+        let (auth, secrets, key) = (
+            self.auth.clone(),
+            self.secrets.clone(),
+            self.token_key.clone(),
+        );
+        self.spawn(Job::Unpair, async move {
+            // Through `Auth` (which forgets the tokens too), or directly without one (an unusable CA file).
+            let deleted = match auth {
+                Some(auth) => auth.unpair().await,
+                None => secrets.delete(&key).await.map_err(SyncError::from),
+            };
+            Done::Unpair(deleted)
+        });
+    }
+
+    /// The keyring delete ended: the unpair completes, or (refused) nothing changes and the user is told (B6 review
+    /// M6). A pairing that waited for it starts now.
+    pub(super) async fn unpair_answered(&mut self, deleted: Result<(), SyncError>) {
+        let delete_cache = self.unpairing.take().unwrap_or(false);
+        match deleted {
+            Ok(()) => self.finish_unpair(delete_cache).await,
+            Err(error) => {
+                tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
+                self.status.notice = Some(SyncNotice::UnpairFailed);
+                self.publish();
+                self.emit(SyncEvent::UnpairFailed);
+                // Nothing was stopped; only what waited for the answer goes on (`resume` starts a deferred poll).
+                if !self.starting && self.status.paired && self.account.is_some() && !self.halted {
+                    self.start_notifications();
+                }
+            }
+        }
+        if let Some(code) = self.pair_waiting.take() {
+            self.pair(code).await;
+        }
+    }
+
+    /// The device token is gone: nothing of the account runs on (a pairing still running is overtaken and reported
+    /// failed), its data is deleted if asked, and `Unpaired` is reported.
+    async fn finish_unpair(&mut self, delete_cache: bool) {
         self.stop_notifications();
-        // Everything but the LAN check and other accounts' deletions: a pairing is cancelled too (the keyring item
-        // goes next).
-        let restart_keyring = self.is_running(|job| job == Job::Keyring);
-        let was_starting = self.starting;
         let opening = self.opening.take();
+        // Everything but the LAN check and the deletions.
         self.cancel_jobs(|job| !matches!(job, Job::Lan | Job::Wipe))
             .await;
         self.starting = false;
@@ -64,34 +110,6 @@ impl Engine {
         self.clear_background();
         self.requested.clear();
         self.fetch_again.clear();
-        // The keyring first, through `Auth` (which forgets the tokens) or directly without one (an unusable CA file).
-        // While it refuses, nothing else changes: still paired, and the user is told (B6 review M6).
-        let deleted = match &self.auth {
-            Some(auth) => auth.unpair().await,
-            None => self
-                .secrets
-                .delete(&self.token_key)
-                .await
-                .map_err(SyncError::from),
-        };
-        if let Err(error) = deleted {
-            tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
-            self.status.notice = Some(SyncNotice::UnpairFailed);
-            self.publish();
-            self.emit(SyncEvent::UnpairFailed);
-            // Back to how it was: what the unpair stopped starts again.
-            if let Some(key) = opening {
-                self.start_open(key);
-            }
-            self.starting = was_starting;
-            if restart_keyring {
-                self.start_keyring();
-            }
-            if !self.starting && self.status.paired && self.account.is_some() && !self.halted {
-                self.start_notifications();
-            }
-            return;
-        }
         // The account to delete: the open one, else the one being opened, else the account file's (its catalogue
         // did not open).
         let mut wipe = None;
@@ -130,16 +148,6 @@ impl Engine {
             tracing::warn!(%error, "unpair: the account file was not removed");
         }
         self.release_account().await;
-        // At once when nothing else holds the catalogue; otherwise in the background once the GUI has dropped its
-        // handles, which it does on `Unpaired`.
-        if let Some(key) = wipe {
-            let (paths, marker) = (
-                self.paths.account_dir(&key),
-                account::wipe_marker(&self.paths, &key),
-            );
-            let result = try_wipe(paths, marker, false).await;
-            self.wiped(vec![(key, result)]);
-        }
         self.status = SyncStatusSnapshot {
             server_label: self.status.server_label.clone(),
             notice: self.wipe_notice(),
@@ -152,6 +160,13 @@ impl Engine {
         self.next_progress = None;
         self.publish();
         self.emit(SyncEvent::Unpaired);
+        // The deletion runs as a job (B6 re-review m5): at once when nothing else holds the catalogue, otherwise once
+        // the GUI has dropped its handles, which it does on `Unpaired`.
+        if wipe.is_some() {
+            self.wipe_delay = WIPE_RETRY_FIRST;
+            self.start_wipes();
+            self.schedule_wipes();
+        }
     }
 
     /// One attempt at every requested deletion of an account that is neither open nor opening (an account being

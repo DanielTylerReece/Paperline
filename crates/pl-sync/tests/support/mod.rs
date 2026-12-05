@@ -57,6 +57,8 @@ pub struct State {
     pub root_delay: Duration,
     /// Delay of every blob answer (a slow transfer).
     pub blob_delay: Duration,
+    /// Delay of `device/new` (a pairing in flight).
+    pub device_delay: Duration,
     /// Blobs answered 401 (a token the server no longer accepts for them).
     pub refused: std::collections::HashSet<Hash>,
 }
@@ -137,7 +139,9 @@ impl Respond for Reply {
                     .get("authorization")
                     .is_some_and(|v| v.as_bytes() == b"Bearer");
                 if bare_bearer && body["code"] == CODE {
-                    ResponseTemplate::new(200).set_body_string(DEVICE_TOKEN)
+                    ResponseTemplate::new(200)
+                        .set_body_string(DEVICE_TOKEN)
+                        .set_delay(state.device_delay)
                 } else {
                     ResponseTemplate::new(400)
                 }
@@ -262,6 +266,7 @@ impl MockCloud {
             health: "Working, 0 clients".to_owned(),
             root_delay: Duration::ZERO,
             blob_delay: Duration::ZERO,
+            device_delay: Duration::ZERO,
             refused: std::collections::HashSet::new(),
         }));
         let server = MockServer::start().await;
@@ -454,6 +459,10 @@ pub struct TestKeyring {
     held: bool,
     reads: AtomicUsize,
     refuse_deletes: std::sync::atomic::AtomicBool,
+    /// Open while deletes wait (a wallet waiting on its unlock prompt); closed lets them through.
+    delete_gate: tokio::sync::Semaphore,
+    hold_deletes: std::sync::atomic::AtomicBool,
+    deletes: AtomicUsize,
 }
 
 impl TestKeyring {
@@ -465,6 +474,9 @@ impl TestKeyring {
             held: false,
             reads: AtomicUsize::new(0),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+            delete_gate: tokio::sync::Semaphore::new(0),
+            hold_deletes: std::sync::atomic::AtomicBool::new(false),
+            deletes: AtomicUsize::new(0),
         }
     }
 
@@ -489,6 +501,21 @@ impl TestKeyring {
     /// Deletes fail with `Locked` from now on (or work again).
     pub fn refuse_deletes(&self, refuse: bool) {
         self.refuse_deletes.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Deletes wait from now on until [`TestKeyring::release_deletes`].
+    pub fn hold_deletes(&self) {
+        self.hold_deletes.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets every waiting and later delete through.
+    pub fn release_deletes(&self) {
+        self.delete_gate.close();
+    }
+
+    /// Deletes started so far.
+    pub fn deletes(&self) -> usize {
+        self.deletes.load(Ordering::SeqCst)
     }
 }
 
@@ -522,10 +549,17 @@ impl pl_secrets::store::SecretStore for TestKeyring {
         &'a self,
         key: &'a pl_secrets::secret::SecretKey,
     ) -> pl_secrets::store::BoxFuture<'a, Result<(), pl_secrets::store::SecretError>> {
-        if self.refuse_deletes.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(pl_secrets::store::SecretError::Locked) });
-        }
-        self.inner.delete(key)
+        Box::pin(async move {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            if self.hold_deletes.load(Ordering::SeqCst) {
+                // No permit is ever added: this returns once the gate is closed.
+                let _ = self.delete_gate.acquire().await;
+            }
+            if self.refuse_deletes.load(Ordering::SeqCst) {
+                return Err(pl_secrets::store::SecretError::Locked);
+            }
+            self.inner.delete(key).await
+        })
     }
 
     fn backend_name(&self) -> &str {

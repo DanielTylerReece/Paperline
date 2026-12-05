@@ -654,14 +654,19 @@ fn unpair_wipes_the_account_and_forgets_the_token() {
     );
     assert!(!rig.handle.status().paired);
     assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
-    let leftovers: Vec<_> = walk(rig.dir.path())
-        .into_iter()
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|e| e == "sqlite" || e == "account")
-        })
-        .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // The deletion runs as a job right after `Unpaired` (B6 re-review m5).
+    let leftovers = || -> Vec<_> {
+        walk(rig.dir.path())
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e == "sqlite" || e == "account" || e == "wipe")
+            })
+            .collect()
+    };
+    wait_until(Duration::from_secs(5), "nothing left", || {
+        leftovers().is_empty()
+    });
 }
 
 #[test]
@@ -1945,10 +1950,10 @@ fn a_deletion_that_fails_is_shown_and_tried_again() {
     wait(&rig.events, Duration::from_secs(5), |e| {
         matches!(e, SyncEvent::Unpaired)
     });
-    assert_eq!(
-        rig.handle.status().notice,
-        Some(SyncNotice::CacheNotDeleted)
-    );
+    // The attempt runs as a job right after `Unpaired` (B6 re-review m5).
+    wait_until(Duration::from_secs(2), "CacheNotDeleted", || {
+        rig.handle.status().notice == Some(SyncNotice::CacheNotDeleted)
+    });
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
     wait_until(Duration::from_secs(10), "deleted once it can be", || {
         deleted(&paths) && !cache.exists()
@@ -2231,4 +2236,117 @@ fn unpair_with_delete_removes_a_newer_paperlines_catalogue_too() {
     assert_eq!(wipe_markers(rig.dir.path()), 0, "no deletion left pending");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(handle.status().notice, None, "no CacheNotDeleted");
+}
+
+// --- B6 fix round 3 ---
+
+/// An engine on `rig`'s data and mock whose keyring is a [`TestKeyring`] over `rig`'s, paired and mirrored.
+fn paired_with_keyring(rig: &Rig) -> (Arc<TestKeyring>, SyncHandle, Receiver<SyncEvent>) {
+    stop(rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            MANUAL,
+        ),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    (keyring, handle, events)
+}
+
+#[test]
+fn an_unpair_whose_keyring_delete_waits_does_not_hold_up_the_engine() {
+    // B6 re-review I-1: the keyring delete can wait on an unlock prompt for minutes; it runs as a job, so commands
+    // and Shutdown are served meanwhile, and a Shutdown that cuts it short leaves the pairing as it was.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    let server = rig_server(&rig.cloud);
+    keyring.hold_deletes();
+    handle.unpair(true);
+    wait_until(Duration::from_secs(5), "the keyring delete", || {
+        keyring.deletes() >= 1
+    });
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    handle.fetch_payload(pdf.id, Vec::new());
+    assert_eq!(
+        wait(&events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadReady(pdf.id),
+        "commands are served while the keyring delete waits"
+    );
+    assert!(handle.status().paired, "paired until the keyring answers");
+    handle.shutdown();
+    wait_until(
+        Duration::from_secs(2),
+        "Shutdown served while the keyring delete waits",
+        || handle.store().is_none(),
+    );
+    keyring.release_deletes();
+    assert!(
+        keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
+        "an unpair cut short by Shutdown leaves the pairing as it was"
+    );
+}
+
+#[test]
+fn a_refused_unpair_changes_nothing_so_requested_payloads_are_still_refetched() {
+    // B6 re-review m6: nothing is cleared before the keyring answers.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    handle.fetch_payload(pdf.id, Vec::new());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::PayloadReady(_))
+    });
+    keyring.refuse_deletes(true);
+    handle.unpair(false);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::UnpairFailed)
+    });
+    handle.retry(pdf.id);
+    assert_eq!(
+        wait(&events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadReady(pdf.id),
+        "the payload is still one this session requested"
+    );
+}
+
+#[test]
+fn a_pairing_an_unpair_overtakes_still_ends_with_an_event() {
+    // B6 re-review m6: a pairing that the unpair cuts short is reported, not dropped silently.
+    let rig = Rig::new(MANUAL);
+    let server = rig_server(&rig.cloud);
+    rig.cloud
+        .set(|s| s.device_delay = Duration::from_millis(800));
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the pairing in flight", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    rig.handle.unpair(false);
+    let seen = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))),
+        "the pairing ended with an event ({seen:?})"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!rig.handle.status().paired);
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
 }
