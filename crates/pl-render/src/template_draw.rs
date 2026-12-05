@@ -231,7 +231,7 @@ fn dots(w: f64, h: f64, s: f64) -> Vec<TemplatePrim> {
     let (Some(cols), Some(rows)) = (Axis::centred(0.0, w, s), Axis::centred(0.0, h, s)) else {
         return Vec::new();
     };
-    // Each axis is at most MAX_BUILTIN_PRIMS, so the product cannot overflow.
+    // Each axis is at most MAX_BUILTIN_PRIMS; `saturating_mul` keeps the product in range on any `usize`.
     let total = cols.len().saturating_mul(rows.len());
     if total > MAX_BUILTIN_PRIMS {
         return Vec::new();
@@ -359,7 +359,7 @@ mod tests {
     const FRAME: u32 = 0xA8A8_A8FF;
 
     /// A line as `(x0, y0, x1, y1)`, checking the shared pen on the way.
-    fn line(p: &TemplatePrim) -> (f64, f64, f64, f64) {
+    fn as_line(p: &TemplatePrim) -> (f64, f64, f64, f64) {
         match p {
             TemplatePrim::Line {
                 x0,
@@ -381,7 +381,7 @@ mod tests {
         // Medium: 140, 210, …, 1750 (1820 > 1872 - 70).
         let got: Vec<_> = builtin_template("P Lines medium", W, H)
             .iter()
-            .map(line)
+            .map(as_line)
             .collect();
         let want: Vec<_> = (0..24)
             .map(|i| {
@@ -398,7 +398,7 @@ mod tests {
         for (name, s) in [("P Lines small", 52.0), ("LS Lines large", 90.0)] {
             let ys: Vec<f64> = builtin_template(name, W, H)
                 .iter()
-                .map(|p| line(p).1)
+                .map(|p| as_line(p).1)
                 .collect();
             assert_eq!(ys.first().copied(), Some(2.0 * s), "{name}");
             let last = ys.last().copied().unwrap();
@@ -414,7 +414,7 @@ mod tests {
         // Small: 1404 mod 44 = 40, columns from x = 20; 1872 mod 44 = 24, rows from y = 12.
         let got: Vec<_> = builtin_template("P Grid small", W, H)
             .iter()
-            .map(line)
+            .map(as_line)
             .collect();
         let cols = (0..32).map(|i| {
             let x = 20.0 + 44.0 * f64::from(i);
@@ -428,7 +428,7 @@ mod tests {
         // An exact multiple puts the outer lines on the page edges.
         let edges: Vec<_> = builtin_template("P Grid large", 800.0, 400.0)
             .iter()
-            .map(line)
+            .map(as_line)
             .collect();
         assert_eq!(edges.first(), Some(&(0.0, 0.0, 0.0, 400.0)));
         assert_eq!(edges.last(), Some(&(0.0, 400.0, 800.0, 400.0)));
@@ -452,7 +452,7 @@ mod tests {
                 fill: None,
             }
         );
-        let got: Vec<_> = grid.iter().map(line).collect();
+        let got: Vec<_> = grid.iter().map(as_line).collect();
         let cols = (0..29).map(|i| {
             let x = 86.0 + 44.0 * f64::from(i);
             (x, 66.0, x, 1806.0)
