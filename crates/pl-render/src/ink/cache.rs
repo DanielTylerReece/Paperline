@@ -50,15 +50,24 @@ pub fn weight_of(ink: &PageInk) -> u64 {
         .saturating_add(bytes(ink.images.len(), size_of::<ImagePlacement>()))
 }
 
-/// What a cached page costs: [`weight_of`] plus the page's own struct, its mesh and group headers
-/// and the shared pointer, so even an empty page weighs something and can be evicted (quick_cache
-/// never evicts an entry of weight 0).
+/// What a cached page really holds: the capacity, not the length, of every list (a closed mesh keeps
+/// up to a quarter of its length spare), plus the page's own struct and the shared pointer, so the
+/// cache's budget bounds its heap (review M3) and even an empty page weighs something and can be
+/// evicted (quick_cache never evicts an entry of weight 0). [`weight_of`] stays the length-based
+/// measure CR3 defines.
 fn entry_weight(ink: &PageInk) -> u64 {
-    let headers = size_of::<PageInk>()
-        + 2 * size_of::<usize>()
-        + ink.meshes.len() * size_of::<InkMesh>()
-        + ink.anchored.len() * size_of::<AnchoredGroup>();
-    weight_of(ink).saturating_add(headers as u64)
+    let bytes = |count: usize, size: usize| (count as u64).saturating_mul(size as u64);
+    ink.meshes
+        .iter()
+        .fold(0_u64, |w, m| {
+            w.saturating_add(bytes(m.vertices.capacity(), size_of::<InkVertex>()))
+                .saturating_add(bytes(m.indices.capacity(), size_of::<u16>()))
+        })
+        .saturating_add(bytes(ink.meshes.capacity(), size_of::<InkMesh>()))
+        .saturating_add(bytes(ink.highlights.capacity(), size_of::<HighlightRect>()))
+        .saturating_add(bytes(ink.images.capacity(), size_of::<ImagePlacement>()))
+        .saturating_add(bytes(ink.anchored.capacity(), size_of::<AnchoredGroup>()))
+        .saturating_add((size_of::<PageInk>() + 2 * size_of::<usize>()) as u64)
 }
 
 #[derive(Clone)]
@@ -334,5 +343,37 @@ mod tests {
                 .iter()
                 .all(|(d, _)| *d == DocKey(2))
         );
+    }
+
+    #[test]
+    fn a_full_cache_holds_no_more_heap_than_its_budget() {
+        // Review M3: pages whose lists keep spare capacity (a mesh keeps up to a quarter of its
+        // length spare, `trim`; here twice the length to make it plain). The cache weighs what
+        // the pages really hold, so their real capacity stays within its budget.
+        let spare = |len: usize, cap: usize| {
+            let mut ink = page(len, len, 0, 0);
+            for m in &mut ink.meshes {
+                m.vertices.reserve_exact(cap - len);
+                m.indices.reserve_exact(cap - len);
+            }
+            Arc::new(ink)
+        };
+        let budget = 1 << 20;
+        let cache = MeshCache::new(budget);
+        for p in 0..64 {
+            cache.insert(DocKey(1), p, spare(1000, 2000));
+        }
+        let held: u64 = cache
+            .inner
+            .iter()
+            .map(|(_, ink)| {
+                ink.meshes
+                    .iter()
+                    .map(|m| m.vertices.capacity() as u64 * 32 + m.indices.capacity() as u64 * 2)
+                    .sum::<u64>()
+            })
+            .sum();
+        assert!(held > budget / 2, "the cache is full: {held}");
+        assert!(held <= budget, "{held} > {budget}");
     }
 }

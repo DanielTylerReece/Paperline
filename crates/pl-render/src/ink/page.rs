@@ -526,4 +526,61 @@ mod tests {
             crate::pens::InkClass::Eraser => "eraser",
         }
     }
+
+    #[test]
+    fn every_chunk_checks_the_epoch_before_it_starts() {
+        // Review M2: `run` checks once up front; each chunk must check again (spec §5.5), so a
+        // batch flushed after the view moved on gives up, on the one-chunk and the parallel arm.
+        let line = pl_format::rm::blocks::Line {
+            tool: 15,
+            color: 0,
+            thickness_scale: 2.0,
+            starting_length: 0.0,
+            points: vec![
+                pl_format::rm::blocks::Point {
+                    x: 0.0,
+                    y: 0.0,
+                    speed: 0,
+                    width: 16,
+                    direction: 0,
+                    pressure: 100,
+                },
+                pl_format::rm::blocks::Point {
+                    x: 5.0,
+                    y: 0.0,
+                    speed: 0,
+                    width: 16,
+                    direction: 0,
+                    pressure: 100,
+                },
+            ],
+            argb: None,
+            move_id: None,
+        };
+        let view = LineView {
+            id: CrdtId {
+                author: 1,
+                counter: 9,
+            },
+            line: &line,
+            anchor: None,
+        };
+        let pens = PenRegistry::builtin();
+        for lines in [10, 600] {
+            let current = AtomicU64::new(5);
+            let mut p = page(&pens, &current);
+            let mut batch: Vec<&LineView<'_>> = vec![&view; lines];
+            assert!(
+                p.flush(&mut batch, None, 0).is_none(),
+                "{lines} lines: stale"
+            );
+            assert!(p.ink.meshes.is_empty());
+            // Positive control: with the counter at the epoch the same batch is drawn.
+            let current = AtomicU64::new(0);
+            let mut p = page(&pens, &current);
+            let mut batch: Vec<&LineView<'_>> = vec![&view; lines];
+            assert!(p.flush(&mut batch, None, 0).is_some());
+            assert!(!p.ink.meshes.is_empty());
+        }
+    }
 }

@@ -1058,8 +1058,13 @@ fn deviation(p: &Node, a: &Node, b: &Node) -> f32 {
 }
 
 /// The cosine of the sharpest turn that needs no disc at radius `r`: 30°, or less when cutting a
-/// corner of that angle would move the outline by more than `tol` (`r·(1 − cos(θ/2)) > tol`).
+/// corner of that angle would move the outline by more than `tol` (`r·(1 − cos(θ/2)) > tol`). A pen
+/// no wider than the tolerance (`r ≤ tol`) can never cut a corner by more than it, so only the 30°
+/// rule applies there (review M1: the formula would ask for a disc at every turn).
 fn turn_cos(r: f32, tol: f32) -> f32 {
+    if r.partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
+        return COS_30;
+    }
     let half = (1.0 - tol / r).clamp(-1.0, 1.0);
     let cos = 2.0 * half * half - 1.0;
     if cos.is_finite() {
@@ -2179,6 +2184,24 @@ mod tests {
         let (v, ..) = fill_all(area_geom(&ring(1_000)), 0.25);
         assert!(!v.is_empty());
         assert_eq!(calls::take().0, 1);
+    }
+
+    #[test]
+    fn a_pen_thinner_than_the_tolerance_gets_no_disc_at_gentle_turns() {
+        // Review M1: with r ≤ tol, no corner cut can exceed the tolerance, so only the 30° rule
+        // applies.
+        assert_eq!(turn_cos(0.25, 1.0), COS_30);
+        assert_eq!(turn_cos(0.5, 1.0), COS_30);
+        // A thin stroke turning 20° at every point, at a coarse tolerance: no discs, and the fill
+        // is exactly its outline: 2 vertices per point plus one per cap (2 cap segments).
+        let pts: Vec<[f32; 2]> = (0..12)
+            .map(|i| [i as f32 * 10.0, if i % 2 == 0 { 0.0 } else { 1.76 }])
+            .collect();
+        let w = prepared(&chain(&pts, 0.25, Cap::Round), 1.0);
+        assert_eq!(w.kept.len(), pts.len(), "every bend is kept");
+        assert!(!w.discs.contains(&true), "{:?}", w.discs);
+        let (v, ..) = fill_all(chain(&pts, 0.25, Cap::Round), 1.0);
+        assert_eq!(v.len(), 2 * pts.len() + 2);
     }
 
     proptest::proptest! {
