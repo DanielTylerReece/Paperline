@@ -10,17 +10,20 @@ use url::Url;
 use crate::error::SyncError;
 
 /// The configured server. `Debug` names the variant only: a URL can carry a private host name, and a `?server`
-/// log field must not leak it (spec §13.3).
+/// log field must not leak it (spec §13.3). Both variants are `#[non_exhaustive]`: outside this crate a value
+/// can only come from the checked constructors ([`ServerKind::rmfakecloud`], [`ServerKind::official_default`],
+/// [`ServerKind::official_with_overrides`]), which every path relies on for the trailing `/`, the scheme rules
+/// and the refusal of credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ServerKind {
     /// A self-hosted rmfakecloud: one origin, path-routed.
+    #[non_exhaustive]
     RmFakeCloud {
         /// Base URL, always ending in `/`.
         base: Url,
     },
-    /// The official reMarkable cloud. Build it with [`ServerKind::official_default`] or
-    /// [`ServerKind::official_with_overrides`]: a value written out directly skips their checks (https, no
-    /// credentials, the trailing `/` every path relies on).
+    /// The official reMarkable cloud.
+    #[non_exhaustive]
     Official {
         /// Token host, always ending in `/`.
         auth: Url,
@@ -83,19 +86,20 @@ impl ServerKind {
     }
 
     /// A stable identity for keys and directories (`AccountKey::derive` input): scheme, host,
-    /// port and base path; never an account name.
+    /// port and base path (of both hosts on the official cloud); never an account name.
     pub fn origin(&self) -> String {
-        match self {
-            ServerKind::RmFakeCloud { base } => format!(
+        let with_path = |url: &Url| {
+            format!(
                 "{}{}",
-                base.origin().ascii_serialization(),
-                base.path().trim_end_matches('/')
-            ),
-            ServerKind::Official { auth, sync } => format!(
-                "official {} {}",
-                auth.origin().ascii_serialization(),
-                sync.origin().ascii_serialization()
-            ),
+                url.origin().ascii_serialization(),
+                url.path().trim_end_matches('/')
+            )
+        };
+        match self {
+            ServerKind::RmFakeCloud { base } => with_path(base),
+            ServerKind::Official { auth, sync } => {
+                format!("official {} {}", with_path(auth), with_path(sync))
+            }
         }
     }
 
@@ -213,18 +217,21 @@ fn official_host(raw: &str) -> Result<Url, SyncError> {
 }
 
 /// Whether the library shows the official cloud-limit warning for this account (LIB-14 input; the text and
-/// its dismissal are E6's). **\[I\]**: on the official cloud only, when the token carries `sync:fox` (R2 §2.4:
-/// "sync 1.5 with cloud-limit messages") or a `level` claim other than `connect` (compared without case or
-/// surrounding spaces; a blank one counts as absent). The `level` values of the official cloud are
-/// unverified: the manual checklist records them.
+/// its dismissal are E6's). The warning is for accounts **without Connect** (spec LIB-14), so a `level` claim
+/// of `connect` (compared without case or surrounding spaces) always vetoes it. Otherwise **\[I\]**: on the
+/// official cloud only, when the token carries `sync:fox` (R2 §2.4: "sync 1.5 with cloud-limit messages") or a
+/// non-blank `level` other than `connect` (a blank one counts as absent). The official cloud's `level` values
+/// and scopes are unverified: the manual checklist records them.
 pub fn cloud_limit_warning(server: &ServerKind, info: &AccountInfo) -> bool {
-    let limited_level = info
+    let level = info
         .level
         .as_deref()
         .map(str::trim)
-        .is_some_and(|level| !level.is_empty() && !level.eq_ignore_ascii_case("connect"));
+        .filter(|level| !level.is_empty());
+    let connect = level.is_some_and(|level| level.eq_ignore_ascii_case("connect"));
     matches!(server, ServerKind::Official { .. })
-        && (info.scopes.iter().any(|scope| scope == "sync:fox") || limited_level)
+        && !connect
+        && (level.is_some() || info.scopes.iter().any(|scope| scope == "sync:fox"))
 }
 
 #[cfg(test)]
@@ -468,10 +475,6 @@ mod tests {
             );
         }
         assert!(
-            cloud_limit_warning(&official, &info(&["intgr", "sync:fox"], Some("connect"))),
-            "sync:fox alone shows it (the brief's rule; the checklist records whether Connect accounts carry it)"
-        );
-        assert!(
             !cloud_limit_warning(&official, &info(&["sync:foxy", "fox"], None)),
             "only the exact scope"
         );
@@ -480,6 +483,62 @@ mod tests {
         assert!(
             cloud_limit_warning(&overridden, &info(&["sync:fox"], None)),
             "an overridden host is still the official cloud"
+        );
+    }
+
+    #[test]
+    fn an_explicit_connect_level_vetoes_the_warning_even_with_sync_fox() {
+        // Spec LIB-14: the warning is for accounts WITHOUT Connect; `sync:fox` is an official sync 1.5 scope a Connect
+        // account may carry too (R2 §2.4).
+        let official = ServerKind::official_default();
+        for connect in ["connect", "Connect", " CONNECT "] {
+            assert!(
+                !cloud_limit_warning(
+                    &official,
+                    &info(&["intgr", "docedit", "sync:fox"], Some(connect))
+                ),
+                "{connect:?} with sync:fox is Connect"
+            );
+        }
+        for no_connect in [None, Some(""), Some(" "), Some("free")] {
+            assert!(
+                cloud_limit_warning(&official, &info(&["intgr", "sync:fox"], no_connect)),
+                "sync:fox without a Connect level ({no_connect:?}) shows it"
+            );
+        }
+        assert!(
+            cloud_limit_warning(&official, &info(&["sync:hare"], Some("free"))),
+            "a level other than connect shows it without sync:fox"
+        );
+    }
+
+    #[test]
+    fn an_override_path_is_part_of_the_official_origin() {
+        let a = ServerKind::official_with_overrides(
+            Some("https://proxy.example.invalid/a"),
+            Some("https://proxy.example.invalid/s/"),
+        )
+        .unwrap();
+        let b = ServerKind::official_with_overrides(
+            Some("https://proxy.example.invalid/b/"),
+            Some("https://proxy.example.invalid/s"),
+        )
+        .unwrap();
+        let c = ServerKind::official_with_overrides(
+            Some("https://proxy.example.invalid/a/"),
+            Some("https://proxy.example.invalid/t"),
+        )
+        .unwrap();
+        assert_eq!(
+            a.origin(),
+            "official https://proxy.example.invalid/a https://proxy.example.invalid/s"
+        );
+        assert_ne!(a.origin(), b.origin(), "auth paths differ");
+        assert_ne!(a.origin(), c.origin(), "sync paths differ");
+        assert_eq!(
+            ServerKind::official_default().origin(),
+            "official https://webapp-prod.cloud.remarkable.engineering https://eu.tectonic.remarkable.com",
+            "the default origin is unchanged"
         );
     }
 

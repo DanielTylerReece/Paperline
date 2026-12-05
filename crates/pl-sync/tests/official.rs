@@ -301,7 +301,7 @@ impl tracing::Subscriber for Logs {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// No line holds the account id, a token, a host or a URL.
+/// No line holds the account id, a token, a host, a URL or an e-mail-like value.
 fn assert_clean(logs: &Logs, token: &str) {
     for line in logs.all() {
         assert!(
@@ -310,21 +310,16 @@ fn assert_clean(logs: &Logs, token: &str) {
                 && !line.contains(token)
                 && !line.contains("c2ln")
                 && !line.contains("127.0.0.1")
-                && !line.contains("http"),
-            "no account id, token, host or URL in any line: {line}"
+                && !line.contains("http")
+                && !line.contains('@'),
+            "no account id, token, host, URL or e-mail in any line: {line}"
         );
     }
 }
 
-#[tokio::test]
-async fn the_user_token_line_records_lifetime_scopes_level_and_region() {
-    let logs = Logs::default();
-    let _capture = tracing::subscriber::set_default(logs.clone());
-    let token = jwt_with(json!({
-        "sub": "auth0|synthetic", "scopes": "intgr docedit sync:fox", "level": "free", "tectonic": "eu",
-        "iat": 1_700_000_000i64, "exp": 1_700_003_600i64,
-    }));
-    let (_auth_host, _sync_host, kind) = hosts_with(token.clone()).await;
+/// Pairs with an auth host that hands out `token`; returns the one `user token claims` line.
+async fn claims_line(logs: &Logs, token: &str) -> String {
+    let (_auth_host, _sync_host, kind) = hosts_with(token.to_owned()).await;
     let auth = Auth::new(
         http(),
         kind,
@@ -335,16 +330,88 @@ async fn the_user_token_line_records_lifetime_scopes_level_and_region() {
     auth.pair("abcdefgh").await.unwrap();
     let lines = logs.named("user token claims");
     assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
+    lines.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn the_user_token_line_records_lifetime_scopes_level_and_region() {
+    let logs = Logs::default();
+    let _capture = tracing::subscriber::set_default(logs.clone());
+    let token = jwt_with(json!({
+        "sub": "auth0|synthetic", "scopes": "intgr docedit sync:fox hwcmail:-1", "level": "free", "tectonic": "eu",
+        "iat": 1_700_000_000i64, "exp": 1_700_003_600i64,
+    }));
+    let line = claims_line(&logs, &token).await;
     for expected in [
         "DEBUG",
         "exp_minus_iat_s=Some(3600)",
         "refresh_in_ms=2880000",
-        r#"scopes: ["intgr", "docedit", "sync:fox"]"#,
-        r#"level: Some("free")"#,
+        "expires_ms=1700003600000",
+        "sync15=true",
+        r#"level=Some("free")"#,
         r#"tectonic=Some("eu")"#,
+        r#"scopes=["intgr", "docedit", "sync:fox", "hwcmail:-1"]"#,
+        "scopes_more=0",
     ] {
         assert!(line.contains(expected), "{expected} in {line}");
+    }
+    assert!(
+        !line.contains("info=") && !line.contains("AccountInfo"),
+        "field by field, never the whole AccountInfo: {line}"
+    );
+    assert_clean(&logs, &token);
+}
+
+#[tokio::test]
+async fn server_chosen_text_never_reaches_the_claims_line() {
+    // Spec §13.3: log calls take ids and enums. A claim is logged only as a word of 1-32 characters of
+    // `[A-Za-z0-9:_-]`, else `Other`; at most 32 scopes are listed and the rest only counted.
+    let logs = Logs::default();
+    let _capture = tracing::subscriber::set_default(logs.clone());
+    let long = "s".repeat(33);
+    let mut scopes = vec![
+        "sync:fox".to_owned(),
+        "person@mail.example".to_owned(),
+        "path/to".to_owned(),
+        long.clone(),
+        "bell\u{7}x".to_owned(),
+        "dotted.name".to_owned(),
+    ];
+    scopes.extend((0..34).map(|i| format!("scope{i}")));
+    let token = jwt_with(json!({
+        "sub": "auth0|synthetic", "scopes": scopes.join(" "),
+        "level": "Customer 4711 <person@mail.example>", "tectonic": "e\nu west",
+        "iat": 1_700_000_000i64, "exp": 1_700_003_600i64,
+    }));
+    let line = claims_line(&logs, &token).await;
+    for expected in [
+        "level=Some(Other)",
+        "tectonic=Some(Other)",
+        r#"scopes=["sync:fox", Other, Other, Other, Other, Other, "scope0", "#,
+        r#""scope25"]"#,
+        "scopes_more=8",
+    ] {
+        assert!(line.contains(expected), "{expected} in {line}");
+    }
+    assert!(
+        !line.contains("scope26"),
+        "the 33rd scope is only counted: {line}"
+    );
+    for leaked in [
+        "person",
+        "mail.example",
+        "Customer",
+        "4711",
+        "path/to",
+        long.as_str(),
+        "bell",
+        "\u{7}",
+        "\\u{7}",
+        "dotted",
+        "west",
+        "e\\nu",
+    ] {
+        assert!(!line.contains(leaked), "{leaked:?} leaked into {line}");
     }
     assert_clean(&logs, &token);
 }
@@ -354,22 +421,13 @@ async fn a_token_without_exp_and_iat_says_so() {
     let logs = Logs::default();
     let _capture = tracing::subscriber::set_default(logs.clone());
     let token = jwt_with(json!({"sub": "auth0|synthetic", "scopes": "sync:hare"}));
-    let (_auth_host, _sync_host, kind) = hosts_with(token.clone()).await;
-    let auth = Auth::new(
-        http(),
-        kind,
-        Arc::new(MemoryStore::new()),
-        "official".to_owned(),
-        uuid::Uuid::nil(),
-    );
-    auth.pair("abcdefgh").await.unwrap();
-    let lines = logs.named("user token claims");
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = claims_line(&logs, &token).await;
     assert!(
-        lines[0].contains("exp_minus_iat_s=None")
-            && lines[0].contains("tectonic=None")
-            && lines[0].contains("level: None"),
-        "{lines:?}"
+        line.contains("exp_minus_iat_s=None")
+            && line.contains("refresh_in_ms=2880000")
+            && line.contains("tectonic=None")
+            && line.contains("level=None"),
+        "no exp/iat: the 1 h default lifetime, refreshed at 80 %: {line}"
     );
     assert_clean(&logs, &token);
 }

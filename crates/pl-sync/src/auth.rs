@@ -50,6 +50,7 @@ use uuid::Uuid;
 use crate::error::SyncError;
 use crate::http::{Http, TokenPath};
 use crate::server::ServerKind;
+use crate::transport::verify::{LogScopes, LogWord};
 
 /// `deviceDesc` Paperline registers with (R2 §2.2).
 const DEVICE_DESC: &str = "desktop-linux";
@@ -90,7 +91,8 @@ pub struct ProbeResult {
 }
 
 /// What the user token says about the account (ACC-04). `Debug` redacts `account_id` (the account name on
-/// rmfakecloud, spec §13.3).
+/// rmfakecloud) and shows `level` and the scopes only as log words (`transport::verify::is_log_word`), at most
+/// 32 scopes plus a count of the rest (spec §13.3).
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountInfo {
     /// `sub`, else `auth0-profile.UserID`.
@@ -109,9 +111,10 @@ impl std::fmt::Debug for AccountInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountInfo")
             .field("account_id", &"<redacted>")
-            .field("scopes", &self.scopes)
+            .field("scopes", &LogScopes(&self.scopes))
+            .field("scopes_more", &LogScopes(&self.scopes).more())
             .field("sync15", &self.sync15)
-            .field("level", &self.level)
+            .field("level", &self.level.as_deref().map(LogWord))
             .field("expires_ms", &self.expires_ms)
             .finish()
     }
@@ -625,14 +628,20 @@ impl Auth {
         {
             tracing::warn!("the user token names a different device id (S11)");
         }
-        // For the official cloud's manual checklist (B8): its token lifetime, `level` values and region are
-        // unverified (R2 §2.5, §10 Q3). Numbers and capability names only: `AccountInfo`'s Debug redacts the
-        // account id, and every string is Debug-escaped.
+        // For the official cloud's manual checklist (B8): its token lifetime, `level` values, scopes and region are
+        // unverified (R2 §2.5, §10 Q3). Ids and enums only (spec §13.3): numbers, and each string the server chose
+        // as a log word or `Other` (`transport::verify::is_log_word`), at most 32 scopes plus the count of the
+        // rest. Field by field, so no future `AccountInfo` field can join the line unnoticed.
+        let scopes = LogScopes(&info.scopes);
         tracing::debug!(
             exp_minus_iat_s = ?claims.exp.zip(claims.iat).map(|(exp, iat)| exp.saturating_sub(iat)),
             refresh_in_ms = claims.refresh_at_ms(0),
-            tectonic = ?claims.tectonic,
-            info = ?info,
+            expires_ms = info.expires_ms,
+            sync15 = info.sync15,
+            level = ?info.level.as_deref().map(LogWord),
+            tectonic = ?claims.tectonic.as_deref().map(LogWord),
+            scopes = ?scopes,
+            scopes_more = scopes.more(),
             "user token claims"
         );
         Ok(Fetched {
