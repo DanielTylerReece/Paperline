@@ -963,6 +963,11 @@ mod tests {
             }
         }
         assert!(!info.pages.is_empty());
+        assert_eq!(
+            info.pages.len(),
+            doc.page_count().unwrap() as usize,
+            "Info has one box per PDF page"
+        );
     }
 
     #[test]
