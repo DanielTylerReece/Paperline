@@ -21,6 +21,12 @@ use serde::Deserialize;
 /// The bundled file.
 pub(crate) const BUILTIN: &str = include_str!("../../pen-models.toml");
 
+/// Every tool id the tablet draws with a pen (spec §8.5 table; 9, 10, 11, 19, 20 and 22 are not
+/// pens). A pen file must give each one a model, or the strokes of that tool would vanish.
+pub(crate) const PEN_TOOLS: [u32; 18] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17, 18, 21, 23,
+];
+
 /// Every pen's parameters; field names are the file's table and key names.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +139,9 @@ pub(crate) struct Tools {
 
 impl PenConfig {
     /// Parses and validates: version ≥ 1, every number finite, widths and `min_width` > 0,
-    /// opacities and grains in 0..=1, every tool id used by exactly one pen. Errors name the field
+    /// opacities and grains in 0..=1, no tool id used by two pens, and every id of [`PEN_TOOLS`]
+    /// used by one pen (a file that leaves a tablet tool without a model is refused, like any
+    /// other bad pen file, rather than silently dropping that tool's strokes). Errors name the field
     /// or tool (and, for a file that does not parse, the line); they never quote a string value
     /// from the file.
     pub(crate) fn parse(s: &str) -> Result<PenConfig, String> {
@@ -142,7 +150,7 @@ impl PenConfig {
         Ok(cfg)
     }
 
-    /// `(tool, pen name)` for every tool id, for the uniqueness check and the registry.
+    /// `(tool, pen name)` for every tool id, in file order, for validation.
     pub(crate) fn tool_table(&self) -> Vec<(u32, &'static str)> {
         let pens: [(&'static str, &[u32]); 11] = [
             ("ballpoint", &self.ballpoint.tools),
@@ -188,6 +196,11 @@ impl PenConfig {
                 && tool == other
             {
                 return Err(format!("tool {tool} is used by {a} and {b}"));
+            }
+        }
+        for tool in PEN_TOOLS {
+            if table.binary_search_by_key(&tool, |&(t, _)| t).is_err() {
+                return Err(format!("tool {tool} has no pen"));
             }
         }
         Ok(())
@@ -451,6 +464,24 @@ mod tests {
         );
         let missing = BUILTIN.replace("width = 12.0\n", "");
         assert!(PenConfig::parse(&missing).unwrap_err().contains("width"));
+    }
+
+    #[test]
+    fn every_tablet_pen_tool_needs_a_pen() {
+        // An emptied list and a list that swaps a spec id for an unknown one both leave a tool
+        // without a model: refused, naming the tool.
+        let empty = BUILTIN.replace("tools = [21]", "tools = []");
+        assert_eq!(PenConfig::parse(&empty).unwrap_err(), "tool 21 has no pen");
+        let moved = BUILTIN.replace("tools = [2, 15]", "tools = [2, 99]");
+        assert_eq!(PenConfig::parse(&moved).unwrap_err(), "tool 15 has no pen");
+        // Extra ids beyond the spec's are allowed (a future tool can be given a pen).
+        let extra = BUILTIN.replace("tools = [21]", "tools = [21, 99]");
+        assert!(PenConfig::parse(&extra).is_ok());
+        assert_eq!(
+            PenConfig::parse(BUILTIN).unwrap().tool_table().len(),
+            PEN_TOOLS.len(),
+            "the bundled file maps exactly the spec's tools"
+        );
     }
 
     #[test]

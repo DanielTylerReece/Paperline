@@ -510,11 +510,8 @@ mod tests {
             pending(&b),
             Some((InkClass::Translucent, Blend::Multiply, 1))
         );
-        assert_eq!(
-            b.mesh_count(),
-            1,
-            "only the capsule run has vertices before Task C6"
-        );
+        // Counted by the capsule vertex contract, so outline meshes (Task C6) do not change it.
+        assert_eq!(capsule_meshes(&b.done).len(), 1, "the capsule run closed");
         // Eraser capsules and erase areas share class and blend, yet never share a run.
         let mut eraser = chain(1, 0xFF);
         eraser.class = InkClass::Eraser;
@@ -524,7 +521,7 @@ mod tests {
         b.push_capsules(&eraser);
         b.push_area(area);
         assert_eq!(
-            b.mesh_count(),
+            capsule_meshes(&b.done).len(),
             2,
             "the eraser capsule run closed when the area came"
         );
@@ -596,13 +593,108 @@ mod tests {
                 .map(|r| (r.class, r.pending.first().map(|g| g.area))),
             Some((InkClass::Eraser, Some(true)))
         );
+        // The ballpoint mesh comes first (draw order) and is the only capsule mesh; whatever the
+        // queued strokes become (Task C6) follows it.
         let meshes = b.finish();
-        assert_eq!(
-            meshes,
-            expect.finish(),
-            "outlines and areas add no vertices before Task C6"
-        );
+        assert_eq!(capsule_meshes(&meshes), expect.finish());
         assert_eq!(meshes[0].vertices.len(), 9 * 4);
+        assert_eq!(meshes[0].class, InkClass::Capsule);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, ..proptest::prelude::ProptestConfig::default() })]
+
+        /// Arbitrary lines of every tool id (NaN, infinite and huge finite coordinates, any
+        /// thickness, colour and point fields), emitted `copies` times into one builder (often past
+        /// one mesh): no panic; every mesh within the 16-bit limit with whole triangles and valid
+        /// indices; capsule buffers never reserved past one mesh; exactly one quad per capsule
+        /// segment, with finite ends and bounded radii; a scratch list no longer than the longest
+        /// line.
+        #[test]
+        fn any_lines_emit_into_bounded_valid_meshes(
+            raw in proptest::collection::vec(
+                (
+                    0u32..32,
+                    0u32..20,
+                    proptest::option::of(proptest::prelude::any::<u32>()),
+                    proptest::num::f64::ANY,
+                    proptest::collection::vec(
+                        (proptest::num::f32::ANY, proptest::num::f32::ANY, proptest::prelude::any::<u16>(),
+                         proptest::prelude::any::<u16>(), proptest::prelude::any::<u8>(), proptest::prelude::any::<u8>()),
+                        0..48,
+                    ),
+                ),
+                1..6,
+            ),
+            copies in 1usize..1200,
+        ) {
+            let lines: Vec<pl_format::rm::blocks::Line> = raw
+                .into_iter()
+                .map(|(tool, color, argb, thickness, pts)| pl_format::rm::blocks::Line {
+                    tool,
+                    color,
+                    thickness_scale: thickness,
+                    starting_length: 0.0,
+                    points: pts
+                        .into_iter()
+                        .map(|(x, y, speed, width, direction, pressure)| pl_format::rm::blocks::Point { x, y, speed, width, direction, pressure })
+                        .collect(),
+                    argb,
+                    move_id: None,
+                })
+                .collect();
+            let reg = crate::pens::PenRegistry::builtin();
+            // Capsule segments one pass adds: capsule pens and the plain eraser, not outlines or areas.
+            let quads: usize = lines
+                .iter()
+                .filter_map(|l| reg.geometry(l))
+                .filter(|g| g.class != InkClass::Translucent && !g.area)
+                .map(|g| g.segs.len())
+                .sum();
+            let mut b = MeshBuilder::new(3, 0.25, 7);
+            for _ in 0..copies {
+                for l in &lines {
+                    if let Some(m) = reg.model(l.tool) {
+                        m.emit(&view(l), &mut b);
+                    }
+                }
+            }
+            let longest = lines.iter().map(|l| l.points.len()).max().unwrap_or(0);
+            proptest::prop_assert!(b.scratch.capacity() <= longest, "scratch {} > {}", b.scratch.capacity(), longest);
+            let meshes = b.finish();
+            for m in &meshes {
+                proptest::prop_assert!(m.vertices.len() <= MAX_MESH_VERTICES);
+                proptest::prop_assert_eq!(m.indices.len() % 3, 0);
+                proptest::prop_assert!(m.indices.iter().all(|&i| usize::from(i) < m.vertices.len()));
+                proptest::prop_assert_eq!((m.layer, m.epoch), (3, 7));
+            }
+            let capsules = capsule_meshes(&meshes);
+            let half_max = crate::pens::models::MAX_WIDTH / 2.0;
+            for m in &capsules {
+                proptest::prop_assert!(m.vertices.capacity() <= MAX_MESH_VERTICES);
+                proptest::prop_assert!(m.indices.capacity() <= MAX_MESH_VERTICES / 4 * 6);
+                proptest::prop_assert_eq!(m.indices.len(), m.vertices.len() / 4 * 6);
+                for v in &m.vertices {
+                    proptest::prop_assert!(v.p0.iter().chain(&v.p1).all(|c| c.is_finite()));
+                    proptest::prop_assert!(v.r0 >= 0.25 && v.r0 <= half_max && v.r1 >= 0.25 && v.r1 <= half_max);
+                }
+            }
+            proptest::prop_assert_eq!(capsules.iter().map(|m| m.vertices.len()).sum::<usize>(), 4 * quads * copies);
+        }
+    }
+
+    /// The meshes made of capsule quads (every vertex's corner byte 0..=3): what C5 draws, not
+    /// the outline fills C6 adds.
+    fn capsule_meshes(meshes: &[InkMesh]) -> Vec<InkMesh> {
+        meshes
+            .iter()
+            .filter(|m| {
+                m.vertices
+                    .iter()
+                    .all(|v| v.corner & 0xFF < crate::ink::CORNER_FILL)
+            })
+            .cloned()
+            .collect()
     }
 
     #[test]

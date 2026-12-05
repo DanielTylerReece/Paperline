@@ -30,9 +30,10 @@ use crate::pens::palette;
 use crate::pens::{InkClass, PenModel};
 
 /// Widest stroke any pen draws, page units (about two thirds of a page's width). Hostile point
-/// widths, thicknesses or parameters can make a formula's width enormous or infinite; capping it
-/// keeps every radius finite and bounds the outline tessellation (Task C6), whose vertex count grows
-/// with the radius. No real pen comes near it.
+/// widths, thicknesses or parameters can make a formula's width enormous or infinite (the
+/// mechanical pencil's `thickness²` overflows `f32` at a thickness of about 2e19); capping it keeps
+/// every radius finite, so outline offsets (Task C6) and every bounding box stay finite numbers. No
+/// real pen comes near it.
 pub(crate) const MAX_WIDTH: f32 = 1024.0;
 
 /// One capsule of a stroke: from `p0` (radius `r0`) to `p1` (radius `r1`), colour of its start point.
@@ -435,10 +436,11 @@ fn with_opacity(colour: u32, opacity: f32) -> u32 {
     (colour & !0xFF) | byte(clamp01(opacity) * (colour & 0xFF) as f32)
 }
 
-/// A 0..=255 channel value as a byte, halves rounded away from zero. The arithmetic is `f32`, so
-/// a value the formula puts exactly on a half (0.3 × 255 = 76.5, 0.9 × 255 = 229.5, 0.7 × 255 =
-/// 178.5) can land a few ULPs below it; the 1/1024 nudge keeps the documented rounding. NaN and
-/// negatives give 0.
+/// A 0..=255 channel value as a byte, halves rounded away from zero. The arithmetic is `f32`, so a
+/// product that is exactly a half in decimal can land a few ULPs below it: 0.21 × 150 = 31.5 is
+/// 31.499998 in `f32`, and plain rounding gets 22 of the 256,256 pairs of a three-decimal opacity
+/// and an alpha byte wrong this way. The 1/1024 nudge rounds all of them as documented (the brief's
+/// own 0.3, 0.7 and 0.9 × 255 already land exactly on their halves). NaN and negatives give 0.
 fn byte(v: f32) -> u32 {
     (v + 0.5 + 1.0 / 1024.0).floor().clamp(0.0, 255.0) as u32
 }
@@ -729,6 +731,109 @@ mod tests {
     }
 
     // Tests beyond the brief's eleven.
+
+    // Exact values of every formula row at a mid-range point with non-zero speed and tilt, so each
+    // term (pressure, width, tilt, speed) moves the result. Shared inputs: thickness 2.0, width 40
+    // (w = 10), speed 140 (s = 35: s/50 = 0.7, s/35 = 1), direction 51 (t = 51 × 2π/255 = 0.4π =
+    // 1.256637061). Expected values were computed by hand and checked in f64; tolerance 1e-4 is far
+    // below any one term's contribution (the smallest, t's scale 255 vs 256, moves a radius 1e-3).
+
+    #[test]
+    fn ballpoint_grey_follows_pressure_and_speed_on_coloured_ink() {
+        // A: p = 102/255 = 0.4. Width 0.5 + 1.0·0.4 + 1.0·10 − 0.5·0.7 = 10.55 → r 5.275.
+        // Intensity clamp01(0.5 + 1.2·0.4 − 0.1·1) = 0.88 → grey |0.88 − 1|·255 = 30.6 (< 60),
+        // f = 0.12. Blue 0x4E69C9 lightened: 78 + 177·0.12 = 99.24 → 0x63; 105 + 150·0.12 = 123 →
+        // 0x7B; 201 + 54·0.12 = 207.48 → 0xCF.
+        // B: p = 1, s = 0. Width 0.5 + 1 + 10 = 11.5 → r 5.75; intensity clamps to 1: unchanged blue.
+        let a = pt(0.0, 0.0, 102, 40, 140, 51);
+        let b = pt(10.0, 0.0, 255, 40, 0, 51);
+        let g = pens()
+            .geometry(&line(15, 6, 2.0, vec![a, b, Point { x: 20.0, ..a }]))
+            .unwrap();
+        assert_eq!(g.segs.len(), 2);
+        assert!(
+            (g.segs[0].r0 - 5.275).abs() < 1e-4 && (g.segs[0].r1 - 5.75).abs() < 1e-4,
+            "{:?}",
+            g.segs[0]
+        );
+        assert_eq!(g.segs[0].rgba, 0x637B_CFFF, "A's lightened blue");
+        assert_eq!(g.segs[1].rgba, 0x4E69_C9FF, "B's plain blue");
+        assert!((g.segs[1].r1 - 5.275).abs() < 1e-4);
+    }
+
+    #[test]
+    fn marker_width_loses_its_tilt_and_smooths_with_the_previous_width() {
+        // tilt·t = 0.4·1.256637061 = 0.502654825. First: inner 10 − 0.502654825 = 9.497345175;
+        // `last` starts as inner, so 0.9·inner + 0.1·inner = 9.497345175 → r0 4.748672588.
+        // Second (w = 20): inner 19.497345175 → 0.9·19.497345175 + 0.1·9.497345175 = 18.497345175
+        // → r1 9.248672588. Pressure and speed play no part.
+        let pts = vec![
+            pt(0.0, 0.0, 153, 40, 140, 51),
+            pt(5.0, 0.0, 153, 80, 140, 51),
+        ];
+        let g = pens().geometry(&line(16, 0, 2.0, pts)).unwrap();
+        assert!((g.segs[0].r0 - 4.748_673).abs() < 1e-4, "{}", g.segs[0].r0);
+        assert!((g.segs[0].r1 - 9.248_673).abs() < 1e-4, "{}", g.segs[0].r1);
+    }
+
+    #[test]
+    fn calligraphy_width_follows_pressure_and_tilt_and_smooths() {
+        // tilt·t = 0.3·1.256637061 = 0.376991118. First (p = 0.6): inner (1 + 0.6)·10 −
+        // 0.376991118 = 15.623008882 = width → r0 7.811504441. Second (p = 1): inner 20 −
+        // 0.376991118 = 19.623008882 → 0.9·19.623008882 + 0.1·15.623008882 = 19.223008882 → r1
+        // 9.611504441.
+        let pts = vec![
+            pt(0.0, 0.0, 153, 40, 140, 51),
+            pt(5.0, 0.0, 255, 40, 140, 51),
+        ];
+        let g = pens().geometry(&line(21, 0, 2.0, pts)).unwrap();
+        assert!((g.segs[0].r0 - 7.811_504).abs() < 1e-4, "{}", g.segs[0].r0);
+        assert!((g.segs[0].r1 - 9.611_504).abs() < 1e-4, "{}", g.segs[0].r1);
+    }
+
+    #[test]
+    fn pencil_width_and_opacity_at_mid_range_with_tilt_and_speed() {
+        // p = 0.6. Width 0.7·((0.8·2.0 + 0.5·0.6)·10 − 0.25·t^1.8 − 0.6·0.7), with t^1.8 =
+        // 1.256637061^1.8 = 1.508612685: 0.7·(19 − 0.377153171 − 0.42) = 0.7·18.202846829 =
+        // 12.741992780, inside [0.5, cap 10·2.0 = 20] → r 6.370996390.
+        // Opacity clamp01(clamp01(1.0·0.6 − 0.1·1) − 0.1) = 0.4 → alpha 0.4·255 = 102 = 0x66.
+        let p = pt(0.0, 0.0, 153, 40, 140, 51);
+        let g = pens()
+            .geometry(&line(14, 0, 2.0, vec![p, Point { x: 4.0, ..p }]))
+            .unwrap();
+        assert!((g.segs[0].r0 - 6.370_996).abs() < 1e-4, "{}", g.segs[0].r0);
+        assert_eq!(g.segs[0].rgba, 0x0000_0066);
+    }
+
+    #[test]
+    fn paintbrush_width_and_lightness_at_mid_range_with_tilt_and_speed() {
+        // p = 0.6. Width 0.7·((1 + 1.4·0.6)·10 − 0.5·t − 1.0·0.7) = 0.7·(18.4 − 0.628318531 − 0.7)
+        // = 0.7·17.071681469 = 11.950177028 → r 5.975088514.
+        // Intensity (0.6^1.5 − 0.2·0.7)·1.5 = (0.464758002 − 0.14)·1.5 = 0.487137002; black is
+        // lightened by 1 − 0.487137002 = 0.512862998: 255·0.512862998 = 130.78 → 131 = 0x83.
+        let p = pt(0.0, 0.0, 153, 40, 140, 51);
+        let g = pens()
+            .geometry(&line(12, 0, 2.0, vec![p, Point { x: 4.0, ..p }]))
+            .unwrap();
+        assert!((g.segs[0].r0 - 5.975_089).abs() < 1e-4, "{}", g.segs[0].r0);
+        assert_eq!(g.segs[0].rgba, 0x8383_83FF);
+    }
+
+    #[test]
+    fn a_segment_takes_its_start_point_colour() {
+        // Ballpoint, blue: the light point is 0x637BCFFF, the firm one plain 0x4E69C9FF (see
+        // `ballpoint_grey_follows_pressure_and_speed_on_coloured_ink`).
+        let light = pt(0.0, 0.0, 102, 40, 140, 51);
+        let firm = pt(10.0, 0.0, 255, 40, 0, 51);
+        let forward = pens()
+            .geometry(&line(15, 6, 2.0, vec![light, firm]))
+            .unwrap();
+        assert_eq!(forward.segs[0].rgba, 0x637B_CFFF);
+        let backward = pens()
+            .geometry(&line(15, 6, 2.0, vec![firm, light]))
+            .unwrap();
+        assert_eq!(backward.segs[0].rgba, 0x4E69_C9FF);
+    }
 
     /// A short line exercising every point field.
     fn varied(tool: u32) -> Line {
