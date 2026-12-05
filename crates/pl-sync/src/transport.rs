@@ -34,7 +34,6 @@ use crate::http::{Http, HttpBody, HttpReply};
 use crate::server::ServerKind;
 
 /// `rm-filename` of the root index (R2 §3.1).
-#[allow(dead_code)] // B4 (mirror) sends it with the root index GET
 pub(crate) const ROOT_FILENAME: &str = "root.docSchema";
 /// Root pointer JSON limit.
 const MAX_ROOT_JSON: u64 = 64 << 10;
@@ -86,6 +85,16 @@ pub trait Transport: Send + Sync {
         hash: &'a Hash,
         rm_filename: &'a str,
         kind: BlobKind,
+    ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>>;
+    /// [`Transport::get_blob`] with the caller's own limit as well: a body over `max_len` bytes is `TooLarge`, and
+    /// the read stops as soon as the body passes it (a declared length over it is refused before the body is read).
+    /// A cap above the kind's limit does not raise that limit. The mirror passes a document index's weight (B4).
+    fn get_blob_capped<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        kind: BlobKind,
+        max_len: u64,
     ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>>;
     /// A payload streamed into `cache`, verified; returns bytes written (0 when already cached).
     fn get_blob_to_cache<'a>(
@@ -234,17 +243,20 @@ impl HttpTransport {
         Ok(pointer)
     }
 
+    /// One verified blob of at most `cap` bytes and the kind's limit.
     async fn blob_once(
         &self,
         hash: &Hash,
         rm_filename: &str,
         kind: BlobKind,
+        cap: u64,
     ) -> Result<VerifiedBlob, SyncError> {
         let url = blob_url(&self.server, hash)?;
         let max = match kind {
             BlobKind::Index => MAX_INDEX_BLOB,
             BlobKind::File => MAX_JSON_BLOB,
-        };
+        }
+        .min(cap);
         let reply = self
             .authed_get(&url, &[("rm-filename", rm_filename)], max)
             .await?;
@@ -344,7 +356,21 @@ impl Transport for HttpTransport {
         rm_filename: &'a str,
         kind: BlobKind,
     ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
-        Box::pin(retry_once(move || self.blob_once(hash, rm_filename, kind)))
+        Box::pin(retry_once(move || {
+            self.blob_once(hash, rm_filename, kind, u64::MAX)
+        }))
+    }
+
+    fn get_blob_capped<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        kind: BlobKind,
+        max_len: u64,
+    ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
+        Box::pin(retry_once(move || {
+            self.blob_once(hash, rm_filename, kind, max_len)
+        }))
     }
 
     fn get_blob_to_cache<'a>(

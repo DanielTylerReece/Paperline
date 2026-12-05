@@ -971,3 +971,169 @@ async fn a_cancelled_fake_request_leaves_the_in_flight_count() {
     }
     assert_eq!(fake.peak_in_flight(), 2);
 }
+
+/// A server on 127.0.0.1 answering every request with `len` bytes of `fill`, chunked, or with a Content-Length
+/// when `declared`. Each connection sends, when it ends, how many body bytes it managed to write.
+async fn streaming_server(
+    len: u64,
+    fill: u8,
+    declared: bool,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<u64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let (sent, written) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = if declared {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()
+                };
+                let mut total = 0u64;
+                if stream.write_all(head.as_bytes()).await.is_ok() {
+                    let chunk = vec![fill; 64 << 10];
+                    while total < len {
+                        let n = (len - total).min(chunk.len() as u64) as usize;
+                        let mut frame = if declared {
+                            Vec::new()
+                        } else {
+                            format!("{n:x}\r\n").into_bytes()
+                        };
+                        frame.extend_from_slice(&chunk[..n]);
+                        if !declared {
+                            frame.extend_from_slice(b"\r\n");
+                        }
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                        total += n as u64;
+                    }
+                    if total == len && !declared {
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    }
+                }
+                let _ = sent.send(total);
+            });
+        }
+    });
+    (base, written)
+}
+
+fn transport_at(base: &str) -> HttpTransport {
+    let http = Arc::new(
+        Http::new_without_proxy(&HttpConfig {
+            user_agent: "Paperline/0.0.0 (Linux)".to_owned(),
+            extra_ca_pem: None,
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap(),
+    );
+    HttpTransport::with_tokens(
+        http,
+        ServerKind::rmfakecloud(base).unwrap(),
+        Arc::new(Tokens(AtomicU32::new(1))),
+    )
+}
+
+/// What the connection wrote once it ended (the server's write fails once the client has closed it).
+async fn written(counts: &mut tokio::sync::mpsc::UnboundedReceiver<u64>) -> u64 {
+    tokio::time::timeout(Duration::from_secs(30), counts.recv())
+        .await
+        .expect("the connection ends once the client stops reading")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_capped_blob_stops_reading_at_its_cap_and_a_body_under_it_passes() {
+    const CAP: u64 = 64 << 10;
+    let endless = 256u64 << 20;
+    let h = Hash::of(b"a lying index");
+    // Positive control: uncapped, an index is read on to the kind's 64 MiB limit, and the server's count shows it.
+    let (base, mut counts) = streaming_server(endless, b'3', false).await;
+    assert!(matches!(
+        transport_at(&base)
+            .get_blob(&h, "d.docSchema", BlobKind::Index)
+            .await,
+        Err(SyncError::TooLarge)
+    ));
+    let uncapped = written(&mut counts).await;
+    assert!(
+        uncapped >= 64 << 20,
+        "positive control: an uncapped index read took {uncapped} bytes"
+    );
+    // Capped at 64 KiB: refused once the body passes the cap. The server could write only what the socket buffers
+    // hold beyond it.
+    let (base, mut counts) = streaming_server(endless, b'3', false).await;
+    assert!(matches!(
+        transport_at(&base)
+            .get_blob_capped(&h, "d.docSchema", BlobKind::Index, CAP)
+            .await,
+        Err(SyncError::TooLarge)
+    ));
+    let capped = written(&mut counts).await;
+    assert!(
+        capped < 16 << 20,
+        "a capped read stopped early: the server wrote {capped} bytes"
+    );
+    // A Content-Length over the cap is refused before the body is read.
+    let (base, _counts) = streaming_server(1 << 20, b'3', true).await;
+    assert!(matches!(
+        transport_at(&base)
+            .get_blob_capped(&h, "d.docSchema", BlobKind::Index, CAP)
+            .await,
+        Err(SyncError::TooLarge)
+    ));
+    // A cap above the kind's limit does not raise it.
+    let (base, _counts) = streaming_server((16 << 20) + 1, b'3', true).await;
+    assert!(matches!(
+        transport_at(&base)
+            .get_blob_capped(&h, "d.content", BlobKind::File, u64::MAX)
+            .await,
+        Err(SyncError::TooLarge)
+    ));
+    // Control: a body under the cap is read and verified as usual, and so is one of exactly the cap.
+    for len in [CAP / 2, CAP] {
+        let body = vec![b'p'; usize::try_from(len).unwrap()];
+        let (base, _counts) = streaming_server(len, b'p', false).await;
+        let blob = transport_at(&base)
+            .get_blob_capped(&Hash::of(&body), "d.content", BlobKind::File, CAP)
+            .await
+            .unwrap();
+        assert_eq!(blob.bytes, body);
+    }
+}
+
+#[tokio::test]
+async fn the_fake_honours_a_cap() {
+    let fake = FakeTransport::new();
+    let h = fake.insert_blob(vec![b'x'; 100]);
+    assert!(matches!(
+        fake.get_blob_capped(&h, "x.content", BlobKind::File, 99)
+            .await,
+        Err(SyncError::TooLarge)
+    ));
+    assert_eq!(
+        fake.get_blob_capped(&h, "x.content", BlobKind::File, 100)
+            .await
+            .unwrap()
+            .bytes
+            .len(),
+        100
+    );
+    assert_eq!(
+        fake.requests().len(),
+        2,
+        "a refused request is still logged"
+    );
+}
