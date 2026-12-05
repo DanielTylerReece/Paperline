@@ -18,11 +18,13 @@ pub enum ServerKind {
         /// Base URL, always ending in `/`.
         base: Url,
     },
-    /// The official reMarkable cloud.
+    /// The official reMarkable cloud. Build it with [`ServerKind::official_default`] or
+    /// [`ServerKind::official_with_overrides`]: a value written out directly skips their checks (https, no
+    /// credentials, the trailing `/` every path relies on).
     Official {
-        /// Token host.
+        /// Token host, always ending in `/`.
         auth: Url,
-        /// Root, blob and notification host.
+        /// Root, blob and notification host, always ending in `/`.
         sync: Url,
     },
 }
@@ -181,7 +183,7 @@ impl ServerKind {
     }
 
     /// What a 404 for a blob the root lists means: `Incomplete` on rmfakecloud (spec §13.1); on the official
-    /// cloud "cloud-only", `Archived` (VIEW-13). **[I]**: how the official cloud signals an archived document
+    /// cloud "cloud-only", `Archived` (VIEW-13). **\[I\]**: how the official cloud signals an archived document
     /// is not in R2; the manual checklist (`docs/validation/official-cloud-checklist.md`) records it.
     #[allow(dead_code)] // B6 (engine) passes it to `Mirror::with_missing_state`
     pub(crate) fn missing_blob_state(&self) -> DocState {
@@ -211,7 +213,7 @@ fn official_host(raw: &str) -> Result<Url, SyncError> {
 }
 
 /// Whether the library shows the official cloud-limit warning for this account (LIB-14 input; the text and
-/// its dismissal are E6's). **[I]**: on the official cloud only, when the token carries `sync:fox` (R2 §2.4:
+/// its dismissal are E6's). **\[I\]**: on the official cloud only, when the token carries `sync:fox` (R2 §2.4:
 /// "sync 1.5 with cloud-limit messages") or a `level` claim other than `connect` (compared without case or
 /// surrounding spaces; a blank one counts as absent). The `level` values of the official cloud are
 /// unverified: the manual checklist records them.
