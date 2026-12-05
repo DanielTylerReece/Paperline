@@ -2038,3 +2038,152 @@ fn an_unpair_with_an_unusable_ca_file_still_forgets_the_device_token() {
     assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
     wait_until(Duration::from_secs(5), "deleted", || deleted(&paths));
 }
+
+/// How many events matching `want` arrive within `limit`.
+fn count(
+    events: &Receiver<SyncEvent>,
+    limit: Duration,
+    want: impl Fn(&SyncEvent) -> bool,
+) -> usize {
+    let deadline = Instant::now() + limit;
+    let mut n = 0;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match events.recv_timeout(left) {
+            Ok(event) if want(&event) => n += 1,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    n
+}
+
+#[test]
+fn verify_library_always_ends_with_an_event() {
+    // B6 review M1: without an account, and when it fails, "Verify library" still learns it ended.
+    let rig = Rig::new(MANUAL);
+    rig.handle.verify_library();
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::Verified(_) | SyncEvent::VerifyFailed
+        )),
+        SyncEvent::VerifyFailed,
+        "no account"
+    );
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    rig.cloud.set(|s| s.root_status = 503);
+    rig.handle.verify_library();
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::Verified(_) | SyncEvent::VerifyFailed
+        )),
+        SyncEvent::VerifyFailed,
+        "the server is busy"
+    );
+}
+
+#[test]
+fn a_stopped_engine_keeps_no_connection_to_the_server_open() {
+    // B6 review M2: the handle keeps the request counts, not the HTTP client with its pooled keep-alive connections.
+    let rig = Rig::paired(MANUAL);
+    assert!(
+        rig.cloud.http_open() >= 1,
+        "the client keeps its connections while the engine runs"
+    );
+    stop(&rig);
+    wait_until(
+        Duration::from_secs(5),
+        "every connection closed while a handle remains",
+        || rig.cloud.http_open() == 0,
+    );
+    assert!(
+        rig.handle.transport_counts().get > 0,
+        "the counts stay readable"
+    );
+}
+
+#[test]
+fn repeated_requests_for_one_document_download_it_once_at_a_time() {
+    // B6 review M4: a request per page turn must not start parallel downloads of one document.
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.cloud.set(|s| s.blob_delay = Duration::from_millis(200));
+    for _ in 0..5 {
+        rig.handle.fetch_payload(pdf.id, Vec::new());
+    }
+    assert_eq!(
+        wait(&rig.events, Duration::from_secs(10), |e| matches!(
+            e,
+            SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_)
+        )),
+        SyncEvent::PayloadReady(pdf.id)
+    );
+    let more = count(&rig.events, Duration::from_millis(1500), |e| {
+        matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+    });
+    assert!(
+        more <= 1,
+        "one download, then at most the newest request again: {more} more"
+    );
+    for (name, bytes) in &pdf.files {
+        let hash = pl_format::ids::Hash::of(bytes);
+        let hits = rig.hits(&format!("/sync/v3/files/{}", hash.to_hex()));
+        assert!(hits <= 1, "{name} was downloaded {hits} times");
+    }
+}
+
+#[test]
+fn a_refused_token_stops_the_prefetch_queue_instead_of_failing_every_document() {
+    // B6 review M5: a download that fails for the whole account (here: its token refused) stops the prefetch queue
+    // and says so, instead of failing every queued document in turn.
+    let docs = library();
+    let recent: HashSet<DocId> = docs
+        .iter()
+        .filter(|d| d.files.iter().any(|(n, _)| n.ends_with(".pdf")))
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(recent.len(), 3);
+    let day_ago = now_ms() - 86_400_000;
+    let docs: Vec<_> = docs
+        .into_iter()
+        .map(|d| {
+            if recent.contains(&d.id) {
+                touched(vec![d], day_ago).pop().unwrap()
+            } else {
+                d
+            }
+        })
+        .collect();
+    let refused: HashSet<pl_format::ids::Hash> = docs
+        .iter()
+        .filter(|d| recent.contains(&d.id))
+        .flat_map(|d| d.files.iter())
+        .filter(|(n, _)| n.ends_with(".pdf") || n.ends_with(".epub"))
+        .map(|(_, bytes)| pl_format::ids::Hash::of(bytes))
+        .collect();
+    let rig = Rig::with(MANUAL, |cloud| {
+        cloud.install(&docs, Schema::V3);
+        cloud.set(|s| s.refused = refused);
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let seen = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::AuthNeeded { .. })
+    });
+    let failed = seen
+        .iter()
+        .filter(|e| matches!(e, SyncEvent::PayloadFailed(_)))
+        .count()
+        + count(&rig.events, Duration::from_millis(1000), |e| {
+            matches!(e, SyncEvent::PayloadFailed(_))
+        });
+    assert_eq!(failed, 1, "the queue stopped after the first refusal");
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::RePairNeeded));
+}

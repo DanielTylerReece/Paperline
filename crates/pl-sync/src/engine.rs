@@ -15,8 +15,8 @@
 mod account;
 mod run;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pl_format::ids::{DocId, PageId};
@@ -103,6 +103,9 @@ pub enum SyncEvent {
     PayloadFailed(DocId),
     /// "Verify library" finished.
     Verified(VerifyReport),
+    /// "Verify library" ended without a report: no account that can sync, a pairing in progress, a failure (the
+    /// status says which), or the device token named another account (the engine switched to it).
+    VerifyFailed,
     /// `fetching` or `downloads` changed (at most every 100 ms; CR-B4).
     Progress,
 }
@@ -215,11 +218,15 @@ pub(crate) struct Local {
 }
 
 /// What the engine publishes and the handle reads. It holds no command sender: when the last
-/// `SyncHandle` drops, the queue closes and the engine stops.
+/// `SyncHandle` drops, the queue closes and the engine stops. Nor does it keep the HTTP client: its pooled
+/// keep-alive connections close when the engine stops, and the request counts stay readable.
 pub(crate) struct Shared {
     pub(crate) status: ArcSwap<SyncStatusSnapshot>,
     pub(crate) local: ArcSwapOption<Local>,
-    http: Option<Arc<Http>>,
+    /// The engine's client while it runs.
+    pub(crate) http: Weak<Http>,
+    /// Its counts when the engine stopped.
+    pub(crate) counts: ArcSwap<MethodCounts>,
     /// Commands are being dropped (the engine is stopped or wedged): logged once per run of drops.
     dropping: AtomicBool,
 }
@@ -263,7 +270,8 @@ impl SyncEngine {
         let shared = Arc::new(Shared {
             status: ArcSwap::from_pointee(status),
             local: ArcSwapOption::empty(),
-            http: http.clone(),
+            http: http.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            counts: ArcSwap::from_pointee(MethodCounts::default()),
             dropping: AtomicBool::new(false),
         });
         let engine = run::Engine::new(cfg, http, shared.clone(), events_tx, rt.clone());
@@ -374,12 +382,11 @@ impl SyncHandle {
             .map(|local| local.paths.clone())
     }
 
-    /// Requests sent so far, by kind (`other` is always 0).
+    /// Requests sent so far, by kind (`other` is always 0); after the engine stopped, its final counts.
     pub fn transport_counts(&self) -> MethodCounts {
-        self.shared
-            .http
-            .as_ref()
-            .map(|http| http.log().counts())
-            .unwrap_or_default()
+        match self.shared.http.upgrade() {
+            Some(http) => http.log().counts(),
+            None => **self.shared.counts.load(),
+        }
     }
 }

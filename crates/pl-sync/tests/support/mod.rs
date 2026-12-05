@@ -57,6 +57,8 @@ pub struct State {
     pub root_delay: Duration,
     /// Delay of every blob answer (a slow transfer).
     pub blob_delay: Duration,
+    /// Blobs answered 401 (a token the server no longer accepts for them).
+    pub refused: std::collections::HashSet<Hash>,
 }
 
 /// What the test tells every open notification socket.
@@ -73,6 +75,8 @@ struct Sockets {
     accepted: AtomicUsize,
     /// Sockets open now.
     open: AtomicUsize,
+    /// Plain HTTP connections (the client's keep-alive pool) open now.
+    http_open: AtomicUsize,
 }
 
 /// The mock cloud: wiremock for every HTTP route, behind a front on its own port that hands the
@@ -162,13 +166,16 @@ impl Respond for Reply {
                     .set_delay(state.root_delay)
             }
             Kind::Blob => {
-                let found = request
+                let hash = request
                     .url
                     .path()
                     .rsplit('/')
                     .next()
-                    .and_then(|hex| Hash::from_hex(hex).ok())
-                    .and_then(|hash| state.blobs.get(&hash).cloned());
+                    .and_then(|hex| Hash::from_hex(hex).ok());
+                if hash.is_some_and(|hash| state.refused.contains(&hash)) {
+                    return ResponseTemplate::new(401);
+                }
+                let found = hash.and_then(|hash| state.blobs.get(&hash).cloned());
                 match found {
                     Some(bytes) => ResponseTemplate::new(200)
                         .set_body_bytes(bytes)
@@ -201,7 +208,9 @@ async fn route(stream: TcpStream, upstream: SocketAddr, sockets: Arc<Sockets>) {
         serve_socket(stream, sockets).await;
     } else if let Ok(mut upstream) = TcpStream::connect(upstream).await {
         let mut stream = stream;
+        sockets.http_open.fetch_add(1, Ordering::SeqCst);
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        sockets.http_open.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -253,6 +262,7 @@ impl MockCloud {
             health: "Working, 0 clients".to_owned(),
             root_delay: Duration::ZERO,
             blob_delay: Duration::ZERO,
+            refused: std::collections::HashSet::new(),
         }));
         let server = MockServer::start().await;
         for (matcher, kind) in [
@@ -284,6 +294,7 @@ impl MockCloud {
             commands,
             accepted: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
+            http_open: AtomicUsize::new(0),
         });
         let routed = sockets.clone();
         let task = tokio::spawn(async move {
@@ -360,6 +371,11 @@ impl MockCloud {
     /// Notification sockets open now.
     pub fn sockets_open(&self) -> usize {
         self.sockets.open.load(Ordering::SeqCst)
+    }
+
+    /// HTTP connections (not notification sockets) open now: what the client's pool keeps.
+    pub fn http_open(&self) -> usize {
+        self.sockets.http_open.load(Ordering::SeqCst)
     }
 
     /// Sends a `SyncComplete` from `source_device` on every open notification socket (R2 §6).

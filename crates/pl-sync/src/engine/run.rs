@@ -160,6 +160,7 @@ enum Done {
     Poll(Result<Checked<MirrorOutcome>, SyncError>),
     Fetch {
         doc: DocId,
+        background: bool,
         partial: bool,
         result: Result<(), SyncError>,
     },
@@ -268,6 +269,9 @@ pub(crate) struct Engine {
     announced: bool,
     /// Documents whose payload was requested this session (`retry` fetches it again).
     requested: HashSet<DocId>,
+    /// A newer request for a document whose priority download runs: started when that one ends (the newest
+    /// request's pages; cached blobs cost nothing), so one document never downloads twice at once (B6 review M4).
+    fetch_again: HashMap<DocId, Vec<PageId>>,
     /// Documents waiting for a background download, in order, and the same set for lookups.
     background: VecDeque<DocId>,
     queued: HashSet<DocId>,
@@ -494,6 +498,7 @@ impl Engine {
             offline_announced: false,
             announced: false,
             requested: HashSet::new(),
+            fetch_again: HashMap::new(),
             background: VecDeque::new(),
             queued: HashSet::new(),
             next_progress: None,
@@ -582,6 +587,7 @@ impl Engine {
                 Ok((id, done)) => {
                     let job = self.running.remove(&id).map(|(job, _)| job);
                     if job.is_some_and(&which) {
+                        self.cancelled(job);
                         // A cancelled open may have finished: its catalogue's last handle waits for the writer thread.
                         drop(tokio::task::spawn_blocking(move || drop(done)));
                     } else {
@@ -590,12 +596,21 @@ impl Engine {
                 }
                 Err(error) => {
                     let job = self.running.remove(&error.id()).map(|(job, _)| job);
-                    if !job.is_some_and(&which) {
+                    if job.is_some_and(&which) {
+                        self.cancelled(job);
+                    } else {
                         // Not one of ours: it panicked meanwhile.
                         self.job_lost(job, error.is_panic());
                     }
                 }
             }
+        }
+    }
+
+    /// A job `cancel_jobs` stopped: a verify the GUI asked for still ends with an event (B6 review M1).
+    fn cancelled(&self, job: Option<Job>) {
+        if job == Some(Job::Verify) {
+            self.emit(SyncEvent::VerifyFailed);
         }
     }
 
@@ -915,6 +930,7 @@ impl Engine {
             self.poll_again = None;
             self.clear_background();
             self.requested.clear();
+            self.fetch_again.clear();
             self.stop_notifications();
             self.release_account().await;
             // The new account is announced.
@@ -1052,10 +1068,57 @@ impl Engine {
             };
             Done::Fetch {
                 doc,
+                background,
                 partial,
                 result,
             }
         });
+    }
+
+    /// A priority download (a request or a retry) of `doc` runs.
+    fn downloading(&self, doc: DocId) -> bool {
+        self.is_running(|job| {
+            matches!(job, Job::Fetch { doc: d, background: false } | Job::Retry { doc: d } if d == doc)
+        })
+    }
+
+    /// Stops a background download of `doc`, so a request for it runs now instead of after it (a partial request
+    /// queues the rest again when it ends).
+    async fn preempt_background(&mut self, doc: DocId) {
+        let background = Job::Fetch {
+            doc,
+            background: true,
+        };
+        if self.is_running(|job| job == background) {
+            self.cancel_jobs(|job| job == background).await;
+        }
+    }
+
+    /// A priority download of `doc` ended: the request that came meanwhile runs now.
+    fn fetch_follow_up(&mut self, doc: DocId) {
+        if let Some(pages) = self.fetch_again.remove(&doc) {
+            self.start_fetch(doc, pages, false);
+        }
+    }
+
+    /// A download failed. One the account cannot do at all (no connection, a refused token or certificate, sync 1.0)
+    /// also stops the prefetch queue, which waits for the next poll instead of failing document by document, and the
+    /// status says why (B6 review M5).
+    fn download_failed(&mut self, doc: DocId, error: SyncError) {
+        tracing::info!(doc = %doc.0, %error, "a payload download failed");
+        self.emit(SyncEvent::PayloadFailed(doc));
+        if matches!(
+            error,
+            SyncError::Network
+                | SyncError::Unauthorized
+                | SyncError::Tls { .. }
+                | SyncError::NotPaired
+                | SyncError::Sync10
+        ) {
+            self.clear_background();
+            self.fetch_again.remove(&doc);
+            self.poll_failed(error);
+        }
     }
 
     fn fetching(&self, doc: DocId) -> bool {
@@ -1268,12 +1331,23 @@ impl Engine {
             }
             Command::Fetch { doc, pages } => {
                 self.requested.insert(doc);
+                if self.downloading(doc) {
+                    self.fetch_again.insert(doc, pages);
+                    return;
+                }
+                self.preempt_background(doc).await;
                 self.start_fetch(doc, pages, false);
             }
             Command::Retry(doc) => {
+                if self.downloading(doc) {
+                    // A download of it runs: its outcome answers the retry.
+                    return;
+                }
                 let Some(mirror) = self.mirror() else {
+                    self.emit(SyncEvent::PayloadFailed(doc));
                     return;
                 };
+                self.preempt_background(doc).await;
                 let payload = self.requested.contains(&doc);
                 self.spawn(Job::Retry { doc }, async move {
                     // Cached blobs cost nothing: only what is missing or failed is fetched again.
@@ -1285,11 +1359,17 @@ impl Engine {
                 });
             }
             Command::Verify => {
-                // One at a time; none while a pairing may change the device token.
-                if self.is_running(|job| matches!(job, Job::Verify | Job::Pair)) {
+                // One at a time: the running one's outcome answers this request too.
+                if self.is_running(|job| job == Job::Verify) {
                     return;
                 }
-                let Some((auth, mirror, key)) = self.account_job() else {
+                // None while a pairing may change the device token, and none without an account that can sync: the
+                // GUI's "Verify library" learns it ended either way (B6 review M1).
+                let account = self.account_job();
+                let Some((auth, mirror, key)) =
+                    account.filter(|_| !self.is_running(|job| job == Job::Pair))
+                else {
+                    self.emit(SyncEvent::VerifyFailed);
                     return;
                 };
                 let origin = self.server.origin();
@@ -1403,6 +1483,7 @@ impl Engine {
             },
             Done::Fetch {
                 doc,
+                background,
                 partial,
                 result,
             } => {
@@ -1414,26 +1495,32 @@ impl Engine {
                             self.queue_background(doc, true);
                         }
                     }
-                    Err(error) => {
-                        tracing::info!(doc = %doc.0, %error, "a payload download failed");
-                        self.emit(SyncEvent::PayloadFailed(doc));
-                    }
+                    Err(error) => self.download_failed(doc, error),
+                }
+                if !background {
+                    self.fetch_follow_up(doc);
                 }
                 self.pump_background();
             }
-            Done::Retry { doc, result } => match result {
-                Ok(()) if self.requested.contains(&doc) => {
-                    self.emit(SyncEvent::PayloadReady(doc));
+            Done::Retry { doc, result } => {
+                match result {
+                    Ok(()) if self.requested.contains(&doc) => {
+                        self.emit(SyncEvent::PayloadReady(doc));
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.download_failed(doc, error),
                 }
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::info!(doc = %doc.0, %error, "a document retry failed");
-                    self.emit(SyncEvent::PayloadFailed(doc));
-                }
-            },
+                self.fetch_follow_up(doc);
+            }
             Done::Verify(Ok(Checked::Done(report, _))) => self.emit(SyncEvent::Verified(report)),
-            Done::Verify(Ok(Checked::OtherAccount(info))) => self.switch_to(info).await,
-            Done::Verify(Err(error)) => self.poll_failed(error),
+            Done::Verify(Ok(Checked::OtherAccount(info))) => {
+                self.emit(SyncEvent::VerifyFailed);
+                self.switch_to(info).await;
+            }
+            Done::Verify(Err(error)) => {
+                self.poll_failed(error);
+                self.emit(SyncEvent::VerifyFailed);
+            }
             Done::Lan(lan) => self.lan = lan,
         }
     }
@@ -1458,11 +1545,21 @@ impl Engine {
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Some(Job::Poll) => {}
-            Some(Job::Fetch { doc, .. } | Job::Retry { doc }) => {
+            Some(job @ (Job::Fetch { doc, .. } | Job::Retry { doc })) => {
                 self.emit(SyncEvent::PayloadFailed(doc));
+                if !matches!(
+                    job,
+                    Job::Fetch {
+                        background: true,
+                        ..
+                    }
+                ) {
+                    self.fetch_follow_up(doc);
+                }
                 self.pump_background();
             }
-            Some(Job::Adopt | Job::Verify | Job::Lan) | None => {}
+            Some(Job::Verify) => self.emit(SyncEvent::VerifyFailed),
+            Some(Job::Adopt | Job::Lan) | None => {}
         }
     }
 
@@ -1609,6 +1706,7 @@ impl Engine {
         self.poll_again = None;
         self.clear_background();
         self.requested.clear();
+        self.fetch_again.clear();
         // The keyring first, through `Auth` (which forgets the tokens) or directly without one (an unusable CA file).
         // While it refuses, nothing else changes: still paired, and the user is told (B6 review M6).
         let deleted = match &self.auth {
@@ -1779,6 +1877,10 @@ impl Engine {
     }
 
     async fn shutdown(&mut self) {
+        // The handle keeps the counts, not the client: its pooled connections close with the engine (B6 review M2).
+        if let Some(http) = &self.http {
+            self.shared.counts.store(Arc::new(http.log().counts()));
+        }
         self.stop_notifications();
         self.jobs.shutdown().await;
         self.running.clear();
@@ -1829,7 +1931,8 @@ mod tests {
         let shared = Arc::new(Shared {
             status: ArcSwap::from_pointee(SyncStatusSnapshot::default()),
             local: ArcSwapOption::empty(),
-            http: http.clone(),
+            http: http.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            counts: ArcSwap::from_pointee(crate::http::MethodCounts::default()),
             dropping: std::sync::atomic::AtomicBool::new(false),
         });
         let (events_tx, events) = crossbeam_channel::bounded(256);
