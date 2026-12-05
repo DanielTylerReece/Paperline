@@ -131,8 +131,10 @@ pub(crate) const LOG_SCOPES_MAX: usize = 32;
 /// Whether a string the server chose may appear in a log line as it is (spec §13.3: log calls take ids and
 /// enums): 1 to 32 characters of `[A-Za-z0-9:_-]`. Scope names (`sync:fox`, `hwcmail:-1`), plan and region
 /// words and enum-like values pass; spaces, `@`, `/`, `.`, `<`, control and non-ASCII characters do not, so
-/// an e-mail address, a URL, a name or an account number cannot. The one filter every server-chosen word
-/// passes before it is logged (`deletedImmutableAction` here, the token claims in `auth`).
+/// an e-mail address, a URL or a name cannot. A bare id-shaped word of at most 32 characters (`4711`, a hex
+/// id, `org:12345`) does pass: the filter bounds what a server can put in a log line, it does not prove a
+/// short word is not an identifier. The one filter every server-chosen word passes before it is logged
+/// (`deletedImmutableAction` here, the token claims in `auth`).
 pub(crate) fn is_log_word(text: &str) -> bool {
     (1..=LOG_WORD_MAX).contains(&text.len())
         && text
