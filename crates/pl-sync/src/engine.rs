@@ -79,10 +79,13 @@ pub enum SyncEvent {
     /// catalogue any more (drop every `StoreHandle` on this event); a deletion that cannot complete shows
     /// `SyncNotice::CacheNotDeleted` and is finished by a later start. When it is reported the keyring holds no device
     /// token for this server. An unpair that comes while a pairing runs waits for that pairing's outcome (`Paired` or
-    /// `PairFailed` comes first); a pairing asked for during an unpair starts after it.
+    /// `PairFailed` comes first); a pairing asked for during an unpair starts after it (a newer code replaces one that
+    /// waits). An unpair is recorded on disk when asked: if the engine stops before the keyring answers, the next
+    /// start finishes it, before it polls or pairs, and reports `Unpaired` (or `UnpairFailed`) then.
     Unpaired,
     /// Unpairing did not happen: the keyring refused to delete the device token, so the engine is still paired
-    /// (`SyncNotice::UnpairFailed`).
+    /// (`SyncNotice::UnpairFailed`) and the request is cancelled. (A keyring delete that ended without an answer, a
+    /// bug, is reported the same way but stays recorded for the next start.)
     UnpairFailed,
     /// Another device synced (a mirror follows).
     RemoteChanged,

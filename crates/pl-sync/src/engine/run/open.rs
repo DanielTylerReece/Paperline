@@ -38,11 +38,34 @@ impl Engine {
             self.emit(SyncEvent::Offline);
         }
         self.starting = true;
-        // Deletions an earlier run recorded and did not finish: each goes before its account is opened again.
+        let file = self.account_file.clone();
+        let stored = blocking(move || account::read(&file)).await;
+        // An unpair an earlier run recorded and did not finish (B6 re-review R4-I1) is finished first: its keyring
+        // delete stands in for the keyring read (whose answer it overrides), and polls, adoption and pairing wait for
+        // it as for any pending unpair.
+        let marker = account::unpair_marker(&self.paths, &self.token_key.scope);
+        let recorded = match blocking(move || account::read_unpair_marker(&marker)).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(%error, "the recorded unpair could not be read");
+                None
+            }
+        };
+        // Deletions an earlier run recorded and did not finish: each goes before its account is opened again, except
+        // the account file's when a recorded unpair asked for it. That one belongs to the unpair, and goes only once
+        // the keyring has deleted the token (a refusal keeps the data).
         let paths = self.paths.clone();
         match blocking(move || account::pending_wipes(&paths)).await {
             Ok(keys) => {
                 for key in keys {
+                    if recorded == Some(true)
+                        && stored
+                            .as_ref()
+                            .is_ok_and(|stored| stored.as_ref() == Some(&key))
+                    {
+                        self.unpair_wipe = Some((key, true));
+                        continue;
+                    }
                     self.wipes.insert(
                         key,
                         Wiping {
@@ -55,8 +78,7 @@ impl Engine {
             }
             Err(error) => tracing::warn!(%error, "the recorded cache deletions could not be read"),
         }
-        let file = self.account_file.clone();
-        match blocking(move || account::read(&file)).await {
+        match stored {
             Ok(Some(key)) => {
                 // Paired as far as the disk says (unpair removes the account file); the keyring read corrects it.
                 // Published before the catalogue, so a GUI that sees the store also sees `paired`.
@@ -69,7 +91,14 @@ impl Engine {
             }
         }
         self.publish();
-        self.start_keyring();
+        match recorded {
+            Some(delete) => {
+                self.unpairing = Some(delete);
+                self.unpair_at_start = true;
+                self.start_unpair_job();
+            }
+            None => self.start_keyring(),
+        }
         self.start_wipes();
         // Resolving the host can take up to 2 s, so the LAN check runs as a job (a poll that finishes first just
         // skips prefetch once).

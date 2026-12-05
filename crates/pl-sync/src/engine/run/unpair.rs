@@ -61,19 +61,92 @@ pub(super) async fn wipe_waiting(paths: AccountPaths, marker: PathBuf) -> Result
 }
 
 impl Engine {
-    /// Unpair: the keyring delete runs as a job ([`Job::Unpair`]), since a locked item's unlock prompt can hold it
-    /// for minutes; the loop serves every command meanwhile, Shutdown included (which leaves the pairing as it
-    /// was). Until it answers, nothing changes: polls, adoption and a new pairing wait for it, and the rest of the
-    /// unpair runs in [`Engine::finish_unpair`]. A second unpair while one is pending joins it (deleting if either
-    /// asked). An unpair that comes while a pairing runs waits for that pairing to finish and report its outcome (B6
-    /// re-review R3-I1): `Auth::pair` is not cancel safe once `device/new` has answered, and its new device token would
-    /// otherwise be written to the keyring after the delete.
-    pub(super) fn unpair(&mut self, delete_cache: bool) {
-        match &mut self.unpairing {
-            Some(delete) => *delete |= delete_cache,
-            None => self.unpairing = Some(delete_cache),
-        }
+    /// Unpair. The request is durable from the start (B6 re-review R4-I1): it is recorded on disk (with the data's
+    /// deletion when asked) before anything else, so a shutdown or a crash before the keyring answers leaves it for
+    /// the next start to finish. The keyring delete runs as a job ([`Job::Unpair`]), since a locked item's unlock
+    /// prompt can hold it for minutes; the loop serves every command meanwhile, Shutdown included. Until it answers,
+    /// nothing changes: polls, adoption and a new pairing wait for it, and the rest of the unpair runs in
+    /// [`Engine::finish_unpair`]. A second unpair while one is pending joins it (deleting if either asked). An unpair
+    /// that comes while a pairing runs waits for that pairing to finish and report its outcome (B6 re-review R3-I1):
+    /// `Auth::pair` is not cancel safe once `device/new` has answered, and its new device token would otherwise be
+    /// written to the keyring after the delete.
+    pub(super) async fn unpair(&mut self, delete_cache: bool) {
+        let delete = match &mut self.unpairing {
+            Some(delete) => {
+                *delete |= delete_cache;
+                *delete
+            }
+            None => {
+                self.unpairing = Some(delete_cache);
+                delete_cache
+            }
+        };
+        self.record_unpair(delete).await;
         self.start_unpair_job();
+    }
+
+    /// `<data>/servers/<scope>.unpair`: this server's recorded unpair.
+    fn unpair_marker(&self) -> PathBuf {
+        account::unpair_marker(&self.paths, &self.token_key.scope)
+    }
+
+    /// Records the pending unpair (fsync'd), and with `delete` the deletion of the account it names: the open one,
+    /// else the one being opened, else the account file's.
+    async fn record_unpair(&mut self, delete: bool) {
+        let marker = self.unpair_marker();
+        if let Err(error) = blocking(move || account::write_unpair_marker(&marker, delete)).await {
+            tracing::error!(%error, "unpair: the request could not be recorded; only this run finishes it");
+        }
+        if !delete || self.unpair_wipe.is_some() {
+            return;
+        }
+        let mut key = self
+            .account
+            .as_ref()
+            .map(|account| account.key.clone())
+            .or_else(|| self.opening.clone());
+        if key.is_none() {
+            let file = self.account_file.clone();
+            key = blocking(move || account::read(&file)).await.ok().flatten();
+        }
+        let Some(key) = key else {
+            return;
+        };
+        let wipe = account::wipe_marker(&self.paths, &key);
+        // A marker an earlier request left stays that request's: a refusal of this one does not remove it.
+        let written = blocking(move || {
+            if wipe.exists() {
+                Ok(false)
+            } else {
+                account::write_marker(&wipe).map(|()| true)
+            }
+        })
+        .await;
+        let wrote = written.unwrap_or_else(|error| {
+            tracing::error!(%error, "unpair: the deletion could not be recorded; only this run finishes it");
+            false
+        });
+        self.unpair_wipe = Some((key, wrote));
+    }
+
+    /// A refused unpair is cancelled with the markers its request wrote (B6 re-review R4-I1, M6).
+    async fn forget_unpair_request(&mut self) {
+        let marker = self.unpair_marker();
+        let wipe = match self.unpair_wipe.take() {
+            Some((key, true)) => Some(account::wipe_marker(&self.paths, &key)),
+            _ => None,
+        };
+        let removed = blocking(move || {
+            account::remove(&marker)?;
+            match wipe {
+                Some(wipe) => account::remove(&wipe),
+                None => Ok(()),
+            }
+        })
+        .await;
+        if let Err(error) = removed {
+            tracing::error!(%error, "unpair: the refused request's record was not removed; the next start asks the keyring again");
+        }
     }
 
     /// Starts the keyring delete of a pending unpair, unless it runs already or a pairing has not finished: its job
@@ -104,10 +177,10 @@ impl Engine {
         });
     }
 
-    /// The keyring delete ended: the unpair completes, or (refused) nothing changes and the user is told (B6 review
-    /// M6). If a device token was installed since the delete started, it deletes again first, so `Unpaired` means the
-    /// keyring holds no device token (the backstop of B6 re-review R3-I1; the queueing above keeps it from happening).
-    /// A pairing that waited for the unpair starts afterwards.
+    /// The keyring delete ended: the unpair completes, or (refused, an answer) it is cancelled with its record:
+    /// nothing changes and the user is told (B6 review M6). If a device token was installed since the delete started,
+    /// it deletes again first, so `Unpaired` means the keyring holds no device token (the backstop of B6 re-review
+    /// R3-I1; the queueing above keeps it from happening). A pairing that waited for the unpair starts afterwards.
     pub(super) async fn unpair_answered(
         &mut self,
         deleted: Result<(), SyncError>,
@@ -122,15 +195,26 @@ impl Engine {
             return;
         }
         let delete_cache = self.unpairing.take().unwrap_or(false);
+        let at_start = std::mem::take(&mut self.unpair_at_start);
         match deleted {
             Ok(()) => self.finish_unpair(delete_cache).await,
             Err(error) => {
                 tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
+                self.forget_unpair_request().await;
                 self.raise(SyncNotice::UnpairFailed);
                 self.publish();
                 self.emit(SyncEvent::UnpairFailed);
-                // Nothing was stopped; only what waited for the answer goes on (`resume` starts a deferred poll).
-                if !self.starting && self.status.paired && self.account.is_some() && !self.halted {
+                if at_start {
+                    // The recorded unpair stood in for the startup keyring read: read it now, and let the startup go
+                    // on from its answer.
+                    self.starting = true;
+                    self.start_keyring();
+                } else if !self.starting
+                    && self.status.paired
+                    && self.account.is_some()
+                    && !self.halted
+                {
+                    // Nothing was stopped; only what waited for the answer goes on (`resume` starts a deferred poll).
                     self.start_notifications();
                 }
             }
@@ -140,9 +224,26 @@ impl Engine {
         }
     }
 
-    /// The device token is gone: nothing of the account runs on, its data is deleted if asked, and `Unpaired` is
-    /// reported. No pairing runs here (an unpair waits for one, and one asked for meanwhile waits for the unpair); one
-    /// that somehow still did would be cancelled and reported failed.
+    /// The keyring delete ended without an answer (its job was lost, a bug): not a refusal, so the request stays
+    /// recorded and the next start finishes it; this run reports that the unpair did not happen.
+    pub(super) fn unpair_lost(&mut self) {
+        tracing::error!(
+            "unpair: the keyring delete ended without an answer; the next start finishes the recorded unpair"
+        );
+        self.unpairing = None;
+        self.unpair_wipe = None;
+        if std::mem::take(&mut self.unpair_at_start) {
+            self.starting = true;
+            self.start_keyring();
+        }
+        self.raise(SyncNotice::UnpairFailed);
+        self.publish();
+        self.emit(SyncEvent::UnpairFailed);
+    }
+
+    /// The device token is gone: nothing of the account runs on, its data is deleted if asked, the request's record
+    /// goes, and `Unpaired` is reported. No pairing runs here (an unpair waits for one, and one asked for meanwhile
+    /// waits for the unpair); one that somehow still did would be cancelled and reported failed.
     async fn finish_unpair(&mut self, delete_cache: bool) {
         self.stop_notifications();
         let opening = self.opening.take();
@@ -155,22 +256,28 @@ impl Engine {
         self.poll_again = None;
         self.clear_background();
         self.requested.clear();
-        // The account to delete: the open one, else the one being opened, else the account file's (its catalogue
-        // did not open).
-        let mut wipe = None;
+        // The accounts to delete: the one the request named, and the one now open, else being opened, else the
+        // account file's (they differ only if a pairing the unpair waited for switched accounts).
+        let requested = self.unpair_wipe.take().map(|(key, _)| key);
+        let mut wipe: Vec<AccountKey> = Vec::new();
         if delete_cache {
-            wipe = self
+            let mut current = self
                 .account
                 .as_ref()
                 .map(|account| account.key.clone())
                 .or(opening);
-            if wipe.is_none() {
+            if current.is_none() {
                 let file = self.account_file.clone();
-                wipe = blocking(move || account::read(&file)).await.ok().flatten();
+                current = blocking(move || account::read(&file)).await.ok().flatten();
+            }
+            for key in requested.into_iter().chain(current) {
+                if !wipe.contains(&key) {
+                    wipe.push(key);
+                }
             }
         }
         // The deletion is on disk before anything is reported, so a restart finishes it.
-        if let Some(key) = &wipe {
+        for key in &wipe {
             let marker = account::wipe_marker(&self.paths, key);
             let marked = match blocking(move || account::write_marker(&marker)).await {
                 Ok(()) => true,
@@ -192,8 +299,13 @@ impl Engine {
         if let Err(error) = blocking(move || account::remove(&file)).await {
             tracing::warn!(%error, "unpair: the account file was not removed");
         }
+        // The token is confirmed gone and the deletions are recorded: the unpair's own record goes last.
+        let marker = self.unpair_marker();
+        if let Err(error) = blocking(move || account::remove(&marker)).await {
+            tracing::warn!(%error, "unpair: its record was not removed; the next start deletes the (absent) token again");
+        }
         self.release_account().await;
-        self.unnamed_wipe = delete_cache && wipe.is_none();
+        self.unnamed_wipe = delete_cache && wipe.is_empty();
         if self.unnamed_wipe {
             // No account open or opening and no account file: there is no key to delete by (B6 re-review m4).
             tracing::error!(
@@ -215,7 +327,7 @@ impl Engine {
         self.emit(SyncEvent::Unpaired);
         // The deletion runs as a job (B6 re-review m5): at once when nothing else holds the catalogue, otherwise once
         // the GUI has dropped its handles, which it does on `Unpaired`.
-        if wipe.is_some() {
+        if !wipe.is_empty() {
             self.wipe_delay = WIPE_RETRY_FIRST;
             self.start_wipes();
             self.schedule_wipes();

@@ -2292,9 +2292,15 @@ fn an_unpair_whose_keyring_delete_waits_does_not_hold_up_the_engine() {
         || handle.store().is_none(),
     );
     keyring.release_deletes();
+    // The controller's R4-I1 decision (round 5): the unpair is recorded, and the next start finishes it.
     assert!(
         keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
-        "an unpair cut short by Shutdown leaves the pairing as it was"
+        "the delete Shutdown cut short did not run"
+    );
+    assert_eq!(
+        markers(rig.dir.path(), "unpair"),
+        1,
+        "the unpair is recorded"
     );
 }
 
@@ -2719,4 +2725,170 @@ fn a_request_held_during_a_pairing_that_switches_accounts_ends_with_an_event() {
         seen.contains(&SyncEvent::PayloadFailed(pdf.id)),
         "the request the switch dropped is reported ({seen:?})"
     );
+}
+
+// --- B6 fix round 5 ---
+
+/// Files under `dir` with extension `ext` (`unpair`, `wipe`, `account`).
+fn markers(dir: &Path, ext: &str) -> usize {
+    walk(dir)
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .count()
+}
+
+/// Paired through a [`TestKeyring`]; `unpair(true)` with the delete held on an unlock prompt; Shutdown before it
+/// answers. Returns the account's paths.
+fn unpair_cut_short_by_shutdown(rig: &Rig) -> pl_store::paths::AccountPaths {
+    let (keyring, handle, _events) = paired_with_keyring(rig);
+    let paths = handle.account_paths().unwrap();
+    keyring.hold_deletes();
+    handle.unpair(true);
+    wait_until(Duration::from_secs(5), "the keyring delete", || {
+        keyring.deletes() >= 1
+    });
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    keyring.release_deletes();
+    paths
+}
+
+/// What a finished unpair leaves: no device token, the account's data and every marker gone, `paired: false`.
+fn assert_unpaired(rig: &Rig, handle: &SyncHandle, paths: &pl_store::paths::AccountPaths) {
+    let server = rig_server(&rig.cloud);
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    assert!(!handle.status().paired);
+    wait_until(Duration::from_secs(5), "the data deleted", || {
+        deleted(paths)
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "no marker or account file left",
+        || {
+            markers(rig.dir.path(), "unpair") == 0
+                && markers(rig.dir.path(), "wipe") == 0
+                && markers(rig.dir.path(), "account") == 0
+        },
+    );
+}
+
+#[test]
+fn an_unpair_queued_behind_a_pairing_at_shutdown_is_finished_by_the_next_start() {
+    // B6 re-review R4-I1: an unpair is durable once requested, also while it waits for a pairing.
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.cloud
+        .set(|s| s.device_delay = Duration::from_millis(1500));
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the pairing in flight", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    rig.handle.unpair(true);
+    std::thread::sleep(Duration::from_millis(200));
+    stop(&rig);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert_unpaired(&rig, &handle, &paths);
+}
+
+#[test]
+fn an_unpair_whose_delete_waited_at_shutdown_is_finished_by_the_next_start() {
+    // B6 re-review R4-I1: the same when Shutdown comes while the delete waits on an unlock prompt.
+    let rig = Rig::new(MANUAL);
+    let paths = unpair_cut_short_by_shutdown(&rig);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert_unpaired(&rig, &handle, &paths);
+}
+
+#[test]
+fn a_recorded_unpair_the_keyring_refuses_at_the_next_start_is_cancelled() {
+    // B6 re-review R4-I1 and M6: a refusal is an answer. Still paired, UnpairFailed, the request's markers gone.
+    let rig = Rig::new(MANUAL);
+    let paths = unpair_cut_short_by_shutdown(&rig);
+    let server = rig_server(&rig.cloud);
+    let refusing = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    refusing.refuse_deletes(true);
+    let handle = start(
+        rig.rt.handle(),
+        config(server.clone(), rig.dir.path(), refusing.clone(), MANUAL),
+    );
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::UnpairFailed)
+    });
+    let status = handle.status();
+    assert!(status.paired);
+    assert_eq!(status.notice, Some(SyncNotice::UnpairFailed));
+    assert!(keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    assert!(paths.catalogue.exists(), "nothing was deleted");
+    assert_eq!(markers(rig.dir.path(), "unpair"), 0);
+    assert_eq!(markers(rig.dir.path(), "wipe"), 0);
+    assert_eq!(markers(rig.dir.path(), "account"), 1);
+}
+
+#[test]
+fn a_recorded_unpair_blocks_mirroring_and_pairing_at_the_next_start_until_it_is_answered() {
+    // B6 re-review R4-I1: the next start finishes the unpair before it mirrors anything.
+    let rig = Rig::new(MANUAL);
+    let paths = unpair_cut_short_by_shutdown(&rig);
+    let (roots, device_new) = (
+        rig.hits("/sync/v4/root"),
+        rig.hits("/token/json/2/device/new"),
+    );
+    let held = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    held.hold_deletes();
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            held.clone(),
+            AT_STARTUP,
+        ),
+    );
+    let events = handle.events();
+    wait_until(
+        Duration::from_secs(5),
+        "the recorded unpair's delete",
+        || held.deletes() >= 1,
+    );
+    handle.pair(CODE.to_owned());
+    handle.sync_now();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        (
+            rig.hits("/sync/v4/root"),
+            rig.hits("/token/json/2/device/new")
+        ),
+        (roots, device_new),
+        "no poll and no pairing while the recorded unpair is pending"
+    );
+    held.release_deletes();
+    let seen = events_until(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, SyncEvent::MirrorDone(_) | SyncEvent::Paired(_))),
+        "{seen:?}"
+    );
+    // The pairing asked for meanwhile starts after the unpair.
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    let _ = paths;
 }

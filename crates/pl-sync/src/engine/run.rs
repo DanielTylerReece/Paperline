@@ -266,6 +266,11 @@ pub(crate) struct Engine {
     unpairing: Option<bool>,
     /// A pairing asked for while an unpair ran: started once it answered.
     pair_waiting: Option<String>,
+    /// The account whose data the pending unpair asked to delete, and whether its request wrote that wipe marker (a
+    /// refusal removes only a marker it wrote).
+    unpair_wipe: Option<(AccountKey, bool)>,
+    /// The pending unpair was recorded by an earlier run: its keyring delete stands in for the startup keyring read.
+    unpair_at_start: bool,
     /// Every notice that applies; `status.notice` shows the one [`precedence`] puts first (B6 re-review m3).
     notices: Vec<SyncNotice>,
     /// The last unpair was asked to delete the account's data but nothing named the account (B6 re-review m4).
@@ -458,6 +463,8 @@ impl Engine {
             wipe_delay: WIPE_RETRY_FIRST,
             unpairing: None,
             pair_waiting: None,
+            unpair_wipe: None,
+            unpair_at_start: false,
             notices: Vec::new(),
             unnamed_wipe: false,
             notifications: None,
@@ -873,7 +880,7 @@ impl Engine {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Pair(code) => self.pair(code).await,
-            Command::Unpair { delete_cache } => self.unpair(delete_cache),
+            Command::Unpair { delete_cache } => self.unpair(delete_cache).await,
             Command::SyncNow => {
                 // The only command that overrides the backoff (`retry_attempt` and the busy count are kept).
                 self.halted = false;
@@ -1125,12 +1132,8 @@ impl Engine {
             }
             Some(Job::Wipe) => self.schedule_wipes(),
             // Handled as a refusal: nothing changed (a panic; Shutdown aborts without coming here).
-            Some(Job::Unpair) => self.deferred.push_back(Done::Unpair {
-                deleted: Err(SyncError::Store(StoreError::Corrupt(
-                    "an engine task did not finish",
-                ))),
-                generation: self.auth.as_ref().map(|auth| auth.device_generation()),
-            }),
+            // Not an answer: the request stays recorded for the next start (Shutdown aborts without coming here).
+            Some(Job::Unpair) => self.unpair_lost(),
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Some(Job::Poll) => {}
@@ -1635,7 +1638,7 @@ mod tests {
         let key = AccountKey::derive(&engine.server.origin(), "someone");
         account::write(&engine.account_file, &key).unwrap();
         engine.status.paired = true;
-        engine.unpair(true);
+        rt.block_on(engine.unpair(true));
         rt.block_on(tokio::time::sleep(Duration::from_millis(50)));
         rt.block_on(engine.shutdown());
         assert!(
@@ -1643,6 +1646,10 @@ mod tests {
             "the deletion is recorded"
         );
         assert!(!engine.account_file.exists());
+        assert!(
+            !account::unpair_marker(&engine.paths, &engine.token_key.scope).exists(),
+            "the unpair's own record went with it"
+        );
         assert!(events.try_iter().any(|e| e == SyncEvent::Unpaired));
     }
 

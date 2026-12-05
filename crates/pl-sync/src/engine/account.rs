@@ -8,7 +8,10 @@
 //! directory outside `data` and `cache` (`Paths::account_dir`).
 //!
 //! Next to it, `<data>/servers/<key>.wipe` marks a cache deletion the user asked for (unpair with "delete",
-//! ACC-05) that has not completed: a restart finishes it before it opens anything of that account.
+//! ACC-05) that has not completed: a restart finishes it before it opens anything of that account. And
+//! `<data>/servers/<scope>.unpair` records an unpair whose keyring delete has not answered (B6 re-review R4-I1): a
+//! restart finishes it before it trusts its keyring read. It is named by the server scope, as the device token's
+//! keyring item it removes is; its content says only whether the account's data goes too.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -113,7 +116,7 @@ fn sync_parent(path: &Path) -> Result<(), SyncError> {
     Ok(())
 }
 
-/// Removes the account file or a wipe marker, durably; a missing one is fine.
+/// Removes the account file or a marker, durably; a missing one is fine.
 pub(super) fn remove(path: &Path) -> Result<(), SyncError> {
     match std::fs::remove_file(path) {
         Ok(()) => sync_parent(path),
@@ -131,6 +134,35 @@ pub(super) fn wipe_marker(paths: &Paths, key: &AccountKey) -> PathBuf {
 /// Records a requested deletion durably (an empty marker file).
 pub(super) fn write_marker(path: &Path) -> Result<(), SyncError> {
     write_durable(path, b"")
+}
+
+/// `<data>/servers/<scope>.unpair`: an unpair the user asked for whose keyring delete has not answered yet.
+pub(super) fn unpair_marker(paths: &Paths, scope: &str) -> PathBuf {
+    paths.data.join("servers").join(format!("{scope}.unpair"))
+}
+
+/// Records an unpair durably, with whether the account's data is to be deleted too.
+pub(super) fn write_unpair_marker(path: &Path, delete: bool) -> Result<(), SyncError> {
+    write_durable(path, if delete { b"delete\n" } else { b"keep\n" })
+}
+
+/// `Some(delete)` while an unpair is recorded. Only the exact word `delete` asks for the data to go; anything else
+/// (an oversized or unreadable file among it) still unpairs and keeps the data.
+pub(super) fn read_unpair_marker(path: &Path) -> Result<Option<bool>, SyncError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    let mut bytes = Vec::new();
+    let delete = match std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_ACCOUNT_FILE),
+        &mut bytes,
+    ) {
+        Ok(_) => bytes.trim_ascii() == b"delete",
+        Err(_) => false,
+    };
+    Ok(Some(delete))
 }
 
 /// Every account whose deletion a marker records (a name of any other shape is ignored).
@@ -194,6 +226,27 @@ mod tests {
         remove(&marker).unwrap();
         remove(&marker).unwrap();
         assert!(pending_wipes(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unpair_marker_records_the_request_and_only_delete_asks_for_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(dir.path());
+        let marker = unpair_marker(&paths, "0123456789abcdef0123456789abcdef");
+        assert_eq!(read_unpair_marker(&marker).unwrap(), None);
+        write_unpair_marker(&marker, true).unwrap();
+        assert_eq!(mode(&marker), 0o600);
+        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(true));
+        write_unpair_marker(&marker, false).unwrap();
+        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
+        std::fs::write(&marker, b"delete please").unwrap();
+        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
+        remove(&marker).unwrap();
+        assert_eq!(read_unpair_marker(&marker).unwrap(), None);
+        assert!(
+            pending_wipes(&paths).unwrap().is_empty(),
+            "not a wipe marker"
+        );
     }
 
     #[test]
