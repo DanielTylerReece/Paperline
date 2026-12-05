@@ -144,7 +144,8 @@ pub enum MemoryMode {
     Pressure,
 }
 
-/// RGBA8888 premultiplied pixels with tightly packed rows; the allocation returns to its pool on drop.
+/// RGBA8888 premultiplied pixels with tightly packed rows; the allocation returns to its pool on
+/// drop.
 pub struct PooledBuffer {
     data: Vec<u8>,
     width: u32,
@@ -301,8 +302,9 @@ pub struct RenderPool {
 impl RenderPool {
     /// Starts K worker threads named `pl-mupdf-<i>`; `workers == 0` means K = max(1, cores − 1)
     /// (spec §5.5). Each worker's MuPDF store gets `store_total_bytes / K` bytes, but at least
-    /// 4 MiB (MuPDF reads 0 as unlimited); 0 means 192 MiB in total. A worker whose thread cannot start is left out, so [`RenderPool::workers`] is the
-    /// real count; with none, every request is answered at once with an error.
+    /// 4 MiB (MuPDF reads 0 as unlimited); 0 means 192 MiB in total. A worker whose thread
+    /// cannot start is left out, so [`RenderPool::workers`] is the real count; with none, every
+    /// request is answered at once with an error.
     pub fn new(workers: usize, store_total_bytes: usize, out: Sender<RenderEvent>) -> RenderPool {
         let k = if workers == 0 {
             std::thread::available_parallelism()

@@ -27,7 +27,9 @@ use crate::error::RenderError;
 use crate::geom::{PdfInfo, PdfPageBox, UNITS_PER_PT};
 use crate::pool::queue::{Job, JobKind};
 use crate::pool::worker::{OpenDoc, PageEntry, Shared};
-use crate::pool::{PooledBuffer, RenderEvent, TILE_PX, TileKey, jobs_text, level_scale};
+use crate::pool::{
+    LEVEL_SCALES, PooledBuffer, RenderEvent, TILE_PX, TileKey, jobs_text, level_scale,
+};
 
 /// A job for this page panics (test builds only), so the tests can prove per-job isolation.
 #[cfg(test)]
@@ -87,10 +89,20 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
     }
 }
 
-/// The largest page side Info reports, in points (about 3.5 km). Real pages are far smaller (PDF
-/// itself recommends at most 14,400 units a side); a hostile box or `/UserUnit` can state up to
-/// about 1.7e38 points, which would break any layout that sums or divides page sizes.
-const MAX_PAGE_PT: f32 = 1.0e7;
+/// The largest page side Info reports, in points: the widest page whose raster at `MAX_LEVEL`
+/// still fits the tile address space (`u16` tile indices of `TILE_PX` pixels), in whole points,
+/// less one so the f32 products in `tiles_job` cannot round past it. Derived from those
+/// constants, so it follows them (734,603 points at the time of writing, about 259 m; real pages
+/// are some 50 times smaller, PDF recommending at most 14,400 units a side). A hostile box or
+/// `/UserUnit` can state up to about 1.7e38 points, which would break any layout that sums or
+/// divides page sizes, and tiles past `u16` indices could not be asked for.
+const MAX_PAGE_PT: f32 = {
+    // The table runs MIN_LEVEL..=MAX_LEVEL, so its last entry is MAX_LEVEL's.
+    let [.., top] = LEVEL_SCALES;
+    let address_px = (u16::MAX as u32 + 1) * TILE_PX;
+    let whole_pt = (address_px as f32 / (top * UNITS_PER_PT)) as u32;
+    (whole_pt - 1) as f32
+};
 
 /// MuPDF's page number for `page`.
 fn page_index(page: u32) -> Result<i32, RenderError> {
@@ -688,5 +700,77 @@ mod tests {
                 "tile 7".to_owned()
             ]
         );
+    }
+
+    // --- Fix round 2 (re-review N1): the cap and the tile address space.
+
+    /// One page `width_pt` × 400 points (unit 1), written as a PDF integer.
+    fn page_of_width(width_pt: f32) -> Vec<u8> {
+        let mut doc = PdfDocument::new();
+        let page = doc.new_page((612.0, 792.0)).unwrap();
+        let media = format!("[0 0 {} 400]", width_pt as u64);
+        page.object()
+            .dict_put("MediaBox", doc.new_object_from_str(&media).unwrap())
+            .unwrap();
+        let mut out = Vec::new();
+        doc.write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_stated_page_wider_than_the_cap_is_clamped_to_it() {
+        let doc =
+            Document::from_copied_bytes(&page_of_width(1_000_000.0), "application/pdf").unwrap();
+        assert_eq!(page_info(&doc).unwrap().pages[0].crop_w_pt, MAX_PAGE_PT);
+    }
+
+    #[test]
+    fn a_page_at_the_cap_renders_its_last_tile_at_the_top_level_with_a_u16_index() {
+        assert_eq!(
+            MAX_PAGE_PT.fract(),
+            0.0,
+            "a whole number of points, stated exactly"
+        );
+        let doc =
+            Document::from_copied_bytes(&page_of_width(MAX_PAGE_PT), "application/pdf").unwrap();
+        assert_eq!(
+            page_info(&doc).unwrap().pages[0].crop_w_pt,
+            MAX_PAGE_PT,
+            "not clamped further"
+        );
+        let s = level_scale(crate::pool::MAX_LEVEL) * UNITS_PER_PT;
+        let (w_px, _) = raster(Rect::new(0.0, 0.0, MAX_PAGE_PT, 400.0), s).unwrap();
+        let last = (w_px - 1) / TILE_PX as i32;
+        let tx = u16::try_from(last).expect("the last tile column fits a u16 tile index");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.pdf");
+        std::fs::write(&path, page_of_width(MAX_PAGE_PT)).unwrap();
+        let (tx_ev, rx) = crossbeam_channel::bounded(8);
+        let pool = crate::pool::RenderPool::new(1, 16 << 20, tx_ev);
+        pool.open(crate::geom::DocKey(1), path, None);
+        pool.request_tiles(crate::pool::TileRequest {
+            doc: crate::geom::DocKey(1),
+            page: 0,
+            level: crate::pool::MAX_LEVEL,
+            tiles: vec![(tx, 0)],
+            priority: crate::pool::Priority::Visible,
+            epoch: 0,
+        });
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("an answer")
+        {
+            RenderEvent::Tile { key, buf, .. } => {
+                assert_eq!(key.tx, tx);
+                assert_eq!(
+                    buf.width() as i32,
+                    w_px - last * TILE_PX as i32,
+                    "the cropped last column"
+                );
+            }
+            RenderEvent::PageError { reason, .. } => panic!("page error: {reason}"),
+            _ => panic!("unexpected event"),
+        }
     }
 }
