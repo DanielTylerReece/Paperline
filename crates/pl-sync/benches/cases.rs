@@ -344,6 +344,128 @@ macro_rules! cases {
             }
             // --- end b3 ---
             // --- b4: mirror ---
+            // Each setup opens a temp catalogue and blob cache over the in-process FakeTransport (a small synthetic
+            // library). Only the calling thread is counted: setup's first poll runs catalogue writer jobs, which a
+            // `worker:` glob would count with the measured ones, so the catalogue writes the measured calls make
+            // (`fetch_payload`'s states; `poll_unchanged` makes none) are left to pl-store's own cases, and the
+            // SQLite reads they hand to tokio's blocking pool are not counted either. Every case borrows its input
+            // or returns what it consumed, so the store, the runtime and the temp directory are dropped outside the
+            // measurement.
+            mirror_new => pl_sync::mirror::Mirror::new {
+                // Consumes the transport, catalogue and cache and returns them inside the mirror.
+                setup: {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let account = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("http://127.0.0.1:1", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&account).expect("catalogue");
+                    let blobs = std::sync::Arc::new(pl_store::blobs::BlobCache::open(&account.blobs).expect("blob cache"));
+                    let fake: std::sync::Arc<dyn pl_sync::transport::Transport> = std::sync::Arc::new(pl_sync::transport::FakeTransport::new());
+                    let quarantine = dir.path().join("q");
+                    (fake, store, blobs, quarantine, dir)
+                },
+                run: |input: (std::sync::Arc<dyn pl_sync::transport::Transport>, pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::path::PathBuf, tempfile::TempDir)| {
+                    let (fake, store, blobs, quarantine, dir) = input;
+                    (pl_sync::mirror::Mirror::new(fake, store, blobs, quarantine), dir)
+                },
+            }
+            mirror_with_cpu => pl_sync::mirror::Mirror::with_cpu {
+                // Consumes the mirror and the hand-off and returns the mirror.
+                setup: {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let account = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("http://127.0.0.1:1", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&account).expect("catalogue");
+                    let blobs = std::sync::Arc::new(pl_store::blobs::BlobCache::open(&account.blobs).expect("blob cache"));
+                    let fake: std::sync::Arc<dyn pl_sync::transport::Transport> = std::sync::Arc::new(pl_sync::transport::FakeTransport::new());
+                    (pl_sync::mirror::Mirror::new(fake, store, blobs, dir.path().join("q")), pl_sync::transport::CpuHandoff::inline(), dir)
+                },
+                run: |input: (pl_sync::mirror::Mirror, pl_sync::transport::CpuHandoff, tempfile::TempDir)| {
+                    let (mirror, cpu, dir) = input;
+                    (pl_sync::mirror::Mirror::with_cpu(mirror, cpu), dir)
+                },
+            }
+            mirror_poll_unchanged => pl_sync::mirror::Mirror::poll {
+                // P16, the hot path of every interval: the root pointer is unchanged, so one request and nothing else.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let account = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("http://127.0.0.1:1", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&account).expect("catalogue");
+                    let blobs = std::sync::Arc::new(pl_store::blobs::BlobCache::open(&account.blobs).expect("blob cache"));
+                    let fake = std::sync::Arc::new(pl_sync::transport::FakeTransport::new());
+                    let docs = pl_format::fixtures::library(5, &pl_format::fixtures::LibraryShape { notebooks: 4, pdfs: 2, epubs: 1, folders: 1 }, &|_, seed, _| format!("%PDF-1.7 {seed}").into_bytes());
+                    fake.install(&docs, pl_format::index::Schema::V3);
+                    let mirror = pl_sync::mirror::Mirror::new(fake, store, blobs, dir.path().join("q"));
+                    let first = pl_bench::block_on(&rt, pl_sync::mirror::Mirror::poll(&mirror)).expect("first poll");
+                    assert!(matches!(first, pl_sync::mirror::MirrorOutcome::Updated { docs_changed: 8, .. }), "the setup mirrored the library");
+                    (rt, mirror, dir)
+                },
+                run: |input: &(tokio::runtime::Runtime, pl_sync::mirror::Mirror, tempfile::TempDir)| {
+                    pl_bench::block_on(&input.0, pl_sync::mirror::Mirror::poll(&input.1))
+                },
+            }
+            mirror_fetch_payload => pl_sync::mirror::Mirror::fetch_payload {
+                // An 8-page notebook's payload (8 `.rm` pages) after its first poll.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let account = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("http://127.0.0.1:1", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&account).expect("catalogue");
+                    let blobs = std::sync::Arc::new(pl_store::blobs::BlobCache::open(&account.blobs).expect("blob cache"));
+                    let fake = std::sync::Arc::new(pl_sync::transport::FakeTransport::new());
+                    let doc = pl_format::fixtures::notebook(6, 8, &pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 16, layers: 1, text: false, template: "Blank" });
+                    fake.install(std::slice::from_ref(&doc), pl_format::index::Schema::V3);
+                    let mirror = pl_sync::mirror::Mirror::new(fake, store, blobs, dir.path().join("q"));
+                    pl_bench::block_on(&rt, pl_sync::mirror::Mirror::poll(&mirror)).expect("first poll");
+                    (rt, mirror, doc.id, dir)
+                },
+                run: |input: &(tokio::runtime::Runtime, pl_sync::mirror::Mirror, pl_format::ids::DocId, tempfile::TempDir)| {
+                    pl_bench::block_on(&input.0, pl_sync::mirror::Mirror::fetch_payload(&input.1, input.2, &[]))
+                },
+            }
+            mirror_verify_library => pl_sync::mirror::Mirror::verify_library {
+                // The same library as `mirror_poll_unchanged`: an unchanged poll, then every cached index and JSON
+                // file re-hashed (hashing inline, `CpuHandoff::inline`).
+                setup: {
+                    let rt = pl_bench::rt();
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let account = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("http://127.0.0.1:1", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&account).expect("catalogue");
+                    let blobs = std::sync::Arc::new(pl_store::blobs::BlobCache::open(&account.blobs).expect("blob cache"));
+                    let fake = std::sync::Arc::new(pl_sync::transport::FakeTransport::new());
+                    let docs = pl_format::fixtures::library(7, &pl_format::fixtures::LibraryShape { notebooks: 4, pdfs: 2, epubs: 1, folders: 1 }, &|_, seed, _| format!("%PDF-1.7 {seed}").into_bytes());
+                    fake.install(&docs, pl_format::index::Schema::V3);
+                    let mirror = pl_sync::mirror::Mirror::new(fake, store, blobs, dir.path().join("q"));
+                    pl_bench::block_on(&rt, pl_sync::mirror::Mirror::poll(&mirror)).expect("first poll");
+                    (rt, mirror, dir)
+                },
+                run: |input: &(tokio::runtime::Runtime, pl_sync::mirror::Mirror, tempfile::TempDir)| {
+                    pl_bench::block_on(&input.0, pl_sync::mirror::Mirror::verify_library(&input.1))
+                },
+            }
+            transport_get_blob_capped => pl_sync::transport::HttpTransport::get_blob_capped {
+                // The mirror's document-index download: a synthetic 4-page notebook's index under the 1 MiB cap a
+                // root line declaring few files gives it, parsed and checked against its name inline
+                // (`CpuHandoff::inline`).
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    let spec = pl_format::fixtures::PageSpec { strokes: 1, points_per_stroke: 2, layers: 1, text: false, template: "Blank" };
+                    let doc = pl_format::fixtures::notebook(1, 4, &spec);
+                    let (hash, blob) = pl_format::fixtures::doc_index(&doc, pl_format::index::Schema::V3);
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path(format!("/sync/v3/files/{}", hash.to_hex()))).respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(blob)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, pl_sync::transport::HttpTransport::new(http, configured, auth), hash, format!("{}.docSchema", doc.id.0))
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::transport::HttpTransport, pl_format::ids::Hash, String)| {
+                    pl_bench::block_on(&input.0, pl_sync::transport::HttpTransport::get_blob_capped(&input.2, &input.3, &input.4, pl_sync::transport::BlobKind::Index, 1 << 20))
+                },
+            }
             // --- end b4 ---
             // --- b5: notify ---
             // --- end b5 ---

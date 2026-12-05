@@ -215,11 +215,13 @@ impl FakeTransport {
         self.peak.load(Ordering::SeqCst)
     }
 
+    /// A logged request for a blob of at most `cap` bytes (longer: `TooLarge`, as `HttpTransport` reports it).
     async fn serve(
         &self,
         hash: &Hash,
         rm_filename: &str,
         kind: BlobKind,
+        cap: u64,
     ) -> Result<VerifiedBlob, SyncError> {
         {
             // Counted while it waits; the guard also uncounts a request cancelled during the wait.
@@ -257,6 +259,9 @@ impl FakeTransport {
             }
             (None, Some(bytes)) => bytes,
         };
+        if bytes.len() as u64 > cap {
+            return Err(SyncError::TooLarge);
+        }
         verify::verify(hash, kind, &bytes, None, strict_v4)?;
         Ok(VerifiedBlob { hash: *hash, bytes })
     }
@@ -288,7 +293,17 @@ impl Transport for FakeTransport {
         rm_filename: &'a str,
         kind: BlobKind,
     ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
-        Box::pin(self.serve(hash, rm_filename, kind))
+        Box::pin(self.serve(hash, rm_filename, kind, u64::MAX))
+    }
+
+    fn get_blob_capped<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        kind: BlobKind,
+        max_len: u64,
+    ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
+        Box::pin(self.serve(hash, rm_filename, kind, max_len))
     }
 
     fn get_blob_to_cache<'a>(
@@ -301,7 +316,9 @@ impl Transport for FakeTransport {
             if cache.contains(hash) {
                 return Ok(0);
             }
-            let blob = self.serve(hash, rm_filename, BlobKind::File).await?;
+            let blob = self
+                .serve(hash, rm_filename, BlobKind::File, u64::MAX)
+                .await?;
             cache.put_verified(hash, &blob.bytes)?;
             Ok(blob.bytes.len() as u64)
         })

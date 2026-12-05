@@ -310,6 +310,23 @@ macro_rules! cases {
                 run: |st: &mut pl_store::settings::Settings| pl_store::settings::Settings::set_shortcut(st, "find", Some("Ctrl+Shift+F")),
             }
             // --- end a14 ---
+            // --- b4: index check and install ---
+            // The same 64 KiB schema-3 index as the a11 index cases. `check` consumes its bytes (built in setup);
+            // `into_index` consumes the checked index and returns the parse; `install_index` borrows a cache and a
+            // checked index, so the temp directory is removed outside the measurement.
+            index_check => pl_store::blobs::CheckedIndex::check {
+                setup: { let text: Vec<u8> = std::iter::once(String::from("3\n")).chain((0..800u32).map(|i| format!("{}:0:f{i:04}.rm:0:100\n", pl_format::ids::Hash::of(&i.to_le_bytes()).to_hex()))).collect::<String>().into_bytes(); let name = pl_format::index::Index::parse(&text).expect("an index").name(pl_format::index::Schema::V3); (name, bytes::Bytes::from(text)) },
+                run: |s: (pl_format::ids::Hash, bytes::Bytes)| pl_store::blobs::CheckedIndex::check(&s.0, s.1),
+            }
+            index_into_index => pl_store::blobs::CheckedIndex::into_index {
+                setup: { let text: Vec<u8> = std::iter::once(String::from("3\n")).chain((0..800u32).map(|i| format!("{}:0:f{i:04}.rm:0:100\n", pl_format::ids::Hash::of(&i.to_le_bytes()).to_hex()))).collect::<String>().into_bytes(); let name = pl_format::index::Index::parse(&text).expect("an index").name(pl_format::index::Schema::V3); pl_store::blobs::CheckedIndex::check(&name, bytes::Bytes::from(text)).expect("a checked index") },
+                run: |s: pl_store::blobs::CheckedIndex| pl_store::blobs::CheckedIndex::into_index(s),
+            }
+            blobs_install_index => pl_store::blobs::BlobCache::install_index {
+                setup: { let dir = tempfile::tempdir().expect("temp dir"); let cache = pl_store::blobs::BlobCache::open(dir.path()).expect("blob cache"); let text: Vec<u8> = std::iter::once(String::from("3\n")).chain((0..800u32).map(|i| format!("{}:0:f{i:04}.rm:0:100\n", pl_format::ids::Hash::of(&i.to_le_bytes()).to_hex()))).collect::<String>().into_bytes(); let name = pl_format::index::Index::parse(&text).expect("an index").name(pl_format::index::Schema::V3); let checked = pl_store::blobs::CheckedIndex::check(&name, bytes::Bytes::from(text)).expect("a checked index"); (dir, cache, checked) },
+                run: |s: &(tempfile::TempDir, pl_store::blobs::BlobCache, pl_store::blobs::CheckedIndex)| pl_store::blobs::BlobCache::install_index(&s.1, &s.2),
+            }
+            // --- end b4 ---
         }
     };
 }
