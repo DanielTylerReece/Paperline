@@ -2327,7 +2327,7 @@ fn a_refused_unpair_changes_nothing_so_requested_payloads_are_still_refetched() 
 
 #[test]
 fn a_pairing_an_unpair_overtakes_still_ends_with_an_event() {
-    // B6 re-review m6: a pairing that the unpair cuts short is reported, not dropped silently.
+    // B6 re-review m6 and R3-I1: a pairing in flight when an unpair comes finishes and reports its own outcome first.
     let rig = Rig::new(MANUAL);
     let server = rig_server(&rig.cloud);
     rig.cloud
@@ -2620,4 +2620,103 @@ fn a_deletion_whose_account_cannot_be_named_is_shown() {
     wait_until(Duration::from_secs(2), "CacheNotDeleted", || {
         handle.status().notice == Some(SyncNotice::CacheNotDeleted)
     });
+}
+
+// --- B6 fix round 4 ---
+
+#[test]
+fn an_unpair_during_a_pairing_waits_for_it_and_leaves_no_device_token() {
+    // B6 re-review R3-I1: `Auth::pair` is not cancel safe once `device/new` has answered, so an unpair that comes while
+    // a pairing runs waits for it to finish, then deletes; `Unpaired` means no device token is left.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    let server = rig_server(&rig.cloud);
+    rig.cloud
+        .set(|s| s.device_delay = Duration::from_millis(800));
+    keyring.hold_deletes();
+    let device_new = rig.hits("/token/json/2/device/new");
+    handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the pairing in flight", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    handle.unpair(false);
+    std::thread::sleep(Duration::from_millis(300));
+    let deletes_during_pairing = keyring.deletes();
+    // `device/new` answers meanwhile; then the held delete is let through.
+    std::thread::sleep(Duration::from_millis(800));
+    keyring.release_deletes();
+    let seen = events_until(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(
+        !keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
+        "no device token is left once Unpaired is reported ({seen:?})"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))),
+        "the pairing ended with its own event ({seen:?})"
+    );
+    assert_eq!(
+        deletes_during_pairing, 0,
+        "the delete waited for the pairing"
+    );
+    assert!(!handle.status().paired);
+}
+
+#[test]
+fn a_pairing_to_another_account_after_local_data_newer_syncs_again() {
+    // B6 re-review R3-m2: `LocalDataNewer` belongs to the catalogue that did not open, not to the next account.
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.shutdown();
+    wait_until(Duration::from_secs(5), "the catalogue closed", || {
+        StoreHandle::open(&paths).is_ok()
+    });
+    let mut bytes = std::fs::read(&paths.catalogue).unwrap();
+    bytes[60..64].copy_from_slice(&99u32.to_be_bytes());
+    std::fs::write(&paths.catalogue, bytes).unwrap();
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the notice", || {
+        matches!(
+            handle.status().notice,
+            Some(SyncNotice::LocalDataNewer { .. })
+        )
+    });
+    rig.cloud.set(|s| s.account = OTHER_ACCOUNT.to_owned());
+    rig.cloud.install(&other_library(), Schema::V3);
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), paired_with(OTHER_ACCOUNT));
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(handle.status().notice, None);
+    assert_eq!(ids_in(&handle.store().unwrap()), ids(&other_library()));
+}
+
+#[test]
+fn a_request_held_during_a_pairing_that_switches_accounts_ends_with_an_event() {
+    // B6 re-review R3-m3: requests that are dropped are reported, not lost.
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.cloud.set(|s| {
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.device_delay = Duration::from_millis(800);
+    });
+    rig.cloud.install(&other_library(), Schema::V3);
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the pairing in flight", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    let seen = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert!(
+        seen.contains(&SyncEvent::PayloadFailed(pdf.id)),
+        "the request the switch dropped is reported ({seen:?})"
+    );
 }

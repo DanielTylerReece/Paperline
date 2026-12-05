@@ -77,7 +77,9 @@ pub enum SyncEvent {
     PairFailed(PairError),
     /// Unpaired. With `delete_cache`, the account's data is gone already or goes as soon as nothing holds its
     /// catalogue any more (drop every `StoreHandle` on this event); a deletion that cannot complete shows
-    /// `SyncNotice::CacheNotDeleted` and is finished by a later start.
+    /// `SyncNotice::CacheNotDeleted` and is finished by a later start. When it is reported the keyring holds no device
+    /// token for this server. An unpair that comes while a pairing runs waits for that pairing's outcome (`Paired` or
+    /// `PairFailed` comes first); a pairing asked for during an unpair starts after it.
     Unpaired,
     /// Unpairing did not happen: the keyring refused to delete the device token, so the engine is still paired
     /// (`SyncNotice::UnpairFailed`).

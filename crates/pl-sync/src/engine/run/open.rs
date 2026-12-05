@@ -208,6 +208,11 @@ impl Engine {
 
     /// Makes an opened catalogue the account's: published status first, then the store the GUI reads.
     pub(super) fn install(&mut self, key: AccountKey, store: StoreHandle, blobs: BlobCache) {
+        // What a previous account's catalogue or token said no longer applies (B6 re-review R3-m2): a catalogue from a
+        // newer Paperline is that catalogue's, and sync 1.0 is reported again for this account if it is one. Only an
+        // untrusted certificate still halts.
+        self.lower(|n| matches!(n, SyncNotice::LocalDataNewer { .. } | SyncNotice::Sync10));
+        self.halted = self.has_notice(|n| matches!(n, SyncNotice::TlsUntrusted { .. }));
         let paths = self.paths.account_dir(&key);
         let blobs = Arc::new(blobs);
         let mirror = match (self.http.clone(), self.auth.clone()) {
@@ -337,13 +342,13 @@ impl Engine {
         if self.account.is_some() || self.opening.is_some() {
             // Another account on the same server: nothing of the old one may run on, and the notification socket is
             // authenticated as the old account's user (B6 review M3).
+            self.drop_held_downloads();
             self.cancel_jobs(|job| job.uses_account() || job == Job::Open)
                 .await;
             self.opening = None;
             self.poll_again = None;
             self.clear_background();
             self.requested.clear();
-            self.fetch_again.clear();
             self.stop_notifications();
             self.release_account().await;
             // The new account is announced.

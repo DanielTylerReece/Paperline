@@ -182,8 +182,11 @@ enum Done {
     Lan(bool),
     /// Per account: deleted (`true`), still held elsewhere (`false`), or why not.
     Wipe(Vec<(AccountKey, Result<bool, SyncError>)>),
-    /// Whether the keyring deleted the device token.
-    Unpair(Result<(), SyncError>),
+    /// Whether the keyring deleted the device token, and the device-token generation when the delete started.
+    Unpair {
+        deleted: Result<(), SyncError>,
+        generation: Option<u64>,
+    },
 }
 
 /// Why an account's catalogue was not opened.
@@ -762,6 +765,8 @@ impl Engine {
     /// Starts the follow-up poll a trigger left while the startup settled, a catalogue opened or a poll ran, once
     /// none of that is the case any more.
     fn resume(&mut self) {
+        // An unpair queued behind a pairing starts once that ended.
+        self.start_unpair_job();
         if self.poll_again.is_some()
             && !self.polls_wait()
             && let Some(trigger) = self.poll_again.take()
@@ -1014,7 +1019,10 @@ impl Engine {
             }
             Done::Open { key, wiped, result } => self.opened(key, wiped, result).await,
             Done::Wipe(results) => self.wiped(results),
-            Done::Unpair(deleted) => self.unpair_answered(deleted).await,
+            Done::Unpair {
+                deleted,
+                generation,
+            } => self.unpair_answered(deleted, generation).await,
             Done::Pair(Ok(info)) => {
                 self.status.paired = true;
                 self.adopt(&info, AfterOpen::Paired(info.clone())).await;
@@ -1117,12 +1125,12 @@ impl Engine {
             }
             Some(Job::Wipe) => self.schedule_wipes(),
             // Handled as a refusal: nothing changed (a panic; Shutdown aborts without coming here).
-            Some(Job::Unpair) => {
-                self.deferred
-                    .push_back(Done::Unpair(Err(SyncError::Store(StoreError::Corrupt(
-                        "an engine task did not finish",
-                    )))))
-            }
+            Some(Job::Unpair) => self.deferred.push_back(Done::Unpair {
+                deleted: Err(SyncError::Store(StoreError::Corrupt(
+                    "an engine task did not finish",
+                ))),
+                generation: self.auth.as_ref().map(|auth| auth.device_generation()),
+            }),
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Some(Job::Poll) => {}
@@ -1280,6 +1288,34 @@ impl Engine {
         if let Some(http) = &self.http {
             self.shared.counts.store(Arc::new(http.log().counts()));
         }
+        // A keyring delete that finished but was not read yet is completed first, so the deletion it asked for is
+        // recorded and the account file goes (B6 re-review R3-m1); every other result is dropped. Nothing it would
+        // start (a deletion attempt, a waiting pairing) outlives the shutdown below; a recorded deletion is finished
+        // by the next start.
+        self.pair_waiting = None;
+        let mut answered: Vec<Done> = self
+            .deferred
+            .drain(..)
+            .filter(|done| matches!(done, Done::Unpair { .. }))
+            .collect();
+        while let Some(result) = self.jobs.try_join_next_with_id() {
+            if let Ok((id, done)) = result {
+                self.running.remove(&id);
+                if matches!(done, Done::Unpair { .. }) {
+                    answered.push(done);
+                }
+            }
+        }
+        for done in answered {
+            if let Done::Unpair {
+                deleted,
+                generation,
+            } = done
+            {
+                self.unpair_answered(deleted, generation).await;
+            }
+        }
+        // After the answers: a refused unpair restarts the notification socket, which goes here.
         self.stop_notifications();
         self.jobs.shutdown().await;
         self.running.clear();
@@ -1587,6 +1623,48 @@ mod tests {
         assert_eq!(engine.status.notice, Some(SyncNotice::EmptyAccount));
         engine.lower(|_| true);
         assert_eq!(engine.status.notice, None);
+    }
+
+    #[test]
+    fn a_finished_unpair_is_completed_before_shutdown_drops_the_jobs() {
+        // B6 re-review R3-m1: the keyring delete finished, its result is still unread when Shutdown comes; the deletion
+        // is recorded and the account file goes, so a later start finishes the unpair.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        let key = AccountKey::derive(&engine.server.origin(), "someone");
+        account::write(&engine.account_file, &key).unwrap();
+        engine.status.paired = true;
+        engine.unpair(true);
+        rt.block_on(tokio::time::sleep(Duration::from_millis(50)));
+        rt.block_on(engine.shutdown());
+        assert!(
+            account::wipe_marker(&engine.paths, &key).exists(),
+            "the deletion is recorded"
+        );
+        assert!(!engine.account_file.exists());
+        assert!(events.try_iter().any(|e| e == SyncEvent::Unpaired));
+    }
+
+    #[test]
+    fn an_unpair_deletes_again_when_a_device_token_came_while_it_deleted() {
+        // B6 re-review R3-I1, the backstop: `Unpaired` only once no device token installed during the delete is left.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        engine.status.paired = true;
+        engine.unpairing = Some(false);
+        let stale = engine
+            .auth
+            .as_ref()
+            .map(|auth| auth.device_generation() + 1);
+        rt.block_on(engine.unpair_answered(Ok(()), stale));
+        assert!(engine.is_running(|job| job == Job::Unpair), "deleted again");
+        assert!(engine.unpairing.is_some(), "the unpair is still pending");
+        assert!(
+            events.try_iter().all(|e| e != SyncEvent::Unpaired),
+            "not reported yet"
+        );
     }
 
     #[test]

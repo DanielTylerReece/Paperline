@@ -64,31 +64,63 @@ impl Engine {
     /// Unpair: the keyring delete runs as a job ([`Job::Unpair`]), since a locked item's unlock prompt can hold it
     /// for minutes; the loop serves every command meanwhile, Shutdown included (which leaves the pairing as it
     /// was). Until it answers, nothing changes: polls, adoption and a new pairing wait for it, and the rest of the
-    /// unpair runs in [`Engine::finish_unpair`]. A second unpair while one runs joins it (deleting if either asked).
+    /// unpair runs in [`Engine::finish_unpair`]. A second unpair while one is pending joins it (deleting if either
+    /// asked). An unpair that comes while a pairing runs waits for that pairing to finish and report its outcome (B6
+    /// re-review R3-I1): `Auth::pair` is not cancel safe once `device/new` has answered, and its new device token would
+    /// otherwise be written to the keyring after the delete.
     pub(super) fn unpair(&mut self, delete_cache: bool) {
-        if let Some(delete) = &mut self.unpairing {
-            *delete |= delete_cache;
+        match &mut self.unpairing {
+            Some(delete) => *delete |= delete_cache,
+            None => self.unpairing = Some(delete_cache),
+        }
+        self.start_unpair_job();
+    }
+
+    /// Starts the keyring delete of a pending unpair, unless it runs already or a pairing has not finished: its job
+    /// runs, or its account is still opening and its outcome not reported (`resume` tries again when that ends).
+    pub(super) fn start_unpair_job(&mut self) {
+        if self.unpairing.is_none()
+            || self.is_running(|job| matches!(job, Job::Unpair | Job::Pair))
+            || matches!(self.after_open, Some(AfterOpen::Paired(_)))
+        {
             return;
         }
-        self.unpairing = Some(delete_cache);
         let (auth, secrets, key) = (
             self.auth.clone(),
             self.secrets.clone(),
             self.token_key.clone(),
         );
+        let generation = auth.as_ref().map(|auth| auth.device_generation());
         self.spawn(Job::Unpair, async move {
             // Through `Auth` (which forgets the tokens too), or directly without one (an unusable CA file).
             let deleted = match auth {
                 Some(auth) => auth.unpair().await,
                 None => secrets.delete(&key).await.map_err(SyncError::from),
             };
-            Done::Unpair(deleted)
+            Done::Unpair {
+                deleted,
+                generation,
+            }
         });
     }
 
     /// The keyring delete ended: the unpair completes, or (refused) nothing changes and the user is told (B6 review
-    /// M6). A pairing that waited for it starts now.
-    pub(super) async fn unpair_answered(&mut self, deleted: Result<(), SyncError>) {
+    /// M6). If a device token was installed since the delete started, it deletes again first, so `Unpaired` means the
+    /// keyring holds no device token (the backstop of B6 re-review R3-I1; the queueing above keeps it from happening).
+    /// A pairing that waited for the unpair starts afterwards.
+    pub(super) async fn unpair_answered(
+        &mut self,
+        deleted: Result<(), SyncError>,
+        generation: Option<u64>,
+    ) {
+        if deleted.is_ok() && self.auth.as_ref().map(|auth| auth.device_generation()) != generation
+        {
+            tracing::warn!(
+                "unpair: a device token was installed while it was deleted; deleting again"
+            );
+            self.start_unpair_job();
+            return;
+        }
         let delete_cache = self.unpairing.take().unwrap_or(false);
         match deleted {
             Ok(()) => self.finish_unpair(delete_cache).await,
@@ -108,11 +140,13 @@ impl Engine {
         }
     }
 
-    /// The device token is gone: nothing of the account runs on (a pairing still running is overtaken and reported
-    /// failed), its data is deleted if asked, and `Unpaired` is reported.
+    /// The device token is gone: nothing of the account runs on, its data is deleted if asked, and `Unpaired` is
+    /// reported. No pairing runs here (an unpair waits for one, and one asked for meanwhile waits for the unpair); one
+    /// that somehow still did would be cancelled and reported failed.
     async fn finish_unpair(&mut self, delete_cache: bool) {
         self.stop_notifications();
         let opening = self.opening.take();
+        self.drop_held_downloads();
         // Everything but the LAN check and the deletions.
         self.cancel_jobs(|job| !matches!(job, Job::Lan | Job::Wipe))
             .await;
@@ -121,7 +155,6 @@ impl Engine {
         self.poll_again = None;
         self.clear_background();
         self.requested.clear();
-        self.fetch_again.clear();
         // The account to delete: the open one, else the one being opened, else the account file's (its catalogue
         // did not open).
         let mut wipe = None;

@@ -136,6 +136,17 @@ impl Engine {
         }
     }
 
+    /// Drops every held request with `PayloadFailed` (B6 re-review R3-m3); one whose own download runs is reported when
+    /// that download is cancelled. Called before the jobs are cancelled.
+    pub(super) fn drop_held_downloads(&mut self) {
+        let held: Vec<DocId> = self.fetch_again.drain().map(|(doc, _)| doc).collect();
+        for doc in held {
+            if !self.downloading(doc) {
+                self.emit(SyncEvent::PayloadFailed(doc));
+            }
+        }
+    }
+
     /// Starts every held request whose document no longer downloads, once no pairing runs.
     pub(super) fn resume_downloads(&mut self) {
         if self.fetch_again.is_empty() || self.is_running(|job| job == Job::Pair) {
