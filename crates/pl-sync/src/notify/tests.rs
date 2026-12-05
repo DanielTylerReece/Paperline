@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Notification tests (Task B5) against in-process websocket servers on 127.0.0.1, plus the HTTP
-//! tests' `openssl s_server` on 127.0.0.1 as an untrusted `wss://` server.
+//! tests' `openssl s_server` on 127.0.0.1 as an untrusted `wss://` server. Real sockets, so real time
+//! (no `tokio::time::pause`, phase B rule): tests that need the keepalive or the backoff reset shrink
+//! the task's [`Timing`] instead of waiting minutes.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,8 +26,8 @@ use uuid::Uuid;
 
 use super::schedule::FOCUS_MIN;
 use super::{
-    MAX_MESSAGE, Notifications, NotifyEvent, Parsed, PollSchedule, PollTimer, RECONNECT_CAP,
-    attempt_after, backoff, parse, run,
+    MAX_MESSAGE, Notifications, NotifyEvent, PING_IDLE, PONG_WAIT, Parsed, PollSchedule, PollTimer,
+    RECONNECT_CAP, STABLE, Timing, attempt_after, backoff, parse, run,
 };
 use crate::error::SyncError;
 use crate::http::{Http, HttpConfig};
@@ -43,6 +45,8 @@ struct Tokens {
     first: Mutex<VecDeque<SyncError>>,
     /// The error every `refresh` call returns, if any.
     refresh_fails: Option<fn() -> SyncError>,
+    /// Errors the first `refresh` calls return, one each, before any token.
+    refresh_first: Mutex<VecDeque<SyncError>>,
 }
 
 impl Tokens {
@@ -58,6 +62,7 @@ impl Tokens {
             refuse,
             first: Mutex::new(first.into()),
             refresh_fails,
+            refresh_first: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -90,6 +95,9 @@ impl TokenSource for Tokens {
     }
     fn refresh(&self) -> BoxFuture<'_, Result<Secret, SyncError>> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.refresh_first.lock().unwrap().pop_front() {
+            return Box::pin(async move { Err(error) });
+        }
         if let Some(error) = self.refresh_fails {
             return Box::pin(async move { Err(error()) });
         }
@@ -103,6 +111,11 @@ struct Conn {
     ws: WebSocketStream<TcpStream>,
 }
 
+/// A refusal: status and `Retry-After`.
+type Refusal = (StatusCode, Option<&'static str>);
+/// Every handshake a scripted server saw, in order: when, and its `Authorization` header.
+type Attempts = Arc<Mutex<Vec<(Instant, Option<String>)>>>;
+
 /// Accepts connections; rejects the first `reject` handshakes with 401.
 async fn server(reject: u32) -> (Url, mpsc::Receiver<Conn>) {
     server_with(reject, StatusCode::UNAUTHORIZED, None).await
@@ -114,6 +127,15 @@ async fn server_with(
     status: StatusCode,
     retry_after: Option<&'static str>,
 ) -> (Url, mpsc::Receiver<Conn>) {
+    let (url, conns, _) =
+        scripted_server(move |n| (n <= reject).then_some((status, retry_after))).await;
+    (url, conns)
+}
+
+/// Accepts or refuses handshake `n` (from 1) as `decide(n)` says, and records every handshake.
+async fn scripted_server(
+    decide: impl Fn(u32) -> Option<Refusal> + Send + 'static,
+) -> (Url, mpsc::Receiver<Conn>, Attempts) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
         "ws://{}/notifications/ws/json/1",
@@ -121,33 +143,39 @@ async fn server_with(
     ))
     .unwrap();
     let (tx, rx) = mpsc::channel(8);
+    let attempts: Attempts = Arc::new(Mutex::new(Vec::new()));
+    let log = attempts.clone();
     tokio::spawn(async move {
         let mut seen = 0u32;
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             seen += 1;
-            let reject_this = seen <= reject;
+            let refusal = decide(seen);
             let header = Arc::new(Mutex::new(None));
             let header_in = header.clone();
+            let log_in = log.clone();
             // tungstenite's handshake `Callback` trait fixes this signature, `ErrorResponse` included.
             #[allow(clippy::result_large_err)]
             let callback =
                 move |hs: &Request, reply: Response| -> Result<Response, ErrorResponse> {
-                    *header_in.lock().unwrap() = hs
+                    let auth = hs
                         .headers()
                         .get("authorization")
                         .map(|v| v.to_str().unwrap().to_owned());
-                    if reject_this {
-                        let mut refusal = ErrorResponse::new(None);
-                        *refusal.status_mut() = status;
-                        if let Some(wait) = retry_after {
-                            refusal
-                                .headers_mut()
-                                .insert("retry-after", HeaderValue::from_static(wait));
+                    log_in.lock().unwrap().push((Instant::now(), auth.clone()));
+                    *header_in.lock().unwrap() = auth;
+                    match refusal {
+                        Some((status, retry_after)) => {
+                            let mut refusal = ErrorResponse::new(None);
+                            *refusal.status_mut() = status;
+                            if let Some(wait) = retry_after {
+                                refusal
+                                    .headers_mut()
+                                    .insert("retry-after", HeaderValue::from_static(wait));
+                            }
+                            Err(refusal)
                         }
-                        Err(refusal)
-                    } else {
-                        Ok(reply)
+                        None => Ok(reply),
                     }
                 };
             if let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await {
@@ -158,7 +186,7 @@ async fn server_with(
             }
         }
     });
-    (url, rx)
+    (url, rx, attempts)
 }
 
 /// The next accepted connection; fails fast instead of hanging.
@@ -191,6 +219,25 @@ fn spawn(
     tokens: Arc<Tokens>,
 ) -> (Notifications, mpsc::Receiver<NotifyEvent>) {
     Notifications::spawn(&Handle::current(), http, url, tokens, OWN)
+}
+
+/// [`spawn`] with shrunken time limits.
+fn spawn_timed(
+    http: Arc<Http>,
+    url: Url,
+    tokens: Arc<Tokens>,
+    timing: Timing,
+) -> (Notifications, mpsc::Receiver<NotifyEvent>) {
+    Notifications::spawn_timed(&Handle::current(), http, url, tokens, OWN, timing)
+}
+
+/// A keepalive of a few hundred milliseconds: ping after `ping_idle_ms` of silence, dead `pong_wait_ms` later.
+fn keepalive(ping_idle_ms: u64, pong_wait_ms: u64) -> Timing {
+    Timing {
+        ping_idle: Duration::from_millis(ping_idle_ms),
+        pong_wait: Duration::from_millis(pong_wait_ms),
+        ..Timing::PRODUCT
+    }
 }
 
 fn sync_complete(source: &str) -> Message {
@@ -519,21 +566,83 @@ fn the_poll_timer_follows_the_schedule() {
 // --- Beyond the brief's list: deviations and hardening (report, "Deviations") ---
 
 #[tokio::test]
-async fn a_second_401_after_a_refresh_ends_the_task() {
-    let (url, _conns) = server(u32::MAX).await;
+async fn a_refused_refreshed_token_is_retried_at_the_cap_without_another_refresh() {
+    // Handshakes 1-4 and 6 on are refused with 401; handshake 5 is accepted.
+    let (url, mut conns, attempts) =
+        scripted_server(|n| (n != 5).then_some((StatusCode::UNAUTHORIZED, None))).await;
+    let cap = Duration::from_millis(300);
     let tokens = Tokens::new(false);
-    let http = http();
-    let (_n, mut events) = spawn(http.clone(), url, tokens.clone());
-    assert!(
-        ended(&mut events, Duration::from_secs(4)).await,
-        "the task ended instead of refreshing once a minute for ever"
+    let (_n, mut events) = spawn_timed(
+        http(),
+        url,
+        tokens.clone(),
+        Timing {
+            cap,
+            ..Timing::PRODUCT
+        },
     );
+    let fifth = accept_within(&mut conns, Duration::from_secs(5)).await;
     assert_eq!(
-        statuses(&http),
-        [401, 401],
-        "one upgrade with the old token, one with the refreshed one, then none"
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true }),
+        "the task stayed alive through the refusals"
     );
-    assert_eq!(tokens.refreshes.load(Ordering::SeqCst), 1);
+    drop(fifth);
+    for _ in 0..250 {
+        if attempts.lock().unwrap().len() >= 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let seen = attempts.lock().unwrap().clone();
+    let tokens_used: Vec<&str> = seen
+        .iter()
+        .take(8)
+        .map(|(_, auth)| auth.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        tokens_used,
+        [
+            "Bearer tok-1",
+            "Bearer tok-2",
+            "Bearer tok-2",
+            "Bearer tok-2",
+            "Bearer tok-2",
+            "Bearer tok-2",
+            "Bearer tok-3",
+            "Bearer tok-3",
+        ],
+        "one refresh after the first 401; none while the refreshed token is refused; one more after an upgrade succeeded"
+    );
+    assert_eq!(tokens.refreshes.load(Ordering::SeqCst), 2);
+    for pair in [(1, 2), (2, 3), (6, 7)] {
+        let gap = seen[pair.1].0 - seen[pair.0].0;
+        assert!(
+            gap >= cap,
+            "attempts {} and {} (both after a refused refreshed token) are a full cap apart: {gap:?}",
+            pair.0 + 1,
+            pair.1 + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_that_failed_is_tried_again_on_the_next_401() {
+    let (url, mut conns) = server(2).await;
+    let tokens = Tokens::new(false);
+    tokens
+        .refresh_first
+        .lock()
+        .unwrap()
+        .push_back(SyncError::Network);
+    let (_n, _events) = spawn(http(), url, tokens.clone());
+    let conn = accept_within(&mut conns, Duration::from_secs(5)).await;
+    assert_eq!(
+        conn.auth.as_deref(),
+        Some("Bearer tok-2"),
+        "the second 401 came with a token that was never refreshed, so it refreshes"
+    );
+    assert_eq!(tokens.refreshes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -629,16 +738,67 @@ async fn a_socket_that_closes_at_once_backs_off_like_a_failed_upgrade() {
 #[test]
 fn the_backoff_resets_only_after_a_stable_connection() {
     assert_eq!(
-        attempt_after(5, RECONNECT_CAP - Duration::from_millis(1)),
+        attempt_after(5, STABLE - Duration::from_millis(1), STABLE),
         5,
-        "a socket that closed within a minute keeps the backoff growing"
+        "a socket that closed within 15 s keeps the backoff growing"
     );
     assert_eq!(
-        attempt_after(5, RECONNECT_CAP),
+        attempt_after(5, STABLE, STABLE),
         0,
-        "one that stayed up a minute resets it"
+        "one that stayed up 15 s resets it"
     );
-    assert_eq!(attempt_after(0, Duration::ZERO), 0);
+    assert_eq!(attempt_after(0, Duration::ZERO, STABLE), 0);
+}
+
+#[test]
+fn the_product_keepalive_and_backoff_limits() {
+    assert_eq!(
+        PING_IDLE,
+        Duration::from_secs(45),
+        "under nginx's 60 s idle close"
+    );
+    assert_eq!(PONG_WAIT, Duration::from_secs(20));
+    assert_eq!(STABLE, Duration::from_secs(15));
+    assert_eq!(RECONNECT_CAP, Duration::from_secs(60));
+    assert_eq!(
+        Timing::PRODUCT,
+        Timing {
+            ping_idle: PING_IDLE,
+            pong_wait: PONG_WAIT,
+            stable: STABLE,
+            cap: RECONNECT_CAP,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_socket_that_stayed_up_resets_the_backoff() {
+    let (url, mut conns) = server(0).await;
+    let stable = Duration::from_millis(300);
+    let (_n, _events) = spawn_timed(
+        http(),
+        url,
+        Tokens::new(false),
+        Timing {
+            stable,
+            ..Timing::PRODUCT
+        },
+    );
+    // Two sockets closed at once grow the backoff to attempt 2 (2-4 s) ...
+    for _ in 0..2 {
+        drop(accept_within(&mut conns, Duration::from_secs(4)).await);
+    }
+    // ... and a socket that stays up past `stable` brings it back to attempt 0 (0.5-1 s).
+    let held = accept_within(&mut conns, Duration::from_secs(4)).await;
+    tokio::time::sleep(stable * 2).await;
+    drop(held);
+    let closed = Instant::now();
+    let _next = accept_within(&mut conns, Duration::from_secs(5)).await;
+    let gap = closed.elapsed();
+    assert!(
+        gap < Duration::from_millis(1900),
+        "reconnected at the reset backoff (at most 1 s), not attempt 2's (at least 2 s): {gap:?}"
+    );
 }
 
 #[tokio::test]
@@ -827,6 +987,7 @@ fn the_task_and_its_handle_can_move_between_threads() {
         OWN,
         tx,
         CancellationToken::new(),
+        Timing::PRODUCT,
     );
     send(&task);
 }
@@ -848,4 +1009,135 @@ fn the_poll_timer_never_overflows() {
     );
     timer.polled(t0 + Duration::from_secs(1));
     assert_eq!(timer.next_due(), None);
+}
+
+// --- Fix round 1 (review I2/I4 keepalive, m1 close handshake) ---
+
+#[tokio::test]
+async fn a_socket_that_stops_answering_is_found_dead_and_replaced() {
+    let (url, mut conns) = server(0).await;
+    let (_n, mut events) = spawn_timed(http(), url, Tokens::new(false), keepalive(300, 400));
+    // Accepted, then never read again: no pong, no FIN, no RST.
+    let mut silent = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true })
+    );
+    let connected = Instant::now();
+    assert_eq!(
+        next(&mut events, Duration::from_secs(3)).await,
+        Some(NotifyEvent::Disconnected),
+        "300 ms of silence, a ping, then 400 ms without a frame: dead"
+    );
+    assert!(
+        connected.elapsed() >= Duration::from_millis(600),
+        "not before the ping's deadline: {:?}",
+        connected.elapsed()
+    );
+    let _second = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: false }),
+        "reconnected through the normal backoff"
+    );
+    let sent = tokio::time::timeout(Duration::from_secs(2), silent.ws.next())
+        .await
+        .expect("the silent socket holds what the client sent");
+    assert!(
+        matches!(sent, Some(Ok(Message::Ping(_)))),
+        "the client pinged the silent socket: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_healthy_idle_socket_stays_open_across_ping_intervals() {
+    let (url, mut conns) = server(0).await;
+    let http = http();
+    let (_n, mut events) = spawn_timed(http.clone(), url, Tokens::new(false), keepalive(300, 400));
+    let mut conn = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true })
+    );
+    // The server keeps reading, so tungstenite answers every ping; it counts them.
+    let pings = Arc::new(AtomicU32::new(0));
+    let counted = pings.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(message)) = conn.ws.next().await {
+            if matches!(message, Message::Ping(_)) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    assert_eq!(
+        next(&mut events, Duration::from_millis(2500)).await,
+        None,
+        "no disconnect and no change in 2.5 s"
+    );
+    let pinged = pings.load(Ordering::SeqCst);
+    assert!(
+        (3..=10).contains(&pinged),
+        "one ping per 300 ms of silence, each answered, no ping storm: {pinged}"
+    );
+    assert_eq!(http.log().counts().ws_upgrade, 1, "one socket throughout");
+    assert!(conns.try_recv().is_err());
+    reader.abort();
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_pings_but_keeps_sending_stays_connected() {
+    let (url, mut conns) = server(0).await;
+    let http = http();
+    let (_n, mut events) = spawn_timed(http.clone(), url, Tokens::new(false), keepalive(200, 600));
+    let mut conn = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true })
+    );
+    // Never read (so no ping is answered); a message that is not a change every 250 ms.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        conn.ws
+            .send(Message::text(
+                r#"{"message":{"attributes":{"event":"DocAdded"}}}"#,
+            ))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        next(&mut events, Duration::from_millis(300)).await,
+        None,
+        "any frame proves the socket alive, not only a pong"
+    );
+    assert_eq!(http.log().counts().ws_upgrade, 1);
+    let sent = tokio::time::timeout(Duration::from_secs(2), conn.ws.next())
+        .await
+        .expect("the client's pings are queued at the server");
+    assert!(
+        matches!(sent, Some(Ok(Message::Ping(_)))),
+        "the client did ping, unanswered: {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_close_from_the_server_is_answered() {
+    let (url, mut conns) = server(0).await;
+    let (_n, mut events) = spawn(http(), url, Tokens::new(false));
+    let mut conn = accept(&mut conns).await;
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Connected { first: true })
+    );
+    conn.ws.close(None).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), conn.ws.next())
+        .await
+        .expect("the client answered or hung up within 2 s");
+    assert!(
+        matches!(reply, Some(Ok(Message::Close(_)))),
+        "a close handshake, not a bare TCP close: {reply:?}"
+    );
+    assert_eq!(
+        next(&mut events, Duration::from_secs(2)).await,
+        Some(NotifyEvent::Disconnected)
+    );
 }

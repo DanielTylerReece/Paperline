@@ -769,6 +769,24 @@ async fn a_401_on_the_upgrade_is_unauthorized() {
     assert_eq!(http.log().entries().first().map(|e| e.status), Some(401));
 }
 
+#[tokio::test]
+async fn the_websocket_caps_what_it_reads_and_what_it_holds_to_write() {
+    let (url, _) = ws_listener(None).await;
+    let stream = http().websocket(&url, &token("user.jwt")).await.unwrap();
+    let config = stream.get_config();
+    assert_eq!(config.max_message_size, Some(64 << 10));
+    assert_eq!(config.max_frame_size, Some(64 << 10));
+    assert_eq!(
+        config.write_buffer_size, 0,
+        "every frame is handed to the socket at once"
+    );
+    assert_eq!(
+        config.max_write_buffer_size,
+        4 << 10,
+        "a server that sends pings and never reads cannot grow the pong backlog (B5 review I1)"
+    );
+}
+
 /// Serves every connection one chunked reply (no `Content-Length`) made of `chunks`, then closes it.
 async fn chunked_server(chunks: Vec<Vec<u8>>) -> Url {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
