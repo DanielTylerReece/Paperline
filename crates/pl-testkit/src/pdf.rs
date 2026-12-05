@@ -111,9 +111,19 @@ fn add_page(
     page
 }
 
+/// Writer options of every generator: garbage collection with compaction (level 2). MuPDF's `new_page` gives each
+/// page its own empty `/Resources` object, which [`add_page`] replaces with the shared one; the collector drops those
+/// unreferenced objects and numbers the rest densely, so a page costs exactly a page object and a content stream.
+fn write_options() -> PdfWriteOptions {
+    let mut options = PdfWriteOptions::default();
+    options.set_garbage_level(2);
+    options
+}
+
 fn bytes(doc: &PdfDocument) -> Vec<u8> {
     let mut out = Vec::new();
-    doc.write_to(&mut out).expect("pdf: write");
+    doc.write_to_with_options(&mut out, write_options())
+        .expect("pdf: write");
     out
 }
 
@@ -196,7 +206,7 @@ pub fn encrypted_pdf(password: &str, seed: u64) -> Vec<u8> {
         let content = page_content(n, 72.0, 720.0, 612.0, 792.0, &mut rng);
         add_page(&mut doc, &resources, 612.0, 792.0, &content);
     }
-    let mut options = PdfWriteOptions::default();
+    let mut options = write_options();
     options
         .set_encryption(Encryption::Aes256)
         .set_user_password(password)

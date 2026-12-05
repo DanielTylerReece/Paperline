@@ -164,6 +164,34 @@ fn linked_pdf_has_one_internal_and_one_uri_link() {
     assert_eq!(internal.dest.unwrap().loc.page_number, 2);
     let uri = links.iter().find(|l| l.dest.is_none()).expect("a URI link");
     assert_eq!(uri.uri, pdf::LINK_URI);
+    // fz page space flips user space on this unrotated 612 x 792 pt page: y_fz = 792 - y_user, x unchanged. So the
+    // user-space boxes [72 560 300 590] and [72 600 300 630] land at y 202..232 and y 162..192.
+    assert_rect(
+        internal.bounds,
+        [72.0, 202.0, 300.0, 232.0],
+        "internal link",
+    );
+    assert_rect(uri.bounds, [72.0, 162.0, 300.0, 192.0], "URI link");
+}
+
+/// `r` equals `[x0, y0, x1, y1]` to within 0.01 pt.
+fn assert_rect(r: Rect, expected: [f32; 4], what: &str) {
+    let got = [r.x0, r.y0, r.x1, r.y1];
+    let close = got.iter().zip(expected).all(|(g, e)| (g - e).abs() < 0.01);
+    assert!(close, "{what}: {got:?}, expected {expected:?}");
+}
+
+#[test]
+fn each_extra_page_adds_only_its_page_object_and_content_stream() {
+    // Every page shares one /Resources object, so a page costs exactly two objects. A third one per page would be
+    // the empty /Resources dictionary that MuPDF's new_page creates and the generator then replaces.
+    let objects = |pages: u32| {
+        let doc =
+            mupdf::pdf::PdfDocument::from_copied_bytes(&pdf::text_pdf(pages, 612.0, 792.0, 1))
+                .expect("MuPDF opens the synthetic PDF");
+        doc.count_objects().expect("xref length")
+    };
+    assert_eq!(objects(5) - objects(1), 4 * 2, "objects per extra page");
 }
 
 #[test]

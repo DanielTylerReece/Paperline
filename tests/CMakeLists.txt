@@ -48,3 +48,17 @@ add_test(NAME qmllint_tests
   COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
           ${PAPERLINE_QML_TEST_FILES})
 set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)
+
+# Keep this block last: it covers every executable that paperline_link_ui registered above and in app/. Each one links
+# the bridge staticlib, which carries MuPDF's vendored C libraries (FreeType, zlib, libjpeg, jbig2dec); none of their
+# symbols may appear in the executable's dynamic symbol table, or the system libraries bind to MuPDF's copies at run
+# time (tests/check-exports.sh says what is checked).
+get_property(PAPERLINE_BRIDGE_EXECUTABLES GLOBAL PROPERTY PAPERLINE_BRIDGE_EXECUTABLES)
+if(NOT PAPERLINE_BRIDGE_EXECUTABLES OR NOT CMAKE_NM)
+  message(FATAL_ERROR "exports checks: no executable registered by paperline_link_ui, or CMAKE_NM is not set")
+endif()
+foreach(target IN LISTS PAPERLINE_BRIDGE_EXECUTABLES)
+  add_test(NAME exports_${target}
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/check-exports.sh ${CMAKE_NM} $<TARGET_FILE:${target}>
+            $<TARGET_FILE:pl_bridge-static>)
+endforeach()
