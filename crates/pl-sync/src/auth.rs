@@ -625,6 +625,16 @@ impl Auth {
         {
             tracing::warn!("the user token names a different device id (S11)");
         }
+        // For the official cloud's manual checklist (B8): its token lifetime, `level` values and region are
+        // unverified (R2 §2.5, §10 Q3). Numbers and capability names only: `AccountInfo`'s Debug redacts the
+        // account id, and every string is Debug-escaped.
+        tracing::debug!(
+            exp_minus_iat_s = ?claims.exp.zip(claims.iat).map(|(exp, iat)| exp.saturating_sub(iat)),
+            refresh_in_ms = claims.refresh_at_ms(0),
+            tectonic = ?claims.tectonic,
+            info = ?info,
+            "user token claims"
+        );
         Ok(Fetched {
             token,
             info,

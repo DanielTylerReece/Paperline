@@ -89,3 +89,39 @@ pub(crate) fn parse_root(body: &[u8]) -> Result<RootPointer, SyncError> {
         schema: raw.schema_version.unwrap_or(3),
     })
 }
+
+/// What a root reply says in `deletedImmutableAction` (R2 §7, §10 Q6: the official cloud can send it, its
+/// meaning is unknown, rmfakecloud never does). Read for the debug log only (the official cloud's manual
+/// checklist records it), never acted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImmutableAction {
+    /// The key is not there.
+    Absent,
+    /// `null`.
+    Null,
+    /// One word of 1 to 32 ASCII letters and digits, such as `None` or `Rollback`.
+    Word(String),
+    /// Anything else (any other string, a number, an object, a reply that is not a JSON object), so a server
+    /// cannot put arbitrary text into the log.
+    Other,
+}
+
+/// Reads `deletedImmutableAction` from a root reply ([`ImmutableAction`]). The body is at most the root
+/// reply limit, and serde_json's recursion limit bounds a nested value.
+pub(crate) fn deleted_immutable_action(body: &[u8]) -> ImmutableAction {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return ImmutableAction::Other;
+    };
+    match root.get("deletedImmutableAction") {
+        None => ImmutableAction::Absent,
+        Some(serde_json::Value::Null) => ImmutableAction::Null,
+        Some(serde_json::Value::String(word))
+            if (1..=32).contains(&word.len())
+                && word.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            ImmutableAction::Word(word.clone())
+        }
+        Some(_) => ImmutableAction::Other,
+    }
+}
