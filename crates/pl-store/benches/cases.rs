@@ -310,6 +310,28 @@ macro_rules! cases {
                 run: |st: &mut pl_store::settings::Settings| pl_store::settings::Settings::set_shortcut(st, "find", Some("Ctrl+Shift+F")),
             }
             // --- end a14 ---
+            // --- b6: claim and delete without opening ---
+            // B6 fix round 2: the claim `open` takes, without opening the catalogue, and the deletion under it. Each
+            // iteration gets its own account in a fresh temp directory; the claim and the directory are returned, so
+            // they are dropped outside the measurement.
+            catalogue_claim_take => pl_store::catalogue::CatalogueClaim::take {
+                setup: { let dir = tempfile::tempdir().unwrap(); let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench")); (dir, paths) },
+                run: |s: &(tempfile::TempDir, pl_store::paths::AccountPaths)| pl_store::catalogue::CatalogueClaim::take(&s.1),
+            }
+            catalogue_claim_wipe => pl_store::catalogue::CatalogueClaim::wipe {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = pl_store::paths::Paths::for_tests(dir.path()).account_dir(&pl_store::paths::AccountKey::derive("https://bench.invalid", "bench"));
+                    let store = pl_store::catalogue::StoreHandle::open(&paths).unwrap();
+                    let one = pl_store::catalogue::DocUpsert { id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"one"), files: Vec::new(), metadata: None, content: None, state: pl_store::catalogue::DocState::MetadataOnly, retry: None };
+                    store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: Some(pl_format::ids::Hash::of(b"root")), generation: 1, schema: 4, fetched_ms: 1 }, upserts: vec![one], removed: Vec::new() }).unwrap();
+                    drop(store);
+                    let claim = pl_store::catalogue::CatalogueClaim::take(&paths).unwrap();
+                    (dir, paths, claim)
+                },
+                run: |s: (tempfile::TempDir, pl_store::paths::AccountPaths, pl_store::catalogue::CatalogueClaim)| { let (dir, paths, claim) = s; let wiped = pl_store::catalogue::CatalogueClaim::wipe(claim, &paths); (dir, paths, wiped) },
+            }
+            // --- end b6 ---
             // --- b4: index check and install ---
             // The same 64 KiB schema-3 index as the a11 index cases. `check` consumes its bytes (built in setup);
             // `into_index` consumes the checked index and returns the parse; `install_index` borrows a cache and a
