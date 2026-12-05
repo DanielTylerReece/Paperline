@@ -19,6 +19,32 @@ pub(crate) struct DocJob {
     pub(crate) retry: Option<DocRetry>,
     /// The catalogue already has a row for it (its stored file rows are kept when its index fails).
     pub(crate) known: bool,
+    /// Bytes its index may take ([`index_weight`] of its root line), weighed against the mirror's budget.
+    pub(crate) index_weight: u32,
+}
+
+/// Weight of a document index whose root line declares few files: real indexes of up to about 1,600 files fit
+/// under it, and the 16 documents fetched at once then take 16 MiB of the mirror's 128 MiB budget, so the floor
+/// never slows a real library; it also keeps a server that writes too small a file count from failing every
+/// ordinary document.
+pub(crate) const MIN_INDEX_WEIGHT: u32 = 1 << 20;
+/// The longest document index the transport reads whole (B2's index limit, the index Global Constraints).
+pub(crate) const MAX_INDEX_WEIGHT: u32 = 64 << 20;
+/// The longest valid document-index line: `<64 hex>:<type, 8>:<name>:<subfiles, 10 digits>:<size, 20 digits>\n`.
+pub(crate) const MAX_INDEX_LINE: u64 =
+    64 + 1 + 8 + 1 + super::files::MAX_NAME_BYTES as u64 + 1 + 10 + 1 + 20 + 1;
+/// The version line and a schema 4 summary (`0:<id>:<count>:<total>`).
+pub(crate) const INDEX_HEAD: u64 = 2 + 2 + 36 + 1 + 10 + 1 + 20 + 1;
+
+/// The bytes a document index may take, from the file count its root line declares (`subfiles`): the header, then
+/// each line at most the longest valid one, at least [`MIN_INDEX_WEIGHT`], at most [`MAX_INDEX_WEIGHT`]. A root
+/// line's `size` is the document's total file size, not its index's, so the count is what bounds the index. Not
+/// authenticated (A5 note): it only weighs the download against the mirror's budget, and an index larger than its
+/// weight fails that document.
+pub(crate) fn index_weight(subfiles: u32) -> u32 {
+    let bytes = INDEX_HEAD.saturating_add(u64::from(subfiles).saturating_mul(MAX_INDEX_LINE));
+    let clamped = bytes.clamp(u64::from(MIN_INDEX_WEIGHT), u64::from(MAX_INDEX_WEIGHT));
+    u32::try_from(clamped).unwrap_or(MAX_INDEX_WEIGHT)
 }
 
 /// What a changed root means for the catalogue.
@@ -75,6 +101,7 @@ pub(crate) fn plan(index: &Index, snapshot: &CatalogueSnapshot, now_ms: i64) -> 
             refetch_json,
             retry,
             known,
+            index_weight: index_weight(line.subfiles),
         };
         match known.get(&id) {
             None => fetch.push(job(true, None, false)),
@@ -241,5 +268,46 @@ mod tests {
         }
         assert_eq!(plan.removed, vec![removed.id]);
         assert_eq!((plan.lines, plan.skipped), (10, 0));
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+    use pl_format::index::Schema;
+
+    #[test]
+    fn a_document_index_is_weighed_by_the_files_its_root_line_declares() {
+        assert_eq!(
+            index_weight(0),
+            MIN_INDEX_WEIGHT,
+            "a floor for few (or no) declared files"
+        );
+        assert_eq!(index_weight(1_000), MIN_INDEX_WEIGHT);
+        let many = 10_002u32;
+        assert_eq!(
+            u64::from(index_weight(many)),
+            INDEX_HEAD + u64::from(many) * MAX_INDEX_LINE,
+            "the header and summary, then each line at most the longest valid one"
+        );
+        assert_eq!(
+            index_weight(u32::MAX),
+            MAX_INDEX_WEIGHT,
+            "never above the transport's index limit"
+        );
+        let text = format!(
+            "3\n{}:80000000:11111111-2222-4333-8444-555555555555:10002:10\n",
+            Hash([7; 32]).to_hex()
+        );
+        let index = Index::parse(text.as_bytes()).unwrap();
+        assert_eq!(index.schema(), Schema::V3);
+        let empty = CatalogueSnapshot {
+            generation: 0,
+            root_hash: None,
+            docs: Vec::new(),
+            last_full_sync_ms: None,
+        };
+        let plan = plan(&index, &empty, 0);
+        assert_eq!(plan.fetch[0].index_weight, index_weight(many));
     }
 }

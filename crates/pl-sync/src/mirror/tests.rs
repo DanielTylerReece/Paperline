@@ -2,10 +2,11 @@
 //! Mirror tests (Task B4) over the in-memory FakeTransport and a real store in a temp dir.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,16 +14,101 @@ use pl_format::fixtures::{self, FixtureDoc, LibraryShape, PageSpec, PayloadKind}
 use pl_format::ids::{DocId, DocName, Hash, PageId};
 use pl_format::index::Schema;
 use pl_format::json::{Content, DocKind, FileType, Parent};
+use pl_secrets::store::BoxFuture;
 use pl_store::blobs::BlobCache;
 use pl_store::catalogue::{CatalogueSnapshot, DocRetry, DocRow, DocState, StoreHandle};
 use pl_store::paths::{AccountKey, Paths};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use super::files::{self, FileRole};
 use super::{Mirror, MirrorOutcome, PARSE_JOBS, next_retry, prefetch};
 use crate::error::SyncError;
 use crate::server::ServerKind;
-use crate::transport::{BlobKind, CpuHandoff, FakeFault, FakeTransport, RootPointer};
+use crate::transport::{
+    BlobKind, CpuHandoff, FakeFault, FakeTransport, ROOT_FILENAME, RootPointer, Transport,
+    VerifiedBlob,
+};
+
+/// A transport over the fake that holds chosen blob requests until a test releases them, and counts the document
+/// indexes being downloaded at once (each one held `index_delay`).
+struct Probe {
+    fake: Arc<FakeTransport>,
+    gates: std::sync::Mutex<HashMap<Hash, Arc<Semaphore>>>,
+    index_delay: Duration,
+    index_now: AtomicU32,
+    index_peak: AtomicU32,
+}
+
+impl Probe {
+    fn new(fake: Arc<FakeTransport>) -> Probe {
+        Probe::with_index_delay(fake, Duration::ZERO)
+    }
+
+    fn with_index_delay(fake: Arc<FakeTransport>, index_delay: Duration) -> Probe {
+        Probe {
+            fake,
+            gates: std::sync::Mutex::new(HashMap::new()),
+            index_delay,
+            index_now: AtomicU32::new(0),
+            index_peak: AtomicU32::new(0),
+        }
+    }
+
+    /// Requests for `hash` wait until the returned gate gets a permit.
+    fn hold(&self, hash: Hash) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        self.gates.lock().unwrap().insert(hash, gate.clone());
+        gate
+    }
+
+    async fn pass(&self, hash: &Hash) {
+        let gate = self.gates.lock().unwrap().get(hash).cloned();
+        if let Some(gate) = gate {
+            let _open = gate.acquire().await.unwrap();
+        }
+    }
+}
+
+impl Transport for Probe {
+    fn get_root(&self) -> BoxFuture<'_, Result<RootPointer, SyncError>> {
+        self.fake.get_root()
+    }
+
+    fn get_blob<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        kind: BlobKind,
+    ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
+        Box::pin(async move {
+            self.pass(hash).await;
+            let document_index = kind == BlobKind::Index && rm_filename != ROOT_FILENAME;
+            if document_index {
+                let now = self.index_now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.index_peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(self.index_delay).await;
+            }
+            let blob = self.fake.get_blob(hash, rm_filename, kind).await;
+            if document_index {
+                self.index_now.fetch_sub(1, Ordering::SeqCst);
+            }
+            blob
+        })
+    }
+
+    fn get_blob_to_cache<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        cache: &'a BlobCache,
+    ) -> BoxFuture<'a, Result<u64, SyncError>> {
+        Box::pin(async move {
+            self.pass(hash).await;
+            self.fake.get_blob_to_cache(hash, rm_filename, cache).await
+        })
+    }
+}
 
 struct Rig {
     _dir: tempfile::TempDir,
@@ -54,8 +140,12 @@ impl Rig {
     }
 
     fn mirror(&self) -> Mirror {
+        self.mirror_over(self.fake.clone())
+    }
+
+    fn mirror_over(&self, transport: Arc<dyn Transport>) -> Mirror {
         Mirror::new(
-            self.fake.clone(),
+            transport,
             self.store.clone(),
             self.blobs.clone(),
             self.quarantine.clone(),
@@ -751,7 +841,7 @@ async fn a_damaged_cached_copy_is_quarantined_and_replaced_by_a_good_download() 
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"damaged on disk").unwrap();
     rig.mirror()
-        .store_blob(&name, BlobKind::File, Bytes::from(good.clone()))
+        .store_file(&name, Bytes::from(good.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -1219,6 +1309,7 @@ fn synthetic_row(byte: u8, modified_ms: Option<i64>) -> DocRow {
 #[test]
 fn prefetch_takes_hostile_times_without_overflow_and_tolerates_a_fast_tablet_clock() {
     let now = 1_700_000_000_000;
+    let day = 86_400_000;
     let snapshot = CatalogueSnapshot {
         generation: 1,
         root_hash: None,
@@ -1228,6 +1319,8 @@ fn prefetch_takes_hostile_times_without_overflow_and_tolerates_a_fast_tablet_clo
             synthetic_row(3, Some(now + 60_000)),
             synthetic_row(4, None),
             synthetic_row(5, Some(now - 1)),
+            synthetic_row(6, Some(now + day)),
+            synthetic_row(7, Some(now + day + 1)),
         ],
         last_full_sync_ms: None,
     };
@@ -1235,11 +1328,12 @@ fn prefetch_takes_hostile_times_without_overflow_and_tolerates_a_fast_tablet_clo
     assert_eq!(
         plan,
         vec![
-            snapshot.docs[1].id,
+            snapshot.docs[5].id,
             snapshot.docs[2].id,
             snapshot.docs[4].id
         ],
-        "newest first; a document dated ahead of this clock still counts as recent"
+        "newest first; up to a day ahead of this clock (a tablet clock running fast) counts as recent, anything \
+         later (i64::MAX included) is an ordinary bogus date and never jumps the queue"
     );
 }
 
@@ -1312,4 +1406,397 @@ fn the_mirror_and_its_futures_can_move_between_threads() {
     sendable(&mirror.fetch_payload_background(doc));
     sendable(&mirror.refetch(doc));
     sendable(&mirror.verify_library());
+}
+
+// --- Fix round 1 (B4 review) ---
+
+/// The first `.pdf` document of `docs`.
+fn pdf_at(docs: &[FixtureDoc]) -> usize {
+    docs.iter()
+        .position(|d| d.files.iter().any(|(n, _)| n.ends_with(".pdf")))
+        .unwrap()
+}
+
+/// Runs `fetch_payload` of `doc` with its `held` file waiting while `meanwhile` (a poll) runs to the end, then
+/// releases it past the 100 ms progress throttle, so the payload tries a progress write and then its final write.
+async fn payload_around(
+    mirror: &Mirror,
+    probe: &Probe,
+    doc: DocId,
+    held: Hash,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> Result<(), SyncError> {
+    let gate = probe.hold(held);
+    let script = async {
+        meanwhile.await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        gate.add_permits(1);
+    };
+    let (fetched, ()) = tokio::join!(mirror.fetch_payload(doc, &[]), script);
+    fetched
+}
+
+#[tokio::test]
+async fn a_retry_a_poll_schedules_while_a_payload_downloads_survives_the_payload() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let probe = Arc::new(Probe::new(rig.fake.clone()));
+    let mirror = rig.mirror_over(probe.clone()).with_clock(clock);
+    mirror.poll().await.unwrap();
+    let at = pdf_at(&docs);
+    let (_, held) = file(&docs[at], ".pdf");
+    docs[at] = renamed(&docs[at], "Renamed on the tablet");
+    rig.fake.install(&docs, Schema::V3);
+    let (_, metadata) = file(&docs[at], ".metadata");
+    rig.fake.fault(metadata, FakeFault::Status(503));
+    let poll = async {
+        assert!(matches!(
+            mirror.poll().await,
+            Ok(MirrorOutcome::Updated {
+                docs_changed: 1,
+                ..
+            })
+        ));
+    };
+    payload_around(&mirror, &probe, docs[at].id, held, poll)
+        .await
+        .unwrap();
+    let row = rig.row(docs[at].id);
+    assert_eq!(
+        (row.state, row.retry.map(|r| r.delay_ms)),
+        (DocState::DownloadFailed, Some(60_000)),
+        "the badge and retry a poll set while the payload ran outlive the payload"
+    );
+}
+
+#[tokio::test]
+async fn a_newer_format_a_poll_finds_while_a_payload_downloads_survives_the_payload() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let probe = Arc::new(Probe::new(rig.fake.clone()));
+    let mirror = rig.mirror_over(probe.clone());
+    mirror.poll().await.unwrap();
+    let at = pdf_at(&docs);
+    let (_, held) = file(&docs[at], ".pdf");
+    docs[at] = edit_json(&docs[at], ".content", |m| {
+        m.insert("formatVersion".to_owned(), Value::from(3));
+    });
+    rig.fake.install(&docs, Schema::V3);
+    let poll = async {
+        mirror.poll().await.unwrap();
+    };
+    payload_around(&mirror, &probe, docs[at].id, held, poll)
+        .await
+        .unwrap();
+    assert_eq!(rig.state(docs[at].id), DocState::NewerFormat);
+}
+
+#[tokio::test]
+async fn a_payload_that_works_ends_the_incomplete_or_archived_badge_a_payload_404_left() {
+    for missing in [DocState::Incomplete, DocState::Archived] {
+        let rig = Rig::new();
+        let docs = library();
+        rig.fake.install(&docs, Schema::V3);
+        let mirror = rig.mirror().with_missing_state(missing);
+        mirror.poll().await.unwrap();
+        let pdf = docs[pdf_at(&docs)].clone();
+        let (_, payload) = file(&pdf, ".pdf");
+        rig.fake.fault(payload, FakeFault::Missing);
+        assert!(matches!(
+            mirror.fetch_payload(pdf.id, &[]).await,
+            Err(SyncError::Status(404))
+        ));
+        assert_eq!(rig.state(pdf.id), missing);
+        rig.fake.clear_fault(&payload);
+        mirror.fetch_payload(pdf.id, &[]).await.unwrap();
+        assert_eq!(
+            rig.state(pdf.id),
+            DocState::Ready,
+            "{missing:?}: its index and JSON are cached, so the badge was the payload's own"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payload_never_ends_an_incomplete_badge_its_json_or_index_set() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let pdfs: Vec<usize> = (0..docs.len())
+        .filter(|i| docs[*i].files.iter().any(|(n, _)| n.ends_with(".pdf")))
+        .collect();
+    let (by_content, by_index) = (pdfs[0], pdfs[1]);
+    // A `.content` the server lacks (the document's JSON is not all cached).
+    docs[by_content] = edit_json(&docs[by_content], ".content", |m| {
+        m.insert("lastOpenedPage".to_owned(), Value::from(1));
+    });
+    let (_, content) = file(&docs[by_content], ".content");
+    // A new index the server lacks: the stored rows (and their cached JSON) stay with the new index hash.
+    docs[by_index] = renamed(&docs[by_index], "Renamed on the tablet");
+    let (index, _) = fixtures::doc_index(&docs[by_index], Schema::V3);
+    rig.fake.install(&docs, Schema::V3);
+    rig.fake.fault(content, FakeFault::Missing);
+    rig.fake.fault(index, FakeFault::Missing);
+    mirror.poll().await.unwrap();
+    for at in [by_content, by_index] {
+        assert_eq!(rig.state(docs[at].id), DocState::Incomplete);
+        mirror.fetch_payload(docs[at].id, &[]).await.unwrap();
+        assert_eq!(
+            rig.state(docs[at].id),
+            DocState::Incomplete,
+            "only a poll or refetch that works ends a badge the JSON or the index set"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_index_budget_limits_the_document_indexes_downloaded_at_once() {
+    let docs = fixtures::library(
+        14,
+        &LibraryShape {
+            notebooks: 12,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        },
+        &placeholder,
+    );
+    let mut peaks = Vec::new();
+    for budget in [2 << 20, 128 << 20] {
+        let rig = Rig::new();
+        rig.fake.install(&docs, Schema::V3);
+        let probe = Arc::new(Probe::with_index_delay(
+            rig.fake.clone(),
+            Duration::from_millis(30),
+        ));
+        let mirror = rig.mirror_over(probe.clone()).with_index_budget(budget);
+        mirror.poll().await.unwrap();
+        assert_eq!(rig.store.snapshot().docs.len(), 12);
+        peaks.push(probe.index_peak.load(Ordering::SeqCst));
+    }
+    assert_eq!(
+        peaks[0], 2,
+        "two 1 MiB weights fill a 2 MiB budget, and the load reaches it"
+    );
+    assert!(
+        peaks[1] > 2,
+        "positive control: with the default budget the same load overlaps more ({})",
+        peaks[1]
+    );
+}
+
+/// A notebook of one page plus `extra` synthetic page files (a large document index).
+fn many_files(seed: u64, extra: u32) -> FixtureDoc {
+    let spec = PageSpec {
+        strokes: 1,
+        points_per_stroke: 2,
+        layers: 1,
+        text: false,
+        template: "Blank",
+    };
+    let mut doc = fixtures::notebook(seed, 1, &spec);
+    let prefix = files::prefix(&doc.id);
+    for i in 0..extra {
+        let page = uuid::Uuid::from_u128(u128::from(i) + 1);
+        doc.files.push((
+            format!("{prefix}/{}.rm", page.hyphenated()),
+            b"synthetic page".to_vec(),
+        ));
+    }
+    doc
+}
+
+/// Puts `docs` on the fake under a root whose lines declare `subfiles` files per document (the real count when
+/// `None`).
+fn install_declaring(fake: &FakeTransport, docs: &[FixtureDoc], subfiles: Option<u32>) {
+    let mut entries = Vec::new();
+    for doc in docs {
+        for (_, bytes) in &doc.files {
+            fake.insert_blob(bytes.clone());
+        }
+        let (hash, bytes) = fixtures::doc_index(doc, Schema::V3);
+        fake.insert_named(hash, bytes);
+        let files = subfiles.unwrap_or(u32::try_from(doc.files.len()).unwrap());
+        let size = doc.files.iter().map(|(_, b)| b.len() as u64).sum();
+        entries.push((doc.id, hash, files, size));
+    }
+    let (root, bytes) = fixtures::root_index(&entries, Schema::V3);
+    fake.insert_named(root, bytes);
+    fake.set_root(RootPointer {
+        hash: Some(root),
+        generation: 1,
+        schema: 3,
+    });
+}
+
+#[tokio::test]
+async fn a_document_index_larger_than_its_root_line_declares_fails_that_document_only() {
+    let big = many_files(31, 10_000);
+    let small = many_files(32, 2);
+    let (_, index) = fixtures::doc_index(&big, Schema::V3);
+    assert!(
+        index.len() > 1 << 20,
+        "over the 1 MiB floor: {} bytes",
+        index.len()
+    );
+    let lying = Rig::new();
+    install_declaring(&lying.fake, &[big.clone(), small.clone()], Some(1));
+    lying.mirror().with_clock(clock).poll().await.unwrap();
+    assert_eq!(
+        lying.state(big.id),
+        DocState::DownloadFailed,
+        "a root line declaring one file weighs the 1 MiB floor, and the index is larger"
+    );
+    assert!(matches!(
+        lying.state(small.id),
+        DocState::MetadataOnly | DocState::Ready
+    ));
+    let honest = Rig::new();
+    install_declaring(&honest.fake, &[big.clone(), small], None);
+    honest.mirror().poll().await.unwrap();
+    assert!(
+        matches!(
+            honest.state(big.id),
+            DocState::MetadataOnly | DocState::Ready
+        ),
+        "positive control: the same index under an honest root line is read"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installing_an_index_does_not_hold_a_parse_slot() {
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    );
+    let docs = fixtures::library(
+        15,
+        &LibraryShape {
+            notebooks: 6,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        },
+        &placeholder,
+    );
+    let rig = Rig::new();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig
+        .mirror()
+        .with_cpu(CpuHandoff::new(pool, 8))
+        .with_parse_probe(1, Duration::ZERO)
+        .with_install_hold(Duration::from_millis(50));
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.store.snapshot().docs.len(), 6);
+    assert!(
+        mirror.parses_during_install() > 0,
+        "with a single parse slot, another document's parse ran while an index was written and synced"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_payload_hands_its_document_back() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let probe = Arc::new(Probe::new(rig.fake.clone()));
+    let mirror = rig.mirror_over(probe.clone());
+    mirror.poll().await.unwrap();
+    let pdf = docs[pdf_at(&docs)].clone();
+    let _gate = probe.hold(file(&pdf, ".pdf").1);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            mirror.fetch_payload(pdf.id, &[])
+        )
+        .await
+        .is_err(),
+        "still waiting for its .pdf"
+    );
+    // The guard's write lands on the blocking pool after the drop: give it up to 2 s.
+    for _ in 0..100 {
+        if !matches!(rig.state(pdf.id), DocState::Downloading { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rig.state(pdf.id),
+        DocState::MetadataOnly,
+        "no Downloading left behind by a dropped fetch"
+    );
+}
+
+#[tokio::test]
+async fn an_account_error_or_a_429_stops_the_payload() {
+    let spec = PageSpec {
+        strokes: 1,
+        points_per_stroke: 2,
+        layers: 1,
+        text: false,
+        template: "Blank",
+    };
+    let doc = fixtures::notebook(41, 60, &spec);
+    let prefix = files::prefix(&doc.id);
+    let mut pages: Vec<&(String, Vec<u8>)> = doc
+        .files
+        .iter()
+        .filter(|(n, _)| matches!(files::role(&prefix, n), FileRole::Page(_)))
+        .collect();
+    pages.sort_by(|a, b| a.0.cmp(&b.0));
+    let first = Hash::of(&pages[0].1);
+    for (fault, state) in [
+        (FakeFault::Status(401), DocState::MetadataOnly),
+        (
+            FakeFault::TooManyRequests(Some(30)),
+            DocState::DownloadFailed,
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.fake.install(std::slice::from_ref(&doc), Schema::V3);
+        let mirror = rig.mirror();
+        mirror.poll().await.unwrap();
+        rig.fake.fault(first, fault);
+        rig.fake.clear_requests();
+        assert!(mirror.fetch_payload(doc.id, &[]).await.is_err());
+        let sent = rig.fake.requests().len();
+        assert!(
+            sent < pages.len(),
+            "{fault:?}: {sent} of {} page requests sent; the first answer should stop the rest",
+            pages.len()
+        );
+        assert_eq!(rig.state(doc.id), state, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_cached_blob_over_the_json_limit_is_never_hashed_or_quarantined() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    // A payload blob some document holds, over the 16 MiB a `.metadata` may be, named by a stored document's
+    // `.metadata` line.
+    let big = vec![b'x'; (16 << 20) + 1];
+    let big_hash = Hash::of(&big);
+    rig.blobs.put_verified(&big_hash, &big).unwrap();
+    docs[3] = with_file(&docs[3], ".metadata", big);
+    rig.fake.install(&docs, Schema::V3);
+    // The real transport refuses a whole-blob read over 16 MiB (TooLarge); the fake answers 500 for it.
+    rig.fake.fault(big_hash, FakeFault::Status(500));
+    mirror.poll().await.unwrap();
+    assert_eq!(
+        rig.quarantined(),
+        0,
+        "a payload is never quarantined as a .metadata that does not parse"
+    );
+    assert!(rig.blobs.contains(&big_hash), "and it stays in the cache");
+    assert_eq!(rig.state(docs[3].id), DocState::DownloadFailed);
 }

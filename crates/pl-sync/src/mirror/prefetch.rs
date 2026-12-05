@@ -14,13 +14,16 @@ use crate::server::ServerKind;
 /// 30 days.
 #[allow(dead_code)] // B6 (engine) reads the window with the plan
 pub(crate) const WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// How far ahead of this clock a `lastModified` may be and still count as recent (a tablet clock running fast).
+const AHEAD_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// How long a host name may take to resolve before the server counts as not on the LAN.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Documents to prefetch, newest first: documents (not folders or templates), neither deleted nor in the trash,
 /// in `MetadataOnly`, modified in the last 30 days. `lastModified` comes from the server, so the age saturates
-/// instead of overflowing, and a document dated ahead of this clock (a tablet clock running fast) counts as recent.
+/// instead of overflowing; a document dated up to a day ahead of this clock (a tablet clock running fast) counts as
+/// recent, and one dated later is an ordinary bogus date that never jumps the queue.
 #[allow(dead_code)] // B6 (engine) runs the plan after each poll
 pub(crate) fn plan(snapshot: &CatalogueSnapshot, now_ms: i64, lan_rmfakecloud: bool) -> Vec<DocId> {
     if !lan_rmfakecloud {
@@ -34,9 +37,10 @@ pub(crate) fn plan(snapshot: &CatalogueSnapshot, now_ms: i64, lan_rmfakecloud: b
                 && !row.deleted
                 && !matches!(row.parent, Parent::Trash)
                 && matches!(row.state, DocState::MetadataOnly)
-                && row
-                    .modified_ms
-                    .is_some_and(|modified| now_ms.saturating_sub(modified) <= WINDOW_MS)
+                && row.modified_ms.is_some_and(|modified| {
+                    modified <= now_ms.saturating_add(AHEAD_MS)
+                        && now_ms.saturating_sub(modified) <= WINDOW_MS
+                })
         })
         .collect();
     docs.sort_by_key(|row| std::cmp::Reverse(row.modified_ms));

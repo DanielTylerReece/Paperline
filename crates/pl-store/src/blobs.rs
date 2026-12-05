@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use pl_format::ids::{FormatError, Hash};
 use pl_format::index::Index;
 use sha2::{Digest, Sha256};
@@ -101,6 +102,37 @@ pub struct BlobWriter {
     hasher: Sha256,
     written: u64,
     limit: u64,
+}
+
+/// An index blob checked with `Index::parse_verified` (it parses, and its name is its SHA-256 or its hash of
+/// hashes): the bytes and their parse, so [`BlobCache::install_index`] stores it without parsing it again. Only
+/// [`CheckedIndex::check`] builds one, so the bytes installed are always the bytes that were checked. No `Debug`:
+/// the index carries file names.
+pub struct CheckedIndex {
+    name: Hash,
+    bytes: Bytes,
+    index: Index,
+}
+
+impl CheckedIndex {
+    /// Checks `bytes` as the index blob `name`, by the rule of [`BlobCache::put_index`]: over 64 MiB is `TooLarge`,
+    /// before any parsing; bytes that do not parse, or that `name` does not name, are `HashMismatch`.
+    pub fn check(name: &Hash, bytes: Bytes) -> Result<CheckedIndex, StoreError> {
+        if !u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_INDEX_BYTES) {
+            return Err(StoreError::Format(FormatError::TooLarge));
+        }
+        let index = Index::parse_verified(&bytes, name).map_err(|_| StoreError::HashMismatch)?;
+        Ok(CheckedIndex {
+            name: *name,
+            bytes,
+            index,
+        })
+    }
+
+    /// The parsed index; the bytes are dropped.
+    pub fn into_index(self) -> Index {
+        self.index
+    }
 }
 
 // B2 commits a writer on a blocking task (CR-B9: `BlobWriter: Send`); fail the build if a field
@@ -522,6 +554,13 @@ impl BlobCache {
         self.put_in(Kind::Index, name, bytes, MAX_INDEX_BYTES)
     }
 
+    /// Stores an index blob that [`CheckedIndex::check`] accepted, as [`BlobCache::put_index`] does but without
+    /// parsing it again: the caller parses under whatever bounds its parses, releases that bound, then pays for the
+    /// write and fsync here. The same `Corrupt` rule applies (another text already cached under this name).
+    pub fn install_index(&self, checked: &CheckedIndex) -> Result<(), StoreError> {
+        self.put_in(Kind::Index, &checked.name, &checked.bytes, MAX_INDEX_BYTES)
+    }
+
     /// Starts a streamed write of the file blob named `hash`.
     pub fn put_stream(&self, hash: &Hash) -> Result<BlobWriter, StoreError> {
         let (tmp, file) = temp_in(&self.root.join(TMP_DIR), &hash.to_hex())?;
@@ -715,12 +754,17 @@ impl BlobCache {
         if let Some(prefix) = cached.parent() {
             sync_dir(prefix)?;
         }
-        prune_quarantine(
+        // The move is done and durable: a bound that cannot be enforced this time is logged, not returned, so the
+        // caller never treats a finished quarantine as a failed one (the next quarantine prunes again).
+        if let Err(error) = prune_quarantine(
             quarantine_dir,
             &stem,
             MAX_QUARANTINE_BYTES,
             MAX_QUARANTINE_ENTRIES,
-        )
+        ) {
+            tracing::warn!(?error, "quarantine directory not pruned");
+        }
+        Ok(())
     }
 
     /// Every cached blob of both namespaces.
@@ -1076,6 +1120,44 @@ mod tests {
             Err(StoreError::HashMismatch)
         ));
         assert!(cache.get_index(&wrong).unwrap().is_none());
+        assert_eq!(tmp_entries(&cache), 0);
+    }
+
+    #[test]
+    fn a_checked_index_accepts_what_put_index_accepts_and_installs_without_parsing_again() {
+        let (_dir, cache) = cache();
+        let v3 = v3_text(&[(Hash::of(b"x"), "a.content", 1)]);
+        for name in [hoh(&v3), Hash::of(&v3)] {
+            let checked = CheckedIndex::check(&name, Bytes::from(v3.clone())).unwrap();
+            cache.install_index(&checked).unwrap();
+            assert_eq!(&cache.get_index(&name).unwrap().unwrap()[..], &v3[..]);
+            assert_eq!(checked.into_index().lines().len(), 1);
+        }
+        for (name, bytes) in [
+            (Hash::of(b"another name"), v3.clone()),
+            (
+                Hash::of(b"5\nwritten by a newer schema"),
+                b"5\nwritten by a newer schema".to_vec(),
+            ),
+        ] {
+            assert!(matches!(
+                CheckedIndex::check(&name, Bytes::from(bytes)),
+                Err(StoreError::HashMismatch)
+            ));
+        }
+        let big = vec![0u8; usize::try_from(MAX_INDEX_BYTES).unwrap() + 1];
+        assert!(matches!(
+            CheckedIndex::check(&Hash([1u8; 32]), Bytes::from(big)),
+            Err(StoreError::Format(FormatError::TooLarge))
+        ));
+        // Another text under the same name is Corrupt, as with put_index.
+        let other = v3_text(&[(Hash::of(b"x"), "a.content", 2)]);
+        assert_eq!(hoh(&other), hoh(&v3), "the same child hashes");
+        let checked = CheckedIndex::check(&hoh(&other), Bytes::from(other)).unwrap();
+        assert!(matches!(
+            cache.install_index(&checked),
+            Err(StoreError::Corrupt(_))
+        ));
         assert_eq!(tmp_entries(&cache), 0);
     }
 
@@ -1679,5 +1761,29 @@ mod tests {
             dir.path().join(format!("{newer}.blob")).exists(),
             "the entry just written is never removed, even over the byte bound"
         );
+    }
+
+    #[test]
+    fn a_prune_that_fails_after_the_move_leaves_the_quarantine_done() {
+        let (dir, cache) = cache();
+        let q = dir.path().join("q-prune");
+        fs::create_dir_all(&q).unwrap();
+        let tiny: Vec<String> = (0..1000u32)
+            .map(|i| Hash::of(&i.to_le_bytes()).to_hex())
+            .collect();
+        for (secs, stem) in (1_000_000u64..).zip(&tiny) {
+            quarantined(&q, stem, 1, secs);
+        }
+        // The oldest entry's report is a directory, so pruning it fails (remove_file on a directory).
+        let report = q.join(format!("{}.report.txt", tiny[0]));
+        fs::remove_file(&report).unwrap();
+        fs::create_dir(&report).unwrap();
+        let hash = Hash::of(b"moved");
+        cache.put_verified(&hash, b"moved").unwrap();
+        cache.quarantine(&hash, "r", &q).expect(
+            "the move is durable, so the quarantine succeeded; the prune failure is only logged",
+        );
+        assert!(!cache.contains(&hash), "the blob left the cache");
+        assert!(q.join(format!("{}.blob", hash.to_hex())).exists());
     }
 }
