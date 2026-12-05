@@ -9,10 +9,12 @@
 //!   (an index ≤ 64 MiB, a `.metadata` or `.content` ≤ 16 MiB).
 //! - Document indexes are downloaded and parsed against a budget of [`INDEX_BUDGET`] (128 MiB), each
 //!   weighed by what its root line declares (its file count times the longest valid line, at least
-//!   1 MiB, at most 64 MiB), and an index longer than its weight fails that document. The weight cannot
-//!   cap the transport's read (it takes no per-request limit, B2), so a server that lies about its
-//!   sizes can still have up to 16 × 64 MiB read for a moment before the mirror refuses them: a
-//!   documented residual. The root index (≤ 64 MiB) is read once per poll, before any document.
+//!   1 MiB, at most 64 MiB). The weight is also the cap of that request (`Transport::get_blob_capped`):
+//!   the transport stops reading a body once it passes the cap, so an index longer than its root line
+//!   allows fails that document after at most its weight (and one network read) was read, and the
+//!   index downloads in flight together hold at most the budget, whatever the server writes. A root
+//!   line whose file count disagrees with the index is logged (the document id and the two numbers).
+//!   The root index (≤ 64 MiB) is read once per poll, before any document.
 //! - At most [`PARSE_JOBS`] parses run at once. A parsed `Metadata` or `Content` never leaves its CPU
 //!   job, only the extracted rows do (A6 note: a parsed `Content` retains about 11× its size), and a
 //!   parsed index is dropped as soon as its valid lines are copied out as file rows.
@@ -602,17 +604,19 @@ impl Mirror {
         }
     }
 
-    /// One request, under one of the shared permits; the transport verifies the bytes (B2).
+    /// One request for at most `max_len` bytes (a longer body is `TooLarge`, and the transport stops reading it once
+    /// it passes the cap), under one of the shared permits; the transport verifies the bytes (B2).
     async fn download(
         &self,
         hash: &Hash,
         rm_filename: &str,
         kind: BlobKind,
+        max_len: u64,
     ) -> Result<Bytes, SyncError> {
         let _permit = self.permits.acquire().await.map_err(|_| closed())?;
         Ok(self
             .transport
-            .get_blob(hash, rm_filename, kind)
+            .get_blob_capped(hash, rm_filename, kind, max_len)
             .await?
             .bytes)
     }
@@ -758,7 +762,10 @@ impl Mirror {
             )
             .await;
         }
-        let bytes = self.download(hash, rm_filename, BlobKind::Index).await?;
+        let bytes = self
+            .download(hash, rm_filename, BlobKind::Index, max_len as u64)
+            .await?;
+        // The transport refuses a longer body already; checked again, since a transport could ignore the cap.
         if bytes.len() > max_len {
             return Err(SyncError::TooLarge);
         }
@@ -798,7 +805,10 @@ impl Mirror {
             };
             let blob = match cached {
                 Some(map) => Blob::Mapped(map),
-                None => match self.download(hash, rm_filename, BlobKind::File).await {
+                None => match self
+                    .download(hash, rm_filename, BlobKind::File, MAX_JSON_BYTES as u64)
+                    .await
+                {
                     Ok(bytes) => {
                         if let Err(error) = self.store_file(hash, bytes.clone()).await {
                             return self.failure_of(error).map(Err);
@@ -1016,6 +1026,17 @@ impl Mirror {
         {
             Ok(index) => index,
             Err(error) => {
+                // Ids and numbers only (the lines are not read, so neither is any name).
+                if matches!(error, SyncError::TooLarge)
+                    && let Some(declared) = job.declared_files
+                {
+                    tracing::warn!(
+                        doc = %job.id.0,
+                        declared,
+                        weight = job.index_weight,
+                        "document index longer than its root line's file count allows"
+                    );
+                }
                 let failure = self.failure_of(error)?;
                 return Ok(DocUpsert {
                     id: job.id,
@@ -1028,6 +1049,18 @@ impl Mirror {
                 });
             }
         };
+        let lines = index.lines().len();
+        if let Some(declared) = job.declared_files
+            && u32::try_from(lines).ok() != Some(declared)
+        {
+            // The weight trusts the declared count (a server writing 0 fails every index over 1 MiB): worth seeing.
+            tracing::warn!(
+                doc = %job.id.0,
+                declared,
+                lines,
+                "root line's file count disagrees with its document index"
+            );
+        }
         let prefix = files::prefix(&job.id);
         // Names are not authenticated for hash-of-hashes indexes (A5 note): lines of another shape are skipped
         // before any request or row. `cached` is not stored (pl-store reads the cache in `files_of`).
@@ -1356,6 +1389,7 @@ impl Mirror {
                 known: true,
                 // No root line at hand: any index up to the transport's limit (one document, under `applying`).
                 index_weight: diff::MAX_INDEX_WEIGHT,
+                declared_files: None,
             }
         };
         let Some(root) = self.stored_root().await? else {

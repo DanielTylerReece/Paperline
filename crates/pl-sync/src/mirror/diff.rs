@@ -19,8 +19,11 @@ pub(crate) struct DocJob {
     pub(crate) retry: Option<DocRetry>,
     /// The catalogue already has a row for it (its stored file rows are kept when its index fails).
     pub(crate) known: bool,
-    /// Bytes its index may take ([`index_weight`] of its root line), weighed against the mirror's budget.
+    /// Bytes its index may take ([`index_weight`] of its root line), weighed against the mirror's budget and
+    /// passed to the transport as that request's cap.
     pub(crate) index_weight: u32,
+    /// The file count its root line declares (`None` without a root line: `refetch`), checked against the index read.
+    pub(crate) declared_files: Option<u32>,
 }
 
 /// Weight of a document index whose root line declares few files: real indexes of up to about 1,600 files fit
@@ -102,6 +105,7 @@ pub(crate) fn plan(index: &Index, snapshot: &CatalogueSnapshot, now_ms: i64) -> 
             retry,
             known,
             index_weight: index_weight(line.subfiles),
+            declared_files: Some(line.subfiles),
         };
         match known.get(&id) {
             None => fetch.push(job(true, None, false)),
@@ -309,5 +313,6 @@ mod weight_tests {
         };
         let plan = plan(&index, &empty, 0);
         assert_eq!(plan.fetch[0].index_weight, index_weight(many));
+        assert_eq!(plan.fetch[0].declared_files, Some(many));
     }
 }

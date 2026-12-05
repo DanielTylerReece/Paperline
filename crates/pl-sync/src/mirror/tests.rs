@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -30,14 +30,19 @@ use crate::transport::{
     VerifiedBlob,
 };
 
-/// A transport over the fake that holds chosen blob requests until a test releases them, and counts the document
-/// indexes being downloaded at once (each one held `index_delay`).
+/// A transport over the fake that holds chosen blob requests until a test releases them, counts the document
+/// indexes being downloaded at once (each one held `index_delay`), and records the caps asked for document indexes
+/// and the largest one it handed over.
 struct Probe {
     fake: Arc<FakeTransport>,
     gates: std::sync::Mutex<HashMap<Hash, Arc<Semaphore>>>,
     index_delay: Duration,
     index_now: AtomicU32,
     index_peak: AtomicU32,
+    /// Per document index requested: the cap asked for (`None`: uncapped `get_blob`).
+    index_caps: std::sync::Mutex<Vec<(Hash, Option<u64>)>>,
+    /// The longest document index handed to the mirror.
+    index_largest: AtomicU64,
 }
 
 impl Probe {
@@ -52,6 +57,8 @@ impl Probe {
             index_delay,
             index_now: AtomicU32::new(0),
             index_peak: AtomicU32::new(0),
+            index_caps: std::sync::Mutex::new(Vec::new()),
+            index_largest: AtomicU64::new(0),
         }
     }
 
@@ -68,6 +75,50 @@ impl Probe {
             let _open = gate.acquire().await.unwrap();
         }
     }
+
+    async fn relay(
+        &self,
+        hash: &Hash,
+        rm_filename: &str,
+        kind: BlobKind,
+        cap: Option<u64>,
+    ) -> Result<VerifiedBlob, SyncError> {
+        self.pass(hash).await;
+        let document_index = kind == BlobKind::Index && rm_filename != ROOT_FILENAME;
+        if document_index {
+            self.index_caps.lock().unwrap().push((*hash, cap));
+            let now = self.index_now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.index_peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.index_delay).await;
+        }
+        let blob = match cap {
+            Some(cap) => {
+                self.fake
+                    .get_blob_capped(hash, rm_filename, kind, cap)
+                    .await
+            }
+            None => self.fake.get_blob(hash, rm_filename, kind).await,
+        };
+        if document_index {
+            self.index_now.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(blob) = &blob {
+                self.index_largest
+                    .fetch_max(blob.bytes.len() as u64, Ordering::SeqCst);
+            }
+        }
+        blob
+    }
+
+    /// The caps asked for `hash` (a document index).
+    fn caps_of(&self, hash: &Hash) -> Vec<Option<u64>> {
+        self.index_caps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asked, _)| asked == hash)
+            .map(|(_, cap)| *cap)
+            .collect()
+    }
 }
 
 impl Transport for Probe {
@@ -81,20 +132,17 @@ impl Transport for Probe {
         rm_filename: &'a str,
         kind: BlobKind,
     ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
-        Box::pin(async move {
-            self.pass(hash).await;
-            let document_index = kind == BlobKind::Index && rm_filename != ROOT_FILENAME;
-            if document_index {
-                let now = self.index_now.fetch_add(1, Ordering::SeqCst) + 1;
-                self.index_peak.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(self.index_delay).await;
-            }
-            let blob = self.fake.get_blob(hash, rm_filename, kind).await;
-            if document_index {
-                self.index_now.fetch_sub(1, Ordering::SeqCst);
-            }
-            blob
-        })
+        Box::pin(self.relay(hash, rm_filename, kind, None))
+    }
+
+    fn get_blob_capped<'a>(
+        &'a self,
+        hash: &'a Hash,
+        rm_filename: &'a str,
+        kind: BlobKind,
+        max_len: u64,
+    ) -> BoxFuture<'a, Result<VerifiedBlob, SyncError>> {
+        Box::pin(self.relay(hash, rm_filename, kind, Some(max_len)))
     }
 
     fn get_blob_to_cache<'a>(
@@ -1645,7 +1693,13 @@ async fn a_document_index_larger_than_its_root_line_declares_fails_that_document
     );
     let lying = Rig::new();
     install_declaring(&lying.fake, &[big.clone(), small.clone()], Some(1));
-    lying.mirror().with_clock(clock).poll().await.unwrap();
+    let probe = Arc::new(Probe::new(lying.fake.clone()));
+    lying
+        .mirror_over(probe.clone())
+        .with_clock(clock)
+        .poll()
+        .await
+        .unwrap();
     assert_eq!(
         lying.state(big.id),
         DocState::DownloadFailed,
@@ -1655,9 +1709,18 @@ async fn a_document_index_larger_than_its_root_line_declares_fails_that_document
         lying.state(small.id),
         DocState::MetadataOnly | DocState::Ready
     ));
+    // The transport was told the weight and refused the body itself: the mirror never held the larger index.
+    let big_index = fixtures::doc_index(&big, Schema::V3).0;
+    assert_eq!(probe.caps_of(&big_index), [Some(1 << 20)]);
+    assert!(
+        probe.index_largest.load(Ordering::SeqCst) <= 1 << 20,
+        "no document index over its weight reached the mirror: {}",
+        probe.index_largest.load(Ordering::SeqCst)
+    );
     let honest = Rig::new();
     install_declaring(&honest.fake, &[big.clone(), small], None);
-    honest.mirror().poll().await.unwrap();
+    let probe = Arc::new(Probe::new(honest.fake.clone()));
+    honest.mirror_over(probe.clone()).poll().await.unwrap();
     assert!(
         matches!(
             honest.state(big.id),
@@ -1665,6 +1728,115 @@ async fn a_document_index_larger_than_its_root_line_declares_fails_that_document
         ),
         "positive control: the same index under an honest root line is read"
     );
+    let weight = super::diff::index_weight(u32::try_from(big.files.len()).unwrap());
+    assert_eq!(probe.caps_of(&big_index), [Some(u64::from(weight))]);
+    assert_eq!(
+        probe.index_largest.load(Ordering::SeqCst),
+        index.len() as u64,
+        "positive control: the probe sees an index over 1 MiB when one is handed over"
+    );
+}
+
+/// The events of the test's own thread as `LEVEL field=value …` lines: a minimal subscriber, since pl-sync has no
+/// tracing-subscriber dependency. The mirror's tasks run on the test's thread (current-thread runtime).
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Logs {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Warnings that carry `doc = <id>` and mention a root line's file count.
+    fn file_count_warnings(&self, doc: DocId) -> Vec<String> {
+        let id = format!("doc={}", doc.0);
+        self.lines()
+            .into_iter()
+            .filter(|line| {
+                line.starts_with("WARN") && line.contains(&id) && line.contains("file count")
+            })
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        let mut line = event.metadata().level().to_string();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(line, " {}={value:?}", field.name());
+            },
+        );
+        self.0.lock().unwrap().push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn visible_name(doc: &FixtureDoc) -> String {
+    let (_, bytes) = doc
+        .files
+        .iter()
+        .find(|(name, _)| name.ends_with(".metadata"))
+        .unwrap();
+    let metadata: Value = serde_json::from_slice(bytes).unwrap();
+    metadata["visibleName"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_root_line_whose_file_count_disagrees_with_its_index_is_logged_and_changes_nothing() {
+    let big = many_files(31, 10_000);
+    let small = many_files(32, 2);
+    let docs = [big.clone(), small.clone()];
+    let logs = Logs::default();
+    let _capture = tracing::subscriber::set_default(logs.clone());
+    // Control: an honest root logs nothing about file counts.
+    let honest = Rig::new();
+    install_declaring(&honest.fake, &docs, None);
+    honest.mirror().poll().await.unwrap();
+    assert!(logs.file_count_warnings(big.id).is_empty());
+    assert!(logs.file_count_warnings(small.id).is_empty());
+    let lying = Rig::new();
+    install_declaring(&lying.fake, &docs, Some(1));
+    lying.mirror().with_clock(clock).poll().await.unwrap();
+    // Exactly as without the log: the larger index fails its document, the smaller one is read whole.
+    assert_eq!(lying.state(big.id), DocState::DownloadFailed);
+    assert_eq!(lying.state(small.id), honest.state(small.id));
+    assert_eq!(
+        lying.store.files_of(small.id).unwrap(),
+        honest.store.files_of(small.id).unwrap()
+    );
+    let refused = logs.file_count_warnings(big.id);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("declared=1"), "{refused:?}");
+    let disagreeing = logs.file_count_warnings(small.id);
+    assert_eq!(disagreeing.len(), 1, "{disagreeing:?}");
+    assert!(
+        disagreeing[0].contains("declared=1")
+            && disagreeing[0].contains(&format!("lines={}", small.files.len())),
+        "{disagreeing:?}"
+    );
+    // Ids and numbers only: no document name and no file name.
+    for line in refused.iter().chain(&disagreeing) {
+        for doc in &docs {
+            assert!(!line.contains(&visible_name(doc)), "{line}");
+            assert!(
+                !doc.files
+                    .iter()
+                    .any(|(name, _)| line.contains(name.as_str())),
+                "{line}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

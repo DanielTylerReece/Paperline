@@ -441,6 +441,31 @@ macro_rules! cases {
                     pl_bench::block_on(&input.0, pl_sync::mirror::Mirror::verify_library(&input.1))
                 },
             }
+            transport_get_blob_capped => pl_sync::transport::HttpTransport::get_blob_capped {
+                // The mirror's document-index download: a synthetic 4-page notebook's index under the 1 MiB cap a
+                // root line declaring few files gives it, parsed and checked against its name inline
+                // (`CpuHandoff::inline`).
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    let spec = pl_format::fixtures::PageSpec { strokes: 1, points_per_stroke: 2, layers: 1, text: false, template: "Blank" };
+                    let doc = pl_format::fixtures::notebook(1, 4, &spec);
+                    let (hash, blob) = pl_format::fixtures::doc_index(&doc, pl_format::index::Schema::V3);
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path(format!("/sync/v3/files/{}", hash.to_hex()))).respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(blob)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, pl_sync::transport::HttpTransport::new(http, configured, auth), hash, format!("{}.docSchema", doc.id.0))
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::transport::HttpTransport, pl_format::ids::Hash, String)| {
+                    pl_bench::block_on(&input.0, pl_sync::transport::HttpTransport::get_blob_capped(&input.2, &input.3, &input.4, pl_sync::transport::BlobKind::Index, 1 << 20))
+                },
+            }
             // --- end b4 ---
             // --- b5: notify ---
             // --- end b5 ---
