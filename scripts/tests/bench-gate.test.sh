@@ -445,9 +445,30 @@ lacks "no other package is mentioned" "pl-a"
 expect 0 "its first line says so" "" test "$(head -n 1 out)" == "$restricted_line"
 expect 0 "and only that package is built, at base and at head" "" cmp calls.log only-b.calls
 
-expect 2 "set in the CI bench-gate job: refused" "BENCH_GATE_ONLY_PACKAGE" \
+expect 0 "set in a local run (GITHUB_JOB unset): honoured" "$restricted_line" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+expect 0 "set with GITHUB_JOB empty: honoured as a local run" "$restricted_line" \
+  whole_gate GITHUB_JOB= BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+# guardrails, the one CI job the switch is honoured in, must be the guardrails job's id in the workflow.
+expect 0 "guardrails is a job id in .github/workflows/ci.yml" "" \
+  grep -qx '  guardrails:' "$(dirname "$gate_script")/../.github/workflows/ci.yml"
+
+# Every other CI job is refused: the bench-gate job, a renamed one, any other.
+expect 2 "set in the CI bench-gate job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI bench-gate job" \
   whole_gate GITHUB_JOB=bench-gate BENCH_GATE_ONLY_PACKAGE=pl-b
 lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a renamed bench-gate job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI bench job" \
+  whole_gate GITHUB_JOB=bench BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in another CI job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI lint job" \
+  whole_gate GITHUB_JOB=lint BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a job whose id only starts with guardrails: refused" \
+  "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI guardrails-old job" \
+  whole_gate GITHUB_JOB=guardrails-old BENCH_GATE_ONLY_PACKAGE=pl-b
 expect 1 "before anything is built" "" test -s calls.log
 expect 2 "set to an unknown package: refused" "BENCH_GATE_ONLY_PACKAGE=pl-nope is not a member of the workspace" \
   whole_gate BENCH_GATE_ONLY_PACKAGE=pl-nope
