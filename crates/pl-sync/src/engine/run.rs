@@ -47,7 +47,7 @@ use pl_format::ids::{DocId, PageId};
 use pl_secrets::secret::{SecretKey, SecretKind};
 use pl_secrets::store::SecretStore;
 use pl_store::blobs::BlobCache;
-use pl_store::catalogue::{CatalogueSnapshot, DocState, StoreHandle};
+use pl_store::catalogue::{CatalogueClaim, CatalogueSnapshot, DocState, StoreHandle};
 use pl_store::error::StoreError;
 use pl_store::paths::{AccountKey, AccountPaths, Paths};
 use tokio::sync::mpsc;
@@ -391,23 +391,24 @@ async fn open_local(paths: AccountPaths) -> Result<(StoreHandle, BlobCache), Sto
     }
 }
 
-/// Deletes an account's catalogue, blobs and thumbnails if nothing else holds its catalogue (`StoreHandle::wipe`
-/// refuses while another handle exists, so the catalogue is opened afresh to be sure no one does), then removes its
-/// wipe marker. With `marker`, only while that marker is still there, checked while the catalogue is held: an
-/// account that was opened again meanwhile removed it first, so a late attempt never deletes a library in use.
+/// Deletes an account's catalogue, blobs and thumbnails if nothing else holds its catalogue, then removes its wipe
+/// marker. The catalogue is claimed as `StoreHandle::open` claims it (refused while any handle exists) but never
+/// opened, so a catalogue `open` refuses (a newer Paperline's, ACC-09) is deleted too: the user asked (ACC-05; B6
+/// fix round 2). With `checked`, only while the marker is still there, checked while the claim is held: an account
+/// that was opened again meanwhile removed it first, so a late attempt never deletes a library in use.
 /// `Ok(false)`: still open elsewhere.
 async fn try_wipe(paths: AccountPaths, marker: PathBuf, checked: bool) -> Result<bool, SyncError> {
     blocking(move || {
         if checked && !marker.exists() {
             return Ok(true);
         }
-        match StoreHandle::open(&paths) {
-            Ok(store) if checked && !marker.exists() => {
-                drop(store);
+        match CatalogueClaim::take(&paths) {
+            Ok(claim) if checked && !marker.exists() => {
+                drop(claim);
                 Ok(true)
             }
-            Ok(store) => {
-                store.wipe(&paths)?;
+            Ok(claim) => {
+                claim.wipe(&paths)?;
                 account::remove(&marker)?;
                 Ok(true)
             }

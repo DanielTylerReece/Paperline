@@ -2198,3 +2198,37 @@ fn a_refused_token_stops_the_prefetch_queue_instead_of_failing_every_document() 
     assert_eq!(failed, 1, "the queue stopped after the first refusal");
     assert_eq!(rig.handle.status().notice, Some(SyncNotice::RePairNeeded));
 }
+
+#[test]
+fn unpair_with_delete_removes_a_newer_paperlines_catalogue_too() {
+    // B6 fix round 2 (controller 2026-12-05 ~09:55): the user's request wins whatever the catalogue's schema; it is
+    // deleted under open's claim without being opened.
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.shutdown();
+    wait_until(Duration::from_secs(5), "the catalogue closed", || {
+        StoreHandle::open(&paths).is_ok()
+    });
+    // `user_version` (bytes 60..64 of the SQLite header) as a newer Paperline leaves it.
+    let mut bytes = std::fs::read(&paths.catalogue).unwrap();
+    bytes[60..64].copy_from_slice(&99u32.to_be_bytes());
+    std::fs::write(&paths.catalogue, bytes).unwrap();
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the notice", || {
+        matches!(
+            handle.status().notice,
+            Some(SyncNotice::LocalDataNewer { .. })
+        )
+    });
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    wait_until(Duration::from_secs(5), "deleted", || {
+        deleted(&paths) && !paths.blobs.parent().unwrap().exists()
+    });
+    assert_eq!(wipe_markers(rig.dir.path()), 0, "no deletion left pending");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(handle.status().notice, None, "no CacheNotDeleted");
+}
