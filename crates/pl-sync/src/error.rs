@@ -73,7 +73,6 @@ impl SyncError {
     }
 
     /// How long the server asked to wait: a `TooManyRequests` that carried a `Retry-After`.
-    #[allow(dead_code)] // B5 and B6 wait at least this long; B2 only produces it
     pub(crate) fn retry_after(&self) -> Option<Duration> {
         match self {
             SyncError::TooManyRequests {

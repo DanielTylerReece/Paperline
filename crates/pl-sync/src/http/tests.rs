@@ -532,10 +532,10 @@ async fn a_refused_connection_is_network_and_is_logged_with_status_0() {
 }
 
 /// A CA and a leaf for 127.0.0.1 made with the openssl CLI at test time (never committed), served
-/// by `openssl s_server -www`.
-struct TlsServer {
+/// by `openssl s_server -www`. The notification tests (B5) also use it, as an untrusted `wss://` server.
+pub(crate) struct TlsServer {
     child: Child,
-    url: Url,
+    pub(crate) url: Url,
     ca_pem: Vec<u8>,
     leaf_pem: Vec<u8>,
     _dir: tempfile::TempDir,
@@ -561,7 +561,7 @@ fn openssl(dir: &Path, args: &[&str]) {
     );
 }
 
-fn tls_server() -> TlsServer {
+pub(crate) fn tls_server() -> TlsServer {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     openssl(

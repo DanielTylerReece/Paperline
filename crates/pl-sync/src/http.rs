@@ -27,7 +27,7 @@
 //! never zeroed (a documented residual, like zbus's copies in `pl-secrets`).
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tls;
 
 use std::collections::VecDeque;
@@ -563,7 +563,6 @@ impl Http {
     }
 
     /// Opens the notification websocket with the bearer on the handshake (R2 §6).
-    #[allow(dead_code)] // B5 (notifications) opens the socket; B2 only tests it
     pub(crate) async fn websocket(
         &self,
         url: &Url,
