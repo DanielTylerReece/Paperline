@@ -60,14 +60,94 @@ mod describe;
 use pl_format::ids::{Hash, PageId};
 use pl_format::json::Content;
 
-use crate::pool::jobs::{MAX_PAGE_PT, page_size, raster, snap_rotation, tile_scale};
-use crate::pool::{MAX_LEVEL, MIN_LEVEL};
+use crate::error::RenderError;
+use crate::pool::{LEVEL_SCALES, MAX_LEVEL, MIN_LEVEL, TILE_PX, level_scale};
 
 /// Points per page unit.
 const K: f32 = 1.0 / UNITS_PER_PT;
 
 /// The longest note-page side in page units: `MAX_PAGE_PT`, the bound Info holds PDF pages to.
 const MAX_NOTE_UNITS: f32 = MAX_PAGE_PT * UNITS_PER_PT;
+
+// --- Page-size rules shared with the render pool. The pool's tile job and Info use them, and so
+// does `PageGeometry`, so a page's raster here is the raster the pool renders.
+
+/// The largest page side Info reports, in points: the widest page whose raster at `MAX_LEVEL`
+/// still fits the tile address space (`u16` tile indices of `TILE_PX` pixels), in whole points,
+/// less one so the f32 products in the tile job cannot round past it. Derived from those
+/// constants, so it follows them (734,603 points at the time of writing, about 259 m; real pages
+/// are some 50 times smaller, PDF recommending at most 14,400 units a side). A hostile box or
+/// `/UserUnit` can state up to about 1.7e38 points, which would break any layout that sums or
+/// divides page sizes, and tiles past `u16` indices could not be asked for. Note pages are held
+/// to the same bound.
+pub(crate) const MAX_PAGE_PT: f32 = {
+    // The table runs MIN_LEVEL..=MAX_LEVEL, so its last entry is MAX_LEVEL's.
+    let [.., top] = LEVEL_SCALES;
+    let address_px = (u16::MAX as u32 + 1) * TILE_PX;
+    let whole_pt = (address_px as f32 / (top * UNITS_PER_PT)) as u32;
+    (whole_pt - 1) as f32
+};
+
+/// A page side as Info reports it: at least 1 point (MuPDF's own smallest box, before
+/// `/UserUnit`) and at most [`MAX_PAGE_PT`], so every size is finite and positive (NaN is 1).
+pub(crate) fn page_size(points: f32) -> f32 {
+    if points.is_nan() {
+        1.0
+    } else {
+        points.clamp(1.0, MAX_PAGE_PT)
+    }
+}
+
+/// `/Rotate` as `pdf_page_obj_transform_box` uses it: a negative angle becomes `360 - (-r % 360)`
+/// (its negation wraps for `i32::MIN`, as MuPDF's does on this platform), an angle of 360 or more
+/// is taken modulo 360, and the result is rounded to the nearest multiple of 90 (360 is 0).
+pub(crate) fn snap_rotation(r: i32) -> u16 {
+    let mut r = r;
+    if r < 0 {
+        r = 360 - (r.wrapping_neg() % 360);
+    }
+    if r >= 360 {
+        r %= 360;
+    }
+    match 90 * ((r + 45) / 90) {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+/// Raster pixels per point at zoom `level`: the scale the pool's tile job renders a page with,
+/// and the one [`PageGeometry::raster_px`] sizes a page raster with.
+pub(crate) fn tile_scale(level: i8) -> f32 {
+    level_scale(level) * UNITS_PER_PT
+}
+
+/// Raster pixels along a page edge of `extent` points at `scale` pixels per point. `as`
+/// saturates, so an absurd page cannot overflow (and every tile past `i32::MAX` is skipped).
+fn raster_edge_px(extent: f32, scale: f32) -> i32 {
+    (extent * scale).ceil() as i32
+}
+
+/// The page raster `(width, height)` in pixels at `scale` pixels per point for a page with these
+/// bounds (points), or why the page cannot be rasterised: bounds (or the translation that moves
+/// them to the origin) that are not finite, or an empty raster (MuPDF lays a page with
+/// `/UserUnit 0` out as 0 × 0). In the pool either is a job error, so the request is answered
+/// with a `PageError` instead of no event at all.
+pub(crate) fn raster(bounds: mupdf::Rect, scale: f32) -> Result<(i32, i32), RenderError> {
+    let (w, h) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+    let finite = [w, h, bounds.x0 * scale, bounds.y0 * scale]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite {
+        return Err(RenderError::MuPdf("the page bounds are not finite".into()));
+    }
+    let (w_px, h_px) = (raster_edge_px(w, scale), raster_edge_px(h, scale));
+    if w_px <= 0 || h_px <= 0 {
+        return Err(RenderError::MuPdf("the page has no area".into()));
+    }
+    Ok((w_px, h_px))
+}
 
 /// Width of a note page in page units (reMarkable 1 and 2; spec §8.6). A page whose scene states
 /// its paper size (Paper Pro: 1620 × 2160) is described again at that size by the caller.
@@ -322,8 +402,74 @@ pub fn describe_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pool::jobs::{MAX_PAGE_PT, page_info, raster, tile_scale};
-    use crate::pool::{MAX_LEVEL, MIN_LEVEL};
+    use crate::pool::page_info;
+
+    // --- Moved from `pool/jobs.rs` with the rules they test (fix round 1, M2).
+
+    #[test]
+    fn rotation_snaps_to_the_nearest_quarter_turn_like_mupdf() {
+        let cases = [
+            (0, 0),
+            (90, 90),
+            (-90, 270),
+            (-360, 0),
+            (450, 90),
+            (44, 0),
+            (46, 90),
+            (315, 0),
+            (359, 0),
+            (-1, 0),
+            (i32::MIN, 90), // MuPDF's -r wraps: 360 - (-2147483648 % 360) = 488 → 128 → 90
+            (i32::MAX, 90), // 2147483647 % 360 = 127
+        ];
+        for (raw, want) in cases {
+            assert_eq!(snap_rotation(raw), want, "/Rotate {raw}");
+        }
+    }
+
+    #[test]
+    fn a_page_raster_needs_finite_bounds_and_an_area() {
+        let s = UNITS_PER_PT;
+        assert_eq!(
+            raster(mupdf::Rect::new(0.0, 0.0, 612.0, 792.0), s).unwrap(),
+            (1921, 2486)
+        );
+        assert_eq!(
+            raster(mupdf::Rect::new(0.0, 0.0, 1e19, 400.0), s).unwrap(),
+            (i32::MAX, 1256),
+            "saturates"
+        );
+        let refused = [
+            (mupdf::Rect::new(0.0, 0.0, 0.0, 0.0), "the page has no area"),
+            (
+                mupdf::Rect::new(0.0, 10.0, 300.0, 10.0),
+                "the page has no area",
+            ),
+            (
+                mupdf::Rect::new(0.0, 0.0, f32::INFINITY, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                mupdf::Rect::new(f32::NEG_INFINITY, 0.0, 0.0, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                mupdf::Rect::new(0.0, f32::NAN, 300.0, 400.0),
+                "the page bounds are not finite",
+            ),
+            (
+                mupdf::Rect::new(f32::MAX, 0.0, f32::MAX, 400.0),
+                "the page bounds are not finite",
+            ),
+        ];
+        for (bounds, why) in refused {
+            let err = raster(bounds, s).unwrap_err();
+            assert!(
+                matches!(&err, RenderError::MuPdf(m) if m == why),
+                "{bounds:?}: {err}"
+            );
+        }
+    }
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3
