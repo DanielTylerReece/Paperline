@@ -460,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "builds three libraries, slow under miri")]
     fn the_same_seed_gives_the_same_bytes() {
         assert!(notebook(7, 3, &SPEC) == notebook(7, 3, &SPEC));
         assert!(notebook(7, 3, &SPEC) != notebook(8, 3, &SPEC));
@@ -557,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "378 strokes are slow under miri")]
     fn the_pen_matrix_covers_every_pen_colour_and_width() {
         let bytes = pen_matrix_page(1);
         check_rm(&bytes);

@@ -21,7 +21,7 @@ use bytes::Bytes;
 use pl_format::ids::Hash;
 use pl_secrets::secret::Secret;
 use pl_secrets::store::BoxFuture;
-use pl_store::blobs::BlobCache;
+use pl_store::blobs::{BlobCache, BlobWriter};
 use pl_store::error::StoreError;
 use url::Url;
 
@@ -135,13 +135,20 @@ where
     }
 }
 
+/// Installs a streamed payload (last hash bytes, fsync, rename): the job `stream_once` runs on tokio's blocking
+/// pool. Its own never-inlined function, so the `transport_get_blob_to_cache` bench can collect it on that thread
+/// (`worker:`); `BlobWriter::commit` is inlined into its caller in bench builds and has no symbol of its own.
+#[inline(never)]
+fn commit_blob(writer: BlobWriter) -> Result<(), StoreError> {
+    writer.commit()
+}
+
 fn blob_url(server: &ServerKind, hash: &Hash) -> Result<Url, SyncError> {
     server.sync_url(&format!("sync/v3/files/{}", hash.to_hex()))
 }
 
 impl HttpTransport {
-    /// The transport with any bearer source; B3's public `HttpTransport::new` passes its `Auth`.
-    #[allow(dead_code)] // B3 (auth) adds `HttpTransport::new`, which calls it; B2 only tests it
+    /// The transport with any bearer source; [`HttpTransport::new`] passes its `Auth`.
     pub(crate) fn with_tokens(
         http: Arc<Http>,
         server: ServerKind,
@@ -294,7 +301,7 @@ impl HttpTransport {
             return Err(SyncError::CrcMismatch);
         }
         // commit hashes the last bytes, fsyncs and renames: blocking I/O, so off the async workers.
-        let committed = tokio::task::spawn_blocking(move || writer.commit())
+        let committed = tokio::task::spawn_blocking(move || commit_blob(writer))
             .await
             .map_err(|_| {
                 SyncError::Store(StoreError::Corrupt("the blob commit task did not finish"))
@@ -304,6 +311,25 @@ impl HttpTransport {
             other => SyncError::Store(other),
         })?;
         Ok(total)
+    }
+}
+
+impl HttpTransport {
+    /// The transport for `server`, authorised by `auth` (every refresh goes through its one mutex). Whole-blob
+    /// verification runs on the calling task until [`HttpTransport::with_cpu`] hands it to a pool (the engine
+    /// passes the bridge's interactive pool, CA19).
+    pub fn new(http: Arc<Http>, server: ServerKind, auth: Arc<crate::auth::Auth>) -> HttpTransport {
+        HttpTransport::with_tokens(http, server, auth)
+    }
+}
+
+impl TokenSource for crate::auth::Auth {
+    fn bearer(&self) -> BoxFuture<'_, Result<Secret, SyncError>> {
+        Box::pin(self.user_token())
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<Secret, SyncError>> {
+        Box::pin(self.on_unauthorized())
     }
 }
 

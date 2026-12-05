@@ -1837,6 +1837,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(crate::rm::testutil::proptest_config(4))]
         /// Fix round 1: any encodable view parses back to an equal view, and the parsed view
         /// re-encodes to exactly the block's bytes.
         #[test]
@@ -1861,6 +1862,7 @@ mod tests {
     /// its input. A deterministic runner counts the outcomes, so the test also proves damage
     /// reaches the typed parsers (rejections) and that many damaged files still read.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under miri even at 16 cases (over 12 minutes)")]
     fn damaged_typed_files_never_panic_and_round_trip_whenever_they_parse() {
         use crate::rm::testutil::any_damage;
         use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};

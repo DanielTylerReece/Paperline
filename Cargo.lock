@@ -2642,6 +2642,7 @@ dependencies = [
  "proptest",
  "rayon",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

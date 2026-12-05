@@ -13,9 +13,9 @@ members = [
     "crates/pl_bridge",
     "xtask",
 ]
-# cargo-fuzz targets have their own lock file. cargo-fuzz and miri use the dated toolchain
-# nightly-2026-11-27 (components miri, rust-src; Task A10 may fall back to the nearest earlier
-# date that ships miri and records it, index CA11), never the product toolchain.
+# cargo-fuzz targets have their own lock file (seeded from this one, see fuzz/Cargo.toml).
+# cargo-fuzz and miri use the dated toolchain nightly-2026-11-26 (components miri, rust-src;
+# 2026-11-27 has no nightly release, index CA11), never the product toolchain.
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -97,6 +97,11 @@ libc = "=0.2.191"
 hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
+# CLOCK_BOOTTIME for pl-sync's token timing (B3 fix round 1): the version Cargo.lock already resolved through
+# zbus. `time` is the API; `use-libc-auxv` makes rustix find the vDSO through libc's getauxval instead of
+# prctl(PR_GET_AUXV), which under Valgrind returns the host's aux vector: clock_gettime then reads an
+# unmapped vDSO and every Callgrind run that reads the clock dies with SIGSEGV (seen in the gungraun benches).
+rustix = { version = "=1.1.6", default-features = false, features = ["time", "use-libc-auxv"] }
 # aws-lc-rs: the crypto provider reqwest's `rustls` feature already enables (one provider in the build).
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws-lc-rs"] }
 rustls-native-certs = "=0.8.5"

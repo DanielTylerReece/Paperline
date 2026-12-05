@@ -505,6 +505,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "720 permutations are slow under miri")]
     fn the_order_does_not_depend_on_the_input_order() {
         let set = [
             e(1, 10, 3, N, N),
