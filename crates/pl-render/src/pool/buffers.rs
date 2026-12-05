@@ -21,22 +21,32 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Allocations of returned [`PooledBuffer`](crate::pool::PooledBuffer)s, kept for reuse.
 pub(crate) struct BufferPool {
-    free: Mutex<Vec<Vec<u8>>>,
+    free: Mutex<FreeList>,
     max_free: usize,
 }
 
+/// The kept allocations and how many may be kept now.
+struct FreeList {
+    bufs: Vec<Vec<u8>>,
+    /// At most `max_free`; lowered by [`BufferPool::set_kept_limit`].
+    limit: usize,
+}
+
 impl BufferPool {
-    /// A pool that keeps at most `max_free` returned allocations.
+    /// A pool that keeps at most `max_free` returned allocations (the kept limit starts there).
     #[allow(dead_code)] // used by Task C2b, which removes this line
     pub(crate) fn new(max_free: usize) -> Arc<BufferPool> {
         Arc::new(BufferPool {
-            free: Mutex::new(Vec::new()),
+            free: Mutex::new(FreeList {
+                bufs: Vec::new(),
+                limit: max_free,
+            }),
             max_free,
         })
     }
 
     /// The free list, recovered if a panicking job poisoned the lock (spec §8.2 per-job isolation).
-    fn free(&self) -> MutexGuard<'_, Vec<Vec<u8>>> {
+    fn free(&self) -> MutexGuard<'_, FreeList> {
         self.free.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -50,12 +60,13 @@ impl BufferPool {
         }
         let reused = {
             let mut free = self.free();
-            free.iter()
+            free.bufs
+                .iter()
                 .enumerate()
                 .filter(|(_, v)| v.capacity() >= len)
                 .min_by_key(|(_, v)| v.capacity())
                 .map(|(i, _)| i)
-                .map(|i| free.swap_remove(i))
+                .map(|i| free.bufs.swap_remove(i))
         };
         match reused {
             Some(mut data) => {
@@ -68,21 +79,23 @@ impl BufferPool {
         }
     }
 
-    /// Returns an allocation. While fewer than `max_free` are kept it is added; otherwise it
+    /// Returns an allocation. While fewer than the kept limit are kept it is added; otherwise it
     /// replaces the smallest kept allocation if it is larger (so a list full of small edge-tile
-    /// buffers cannot turn every full tile buffer away), and the smaller of the two is freed. A
-    /// `Vec` without capacity holds no allocation, so it never takes a slot.
+    /// buffers cannot turn every full tile buffer away), and the smaller of the two is freed. With
+    /// the limit at 0 every return is freed. A `Vec` without capacity holds no allocation, so it
+    /// never takes a slot.
     pub(crate) fn give(&self, data: Vec<u8>) {
         if data.capacity() == 0 {
             return;
         }
         let freed = {
             let mut free = self.free();
-            if free.len() < self.max_free {
-                free.push(data);
+            let FreeList { bufs, limit } = &mut *free;
+            if bufs.len() < *limit {
+                bufs.push(data);
                 return;
             }
-            match free.iter_mut().min_by_key(|v| v.capacity()) {
+            match bufs.iter_mut().min_by_key(|v| v.capacity()) {
                 Some(smallest) if smallest.capacity() < data.capacity() => {
                     std::mem::replace(smallest, data)
                 }
@@ -93,20 +106,35 @@ impl BufferPool {
         drop(freed);
     }
 
-    /// Frees every kept allocation and returns how many there were: for when every window is
-    /// hidden or the system reports memory pressure (spec §13.1). Buffers in use are untouched and
-    /// still return to the (now empty) list when dropped; later takes allocate as needed.
+    /// Sets how many returned allocations the pool keeps (at most the `max_free` given to
+    /// [`BufferPool::new`]) and frees the kept ones above it at once; returns how many it freed.
+    /// Lowering the limit keeps the largest allocations, the rule `give` follows when the list is
+    /// full (a larger buffer can serve any smaller request). The limit holds for every later
+    /// `give`, so 0 frees every kept buffer now and every buffer returned until it is raised:
+    /// for when every window is hidden or the system reports memory pressure (spec §13.1).
+    /// Raising it (back to `max_free` when a window shows) restores normal reuse.
     #[allow(dead_code)] // used by Task C2b, which removes this line
-    pub(crate) fn release_kept(&self) -> usize {
-        let kept = std::mem::take(&mut *self.free());
-        // The guard was a temporary of the line above, so the allocations are freed unlocked.
-        kept.len()
+    pub(crate) fn set_kept_limit(&self, limit: usize) -> usize {
+        let freed = {
+            let mut free = self.free();
+            let limit = limit.min(self.max_free);
+            free.limit = limit;
+            if free.bufs.len() > limit {
+                free.bufs
+                    .sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+                free.bufs.split_off(limit)
+            } else {
+                Vec::new()
+            }
+        };
+        // `freed` is dropped after the lock is released.
+        freed.len()
     }
 
     /// Allocations waiting for reuse. Test-only: nothing outside the tests needs the count.
     #[cfg(test)]
     pub(crate) fn free_count(&self) -> usize {
-        self.free().len()
+        self.free().bufs.len()
     }
 }
 
@@ -116,22 +144,70 @@ mod tests {
     use crate::pool::PooledBuffer;
 
     #[test]
-    fn releasing_the_kept_buffers_frees_them_and_the_pool_keeps_working() {
+    fn a_zero_kept_limit_frees_the_kept_buffers_and_every_later_return() {
         let pool = BufferPool::new(4);
         let live = PooledBuffer::new(pool.take(64), 4, 4, &pool);
         kept(&pool, 1024);
         kept(&pool, 2048);
         assert_eq!(pool.free_count(), 2);
-        assert_eq!(pool.release_kept(), 2);
-        assert_eq!(pool.free_count(), 0, "nothing is kept after a release");
-        assert_eq!(pool.release_kept(), 0);
-        assert_eq!(pool.take(512).len(), 512, "takes still work");
+        assert_eq!(
+            pool.set_kept_limit(0),
+            2,
+            "both kept buffers are freed at once"
+        );
+        assert_eq!(pool.free_count(), 0);
+        kept(&pool, 4096);
+        assert_eq!(
+            pool.free_count(),
+            0,
+            "a buffer given back under limit 0 is dropped, not kept"
+        );
         drop(live);
         assert_eq!(
             pool.free_count(),
-            1,
-            "a buffer in use during the release still returns"
+            0,
+            "so is one that was in use when the limit changed"
         );
+        assert_eq!(pool.take(512).len(), 512, "takes still work");
+        assert_eq!(pool.set_kept_limit(0), 0);
+    }
+
+    #[test]
+    fn raising_the_kept_limit_restores_reuse_up_to_the_constructor_cap() {
+        let pool = BufferPool::new(2);
+        pool.set_kept_limit(0);
+        kept(&pool, 64);
+        assert_eq!(pool.free_count(), 0);
+        assert_eq!(pool.set_kept_limit(2), 0, "raising the limit frees nothing");
+        let back = kept(&pool, 64);
+        assert_eq!(pool.free_count(), 1, "given buffers are kept again");
+        let reused = pool.take(10);
+        assert_eq!(reused.as_ptr(), back);
+        pool.set_kept_limit(usize::MAX);
+        for _ in 0..4 {
+            kept(&pool, 128);
+        }
+        assert_eq!(pool.free_count(), 2, "never more than the cap given to new");
+    }
+
+    #[test]
+    fn lowering_the_kept_limit_keeps_the_largest_buffers() {
+        let pool = BufferPool::new(4);
+        kept(&pool, 64);
+        let largest = kept(&pool, 4096);
+        kept(&pool, 16);
+        let large = kept(&pool, 1024);
+        assert_eq!(
+            pool.set_kept_limit(2),
+            2,
+            "the 16- and 64-byte buffers are freed"
+        );
+        assert_eq!(pool.free_count(), 2);
+        let first = pool.take(1000);
+        assert_eq!(first.as_ptr(), large, "best fit among the two kept");
+        let second = pool.take(1000);
+        assert_eq!(second.as_ptr(), largest);
+        assert_eq!(pool.free_count(), 0);
     }
 
     #[test]
@@ -199,28 +275,28 @@ mod tests {
 
     #[test]
     fn a_full_pool_swaps_its_smallest_buffer_for_a_larger_one_and_drops_a_smaller_one() {
-        let pool = BufferPool::new(2);
-        kept(&pool, 16);
-        let small = kept(&pool, 32);
+        let pool = BufferPool::new(3);
+        let first = kept(&pool, 64);
+        kept(&pool, 16); // the smallest, neither first nor last
+        let last = kept(&pool, 32);
         let large = kept(&pool, 1024);
-        assert_eq!(pool.free_count(), 2, "still capped at max_free");
-        let got = pool.take(1000);
-        assert_eq!(
-            got.as_ptr(),
-            large,
-            "the 1,024-byte buffer replaced the 16-byte one"
-        );
-        pool.give(got);
+        assert_eq!(pool.free_count(), 3, "still capped at max_free");
         kept(&pool, 8);
         assert_eq!(
             pool.free_count(),
-            2,
+            3,
             "a buffer smaller than every kept one is dropped"
         );
-        let fits_small = pool.take(20);
-        assert_eq!(fits_small.as_ptr(), small);
+        let fits_last = pool.take(20);
+        assert_eq!(fits_last.as_ptr(), last, "the 32-byte buffer is still kept");
+        let fits_first = pool.take(50);
+        assert_eq!(fits_first.as_ptr(), first, "so is the 64-byte one");
         let fits_large = pool.take(1000);
-        assert_eq!(fits_large.as_ptr(), large);
+        assert_eq!(
+            fits_large.as_ptr(),
+            large,
+            "the 1,024-byte buffer replaced the 16-byte one"
+        );
         assert_eq!(pool.free_count(), 0);
     }
 
