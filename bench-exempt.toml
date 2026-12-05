@@ -29,6 +29,7 @@
 # invocation = 1
 # reason = "why the unnameable type exposes no unbenchmarked methods"
 
+# --- pl_bridge ---
 [[exempt_macro]]
 file = "crates/pl_bridge/src/app_info.rs"
 macro = "cxx_qt::bridge"
@@ -40,3 +41,140 @@ file = "crates/pl_bridge/src/canvas_mesh.rs"
 macro = "cxx_qt::bridge"
 invocation = 1
 reason = "declares the opaque CanvasMesh type and three private thin wrappers: canvas_test_mesh wraps pl_render::mesh::test_mesh, which pl-render already benchmarks, and vertices/indices return slices of the wrapped mesh. A Rust benchmark would measure nothing new; the C++ side is measured by the QBENCHMARK slots in tests/cpp/tst_pagecanvas_bench.cpp"
+
+# --- pl-bench ---
+[[exempt]]
+path = "pl_bench::rt"
+reason = "builds the tokio runtime that async benchmark cases use in their setup; it is harness code and has no product caller"
+
+[[exempt]]
+path = "pl_bench::block_on"
+reason = "drives a future inside a benchmark case; it runs inside every async case and is measured there"
+
+# --- pl-format ---
+
+# --- pl-store ---
+[[exempt]]
+path = "pl_store::paths::Paths::from_env"
+reason = "reads the process environment and creates the user's real XDG directories, which a benchmark must not do; its logic is the crate-private Paths::from_vars (tested with injected variables) plus four fsutil::private_dir calls"
+
+# --- pl-secrets ---
+[[exempt]]
+path = "pl_secrets::store::open_default"
+reason = "connects to the user's real session bus and keyring, which no benchmark may touch (keyring isolation, Task A13); its work is a few D-Bus round trips that the private-bus tests in service.rs exercise"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 1
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Service); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 2
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Collection); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 3
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Item); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 4
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Prompt); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+# --- pl-sync ---
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::new"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::with_latency"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::install"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_named"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::set_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_roots"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::peak_in_flight"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_capped"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync transport and mirror tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_to_cache"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+# --- pl-render ---
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::as_slice"
+reason = "returns a slice of the buffer's private pixel field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
+
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::width"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
+
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::height"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer exists only as a worker's tile result (its constructor is crate-private)"
+
+# --- pl-device ---
+
+# --- pl-testkit ---
+# (none: pl-testkit is test support and skipped by crate, index CA13)

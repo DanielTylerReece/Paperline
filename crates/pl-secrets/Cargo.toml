@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "pl-secrets"
+description = "Paperline secrets: Secret Service client, zeroising types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+autobenches = false
+
+[lib]
+bench = false
+
+[dependencies]
+# zbus 6.5 with default-features = false has neither #[proxy] nor #[interface] (index CA15).
+zbus = { workspace = true, features = ["proxy"] }
+futures-util.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# The tests run a fake Secret Service on a private dbus-daemon (Task A13).
+tokio = { workspace = true, features = ["process"] }
+zbus = { workspace = true, features = ["service"] }
+pl-bench.workspace = true
+divan.workspace = true
+gungraun.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
+harness = false
+
+[lints]
+workspace = true

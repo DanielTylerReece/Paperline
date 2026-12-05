@@ -12,5 +12,9 @@ publish.workspace = true
 [lib]
 bench = false
 
+[dependencies]
+# Async benchmark cases run on pl_bench::rt() (index CA2).
+tokio.workspace = true
+
 [lints]
 workspace = true

@@ -1,7 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [workspace]
 resolver = "3"
-members = ["crates/pl-render", "crates/pl-bench", "xtask", "crates/pl_bridge"]
+members = [
+    "crates/pl-bench",
+    "crates/pl-format",
+    "crates/pl-store",
+    "crates/pl-secrets",
+    "crates/pl-sync",
+    "crates/pl-render",
+    "crates/pl-device",
+    "crates/pl-testkit",
+    "crates/pl_bridge",
+    "xtask",
+]
+# cargo-fuzz targets have their own lock file (seeded from this one, see fuzz/Cargo.toml).
+# cargo-fuzz and miri use the dated toolchain nightly-2026-11-26 (components miri, rust-src;
+# 2026-11-27 has no nightly release, index CA11), never the product toolchain.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,7 +28,14 @@ publish = false
 
 [workspace.dependencies]
 pl-bench = { path = "crates/pl-bench" }
+pl-format = { path = "crates/pl-format" }
+pl-store = { path = "crates/pl-store" }
+pl-secrets = { path = "crates/pl-secrets" }
+pl-sync = { path = "crates/pl-sync" }
 pl-render = { path = "crates/pl-render" }
+pl-device = { path = "crates/pl-device" }
+pl-testkit = { path = "crates/pl-testkit" }
+# M0 pins
 cxx = "=1.0.205"
 cxx-qt = "=0.10.0"
 cxx-qt-lib = "=0.10.0"
@@ -27,6 +49,64 @@ serde_json = "1.0.154"
 syn = { version = "3.0.10", features = ["full"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
+# M1 pins (index table, crates.io state 2026-11-29). Never floated.
+uuid = { version = "=1.29.3", features = ["v4", "v5"] }
+sha2 = "=0.11.3"
+crc32c = "=0.6.9"
+hex = "=0.4.3"
+base64 = "=0.23.1"
+bytes = "=1.12.2"
+thiserror = "=2.0.21"
+memmap2 = "=0.9.12"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "fs", "macros", "io-util"] }
+tokio-util = "=0.7.20"
+# reqwest 0.13 has no `rustls-tls-native-roots`: `rustls` is rustls with the aws-lc-rs provider and the
+# platform verifier (system roots), pre-flight review A1.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
+tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-native-roots"] }
+futures-util = "=0.3.34"
+url = "=2.5.9"
+zbus = { version = "=6.5.0", default-features = false, features = ["tokio"] }
+zeroize = "=1.9.2"
+russh = "=0.65.4"
+russh-sftp = "=4.0.0"
+if-addrs = "=0.15.0"
+rayon = "=1.12.0"
+quick_cache = "=0.7.0"
+lyon_tessellation = "=1.0.23"
+rstar = "=0.14.0"
+arc-swap = "=1.9.5"
+crossbeam-channel = "=0.5.17"
+tracing = "=0.1.44"
+tracy-client = { version = "=0.19.1", default-features = false }
+tracy-client-sys = { version = "=0.31.0", default-features = false }
+tracing-tracy = { version = "=0.12.0", default-features = false }
+time = "=0.3.55"
+toml_edit = "=0.25.21"
+proptest = "=1.12.0"
+fail = "=0.5.1"
+wiremock = "=0.6.5"
+png = "=0.18.1"
+# Contract amendments CA11 and CA19. tracing-subscriber/-appender are exact index pins; the
+# other lines are pinned with `=` to the versions Cargo.lock recorded on first resolution.
+tracing-subscriber = "=0.3.23"
+tracing-appender = "=0.2.5"
+libc = "=0.2.191"
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+http-body-util = "=0.1.5"
+# CLOCK_BOOTTIME for pl-sync's token timing (B3 fix round 1): the version Cargo.lock already resolved through
+# zbus. `time` is the API; `use-libc-auxv` makes rustix find the vDSO through libc's getauxval instead of
+# prctl(PR_GET_AUXV), which under Valgrind returns the host's aux vector: clock_gettime then reads an
+# unmapped vDSO and every Callgrind run that reads the clock dies with SIGSEGV (seen in the gungraun benches).
+rustix = { version = "=1.1.6", default-features = false, features = ["time", "use-libc-auxv"] }
+# aws-lc-rs: the crypto provider reqwest's `rustls` feature already enables (one provider in the build).
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws-lc-rs"] }
+rustls-native-certs = "=0.8.5"
+# The one git dependency (deny.toml allow-git). system-fonts must stay off for good (index, MuPDF rule).
+mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620fa03816fccf02ab4b7db7a1b", default-features = false, features = ["base14-fonts"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

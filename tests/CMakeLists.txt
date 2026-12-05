@@ -48,3 +48,4 @@ add_test(NAME qmllint_tests
   COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
           ${PAPERLINE_QML_TEST_FILES})
 set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)
+# The exports_<target> tests of every executable are added at the end of the root CMakeLists.txt.
