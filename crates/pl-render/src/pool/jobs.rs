@@ -210,8 +210,9 @@ fn copy_out(pix: &Pixmap, shared: &Shared) -> Result<PooledBuffer, RenderError> 
 /// stays cheap on documents of thousands of pages. Each box is what MuPDF lays the page out
 /// with (`pdf_page_obj_transform_box` at the pinned MuPDF), so it matches the tiles: the crop box
 /// clipped to the media box, MuPDF's fallbacks for missing or degenerate boxes, `/UserUnit`, and
-/// `/Rotate` snapped to the nearest multiple of 90 as MuPDF does. Every size is finite and
-/// between 1 point and [`MAX_PAGE_PT`]; a `/UserUnit` that is 0 or not a number counts as 1 (MuPDF
+/// `/Rotate` snapped to the nearest multiple of 90 as MuPDF does; the sides are MuPDF's own page
+/// bounds, bit for bit, unrotated. Every size is finite and between 1 point and
+/// [`crate::geom::MAX_PAGE_PT`]; a `/UserUnit` that is 0 or not a number counts as 1 (MuPDF
 /// cannot render such a page: its tile requests are answered with a `PageError`).
 pub(crate) fn page_info(doc: &Document) -> Result<PdfInfo, RenderError> {
     // The same document (a reference, not a reopen), seen as a PDF: the build opens only PDFs.
@@ -260,9 +261,27 @@ fn page_box(page: &PdfObject) -> Result<PdfPageBox, RenderError> {
         Some(r) => snap_rotation(r.as_int()?),
         None => 0,
     };
+    // The sides as MuPDF lays the page out: the box through MuPDF's own page transform
+    // (`pdf_page_obj_transform`, then `fz_transform_rect`, the code `page.bounds()` runs), so they
+    // are the bits the tile job rasterises, on every platform. Scaling the box's side by the unit
+    // here instead rounds differently whenever `/UserUnit` is not 1, and a page's raster could be
+    // a pixel off the pool's. Where MuPDF has no usable layout (no page transform, a result that
+    // is not finite, or no area as with `/UserUnit 0`), the side times the unit, never an error.
+    let shown = page
+        .page_ctm()
+        .ok()
+        .map(|ctm| used.transform(&ctm))
+        .map(|b| (b.x1 - b.x0, b.y1 - b.y0))
+        .filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    let (w, h) = match shown {
+        // Info's sides are unrotated: a quarter turn swaps the laid-out ones back.
+        Some((w, h)) if rotate % 180 == 90 => (h, w),
+        Some(sides) => sides,
+        None => ((used.x1 - used.x0) * unit, (used.y1 - used.y0) * unit),
+    };
     Ok(PdfPageBox {
-        crop_w_pt: page_size((used.x1 - used.x0) * unit),
-        crop_h_pt: page_size((used.y1 - used.y0) * unit),
+        crop_w_pt: page_size(w),
+        crop_h_pt: page_size(h),
         rotate,
     })
 }

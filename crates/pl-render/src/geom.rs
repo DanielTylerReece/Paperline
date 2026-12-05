@@ -355,13 +355,21 @@ impl PageGeometry {
     }
 
     /// The pixel size of this page's tile raster at zoom `level`, clamped to
-    /// `MIN_LEVEL..=MAX_LEVEL` as `RenderPool::request_tiles` clamps it: exactly the raster the
-    /// render pool lays the page's tiles out on, from the same f32 formula and the page's size in
-    /// points (`width_pt`, `height_pt`), so the last column and row of tiles agree with the pool
-    /// to the pixel. A size rebuilt from page units (`width / UNITS_PER_PT`) would not: it is a
-    /// pixel off at some levels for some sizes. `None` for pages the pool renders no tiles for
-    /// (note pages, EPUB pages waiting for their PDF). A PDF page described before Info arrived
-    /// is note-sized, and so is its raster, until the caller describes it again.
+    /// `MIN_LEVEL..=MAX_LEVEL` as `RenderPool::request_tiles` clamps it: the raster the render
+    /// pool lays the page's tiles out on, from the pool's own f32 formula and the page's size in
+    /// points (`width_pt`, `height_pt`, which Info takes from MuPDF's own page bounds), so the
+    /// last column and row of tiles agree with the pool to the pixel. A size rebuilt from page
+    /// units (`width / UNITS_PER_PT`) would not: it is a pixel off at some levels for some sizes.
+    ///
+    /// `None` for pages the pool renders no tiles for (note pages, EPUB pages waiting for their
+    /// PDF). Where Info's page is not the page MuPDF lays out, this is Info's raster, not the
+    /// pool's:
+    /// - a side MuPDF lays out outside Info's 1 pt ..= `MAX_PAGE_PT` clamp (about 259 m): under a
+    ///   point (a box of at least 1 pt scaled by a `/UserUnit` below 1) or absurdly large;
+    /// - `/UserUnit 0`: Info describes the page at `/UserUnit` 1 and the pool answers its tile
+    ///   requests with a `PageError`;
+    /// - a PDF page described before Info arrived (provisional, note-sized) until the caller
+    ///   describes it again: do not request its tiles before then.
     pub fn raster_px(&self, level: i8) -> Option<(u32, u32)> {
         if !matches!(self.kind, PageKind::PdfBacked { .. }) {
             return None;
@@ -883,24 +891,28 @@ mod tests {
 
     /// `(MediaBox, CropBox, Rotate, UserUnit)` as PDF source ("" = absent): awkward pages as a
     /// file states them, including `/UserUnit` (which Info applies) and boxes off the origin.
-    const PAGES: [(&str, &str, &str, &str); 12] = [
-        ("[0 0 595.276 841.89]", "", "", ""),
-        ("[0 0 595.276 841.89]", "", "90", ""),
-        ("[0 0 612 792]", "[10.5 20.25 500.75 700.125]", "270", ""),
-        ("[0 0 612 792]", "", "180", "0.75"),
-        ("[0 0 300.3 400.7]", "", "90", "2.5"),
-        ("[13.37 -42.42 713.71 958.58]", "", "-90", ""),
-        ("[0 0 86.4 172.8]", "", "", ""),
-        ("[0 0 253.44 337.32]", "", "90", ""),
-        ("[3.3 7.7 503.3 707.7]", "", "90", "1.1"),
-        ("[0 0 226807.86 400.5]", "", "270", ""),
-        ("[0 0 0.5 0.5]", "", "", ""),
-        ("[0 0 734603 400]", "", "90", ""),
+    const PAGES: [[&str; 4]; 13] = [
+        ["[0 0 595.276 841.89]", "", "", ""],
+        ["[0 0 595.276 841.89]", "", "90", ""],
+        ["[0 0 612 792]", "[10.5 20.25 500.75 700.125]", "270", ""],
+        ["[0 0 612 792]", "", "180", "0.75"],
+        ["[0 0 300.3 400.7]", "", "90", "2.5"],
+        ["[13.37 -42.42 713.71 958.58]", "", "-90", ""],
+        ["[0 0 86.4 172.8]", "", "", ""],
+        ["[0 0 253.44 337.32]", "", "90", ""],
+        ["[3.3 7.7 503.3 707.7]", "", "90", "1.1"],
+        ["[0 0 226807.86 400.5]", "", "270", ""],
+        ["[0 0 0.5 0.5]", "", "", ""],
+        ["[0 0 734603 400]", "", "90", ""],
+        // Off the origin with /UserUnit 1.3333: (345.54 - 43.41) × 1.3333 rounds differently from
+        // 345.54 × 1.3333 - 43.41 × 1.3333, MuPDF's own arithmetic (C7 review I1).
+        ["[43.41 0 345.54 792]", "", "", "1.3333"],
     ];
 
-    fn awkward_pdf() -> Vec<u8> {
+    /// A PDF with one page per `[MediaBox, CropBox, Rotate, UserUnit]` (PDF source, "" = absent).
+    fn pdf_of<S: AsRef<str>>(pages: &[[S; 4]]) -> Vec<u8> {
         let mut doc = mupdf::pdf::PdfDocument::new();
-        for (media, crop, rotate, unit) in PAGES {
+        for [media, crop, rotate, unit] in pages {
             let page = doc.new_page((612.0, 792.0)).unwrap();
             let mut dict = page.object();
             dict.dict_delete("MediaBox").unwrap();
@@ -911,9 +923,11 @@ mod tests {
                 ("Rotate", rotate),
                 ("UserUnit", unit),
             ];
-            for (key, src) in keys.into_iter().filter(|(_, src)| !src.is_empty()) {
-                dict.dict_put(key, doc.new_object_from_str(src).unwrap())
-                    .unwrap();
+            for (key, src) in keys {
+                if !src.as_ref().is_empty() {
+                    dict.dict_put(key, doc.new_object_from_str(src.as_ref()).unwrap())
+                        .unwrap();
+                }
             }
         }
         let mut out = Vec::new();
@@ -921,28 +935,85 @@ mod tests {
         out
     }
 
-    #[test]
-    fn info_described_pages_rasterise_like_the_pages_mupdf_lays_out() {
-        assert_eq!(
-            PAGES[11].0,
-            format!("[0 0 {} 400]", MAX_PAGE_PT as u32),
-            "the last page sits at the upper size bound"
-        );
-        let doc = mupdf::Document::from_copied_bytes(&awkward_pdf(), "application/pdf").unwrap();
+    /// Describes every page of `pdf` from Info and checks it against what the pool's tile job
+    /// rasterises, MuPDF's own bounds of the loaded page: the size in points bit for bit, and the
+    /// raster at every level. `label(i)` names page `i` in a failure.
+    fn assert_info_pages_match_mupdf(pdf: &[u8], label: impl Fn(usize) -> String) {
+        let doc = mupdf::Document::from_copied_bytes(pdf, "application/pdf").unwrap();
         let info = page_info(&doc).unwrap();
-        assert_eq!(info.pages.len(), PAGES.len());
         for (i, b) in info.pages.iter().enumerate() {
             let g = PageGeometry::pdf_backed(i as u32, b);
-            // What tiles_job rasterises: MuPDF's own bounds of the loaded page.
             let bounds = doc.load_page(i as i32).unwrap().bounds().unwrap();
+            let shown = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+            // Inside Info's bounds, the sides are MuPDF's to the bit.
+            let clamped = (page_size(shown.0), page_size(shown.1));
+            assert_eq!(
+                (g.width_pt, g.height_pt),
+                clamped,
+                "page {i} {}: Info {b:?}, MuPDF bounds {bounds:?}",
+                label(i)
+            );
             for level in levels() {
                 assert_eq!(
                     g.raster_px(level),
                     pool_raster(bounds, level),
-                    "page {i} {:?} level {level}: Info {b:?}, MuPDF bounds {bounds:?}",
-                    PAGES[i]
+                    "page {i} {} level {level}: Info {b:?}, MuPDF bounds {bounds:?}",
+                    label(i)
                 );
             }
         }
+        assert!(!info.pages.is_empty());
+    }
+
+    #[test]
+    fn info_described_pages_rasterise_like_the_pages_mupdf_lays_out() {
+        assert_eq!(
+            PAGES[11][0],
+            format!("[0 0 {} 400]", MAX_PAGE_PT as u32),
+            "page 11 sits at the upper size bound"
+        );
+        assert_info_pages_match_mupdf(&pdf_of(&PAGES), |i| format!("{:?}", PAGES[i]));
+    }
+
+    /// 400 pages drawn from a fixed xorshift seed: media boxes off the origin with three-decimal
+    /// corners, half of them with a crop box partly outside, every `/Rotate` MuPDF snaps (and
+    /// some it snaps from 46 and 135 degrees), and `/UserUnit` absent or one of seven values.
+    fn random_pages() -> Vec<[String; 4]> {
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        let units = ["", "0.5", "0.75", "1.1", "1.3333", "2.5", "3.7", "0.3"];
+        let rotations = ["", "90", "180", "270", "-90", "44", "46", "135"];
+        (0..400)
+            .map(|_| {
+                let x0 = next(100_000) as f64 / 100.0 - 500.0;
+                let y0 = next(100_000) as f64 / 100.0 - 500.0;
+                let w = 1.0 + next(300_000) as f64 / 97.0;
+                let h = 1.0 + next(300_000) as f64 / 89.0;
+                let media = format!("[{x0:.3} {y0:.3} {:.3} {:.3}]", x0 + w, y0 + h);
+                let crop = if next(2) == 0 {
+                    String::new()
+                } else {
+                    let cx = x0 + next(1000) as f64 / 37.0;
+                    let cy = y0 + next(1000) as f64 / 41.0;
+                    format!("[{cx:.4} {cy:.4} {:.4} {:.4}]", cx + w * 0.7, cy + h * 0.6)
+                };
+                let rotate = rotations[next(8) as usize].to_owned();
+                let unit = units[next(8) as usize].to_owned();
+                [media, crop, rotate, unit]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn info_described_random_pages_rasterise_like_the_pages_mupdf_lays_out() {
+        let pages = random_pages();
+        let scaled = pages.iter().filter(|p| !p[3].is_empty()).count();
+        assert!(scaled > 300, "most pages carry a /UserUnit: {scaled}");
+        assert_info_pages_match_mupdf(&pdf_of(&pages), |i| format!("{:?}", pages[i]));
     }
 }
