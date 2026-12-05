@@ -6,6 +6,9 @@
 //! characters), never the account name (spec §5.6). Reading it back is the one place an `AccountKey`
 //! is built from stored text, and only text of exactly that shape is accepted, so it can never name a
 //! directory outside `data` and `cache` (`Paths::account_dir`).
+//!
+//! Next to it, `<data>/servers/<key>.wipe` marks a cache deletion the user asked for (unpair with "delete",
+//! ACC-05) that has not completed: a restart finishes it before it opens anything of that account.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -71,6 +74,12 @@ pub(super) fn read(path: &Path) -> Result<Option<AccountKey>, SyncError> {
 
 /// Writes the key (temp file, fsync, rename; file 0600, directory 0700).
 pub(super) fn write(path: &Path, key: &AccountKey) -> Result<(), SyncError> {
+    write_durable(path, format!("{}\n", key.0).as_bytes())
+}
+
+/// Writes `bytes` to `path` so that it survives a crash: a temp file next to it, fsync, rename, then the directory
+/// synced (file 0600, directory 0700).
+fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
     if let Some(dir) = path.parent() {
         DirBuilder::new()
             .recursive(true)
@@ -78,7 +87,9 @@ pub(super) fn write(path: &Path, key: &AccountKey) -> Result<(), SyncError> {
             .create(dir)
             .map_err(io)?;
     }
-    let temp = path.with_extension("account.tmp");
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -86,11 +97,14 @@ pub(super) fn write(path: &Path, key: &AccountKey) -> Result<(), SyncError> {
         .mode(0o600)
         .open(&temp)
         .map_err(io)?;
-    file.write_all(format!("{}\n", key.0).as_bytes())
-        .map_err(io)?;
+    file.write_all(bytes).map_err(io)?;
     file.sync_all().map_err(io)?;
     std::fs::rename(&temp, path).map_err(io)?;
-    // The rename is durable once the directory is synced.
+    sync_parent(path)
+}
+
+/// The rename or removal of `path` is durable once its directory is synced.
+fn sync_parent(path: &Path) -> Result<(), SyncError> {
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)
             .and_then(|dir| dir.sync_all())
@@ -99,13 +113,45 @@ pub(super) fn write(path: &Path, key: &AccountKey) -> Result<(), SyncError> {
     Ok(())
 }
 
-/// Removes the account file; a missing one is fine.
+/// Removes the account file or a wipe marker, durably; a missing one is fine.
 pub(super) fn remove(path: &Path) -> Result<(), SyncError> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_parent(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io(error)),
     }
+}
+
+/// `<data>/servers/<key>.wipe`: the deletion of `key`'s catalogue and caches the user asked for and that has not
+/// completed. It names the account by its key only.
+pub(super) fn wipe_marker(paths: &Paths, key: &AccountKey) -> PathBuf {
+    paths.data.join("servers").join(format!("{}.wipe", key.0))
+}
+
+/// Records a requested deletion durably (an empty marker file).
+pub(super) fn write_marker(path: &Path) -> Result<(), SyncError> {
+    write_durable(path, b"")
+}
+
+/// Every account whose deletion a marker records (a name of any other shape is ignored).
+pub(super) fn pending_wipes(paths: &Paths) -> Result<Vec<AccountKey>, SyncError> {
+    let entries = match std::fs::read_dir(paths.data.join("servers")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io(error)),
+    };
+    let mut keys = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(io)?.file_name();
+        if let Some(key) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".wipe"))
+            .filter(|key| is_key(key))
+        {
+            keys.push(AccountKey(key.to_owned()));
+        }
+    }
+    Ok(keys)
 }
 
 /// Blocking file or store work off the async workers.
@@ -125,6 +171,29 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn wipe_markers_name_accounts_by_key_and_nothing_else_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(dir.path());
+        assert!(
+            pending_wipes(&paths).unwrap().is_empty(),
+            "no directory yet"
+        );
+        let key = AccountKey::derive("http://127.0.0.1:3000", "someone");
+        let marker = wipe_marker(&paths, &key);
+        write_marker(&marker).unwrap();
+        assert_eq!(mode(&marker), 0o600);
+        let servers = paths.data.join("servers");
+        assert_eq!(mode(&servers), 0o700);
+        std::fs::write(servers.join("NOT-A-KEY.wipe"), b"").unwrap();
+        std::fs::write(servers.join(format!("{}.wipe.tmp", key.0)), b"").unwrap();
+        std::fs::write(servers.join(format!("{}.account", key.0)), b"").unwrap();
+        assert_eq!(pending_wipes(&paths).unwrap(), vec![key]);
+        remove(&marker).unwrap();
+        remove(&marker).unwrap();
+        assert!(pending_wipes(&paths).unwrap().is_empty());
     }
 
     #[test]

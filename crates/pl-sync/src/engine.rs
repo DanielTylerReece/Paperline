@@ -75,8 +75,13 @@ pub enum SyncEvent {
     Paired(AccountInfo),
     /// Pairing failed.
     PairFailed(PairError),
-    /// Unpaired.
+    /// Unpaired. With `delete_cache`, the account's data is gone already or goes as soon as nothing holds its
+    /// catalogue any more (drop every `StoreHandle` on this event); a deletion that cannot complete shows
+    /// `SyncNotice::CacheNotDeleted` and is finished by a later start.
     Unpaired,
+    /// Unpairing did not happen: the keyring refused to delete the device token, so the engine is still paired
+    /// (`SyncNotice::UnpairFailed`).
+    UnpairFailed,
     /// Another device synced (a mirror follows).
     RemoteChanged,
     /// A poll finished.
@@ -172,6 +177,12 @@ pub enum SyncNotice {
         /// SHA-256 of the rejected certificate.
         fingerprint_sha256: String,
     },
+    /// "The documents of the unpaired account could not be deleted yet": a deletion the user asked for has not
+    /// completed after 10 s (something still holds the catalogue) or failed. It is retried while the engine runs and
+    /// at every start, and the notice goes once it completes.
+    CacheNotDeleted,
+    /// "Unpairing failed: the keyring did not delete the device token": still paired.
+    UnpairFailed,
     /// "The library on this computer could not be opened": the account's catalogue failed to open (not a newer
     /// Paperline's, which is `LocalDataNewer`); opening is tried again with the next adoption.
     LocalDataUnavailable,

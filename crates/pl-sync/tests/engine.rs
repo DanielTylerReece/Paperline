@@ -1862,3 +1862,179 @@ fn a_pairing_whose_library_cannot_be_opened_is_still_reported_as_paired() {
     assert_eq!(status.notice, Some(SyncNotice::LocalDataUnavailable));
     assert!(rig.handle.store().is_none());
 }
+
+/// True once the account's catalogue, blobs and data directory are gone.
+fn deleted(paths: &pl_store::paths::AccountPaths) -> bool {
+    !paths.catalogue.exists() && !paths.blobs.exists() && !paths.data_dir.exists()
+}
+
+fn wipe_markers(dir: &Path) -> usize {
+    walk(dir)
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "wipe"))
+        .count()
+}
+
+#[test]
+fn a_deletion_held_up_by_open_handles_is_finished_by_the_next_start() {
+    // B6 review I3: the deletion is recorded before Unpaired, so an engine that stops before the GUI lets go of the
+    // catalogue does not lose it.
+    let rig = Rig::new(MANUAL);
+    stop(&rig);
+    let first = runtime();
+    let handle = start(
+        first.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            rig.secrets.clone(),
+            MANUAL,
+        ),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let held = handle.store().unwrap();
+    let paths = handle.account_paths().unwrap();
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    // This engine is gone before the GUI lets go: nothing of this run can finish the deletion.
+    first.shutdown_timeout(Duration::from_secs(5));
+    drop(held);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        paths.catalogue.exists(),
+        "nothing deleted it in the meantime"
+    );
+    assert_eq!(wipe_markers(rig.dir.path()), 1, "the deletion is recorded");
+    let handle = rig.restart(MANUAL);
+    wait_until(Duration::from_secs(5), "deleted by the next start", || {
+        deleted(&paths)
+    });
+    wait_until(Duration::from_secs(2), "the record goes with it", || {
+        wipe_markers(rig.dir.path()) == 0
+    });
+    assert!(handle.store().is_none());
+    assert_eq!(handle.status().notice, None);
+}
+
+#[test]
+fn a_deletion_that_fails_is_shown_and_tried_again() {
+    // B6 review I3: a failure is visible (not only a log line), and the deletion completes once it can.
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    let cache = paths.blobs.parent().unwrap().to_owned();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+    rig.handle.unpair(true);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert_eq!(
+        rig.handle.status().notice,
+        Some(SyncNotice::CacheNotDeleted)
+    );
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+    wait_until(Duration::from_secs(10), "deleted once it can be", || {
+        deleted(&paths) && !cache.exists()
+    });
+    wait_until(Duration::from_secs(2), "the notice goes", || {
+        rig.handle.status().notice.is_none()
+    });
+}
+
+#[test]
+fn a_deletion_asked_for_while_the_catalogue_is_still_opening_goes_once_it_is_released() {
+    // B6 review I3: with no account open (here: still waiting for its catalogue), the deletion takes the account
+    // being opened (or the account file's).
+    let rig = Rig::paired(MANUAL);
+    let held = rig.handle.store().unwrap();
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.shutdown();
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(handle.store().is_none(), "still held elsewhere");
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(3), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(paths.catalogue.exists(), "not deleted under its holder");
+    drop(held);
+    wait_until(Duration::from_secs(8), "deleted once released", || {
+        deleted(&paths)
+    });
+    assert_eq!(wipe_markers(rig.dir.path()), 0);
+}
+
+#[test]
+fn an_unpair_the_keyring_refuses_keeps_the_pairing_and_says_so() {
+    // B6 review M6: while the device token stays in the keyring, the next start would pair again silently; so
+    // nothing changes, and the user is told.
+    let rig = Rig::new(MANUAL);
+    stop(&rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            MANUAL,
+        ),
+    );
+    let events = handle.events();
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let paths = handle.account_paths().unwrap();
+    let server = rig_server(&rig.cloud);
+    keyring.refuse_deletes(true);
+    handle.unpair(true);
+    let event = wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired | SyncEvent::UnpairFailed)
+    });
+    assert_eq!(event, SyncEvent::UnpairFailed);
+    let status = handle.status();
+    assert!(status.paired);
+    assert_eq!(status.notice, Some(SyncNotice::UnpairFailed));
+    assert!(handle.store().is_some(), "still paired: the library stays");
+    assert!(paths.catalogue.exists());
+    assert_eq!(wipe_markers(rig.dir.path()), 0, "no deletion was recorded");
+    assert!(keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    keyring.refuse_deletes(false);
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    wait_until(Duration::from_secs(5), "deleted", || deleted(&paths));
+    assert_eq!(handle.status().notice, None);
+}
+
+#[test]
+fn an_unpair_with_an_unusable_ca_file_still_forgets_the_device_token() {
+    // B6 review M6: without an HTTP client there is no `Auth`; the engine deletes the keyring item itself.
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let server = rig_server(&rig.cloud);
+    let mut cfg = config(server.clone(), rig.dir.path(), rig.secrets.clone(), MANUAL);
+    cfg.http.extra_ca_pem = Some(b"not a certificate".to_vec());
+    let handle = start(rig.rt.handle(), cfg);
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    let paths = handle.account_paths().unwrap();
+    handle.unpair(true);
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    wait_until(Duration::from_secs(5), "deleted", || deleted(&paths));
+}

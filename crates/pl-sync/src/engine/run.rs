@@ -27,6 +27,14 @@
 //! verify, and polls wait for it, so the device token cannot change under one. Opening an account's catalogue is a
 //! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
 //! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
+//!
+//! **Deleting an account's data (ACC-05).** Unpair with "delete" records the deletion on disk (a wipe marker, by
+//! account key) before it reports `Unpaired`, then deletes the account's catalogue, blobs and thumbnails at once
+//! when nothing else holds the catalogue, or in the background as soon as nothing does (the GUI drops its handles
+//! on `Unpaired`), retrying with backoff while the engine runs. The next start finishes any deletion still
+//! recorded, before it opens anything of that account. One that has not completed after [`OPEN_WAIT`], or that
+//! failed, shows `SyncNotice::CacheNotDeleted` until it completes. With no account open (it did not open, or is
+//! still opening), the deletion takes the account file's account.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -71,6 +79,10 @@ const CPU_DEPTH: usize = 16;
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// How often a catalogue held elsewhere is tried again within [`OPEN_WAIT`].
 const BUSY_RECHECK: Duration = Duration::from_millis(50);
+/// A requested deletion whose catalogue is still held elsewhere is tried again after this, doubling up to
+/// [`WIPE_RETRY_CAP`] (so it completes at most that long after the last holder lets go).
+const WIPE_RETRY_FIRST: Duration = Duration::from_millis(50);
+const WIPE_RETRY_CAP: Duration = Duration::from_secs(5);
 
 /// What a job was started for; kept per running job, so its end (or its panic) releases what it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +103,8 @@ enum Job {
     },
     Verify,
     Lan,
+    /// One attempt at the requested deletions of accounts that are neither open nor opening.
+    Wipe,
 }
 
 impl Job {
@@ -134,10 +148,11 @@ enum Checked<T> {
 enum Done {
     /// Whether a device token is stored.
     Keyring(Result<bool, SyncError>),
-    /// The catalogue and blob cache of `key`.
+    /// The catalogue and blob cache of `key`; `wiped`: a deletion the user asked for was done first.
     Open {
         key: AccountKey,
-        result: Result<(StoreHandle, BlobCache), StoreError>,
+        wiped: bool,
+        result: Result<(StoreHandle, BlobCache), OpenError>,
     },
     Pair(Result<AccountInfo, PairFailure>),
     Adopt(Result<AccountInfo, SyncError>),
@@ -155,6 +170,24 @@ enum Done {
     Verify(Result<Checked<VerifyReport>, SyncError>),
     /// Whether the server is an rmfakecloud on the LAN (prefetch rule), resolved after startup.
     Lan(bool),
+    /// Per account: deleted (`true`), still held elsewhere (`false`), or why not.
+    Wipe(Vec<(AccountKey, Result<bool, SyncError>)>),
+}
+
+/// Why an account's catalogue was not opened.
+enum OpenError {
+    /// The deletion the user asked for did not complete first, so the old data is not used again.
+    NotWiped(SyncError),
+    Store(StoreError),
+}
+
+/// A deletion the user asked for that has not completed.
+struct Wiping {
+    since: Instant,
+    /// Its marker is on disk (a restart finishes it).
+    marked: bool,
+    /// An attempt failed (not just "still held elsewhere").
+    failed: bool,
 }
 
 /// How strongly a trigger asks for a poll.
@@ -184,7 +217,6 @@ enum AfterOpen {
 
 struct Account {
     key: AccountKey,
-    paths: AccountPaths,
     /// `None` without an HTTP client (an unusable CA file): the cached library is shown, nothing is synced.
     mirror: Option<Arc<Mirror>>,
 }
@@ -210,6 +242,10 @@ pub(crate) struct Engine {
     after_open: Option<AfterOpen>,
     /// The startup keyring read or the account file's catalogue is still pending: polls wait.
     starting: bool,
+    /// Requested deletions that have not completed, and when the next attempt runs.
+    wipes: HashMap<AccountKey, Wiping>,
+    wipe_at: Option<Instant>,
+    wipe_delay: Duration,
     notifications: Option<(Notifications, mpsc::Receiver<NotifyEvent>)>,
     timer: PollTimer,
     lan: bool,
@@ -351,15 +387,47 @@ async fn open_local(paths: AccountPaths) -> Result<(StoreHandle, BlobCache), Sto
 }
 
 /// Deletes an account's catalogue, blobs and thumbnails if nothing else holds its catalogue (`StoreHandle::wipe`
-/// refuses while another handle exists, so the catalogue is opened afresh to be sure no one does). `Ok(false)`:
-/// still open elsewhere.
-async fn try_wipe(paths: AccountPaths) -> Result<bool, SyncError> {
-    blocking(move || match StoreHandle::open(&paths) {
-        Ok(store) => store.wipe(&paths).map(|()| true).map_err(SyncError::from),
-        Err(error) if busy(&error) => Ok(false),
-        Err(error) => Err(SyncError::from(error)),
+/// refuses while another handle exists, so the catalogue is opened afresh to be sure no one does), then removes its
+/// wipe marker. With `marker`, only while that marker is still there, checked while the catalogue is held: an
+/// account that was opened again meanwhile removed it first, so a late attempt never deletes a library in use.
+/// `Ok(false)`: still open elsewhere.
+async fn try_wipe(paths: AccountPaths, marker: PathBuf, checked: bool) -> Result<bool, SyncError> {
+    blocking(move || {
+        if checked && !marker.exists() {
+            return Ok(true);
+        }
+        match StoreHandle::open(&paths) {
+            Ok(store) if checked && !marker.exists() => {
+                drop(store);
+                Ok(true)
+            }
+            Ok(store) => {
+                store.wipe(&paths)?;
+                account::remove(&marker)?;
+                Ok(true)
+            }
+            Err(error) if busy(&error) => Ok(false),
+            Err(error) => Err(SyncError::from(error)),
+        }
     })
     .await
+}
+
+/// [`try_wipe`] until it completes, waiting up to [`OPEN_WAIT`] for the catalogue's other holders to let go.
+async fn wipe_waiting(paths: AccountPaths, marker: PathBuf) -> Result<(), SyncError> {
+    let deadline = Instant::now() + OPEN_WAIT;
+    loop {
+        if try_wipe(paths.clone(), marker.clone(), false).await? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(SyncError::Store(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "the catalogue is still open elsewhere",
+            ))));
+        }
+        tokio::time::sleep(BUSY_RECHECK).await;
+    }
 }
 
 impl Engine {
@@ -407,6 +475,9 @@ impl Engine {
             opening: None,
             after_open: None,
             starting: false,
+            wipes: HashMap::new(),
+            wipe_at: None,
+            wipe_delay: WIPE_RETRY_FIRST,
             notifications: None,
             timer: PollTimer::new(cfg.schedule, Instant::now()),
             lan: false,
@@ -539,6 +610,23 @@ impl Engine {
             self.emit(SyncEvent::Offline);
         }
         self.starting = true;
+        // Deletions an earlier run recorded and did not finish: each goes before its account is opened again.
+        let paths = self.paths.clone();
+        match blocking(move || account::pending_wipes(&paths)).await {
+            Ok(keys) => {
+                for key in keys {
+                    self.wipes.insert(
+                        key,
+                        Wiping {
+                            since: Instant::now(),
+                            marked: true,
+                            failed: false,
+                        },
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the recorded cache deletions could not be read"),
+        }
         let file = self.account_file.clone();
         match blocking(move || account::read(&file)).await {
             Ok(Some(key)) => {
@@ -554,6 +642,7 @@ impl Engine {
         }
         self.publish();
         self.start_keyring();
+        self.start_wipes();
         // Resolving the host can take up to 2 s, so the LAN check runs as a job (a poll that finishes first just
         // skips prefetch once).
         let server = self.server.clone();
@@ -610,10 +699,28 @@ impl Engine {
     /// Opens `key`'s catalogue as a job; [`Engine::opened`] installs it. The caller has released any open account.
     fn start_open(&mut self, key: AccountKey) {
         let paths = self.paths.account_dir(&key);
+        // A deletion the user asked for goes first: the account's old data is never used again.
+        let wipe = self
+            .wipes
+            .contains_key(&key)
+            .then(|| account::wipe_marker(&self.paths, &key));
         self.opening = Some(key.clone());
         self.spawn(Job::Open, async move {
-            let result = open_local(paths).await;
-            Done::Open { key, result }
+            let wiped = match wipe {
+                Some(marker) => match wipe_waiting(paths.clone(), marker).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        return Done::Open {
+                            key,
+                            wiped: false,
+                            result: Err(OpenError::NotWiped(error)),
+                        };
+                    }
+                },
+                None => false,
+            };
+            let result = open_local(paths).await.map_err(OpenError::Store);
+            Done::Open { key, wiped, result }
         });
     }
 
@@ -621,14 +728,30 @@ impl Engine {
     async fn opened(
         &mut self,
         key: AccountKey,
-        result: Result<(StoreHandle, BlobCache), StoreError>,
+        wiped: bool,
+        result: Result<(StoreHandle, BlobCache), OpenError>,
     ) {
+        if wiped {
+            self.wiped(vec![(key.clone(), Ok(true))]);
+        }
         if self.opening.as_ref() != Some(&key) {
             // Superseded (an account switch or an unpair cancels the open, so this is only a safeguard).
             let _ = tokio::task::spawn_blocking(move || drop(result)).await;
             return;
         }
         self.opening = None;
+        let result = match result {
+            Ok(opened) => Ok(opened),
+            Err(OpenError::Store(error)) => Err(error),
+            Err(OpenError::NotWiped(error)) => {
+                // Not opened: its data stays until the deletion completes (tried again later).
+                tracing::error!(%error, "the requested deletion of the account's data did not complete");
+                self.wiped(vec![(key, Err(error))]);
+                self.open_failed();
+                self.startup_done();
+                return;
+            }
+        };
         match result {
             Ok((store, blobs)) => {
                 self.install(key, store, blobs);
@@ -685,9 +808,9 @@ impl Engine {
         self.shared.local.store(Some(Arc::new(Local {
             store,
             blobs,
-            paths: paths.clone(),
+            paths,
         })));
-        self.account = Some(Account { key, paths, mirror });
+        self.account = Some(Account { key, mirror });
     }
 
     /// The account did not open (its notice says why). A pairing that waited for it is still reported: the device
@@ -1062,7 +1185,7 @@ impl Engine {
             .interval_armed()
             .then(|| self.timer.next_due())
             .flatten();
-        [interval, self.retry_at, self.repair_at]
+        [interval, self.retry_at, self.repair_at, self.wipe_at]
             .into_iter()
             .flatten()
             .min()
@@ -1070,6 +1193,10 @@ impl Engine {
 
     fn timer_fired(&mut self) {
         let now = Instant::now();
+        if self.wipe_at.is_some_and(|at| at <= now) {
+            self.wipe_at = None;
+            self.start_wipes();
+        }
         let mut trigger = None;
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
@@ -1238,7 +1365,8 @@ impl Engine {
                 self.publish();
                 self.startup_done();
             }
-            Done::Open { key, result } => self.opened(key, result).await,
+            Done::Open { key, wiped, result } => self.opened(key, wiped, result).await,
+            Done::Wipe(results) => self.wiped(results),
             Done::Pair(Ok(info)) => {
                 self.status.paired = true;
                 self.adopt(&info, AfterOpen::Paired(info.clone())).await;
@@ -1326,6 +1454,7 @@ impl Engine {
                 self.open_failed();
                 self.startup_done();
             }
+            Some(Job::Wipe) => self.schedule_wipes(),
             Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
             // The follow-up a trigger left meanwhile starts in `resume`.
             Some(Job::Poll) => {}
@@ -1468,44 +1597,97 @@ impl Engine {
 
     async fn unpair(&mut self, delete_cache: bool) {
         self.stop_notifications();
-        // Everything but the LAN check: a pairing is cancelled too (the keyring item goes next anyway).
-        self.cancel_jobs(|job| job != Job::Lan).await;
+        // Everything but the LAN check and other accounts' deletions: a pairing is cancelled too (the keyring item
+        // goes next).
+        let restart_keyring = self.is_running(|job| job == Job::Keyring);
+        let was_starting = self.starting;
+        let opening = self.opening.take();
+        self.cancel_jobs(|job| !matches!(job, Job::Lan | Job::Wipe))
+            .await;
         self.starting = false;
-        self.opening = None;
         self.after_open = None;
         self.poll_again = None;
         self.clear_background();
         self.requested.clear();
-        if let Some(auth) = &self.auth
-            && let Err(error) = auth.unpair().await
-        {
-            tracing::error!(%error, "unpair: the keyring item could not be deleted; the next start finds the pairing again");
+        // The keyring first, through `Auth` (which forgets the tokens) or directly without one (an unusable CA file).
+        // While it refuses, nothing else changes: still paired, and the user is told (B6 review M6).
+        let deleted = match &self.auth {
+            Some(auth) => auth.unpair().await,
+            None => self
+                .secrets
+                .delete(&self.token_key)
+                .await
+                .map_err(SyncError::from),
+        };
+        if let Err(error) = deleted {
+            tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
+            self.status.notice = Some(SyncNotice::UnpairFailed);
+            self.publish();
+            self.emit(SyncEvent::UnpairFailed);
+            // Back to how it was: what the unpair stopped starts again.
+            if let Some(key) = opening {
+                self.start_open(key);
+            }
+            self.starting = was_starting;
+            if restart_keyring {
+                self.start_keyring();
+            }
+            if !self.starting && self.status.paired && self.account.is_some() && !self.halted {
+                self.start_notifications();
+            }
+            return;
+        }
+        // The account to delete: the open one, else the one being opened, else the account file's (its catalogue
+        // did not open).
+        let mut wipe = None;
+        if delete_cache {
+            wipe = self
+                .account
+                .as_ref()
+                .map(|account| account.key.clone())
+                .or(opening);
+            if wipe.is_none() {
+                let file = self.account_file.clone();
+                wipe = blocking(move || account::read(&file)).await.ok().flatten();
+            }
+        }
+        // The deletion is on disk before anything is reported, so a restart finishes it.
+        if let Some(key) = &wipe {
+            let marker = account::wipe_marker(&self.paths, key);
+            let marked = match blocking(move || account::write_marker(&marker)).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(%error, "unpair: the deletion could not be recorded; only this run finishes it");
+                    false
+                }
+            };
+            self.wipes.insert(
+                key.clone(),
+                Wiping {
+                    since: Instant::now(),
+                    marked,
+                    failed: false,
+                },
+            );
         }
         let file = self.account_file.clone();
         if let Err(error) = blocking(move || account::remove(&file)).await {
             tracing::warn!(%error, "unpair: the account file was not removed");
         }
-        let wipe = self
-            .account
-            .as_ref()
-            .filter(|_| delete_cache)
-            .map(|account| account.paths.clone());
         self.release_account().await;
-        // `StoreHandle::wipe` needs the only handle: at once when nothing else holds the catalogue, otherwise once
-        // the GUI has dropped its handles, which it does on `Unpaired`.
-        let pending = match wipe {
-            Some(paths) => match try_wipe(paths.clone()).await {
-                Ok(true) => None,
-                Ok(false) => Some(paths),
-                Err(error) => {
-                    tracing::error!(%error, "unpair: the account's local data was not fully deleted");
-                    None
-                }
-            },
-            None => None,
-        };
+        // At once when nothing else holds the catalogue; otherwise in the background once the GUI has dropped its
+        // handles, which it does on `Unpaired`.
+        if let Some(key) = wipe {
+            let (paths, marker) = (
+                self.paths.account_dir(&key),
+                account::wipe_marker(&self.paths, &key),
+            );
+            let result = try_wipe(paths, marker, false).await;
+            self.wiped(vec![(key, result)]);
+        }
         self.status = SyncStatusSnapshot {
             server_label: self.status.server_label.clone(),
+            notice: self.wipe_notice(),
             ..SyncStatusSnapshot::default()
         };
         self.announced = false;
@@ -1515,28 +1697,85 @@ impl Engine {
         self.next_progress = None;
         self.publish();
         self.emit(SyncEvent::Unpaired);
-        if let Some(paths) = pending {
-            self.wipe_when_free(paths).await;
-        }
     }
 
-    /// Waits up to [`OPEN_WAIT`] for the other handles of a catalogue to go, then deletes the account's data.
-    async fn wipe_when_free(&mut self, paths: AccountPaths) {
-        let deadline = Instant::now() + OPEN_WAIT;
-        while Instant::now() < deadline {
-            tokio::time::sleep(BUSY_RECHECK).await;
-            match try_wipe(paths.clone()).await {
-                Ok(true) => return,
+    /// One attempt at every requested deletion of an account that is neither open nor opening (an account being
+    /// opened is deleted by its open first).
+    fn start_wipes(&mut self) {
+        if self.is_running(|job| job == Job::Wipe) {
+            return;
+        }
+        let open = self.account.as_ref().map(|account| &account.key);
+        let attempts: Vec<(AccountKey, AccountPaths, PathBuf, bool)> = self
+            .wipes
+            .iter()
+            .filter(|(key, _)| Some(*key) != open && Some(*key) != self.opening.as_ref())
+            .map(|(key, wiping)| {
+                (
+                    key.clone(),
+                    self.paths.account_dir(key),
+                    account::wipe_marker(&self.paths, key),
+                    wiping.marked,
+                )
+            })
+            .collect();
+        if attempts.is_empty() {
+            return;
+        }
+        self.spawn(Job::Wipe, async move {
+            let mut results = Vec::with_capacity(attempts.len());
+            for (key, paths, marker, marked) in attempts {
+                let result = try_wipe(paths, marker, marked).await;
+                results.push((key, result));
+            }
+            Done::Wipe(results)
+        });
+    }
+
+    /// Records what deletion attempts did, updates the notice, and schedules the next attempt while any is left.
+    fn wiped(&mut self, results: Vec<(AccountKey, Result<bool, SyncError>)>) {
+        for (key, result) in results {
+            match result {
+                Ok(true) => {
+                    self.wipes.remove(&key);
+                }
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::error!(%error, "unpair: the account's local data was not fully deleted");
-                    return;
+                    tracing::error!(%error, "a requested deletion of an account's data failed; it is tried again");
+                    if let Some(wiping) = self.wipes.get_mut(&key) {
+                        wiping.failed = true;
+                    }
                 }
             }
         }
-        tracing::error!(
-            "unpair: the account's catalogue is still open elsewhere; its local data was not deleted"
-        );
+        let notice = self.wipe_notice();
+        let shown = self.status.notice == Some(SyncNotice::CacheNotDeleted);
+        if notice.is_some() && self.status.notice.is_none() || notice.is_none() && shown {
+            self.status.notice = notice;
+            self.publish();
+        }
+        self.schedule_wipes();
+    }
+
+    /// `CacheNotDeleted` while a requested deletion has failed or has waited longer than [`OPEN_WAIT`].
+    fn wipe_notice(&self) -> Option<SyncNotice> {
+        self.wipes
+            .values()
+            .any(|wiping| wiping.failed || wiping.since.elapsed() >= OPEN_WAIT)
+            .then_some(SyncNotice::CacheNotDeleted)
+    }
+
+    /// The next attempt (backing off from 50 ms to 5 s), while any deletion is left and none runs.
+    fn schedule_wipes(&mut self) {
+        if self.wipes.is_empty() {
+            self.wipe_at = None;
+            self.wipe_delay = WIPE_RETRY_FIRST;
+            return;
+        }
+        if self.wipe_at.is_none() && !self.is_running(|job| job == Job::Wipe) {
+            self.wipe_at = Some(Instant::now() + self.wipe_delay);
+            self.wipe_delay = (self.wipe_delay * 2).min(WIPE_RETRY_CAP);
+        }
     }
 
     async fn shutdown(&mut self) {
