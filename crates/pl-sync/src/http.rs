@@ -27,7 +27,7 @@
 //! never zeroed (a documented residual, like zbus's copies in `pl-secrets`).
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tls;
 
 use std::collections::VecDeque;
@@ -50,6 +50,11 @@ use crate::server::ServerKind;
 pub(crate) const MAX_TOKEN_BYTES: u64 = 64 << 10;
 /// Largest websocket message accepted.
 const MAX_WS_MESSAGE: usize = 64 << 10;
+/// Most bytes the websocket holds waiting to be written. Paperline writes only pongs, its own keepalive pings and
+/// one close frame (each at most 131 bytes), so this bounds the pong backlog a server that sends pings and never
+/// reads could otherwise grow without limit (tungstenite's default is unlimited); past it tungstenite keeps only
+/// the newest pong.
+const MAX_WS_WRITE: usize = 4 << 10;
 /// Entries the log keeps; counts cover the whole process lifetime.
 const LOG_CAPACITY: usize = 4096;
 /// Longest a whole-reply GET may take, from connecting to the last body byte (a 64 MiB index at about 1 Mbit/s
@@ -563,7 +568,6 @@ impl Http {
     }
 
     /// Opens the notification websocket with the bearer on the handshake (R2 §6).
-    #[allow(dead_code)] // B5 (notifications) opens the socket; B2 only tests it
     pub(crate) async fn websocket(
         &self,
         url: &Url,
@@ -581,7 +585,10 @@ impl Http {
         handshake.headers_mut().insert(USER_AGENT, agent);
         let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
-            .max_frame_size(Some(MAX_WS_MESSAGE));
+            .max_frame_size(Some(MAX_WS_MESSAGE))
+            // Frames go to the socket at once; tungstenite requires the cap above this size.
+            .write_buffer_size(0)
+            .max_write_buffer_size(MAX_WS_WRITE);
         let connector = tokio_tungstenite::Connector::Rustls(self.ws_tls.clone());
         let connect = tokio_tungstenite::connect_async_tls_with_config(
             handshake,
