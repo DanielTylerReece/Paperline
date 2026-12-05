@@ -27,7 +27,7 @@ use pl_sync::mirror::MirrorOutcome;
 use pl_sync::notify::PollSchedule;
 use pl_sync::server::ServerKind;
 use pl_testkit::fault::{Fault, FaultProxy};
-use support::{ACCOUNT, CODE, DEVICE_TOKEN, Logs, MockCloud, library, touched};
+use support::{ACCOUNT, CODE, DEVICE_TOKEN, Logs, MockCloud, TestKeyring, library, touched};
 
 const DEVICE: uuid::Uuid = uuid::uuid!("22222222-0000-4000-8000-000000000001");
 const OTHER_DEVICE: &str = "33333333-0000-4000-8000-000000000003";
@@ -59,7 +59,7 @@ fn http_config() -> HttpConfig {
 fn config(
     server: ServerKind,
     dir: &Path,
-    secrets: Arc<MemoryStore>,
+    secrets: Arc<dyn SecretStore>,
     schedule: PollSchedule,
 ) -> EngineConfig {
     EngineConfig {
@@ -1538,4 +1538,141 @@ fn a_stopped_engine_drops_commands_with_one_warning() {
         1,
         "the GUI thread logs once, not once per call"
     );
+}
+
+// --- B6 fix round 1 ---
+
+/// Shuts the rig's own engine down and waits until it has closed its catalogue (a restart can open it).
+fn stop(rig: &Rig) {
+    rig.handle.shutdown();
+    wait_until(
+        Duration::from_secs(5),
+        "the engine closed its catalogue",
+        || rig.handle.store().is_none(),
+    );
+}
+
+#[test]
+fn the_cached_library_opens_while_the_keyring_waits_to_unlock_and_shutdown_does_not_wait_for_it() {
+    // ACC-08 over deviation 15 (controller 2026-12-05): the account file's catalogue opens before the keyring is
+    // read, and the read (a wallet's unlock prompt can hold it for minutes) never holds up the loop.
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let before = rig.hits("/sync/v4/root");
+    let keyring = Arc::new(TestKeyring::locked(rig.secrets.clone()));
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            AT_STARTUP,
+        ),
+    );
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    assert_eq!(handle.store().unwrap().snapshot().docs.len(), 8);
+    assert!(
+        handle.status().paired,
+        "paired as the account file says until the keyring answers"
+    );
+    wait_until(Duration::from_secs(5), "the keyring read", || {
+        keyring.reads() >= 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        before,
+        "nothing is polled before the keyring answers"
+    );
+    keyring.unlock();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+
+    let keyring = Arc::new(TestKeyring::locked(rig.secrets.clone()));
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            AT_STARTUP,
+        ),
+    );
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    wait_until(Duration::from_secs(5), "the keyring read", || {
+        keyring.reads() >= 1
+    });
+    handle.shutdown();
+    wait_until(
+        Duration::from_secs(2),
+        "Shutdown served while the keyring still waits",
+        || handle.store().is_none(),
+    );
+    keyring.unlock();
+}
+
+#[test]
+fn commands_are_served_while_a_catalogue_held_elsewhere_is_awaited() {
+    // B6 review M9: opening waits up to 10 s for another holder, as a job; the loop answers meanwhile.
+    let rig = Rig::paired(MANUAL);
+    let held = rig.handle.store().unwrap();
+    rig.handle.shutdown();
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        handle.store().is_none(),
+        "still open elsewhere: the new engine waits for it"
+    );
+    handle.unpair(false);
+    wait(&events, Duration::from_secs(3), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    drop(held);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        handle.store().is_none(),
+        "the open the unpair cancelled does not come back"
+    );
+}
+
+#[test]
+fn an_unusable_ca_file_still_shows_the_cached_library() {
+    // B6 review M8: a configuration error hides nothing that is on disk (ACC-08).
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let requests = rig.requests();
+    let mut cfg = config(
+        rig_server(&rig.cloud),
+        rig.dir.path(),
+        rig.secrets.clone(),
+        MANUAL,
+    );
+    cfg.http.extra_ca_pem = Some(b"not a certificate".to_vec());
+    let handle = start(rig.rt.handle(), cfg);
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    assert_eq!(handle.store().unwrap().snapshot().docs.len(), 8);
+    let status = handle.status();
+    assert!(status.paired);
+    assert_eq!(
+        status.notice,
+        Some(SyncNotice::TlsUntrusted {
+            fingerprint_sha256: String::new()
+        })
+    );
+    handle.sync_now();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.requests(), requests, "nothing is synced");
 }

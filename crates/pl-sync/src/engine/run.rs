@@ -12,12 +12,17 @@
 //! nothing; a reconnect and Sync now do (Sync now also clears the scheduled retry), and the retry timer
 //! does when it fires.
 //!
-//! **Accounts.** The account is opened from its account file before anything waits on the network
-//! (ACC-08). A pairing whose first user token fails after the device token was stored is "paired, user
+//! **Startup (ACC-08).** The cached catalogue named by the account file opens first, with `paired` taken
+//! from the account file (unpair removes it); the keyring is read next, as a job, and corrects `paired`.
+//! Both are jobs, so the loop serves Shutdown and every other command while a wallet's unlock prompt
+//! waits or a catalogue another holder still has open is awaited. The startup poll (or, for a device token
+//! without an account file, the adoption of its account) follows once both are done.
+//!
+//! **Accounts.** A pairing whose first user token fails after the device token was stored is "paired, user
 //! token pending" (B3): the engine adopts the account (one `Auth::account` call) on the next trigger,
-//! as it does at startup for a device token without an account file. Opening a catalogue that is still
-//! open elsewhere (a previous engine shutting down, handles the GUI still holds) waits up to
-//! [`OPEN_WAIT`].
+//! as it does at startup for a device token without an account file. Opening an account's catalogue is a
+//! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
+//! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -26,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pl_format::ids::{DocId, PageId};
+use pl_secrets::secret::{SecretKey, SecretKind};
 use pl_secrets::store::SecretStore;
 use pl_store::blobs::BlobCache;
 use pl_store::catalogue::{CatalogueSnapshot, DocState, StoreHandle};
@@ -65,11 +71,20 @@ const BUSY_RECHECK: Duration = Duration::from_millis(50);
 /// What a job was started for; kept per running job, so its end (or its panic) releases what it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
+    /// The startup keyring read (it can wait on a wallet's unlock prompt).
+    Keyring,
+    /// Opening an account's catalogue (it can wait for another holder to let go).
+    Open,
     Pair,
     Adopt,
     Poll,
-    Fetch { doc: DocId, background: bool },
-    Retry { doc: DocId },
+    Fetch {
+        doc: DocId,
+        background: bool,
+    },
+    Retry {
+        doc: DocId,
+    },
     Verify,
     Lan,
 }
@@ -106,6 +121,13 @@ enum PairFailure {
 
 /// A finished job.
 enum Done {
+    /// Whether a device token is stored.
+    Keyring(Result<bool, SyncError>),
+    /// The catalogue and blob cache of `key`.
+    Open {
+        key: AccountKey,
+        result: Result<(StoreHandle, BlobCache), StoreError>,
+    },
     Pair(Result<AccountInfo, PairFailure>),
     Adopt(Result<AccountInfo, SyncError>),
     /// The outcome and, when the token names one, the account (announced once per run).
@@ -141,10 +163,19 @@ enum Wake {
     Progress,
 }
 
+/// What waits for the account being opened.
+enum AfterOpen {
+    /// A pairing produced it: reported every time.
+    Paired(AccountInfo),
+    /// The token's account (a device token without an account file, a pending pairing): reported once per run.
+    Adopted(AccountInfo),
+}
+
 struct Account {
     key: AccountKey,
     paths: AccountPaths,
-    mirror: Arc<Mirror>,
+    /// `None` without an HTTP client (an unusable CA file): the cached library is shown, nothing is synced.
+    mirror: Option<Arc<Mirror>>,
 }
 
 pub(crate) struct Engine {
@@ -155,10 +186,19 @@ pub(crate) struct Engine {
     rt: tokio::runtime::Handle,
     http: Option<Arc<Http>>,
     auth: Option<Arc<Auth>>,
+    /// The keyring and the device token's item, for reading and deleting it without `auth` (an unusable CA file).
+    secrets: Arc<dyn SecretStore>,
+    token_key: SecretKey,
     shared: Arc<Shared>,
     events: crossbeam_channel::Sender<SyncEvent>,
     account_file: PathBuf,
     account: Option<Account>,
+    /// The account whose catalogue a [`Job::Open`] is opening.
+    opening: Option<AccountKey>,
+    /// What runs once `opening` is open.
+    after_open: Option<AfterOpen>,
+    /// The startup keyring read or the account file's catalogue is still pending: polls wait.
+    starting: bool,
     notifications: Option<(Notifications, mpsc::Receiver<NotifyEvent>)>,
     timer: PollTimer,
     lan: bool,
@@ -304,11 +344,15 @@ impl Engine {
     ) -> Engine {
         let scope = account::server_scope(&cfg.server);
         let secrets: Arc<dyn SecretStore> = cfg.secrets;
+        let token_key = SecretKey {
+            kind: SecretKind::DeviceToken,
+            scope: scope.clone(),
+        };
         let auth = http.clone().map(|http| {
             Arc::new(Auth::new(
                 http,
                 cfg.server.clone(),
-                secrets,
+                secrets.clone(),
                 scope.clone(),
                 cfg.device_id,
             ))
@@ -326,10 +370,15 @@ impl Engine {
             rt,
             http,
             auth,
+            secrets,
+            token_key,
             shared,
             events,
             account_file,
             account: None,
+            opening: None,
+            after_open: None,
+            starting: false,
             notifications: None,
             timer: PollTimer::new(cfg.schedule, Instant::now()),
             lan: false,
@@ -433,7 +482,10 @@ impl Engine {
             match result {
                 Ok((id, done)) => {
                     let job = self.running.remove(&id).map(|(job, _)| job);
-                    if !job.is_some_and(&which) {
+                    if job.is_some_and(&which) {
+                        // A cancelled open may have finished: its catalogue's last handle waits for the writer thread.
+                        drop(tokio::task::spawn_blocking(move || drop(done)));
+                    } else {
                         self.deferred.push_back(done);
                     }
                 }
@@ -449,27 +501,23 @@ impl Engine {
     }
 
     async fn startup(&mut self) {
-        let Some(auth) = self.auth.clone() else {
+        if self.auth.is_none() {
             self.status.notice = Some(SyncNotice::TlsUntrusted {
                 fingerprint_sha256: String::new(),
             });
             self.halted = true;
+            // Published before the event, so a GUI that reacts to it reads the notice.
             self.publish();
             self.emit(SyncEvent::Offline);
-            return;
-        };
-        // The status is published before the catalogue, so a GUI that sees the store also sees `paired`.
-        self.status.paired = match auth.has_device_token().await {
-            Ok(paired) => paired,
-            Err(error) => {
-                tracing::warn!(%error, "the keyring could not be read: not paired");
-                false
-            }
-        };
+        }
+        self.starting = true;
         let file = self.account_file.clone();
         match blocking(move || account::read(&file)).await {
             Ok(Some(key)) => {
-                self.open_account(key).await;
+                // Paired as far as the disk says (unpair removes the account file); the keyring read corrects it.
+                // Published before the catalogue, so a GUI that sees the store also sees `paired`.
+                self.status.paired = true;
+                self.start_open(key);
             }
             Ok(None) => {}
             Err(error) => {
@@ -477,36 +525,112 @@ impl Engine {
             }
         }
         self.publish();
-        // The cached library is open and published before anything waits on the network (ACC-08, spec §6.2
-        // step 1); resolving the host can take up to 2 s, so it runs as a job (a poll that finishes first just
+        self.start_keyring();
+        // Resolving the host can take up to 2 s, so the LAN check runs as a job (a poll that finishes first just
         // skips prefetch once).
         let server = self.server.clone();
         self.spawn(Job::Lan, async move {
             Done::Lan(prefetch::lan_rmfakecloud(&server).await)
         });
-        if !self.status.paired || self.halted {
+    }
+
+    /// Reads whether a device token is stored, as a job: a locked wallet can hold the read on its unlock prompt for
+    /// minutes, and the loop serves commands meanwhile.
+    fn start_keyring(&mut self) {
+        match self.auth.clone() {
+            // Through `Auth`, which keeps the token it reads.
+            Some(auth) => self.spawn(Job::Keyring, async move {
+                Done::Keyring(auth.has_device_token().await)
+            }),
+            None => {
+                let (secrets, key) = (self.secrets.clone(), self.token_key.clone());
+                self.spawn(Job::Keyring, async move {
+                    Done::Keyring(
+                        secrets
+                            .get(&key)
+                            .await
+                            .map(|token| token.is_some())
+                            .map_err(SyncError::from),
+                    )
+                });
+            }
+        }
+    }
+
+    /// Once the keyring was read and the account file's catalogue opened (or not): the startup poll, or the
+    /// adoption of the token's account when no catalogue is open.
+    fn startup_done(&mut self) {
+        if !self.starting || self.is_running(|job| matches!(job, Job::Keyring | Job::Open)) {
+            return;
+        }
+        self.starting = false;
+        let asked = self.poll_again.take();
+        if !self.status.paired || self.halted || self.auth.is_none() {
             return;
         }
         if self.account.is_none() {
-            // A device token without an account file (or with an unreadable one): learn the account.
+            // A device token without an account file (or whose catalogue did not open): learn the account.
             self.start_adopt();
             return;
         }
         self.start_notifications();
-        if self.timer.startup_poll() {
+        if self.timer.startup_poll() || asked.is_some() {
             self.start_poll(Trigger::Strong);
         }
     }
 
-    /// Opens the account under `key` and publishes it (status first). `LocalDataNewer` halts the engine.
-    async fn open_account(&mut self, key: AccountKey) -> bool {
-        let (Some(http), Some(auth)) = (self.http.clone(), self.auth.clone()) else {
-            return false;
-        };
+    /// Opens `key`'s catalogue as a job; [`Engine::opened`] installs it. The caller has released any open account.
+    fn start_open(&mut self, key: AccountKey) {
         let paths = self.paths.account_dir(&key);
-        match open_local(paths.clone()).await {
+        self.opening = Some(key.clone());
+        self.spawn(Job::Open, async move {
+            let result = open_local(paths).await;
+            Done::Open { key, result }
+        });
+    }
+
+    /// A [`Job::Open`] ended: installs the account, or reports why it did not open; then runs what waited for it.
+    async fn opened(
+        &mut self,
+        key: AccountKey,
+        result: Result<(StoreHandle, BlobCache), StoreError>,
+    ) {
+        if self.opening.as_ref() != Some(&key) {
+            // Superseded (an account switch or an unpair cancels the open, so this is only a safeguard).
+            let _ = tokio::task::spawn_blocking(move || drop(result)).await;
+            return;
+        }
+        self.opening = None;
+        match result {
             Ok((store, blobs)) => {
-                let blobs = Arc::new(blobs);
+                self.install(key, store, blobs);
+                self.account_ready();
+            }
+            Err(StoreError::NewerSchema { found, supported }) => {
+                tracing::warn!(
+                    found,
+                    supported,
+                    "the account's local data is from a newer Paperline: nothing is synced"
+                );
+                self.status.notice = Some(SyncNotice::LocalDataNewer { found, supported });
+                self.halted = true;
+                self.publish();
+                self.open_failed();
+            }
+            Err(error) => {
+                tracing::error!(%error, "the account's local data could not be opened");
+                self.open_failed();
+            }
+        }
+        self.startup_done();
+    }
+
+    /// Makes an opened catalogue the account's: published status first, then the store the GUI reads.
+    fn install(&mut self, key: AccountKey, store: StoreHandle, blobs: BlobCache) {
+        let paths = self.paths.account_dir(&key);
+        let blobs = Arc::new(blobs);
+        let mirror = match (self.http.clone(), self.auth.clone()) {
+            (Some(http), Some(auth)) => {
                 // One hand-off for both, so verification and parsing share the CPU pool's permits (B2, B4).
                 let transport: Arc<dyn Transport> = Arc::new(
                     HttpTransport::new(http, self.server.clone(), auth).with_cpu(self.cpu.clone()),
@@ -519,35 +643,80 @@ impl Engine {
                 )
                 .with_cpu(self.cpu.clone())
                 .with_missing_state(self.server.missing_blob_state());
-                self.publish();
-                self.shared.local.store(Some(Arc::new(Local {
-                    store,
-                    blobs,
-                    paths: paths.clone(),
-                })));
-                self.account = Some(Account {
-                    key,
-                    paths,
-                    mirror: Arc::new(mirror),
-                });
-                true
+                Some(Arc::new(mirror))
             }
-            Err(StoreError::NewerSchema { found, supported }) => {
-                tracing::warn!(
-                    found,
-                    supported,
-                    "the account's local data is from a newer Paperline: nothing is synced"
-                );
-                self.status.notice = Some(SyncNotice::LocalDataNewer { found, supported });
-                self.halted = true;
-                self.publish();
-                false
-            }
-            Err(error) => {
-                tracing::error!(%error, "the account's local data could not be opened");
-                false
-            }
+            // An unusable CA file: the cached library is still shown (ACC-08); nothing is synced.
+            _ => None,
+        };
+        self.publish();
+        self.shared.local.store(Some(Arc::new(Local {
+            store,
+            blobs,
+            paths: paths.clone(),
+        })));
+        self.account = Some(Account { key, paths, mirror });
+    }
+
+    /// The account did not open: a pairing that waited for it is still a failed one (B6 review M7 changes this),
+    /// an adoption is tried again by the next trigger.
+    fn open_failed(&mut self) {
+        if let Some(AfterOpen::Paired(_)) = self.after_open.take() {
+            self.publish();
+            self.emit(SyncEvent::PairFailed(PairError::Other(0)));
         }
+    }
+
+    /// What waited for the account, now that it is open.
+    fn account_ready(&mut self) {
+        match self.after_open.take() {
+            Some(AfterOpen::Paired(info)) => self.report_pairing(info),
+            Some(AfterOpen::Adopted(info)) => self.report_adoption(info),
+            None => {}
+        }
+    }
+
+    /// A pairing's account is open: reported every time, then polled.
+    fn report_pairing(&mut self, info: AccountInfo) {
+        self.reset_retry();
+        if !info.sync15 {
+            // S15: the device token is kept (S12), nothing under /sync is ever asked.
+            self.status.notice = Some(SyncNotice::Sync10);
+            self.halted = true;
+            self.publish();
+            self.emit(SyncEvent::PairFailed(PairError::Sync10));
+            return;
+        }
+        if matches!(
+            self.status.notice,
+            Some(
+                SyncNotice::Sync10
+                    | SyncNotice::RePairNeeded
+                    | SyncNotice::ServerBusy
+                    | SyncNotice::TlsUntrusted { .. }
+            )
+        ) {
+            self.status.notice = None;
+        }
+        self.halted = false;
+        self.announced = true;
+        self.publish();
+        self.emit(SyncEvent::Paired(info));
+        self.start_notifications();
+        self.start_poll(Trigger::Strong);
+    }
+
+    /// The token's account is open: reported once per run, then polled.
+    fn report_adoption(&mut self, info: AccountInfo) {
+        if !info.sync15 {
+            self.status.notice = Some(SyncNotice::Sync10);
+            self.halted = true;
+            self.publish();
+            self.emit(SyncEvent::Sync10Refused);
+            return;
+        }
+        self.announce(info);
+        self.start_notifications();
+        self.start_poll(Trigger::Strong);
     }
 
     /// Closes the open account: the GUI's `store()` becomes `None` at once, and this engine's handles are
@@ -560,16 +729,28 @@ impl Engine {
         }
     }
 
-    /// Makes `info`'s account the open one (writes the account file the first time). `AccountKey::derive` is
-    /// the only source of the key (never the account name).
-    async fn adopt(&mut self, info: &AccountInfo) -> bool {
+    /// Makes `info`'s account the open one, then runs `then` (at once when it is open already, else once its
+    /// catalogue has opened). `AccountKey::derive` is the only source of the key (never the account name).
+    async fn adopt(&mut self, info: &AccountInfo, then: AfterOpen) {
         let key = AccountKey::derive(&self.server.origin(), &info.account_id);
         if self.account.as_ref().is_some_and(|open| open.key == key) {
-            return true;
+            self.after_open = Some(then);
+            self.account_ready();
+            return;
         }
-        if self.account.is_some() {
+        if self.opening.as_ref() == Some(&key) {
+            // Already opening: a pairing waiting for it stays one, reported with the newer details.
+            self.after_open = Some(match (self.after_open.take(), then) {
+                (Some(AfterOpen::Paired(_)), AfterOpen::Adopted(info)) => AfterOpen::Paired(info),
+                (_, then) => then,
+            });
+            return;
+        }
+        if self.account.is_some() || self.opening.is_some() {
             // Another account on the same server: nothing of the old one may run on.
-            self.cancel_jobs(Job::uses_account).await;
+            self.cancel_jobs(|job| job.uses_account() || job == Job::Open)
+                .await;
+            self.opening = None;
             self.poll_again = None;
             self.clear_background();
             self.requested.clear();
@@ -579,7 +760,8 @@ impl Engine {
         if let Err(error) = blocking(move || account::write(&file, &written)).await {
             tracing::warn!(%error, "the account file was not written; the next start adopts the account online");
         }
-        self.open_account(key).await
+        self.after_open = Some(then);
+        self.start_open(key);
     }
 
     fn start_notifications(&mut self) {
@@ -621,21 +803,29 @@ impl Engine {
         if trigger == Trigger::Weak && self.waiting() {
             return;
         }
-        if self.account.is_none() {
-            self.start_adopt();
-            return;
-        }
-        if self.is_running(|job| job == Job::Poll) {
+        // While the startup is settling, a catalogue opens or a poll runs, the trigger waits as one follow-up (as
+        // strong as the strongest that asked); `resume` starts it.
+        if self.starting || self.opening.is_some() || self.is_running(|job| job == Job::Poll) {
             self.poll_again = Some(match self.poll_again {
                 Some(Trigger::Strong) => Trigger::Strong,
                 _ => trigger,
             });
             return;
         }
-        let (Some(auth), Some(account)) = (self.auth.clone(), self.account.as_ref()) else {
+        if self.account.is_none() {
+            self.start_adopt();
+            return;
+        }
+        let (Some(auth), Some(mirror)) = (
+            self.auth.clone(),
+            self.account
+                .as_ref()
+                .and_then(|account| account.mirror.clone()),
+        ) else {
             return;
         };
-        let mirror = account.mirror.clone();
+        // This poll answers every trigger before it.
+        self.poll_again = None;
         self.timer.polled(Instant::now());
         self.spawn(Job::Poll, async move {
             let outcome = async {
@@ -667,12 +857,18 @@ impl Engine {
         });
     }
 
+    /// The open account's mirror, when it can sync.
+    fn mirror(&self) -> Option<Arc<Mirror>> {
+        self.account
+            .as_ref()
+            .and_then(|account| account.mirror.clone())
+    }
+
     fn start_fetch(&mut self, doc: DocId, pages: Vec<PageId>, background: bool) {
-        let Some(account) = self.account.as_ref() else {
+        let Some(mirror) = self.mirror() else {
             self.emit(SyncEvent::PayloadFailed(doc));
             return;
         };
-        let mirror = account.mirror.clone();
         let partial = !pages.is_empty();
         self.spawn(Job::Fetch { doc, background }, async move {
             let result = if background {
@@ -759,14 +955,25 @@ impl Engine {
             self.next_progress = None;
             self.publish_progress();
         }
+        self.resume();
+    }
+
+    /// Starts the follow-up poll a trigger left while the startup settled, a catalogue opened or a poll ran, once
+    /// none of that is the case any more.
+    fn resume(&mut self) {
+        if self.poll_again.is_some()
+            && !self.starting
+            && self.opening.is_none()
+            && !self.is_running(|job| job == Job::Poll)
+            && let Some(trigger) = self.poll_again.take()
+        {
+            self.start_poll(trigger);
+        }
     }
 
     /// Publishes `fetching` and `downloads` when they changed (the tick calls it at most every 100 ms).
     fn publish_progress(&mut self) {
-        let fetching = self
-            .account
-            .as_ref()
-            .and_then(|account| account.mirror.progress());
+        let fetching = self.mirror().and_then(|mirror| mirror.progress());
         let docs: BTreeSet<DocId> = self
             .running
             .values()
@@ -886,10 +1093,9 @@ impl Engine {
                 self.start_fetch(doc, pages, false);
             }
             Command::Retry(doc) => {
-                let Some(account) = self.account.as_ref() else {
+                let Some(mirror) = self.mirror() else {
                     return;
                 };
-                let mirror = account.mirror.clone();
                 let payload = self.requested.contains(&doc);
                 self.spawn(Job::Retry { doc }, async move {
                     // Cached blobs cost nothing: only what is missing or failed is fetched again.
@@ -904,10 +1110,9 @@ impl Engine {
                 if self.is_running(|job| job == Job::Verify) {
                     return;
                 }
-                let Some(account) = self.account.as_ref() else {
+                let Some(mirror) = self.mirror() else {
                     return;
                 };
-                let mirror = account.mirror.clone();
                 self.spawn(Job::Verify, async move {
                     Done::Verify(mirror.verify_library().await)
                 });
@@ -962,39 +1167,21 @@ impl Engine {
 
     async fn finished(&mut self, done: Done) {
         match done {
+            Done::Keyring(result) => {
+                self.status.paired = match result {
+                    Ok(paired) => paired,
+                    Err(error) => {
+                        tracing::warn!(%error, "the keyring could not be read: not paired");
+                        false
+                    }
+                };
+                self.publish();
+                self.startup_done();
+            }
+            Done::Open { key, result } => self.opened(key, result).await,
             Done::Pair(Ok(info)) => {
                 self.status.paired = true;
-                if !self.adopt(&info).await {
-                    self.publish();
-                    self.emit(SyncEvent::PairFailed(PairError::Other(0)));
-                    return;
-                }
-                self.reset_retry();
-                if !info.sync15 {
-                    // S15: the device token is kept (S12), nothing under /sync is ever asked.
-                    self.status.notice = Some(SyncNotice::Sync10);
-                    self.halted = true;
-                    self.publish();
-                    self.emit(SyncEvent::PairFailed(PairError::Sync10));
-                    return;
-                }
-                if matches!(
-                    self.status.notice,
-                    Some(
-                        SyncNotice::Sync10
-                            | SyncNotice::RePairNeeded
-                            | SyncNotice::ServerBusy
-                            | SyncNotice::TlsUntrusted { .. }
-                    )
-                ) {
-                    self.status.notice = None;
-                }
-                self.halted = false;
-                self.announced = true;
-                self.publish();
-                self.emit(SyncEvent::Paired(info));
-                self.start_notifications();
-                self.start_poll(Trigger::Strong);
+                self.adopt(&info, AfterOpen::Paired(info.clone())).await;
             }
             Done::Pair(Err(PairFailure::Refused(error))) => {
                 self.emit(SyncEvent::PairFailed(error));
@@ -1011,30 +1198,14 @@ impl Engine {
                 }
             }
             Done::Adopt(Ok(info)) => {
-                if !self.adopt(&info).await {
-                    return;
-                }
-                if !info.sync15 {
-                    self.status.notice = Some(SyncNotice::Sync10);
-                    self.halted = true;
-                    self.publish();
-                    self.emit(SyncEvent::Sync10Refused);
-                    return;
-                }
-                self.announce(info);
-                self.start_notifications();
-                self.start_poll(Trigger::Strong);
+                self.adopt(&info, AfterOpen::Adopted(info.clone())).await;
             }
             Done::Adopt(Err(error)) => self.poll_failed(error),
-            Done::Poll(result) => {
-                match result {
-                    Ok((outcome, info)) => self.poll_succeeded(outcome, info),
-                    Err(error) => self.poll_failed(error),
-                }
-                if let Some(trigger) = self.poll_again.take() {
-                    self.start_poll(trigger);
-                }
-            }
+            // The follow-up a trigger left meanwhile starts in `resume`.
+            Done::Poll(result) => match result {
+                Ok((outcome, info)) => self.poll_succeeded(outcome, info),
+                Err(error) => self.poll_failed(error),
+            },
             Done::Fetch {
                 doc,
                 partial,
@@ -1077,12 +1248,19 @@ impl Engine {
             tracing::error!(job = ?job, "a sync job panicked");
         }
         match job {
-            Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
-            Some(Job::Poll) => {
-                if let Some(trigger) = self.poll_again.take() {
-                    self.start_poll(trigger);
-                }
+            Some(Job::Keyring) => {
+                self.status.paired = false;
+                self.publish();
+                self.startup_done();
             }
+            Some(Job::Open) => {
+                self.opening = None;
+                self.open_failed();
+                self.startup_done();
+            }
+            Some(Job::Pair) => self.emit(SyncEvent::PairFailed(PairError::Other(0))),
+            // The follow-up a trigger left meanwhile starts in `resume`.
+            Some(Job::Poll) => {}
             Some(Job::Fetch { doc, .. } | Job::Retry { doc }) => {
                 self.emit(SyncEvent::PayloadFailed(doc));
                 self.pump_background();
@@ -1217,6 +1395,9 @@ impl Engine {
         self.stop_notifications();
         // Everything but the LAN check: a pairing is cancelled too (the keyring item goes next anyway).
         self.cancel_jobs(|job| job != Job::Lan).await;
+        self.starting = false;
+        self.opening = None;
+        self.after_open = None;
         self.poll_again = None;
         self.clear_background();
         self.requested.clear();

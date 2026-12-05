@@ -406,6 +406,100 @@ pub fn library() -> Vec<FixtureDoc> {
     )
 }
 
+// --- Keyring ---
+
+/// A memory keyring whose reads can be held (a wallet waiting on its unlock prompt) and whose deletes can be
+/// refused (a keyring that says no).
+pub struct TestKeyring {
+    inner: Arc<pl_secrets::memory::MemoryStore>,
+    /// Closed when reads may go on: a read waits on it while it is open.
+    gate: tokio::sync::Semaphore,
+    held: bool,
+    reads: AtomicUsize,
+    refuse_deletes: std::sync::atomic::AtomicBool,
+}
+
+impl TestKeyring {
+    /// Over `inner`, answering at once.
+    pub fn new(inner: Arc<pl_secrets::memory::MemoryStore>) -> TestKeyring {
+        TestKeyring {
+            inner,
+            gate: tokio::sync::Semaphore::new(0),
+            held: false,
+            reads: AtomicUsize::new(0),
+            refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Over `inner`, every read waiting until [`TestKeyring::unlock`].
+    pub fn locked(inner: Arc<pl_secrets::memory::MemoryStore>) -> TestKeyring {
+        TestKeyring {
+            held: true,
+            ..TestKeyring::new(inner)
+        }
+    }
+
+    /// Lets every waiting and later read through.
+    pub fn unlock(&self) {
+        self.gate.close();
+    }
+
+    /// Reads started so far.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Deletes fail with `Locked` from now on (or work again).
+    pub fn refuse_deletes(&self, refuse: bool) {
+        self.refuse_deletes.store(refuse, Ordering::SeqCst);
+    }
+}
+
+impl pl_secrets::store::SecretStore for TestKeyring {
+    fn get<'a>(
+        &'a self,
+        key: &'a pl_secrets::secret::SecretKey,
+    ) -> pl_secrets::store::BoxFuture<
+        'a,
+        Result<Option<pl_secrets::secret::Secret>, pl_secrets::store::SecretError>,
+    > {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.held {
+                // No permit is ever added: this returns once the gate is closed.
+                let _ = self.gate.acquire().await;
+            }
+            self.inner.get(key).await
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        key: &'a pl_secrets::secret::SecretKey,
+        value: pl_secrets::secret::Secret,
+    ) -> pl_secrets::store::BoxFuture<'a, Result<(), pl_secrets::store::SecretError>> {
+        self.inner.set(key, value)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        key: &'a pl_secrets::secret::SecretKey,
+    ) -> pl_secrets::store::BoxFuture<'a, Result<(), pl_secrets::store::SecretError>> {
+        if self.refuse_deletes.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(pl_secrets::store::SecretError::Locked) });
+        }
+        self.inner.delete(key)
+    }
+
+    fn backend_name(&self) -> &str {
+        "test keyring"
+    }
+
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
 // --- Log capture ---
 
 /// The `pl_sync` events as `LEVEL field=value …` lines (pl-sync has no tracing-subscriber; the same
