@@ -127,6 +127,221 @@ macro_rules! cases {
             }
             // --- end b2 ---
             // --- b3: auth ---
+            // As in b2, network cases talk to a wiremock server started in `setup` on 127.0.0.1 through
+            // `Http::new_without_proxy`. User tokens are JWTs built at run time (a literal would trip the
+            // secret scanner) that expire in 2100, so a paired `Auth` answers from its cache: each case takes
+            // one fixed path whatever the time. Every case borrows what it only reads and returns the
+            // function's result.
+            auth_new => pl_sync::auth::Auth::new {
+                // Consumes its inputs and returns them inside the `Auth`.
+                setup: (
+                    std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client")),
+                    pl_sync::server::ServerKind::rmfakecloud("https://rm.example.invalid/").expect("a valid base URL"),
+                    std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()),
+                    "bench".to_owned(),
+                ),
+                run: |input: (std::sync::Arc<pl_sync::http::Http>, pl_sync::server::ServerKind, std::sync::Arc<pl_secrets::memory::MemoryStore>, String)| {
+                    pl_sync::auth::Auth::new(input.0, input.1, input.2, input.3, uuid::Uuid::nil())
+                },
+            }
+            auth_probe => pl_sync::auth::Auth::probe {
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/health"))
+                        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("Working, 0 clients"))
+                        .mount(&server));
+                    let http = pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client");
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    (rt, server, http, configured)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::http::Http, pl_sync::server::ServerKind)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::probe(&input.2, &input.3))
+                },
+            }
+            auth_pair => pl_sync::auth::Auth::pair {
+                // Both token POSTs, the keyring write and the token's claims.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let auth = pl_sync::auth::Auth::new(http, pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL"), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil());
+                    (rt, server, auth)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::auth::Auth)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::pair(&input.2, "abcdefgh"))
+                },
+            }
+            auth_user_token => pl_sync::auth::Auth::user_token {
+                // The hot path: a paired `Auth` answering from its cache.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let auth = pl_sync::auth::Auth::new(http, pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL"), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil());
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, auth)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::auth::Auth)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::user_token(&input.2))
+                },
+            }
+            auth_on_unauthorized => pl_sync::auth::Auth::on_unauthorized {
+                // A fresh `Auth` whose device token is only in the keyring, so the call always refreshes (one
+                // keyring read, one `user/new` POST). Pairing in `setup` would leave a token under a second
+                // old, which the call reuses or not depending on how long `setup` took.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    let store = std::sync::Arc::new(pl_secrets::memory::MemoryStore::new());
+                    let key = pl_secrets::secret::SecretKey { kind: pl_secrets::secret::SecretKind::DeviceToken, scope: "bench".to_owned() };
+                    pl_bench::block_on(&rt, pl_secrets::store::SecretStore::set(store.as_ref(), &key, pl_secrets::secret::Secret::new(b"device.tok.en".to_vec()))).expect("keyring");
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let auth = pl_sync::auth::Auth::new(http, pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL"), store, "bench".to_owned(), uuid::Uuid::nil());
+                    (rt, server, auth)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::auth::Auth)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::on_unauthorized(&input.2))
+                },
+            }
+            auth_account => pl_sync::auth::Auth::account {
+                // A paired `Auth`: the account from its cache.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let auth = pl_sync::auth::Auth::new(http, pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL"), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil());
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, auth)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::auth::Auth)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::account(&input.2))
+                },
+            }
+            auth_unpair => pl_sync::auth::Auth::unpair {
+                // A paired `Auth`: forgets both tokens and deletes the keyring item (no request).
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let auth = pl_sync::auth::Auth::new(http, pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL"), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil());
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, auth)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::auth::Auth)| {
+                    pl_bench::block_on(&input.0, pl_sync::auth::Auth::unpair(&input.2))
+                },
+            }
+            transport_new => pl_sync::transport::HttpTransport::new {
+                // Consumes its inputs and returns them inside the transport.
+                setup: {
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud("https://rm.example.invalid/").expect("a valid base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    (http, configured, auth)
+                },
+                run: |input: (std::sync::Arc<pl_sync::http::Http>, pl_sync::server::ServerKind, std::sync::Arc<pl_sync::auth::Auth>)| {
+                    pl_sync::transport::HttpTransport::new(input.0, input.1, input.2)
+                },
+            }
+            transport_with_cpu => pl_sync::transport::HttpTransport::with_cpu {
+                // Consumes the transport and the hand-off and returns the transport.
+                setup: {
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud("https://rm.example.invalid/").expect("a valid base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    (pl_sync::transport::HttpTransport::new(http, configured, auth), pl_sync::transport::CpuHandoff::inline())
+                },
+                run: |input: (pl_sync::transport::HttpTransport, pl_sync::transport::CpuHandoff)| {
+                    pl_sync::transport::HttpTransport::with_cpu(input.0, input.1)
+                },
+            }
+            transport_get_root => pl_sync::transport::HttpTransport::get_root {
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/sync/v4/root")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(r#"{"generation":0,"schemaVersion":3}"#)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, pl_sync::transport::HttpTransport::new(http, configured, auth))
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::transport::HttpTransport)| {
+                    pl_bench::block_on(&input.0, pl_sync::transport::HttpTransport::get_root(&input.2))
+                },
+            }
+            transport_get_blob => pl_sync::transport::HttpTransport::get_blob {
+                // A 16 KiB `.content`, its SHA-256 checked inline (`CpuHandoff::inline`).
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    let blob = vec![42u8; 16_384];
+                    let hash = pl_format::ids::Hash::of(&blob);
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path(format!("/sync/v3/files/{}", hash.to_hex()))).respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(blob)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    (rt, server, pl_sync::transport::HttpTransport::new(http, configured, auth), hash)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::transport::HttpTransport, pl_format::ids::Hash)| {
+                    pl_bench::block_on(&input.0, pl_sync::transport::HttpTransport::get_blob(&input.2, &input.3, "b.content", pl_sync::transport::BlobKind::File))
+                },
+            }
+            transport_get_blob_to_cache => pl_sync::transport::HttpTransport::get_blob_to_cache {
+                // A 256 KiB payload streamed into an empty cache. The commit (last hash bytes, fsync, rename)
+                // runs on tokio's blocking pool, in `transport::commit_blob`, which the worker glob collects there.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let server = pl_bench::block_on(&rt, wiremock::MockServer::start());
+                    let enc = |v: serde_json::Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, serde_json::to_vec(&v).expect("JSON"));
+                    let user = format!("{}.{}.c2ln", enc(serde_json::json!({"alg": "HS256"})), enc(serde_json::json!({"sub": "plbench", "scopes": "sync:tortoise", "iat": 0, "exp": 4_102_444_800i64})));
+                    let blob = vec![42u8; 262_144];
+                    let hash = pl_format::ids::Hash::of(&blob);
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/device/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("device.tok.en")).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path("/token/json/2/user/new")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(user)).mount(&server));
+                    pl_bench::block_on(&rt, wiremock::Mock::given(wiremock::matchers::path(format!("/sync/v3/files/{}", hash.to_hex()))).respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(blob)).mount(&server));
+                    let http = std::sync::Arc::new(pl_sync::http::Http::new_without_proxy(&pl_sync::http::HttpConfig { user_agent: "Paperline/0.0.0 (Linux)".to_owned(), extra_ca_pem: None, timeout: std::time::Duration::from_secs(5) }).expect("HTTP client"));
+                    let configured = pl_sync::server::ServerKind::rmfakecloud(&server.uri()).expect("wiremock base URL");
+                    let auth = std::sync::Arc::new(pl_sync::auth::Auth::new(http.clone(), configured.clone(), std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()), "bench".to_owned(), uuid::Uuid::nil()));
+                    pl_bench::block_on(&rt, auth.pair("abcdefgh")).expect("pairing");
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let cache = pl_store::blobs::BlobCache::open(dir.path()).expect("blob cache");
+                    (rt, server, pl_sync::transport::HttpTransport::new(http, configured, auth), hash, cache, dir)
+                },
+                run: |input: &(tokio::runtime::Runtime, wiremock::MockServer, pl_sync::transport::HttpTransport, pl_format::ids::Hash, pl_store::blobs::BlobCache, tempfile::TempDir)| {
+                    pl_bench::block_on(&input.0, pl_sync::transport::HttpTransport::get_blob_to_cache(&input.2, &input.3, "b.pdf", &input.4))
+                },
+                worker: "*::transport::commit_blob",
+            }
             // --- end b3 ---
             // --- b4: mirror ---
             // --- end b4 ---

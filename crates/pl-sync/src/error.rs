@@ -29,7 +29,7 @@ pub enum SyncError {
         /// Seconds the server asked for (1..=3600), when it said.
         retry_after_s: Option<u32>,
     },
-    /// 401 after one refresh (data endpoint), or 401 from `user/new`.
+    /// 401 after one refresh (data endpoint), or 401 or 403 from `user/new` (the device token was revoked).
     #[error("not authorised")]
     Unauthorized,
     /// Bytes do not hash to their name.
