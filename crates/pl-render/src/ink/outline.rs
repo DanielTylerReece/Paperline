@@ -7,8 +7,16 @@
 //! `variable_line_width` self-overlaps), so the outline is built here: the centreline is simplified
 //! (radius-aware Douglas–Peucker), offset by each point's radius on both sides, closed by caps, and
 //! a disc is added wherever the inner side folds, so the fold's cancelled winding never leaves a
-//! hole. A stroke whose fill would pass one mesh is split in two at its middle segment (recursively)
-//! with flat ends that share their edge.
+//! hole.
+//!
+//! A stroke is filled by one lyon call whenever its outline has at most [`MAX_PATH_ENDPOINTS`]
+//! endpoints (counted before the path is built). lyon's triangles are then cut into meshes of at
+//! most [`MAX_MESH_VERTICES`] vertices, duplicating shared vertices: one nonzero triangulation never
+//! overlaps itself however it is cut, so the stroke still never darkens over itself (spec §8.4).
+//! Only a stroke past that bound, or one whose fill passes [`MAX_FILL_VERTICES`], is split before
+//! lyon, at the point without a disc nearest the middle, so the pieces share one flat edge. Every
+//! byte a fill uses (the queued segment lists, the working lists, lyon's estimated memory, the
+//! fill's output) counts against the page budget.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,10 +40,12 @@ use lyon_tessellation::math::point;
 use lyon_tessellation::path::Path;
 use lyon_tessellation::{
     FillGeometryBuilder, FillOptions, FillRule, FillTessellator, FillVertex, GeometryBuilder,
-    GeometryBuilderError, TessellationError, VertexId,
+    GeometryBuilderError, VertexId,
 };
 
-use crate::ink::builder::{Run, grow, grow_bbox, truncated};
+use crate::ink::builder::{
+    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated,
+};
 use crate::ink::{CORNER_FILL, InkVertex, MAX_MESH_VERTICES, corner};
 use crate::pens::models::{Cap, StrokeGeom};
 
@@ -60,29 +70,88 @@ const SIMPLIFY_WINDOW: usize = 1024;
 /// A segment shorter than this has no direction (page units).
 const MIN_SEGMENT: f32 = 1e-6;
 
+/// Most path endpoints one lyon call is given: 16,384, so lyon's own memory for one call stays
+/// within 8 MiB, a third of `PAGE_INK_BUDGET`. Measured with lyon_tessellation 1.0.23
+/// (release, peak heap of `tessellate_path` without its output): 86 B per endpoint for a convex
+/// polygon, 112 for a scribble, 357 for a long horizontal outline (every edge active in the sweep
+/// at once) and 377 for overlapping discs that produce twice as many vertices as endpoints: event
+/// 16 + edge data 32 + sort key 16 per edge, active edges 32, monotone spans, and the attributed
+/// path (24 + 1 per endpoint). On self-crossing outlines lyon also queues pending intersection
+/// events (event 16 + edge data 32, about two per active edge) before it emits their vertices.
+/// Charged as [`LYON_BYTES_PER_ENDPOINT`] before every call.
+pub(crate) const MAX_PATH_ENDPOINTS: usize = 1 << 14;
+/// lyon's memory per path endpoint, charged against the page budget before a call: the largest
+/// measured, 377 B, plus about 2 × 48 B of pending intersection events, rounded up.
+const LYON_BYTES_PER_ENDPOINT: u64 = 512;
+/// lyon's memory per output vertex past twice the endpoints (the 512 B per endpoint
+/// already covers fills with up to twice as many vertices; each further intersection splits edges
+/// into new events).
+const LYON_BYTES_PER_EXTRA_VERTEX: u64 = 128;
+/// Most vertices one lyon call may produce: 131,072 (two meshes). A call that would produce more
+/// stops and the piece is split before lyon instead (a pathological, self-crossing stroke).
+pub(crate) const MAX_FILL_VERTICES: usize = 1 << 17;
+/// Bytes per input point of a stroke's working lists: nodes 16, kept nodes 16, directions 12,
+/// normals 8, the keep and disc flags.
+const WORK_BYTES_PER_POINT: u64 = 56;
+/// Bytes per output vertex of the map from lyon's vertex ids to mesh-local ones.
+const REMAP_BYTES_PER_VERTEX: u64 = 8;
+
+/// The per-call bounds of a fill.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Most vertices one mesh holds.
+    pub(crate) mesh_vertices: usize,
+    /// Most path endpoints one lyon call is given.
+    pub(crate) path_endpoints: usize,
+    /// Most vertices one lyon call may produce.
+    pub(crate) fill_vertices: usize,
+}
+
+impl Limits {
+    /// The product's bounds.
+    pub(crate) const DEFAULT: Limits = Limits {
+        mesh_vertices: MAX_MESH_VERTICES,
+        path_endpoints: MAX_PATH_ENDPOINTS,
+        fill_vertices: MAX_FILL_VERTICES,
+    };
+}
+
 /// Tessellates the queued strokes of `run` (`run.pending`) at `tolerance` page units: each stroke
-/// (or erase area) becomes one fill, appended to `run` until it holds [`MAX_MESH_VERTICES`] and
-/// then to further runs in `run.overflow`, in order. Strokes that the budget cannot hold are left
-/// out (the budget records it).
-pub(crate) fn fill(mut run: Run, tolerance: f32) -> Run {
+/// (or erase area) becomes one fill, cut into meshes of at most [`MAX_MESH_VERTICES`] vertices
+/// appended to `run` and then to further runs in `run.overflow`, in order. Strokes that the budget
+/// cannot hold are left out (the budget records it), and every queued stroke's segment list is
+/// given back to the budget.
+pub(crate) fn fill(run: Run, tolerance: f32) -> Run {
+    fill_with(run, tolerance, Limits::DEFAULT)
+}
+
+/// [`fill`] with explicit bounds (tests use small ones).
+pub(crate) fn fill_with(mut run: Run, tolerance: f32, limits: Limits) -> Run {
     let tol = sane_tolerance(tolerance);
     let pending = std::mem::take(&mut run.pending);
+    let budget = run.budget.clone();
     let mut out = Out {
         head: run,
         tail: Vec::new(),
+        limit: limits.mesh_vertices.clamp(3, MAX_MESH_VERTICES),
     };
-    let mut work = Work::new(tol);
+    let mut work = Work::new(tol, limits, budget.clone());
+    let mut go = true;
     for g in pending {
-        if truncated(&out.head.budget) {
-            break;
+        if go && !truncated(&budget) {
+            go = if g.area {
+                work.area(&g, &mut out)
+            } else {
+                work.stroke(&g, &mut out)
+            };
         }
-        if g.area {
-            work.area(&g, &mut out);
-        } else {
-            work.stroke(&g, &mut out);
-        }
+        // Charged when it was queued (`MeshBuilder::push_outline`): drawn or left out, it goes.
+        let bytes = queued_bytes(&g);
+        drop(g);
+        refund(&budget, bytes);
     }
-    let Out { mut head, tail } = out;
+    work.release();
+    let Out { mut head, tail, .. } = out;
     head.overflow = tail;
     head
 }
@@ -111,7 +180,7 @@ enum End {
     Round,
     /// Extended by the radius (highlighter).
     Square,
-    /// Straight across: where a stroke too large for one mesh was split.
+    /// Straight across: where a stroke too large for one lyon call was split.
     Butt,
 }
 
@@ -124,10 +193,11 @@ impl From<Cap> for End {
     }
 }
 
-/// The runs a fill writes: `head` first, then each of `tail`.
+/// The runs a fill writes: `head` first, then each of `tail`; each holds at most `limit` vertices.
 struct Out {
     head: Run,
     tail: Vec<Run>,
+    limit: usize,
 }
 
 impl Out {
@@ -138,79 +208,206 @@ impl Out {
         }
     }
 
-    /// Appends one fill (at most [`MAX_MESH_VERTICES`] vertices) to the current run, opening a new
-    /// one first when it would not fit, and rebasing its indices. False when the budget refuses.
-    fn append(&mut self, sink: &Sink) -> bool {
+    /// Opens the next run.
+    fn open(&mut self) {
+        let next = Run::new(self.head.class, self.head.blend, &self.head.budget);
+        self.tail.push(next);
+    }
+
+    /// Grows the current run's box by `lo..hi`.
+    fn close_box(&mut self, lo: [f32; 2], hi: [f32; 2]) {
+        grow_bbox(&mut self.current().bbox, lo, hi);
+    }
+
+    /// Appends one whole fill, cutting its triangles into runs of at most `limit` vertices: a
+    /// triangle goes to the current run while its new vertices fit, else a new run starts, and a
+    /// vertex shared across runs is copied into each. `remap` (lyon id → (run generation, local
+    /// id)) has room for every vertex (the caller charged it). A fill is kept whole or not at all:
+    /// when the budget refuses, what it appended is taken back and false returned.
+    fn append(&mut self, sink: &Sink, remap: &mut Vec<(u32, u16)>) -> bool {
         if sink.vertices.is_empty() {
             return true;
         }
-        if self.current().vertices.len() + sink.vertices.len() > MAX_MESH_VERTICES {
-            let next = Run::new(self.head.class, self.head.blend, &self.head.budget);
-            self.tail.push(next);
+        let tail = self.tail.len();
+        let current = self.current();
+        let mark = (current.vertices.len(), current.indices.len(), current.bbox);
+        if self.place(sink, remap) {
+            return true;
+        }
+        for run in self.tail.drain(tail..) {
+            release(&run.budget, run.vertices);
+            release(&run.budget, run.indices);
         }
         let run = self.current();
-        if !grow(
-            &run.budget,
-            &mut run.vertices,
-            sink.vertices.len(),
-            MAX_MESH_VERTICES,
-        ) || !grow(
-            &run.budget,
-            &mut run.indices,
-            sink.indices.len(),
-            usize::MAX,
-        ) {
-            return false;
+        run.vertices.truncate(mark.0);
+        run.indices.truncate(mark.1);
+        run.bbox = mark.2;
+        false
+    }
+
+    /// The work of [`Out::append`], without the rollback.
+    fn place(&mut self, sink: &Sink, remap: &mut Vec<(u32, u16)>) -> bool {
+        remap.clear();
+        remap.resize(sink.vertices.len(), (u32::MAX, 0));
+        let mut generation = 0_u32;
+        let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+        let mut ok = true;
+        'triangles: for &[a, b, c] in sink.indices.as_chunks::<3>().0 {
+            let ids = [a, b, c];
+            let fresh = ids
+                .iter()
+                .enumerate()
+                .filter(|&(k, id)| {
+                    !ids.iter().take(k).any(|other| other == id)
+                        && remap
+                            .get(*id as usize)
+                            .is_some_and(|slot| slot.0 != generation)
+                })
+                .count();
+            if self.current().vertices.len() + fresh > self.limit {
+                self.close_box(lo, hi);
+                (lo, hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+                self.open();
+                generation += 1;
+            }
+            let limit = self.limit;
+            let run = self.current();
+            let mut local = [0_u16; 3];
+            for (k, id) in ids.iter().enumerate() {
+                let (Some(slot), Some(v)) =
+                    (remap.get_mut(*id as usize), sink.vertices.get(*id as usize))
+                else {
+                    continue 'triangles;
+                };
+                if slot.0 != generation {
+                    let Ok(at) = u16::try_from(run.vertices.len()) else {
+                        continue 'triangles;
+                    };
+                    if !grow(&run.budget, &mut run.vertices, 1, limit) {
+                        ok = false;
+                        break 'triangles;
+                    }
+                    run.vertices.push(*v);
+                    lo = [lo[0].min(v.p0[0]), lo[1].min(v.p0[1])];
+                    hi = [hi[0].max(v.p0[0]), hi[1].max(v.p0[1])];
+                    *slot = (generation, at);
+                }
+                if let Some(l) = local.get_mut(k) {
+                    *l = slot.1;
+                }
+            }
+            if !grow(&run.budget, &mut run.indices, 3, usize::MAX) {
+                ok = false;
+                break;
+            }
+            run.indices.extend_from_slice(&local);
         }
-        let Ok(base) = u16::try_from(run.vertices.len()) else {
-            return false;
-        };
-        run.vertices.extend_from_slice(&sink.vertices);
-        // `base + i` < `MAX_MESH_VERTICES`: the run had room for every vertex of the fill.
-        run.indices.extend(sink.indices.iter().map(|&i| base + i));
-        grow_bbox(&mut run.bbox, sink.lo, sink.hi);
-        true
+        self.close_box(lo, hi);
+        ok
     }
 }
 
-/// lyon's output for one fill: at most [`MAX_MESH_VERTICES`] vertices (more is
-/// `TooManyVertices`, and the caller splits the stroke), its triangles and its bounds.
+/// Why a [`Sink`] stopped a lyon call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The fill passed the call's vertex bound: split the piece and retry.
+    TooLarge,
+    /// The page budget could not hold more: stop.
+    Budget,
+}
+
+/// lyon's output for one fill, with `u32` ids: at most `cap` vertices, its triangles and its
+/// bounds. Its lists' capacity (and lyon's estimated memory for the vertices past twice the
+/// endpoints) is charged against the budget as they grow; the charge is kept until the fill ends.
 struct Sink {
     vertices: Vec<InkVertex>,
-    indices: Vec<u16>,
+    indices: Vec<u32>,
     corner: u32,
-    lo: [f32; 2],
-    hi: [f32; 2],
+    budget: Budget,
+    held: u64,
+    cap: usize,
+    endpoints: usize,
+    refused: Option<Refusal>,
 }
 
 impl Sink {
-    fn reset(&mut self, corner: u32) {
+    fn reset(&mut self, corner: u32, endpoints: usize) {
         self.vertices.clear();
         self.indices.clear();
         self.corner = corner;
-        self.lo = [f32::INFINITY; 2];
-        self.hi = [f32::NEG_INFINITY; 2];
+        self.endpoints = endpoints;
+        self.refused = None;
+    }
+
+    /// Takes `bytes` more for this sink.
+    fn take(&mut self, bytes: u64) -> bool {
+        let ok = charge(&self.budget, bytes);
+        if ok {
+            self.held += bytes;
+        }
+        ok
+    }
+
+    /// Room for one more vertex: doubles the list (charged, with lyon's estimated memory for
+    /// slots past twice the endpoints), within `cap`.
+    fn room_for_vertex(&mut self) -> bool {
+        let (len, cap) = (self.vertices.len(), self.vertices.capacity());
+        if len < cap {
+            return true;
+        }
+        let target = cap.saturating_mul(2).max(1024).min(self.cap);
+        if target <= len {
+            return false;
+        }
+        let free = self.endpoints.saturating_mul(2).max(cap);
+        let extra = target.saturating_sub(free) as u64;
+        let bytes = (target - cap) as u64 * std::mem::size_of::<InkVertex>() as u64
+            + extra * LYON_BYTES_PER_EXTRA_VERTEX;
+        if !self.take(bytes) {
+            return false;
+        }
+        if self.vertices.try_reserve_exact(target - len).is_err() {
+            return false;
+        }
+        true
     }
 }
 
 impl GeometryBuilder for Sink {
     fn add_triangle(&mut self, a: VertexId, b: VertexId, c: VertexId) {
-        // Every id lyon passes came from `add_fill_vertex`, so it is below the vertex count.
-        if let (Ok(a), Ok(b), Ok(c)) = (u16::try_from(a.0), u16::try_from(b.0), u16::try_from(c.0))
-        {
-            self.indices.extend_from_slice(&[a, b, c]);
+        if self.refused.is_some() {
+            return;
         }
+        let (len, cap) = (self.indices.len(), self.indices.capacity());
+        if len + 3 > cap {
+            let target = cap.saturating_mul(2).max(len + 3).max(4096);
+            let bytes = (target - cap) as u64 * 4;
+            if !self.take(bytes) || self.indices.try_reserve_exact(target - len).is_err() {
+                self.refused = Some(Refusal::Budget);
+                return;
+            }
+        }
+        self.indices.extend_from_slice(&[a.0, b.0, c.0]);
     }
 
     fn abort_geometry(&mut self) {
-        self.reset(self.corner);
+        self.vertices.clear();
+        self.indices.clear();
     }
 }
 
 impl FillGeometryBuilder for Sink {
     fn add_fill_vertex(&mut self, mut v: FillVertex) -> Result<VertexId, GeometryBuilderError> {
+        if self.refused.is_some() {
+            return Err(GeometryBuilderError::TooManyVertices);
+        }
         let id = self.vertices.len();
-        if id >= MAX_MESH_VERTICES {
+        if id >= self.cap {
+            self.refused = Some(Refusal::TooLarge);
+            return Err(GeometryBuilderError::TooManyVertices);
+        }
+        if !self.room_for_vertex() {
+            self.refused = Some(Refusal::Budget);
             return Err(GeometryBuilderError::TooManyVertices);
         }
         let p = v.position();
@@ -223,25 +420,35 @@ impl FillGeometryBuilder for Sink {
             rgba,
             corner: self.corner,
         });
-        self.lo = [self.lo[0].min(p.x), self.lo[1].min(p.y)];
-        self.hi = [self.hi[0].max(p.x), self.hi[1].max(p.y)];
         Ok(VertexId::from_usize(id))
     }
 }
 
 /// How one lyon call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
+    /// The whole fill is in the sink.
     Done,
+    /// The fill passed the call's vertex bound.
     TooLarge,
+    /// The budget is exhausted: stop drawing.
+    Budget,
+    /// lyon could not tessellate the path: this piece is left out.
     Failed,
 }
 
-/// One fill call's tessellator and reusable lists.
+/// One fill call's tessellator, reusable lists and what they hold of the budget.
 struct Work {
     tol: f32,
+    limits: Limits,
+    budget: Budget,
     options: FillOptions,
     tess: FillTessellator,
     sink: Sink,
+    /// Budget held for the working lists, lyon and the id map (high-water marks).
+    held_work: u64,
+    held_lyon: u64,
+    held_remap: u64,
     nodes: Vec<Node>,
     keep: Vec<bool>,
     stack: Vec<(usize, usize)>,
@@ -249,21 +456,30 @@ struct Work {
     dirs: Vec<Option<[f32; 2]>>,
     normals: Vec<[f32; 2]>,
     discs: Vec<bool>,
+    remap: Vec<(u32, u16)>,
 }
 
 impl Work {
-    fn new(tol: f32) -> Work {
+    fn new(tol: f32, limits: Limits, budget: Budget) -> Work {
         Work {
             tol,
+            limits,
+            budget: budget.clone(),
             options: FillOptions::tolerance(tol).with_fill_rule(FillRule::NonZero),
             tess: FillTessellator::new(),
             sink: Sink {
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 corner: 0,
-                lo: [f32::INFINITY; 2],
-                hi: [f32::NEG_INFINITY; 2],
+                budget,
+                held: 0,
+                cap: limits.fill_vertices,
+                endpoints: 0,
+                refused: None,
             },
+            held_work: 0,
+            held_lyon: 0,
+            held_remap: 0,
             nodes: Vec::new(),
             keep: Vec::new(),
             stack: Vec::new(),
@@ -271,48 +487,97 @@ impl Work {
             dirs: Vec::new(),
             normals: Vec::new(),
             discs: Vec::new(),
+            remap: Vec::new(),
         }
     }
 
-    /// Fills `path` into the sink.
-    fn tessellate(&mut self, path: &Path, corner: u32) -> Outcome {
-        self.sink.reset(corner);
+    /// Raises a high-water mark `held` to `bytes`, charging the difference. False (and the ink
+    /// marked truncated) when the budget refuses.
+    fn hold(budget: &Budget, held: &mut u64, bytes: u64) -> bool {
+        if bytes <= *held {
+            return true;
+        }
+        if !charge(budget, bytes - *held) {
+            return false;
+        }
+        *held = bytes;
+        true
+    }
+
+    /// Gives every charge back (the fill is over and its lists are freed).
+    fn release(self) {
+        let total = self.held_work + self.held_lyon + self.held_remap + self.sink.held;
+        refund(&self.budget, total);
+    }
+
+    /// Fills `path` (`endpoints` endpoints, already charged) into the sink.
+    fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
+        #[cfg(test)]
+        calls::record(
+            path.iter()
+                .filter(|e| !matches!(e, lyon_tessellation::path::Event::End { .. }))
+                .count(),
+        );
+        self.sink.reset(corner, endpoints);
         let options = self.options;
         let (tess, sink) = (&mut self.tess, &mut self.sink);
-        match catch_unwind(AssertUnwindSafe(|| {
+        let result = catch_unwind(AssertUnwindSafe(|| {
             tess.tessellate_path(path, &options, sink)
-        })) {
-            Ok(Ok(())) => Outcome::Done,
-            Ok(Err(TessellationError::GeometryBuilder(GeometryBuilderError::TooManyVertices))) => {
-                Outcome::TooLarge
-            }
-            Ok(Err(_)) => Outcome::Failed,
-            Err(_) => {
+        }));
+        match (result, self.sink.refused) {
+            (_, Some(Refusal::TooLarge)) => Outcome::TooLarge,
+            (_, Some(Refusal::Budget)) => Outcome::Budget,
+            (Ok(Ok(())), None) => Outcome::Done,
+            (Ok(Err(_)), None) => Outcome::Failed,
+            (Err(_), None) => {
                 // Defence in depth: the inputs are finite and bounded, so lyon should never
-                // panic. Start from a fresh tessellator; the stroke (or piece) is left out.
+                // panic. Start from a fresh tessellator; the piece is left out.
                 tracing::warn!("outline tessellation panicked; the stroke is not drawn");
                 self.tess = FillTessellator::new();
-                self.sink.reset(corner);
+                self.sink.reset(corner, endpoints);
                 Outcome::Failed
             }
         }
     }
 
-    /// An erase area: one closed polygon through every point, filled nonzero.
-    fn area(&mut self, g: &StrokeGeom, out: &mut Out) {
+    /// Charges lyon's memory for a call of `endpoints` endpoints (high-water).
+    fn hold_lyon(&mut self, endpoints: usize) -> bool {
+        let bytes = endpoints as u64 * LYON_BYTES_PER_ENDPOINT;
+        Work::hold(&self.budget, &mut self.held_lyon, bytes)
+    }
+
+    /// Moves the sink's fill into `out`, charging the id map first. False when the budget refuses.
+    fn emit(&mut self, out: &mut Out) -> bool {
+        let bytes = self.sink.vertices.len() as u64 * REMAP_BYTES_PER_VERTEX;
+        Work::hold(&self.budget, &mut self.held_remap, bytes)
+            && out.append(&self.sink, &mut self.remap)
+    }
+
+    /// An erase area: one closed polygon through every point, filled nonzero. One with more points
+    /// than a call takes (or than one mesh holds) is left out before its path is built. False when
+    /// the budget refuses.
+    fn area(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
         let Some(first) = g.segs.first() else {
-            return;
+            return true;
         };
-        let points = std::iter::once(first.p0).chain(g.segs.iter().map(|s| s.p1));
-        if !points.clone().all(within_limit) {
+        let points = g.segs.len() + 1;
+        if points > self.limits.path_endpoints.min(MAX_MESH_VERTICES) {
+            tracing::debug!(points, "erase area too complex for one call; not drawn");
+            return true;
+        }
+        let corners = std::iter::once(first.p0).chain(g.segs.iter().map(|s| s.p1));
+        if !corners.clone().all(within_limit) {
             tracing::debug!("erase area outside the drawable range; not drawn");
-            return;
+            return true;
+        }
+        if !self.hold_lyon(points) {
+            return false;
         }
         let attrs = channels(first.rgba);
         let mut b = Path::builder_with_attributes(4);
-        b.reserve(g.segs.len() + 2, 0);
+        b.reserve(points, 0);
         let mut started = false;
-        for p in points {
+        for p in corners {
             if started {
                 b.line_to(point(p[0], p[1]), &attrs);
             } else {
@@ -322,24 +587,29 @@ impl Work {
         }
         b.end(true);
         let path = b.build();
-        match self.tessellate(&path, corner(CORNER_FILL, g.grain)) {
-            Outcome::Done => {
-                out.append(&self.sink);
-            }
+        match self.tessellate(&path, corner(CORNER_FILL, g.grain), points) {
+            Outcome::Done => self.emit(out),
+            Outcome::Budget => false,
             Outcome::TooLarge | Outcome::Failed => {
-                tracing::debug!(
-                    points = g.segs.len() + 1,
-                    "erase area too complex for one mesh; not drawn"
-                );
+                tracing::debug!(points, "erase area too complex for one mesh; not drawn");
+                true
             }
         }
     }
 
-    /// A translucent stroke: simplified, offset, capped, discs at folds, filled nonzero, split in
-    /// halves while a piece is too large for one mesh.
-    fn stroke(&mut self, g: &StrokeGeom, out: &mut Out) {
-        if !self.load(g) {
-            return;
+    /// A translucent stroke: simplified, offset, capped, discs at folds, filled nonzero by one
+    /// lyon call (pieces only past the call bounds). False when the budget refuses.
+    fn stroke(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
+        let points = g.segs.len() as u64 + 1;
+        if !Work::hold(
+            &self.budget,
+            &mut self.held_work,
+            points * WORK_BYTES_PER_POINT,
+        ) {
+            return false;
+        }
+        if !self.load(g) || !self.reserve_lists() {
+            return true;
         }
         simplify(&self.nodes, self.tol, &mut self.keep, &mut self.stack);
         self.kept.clear();
@@ -352,35 +622,98 @@ impl Work {
         );
         let grain = corner(CORNER_FILL, g.grain);
         if !self.directions() {
-            self.dot(g.cap.into(), grain, out);
-            return;
+            return self.dot(g.cap.into(), grain, out);
         }
         self.offsets();
         let last = self.kept.len().saturating_sub(1);
         let end = End::from(g.cap);
         let mut pieces = vec![(0, last, end, end)];
         while let Some((lo, hi, start, finish)) = pieces.pop() {
+            let n = self.endpoints(lo, hi, start, finish);
+            if n > self.limits.path_endpoints {
+                self.split(&mut pieces, lo, hi, start, finish);
+                continue;
+            }
+            if !self.hold_lyon(n) {
+                return false;
+            }
             let path = self.outline_path(lo, hi, start, finish);
-            match self.tessellate(&path, grain) {
+            match self.tessellate(&path, grain, n) {
                 Outcome::Done => {
-                    if !out.append(&self.sink) {
-                        return;
+                    if !self.emit(out) {
+                        return false;
                     }
                 }
-                Outcome::TooLarge if hi - lo >= 2 => {
-                    // Split at the middle segment; the halves share their flat edge there. Right
-                    // half pushed first so the left one is drawn first.
-                    let mid = lo + (hi - lo) / 2;
-                    pieces.push((mid, hi, End::Butt, finish));
-                    pieces.push((lo, mid, start, End::Butt));
-                }
-                Outcome::TooLarge | Outcome::Failed => {
+                Outcome::TooLarge => self.split(&mut pieces, lo, hi, start, finish),
+                Outcome::Budget => return false,
+                Outcome::Failed => {
                     tracing::debug!(points = hi - lo + 1, "outline piece not drawn");
                 }
             }
         }
+        true
     }
 
+    /// Queues the two halves of a piece too large for one call, split at [`Work::split_point`]
+    /// (right half first, so the left one is drawn first). A piece of one segment cannot be split
+    /// and is left out (it is far below every bound, so this does not happen).
+    fn split(
+        &self,
+        pieces: &mut Vec<(usize, usize, End, End)>,
+        lo: usize,
+        hi: usize,
+        start: End,
+        end: End,
+    ) {
+        if hi - lo < 2 {
+            tracing::debug!("outline piece too large and not splittable; not drawn");
+            return;
+        }
+        let s = self.split_point(lo, hi);
+        pieces.push((s, hi, End::Butt, end));
+        pieces.push((lo, s, start, End::Butt));
+    }
+
+    /// Where a piece too large for one call is split: the kept point without a disc nearest the
+    /// middle, so both halves end in the same flat edge and no disc is drawn by both; the middle
+    /// itself when every inner point has a disc.
+    fn split_point(&self, lo: usize, hi: usize) -> usize {
+        let mid = lo + (hi - lo) / 2;
+        (0..=(hi - lo) / 2)
+            .flat_map(|d| [mid.checked_sub(d), mid.checked_add(d)])
+            .flatten()
+            .find(|&i| i > lo && i < hi && self.discs.get(i) == Some(&false))
+            .unwrap_or(mid)
+    }
+
+    /// The endpoints [`Work::outline_path`] builds for this piece, counted without building it:
+    /// both sides (one point per kept point, two at a disc point where the normals differ), the
+    /// caps and the discs.
+    fn endpoints(&self, lo: usize, hi: usize, start: End, end: End) -> usize {
+        let mut n = 0_usize;
+        for i in lo..=hi {
+            if let Some((_, arrive, leave)) = self.joint(i) {
+                let side =
+                    usize::from(i > lo) + usize::from(i < hi && (i == lo || leave != arrive));
+                n = n.saturating_add(2 * side);
+            }
+        }
+        let cap = |i: usize, e: End| match (e, self.kept.get(i)) {
+            (End::Round, Some(k)) => cap_segments(k.r, self.tol) as usize - 1,
+            (End::Square, Some(_)) => 2,
+            _ => 0,
+        };
+        n = n
+            .saturating_add(cap(hi, end))
+            .saturating_add(cap(lo, start));
+        let first_disc = if start == End::Butt { lo + 1 } else { lo };
+        for i in first_disc..=hi {
+            if let (Some(true), Some(k)) = (self.discs.get(i), self.kept.get(i)) {
+                n = n.saturating_add(disc_points(k.r, self.tol));
+            }
+        }
+        n
+    }
     /// Reads `g`'s centreline into `nodes`: the start of every segment, then the last end. False
     /// when there is nothing to draw, the stroke leaves the drawable range, or no memory.
     fn load(&mut self, g: &StrokeGeom) -> bool {
@@ -410,6 +743,27 @@ impl Work {
             tracing::debug!("stroke outside the drawable range; not drawn");
         }
         drawable
+    }
+
+    /// Room in every working list for the loaded stroke, reserved exactly (and fallibly), so the
+    /// lists hold no more than the [`WORK_BYTES_PER_POINT`] charged for them. False (with a warning)
+    /// when memory is short.
+    fn reserve_lists(&mut self) -> bool {
+        let n = self.nodes.len();
+        self.keep.clear();
+        self.kept.clear();
+        self.dirs.clear();
+        self.normals.clear();
+        self.discs.clear();
+        let ok = self.keep.try_reserve_exact(n).is_ok()
+            && self.kept.try_reserve_exact(n).is_ok()
+            && self.dirs.try_reserve_exact(n).is_ok()
+            && self.normals.try_reserve_exact(n).is_ok()
+            && self.discs.try_reserve_exact(n).is_ok();
+        if !ok {
+            tracing::warn!("no memory for an outline; the stroke is not drawn");
+        }
+        ok
     }
 
     /// Unit direction of every kept segment; a segment too short to have one borrows its
@@ -525,8 +879,7 @@ impl Work {
     /// covers the wedge between them.
     fn outline_path(&self, lo: usize, hi: usize, start: End, end: End) -> Path {
         let mut b = Path::builder_with_attributes(4);
-        let count = hi.saturating_sub(lo) + 1;
-        b.reserve(4 * count + 2 * MAX_ARC_SEGMENTS as usize, 0);
+        b.reserve(self.endpoints(lo, hi, start, end), 0);
         let mut first = true;
         let mut emit =
             |b: &mut lyon_tessellation::path::BuilderWithAttributes, p: [f32; 2], rgba: u32| {
@@ -611,15 +964,15 @@ impl Work {
     }
 
     /// A stroke whose points all coincide: a disc (round) or an axis-aligned square (square cap)
-    /// of its largest radius.
-    fn dot(&mut self, cap: End, grain: u32, out: &mut Out) {
+    /// of its largest radius. False when the budget refuses.
+    fn dot(&mut self, cap: End, grain: u32, out: &mut Out) -> bool {
         let Some(first) = self.kept.first().copied() else {
-            return;
+            return true;
         };
         let r = self.kept.iter().map(|n| n.r).fold(first.r, f32::max);
         let centre = Node { r, ..first };
         let mut b = Path::builder_with_attributes(4);
-        if cap == End::Square {
+        let n = if cap == End::Square {
             let attrs = channels(centre.rgba);
             let [x, y] = centre.p;
             b.begin(point(x + r, y + r), &attrs);
@@ -627,12 +980,19 @@ impl Work {
             b.line_to(point(x - r, y - r), &attrs);
             b.line_to(point(x - r, y + r), &attrs);
             b.end(true);
+            4
         } else {
             disc(&mut b, &centre, [0.0, 1.0], self.tol);
+            disc_points(r, self.tol)
+        };
+        if !self.hold_lyon(n) {
+            return false;
         }
         let path = b.build();
-        if let Outcome::Done = self.tessellate(&path, grain) {
-            out.append(&self.sink);
+        match self.tessellate(&path, grain, n) {
+            Outcome::Done => self.emit(out),
+            Outcome::Budget => false,
+            Outcome::TooLarge | Outcome::Failed => true,
         }
     }
 }
@@ -730,7 +1090,7 @@ fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) 
     let n = if closed {
         // A full circle: the half-turn count, even so both offset points are vertices (the
         // half-turn formula already has twice the segments the tolerance needs).
-        (per_half + per_half % 2).max(4)
+        disc_points(r, tol) as u32
     } else {
         per_half
     };
@@ -743,6 +1103,12 @@ fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) 
         points.push(add(c, scale(v, r)));
     }
     points
+}
+
+/// Endpoints of a disc subpath at radius `r` and tolerance `tol` (see [`arc`]).
+fn disc_points(r: f32, tol: f32) -> usize {
+    let per_half = cap_segments(r, tol);
+    (per_half + per_half % 2).max(4) as usize
 }
 
 /// Adds a closed disc subpath of `n`'s radius around it, starting at its normal `nrm`, turning
@@ -1073,7 +1439,7 @@ mod tests {
     /// covered twice.
     fn coverage_fast(
         v: &[InkVertex],
-        ix: &[u16],
+        ix: &[u32],
         pts: &[[f32; 2]],
         r_min: f32,
         step: f32,
@@ -1304,7 +1670,7 @@ mod tests {
         let pts: Vec<[f32; 2]> = (0..40)
             .map(|i| [i as f32 * 1.5, if (i / 4) % 2 == 0 { 0.0 } else { 6.0 }])
             .collect();
-        let mut w = Work::new(0.25);
+        let mut w = Work::new(0.25, Limits::DEFAULT, None);
         assert!(w.load(&chain(&pts, 7.5, Cap::Round)));
         simplify(&w.nodes, w.tol, &mut w.keep, &mut w.stack);
         w.kept = w
@@ -1367,7 +1733,7 @@ mod tests {
                 [80.0 * a.sin(), 80.0 * (1.0 - a.cos())]
             })
             .collect();
-        let mut w = Work::new(0.25);
+        let mut w = Work::new(0.25, Limits::DEFAULT, None);
         assert!(w.load(&chain(&pts, 5.0, Cap::Round)));
         simplify(&w.nodes, w.tol, &mut w.keep, &mut w.stack);
         w.kept = w
@@ -1390,18 +1756,25 @@ mod tests {
         let mut out = Out {
             head: base,
             tail: Vec::new(),
+            limit: MAX_MESH_VERTICES,
         };
         for (lo, hi, s, e) in [
             (0, mid, End::Round, End::Butt),
             (mid, m, End::Butt, End::Round),
         ] {
             let path = w.outline_path(lo, hi, s, e);
-            assert!(matches!(w.tessellate(&path, CORNER_FILL), Outcome::Done));
-            assert!(out.append(&w.sink));
+            let n = w.endpoints(lo, hi, s, e);
+            assert!(matches!(w.tessellate(&path, CORNER_FILL, n), Outcome::Done));
+            assert!(out.append(&w.sink, &mut Vec::new()));
         }
         let kept: Vec<[f32; 2]> = w.kept.iter().map(|n| n.p).collect();
-        let (twice, holes, inside) =
-            coverage_fast(&out.head.vertices, &out.head.indices, &kept, 5.0, 0.25);
+        let (twice, holes, inside) = coverage_fast(
+            &out.head.vertices,
+            &wide(&out.head.indices),
+            &kept,
+            5.0,
+            0.25,
+        );
         assert!(inside > 1000);
         assert_eq!(
             (twice, holes),
@@ -1493,13 +1866,319 @@ mod tests {
                 })
                 .collect()
         };
-        // Positive control: 30,000 corners fit one mesh and fill the disc.
-        let (v, ix, _) = fill_all(area_geom(&ring(30_000)), 0.25);
-        assert!(v.len() >= 30_000 && v.len() <= MAX_MESH_VERTICES);
+        // Positive control: 16,000 corners (under the 16,384-endpoint call bound) fill the disc.
+        let (v, ix, _) = fill_all(area_geom(&ring(16_000)), 0.25);
+        assert!(v.len() >= 16_000 && v.len() <= MAX_MESH_VERTICES);
         assert!((area_of(&v, &ix) / (PI * 1.0e6) - 1.0).abs() < 1e-3);
         // 70,000 corners cannot: left out, nothing half-drawn.
         let (v, ix, _) = fill_all(area_geom(&ring(70_000)), 0.25);
         assert!(v.is_empty() && ix.is_empty());
+    }
+
+    // Fix round 1 (review I1, I2): whole-stroke fills, partitioned output, bounded lyon calls.
+
+    /// `ix` as `u32`.
+    fn wide(ix: &[u16]) -> Vec<u32> {
+        ix.iter().map(|&i| u32::from(i)).collect()
+    }
+
+    /// Every run of a fill (head, then overflow), merged into one vertex list with `u32` indices.
+    fn merged(mut run: Run) -> (Vec<InkVertex>, Vec<u32>, Vec<usize>) {
+        let overflow = std::mem::take(&mut run.overflow);
+        let (mut v, mut ix, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
+        for r in std::iter::once(run).chain(overflow) {
+            assert!(r.indices.iter().all(|&i| usize::from(i) < r.vertices.len()));
+            let base = v.len() as u32;
+            ix.extend(r.indices.iter().map(|&i| base + u32::from(i)));
+            sizes.push(r.vertices.len());
+            v.extend(r.vertices);
+        }
+        (v, ix, sizes)
+    }
+
+    /// The triangles of `v`/`ix` as sorted position-and-colour triples, each triangle rotated to
+    /// start at its smallest corner (orientation kept): equal lists mean the same triangles.
+    fn triangle_set(v: &[InkVertex], ix: &[u32]) -> Vec<[(u32, u32, u32); 3]> {
+        let key = |i: u32| {
+            let p = v[i as usize];
+            (p.p0[0].to_bits(), p.p0[1].to_bits(), p.rgba)
+        };
+        let mut set: Vec<[(u32, u32, u32); 3]> = ix
+            .chunks(3)
+            .map(|t| {
+                let k = [key(t[0]), key(t[1]), key(t[2])];
+                let m = (0..3).min_by_key(|&j| k[j]).unwrap();
+                [k[m], k[(m + 1) % 3], k[(m + 2) % 3]]
+            })
+            .collect();
+        set.sort_unstable();
+        set
+    }
+
+    /// A Work with `g` loaded, simplified and offset, as `stroke` prepares it.
+    fn prepared(g: &StrokeGeom, tol: f32) -> Work {
+        let mut w = Work::new(tol, Limits::DEFAULT, None);
+        assert!(w.load(g));
+        simplify(&w.nodes, w.tol, &mut w.keep, &mut w.stack);
+        w.kept = w
+            .nodes
+            .iter()
+            .zip(&w.keep)
+            .filter(|(_, k)| **k)
+            .map(|(n, _)| *n)
+            .collect();
+        assert!(w.directions());
+        w.offsets();
+        w
+    }
+
+    /// Endpoints of a built path (each `begin` and `line_to`).
+    fn path_endpoints(path: &Path) -> usize {
+        path.iter()
+            .filter(|e| !matches!(e, lyon_tessellation::path::Event::End { .. }))
+            .count()
+    }
+
+    /// A dense zigzag (1.5-unit steps, ±6 every 4 points): the inner offset folds at every turn.
+    fn zigzag(n: usize) -> Vec<[f32; 2]> {
+        (0..n)
+            .map(|i| [i as f32 * 1.5, if (i / 4) % 2 == 0 { 0.0 } else { 6.0 }])
+            .collect()
+    }
+
+    #[test]
+    fn endpoints_are_counted_exactly_before_any_path_is_built() {
+        let wavy: Vec<[f32; 2]> = (0..60)
+            .map(|i| [i as f32 * 2.0, (i as f32 * 0.4).sin() * 5.0])
+            .collect();
+        for (pts, r, cap) in [
+            (zigzag(80), 7.5, Cap::Round),
+            (zigzag(41), 3.0, Cap::Square),
+            (wavy, 2.0, Cap::Round),
+        ] {
+            let w = prepared(&chain(&pts, r, cap), 0.25);
+            let m = w.kept.len() - 1;
+            let ends = [End::Round, End::Square, End::Butt];
+            for (lo, hi) in [(0, m), (0, m / 2), (m / 3, m), (1, 2)] {
+                for &s in &ends {
+                    for &e in &ends {
+                        let path = w.outline_path(lo, hi, s, e);
+                        assert_eq!(
+                            w.endpoints(lo, hi, s, e),
+                            path_endpoints(&path),
+                            "{lo}..{hi} {s:?} {e:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stroke_within_the_bound_is_tessellated_whole_and_its_meshes_never_overlap() {
+        // Meshes of at most 400 vertices force the 1,500-odd vertices of one whole fill into
+        // several meshes: they must come from one lyon call and share no area.
+        let pts = zigzag(80);
+        calls::take();
+        let limits = Limits {
+            mesh_vertices: 400,
+            ..Limits::DEFAULT
+        };
+        let run = fill_with(
+            Run::pending(
+                InkClass::Translucent,
+                Blend::Multiply,
+                vec![chain(&pts, 7.5, Cap::Round)],
+            ),
+            0.25,
+            limits,
+        );
+        assert_eq!(calls::take().0, 1, "one lyon call for the whole stroke");
+        let (v, ix, sizes) = merged(run);
+        assert!(
+            sizes.len() >= 4 && sizes.iter().all(|&n| n <= 400),
+            "{sizes:?}"
+        );
+        let (twice, holes, inside) = coverage_fast(&v, &ix, &pts, 7.5, 0.25);
+        assert!(inside > 5000);
+        assert_eq!(
+            (twice, holes),
+            (0, 0),
+            "the meshes neither overlap nor leave a gap"
+        );
+    }
+
+    #[test]
+    fn the_triangles_of_a_stroke_just_under_the_bound_are_partitioned_exactly() {
+        // Wide discs over a dense zigzag: more than 65,535 vertices from at most 16,384 endpoints.
+        // The longest zigzag whose outline stays within the bound.
+        let ends = |n: usize| {
+            let w = prepared(&chain(&zigzag(n), 45.0, Cap::Round), 0.25);
+            w.endpoints(0, w.kept.len() - 1, End::Round, End::Round)
+        };
+        let (mut lo, mut hi) = (100, 4_000);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if ends(mid) <= Limits::DEFAULT.path_endpoints {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let g = chain(&zigzag(lo), 45.0, Cap::Round);
+        let mut w = prepared(&g, 0.25);
+        let m = w.kept.len() - 1;
+        let n = w.endpoints(0, m, End::Round, End::Round);
+        assert!(
+            n > Limits::DEFAULT.path_endpoints * 7 / 8 && n <= Limits::DEFAULT.path_endpoints,
+            "{n}"
+        );
+        let path = w.outline_path(0, m, End::Round, End::Round);
+        assert!(matches!(
+            w.tessellate(&path, corner(CORNER_FILL, 0.0), n),
+            Outcome::Done
+        ));
+        let whole_v = w.sink.vertices.clone();
+        let whole_ix: Vec<u32> = w.sink.indices.clone();
+        assert!(whole_v.len() > MAX_MESH_VERTICES, "{}", whole_v.len());
+        let mut run = Run::new(
+            InkClass::Translucent,
+            Blend::Multiply,
+            &Some(crate::ink::builder::InkBudget::new(u64::MAX / 2)),
+        );
+        run.pending = vec![g];
+        calls::take();
+        let (v, ix, sizes) = merged(fill(run, 0.25));
+        assert_eq!(calls::take(), (1, n), "the whole stroke in one call");
+        assert!(
+            sizes.len() >= 2 && sizes.iter().all(|&s| s <= MAX_MESH_VERTICES),
+            "{sizes:?}"
+        );
+        assert_eq!(
+            triangle_set(&v, &ix),
+            triangle_set(&whole_v, &whole_ix),
+            "every triangle exactly once"
+        );
+    }
+
+    /// A square wave of `n` edges 40 long, each bowed by 1.5 (so its inner points are kept, with no
+    /// disc), turning 90° at every corner (a disc there). Nothing in it folds back, so a split that
+    /// is not at a corner cannot overlap.
+    fn square_wave(n: usize) -> Vec<[f32; 2]> {
+        let dirs = [[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        let mut pts = vec![[0.0_f32, 0.0]];
+        for k in 0..n {
+            let d = dirs[k % 4];
+            let [x0, y0] = *pts.last().unwrap();
+            for j in 1..=20 {
+                let t = j as f32 / 20.0;
+                let bow = 1.5 * (PI * t).sin();
+                pts.push([
+                    x0 + 40.0 * t * d[0] + bow * d[1],
+                    y0 + 40.0 * t * d[1] - bow * d[0],
+                ]);
+            }
+        }
+        pts
+    }
+
+    /// A square wave trimmed at both ends until the middle kept point is a corner (a disc point), and
+    /// its prepared Work.
+    fn cusp_in_the_middle() -> (Vec<[f32; 2]>, Work) {
+        let full = square_wave(12);
+        (0..40 * 40)
+            .find_map(|j| {
+                let (a, b) = (j / 40, j % 40);
+                let pts = full[a..full.len() - b].to_vec();
+                let w = prepared(&chain(&pts, 3.0, Cap::Round), 0.25);
+                let m = w.kept.len() - 1;
+                w.discs[m / 2].then_some((pts, w))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn split_point_is_the_point_without_a_disc_nearest_the_middle() {
+        let (_, w) = cusp_in_the_middle();
+        let m = w.kept.len() - 1;
+        let mid = m / 2;
+        assert!(w.discs[mid], "the test needs a disc at the middle point");
+        let s = w.split_point(0, m);
+        assert!(!w.discs[s] && s > 0 && s < m);
+        let nearest = (1..m)
+            .filter(|&i| !w.discs[i])
+            .map(|i| i.abs_diff(mid))
+            .min()
+            .unwrap();
+        assert_eq!(s.abs_diff(mid), nearest);
+        // A piece with no point free of discs falls back to its middle.
+        let z = prepared(&chain(&zigzag(40), 7.5, Cap::Round), 0.25);
+        let zm = z.kept.len() - 1;
+        if (1..zm).all(|i| z.discs[i]) {
+            assert_eq!(z.split_point(0, zm), zm / 2);
+        }
+    }
+
+    #[test]
+    fn a_stroke_past_the_bound_is_split_before_lyon_where_no_disc_doubles_up() {
+        // One endpoint too many for one call: exactly one split, and the middle point is a corner.
+        let (pts, w) = cusp_in_the_middle();
+        let m = w.kept.len() - 1;
+        let n = w.endpoints(0, m, End::Round, End::Round);
+        let limits = Limits {
+            path_endpoints: n - 1,
+            ..Limits::DEFAULT
+        };
+        calls::take();
+        let run = fill_with(
+            Run::pending(
+                InkClass::Translucent,
+                Blend::Multiply,
+                vec![chain(&pts, 3.0, Cap::Round)],
+            ),
+            0.25,
+            limits,
+        );
+        let (calls_made, most) = calls::take();
+        assert!(
+            calls_made == 2 && most < n,
+            "{calls_made} calls, at most {most} of {n} endpoints"
+        );
+        let (v, ix, _) = merged(run);
+        let (twice, holes, inside) = coverage_fast(&v, &ix, &pts, 3.0, 0.25);
+        assert!(inside > 2000);
+        assert_eq!(
+            (twice, holes),
+            (0, 0),
+            "split points have no disc, so nothing is drawn twice"
+        );
+    }
+
+    #[test]
+    fn an_erase_area_over_65535_points_is_skipped_before_its_path_is_built() {
+        let ring = |n: usize| -> Vec<[f32; 2]> {
+            (0..n)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / n as f32;
+                    [1000.0 * a.cos(), 1000.0 * a.sin()]
+                })
+                .collect()
+        };
+        // An ample budget, so only the point count can refuse it.
+        let mut run = Run::new(
+            InkClass::Eraser,
+            Blend::DestinationOut,
+            &Some(crate::ink::builder::InkBudget::new(u64::MAX / 2)),
+        );
+        run.pending = vec![area_geom(&ring(70_000))];
+        calls::take();
+        let run = fill(run, 0.25);
+        assert!(run.vertices.is_empty() && run.overflow.is_empty());
+        assert_eq!(calls::take().0, 0, "no path built, no lyon call");
+        // Positive control: a small area is filled by one call.
+        let (v, ..) = fill_all(area_geom(&ring(1_000)), 0.25);
+        assert!(!v.is_empty());
+        assert_eq!(calls::take().0, 1);
     }
 
     proptest::proptest! {
@@ -1530,7 +2209,7 @@ mod tests {
             let (v, ix, _) = fill_all(g, tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
-            let (twice, holes, _) = coverage_fast(&v, &ix, &pts, r0, 0.25);
+            let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
             proptest::prop_assert_eq!((twice, holes), (0, 0));
             // A square cap reaches r·√2 diagonally from the end point.
             let reach = (r0 + taper) * if square { std::f32::consts::SQRT_2 } else { 1.0 } + 0.01;
@@ -1539,5 +2218,27 @@ mod tests {
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
             }
         }
+    }
+}
+
+/// What the lyon calls of this thread were given (tests only): calls and the most path endpoints.
+#[cfg(test)]
+pub(crate) mod calls {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn record(endpoints: usize) {
+        CALLS.with(|c| {
+            let (n, most) = c.get();
+            c.set((n + 1, most.max(endpoints)));
+        });
+    }
+
+    /// `(calls, most endpoints)` since the last call, which resets them.
+    pub(crate) fn take() -> (usize, usize) {
+        CALLS.with(|c| c.replace((0, 0)))
     }
 }

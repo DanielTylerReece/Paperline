@@ -202,6 +202,18 @@ pub(crate) fn truncated(budget: &Budget) -> bool {
     budget.as_ref().is_some_and(|b| b.truncated())
 }
 
+/// Gives back `bytes` taken by [`charge`] (nothing without a budget).
+pub(crate) fn refund(budget: &Budget, bytes: u64) {
+    if let Some(b) = budget {
+        b.refund(bytes);
+    }
+}
+
+/// Budget bytes of a queued stroke: its segment list, held until `outline::fill` draws it.
+pub(crate) fn queued_bytes(g: &StrokeGeom) -> u64 {
+    g.segs.capacity() as u64 * std::mem::size_of::<Seg>() as u64
+}
+
 /// Accumulates one layer's meshes in draw order (spec §8.4: per page, layer and chunk).
 pub struct MeshBuilder {
     layer: u8,
@@ -327,17 +339,24 @@ impl MeshBuilder {
         self.open = Some(run);
     }
 
-    /// Queues a translucent stroke; its outline is tessellated when its run closes.
+    /// Queues a translucent stroke; its outline is tessellated when its run closes. Its segment
+    /// list counts against the budget while it waits; one the budget cannot hold is dropped.
     pub(crate) fn push_outline(&mut self, g: StrokeGeom) {
         self.strokes += 1;
+        if !charge(&self.budget, queued_bytes(&g)) {
+            return;
+        }
         let mut run = self.run_for(&g, true);
         run.pending.push(g);
         self.open = Some(run);
     }
 
-    /// Queues an erase-area polygon; it is filled when its run closes.
+    /// Queues an erase-area polygon; it is filled when its run closes (budgeted like an outline).
     pub(crate) fn push_area(&mut self, g: StrokeGeom) {
         self.strokes += 1;
+        if !charge(&self.budget, queued_bytes(&g)) {
+            return;
+        }
         let mut run = self.run_for(&g, true);
         run.pending.push(g);
         self.open = Some(run);
@@ -440,16 +459,19 @@ impl Run {
     }
 
     /// A run of queued strokes `geoms`, as a builder hands it to `outline::fill`, with a page's
-    /// budget (`crate::ink::PAGE_INK_BUDGET`).
+    /// budget (`crate::ink::PAGE_INK_BUDGET`) already charged for their segment lists.
     #[cfg(test)]
     pub(crate) fn pending(class: InkClass, blend: Blend, geoms: Vec<StrokeGeom>) -> Run {
+        let budget = Some(InkBudget::new(crate::ink::PAGE_INK_BUDGET));
+        for g in &geoms {
+            assert!(
+                charge(&budget, queued_bytes(g)),
+                "test strokes fit the budget"
+            );
+        }
         Run {
             pending: geoms,
-            ..Run::new(
-                class,
-                blend,
-                &Some(InkBudget::new(crate::ink::PAGE_INK_BUDGET)),
-            )
+            ..Run::new(class, blend, &budget)
         }
     }
 }
@@ -1087,18 +1109,21 @@ mod tests {
         }
         let all: usize = b.finish().iter().map(|m| m.vertices.len()).sum();
         assert_eq!(all, 40 * v1);
-        // Room for three and a half strokes: exactly three are drawn (a fill is appended whole or
-        // not at all), and the lists hold no more than the budget.
-        let bytes = 3 * stroke_bytes + stroke_bytes / 2 + MESH_HEADER;
+        // 400 kB: the queued lists, lyon's estimate and the working lists (about 250 kB for these
+        // strokes) plus a few fills. Some strokes are drawn, each whole (a fill is kept whole or not
+        // at all), the rest are left out, and the meshes hold no more than the budget.
+        let _ = stroke_bytes;
+        let bytes = 400_000;
         let budget = InkBudget::new(bytes);
         let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
         for _ in 0..40 {
             b.push_outline(translucent(30));
         }
         let meshes = b.finish();
-        assert_eq!(
-            meshes.iter().map(|m| m.vertices.len()).sum::<usize>(),
-            3 * v1
+        let drawn: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+        assert!(
+            drawn.is_multiple_of(v1) && drawn >= v1 && drawn < 40 * v1,
+            "{drawn} of 40 × {v1}"
         );
         let held: u64 = meshes
             .iter()
@@ -1120,5 +1145,32 @@ mod tests {
         t.area = true;
         b.push_area(t);
         assert_eq!(b.strokes(), 3);
+    }
+
+    #[test]
+    fn queued_strokes_count_against_the_budget_while_they_wait() {
+        let translucent = || {
+            let mut g = chain(1000, 0xFF);
+            g.class = InkClass::Translucent;
+            g.blend = Blend::Multiply;
+            g
+        };
+        let one = queued_bytes(&translucent());
+        assert_eq!(one, 1000 * 28, "a segment list of 1,000 segments is 28 kB");
+        // Room for ten queued lists: the eleventh and later are dropped, not held.
+        let budget = InkBudget::new(10 * one);
+        let mut b = MeshBuilder::with_budget(0, 0.25, 0, Arc::clone(&budget));
+        for _ in 0..100 {
+            b.push_outline(translucent());
+        }
+        assert_eq!(b.open.as_ref().map(|r| r.pending.len()), Some(10));
+        assert!(budget.truncated());
+        assert_eq!(budget.left.load(Ordering::Acquire), 0);
+        // Positive control: unbounded, all 100 wait for their run to close.
+        let mut b = MeshBuilder::new(0, 0.25, 0);
+        for _ in 0..100 {
+            b.push_outline(translucent());
+        }
+        assert_eq!(b.open.as_ref().map(|r| r.pending.len()), Some(100));
     }
 }
