@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Auth tests (Task B3) against a wiremock server; the clock is injected (thread-local, so each
-//! current-thread test owns its own).
+//! current-thread test owns its own). `clock` stands still while a request runs; `live_clock` also
+//! runs with real time (sped up), so a slow `user/new` takes clock time as it does in the product.
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use pl_secrets::memory::MemoryStore;
@@ -27,6 +28,8 @@ const DEVICE: Uuid = uuid::uuid!("22222222-0000-4000-8000-000000000001");
 
 thread_local! {
     static NOW: Cell<i64> = const { Cell::new(1_000_000) };
+    static LIVE_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LIVE_SPEED: Cell<i64> = const { Cell::new(1) };
 }
 
 fn clock() -> i64 {
@@ -35,6 +38,20 @@ fn clock() -> i64 {
 
 fn advance(ms: i64) {
     NOW.with(|now| now.set(now.get() + ms));
+}
+
+/// `clock` plus the real time since `go_live`, times its speed.
+fn live_clock() -> i64 {
+    let elapsed = LIVE_START.with(Cell::get).map_or(0, |start| {
+        i64::try_from(start.elapsed().as_millis()).unwrap()
+    });
+    clock() + elapsed * LIVE_SPEED.with(Cell::get)
+}
+
+/// Starts `live_clock`: from now on it runs `speed` times faster than real time.
+fn go_live(speed: i64) {
+    LIVE_START.with(|start| start.set(Some(Instant::now())));
+    LIVE_SPEED.with(|s| s.set(speed));
 }
 
 /// A JWT built at run time (a literal would trip the secret scanner, and these are not secrets).
@@ -111,6 +128,21 @@ async fn hits(server: &MockServer, p: &str) -> usize {
         .count()
 }
 
+/// Whether `token` is `expected` (a bool, so a failing assertion prints no token).
+fn same(token: &Secret, expected: &str) -> bool {
+    token.expose() == expected.as_bytes()
+}
+
+/// Whether the keyring holds the test device token (a bool, so a failing assertion prints no token).
+async fn holds_device_token(store: &MemoryStore) -> bool {
+    stored(store).await.as_deref() == Some(&b"device.tok.en"[..])
+}
+
+/// Whether the keyring holds nothing for the test key.
+async fn holds_nothing(store: &MemoryStore) -> bool {
+    stored(store).await.is_none()
+}
+
 async fn stored(store: &MemoryStore) -> Option<Vec<u8>> {
     store
         .get(&key())
@@ -126,6 +158,61 @@ async fn paired() -> (MockServer, Arc<MemoryStore>, Auth) {
     let auth = auth_for(&server.uri(), store.clone());
     auth.pair("abcdefgh").await.unwrap();
     (server, store, auth)
+}
+
+/// [`paired`] on `live_clock` running `speed` times real time; then `user/new` answers `reply` after `delay`
+/// (real time).
+async fn paired_live(speed: i64, reply: ResponseTemplate, delay: Duration) -> (MockServer, Auth) {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("intgr docedit sync:tortoise")).await;
+    go_live(speed);
+    let auth = Auth::new(
+        http(),
+        ServerKind::rmfakecloud(&server.uri()).unwrap(),
+        Arc::new(MemoryStore::new()),
+        "server-scope".to_owned(),
+        DEVICE,
+    )
+    .with_clock(live_clock);
+    auth.pair("abcdefgh").await.unwrap();
+    server.reset().await;
+    Mock::given(path("/token/json/2/user/new"))
+        .respond_with(reply.set_delay(delay))
+        .mount(&server)
+        .await;
+    (server, auth)
+}
+
+/// A working keyring whose deletes fail while `refuse` is set.
+struct StickyStore {
+    inner: MemoryStore,
+    refuse: AtomicBool,
+}
+
+impl SecretStore for StickyStore {
+    fn get<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<Option<Secret>, SecretError>> {
+        self.inner.get(key)
+    }
+    fn set<'a>(
+        &'a self,
+        key: &'a SecretKey,
+        value: Secret,
+    ) -> BoxFuture<'a, Result<(), SecretError>> {
+        self.inner.set(key, value)
+    }
+    fn delete<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
+        if self.refuse.load(Ordering::SeqCst) {
+            Box::pin(async { Err(SecretError::Locked) })
+        } else {
+            self.inner.delete(key)
+        }
+    }
+    fn backend_name(&self) -> &str {
+        "sticky test keyring"
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
 }
 
 /// A keyring that refuses everything (locked collection).
@@ -217,6 +304,31 @@ async fn probe_recognises_rmfakecloud_and_never_probes_the_official_cloud() {
             .unwrap();
         assert_eq!(result.is_rmfakecloud, expected);
     }
+    // A busy or restarting server is an error to retry, not "not rmfakecloud".
+    for status in [429u16, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "7"))
+            .mount(&server)
+            .await;
+        let result = Auth::probe(&http(), &ServerKind::rmfakecloud(&server.uri()).unwrap()).await;
+        if status == 429 {
+            assert!(
+                matches!(
+                    result,
+                    Err(SyncError::TooManyRequests {
+                        retry_after_s: Some(7)
+                    })
+                ),
+                "429"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(SyncError::Status(s)) if s == status),
+                "{status}"
+            );
+        }
+    }
     let server = MockServer::start().await;
     let url = url::Url::parse(&server.uri()).unwrap();
     let official = ServerKind::Official {
@@ -241,7 +353,10 @@ async fn pairing_registers_with_the_literal_bearer_and_stores_the_device_token()
         ("plreader", true, Some("connect"))
     );
     assert_eq!(info.scopes, vec!["intgr", "docedit", "sync:tortoise"]);
-    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    assert!(
+        holds_device_token(&store).await,
+        "the device token is stored"
+    );
     assert_eq!(
         (
             hits(&server, "/token/json/2/device/new").await,
@@ -279,7 +394,7 @@ async fn a_code_the_server_rejects_stores_nothing() {
         auth.pair("abcdefgh").await,
         Err(SyncError::Status(400))
     ));
-    assert_eq!(stored(&store).await, None);
+    assert!(holds_nothing(&store).await, "nothing is stored");
 }
 
 #[tokio::test]
@@ -297,7 +412,7 @@ async fn a_busy_server_during_pairing_is_too_many_requests_and_stores_nothing() 
             retry_after_s: Some(30)
         })
     ));
-    assert_eq!(stored(&store).await, None);
+    assert!(holds_nothing(&store).await, "nothing is stored");
     assert!(!auth.has_device_token().await.unwrap());
 }
 
@@ -316,7 +431,7 @@ async fn a_reply_that_is_not_a_token_never_loses_the_pairing() {
             matches!(auth.pair("abcdefgh").await, Err(SyncError::Format(_))),
             "{body:?}"
         );
-        assert_eq!(stored(&store).await, None, "{body:?}");
+        assert!(holds_nothing(&store).await, "{body:?}");
         assert_eq!(hits(&server, "/token/json/2/user/new").await, 0);
     }
     // A user reply that is not a JWT after a good device reply: the single-use pairing is kept.
@@ -328,7 +443,10 @@ async fn a_reply_that_is_not_a_token_never_loses_the_pairing() {
         auth.pair("abcdefgh").await,
         Err(SyncError::Format(_))
     ));
-    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    assert!(
+        holds_device_token(&store).await,
+        "the device token is stored"
+    );
     assert!(auth.has_device_token().await.unwrap());
 }
 
@@ -474,11 +592,7 @@ async fn transient_failures_never_discard_the_device_token() {
                 "{status}"
             );
         }
-        assert_eq!(
-            stored(&store).await.as_deref(),
-            Some(&b"device.tok.en"[..]),
-            "{status}"
-        );
+        assert!(holds_device_token(&store).await, "{status}");
     }
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -490,7 +604,10 @@ async fn transient_failures_never_discard_the_device_token() {
         offline.user_token().await,
         Err(SyncError::Network)
     ));
-    assert_eq!(stored(&store).await.as_deref(), Some(&b"device.tok.en"[..]));
+    assert!(
+        holds_device_token(&store).await,
+        "the device token is stored"
+    );
     server.reset().await;
     mount_pairing(&server, user_jwt("sync:tortoise")).await;
     advance(30_000);
@@ -575,9 +692,8 @@ async fn a_failed_refresh_keeps_serving_the_valid_token_without_another_post() {
     let original = user_jwt("intgr docedit sync:tortoise");
     failing_user_new(&server).await;
     advance(8_000_000);
-    assert_eq!(
-        auth.user_token().await.unwrap().expose(),
-        original.as_bytes(),
+    assert!(
+        same(&auth.user_token().await.unwrap(), &original),
         "the refresh at 80 % failed, the token is still valid: the call succeeds with it"
     );
     assert_eq!(
@@ -586,9 +702,9 @@ async fn a_failed_refresh_keeps_serving_the_valid_token_without_another_post() {
         "the refresh was tried"
     );
     advance(29_999);
-    assert_eq!(
-        auth.user_token().await.unwrap().expose(),
-        original.as_bytes()
+    assert!(
+        same(&auth.user_token().await.unwrap(), &original),
+        "the token differs"
     );
     assert_eq!(
         hits(&server, "/token/json/2/user/new").await,
@@ -609,9 +725,9 @@ async fn a_failed_refresh_keeps_serving_the_valid_token_without_another_post() {
     );
     mount_pairing(&server, renewed.clone()).await;
     advance(30_000);
-    assert_eq!(
-        auth.user_token().await.unwrap().expose(),
-        renewed.as_bytes()
+    assert!(
+        same(&auth.user_token().await.unwrap(), &renewed),
+        "the token differs"
     );
 }
 
@@ -649,7 +765,7 @@ async fn concurrent_callers_share_one_failed_refresh_while_the_token_is_valid() 
     advance(8_000_000);
     let results = futures_util::future::join_all((0..16).map(|_| auth.user_token())).await;
     for result in results {
-        assert_eq!(result.unwrap().expose(), original.as_bytes());
+        assert!(same(&result.unwrap(), &original), "the token differs");
     }
     assert_eq!(
         hits(&server, "/token/json/2/user/new").await,
@@ -704,9 +820,8 @@ async fn a_revoked_device_token_is_unauthorized_at_once_though_the_user_token_is
             1,
             "{status}: inside the failure memory, no POST"
         );
-        assert_eq!(
-            stored(&store).await.as_deref(),
-            Some(&b"device.tok.en"[..]),
+        assert!(
+            holds_device_token(&store).await,
             "{status}: the device token is kept (unpair is the user's action)"
         );
         // The next refresh, 30 s on, is tried again with the kept device token.
@@ -720,14 +835,30 @@ async fn a_revoked_device_token_is_unauthorized_at_once_though_the_user_token_is
 #[tokio::test]
 async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
     let original = user_jwt("intgr docedit sync:tortoise");
-    for (reply, transient) in [
-        (ResponseTemplate::new(500), true),
-        (ResponseTemplate::new(502), true),
-        (ResponseTemplate::new(503), true),
-        (ResponseTemplate::new(429), true),
-        (ResponseTemplate::new(404), false),
-        (ResponseTemplate::new(200).set_body_string("notajwt"), false),
-    ] {
+    for reply in [500u16, 502, 503, 429] {
+        let (server, _store, auth) = paired().await;
+        server.reset().await;
+        Mock::given(path("/token/json/2/user/new"))
+            .respond_with(ResponseTemplate::new(reply))
+            .mount(&server)
+            .await;
+        advance(8_000_000);
+        assert!(
+            same(&auth.user_token().await.unwrap(), &original),
+            "{reply}: a transient failure at 80 % serves the cached token"
+        );
+    }
+    // Definitive failures: the error kind at once, and still no cached token within the 30 s memory.
+    type Kind = fn(&Result<Secret, SyncError>) -> bool;
+    let cases: [(ResponseTemplate, Kind); 2] = [
+        (ResponseTemplate::new(404), |r| {
+            matches!(r, Err(SyncError::Status(404)))
+        }),
+        (ResponseTemplate::new(200).set_body_string("notajwt"), |r| {
+            matches!(r, Err(SyncError::Format(_)))
+        }),
+    ];
+    for (reply, kind) in cases {
         let (server, _store, auth) = paired().await;
         server.reset().await;
         Mock::given(path("/token/json/2/user/new"))
@@ -735,19 +866,16 @@ async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
             .mount(&server)
             .await;
         advance(8_000_000);
-        let result = auth.user_token().await;
-        if transient {
-            assert_eq!(
-                result.unwrap().expose(),
-                original.as_bytes(),
-                "a transient failure at 80 % serves the cached token"
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "a definitive failure is the caller's at once"
-            );
-        }
+        assert!(
+            kind(&auth.user_token().await),
+            "the refresh's error at once"
+        );
+        advance(29_999);
+        assert!(
+            kind(&auth.user_token().await),
+            "within the memory the cached token is still not served"
+        );
+        assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
     }
     // A network failure is transient too: a `user/new` that outlasts a 300 ms token deadline.
     let server = MockServer::start().await;
@@ -777,14 +905,125 @@ async fn only_transient_refresh_failures_keep_serving_the_cached_token() {
         .mount(&server)
         .await;
     advance(8_000_000);
-    assert_eq!(
-        auth.user_token().await.unwrap().expose(),
-        original.as_bytes()
+    assert!(
+        same(&auth.user_token().await.unwrap(), &original),
+        "the token differs"
     );
     assert!(
         matches!(auth.on_unauthorized().await, Err(SyncError::Network)),
         "positive control: the refresh did fail with Network"
     );
+}
+
+#[tokio::test]
+async fn a_401_burst_behind_a_slow_refresh_makes_one_post() {
+    // The POST takes 500 ms of real time, 2 s of clock: longer than the 1 s reuse window.
+    let renewed =
+        jwt_of(json!({"sub": "plreader", "scopes": "sync:tortoise", "iat": 0, "exp": 20_000}));
+    let (server, auth) = paired_live(
+        4,
+        ResponseTemplate::new(200).set_body_string(renewed.clone()),
+        Duration::from_millis(500),
+    )
+    .await;
+    advance(10_000);
+    let results = futures_util::future::join_all((0..8).map(|_| auth.on_unauthorized())).await;
+    for result in results {
+        assert!(
+            same(&result.unwrap(), &renewed),
+            "every caller gets the one new token"
+        );
+    }
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "eight 401s queued behind one slow refresh: one POST"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_failing_refresh_burst_makes_one_post_within_the_memory() {
+    // The failing POST takes 600 ms of real time, 60 s of clock: longer than the 30 s failure memory.
+    let (server, auth) =
+        paired_live(100, ResponseTemplate::new(503), Duration::from_millis(600)).await;
+    advance(10_000_000);
+    let results = futures_util::future::join_all((0..8).map(|_| auth.user_token())).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(SyncError::Status(503))))
+    );
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "the failure is remembered from when it arrived: one POST"
+    );
+}
+
+#[tokio::test]
+async fn a_valid_token_is_served_without_waiting_for_a_slow_refresh() {
+    let original = user_jwt("intgr docedit sync:tortoise");
+    let (server, auth) = paired_live(1, ResponseTemplate::new(503), Duration::from_secs(2)).await;
+    // The refresh is due; the token is served until 9,970 s.
+    advance(8_000_000);
+    let slow = auth.user_token();
+    let quick = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked = Instant::now();
+        let answer = auth.user_token().await;
+        (answer, asked.elapsed())
+    };
+    let (slow, (quick, waited)) = tokio::join!(slow, quick);
+    assert!(same(&quick.unwrap(), &original), "the cached token");
+    assert!(
+        waited < Duration::from_secs(1),
+        "answered while the 2 s refresh was in flight (waited {waited:?})"
+    );
+    assert!(
+        same(&slow.unwrap(), &original),
+        "the refresh failed transiently: the cached token"
+    );
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
+}
+
+#[tokio::test]
+async fn no_expired_token_is_served_after_a_long_failing_refresh() {
+    // The failing POST takes 1 s of real time, 50 s of clock.
+    let (server, auth) = paired_live(50, ResponseTemplate::new(503), Duration::from_secs(1)).await;
+    // 10 s before the token stops being served (its expiry less 30 s): it expires during the POST.
+    advance(9_960_000);
+    assert!(
+        matches!(auth.user_token().await, Err(SyncError::Status(503))),
+        "a token that expired while the refresh ran is not served"
+    );
+    assert_eq!(hits(&server, "/token/json/2/user/new").await, 1);
+}
+
+#[tokio::test]
+async fn unpair_forgets_nothing_when_the_keyring_refuses_the_delete() {
+    let server = MockServer::start().await;
+    mount_pairing(&server, user_jwt("sync:tortoise")).await;
+    let store = Arc::new(StickyStore {
+        inner: MemoryStore::new(),
+        refuse: AtomicBool::new(true),
+    });
+    let auth = auth_for(&server.uri(), store.clone());
+    auth.pair("abcdefgh").await.unwrap();
+    assert!(matches!(
+        auth.unpair().await,
+        Err(SyncError::Secret(SecretError::Locked))
+    ));
+    auth.user_token().await.unwrap();
+    assert_eq!(
+        hits(&server, "/token/json/2/user/new").await,
+        1,
+        "memory kept the pairing, as the keyring did: the cached token answers"
+    );
+    assert!(store.inner.get(&key()).await.unwrap().is_some());
+    store.refuse.store(false, Ordering::SeqCst);
+    auth.unpair().await.unwrap();
+    assert!(store.inner.get(&key()).await.unwrap().is_none());
+    assert!(matches!(auth.user_token().await, Err(SyncError::NotPaired)));
 }
 
 #[tokio::test]
@@ -986,6 +1225,17 @@ fn a_token_over_the_reply_limit_is_refused_before_decoding() {
 }
 
 #[test]
+fn the_product_clock_is_boottime_milliseconds() {
+    let first = super::boottime_ms();
+    std::thread::sleep(Duration::from_millis(20));
+    let second = super::boottime_ms();
+    assert!(
+        first > 0 && (20..10_000).contains(&(second - first)),
+        "{first} then {second}"
+    );
+}
+
+#[test]
 fn account_info_debug_hides_the_account_id() {
     let info = AccountInfo {
         account_id: "synthetic-account-q7".to_owned(),
@@ -1011,7 +1261,7 @@ async fn unpair_deletes_the_keyring_item_and_sends_nothing() {
     );
     let before = server.received_requests().await.unwrap().len();
     auth.unpair().await.unwrap();
-    assert_eq!(stored(&store).await, None);
+    assert!(holds_nothing(&store).await, "nothing is stored");
     assert_eq!(server.received_requests().await.unwrap().len(), before);
     assert!(matches!(auth.user_token().await, Err(SyncError::NotPaired)));
     assert!(!auth.has_device_token().await.unwrap());
