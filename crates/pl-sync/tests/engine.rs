@@ -2451,3 +2451,95 @@ fn a_pairing_stops_running_downloads_and_holds_new_ones_until_it_ends() {
         "it ran once the pairing ended ({seen:?})"
     );
 }
+
+#[test]
+fn a_pairing_stops_the_poll_that_runs() {
+    // B6 re-review m2 (the Pair gate): the device token may change under a running poll. Re-paired to the same
+    // account, no account switch stops it either, so it must not finish after the pairing started.
+    let rig = Rig::paired(MANUAL);
+    rig.cloud
+        .set(|s| s.root_delay = Duration::from_millis(1000));
+    let roots = rig.hits("/sync/v4/root");
+    rig.handle.sync_now();
+    wait_until(Duration::from_secs(5), "the poll in flight", || {
+        rig.hits("/sync/v4/root") > roots
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    let mirrors = count(&rig.events, Duration::from_millis(3500), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(mirrors, 1, "only the pairing's own poll finished");
+}
+
+#[test]
+fn a_poll_asked_for_during_a_pairing_waits_for_it() {
+    // B6 re-review m2 (the Pair gate): no poll starts while a pairing may change the device token.
+    let rig = Rig::paired(MANUAL);
+    rig.cloud
+        .set(|s| s.device_delay = Duration::from_millis(1000));
+    let device_new = rig.hits("/token/json/2/device/new");
+    rig.handle.pair(CODE.to_owned());
+    wait_until(Duration::from_secs(5), "the pairing in flight", || {
+        rig.hits("/token/json/2/device/new") > device_new
+    });
+    let roots = rig.hits("/sync/v4/root");
+    rig.handle.sync_now();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        roots,
+        "no poll while the pairing runs"
+    );
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+}
+
+#[test]
+fn re_pairing_the_account_whose_deletion_was_held_up_starts_from_an_empty_library() {
+    // B6 re-review m2 (the deletion marker): unpair with delete while the GUI holds the catalogue, then pair the same
+    // account again. Its old data goes before the account is opened again, and the new library stays.
+    let rig = Rig::paired(MANUAL);
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::PayloadReady(_))
+    });
+    let held = rig.handle.store().unwrap();
+    rig.handle.unpair(true);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    // The same account's library changed on the server meanwhile.
+    rig.cloud.install(&other_library(), Schema::V3);
+    rig.handle.pair(CODE.to_owned());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        rig.handle.store().is_none(),
+        "the old data is still held elsewhere: it is not opened again"
+    );
+    drop(held);
+    wait(&rig.events, Duration::from_secs(15), paired_with(ACCOUNT));
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert_eq!(ids_in(&rig.handle.store().unwrap()), ids(&other_library()));
+    assert!(
+        !rig.handle.blobs().unwrap().contains(&pdf_blob(pdf)),
+        "the old documents' files are gone"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        ids_in(&rig.handle.store().unwrap()),
+        ids(&other_library()),
+        "no later deletion attempt touches the new library"
+    );
+    assert_eq!(wipe_markers(rig.dir.path()), 0);
+}

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Unpair, and the deletion of an account's data it can ask for (durable, retried, finished by a later start).
 
+use std::path::Path;
+
 use super::*;
 
 /// Deletes an account's catalogue, blobs and thumbnails if nothing else holds its catalogue, then removes its wipe
@@ -10,25 +12,35 @@ use super::*;
 /// that was opened again meanwhile removed it first, so a late attempt never deletes a library in use.
 /// `Ok(false)`: still open elsewhere.
 async fn try_wipe(paths: AccountPaths, marker: PathBuf, checked: bool) -> Result<bool, SyncError> {
-    blocking(move || {
-        if checked && !marker.exists() {
-            return Ok(true);
+    blocking(move || wipe_claimed(&paths, &marker, checked, || {})).await
+}
+
+/// The blocking part of [`try_wipe`]. `before_claim` runs between the first marker check and the claim (a no-op; the
+/// tests remove the marker there, as an account opened again meanwhile does).
+fn wipe_claimed(
+    paths: &AccountPaths,
+    marker: &Path,
+    checked: bool,
+    before_claim: impl FnOnce(),
+) -> Result<bool, SyncError> {
+    if checked && !marker.exists() {
+        return Ok(true);
+    }
+    before_claim();
+    match CatalogueClaim::take(paths) {
+        // Checked again while the claim is held: nothing can open the account between this and the deletion.
+        Ok(claim) if checked && !marker.exists() => {
+            drop(claim);
+            Ok(true)
         }
-        match CatalogueClaim::take(&paths) {
-            Ok(claim) if checked && !marker.exists() => {
-                drop(claim);
-                Ok(true)
-            }
-            Ok(claim) => {
-                claim.wipe(&paths)?;
-                account::remove(&marker)?;
-                Ok(true)
-            }
-            Err(error) if busy(&error) => Ok(false),
-            Err(error) => Err(SyncError::from(error)),
+        Ok(claim) => {
+            claim.wipe(paths)?;
+            account::remove(marker)?;
+            Ok(true)
         }
-    })
-    .await
+        Err(error) if busy(&error) => Ok(false),
+        Err(error) => Err(SyncError::from(error)),
+    }
 }
 
 /// [`try_wipe`] until it completes, waiting up to [`OPEN_WAIT`] for the catalogue's other holders to let go.
@@ -246,5 +258,51 @@ impl Engine {
             self.wipe_at = Some(Instant::now() + self.wipe_delay);
             self.wipe_delay = (self.wipe_delay * 2).min(WIPE_RETRY_CAP);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An account with a catalogue on disk and its wipe marker.
+    fn account_on_disk(dir: &Path) -> (AccountPaths, PathBuf) {
+        let paths = Paths::for_tests(dir);
+        let key = AccountKey::derive("http://127.0.0.1:3000", "someone");
+        let account = paths.account_dir(&key);
+        drop(StoreHandle::open(&account).unwrap());
+        let marker = account::wipe_marker(&paths, &key);
+        account::write_marker(&marker).unwrap();
+        (account, marker)
+    }
+
+    #[test]
+    fn a_late_attempt_never_deletes_an_account_whose_marker_went_while_it_claimed_it() {
+        // B6 re-review m2: an account opened again removes its marker first; an attempt that found the marker and
+        // then claims the catalogue checks it again under the claim.
+        let dir = tempfile::tempdir().unwrap();
+        let (account, marker) = account_on_disk(dir.path());
+        let removed = || std::fs::remove_file(&marker).unwrap();
+        assert!(wipe_claimed(&account, &marker, true, removed).unwrap());
+        assert!(account.catalogue.exists(), "kept: it was opened again");
+        drop(StoreHandle::open(&account).unwrap());
+    }
+
+    #[test]
+    fn an_attempt_deletes_while_the_marker_stays_and_without_one_when_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (account, marker) = account_on_disk(dir.path());
+        let held = StoreHandle::open(&account).unwrap();
+        assert!(
+            !wipe_claimed(&account, &marker, true, || {}).unwrap(),
+            "held elsewhere: not yet"
+        );
+        drop(held);
+        assert!(wipe_claimed(&account, &marker, true, || {}).unwrap());
+        assert!(!account.catalogue.exists() && !account.data_dir.exists() && !marker.exists());
+        // Unchecked (the marker could not be written): deleted all the same.
+        drop(StoreHandle::open(&account).unwrap());
+        assert!(wipe_claimed(&account, &marker, false, || {}).unwrap());
+        assert!(!account.catalogue.exists());
     }
 }
