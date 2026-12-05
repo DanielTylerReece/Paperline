@@ -32,6 +32,10 @@
 #     Callgrind output of the working-tree run): a setup or a drop that also ran it inflates the case.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
+# BENCH_GATE_ONLY_PACKAGE=<package>, for scripts/guardrail-selftest.sh only (its probes edit only pl-render), builds,
+# runs and compares that one package at both revisions, and says so in the first line. Unset or empty, every crate is
+# compared. It is refused (exit 2) in the CI bench-gate job (GITHUB_JOB=bench-gate), so the real gate is never
+# narrowed, and for a package that is not a workspace member with a benches/cases.rs and a gungraun bench.
 # Usage: scripts/bench-gate.sh <base-rev>
 # Exit: 0 = no regression, 3 = regression, other = error. A benchmark of <base-rev> that was not compared
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
@@ -463,6 +467,58 @@ renamed_packages() {
   done
 }
 
+# workspace_members <tree>: the `members` of the [workspace] table in <tree>/Cargo.toml, one per line as written. Reads
+# "..." and '...' strings in a one-line or multi-line array, skipping comments. Entries are paths, not glob patterns:
+# Paperline lists every member, and a pattern would match no member here, so the switch below is refused, not guessed.
+workspace_members() {
+  awk '
+    /^[[:space:]]*\[/ && !in_array { workspace = ($0 ~ /^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\][[:space:]]*(#.*)?$/); next }
+    workspace && !in_array && /^[[:space:]]*members[[:space:]]*=/ { in_array = 1; sub(/^[^=]*=/, "") }
+    in_array {
+      while (match($0, /"[^"]*"|\047[^\047]*\047|#|\]/)) {
+        token = substr($0, RSTART, RLENGTH)
+        $0 = substr($0, RSTART + RLENGTH)
+        if (token == "#") break
+        if (token == "]") exit
+        print substr(token, 2, length(token) - 2)
+      }
+    }
+  ' "$1/Cargo.toml"
+}
+
+# only_package <tree> <package>: checks BENCH_GATE_ONLY_PACKAGE=<package> (see the header comment) against the working
+# tree <tree>. Returns 2, saying why on stderr, when the switch is refused: in the CI bench-gate job, or for a <package>
+# that is not a workspace member of <tree>, has no benches/cases.rs, or has no gungraun bench (gungraun_packages).
+only_package() {
+  local tree=$1 package=$2 member dir=""
+  # shellcheck disable=SC2034 # filled by gungraun_packages through a nameref; only gungraun_dirs is read here
+  local -a gungraun_names=()
+  local -A gungraun_dirs=()
+  if [[ "${GITHUB_JOB:-}" == bench-gate ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is refused in the CI bench-gate job (GITHUB_JOB=bench-gate), which compares every crate; the switch is for scripts/guardrail-selftest.sh only" >&2
+    return 2
+  fi
+  while IFS= read -r member; do
+    if [[ -f "$tree/$member/Cargo.toml" && "$(package_name "$tree/$member/Cargo.toml")" == "$package" ]]; then
+      dir=${member%/}
+      break
+    fi
+  done < <(workspace_members "$tree")
+  if [[ -z "$dir" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is not a member of the workspace in $tree/Cargo.toml" >&2
+    return 2
+  fi
+  if [[ ! -f "$tree/$dir/benches/cases.rs" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package: $dir has no benches/cases.rs" >&2
+    return 2
+  fi
+  gungraun_packages "$tree" gungraun_names gungraun_dirs
+  if [[ -z "${gungraun_dirs[$package]:-}" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package: $dir has no benches/gungraun.rs, so there is no gungraun bench to compare" >&2
+    return 2
+  fi
+}
+
 # Sourced by scripts/tests/bench-gate.test.sh: define the functions above, run nothing.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
@@ -477,6 +533,12 @@ done < <(compgen -e)
 
 base_rev=${1:?usage: scripts/bench-gate.sh <base-rev>}
 root=$(git rev-parse --show-toplevel)
+# The guardrail self-test's switch (header comment), checked before anything is built or printed.
+only=${BENCH_GATE_ONLY_PACKAGE:-}
+if [[ -n "$only" ]]; then
+  only_package "$root" "$only" || exit 2
+  echo "bench-gate: restricted to $only (guardrail self-test only)"
+fi
 work=$(mktemp -d)
 # shellcheck disable=SC2329 # invoked by trap EXIT; shellcheck 0.11 misses trap use when the script ends in exit
 cleanup() {
@@ -523,6 +585,7 @@ for package in "${head_packages[@]}"; do
   in_head[$package]=1
 done
 check_removed_packages "$removed" "${head_packages[@]}" || exit 1
+if [[ -n "$only" ]]; then head_packages=("$only"); fi # after the check above, which needs every package
 
 git -C "$root" worktree add --quiet --detach "$work/base" "$base_rev"
 base_sha=$(git -C "$work/base" rev-parse --short HEAD)
@@ -537,12 +600,14 @@ renames=$(renamed_packages "$work/base" "$root") || exit 1 # in the main shell, 
 while IFS=$'\t' read -r from to; do
   [[ -n "$from" ]] || continue
   head_name[$from]=$to
+  if [[ -n "$only" && "$to" != "$only" ]]; then continue; fi # not compared
   echo "bench-gate: $from (${base_dir[$from]}) is named $to in the working tree, compared as $to"
 done <<<"$renames"
 
 declare -A has_base=() # working-tree package -> 1 when <base-rev> has its bench
 for package in "${base_packages[@]}"; do
   name=${head_name[$package]:-}
+  if [[ -n "$only" && "$name" != "$only" ]]; then continue; fi # restricted: built at neither revision
   if [[ -z "$name" ]]; then
     echo "bench-gate: $package has no gungraun bench in the working tree, not compared"
     continue
