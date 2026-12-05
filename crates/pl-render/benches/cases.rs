@@ -442,6 +442,24 @@ macro_rules! cases {
             }
             // --- end c7 ---
             // --- c8: templates ---
+            // "P Dots S" at the note size: the largest built-in drawing (1,376 dots).
+            builtin_template => pl_render::template_draw::builtin_template {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::builtin_template("P Dots S", 1404.0, 1872.0) },
+            }
+            template_names => pl_render::template_draw::template_names {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::template_names() },
+            }
+            // An invented Methods template (one rule repeated down the page, 30 rows at the note
+            // size), parsed in setup and borrowed.
+            methods_prims => pl_render::template_draw::methods_prims {
+                setup: pl_format::template::Template::parse(br#"{"name":"Paperline test rules","author":"Paperline tests","templateVersion":"1.0.0","formatVersion":1,
+                    "categories":[],"labels":[],"orientation":"portrait","constants":[{"step":64}],
+                    "items":[{"type":"group","boundingBox":{"x":0,"y":0,"width":"templateWidth","height":"step"},"repeat":{"rows":"down"},
+                    "children":[{"type":"path","data":["M",0,0,"L","templateWidth",0],"strokeWidth":2}]}]}"#).unwrap(),
+                run: |t: &pl_format::template::Template| pl_render::template_draw::methods_prims(t, 1404.0, 1872.0),
+            }
             // --- end c8 ---
             // --- c9: thumbnails ---
             // --- end c9 ---
