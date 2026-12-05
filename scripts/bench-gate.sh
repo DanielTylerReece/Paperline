@@ -33,11 +33,12 @@
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
 # BENCH_GATE_ONLY_PACKAGE=<package>, for scripts/guardrail-selftest.sh only (its probes edit only pl-render), builds,
-# runs and compares that one package at both revisions, and says so in the first line. Unset or empty, every crate is
-# compared. It is honoured only in a local run (GITHUB_JOB unset or empty) and in the CI guardrails job
-# (GITHUB_JOB=guardrails, its id in .github/workflows/ci.yml); in any other CI job, the bench-gate job however it is
-# named, it is refused (exit 2), so the real gate is never narrowed. It is also refused for a package that is not a
-# workspace member with a benches/cases.rs and a gungraun bench.
+# runs and compares that one package at both revisions, and says so in the first line and in the verdict line. Unset
+# or empty, every crate is compared. It is honoured only in a local run (GITHUB_JOB and GITHUB_ACTIONS both unset or
+# empty) and in the CI guardrails job (GITHUB_JOB=guardrails, its id in .github/workflows/ci.yml); in any other CI job,
+# the bench-gate job however it is named, and in a CI step with no GITHUB_JOB, it is refused (exit 2), so the real
+# gate is never narrowed. It is also refused for a package that is not a workspace member with a benches/cases.rs and
+# a gungraun bench.
 # Usage: scripts/bench-gate.sh <base-rev>
 # Exit: 0 = no regression, 3 = regression, other = error. A benchmark of <base-rev> that was not compared
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
@@ -490,13 +491,17 @@ workspace_members() {
 
 # only_package <tree> <package>: checks BENCH_GATE_ONLY_PACKAGE=<package> (see the header comment) against the working
 # tree <tree>. Returns 2, saying why on stderr, when the switch is refused: in any CI job but guardrails (an allowlist,
-# so a renamed bench-gate job is refused too), or for a <package> that is not a workspace member of <tree>, has no
-# benches/cases.rs, or has no gungraun bench (gungraun_packages).
+# so a renamed bench-gate job is refused too), in a CI step (GITHUB_ACTIONS set) with no GITHUB_JOB, or for a <package>
+# that is not a workspace member of <tree>, has no benches/cases.rs, or has no gungraun bench (gungraun_packages).
 only_package() {
   local tree=$1 package=$2 job=${GITHUB_JOB:-} member dir=""
   # shellcheck disable=SC2034 # filled by gungraun_packages through a nameref; only gungraun_dirs is read here
   local -a gungraun_names=()
   local -A gungraun_dirs=()
+  if [[ -z "$job" && -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is refused: GITHUB_ACTIONS is set but GITHUB_JOB is empty, so this CI step cannot show it is the guardrails job; only a local run and the guardrails job (scripts/guardrail-selftest.sh) may restrict the gate" >&2
+    return 2
+  fi
   if [[ -n "$job" && "$job" != guardrails ]]; then
     echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is refused in the CI $job job (GITHUB_JOB=$job): only a local run and the guardrails job (scripts/guardrail-selftest.sh) may restrict the gate; every other job compares every crate" >&2
     return 2
@@ -678,14 +683,17 @@ for package in "${head_packages[@]}"; do
   esac
   check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" || incomplete=1
 done
+# A restricted run says so again in its verdict, so the end of its log does not read as a full comparison.
+scope=""
+if [[ -n "$only" ]]; then scope=" (restricted to $only)"; fi
 if ((status == 3)); then
-  echo "bench-gate: REGRESSION against $base_rev" >&2
+  echo "bench-gate: REGRESSION against $base_rev$scope" >&2
 fi
 if ((incomplete)); then
-  echo "bench-gate: INCOMPLETE comparison against $base_rev: see the reasons above" >&2
+  echo "bench-gate: INCOMPLETE comparison against $base_rev$scope: see the reasons above" >&2
   exit 1
 fi
 if ((status != 3)); then
-  echo "bench-gate: no regression against $base_rev"
+  echo "bench-gate: no regression against $base_rev$scope"
 fi
 exit "$status"

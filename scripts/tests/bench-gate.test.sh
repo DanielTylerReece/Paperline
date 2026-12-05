@@ -375,8 +375,8 @@ expect 0 "and lists exactly its members" "" cmp members.got members.want
 # `bench <checkout> <package> <save|compare>` (checkout `base` is <base-rev>'s worktree, `gaterepo` the working
 # tree), prints every case the package's cases.rs lists (one id per line here) as gungraun would, and answers
 # `xtask bench-cases` with those lines and `xtask worker-calls` with success. So the packages the gate builds at each
-# revision are read from calls.log. Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs,
-# no gungraun.rs).
+# revision are read from calls.log. FAKE_IR sets the instructions a compare run measures (default 100, the base's).
+# Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs, no gungraun.rs).
 mkdir -p e2e-bin
 cat >e2e-bin/cargo <<'EOF'
 #!/usr/bin/env bash
@@ -391,12 +391,12 @@ case "$args" in
       if [[ "$previous" == -p ]]; then package=$a; fi
       previous=$a
     done
-    if [[ "$args" == *" --save-baseline=base "* ]]; then mode=save old=N/A; else mode=compare old=100; fi
+    if [[ "$args" == *" --save-baseline=base "* ]]; then mode=save new=100 old=N/A; else mode=compare new=${FAKE_IR:-100} old=100; fi
     echo "bench $(basename "$PWD") $package $mode" >>"$FAKE_CARGO_CALLS"
     crate=$(dirname "$(grep -lx "name = \"$package\"" crates/*/Cargo.toml)")
     n=0
     while IFS= read -r id; do
-      printf '%s:(())\n  Instructions:     100|%s    (No change)\n' "$id" "$old"
+      printf '%s:(())\n  Instructions:     %s|%s    (No change)\n' "$id" "$new" "$old"
       n=$((n + 1))
     done <"$crate/benches/cases.rs"
     printf '\nGungraun result: Ok. %d without regressions; 0 regressed; 0 filtered; %d benchmarks finished in 0.1s\n' "$n" "$n"
@@ -470,15 +470,47 @@ expect 2 "set in a job whose id only starts with guardrails: refused" \
   "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI guardrails-old job" \
   whole_gate GITHUB_JOB=guardrails-old BENCH_GATE_ONLY_PACKAGE=pl-b
 expect 1 "before anything is built" "" test -s calls.log
+# Under GitHub Actions an empty or missing GITHUB_JOB is never taken for a local run; the guardrails job still passes.
+gha_refusal='BENCH_GATE_ONLY_PACKAGE=pl-b is refused: GITHUB_ACTIONS is set but GITHUB_JOB is empty'
+expect 2 "set in a CI step with GITHUB_JOB empty: refused" "$gha_refusal" \
+  whole_gate GITHUB_ACTIONS=true GITHUB_JOB= BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a CI step with GITHUB_JOB unset: refused" "$gha_refusal" \
+  whole_gate GITHUB_ACTIONS=true BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 1 "before anything is built" "" test -s calls.log
+expect 0 "set in the guardrails job under GitHub Actions: honoured" "$restricted_line" \
+  whole_gate GITHUB_ACTIONS=true GITHUB_JOB=guardrails BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+
+# The verdict line at the end of a restricted run names the restriction too; an unrestricted run's is unchanged.
+expect 0 "unrestricted, no regression" "" whole_gate
+expect 0 "the last line is the verdict, unchanged" "" test "$(tail -n 1 out)" == "bench-gate: no regression against HEAD"
+expect 0 "restricted, no regression" "" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: no regression against HEAD (restricted to pl-b)"
+expect 3 "unrestricted, a regression" "bench-gate: pl-a: REGRESSION" whole_gate FAKE_IR=200
+expect 0 "the verdict line is unchanged" "" test "$(tail -n 1 out)" == "bench-gate: REGRESSION against HEAD"
+expect 3 "restricted, a regression" "bench-gate: pl-b: REGRESSION" whole_gate FAKE_IR=200 BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: REGRESSION against HEAD (restricted to pl-b)"
+expect 1 "unrestricted, incomplete (a case measured 0 instructions)" "measured 0 Callgrind instructions" whole_gate FAKE_IR=0
+expect 0 "the verdict line is unchanged" "" \
+  test "$(tail -n 1 out)" == "bench-gate: INCOMPLETE comparison against HEAD: see the reasons above"
+expect 1 "restricted, incomplete" "measured 0 Callgrind instructions" whole_gate FAKE_IR=0 BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: INCOMPLETE comparison against HEAD (restricted to pl-b): see the reasons above"
 expect 2 "set to an unknown package: refused" "BENCH_GATE_ONLY_PACKAGE=pl-nope is not a member of the workspace" \
   whole_gate BENCH_GATE_ONLY_PACKAGE=pl-nope
 expect 1 "before anything is built" "" test -s calls.log
 mk_crate gaterepo pl-x pl-x && printf 'gungraun::benches::one case\n' >gaterepo/crates/pl-x/benches/cases.rs
 expect 2 "set to a crate with a bench that is not a workspace member: refused" \
   "BENCH_GATE_ONLY_PACKAGE=pl-x is not a member of the workspace" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-x
+expect 1 "before anything is built" "" test -s calls.log
 rm -r gaterepo/crates/pl-x
 expect 2 "set to a member without benches/cases.rs: refused" "BENCH_GATE_ONLY_PACKAGE=pl-c: crates/pl-c has no benches/cases.rs" \
   whole_gate BENCH_GATE_ONLY_PACKAGE=pl-c
+expect 1 "before anything is built" "" test -s calls.log
 expect 2 "set to a member without a gungraun bench: refused" "BENCH_GATE_ONLY_PACKAGE=pl-d: crates/pl-d has no benches/gungraun.rs" \
   whole_gate BENCH_GATE_ONLY_PACKAGE=pl-d
 expect 1 "before anything is built" "" test -s calls.log

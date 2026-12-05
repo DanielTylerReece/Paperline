@@ -7,7 +7,7 @@
 #   bench:    scripts/bench-gate.sh passes the unchanged tree, exits 3 on a deliberate regression of >= +5 %
 #             instructions, exits 1 when a case that ran at the base is renamed (so never compared), passes a case
 #             removed and listed in bench-removed.toml, and passes a new case as new, each run restricted to pl-render
-#             (BENCH_GATE_ONLY_PACKAGE, which the CI bench-gate job refuses); `cargo xtask bench-coverage`
+#             (BENCH_GATE_ONLY_PACKAGE, which every CI job but guardrails refuses); `cargo xtask bench-coverage`
 #             passes the tree and fails a pub fn without a benchmark. scripts/tests/bench-gate.test.sh covers the
 #             gate's parsing (the removal list, new metrics and tools) and package selection with synthetic output;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
@@ -133,8 +133,8 @@ fi
 reset_to_start
 
 # Bench gate. Every probe below edits only pl-render, so each run is restricted to it with BENCH_GATE_ONLY_PACKAGE
-# (bench_gate_only, which also checks the run said so); the CI bench-gate job, which compares every crate, refuses that
-# switch. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
+# (bench_gate_only, which also checks the run said so). Every CI job but guardrails refuses that switch, so the CI
+# bench-gate job always compares every crate; the check after these runs shows it. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
 # to ignore the environment: it must still compare every case pl-render declares. The regression adds about eight
 # instructions per segment to stroke_polyline; the result is unchanged.
 mesh=crates/pl-render/src/mesh.rs
