@@ -30,6 +30,11 @@ const MAX_BLOB_BYTES: u64 = 2 << 30;
 const MAX_INDEX_BYTES: u64 = 64 << 20;
 /// Largest structural report kept next to a quarantined blob.
 const MAX_REPORT_BYTES: usize = 64 * 1024;
+/// Most bytes the quarantine directory keeps (blobs and reports), so a hostile server cannot fill the disk with
+/// quarantined copies (spec §13.1; plan-edit round 2).
+const MAX_QUARANTINE_BYTES: u64 = 256 << 20;
+/// Most quarantined blobs it keeps.
+const MAX_QUARANTINE_ENTRIES: usize = 1000;
 /// Temp files live inside the cache root, so a hard link never crosses a filesystem.
 const TMP_DIR: &str = "tmp";
 /// The index namespace, inside the cache root. Its name is not two characters long, so the walk
@@ -121,6 +126,82 @@ fn remove_if_present(path: &Path) -> Result<(), StoreError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Keeps `dir` within `max_bytes` and `max_entries` quarantined blobs by removing the oldest entries (a
+/// `<stem>.blob` with its `<stem>.report.txt`, aged by the blob's modification time, which the copy into the
+/// quarantine sets, then by name) until both hold; never `keep`, the entry just written, so one entry larger than
+/// `max_bytes` stays, alone. Only names of the quarantine's own shape are counted or removed, so this can never
+/// touch a live cache blob (those live in the cache's own directories, never in the quarantine directory) or a
+/// file someone else put there. An entry removed meanwhile by another process is skipped.
+fn prune_quarantine(
+    dir: &Path,
+    keep: &str,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), StoreError> {
+    struct Quarantined {
+        stem: String,
+        modified: SystemTime,
+        bytes: u64,
+    }
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(stem) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".blob"))
+            .filter(|s| is_quarantine_stem(s))
+        else {
+            continue;
+        };
+        let meta = match item.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let report = fs::metadata(dir.join(format!("{stem}.report.txt"))).map_or(0, |m| m.len());
+        entries.push(Quarantined {
+            stem: stem.to_owned(),
+            modified: meta.modified()?,
+            bytes: meta.len().saturating_add(report),
+        });
+    }
+    let mut total = entries
+        .iter()
+        .fold(0u64, |sum, e| sum.saturating_add(e.bytes));
+    let mut count = entries.len();
+    entries.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.stem.cmp(&b.stem))
+    });
+    for entry in entries {
+        if total <= max_bytes && count <= max_entries {
+            break;
+        }
+        if entry.stem == keep {
+            continue;
+        }
+        remove_if_present(&dir.join(format!("{}.blob", entry.stem)))?;
+        remove_if_present(&dir.join(format!("{}.report.txt", entry.stem)))?;
+        total = total.saturating_sub(entry.bytes);
+        count = count.saturating_sub(1);
+    }
+    sync_dir(dir)
+}
+
+/// `<64 hex>` or `<64 hex>.index`: the stems `Kind::quarantine_stem` writes (lowercase, as `Hash::to_hex`).
+fn is_quarantine_stem(stem: &str) -> bool {
+    let hex = stem.strip_suffix(".index").unwrap_or(stem);
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Every write goes through here. The failpoint `blobs::write` stands in for `ENOSPC` in tests.
@@ -458,7 +539,9 @@ impl BlobCache {
     /// Moves a cached file blob and a structural report into `quarantine_dir` as
     /// `<hex>.blob` and `<hex>.report.txt` (spec §13.1: quarantine, never overwrite; CR-B9: the
     /// blob leaves the cache, so it is fetched again instead of served). An existing copy or
-    /// report is kept: the first ones win. A blob that is not cached is `Io(NotFound)`.
+    /// report is kept: the first ones win. A blob that is not cached is `Io(NotFound)`. The
+    /// quarantine directory keeps at most 256 MiB and 1,000 entries: older entries are removed
+    /// first, never the one just written.
     pub fn quarantine(
         &self,
         hash: &Hash,
@@ -629,10 +712,15 @@ impl BlobCache {
         sync_dir(quarantine_dir)?;
         // The copy and the report are durable; only now does the blob leave the cache.
         remove_if_present(&cached)?;
-        match cached.parent() {
-            Some(prefix) => sync_dir(prefix),
-            None => Ok(()),
+        if let Some(prefix) = cached.parent() {
+            sync_dir(prefix)?;
         }
+        prune_quarantine(
+            quarantine_dir,
+            &stem,
+            MAX_QUARANTINE_BYTES,
+            MAX_QUARANTINE_ENTRIES,
+        )
     }
 
     /// Every cached blob of both namespaces.
@@ -1453,5 +1541,143 @@ mod tests {
         fs::create_dir(cache.root.join("zz")).unwrap();
         fs::write(cache.root.join("zz").join("not-a-hash"), vec![0u8; 100]).unwrap();
         assert_eq!(cache.size_bytes().unwrap(), 110);
+    }
+
+    /// A synthetic quarantined entry `<stem>.blob` of `len` bytes (a sparse file: no disk is used) with its
+    /// report, quarantined `secs` after the epoch.
+    fn quarantined(q: &Path, stem: &str, len: u64, secs: u64) {
+        let blob = q.join(format!("{stem}.blob"));
+        File::create(&blob).unwrap().set_len(len).unwrap();
+        fs::write(q.join(format!("{stem}.report.txt")), b"r").unwrap();
+        touch(&blob, secs);
+    }
+
+    fn blobs_in(q: &Path) -> usize {
+        fs::read_dir(q)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".blob")
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_quarantine_keeps_at_most_1000_entries_and_256_mib_dropping_the_oldest() {
+        let (dir, cache) = cache();
+        cache
+            .put_verified(&Hash::of(b"bystander"), b"bystander")
+            .unwrap();
+        // Past the entry limit: 1,000 one-byte entries, then one more through the real path.
+        let by_count = dir.path().join("q-count");
+        fs::create_dir_all(&by_count).unwrap();
+        let tiny: Vec<String> = (0..1000u32)
+            .map(|i| Hash::of(&i.to_le_bytes()).to_hex())
+            .collect();
+        for (secs, stem) in (1_000_000u64..).zip(&tiny) {
+            quarantined(&by_count, stem, 1, secs);
+        }
+        cache.put_verified(&Hash::of(b"first"), b"first").unwrap();
+        cache
+            .quarantine(&Hash::of(b"first"), "r", &by_count)
+            .unwrap();
+        assert_eq!(blobs_in(&by_count), 1000);
+        let oldest = &tiny[0];
+        assert!(
+            !by_count.join(format!("{oldest}.blob")).exists()
+                && !by_count.join(format!("{oldest}.report.txt")).exists(),
+            "the oldest goes, with its report"
+        );
+        assert!(
+            tiny[1..]
+                .iter()
+                .all(|s| by_count.join(format!("{s}.blob")).exists())
+        );
+        assert!(
+            by_count
+                .join(format!("{}.blob", Hash::of(b"first").to_hex()))
+                .exists(),
+            "the new entry stays"
+        );
+        // Past the size limit: three 100 MiB entries, then one more.
+        let by_size = dir.path().join("q-size");
+        fs::create_dir_all(&by_size).unwrap();
+        let big: Vec<String> = [&b"big 1"[..], b"big 2", b"big 3"]
+            .iter()
+            .map(|b| Hash::of(b).to_hex())
+            .collect();
+        for (secs, stem) in (1_000_000u64..).zip(&big) {
+            quarantined(&by_size, stem, 100 << 20, secs);
+        }
+        cache.put_verified(&Hash::of(b"second"), b"second").unwrap();
+        cache
+            .quarantine(&Hash::of(b"second"), "r", &by_size)
+            .unwrap();
+        assert!(
+            !by_size.join(format!("{}.blob", big[0])).exists(),
+            "300 MiB is over 256 MiB: the oldest goes"
+        );
+        assert!(
+            big[1..]
+                .iter()
+                .all(|s| by_size.join(format!("{s}.blob")).exists()),
+            "200 MiB fits"
+        );
+        assert!(
+            cache.contains(&Hash::of(b"bystander")),
+            "eviction never touches the live cache"
+        );
+    }
+
+    #[test]
+    fn the_quarantine_bound_counts_index_copies_and_leaves_foreign_names_alone() {
+        let (dir, cache) = cache();
+        let q = dir.path().join("q-own");
+        fs::create_dir_all(&q).unwrap();
+        let stems: Vec<String> = (0..1000u32)
+            .map(|i| format!("{}.index", Hash::of(&i.to_le_bytes()).to_hex()))
+            .collect();
+        for (secs, stem) in (1_000_000u64..).zip(&stems) {
+            quarantined(&q, stem, 1, secs);
+        }
+        let upper = format!("{}.blob", "A".repeat(64));
+        fs::write(q.join("notes.blob"), b"foreign").unwrap();
+        fs::write(q.join(&upper), b"not a stem the cache writes").unwrap();
+        touch(&q.join("notes.blob"), 1);
+        touch(&q.join(&upper), 1);
+        cache.put_index(&Hash::EMPTY_SHA256, b"3\n").unwrap();
+        cache
+            .quarantine_index(&Hash::EMPTY_SHA256, "r", &q)
+            .unwrap();
+        assert!(
+            !q.join(format!("{}.blob", stems[0])).exists(),
+            "an index copy is an entry like any other: 1,001 entries, the oldest goes"
+        );
+        assert!(
+            stems[1..]
+                .iter()
+                .all(|s| q.join(format!("{s}.blob")).exists())
+        );
+        assert!(
+            q.join("notes.blob").exists() && q.join(&upper).exists(),
+            "names the quarantine does not write are neither counted nor removed, even when older"
+        );
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_bound_stays_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, newer) = (Hash::of(b"older").to_hex(), Hash::of(b"newer").to_hex());
+        quarantined(dir.path(), &older, 5, 1_000_000);
+        quarantined(dir.path(), &newer, 20, 1_000_001);
+        prune_quarantine(dir.path(), &newer, 10, 1000).unwrap();
+        assert!(!dir.path().join(format!("{older}.blob")).exists());
+        assert!(
+            dir.path().join(format!("{newer}.blob")).exists(),
+            "the entry just written is never removed, even over the byte bound"
+        );
     }
 }

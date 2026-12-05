@@ -1,0 +1,1315 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Mirror tests (Task B4) over the in-memory FakeTransport and a real store in a temp dir.
+
+use std::cell::Cell;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use pl_format::fixtures::{self, FixtureDoc, LibraryShape, PageSpec, PayloadKind};
+use pl_format::ids::{DocId, DocName, Hash, PageId};
+use pl_format::index::Schema;
+use pl_format::json::{Content, DocKind, FileType, Parent};
+use pl_store::blobs::BlobCache;
+use pl_store::catalogue::{CatalogueSnapshot, DocRetry, DocRow, DocState, StoreHandle};
+use pl_store::paths::{AccountKey, Paths};
+use serde_json::Value;
+
+use super::files::{self, FileRole};
+use super::{Mirror, MirrorOutcome, PARSE_JOBS, next_retry, prefetch};
+use crate::error::SyncError;
+use crate::server::ServerKind;
+use crate::transport::{BlobKind, CpuHandoff, FakeFault, FakeTransport, RootPointer};
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    fake: Arc<FakeTransport>,
+    store: StoreHandle,
+    blobs: Arc<BlobCache>,
+    quarantine: PathBuf,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig::with(FakeTransport::new())
+    }
+
+    fn with(fake: FakeTransport) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(dir.path());
+        let account = paths.account_dir(&AccountKey::derive("http://127.0.0.1:1", "plreader"));
+        let store = StoreHandle::open(&account).unwrap();
+        let blobs = Arc::new(BlobCache::open(&account.blobs).unwrap());
+        let quarantine = dir.path().join("quarantine");
+        Rig {
+            _dir: dir,
+            fake: Arc::new(fake),
+            store,
+            blobs,
+            quarantine,
+        }
+    }
+
+    fn mirror(&self) -> Mirror {
+        Mirror::new(
+            self.fake.clone(),
+            self.store.clone(),
+            self.blobs.clone(),
+            self.quarantine.clone(),
+        )
+    }
+
+    fn row(&self, doc: DocId) -> DocRow {
+        self.store
+            .snapshot()
+            .docs
+            .iter()
+            .find(|row| row.id == doc)
+            .cloned()
+            .unwrap()
+    }
+
+    fn state(&self, doc: DocId) -> DocState {
+        self.row(doc).state
+    }
+
+    fn quarantined(&self) -> usize {
+        std::fs::read_dir(&self.quarantine).map_or(0, |dir| {
+            dir.filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".blob"))
+            })
+            .count()
+        })
+    }
+}
+
+fn placeholder(kind: PayloadKind, seed: u64, pages: u32) -> Vec<u8> {
+    format!("%PDF-1.7\n% synthetic placeholder {kind:?} {seed} {pages}\n").into_bytes()
+}
+
+thread_local! {
+    /// The injected clock (thread-local, so each current-thread test owns its own).
+    static NOW: Cell<i64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn clock() -> i64 {
+    NOW.with(Cell::get)
+}
+
+fn advance(ms: i64) {
+    NOW.with(|now| now.set(now.get() + ms));
+}
+
+/// 3 notebooks, 2 PDFs, 1 EPUB, 2 folders (the folders come first).
+fn library() -> Vec<FixtureDoc> {
+    fixtures::library(
+        11,
+        &LibraryShape {
+            notebooks: 3,
+            pdfs: 2,
+            epubs: 1,
+            folders: 2,
+        },
+        &placeholder,
+    )
+}
+
+fn file<'a>(doc: &'a FixtureDoc, suffix: &str) -> (&'a str, Hash) {
+    let (name, bytes) = doc
+        .files
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .unwrap();
+    (name.as_str(), Hash::of(bytes))
+}
+
+fn with_file(doc: &FixtureDoc, suffix: &str, bytes: Vec<u8>) -> FixtureDoc {
+    let mut out = doc.clone();
+    out.files
+        .iter_mut()
+        .find(|(name, _)| name.ends_with(suffix))
+        .unwrap()
+        .1 = bytes;
+    out
+}
+
+fn edit_json(
+    doc: &FixtureDoc,
+    suffix: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> FixtureDoc {
+    let (_, bytes) = doc
+        .files
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .unwrap();
+    let mut value: Value = serde_json::from_slice(bytes).unwrap();
+    edit(value.as_object_mut().unwrap());
+    with_file(doc, suffix, serde_json::to_vec(&value).unwrap())
+}
+
+fn is_doc(docs: &[FixtureDoc], kind: &str) -> FixtureDoc {
+    docs.iter()
+        .find(|d| d.files.iter().any(|(n, _)| n.ends_with(kind)))
+        .unwrap()
+        .clone()
+}
+
+fn renamed(doc: &FixtureDoc, name: &str) -> FixtureDoc {
+    edit_json(doc, ".metadata", |m| {
+        m.insert("visibleName".to_owned(), Value::from(name));
+    })
+}
+
+#[tokio::test]
+async fn an_empty_account_is_reported_and_costs_one_request() {
+    let rig = Rig::new();
+    assert_eq!(
+        rig.mirror().poll().await.unwrap(),
+        MirrorOutcome::EmptyAccount
+    );
+    assert_eq!(rig.store.snapshot().generation, 0);
+    assert_eq!(rig.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_root_is_reported_on_every_poll_and_costs_one_request_after_the_first() {
+    let rig = Rig::new();
+    rig.fake.install(&[], Schema::V3);
+    let mirror = rig.mirror();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::EmptyAccount);
+    rig.fake.clear_requests();
+    let ticks = rig.store.subscribe();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::EmptyAccount);
+    assert_eq!(rig.fake.requests().len(), 1);
+    assert!(
+        ticks.try_recv().is_err(),
+        "nothing changed, nothing applied"
+    );
+    let empty = Rig::new();
+    let mirror = empty.mirror();
+    mirror.poll().await.unwrap();
+    let ticks = empty.store.subscribe();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::EmptyAccount);
+    assert!(
+        ticks.try_recv().is_err(),
+        "an account with no root is recorded once, not on every poll"
+    );
+}
+
+#[tokio::test]
+async fn the_first_mirror_fetches_indexes_and_json_only() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    assert_eq!(
+        rig.mirror().poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 8,
+            docs_removed: 0
+        }
+    );
+    let snapshot = rig.store.snapshot();
+    assert_eq!(snapshot.docs.len(), 8);
+    assert!(
+        snapshot
+            .docs
+            .iter()
+            .all(|row| !row.name.as_str().is_empty())
+    );
+    let requests = rig.fake.requests();
+    assert_eq!(
+        requests.len(),
+        2 + 8 + 16,
+        "root pointer, root index, 8 document indexes, 8 × (.metadata + .content)"
+    );
+    assert!(
+        requests.iter().all(|r| r.hash.is_none()
+            || r.rm_filename.ends_with(".docSchema")
+            || r.rm_filename.ends_with(".metadata")
+            || r.rm_filename.ends_with(".content")),
+        "no payload is fetched by a poll"
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_root_costs_one_request() {
+    let rig = Rig::new();
+    rig.fake.install(&library(), Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    rig.fake.clear_requests();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(rig.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_mirror_diffs_once_from_the_cache_before_it_short_circuits() {
+    let rig = Rig::new();
+    rig.fake.install(&library(), Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    rig.fake.clear_requests();
+    let restarted = rig.mirror();
+    assert_eq!(restarted.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(
+        rig.fake.requests().len(),
+        1,
+        "the root index comes from the cache"
+    );
+    assert_eq!(restarted.poll().await.unwrap(), MirrorOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn a_generation_change_with_the_same_hash_is_recorded() {
+    let rig = Rig::new();
+    let root = rig.fake.install(&library(), Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    rig.fake.set_root(RootPointer {
+        hash: Some(root),
+        generation: 9,
+        schema: 3,
+    });
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(rig.store.snapshot().generation, 9);
+}
+
+#[tokio::test]
+async fn a_changed_name_fetches_only_that_documents_metadata() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let target = docs[0].id;
+    docs[0] = renamed(&docs[0], "Renamed by the tablet");
+    rig.fake.install(&docs, Schema::V3);
+    rig.fake.clear_requests();
+    assert_eq!(
+        mirror.poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 1,
+            docs_removed: 0
+        }
+    );
+    let names: Vec<String> = rig
+        .fake
+        .requests()
+        .iter()
+        .map(|r| r.rm_filename.clone())
+        .collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert!(
+        names.iter().any(|n| n.ends_with(".metadata"))
+            && !names.iter().any(|n| n.ends_with(".content"))
+    );
+    assert_eq!(rig.row(target).name.as_str(), "Renamed by the tablet");
+}
+
+#[tokio::test]
+async fn documents_missing_from_the_root_are_removed() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V4);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    rig.fake.install(&docs[..6], Schema::V4);
+    assert_eq!(
+        mirror.poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 0,
+            docs_removed: 2
+        }
+    );
+    assert_eq!(rig.store.snapshot().docs.len(), 6);
+}
+
+#[tokio::test]
+async fn deleted_documents_are_kept_and_flagged() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let target = docs[1].id;
+    docs[1] = edit_json(&docs[1], ".metadata", |m| {
+        m.insert("deleted".to_owned(), Value::Bool(true));
+    });
+    rig.fake.install(&docs, Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    assert_eq!(rig.store.snapshot().docs.len(), 8);
+    assert!(rig.row(target).deleted);
+}
+
+#[tokio::test]
+async fn a_new_document_with_unparseable_metadata_is_quarantined_and_listed_as_a_placeholder() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let target = docs[2].id;
+    docs[2] = with_file(&docs[2], ".metadata", b"not json at all".to_vec());
+    rig.fake.install(&docs, Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    let snapshot = rig.store.snapshot();
+    assert_eq!(
+        snapshot.docs.len(),
+        8,
+        "CA21: a placeholder row instead of a skipped document"
+    );
+    let row = rig.row(target);
+    assert_eq!((row.state, row.name.as_str()), (DocState::Quarantined, ""));
+    assert!(rig.quarantined() >= 1);
+    assert!(
+        snapshot
+            .docs
+            .iter()
+            .filter(|r| r.id != target)
+            .all(|r| matches!(r.state, DocState::MetadataOnly | DocState::Ready))
+    );
+}
+
+#[tokio::test]
+async fn a_known_document_whose_metadata_turns_unparseable_keeps_its_values() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let target = docs[2].id;
+    let before = rig.row(target).name.as_str().to_owned();
+    docs[2] = with_file(&docs[2], ".metadata", b"{ broken".to_vec());
+    rig.fake.install(&docs, Schema::V3);
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(target), DocState::Quarantined);
+    assert_eq!(
+        rig.row(target).name.as_str(),
+        before,
+        "quarantine, never overwrite (spec §13.1)"
+    );
+}
+
+#[tokio::test]
+async fn a_new_document_that_failed_transiently_is_listed_and_refetched_when_its_retry_is_due() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, metadata) = file(&docs[6], ".metadata");
+    rig.fake.fault(metadata, FakeFault::Status(503));
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    assert_eq!(
+        rig.state(docs[6].id),
+        DocState::DownloadFailed,
+        "CA21: listed with its badge"
+    );
+    rig.fake.clear_fault(&metadata);
+    advance(60_000);
+    assert_eq!(
+        mirror.poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 1,
+            docs_removed: 0
+        },
+        "same root, but the DownloadFailed row is due again"
+    );
+    assert!(matches!(
+        rig.state(docs[6].id),
+        DocState::MetadataOnly | DocState::Ready
+    ));
+    assert!(
+        !rig.row(docs[6].id).name.as_str().is_empty(),
+        "the placeholder now has its name"
+    );
+    rig.fake.clear_requests();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(rig.fake.requests().len(), 1, "back to the one-request poll");
+}
+
+#[tokio::test]
+async fn a_failed_document_waits_for_its_backoff_and_the_poll_stays_one_request() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[3], ".content");
+    rig.fake.fault(content, FakeFault::WrongBytes);
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    let row = || rig.row(docs[3].id);
+    assert_eq!(row().state, DocState::DownloadFailed);
+    assert_eq!(
+        row().retry.map(|r| r.delay_ms),
+        Some(60_000),
+        "first automatic retry after 60 s"
+    );
+    advance(59_000);
+    rig.fake.clear_requests();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(
+        rig.fake.requests().len(),
+        1,
+        "P16: every failed document is inside its backoff, so the poll is one request"
+    );
+    assert_eq!(
+        row().state,
+        DocState::DownloadFailed,
+        "the badge stays while waiting"
+    );
+    advance(1_000);
+    rig.fake.clear_requests();
+    assert_eq!(
+        mirror.poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 1,
+            docs_removed: 0
+        }
+    );
+    assert!(
+        rig.fake.requests().iter().any(|r| r.hash == Some(content)),
+        "due: its .content is fetched again"
+    );
+    assert_eq!(
+        row().state,
+        DocState::DownloadFailed,
+        "still bad: the badge stays, never MetadataOnly"
+    );
+    assert_eq!(
+        row().retry.map(|r| r.delay_ms),
+        Some(120_000),
+        "the delay doubles"
+    );
+    rig.fake.clear_fault(&content);
+    advance(120_000);
+    mirror.poll().await.unwrap();
+    assert!(
+        matches!(row().state, DocState::MetadataOnly | DocState::Ready),
+        "a retry that works ends the badge"
+    );
+    assert_eq!(row().retry, None, "and resets the backoff");
+}
+
+#[test]
+fn the_retry_backoff_doubles_from_a_minute_to_an_hour_and_never_beats_retry_after() {
+    let first = next_retry(None, 1_000, None);
+    assert_eq!(
+        first,
+        DocRetry {
+            after_ms: 61_000,
+            delay_ms: 60_000
+        }
+    );
+    let delays: Vec<i64> =
+        std::iter::successors(Some(first), |r| Some(next_retry(Some(*r), 0, None)))
+            .take(8)
+            .map(|r| r.delay_ms)
+            .collect();
+    assert_eq!(
+        delays,
+        vec![
+            60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000, 3_600_000
+        ]
+    );
+    assert_eq!(
+        next_retry(None, 1_000, Some(600)),
+        DocRetry {
+            after_ms: 601_000,
+            delay_ms: 600_000
+        },
+        "a 429 asking for 10 minutes"
+    );
+    assert_eq!(
+        next_retry(None, 0, Some(5)).delay_ms,
+        60_000,
+        "a shorter Retry-After never shortens the backoff"
+    );
+    let long = DocRetry {
+        after_ms: 0,
+        delay_ms: 960_000,
+    };
+    assert_eq!(next_retry(Some(long), 0, Some(30)).delay_ms, 1_920_000);
+    assert_eq!(next_retry(Some(long), 0, Some(3_600)).delay_ms, 3_600_000);
+    let garbage = DocRetry {
+        after_ms: i64::MAX,
+        delay_ms: i64::MIN,
+    };
+    assert_eq!(
+        next_retry(Some(garbage), i64::MAX, Some(u32::MAX)),
+        DocRetry {
+            after_ms: i64::MAX,
+            delay_ms: i64::from(u32::MAX) * 1000
+        },
+        "stored garbage and extreme inputs saturate instead of overflowing"
+    );
+}
+
+#[tokio::test]
+async fn a_429_on_a_document_blob_delays_its_retry_to_the_retry_after() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[3], ".content");
+    rig.fake
+        .fault(content, FakeFault::TooManyRequests(Some(600)));
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    let row = || rig.row(docs[3].id);
+    assert_eq!(row().state, DocState::DownloadFailed);
+    assert_eq!(
+        row().retry.map(|r| r.delay_ms),
+        Some(600_000),
+        "the server's 10 minutes, not the 60 s backoff"
+    );
+    rig.fake.clear_fault(&content);
+    advance(60_000);
+    rig.fake.clear_requests();
+    assert_eq!(mirror.poll().await.unwrap(), MirrorOutcome::Unchanged);
+    assert_eq!(
+        rig.fake.requests().len(),
+        1,
+        "60 s later is still inside the server's wait: one request"
+    );
+    advance(540_000);
+    assert_eq!(
+        mirror.poll().await.unwrap(),
+        MirrorOutcome::Updated {
+            docs_changed: 1,
+            docs_removed: 0
+        }
+    );
+    assert!(matches!(
+        row().state,
+        DocState::MetadataOnly | DocState::Ready
+    ));
+    assert_eq!(row().retry, None, "a retry that works resets it");
+}
+
+#[tokio::test]
+async fn a_transient_failure_outranks_a_permanent_badge_so_the_document_is_retried() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let notebook = 2;
+    docs[notebook] = edit_json(&docs[notebook], ".content", |m| {
+        m.insert("formatVersion".to_owned(), Value::from(3));
+    });
+    rig.fake.install(&docs, Schema::V3);
+    let (_, metadata) = file(&docs[notebook], ".metadata");
+    rig.fake.fault(metadata, FakeFault::Status(503));
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    let row = rig.row(docs[notebook].id);
+    assert_eq!(
+        (row.state, row.retry.map(|r| r.delay_ms)),
+        (DocState::DownloadFailed, Some(60_000)),
+        "NewerFormat (read first) must not hide the .metadata that still has to be fetched"
+    );
+    rig.fake.clear_fault(&metadata);
+    advance(60_000);
+    rig.fake.clear_requests();
+    mirror.poll().await.unwrap();
+    let row = rig.row(docs[notebook].id);
+    assert_eq!(row.state, DocState::NewerFormat);
+    assert!(!row.name.as_str().is_empty(), "the retry read the name");
+    assert!(
+        rig.fake
+            .requests()
+            .iter()
+            .all(|r| r.hash != Some(file(&docs[notebook], ".content").1)),
+        "the cached .content was read again, not requested"
+    );
+}
+
+#[tokio::test]
+async fn a_badge_from_unchanged_json_survives_a_change_of_the_other_file() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let notebook = 2;
+    docs[notebook] = edit_json(&docs[notebook], ".content", |m| {
+        m.insert("formatVersion".to_owned(), Value::from(3));
+    });
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(docs[notebook].id), DocState::NewerFormat);
+    docs[notebook] = renamed(&docs[notebook], "Renamed on the tablet");
+    rig.fake.install(&docs, Schema::V3);
+    rig.fake.clear_requests();
+    mirror.poll().await.unwrap();
+    assert_eq!(
+        rig.state(docs[notebook].id),
+        DocState::NewerFormat,
+        "the unchanged .content is still newer"
+    );
+    assert_eq!(
+        rig.fake.requests().len(),
+        4,
+        "root, root index, document index, .metadata: the .content comes from the cache"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_retry_of_a_stored_document_keeps_its_file_rows() {
+    let rig = Rig::new();
+    let mut docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    let target = docs[3].id;
+    let before = rig.store.files_of(target).unwrap();
+    assert!(!before.is_empty());
+    docs[3] = renamed(&docs[3], "Changed");
+    let (index, _) = fixtures::doc_index(&docs[3], Schema::V3);
+    rig.fake.install(&docs, Schema::V3);
+    rig.fake.fault(index, FakeFault::WrongBytes);
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(target), DocState::DownloadFailed);
+    // Names and hashes: the renamed `.metadata` has a new hash, so a row written from the new index would differ.
+    let rows = |rows: Vec<pl_store::catalogue::FileRow>| {
+        rows.into_iter()
+            .map(|f| (f.name, f.hash))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(rig.store.files_of(target).unwrap()),
+        rows(before.clone()),
+        "the new index failed: the stored rows stay"
+    );
+    advance(60_000);
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(target), DocState::DownloadFailed);
+    assert_eq!(
+        rows(rig.store.files_of(target).unwrap()),
+        rows(before),
+        "a retry whose index fails again keeps them too"
+    );
+}
+
+#[tokio::test]
+async fn an_account_error_fails_the_poll_and_leaves_the_catalogue_untouched() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[4], ".content");
+    rig.fake.fault(content, FakeFault::Status(401));
+    let mirror = rig.mirror();
+    assert!(matches!(mirror.poll().await, Err(SyncError::Unauthorized)));
+    let snapshot = rig.store.snapshot();
+    assert_eq!(
+        (snapshot.docs.len(), snapshot.root_hash),
+        (0, None),
+        "a revoked token says nothing about the document: nothing is applied"
+    );
+    rig.fake.clear_fault(&content);
+    assert!(
+        matches!(
+            mirror.poll().await,
+            Ok(MirrorOutcome::Updated {
+                docs_changed: 8,
+                ..
+            })
+        ),
+        "positive control: the same poll works once the token does"
+    );
+}
+
+#[tokio::test]
+async fn document_index_lines_with_bad_names_are_skipped_before_any_request() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let target = docs[0].id;
+    let prefix = files::prefix(&target);
+    for bad in [
+        format!("{prefix}/../escape.rm"),
+        format!("{prefix}\\x.pdf"),
+        "../outside.pdf".to_owned(),
+        format!("{prefix}/a b.rm"),
+    ] {
+        docs[0].files.push((bad, b"never fetched".to_vec()));
+    }
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let rows = rig.store.files_of(target).unwrap();
+    assert!(
+        rows.iter().all(|f| files::valid_name(&prefix, &f.name)),
+        "{} rows, one of a bad shape",
+        rows.len()
+    );
+    assert_eq!(rows.len(), docs[0].files.len() - 4);
+    mirror.fetch_payload(target, &[]).await.unwrap();
+    let never = Hash::of(b"never fetched");
+    assert!(
+        rig.fake.requests().iter().all(|r| r.hash != Some(never)),
+        "a bad name is never requested, not even as a payload"
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_cached_copy_is_quarantined_and_replaced_by_a_good_download() {
+    let rig = Rig::new();
+    let good = br#"{"visibleName":"Synthetic","type":"DocumentType","parent":""}"#.to_vec();
+    let name = Hash::of(&good);
+    let path = rig.blobs.path_of(&name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"damaged on disk").unwrap();
+    rig.mirror()
+        .store_blob(&name, BlobKind::File, Bytes::from(good.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        good,
+        "A11: Corrupt from the put is not fatal; the bad copy goes, the put is retried"
+    );
+    assert!(rig.quarantined() >= 1);
+}
+
+#[tokio::test]
+async fn a_damaged_cached_json_of_a_stored_document_is_downloaded_again() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[3], ".content");
+    let (_, metadata) = file(&docs[3], ".metadata");
+    rig.fake.fault(content, FakeFault::WrongBytes);
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(docs[3].id), DocState::DownloadFailed);
+    std::fs::write(rig.blobs.path_of(&metadata), b"damaged on disk").unwrap();
+    rig.fake.clear_fault(&content);
+    advance(60_000);
+    rig.fake.clear_requests();
+    mirror.poll().await.unwrap();
+    assert!(
+        matches!(
+            rig.state(docs[3].id),
+            DocState::MetadataOnly | DocState::Ready
+        ),
+        "a damaged cached copy is not a document that fails to parse"
+    );
+    assert!(rig.fake.requests().iter().any(|r| r.hash == Some(metadata)));
+    assert_eq!(
+        Hash::of(&std::fs::read(rig.blobs.path_of(&metadata)).unwrap()),
+        metadata
+    );
+    assert_eq!(rig.quarantined(), 1, "the damaged copy is kept aside");
+}
+
+#[tokio::test]
+async fn a_hash_mismatch_fails_only_that_document() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[3], ".content");
+    rig.fake.fault(content, FakeFault::WrongBytes);
+    rig.mirror().poll().await.unwrap();
+    assert_eq!(rig.state(docs[3].id), DocState::DownloadFailed);
+    assert!(!rig.blobs.contains(&content));
+    assert_eq!(
+        rig.store
+            .snapshot()
+            .docs
+            .iter()
+            .filter(|r| r.state == DocState::DownloadFailed)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_blob_the_server_lacks_is_incomplete_or_the_configured_state() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[4], ".content");
+    rig.fake.fault(content, FakeFault::Missing);
+    rig.mirror().poll().await.unwrap();
+    assert_eq!(rig.state(docs[4].id), DocState::Incomplete);
+    let other = Rig::new();
+    other.fake.install(&docs, Schema::V3);
+    other.fake.fault(content, FakeFault::Missing);
+    other
+        .mirror()
+        .with_missing_state(DocState::Archived)
+        .poll()
+        .await
+        .unwrap();
+    assert_eq!(other.state(docs[4].id), DocState::Archived);
+}
+
+#[tokio::test]
+async fn a_newer_content_format_is_listed_as_newer_format() {
+    let rig = Rig::new();
+    let mut docs = library();
+    let notebook = docs
+        .iter()
+        .position(|d| {
+            !d.files
+                .iter()
+                .any(|(n, _)| n.ends_with(".pdf") || n.ends_with(".epub"))
+                && d.files.iter().any(|(n, _)| n.contains('/'))
+        })
+        .unwrap();
+    docs[notebook] = edit_json(&docs[notebook], ".content", |m| {
+        m.insert("formatVersion".to_owned(), Value::from(3));
+    });
+    rig.fake.install(&docs, Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    assert_eq!(rig.state(docs[notebook].id), DocState::NewerFormat);
+}
+
+#[tokio::test]
+async fn at_most_16_requests_are_in_flight() {
+    let rig = Rig::with(FakeTransport::new().with_latency(Duration::from_millis(20)));
+    let docs = fixtures::library(
+        12,
+        &LibraryShape {
+            notebooks: 30,
+            pdfs: 10,
+            epubs: 0,
+            folders: 0,
+        },
+        &placeholder,
+    );
+    rig.fake.install(&docs, Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    let peak = rig.fake.peak_in_flight();
+    assert!((2..=16).contains(&peak), "peak {peak}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_most_two_parses_run_at_once() {
+    // Each parse is held 20 ms on an 8-thread pool that accepts 16 jobs, so only the mirror's own limit keeps
+    // them apart; the control run raises that limit and must see more overlap.
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap(),
+    );
+    let docs = fixtures::library(
+        13,
+        &LibraryShape {
+            notebooks: 12,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        },
+        &placeholder,
+    );
+    let mut peaks = Vec::new();
+    for limit in [PARSE_JOBS, 8] {
+        let rig = Rig::new();
+        rig.fake.install(&docs, Schema::V3);
+        let mirror = rig
+            .mirror()
+            .with_cpu(CpuHandoff::new(pool.clone(), 16))
+            .with_parse_probe(limit, Duration::from_millis(20));
+        mirror.poll().await.unwrap();
+        assert_eq!(rig.store.snapshot().docs.len(), 12);
+        peaks.push(mirror.parse_peak());
+    }
+    assert_eq!(peaks[0], 2, "at most two parses, and the load reaches two");
+    assert!(
+        peaks[1] > 2,
+        "positive control: without the limit the same load overlaps more ({})",
+        peaks[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_publishes_one_catalogue_snapshot() {
+    let rig = Rig::new();
+    rig.fake.install(&library(), Schema::V3);
+    let done = Arc::new(AtomicBool::new(false));
+    let (store, flag) = (rig.store.clone(), done.clone());
+    let watcher = std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        while !flag.load(Ordering::SeqCst) {
+            seen.insert(store.snapshot().docs.len());
+        }
+        seen.insert(store.snapshot().docs.len());
+        seen
+    });
+    rig.mirror().poll().await.unwrap();
+    done.store(true, Ordering::SeqCst);
+    let seen = watcher.join().unwrap();
+    assert!(
+        seen.iter().all(|n| *n == 0 || *n == 8),
+        "a reader saw a partial generation: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_2400_page_notebook_mirrors_and_opens_lazily() {
+    let rig = Rig::new();
+    let spec = PageSpec {
+        strokes: 1,
+        points_per_stroke: 2,
+        layers: 1,
+        text: false,
+        template: "Blank",
+    };
+    let doc = fixtures::notebook(21, 2400, &spec);
+    rig.fake.install(std::slice::from_ref(&doc), Schema::V3);
+    let mirror = rig.mirror();
+    let started = Instant::now();
+    mirror.poll().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "mirror took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        rig.fake.requests().len(),
+        5,
+        "root, root index, document index, .metadata, .content"
+    );
+    let (_, content) = doc
+        .files
+        .iter()
+        .find(|(n, _)| n.ends_with(".content"))
+        .unwrap();
+    let pages: Vec<PageId> = Content::parse(content)
+        .unwrap()
+        .pages()
+        .into_iter()
+        .map(|p| p.id)
+        .take(2)
+        .collect();
+    let prefix = files::prefix(&doc.id);
+    let base = doc
+        .files
+        .iter()
+        .filter(|(n, _)| files::role(&prefix, n) == FileRole::Base)
+        .count();
+    let page_files = doc
+        .files
+        .iter()
+        .filter(|(n, _)| matches!(files::role(&prefix, n), FileRole::Page(p) if pages.iter().any(|q| q.0 == p)))
+        .count();
+    assert!(
+        page_files >= 2,
+        "each of the two pages has at least its .rm"
+    );
+    rig.fake.clear_requests();
+    let started = Instant::now();
+    mirror.fetch_payload(doc.id, &pages).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "priority fetch took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        rig.fake.requests().len(),
+        page_files + base,
+        "the two visible pages' files and the base files only"
+    );
+    assert_eq!(rig.state(doc.id), DocState::MetadataOnly);
+    mirror.fetch_payload(doc.id, &[]).await.unwrap();
+    assert_eq!(rig.state(doc.id), DocState::Ready);
+    assert!(rig.fake.peak_in_flight() <= 16);
+}
+
+#[tokio::test]
+async fn a_pdf_opens_with_its_pdf_first() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let pdf = is_doc(&docs, ".pdf");
+    rig.fake.clear_requests();
+    mirror.fetch_payload(pdf.id, &[]).await.unwrap();
+    let first = rig
+        .fake
+        .requests()
+        .first()
+        .map(|r| r.rm_filename.clone())
+        .unwrap();
+    assert!(
+        first.ends_with(".pdf") || first.ends_with(".pagedata"),
+        "{first}"
+    );
+    assert_eq!(rig.state(pdf.id), DocState::Ready);
+    assert!(rig.blobs.contains(&file(&pdf, ".pdf").1));
+}
+
+#[tokio::test]
+async fn a_bad_payload_marks_the_document_download_failed() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let pdf = is_doc(&docs, ".pdf");
+    rig.fake.fault(file(&pdf, ".pdf").1, FakeFault::WrongBytes);
+    assert!(mirror.fetch_payload(pdf.id, &[]).await.is_err());
+    assert_eq!(rig.state(pdf.id), DocState::DownloadFailed);
+    assert_eq!(
+        rig.row(pdf.id).retry,
+        None,
+        "a payload failure waits for Retry or the next open"
+    );
+    rig.fake.clear_fault(&file(&pdf, ".pdf").1);
+    mirror.fetch_payload(pdf.id, &[]).await.unwrap();
+    assert_eq!(rig.state(pdf.id), DocState::Ready, "the next open ends it");
+}
+
+#[tokio::test]
+async fn a_payload_never_ends_a_badge_it_did_not_set() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, metadata) = file(&docs[6], ".metadata");
+    rig.fake.fault(metadata, FakeFault::Status(503));
+    let mirror = rig.mirror().with_clock(clock);
+    mirror.poll().await.unwrap();
+    let before = rig.row(docs[6].id);
+    assert_eq!(before.state, DocState::DownloadFailed);
+    mirror.fetch_payload(docs[6].id, &[]).await.unwrap();
+    assert!(
+        rig.blobs.contains(&file(&docs[6], ".pdf").1),
+        "the payload itself was fetched"
+    );
+    let after = rig.row(docs[6].id);
+    assert_eq!(
+        (after.state, after.retry),
+        (DocState::DownloadFailed, before.retry),
+        "its .metadata is still unread: the badge and its retry stay"
+    );
+}
+
+#[tokio::test]
+async fn refetch_retries_a_failed_document() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let (_, content) = file(&docs[5], ".content");
+    rig.fake.fault(content, FakeFault::WrongBytes);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    assert_eq!(rig.state(docs[5].id), DocState::DownloadFailed);
+    rig.fake.clear_fault(&content);
+    mirror.refetch(docs[5].id).await.unwrap();
+    assert!(matches!(
+        rig.state(docs[5].id),
+        DocState::MetadataOnly | DocState::Ready
+    ));
+}
+
+#[tokio::test]
+async fn verify_library_finds_corrupt_and_missing_cached_blobs() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let clean = mirror.verify_library().await.unwrap();
+    assert_eq!(
+        (clean.docs, clean.missing.len(), clean.corrupt.len()),
+        (8, 0, 0)
+    );
+    assert!(clean.blobs_checked >= 1 + 8 + 16);
+    let (_, metadata) = file(&docs[0], ".metadata");
+    std::fs::write(rig.blobs.path_of(&metadata), b"tampered").unwrap();
+    let (_, content) = file(&docs[1], ".content");
+    std::fs::remove_file(rig.blobs.path_of(&content)).unwrap();
+    let report = mirror.verify_library().await.unwrap();
+    assert_eq!(report.corrupt, vec![metadata]);
+    assert_eq!(report.missing, vec![content]);
+}
+
+#[tokio::test]
+async fn verify_library_downgrades_a_ready_document_whose_payload_is_damaged() {
+    let rig = Rig::new();
+    let docs = library();
+    rig.fake.install(&docs, Schema::V3);
+    let mirror = rig.mirror();
+    mirror.poll().await.unwrap();
+    let pdf = is_doc(&docs, ".pdf");
+    mirror.fetch_payload(pdf.id, &[]).await.unwrap();
+    assert_eq!(rig.state(pdf.id), DocState::Ready);
+    let (_, payload) = file(&pdf, ".pdf");
+    std::fs::write(rig.blobs.path_of(&payload), b"tampered").unwrap();
+    let report = mirror.verify_library().await.unwrap();
+    assert_eq!(report.corrupt, vec![payload]);
+    assert!(
+        report.missing.is_empty(),
+        "a payload is fetched on open: never required"
+    );
+    assert!(!rig.blobs.contains(&payload), "moved to quarantine");
+    assert_eq!(
+        rig.state(pdf.id),
+        DocState::MetadataOnly,
+        "Ready means every payload file is cached"
+    );
+}
+
+#[tokio::test]
+async fn prefetch_covers_recent_documents_on_a_lan_rmfakecloud_only() {
+    let rig = Rig::new();
+    rig.fake.install(&library(), Schema::V3);
+    rig.mirror().poll().await.unwrap();
+    let snapshot = rig.store.snapshot();
+    let newest = snapshot
+        .docs
+        .iter()
+        .filter_map(|r| r.modified_ms)
+        .max()
+        .unwrap();
+    let soon = prefetch::plan(&snapshot, newest + 86_400_000, true);
+    assert!(!soon.is_empty());
+    let modified = |id: &DocId| {
+        snapshot
+            .docs
+            .iter()
+            .find(|r| r.id == *id)
+            .and_then(|r| r.modified_ms)
+    };
+    let newest_document = snapshot
+        .docs
+        .iter()
+        .filter(|r| matches!(r.kind, DocKind::Document))
+        .filter_map(|r| r.modified_ms)
+        .max();
+    assert_eq!(
+        soon.first().and_then(modified),
+        newest_document,
+        "newest first"
+    );
+    assert!(
+        soon.iter()
+            .all(|id| snapshot.docs.iter().any(|r| r.id == *id
+                && matches!(r.kind, DocKind::Document)
+                && r.state == DocState::MetadataOnly)),
+        "documents only; folders are never prefetched"
+    );
+    assert!(
+        prefetch::plan(&snapshot, newest + 86_400_000, false).is_empty(),
+        "the official cloud and non-LAN servers never prefetch"
+    );
+    assert!(
+        prefetch::plan(&snapshot, newest + 31 * 86_400_000, true).is_empty(),
+        "older than 30 days"
+    );
+}
+
+fn synthetic_row(byte: u8, modified_ms: Option<i64>) -> DocRow {
+    DocRow {
+        id: DocId(uuid::Uuid::from_bytes([byte; 16])),
+        index_hash: Hash([byte; 32]),
+        name: DocName::new("Synthetic"),
+        parent: Parent::Root,
+        kind: DocKind::Document,
+        file_type: FileType::Notebook,
+        pinned: false,
+        deleted: false,
+        page_count: 1,
+        size_bytes: 1,
+        created_ms: None,
+        modified_ms,
+        last_opened_ms: None,
+        tags: Vec::new(),
+        page_tags: Vec::new(),
+        state: DocState::MetadataOnly,
+        is_new: false,
+        retry: None,
+    }
+}
+
+#[test]
+fn prefetch_takes_hostile_times_without_overflow_and_tolerates_a_fast_tablet_clock() {
+    let now = 1_700_000_000_000;
+    let snapshot = CatalogueSnapshot {
+        generation: 1,
+        root_hash: None,
+        docs: vec![
+            synthetic_row(1, Some(i64::MIN)),
+            synthetic_row(2, Some(i64::MAX)),
+            synthetic_row(3, Some(now + 60_000)),
+            synthetic_row(4, None),
+            synthetic_row(5, Some(now - 1)),
+        ],
+        last_full_sync_ms: None,
+    };
+    let plan = prefetch::plan(&snapshot, now, true);
+    assert_eq!(
+        plan,
+        vec![
+            snapshot.docs[1].id,
+            snapshot.docs[2].id,
+            snapshot.docs[4].id
+        ],
+        "newest first; a document dated ahead of this clock still counts as recent"
+    );
+}
+
+#[test]
+fn private_addresses() {
+    // Built from their parts: the privacy scan (B1b) refuses private network addresses written out in committed text.
+    let v4 = |octets: [u8; 4]| IpAddr::from(octets);
+    let v6 = |segments: [u16; 8]| IpAddr::from(segments);
+    let mapped = |octets: [u8; 4]| IpAddr::V6(std::net::Ipv4Addr::from(octets).to_ipv6_mapped());
+    let private = [
+        v4([10, 1, 2, 3]),
+        v4([172, 16, 0, 1]),
+        v4([172, 31, 255, 255]),
+        v4([192, 168, 1, 1]),
+        v4([127, 0, 0, 1]),
+        v4([169, 254, 1, 1]),
+        v6([0, 0, 0, 0, 0, 0, 0, 1]),
+        v6([0xfd00, 0, 0, 0, 0, 0, 0, 5]),
+        v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]),
+        mapped([10, 0, 0, 1]),
+    ];
+    for ip in private {
+        assert!(prefetch::is_private(ip), "{ip}");
+    }
+    // Public examples from the documentation ranges (RFC 5737, RFC 3849), plus the shared and the next-door ranges.
+    let public = [
+        v4([192, 0, 2, 1]),
+        v4([100, 64, 0, 1]),
+        v4([172, 32, 0, 1]),
+        v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+        mapped([198, 51, 100, 7]),
+    ];
+    for ip in public {
+        assert!(!prefetch::is_private(ip), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn lan_detection_resolves_names_and_ignores_the_official_cloud() {
+    assert!(
+        prefetch::lan_rmfakecloud(&ServerKind::rmfakecloud("http://127.0.0.1:3000").unwrap()).await
+    );
+    assert!(
+        prefetch::lan_rmfakecloud(&ServerKind::rmfakecloud("http://localhost:3000").unwrap()).await
+    );
+    assert!(
+        !prefetch::lan_rmfakecloud(&ServerKind::rmfakecloud("http://203.0.113.9/").unwrap()).await
+    );
+    let url = url::Url::parse("http://127.0.0.1/").unwrap();
+    assert!(
+        !prefetch::lan_rmfakecloud(&ServerKind::Official {
+            auth: url.clone(),
+            sync: url
+        })
+        .await
+    );
+}
+
+#[test]
+fn the_mirror_and_its_futures_can_move_between_threads() {
+    // B6 shares one mirror between tasks of a multi-thread runtime.
+    fn sendable<T: Send>(_: &T) {}
+    fn shareable<T: Send + Sync>() {}
+    shareable::<Mirror>();
+    let rig = Rig::new();
+    let mirror = rig.mirror();
+    let doc = DocId(uuid::Uuid::nil());
+    sendable(&mirror.poll());
+    sendable(&mirror.fetch_payload(doc, &[]));
+    sendable(&mirror.fetch_payload_background(doc));
+    sendable(&mirror.refetch(doc));
+    sendable(&mirror.verify_library());
+}

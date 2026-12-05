@@ -34,7 +34,6 @@ use crate::http::{Http, HttpBody, HttpReply};
 use crate::server::ServerKind;
 
 /// `rm-filename` of the root index (R2 §3.1).
-#[allow(dead_code)] // B4 (mirror) sends it with the root index GET
 pub(crate) const ROOT_FILENAME: &str = "root.docSchema";
 /// Root pointer JSON limit.
 const MAX_ROOT_JSON: u64 = 64 << 10;
