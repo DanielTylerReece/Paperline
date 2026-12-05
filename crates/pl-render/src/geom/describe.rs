@@ -35,7 +35,11 @@ pub(super) fn describe(
     pdf: Option<&PdfInfo>,
 ) -> Vec<PageDescriptor> {
     let doc = DocFiles::of(files);
-    let is_epub = content.file_type() == FileType::Epub;
+    let file_type = content.file_type();
+    let is_epub = file_type == FileType::Epub;
+    // Only PDF and EPUB documents have source pages: a `redir` in a notebook (or a document of
+    // unknown type) is ignored, so its page keeps its template.
+    let paged = matches!(file_type, FileType::Pdf | FileType::Epub);
     // Already-parsed entries: their count is bounded by the `.content` itself, so it is safe to
     // size the result by it (an EPUB never opened on a tablet has none: the result is empty).
     let pages = content.pages();
@@ -43,7 +47,7 @@ pub(super) fn describe(
     for (i, entry) in pages.into_iter().enumerate() {
         // The page's own template name, moved out of the entry; an empty name is no template.
         let template = entry.template.filter(|name| !name.is_empty());
-        let (geometry, background) = match entry.redir {
+        let (geometry, background) = match entry.redir.filter(|_| paged) {
             None => (
                 PageGeometry::note(NOTE_W, NOTE_H),
                 note_background(template.as_deref()),

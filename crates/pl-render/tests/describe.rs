@@ -477,3 +477,42 @@ fn documents_without_pages_describe_nothing() {
         assert!(describe_pages(KEY, &content, &[], Some(&boxes(3))).is_empty());
     }
 }
+
+#[test]
+fn a_notebook_page_ignores_a_stray_redir_and_keeps_its_template() {
+    // Only PDF and EPUB documents have source pages; a `redir` anywhere else is ignored, even with
+    // a `.pdf` among the files and an Info at hand.
+    let pdf_file = ["doc.pdf".to_owned()];
+    let files: Vec<FileRef<'_>> = pdf_file
+        .iter()
+        .map(|n| FileRef {
+            name: n,
+            hash: hash_of(n),
+        })
+        .collect();
+    let pages_of = [
+        (Some("P Lines medium"), Some(0)),
+        (Some("P Lines medium"), None),
+    ];
+    for file_type in ["notebook", "", "folder-or-unknown"] {
+        for info in [None, Some(boxes(2))] {
+            let pages = describe_pages(KEY, &v2(file_type, &pages_of), &files, info.as_ref());
+            assert_eq!(pages.len(), 2);
+            for p in &pages {
+                assert_eq!(
+                    p.geometry.kind,
+                    PageKind::Note,
+                    "{file_type:?} page {}",
+                    p.number
+                );
+                assert!(note_size(p));
+                assert_eq!(
+                    p.background,
+                    Background::Template(TemplateRef::Builtin("P Lines medium".to_owned())),
+                    "{file_type:?} page {}",
+                    p.number
+                );
+            }
+        }
+    }
+}
