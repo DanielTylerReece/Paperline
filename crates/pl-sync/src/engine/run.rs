@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The engine task: one loop owns all sync state. It waits on commands, notification events,
 //! finished jobs and at most three timers (poll interval, retry, re-pair retry), plus a 100 ms
-//! progress tick only while a transfer runs (P22). Network work runs as jobs in one `JoinSet` on the
+//! progress tick only while a transfer runs and a deletion retry only while a requested deletion is
+//! pending (P22). Network work runs as jobs in one `JoinSet` on the
 //! same runtime; parsing and hashing go to the CPU pool through one `CpuHandoff` shared by the
 //! transport and the mirror; SQLite, fsync and keyring-independent file work go to the blocking pool.
 //!
