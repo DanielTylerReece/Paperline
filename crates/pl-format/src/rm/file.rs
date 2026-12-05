@@ -478,8 +478,8 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(crate::rm::testutil::proptest_config(16))]
         #[test]
-        #[cfg_attr(miri, ignore = "proptest's failure file calls getcwd, unsupported by miri")]
         fn every_well_framed_file_round_trips_byte_for_byte(blocks in any_blocks()) {
             // Random bytes are not the layout of a catalogued block at a version this build
             // reads (such a block is malformed, tested in rm::blocks): move those to an unknown
@@ -515,10 +515,10 @@ mod tests {
     /// input. A deterministic runner counts the outcomes, so the test also proves that damaged
     /// bytes really do get past the framing into the block scan and the round-trip check.
     #[test]
-    #[cfg_attr(miri, ignore = "1,024 proptest cases are slow under miri")]
     fn damaged_files_never_panic_and_round_trip_whenever_they_parse() {
         use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
-        const CASES: u32 = 1024;
+        // Fewer cases under miri, which interprets each one; the thresholds below scale.
+        const CASES: u32 = if cfg!(miri) { 64 } else { 1024 };
         let config = Config {
             cases: CASES,
             failure_persistence: None,

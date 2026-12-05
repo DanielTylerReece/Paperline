@@ -26,6 +26,24 @@ pub(crate) mod testutil {
         CrdtId { author, counter }
     }
 
+    /// The configuration of the `rm` `proptest!` properties
+    /// (`#![proptest_config(crate::rm::testutil::proptest_config(N))]`): proptest's default
+    /// (`PROPTEST_CASES` honoured). Under miri, which interprets every case: `miri_cases` cases
+    /// and no failure file, because proptest's file persistence calls `getcwd`, which miri's
+    /// isolation refuses.
+    pub(crate) fn proptest_config(miri_cases: u32) -> proptest::test_runner::Config {
+        let config = proptest::test_runner::Config::default();
+        if cfg!(miri) {
+            proptest::test_runner::Config {
+                cases: miri_cases,
+                failure_persistence: None,
+                ..config
+            }
+        } else {
+            config
+        }
+    }
+
     /// One change to a well-framed file, applied after its 43-byte header.
     #[derive(Debug, Clone)]
     pub(crate) enum Damage {

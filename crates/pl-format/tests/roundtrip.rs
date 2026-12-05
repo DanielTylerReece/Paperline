@@ -4,10 +4,13 @@
 //! canonical indexes parse and serialise identically; `.rmdoc` keeps every entry.
 
 use pl_format::fixtures::{self, FixtureDoc, LibraryShape, PageSpec};
+use pl_format::ids::FormatError;
 use pl_format::index::{Index, Schema};
 use pl_format::json::{Content, Metadata};
+use pl_format::rm::blocks::{BlockView, encode_block};
 use pl_format::rm::file::{HEADER, RmFile};
 use pl_format::rmdoc::{read_rmdoc, write_rmdoc};
+use std::collections::BTreeSet;
 
 fn library() -> Vec<FixtureDoc> {
     fixtures::library(
@@ -67,16 +70,47 @@ fn every_rm() -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The catalogue's block types (R3 §2.3): every one appears in the fixtures.
+const CATALOGUE: [u8; 13] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0e, 0x0f,
+];
+
 #[test]
 fn every_rm_fixture_encodes_to_its_own_bytes() {
     let all = every_rm();
     assert!(all.len() > 50, "the fixtures produce many pages");
+    let mut kinds = BTreeSet::new();
     for (name, bytes) in all {
         let file = RmFile::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(
             file.encode() == bytes,
             "{name}: parse then encode must give the same bytes"
         );
+        // `encode` copies the raw blocks, so the identity above holds by construction. The
+        // typed views must also hold every byte: re-encoding a view gives its block exactly.
+        for block in file.blocks() {
+            let h = block.header();
+            kinds.insert(h.kind);
+            match block.view() {
+                // `encode_block` does not write the 3.27 image blocks (unverified layout).
+                Some(BlockView::ImageInfo(_) | BlockView::Image(_)) => {}
+                Some(BlockView::Unknown) | None => {
+                    panic!("{name}: block {:#04x} has no view", h.kind)
+                }
+                Some(view) => {
+                    let encoded = encode_block(view, h.kind, h.min_version, h.cur_version)
+                        .unwrap_or_else(|e| panic!("{name}: block {:#04x}: {e}", h.kind));
+                    let mut want = h.len.to_le_bytes().to_vec();
+                    want.extend_from_slice(&[0, h.min_version, h.cur_version, h.kind]);
+                    want.extend_from_slice(block.raw());
+                    assert!(
+                        encoded == want,
+                        "{name}: block {:#04x} re-encodes from its view",
+                        h.kind
+                    );
+                }
+            }
+        }
         let scene = file.scene().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(
             !scene.flags().unresolved_origins,
@@ -84,10 +118,15 @@ fn every_rm_fixture_encodes_to_its_own_bytes() {
         );
         assert!(!file.is_newer_than_catalogue(), "{name}");
     }
+    assert_eq!(
+        kinds,
+        CATALOGUE.into_iter().collect(),
+        "the fixtures cover every catalogued block type"
+    );
 }
 
 #[test]
-fn unknown_blocks_and_trailing_bytes_survive() {
+fn unknown_blocks_survive_and_a_partial_trailing_block_is_an_error() {
     let mut bytes = fixtures::typed_text_page(3);
     bytes.extend_from_slice(&[3, 0, 0, 0, 0, 1, 1, 0x7e, 0xde, 0xad, 0x01]); // an unknown block type
     let file = RmFile::parse(&bytes).unwrap();
@@ -97,6 +136,17 @@ fn unknown_blocks_and_trailing_bytes_survive() {
         "an unknown block makes the page read-only (VIEW-12)"
     );
     assert!(file.scene().is_ok());
+    // Trailing bytes that are not a whole block: a cut header, or a payload shorter than its
+    // length. Lossless passthrough cannot keep a block it cannot frame, so the file is refused.
+    for tail in [&[3u8, 0, 0][..], &[5, 0, 0, 0, 0, 1, 1, 0x7e, 0xaa]] {
+        let mut cut = bytes.clone();
+        cut.extend_from_slice(tail);
+        assert!(
+            matches!(RmFile::parse(&cut), Err(FormatError::Truncated { .. })),
+            "{} trailing bytes",
+            tail.len()
+        );
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Writes fuzz corpora seeded from the synthetic fixture generator (spec §15.1).
 //! Usage: cargo run -p pl-format --example fuzz_seed -- <corpus root>
-//! Creates <root>/rm_parse, <root>/index_parse and <root>/template_eval.
+//! Creates <root>/rm_parse, <root>/index_parse, <root>/template_eval and <root>/rmdoc_read.
 
 use pl_format::fixtures::{self, LibraryShape, PageSpec};
 use pl_format::index::Schema;
@@ -27,18 +27,29 @@ const EXPRESSIONS: [&str; 8] = [
     "1e308 * 10",
 ];
 
+/// Drawing environments (template width, template height, parent width) for `template_eval`
+/// seeds in its environment form: a 0x00 byte, three little-endian f64, then the template.
+const ENVS: [(f64, f64, f64); 5] = [
+    (1872.0, 1404.0, 1872.0),
+    (1600.0, 2200.0, 1600.0),
+    (0.0, 0.0, 0.0),
+    (-1e300, 1e300, 0.5),
+    (f64::NAN, 1.0, f64::INFINITY),
+];
+
 fn main() -> std::io::Result<()> {
     let root = PathBuf::from(
         std::env::args()
             .nth(1)
             .ok_or_else(|| std::io::Error::other("usage: fuzz_seed <corpus root>"))?,
     );
-    let (rm, index, template) = (
+    let (rm, index, template, rmdoc) = (
         root.join("rm_parse"),
         root.join("index_parse"),
         root.join("template_eval"),
+        root.join("rmdoc_read"),
     );
-    for dir in [&rm, &index, &template] {
+    for dir in [&rm, &index, &template, &rmdoc] {
         fs::create_dir_all(dir)?;
     }
     let pages = [
@@ -82,6 +93,8 @@ fn main() -> std::io::Result<()> {
             let (hash, bytes) = fixtures::doc_index(doc, schema);
             fs::write(index.join(hash.to_hex()), bytes)?;
         }
+        let zip = pl_format::rmdoc::write_rmdoc(&doc.files).map_err(std::io::Error::other)?;
+        fs::write(rmdoc.join(format!("doc-{}.rmdoc", entries.len())), zip)?;
         let (v4, _) = fixtures::doc_index(doc, Schema::V4);
         entries.push((
             doc.id,
@@ -100,12 +113,24 @@ fn main() -> std::io::Result<()> {
     for (i, src) in EXPRESSIONS.iter().enumerate() {
         fs::write(template.join(format!("expression-{i}.txt")), src)?;
     }
+    for (i, (w, h, p)) in ENVS.iter().enumerate() {
+        for (j, json) in TEMPLATES.iter().enumerate() {
+            let mut seed = vec![0u8];
+            for v in [w, h, p] {
+                seed.extend_from_slice(&v.to_le_bytes());
+            }
+            seed.extend_from_slice(json.as_bytes());
+            fs::write(template.join(format!("env-{i}-template-{j}.bin")), seed)?;
+        }
+    }
     println!(
-        "fuzz corpora: {} pages, {} indexes, {} templates, {} expressions in {}",
+        "fuzz corpora: {} pages, {} indexes, {} templates, {} expressions, {} environment seeds, {} archives in {}",
         n + pages.len(),
         2 * docs.len() + 2,
         TEMPLATES.len(),
         EXPRESSIONS.len(),
+        ENVS.len() * TEMPLATES.len(),
+        docs.len(),
         root.display()
     );
     Ok(())

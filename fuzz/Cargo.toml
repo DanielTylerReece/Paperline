@@ -1,9 +1,33 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # cargo-fuzz targets for pl-format (spec §15.1). Not a member of the main workspace (A1 excludes
-# it): it builds only with the dated nightly of Task A10, never with the product toolchain.
-#   cargo +nightly-2026-11-26 fuzz run rm_parse <corpus>/rm_parse -- -max_total_time=1800
-# fuzz/Cargo.lock started as a copy of the workspace Cargo.lock, so the fuzz build keeps the
-# workspace's exact versions (a fresh resolve fails on a yanked pin); refresh it the same way.
+# it): it builds only with the dated nightly nightly-2026-11-26 (components miri, rust-src),
+# never with the product toolchain. cargo-fuzz 0.13.2.
+#
+# Lock: fuzz/Cargo.lock is a copy of the workspace Cargo.lock that cargo pruned and extended
+# (libfuzzer-sys, arbitrary), so the fuzz build uses the workspace's exact versions. After a
+# workspace pin changes, refresh it the same way:
+#   cp Cargo.lock fuzz/Cargo.lock
+#   cargo +nightly-2026-11-26 metadata --format-version 1 --manifest-path fuzz/Cargo.toml
+# cargo-fuzz has no --locked, so CI checks the lock first and fails if it is stale:
+#   cargo +nightly-2026-11-26 metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml
+#
+# Nightly fuzz job (F1), for each target T in rm_parse, index_parse, template_eval, rmdoc_read:
+#   cargo run --locked -p pl-format --example fuzz_seed -- "$FUZZ_HOME/corpus"
+#   mkdir -p "$FUZZ_HOME/artifacts/T"
+#   cargo +nightly-2026-11-26 fuzz run --fuzz-dir fuzz --target-dir "$FUZZ_TARGET_DIR" T \
+#     "$FUZZ_HOME/corpus/T" -- -max_total_time=1800 -timeout=25 -artifact_prefix="$FUZZ_HOME/artifacts/T/"
+# rmdoc_read also takes -rss_limit_mb=2560 (an accepted archive may inflate to about 1 GB).
+# -timeout=25 makes any input slower than 25 s a failure (libFuzzer's default is 1200 s).
+# The job FAILS when cargo fuzz exits non-zero OR "$FUZZ_HOME/artifacts/T/" is not empty
+# afterwards: libFuzzer exits 0 after writing a slow-unit-* (an input over 10 s), so the exit
+# code alone misses the slow-input class the parsers' step and size budgets defend against.
+# cargo-fuzz passes its own -artifact_prefix=fuzz/artifacts/T/ first; libFuzzer keeps the last
+# one, so findings land in $FUZZ_HOME (cargo-fuzz still creates the empty fuzz/artifacts/T/).
+#
+# Nightly miri job (F1): pl-format has no unsafe code; miri checks its dependencies' unsafe code
+# on the unit tests and on the R2 vectors (whose counting allocator is the crate's only unsafe):
+#   cargo +nightly-2026-11-26 miri test -p pl-format --lib
+#   cargo +nightly-2026-11-26 miri test -p pl-format --test vectors
 [package]
 name = "pl-format-fuzz"
 version = "0.0.0"
@@ -38,6 +62,13 @@ bench = false
 [[bin]]
 name = "template_eval"
 path = "fuzz_targets/template_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rmdoc_read"
+path = "fuzz_targets/rmdoc_read.rs"
 test = false
 doc = false
 bench = false

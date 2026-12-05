@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Index parsing: anything that parses serialises to text that parses again with the same
 //! entries and names, in both schemas; `parse_verified` against the bytes' own sha256 agrees
-//! with `parse` on every input (phase B reads indexes through it).
+//! with `parse` on every input (phase B reads indexes through it). `tests/props.rs`
+//! (`mutated_index_text_keeps_the_parser_oracle`) runs the same oracle on every PR.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -14,14 +15,19 @@ fuzz_target!(|data: &[u8]| {
         for schema in [Schema::V3, Schema::V4] {
             let bytes = index.serialize(schema);
             let again = Index::parse(&bytes).expect("a serialised index parses");
-            assert_eq!(again.lines().len(), index.lines().len());
-            assert!(
-                again
-                    .lines()
-                    .iter()
-                    .zip(index.lines())
-                    .all(|(a, b)| a.name == b.name && a.hash == b.hash && a.size == b.size)
-            );
+            if schema == index.schema() {
+                assert_eq!(again.lines(), index.lines());
+            } else {
+                // Converting writes the entry type anew (schema 4: 0; a schema 3 root:
+                // 80000000); every other field is kept.
+                assert_eq!(again.lines().len(), index.lines().len());
+                for (a, b) in again.lines().iter().zip(index.lines()) {
+                    assert_eq!(
+                        (&a.name, a.hash, a.subfiles, a.size),
+                        (&b.name, b.hash, b.subfiles, b.size)
+                    );
+                }
+            }
             assert_eq!(again.name(schema), index.name(schema));
         }
         assert!(index.verify_name(data, &index.name(Schema::V3)));

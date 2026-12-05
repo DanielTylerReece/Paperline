@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Property tests for reading (spec §15.4): sequence ordering, the clock and index
-//! serialisation. Every PR runs proptest's default 256 cases; the nightly job sets
-//! PROPTEST_CASES=20000.
+//! Property tests for reading (spec §15.4): sequence ordering, the clock, index serialisation,
+//! and the index parser on edited (mostly hostile) text with the `index_parse` fuzz oracle.
+//! Every PR runs proptest's default 256 cases; the nightly job sets PROPTEST_CASES=20000.
 
 use pl_format::crdt::{CrdtId, Lww};
 use pl_format::ids::Hash;
@@ -378,4 +378,143 @@ proptest! {
             index.lines().iter().map(|l| (l.name.clone(), l.hash, l.subfiles, l.size)).collect::<Vec<_>>()
         );
     }
+}
+
+/// The `index_parse` fuzz target's oracle (`fuzz/fuzz_targets/index_parse.rs`) for any bytes.
+/// Returns whether the bytes parsed.
+fn index_oracle(data: &[u8]) -> Result<bool, TestCaseError> {
+    let verified = Index::parse_verified(data, &Hash::of(data));
+    let Ok(index) = Index::parse(data) else {
+        prop_assert!(verified.is_err(), "parse_verified agrees with parse");
+        return Ok(false);
+    };
+    for schema in [Schema::V3, Schema::V4] {
+        let bytes = index.serialize(schema);
+        let again = Index::parse(&bytes);
+        prop_assert!(again.is_ok(), "a serialised index parses");
+        let again = again.unwrap();
+        if schema == index.schema() {
+            prop_assert_eq!(again.lines(), index.lines());
+        } else {
+            // Converting writes the entry type anew; every other field is kept.
+            let fields = |i: &Index| -> Vec<(String, Hash, u32, u64)> {
+                i.lines()
+                    .iter()
+                    .map(|l| (l.name.clone(), l.hash, l.subfiles, l.size))
+                    .collect()
+            };
+            prop_assert_eq!(fields(&again), fields(&index));
+        }
+        prop_assert_eq!(again.name(schema), index.name(schema));
+    }
+    prop_assert!(index.verify_name(data, &index.name(Schema::V3)));
+    prop_assert!(verified == Ok(index), "parse_verified agrees with parse");
+    Ok(true)
+}
+
+/// One edit `(position, operation, byte)`; the position wraps to the text (or line) count.
+/// Byte edits (0-3) mostly break a line; line edits (4-7) mostly keep the text readable.
+fn edit(text: &mut Vec<u8>, (at, op, byte): (usize, u8, u8)) {
+    let mut lines: Vec<Vec<u8>> = text.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+    let line = at % lines.len();
+    let at = at % (text.len() + 1);
+    match op {
+        0 if at < text.len() => text[at] = byte,
+        1 => text.insert(at, byte),
+        2 if at < text.len() => {
+            text.remove(at);
+        }
+        3 => text.truncate(at),
+        // Swap a line with the next (entries out of order are accepted and sorted).
+        4 if line + 1 < lines.len() => {
+            lines.swap(line, line + 1);
+            *text = lines.join(&b'\n');
+        }
+        // Drop a line (a schema 4 count then disagrees).
+        5 => {
+            lines.remove(line);
+            *text = lines.join(&b'\n');
+        }
+        // An empty line (readers skip it) or a repeated line (a repeated name).
+        6 => {
+            let copy = if byte % 2 == 0 {
+                Vec::new()
+            } else {
+                lines[line].clone()
+            };
+            lines.insert(line, copy);
+            *text = lines.join(&b'\n');
+        }
+        // Upper-case the hex digits of a line (hashes accept either case).
+        7 => {
+            lines[line].make_ascii_uppercase();
+            *text = lines.join(&b'\n');
+        }
+        _ => {}
+    }
+}
+
+/// Valid index text in either schema, then one to three edits (bytes biased towards the format's
+/// own characters, or whole lines): every input keeps the oracle above. The runner is deterministic and counts
+/// outcomes, so the test also proves that edited text both parses and fails to parse often.
+/// Every PR runs 256 cases; `PROPTEST_CASES` raises it (the nightly job sets 20000).
+#[test]
+fn mutated_index_text_keeps_the_parser_oracle() {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    use std::cell::Cell;
+    let config = Config {
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let cases = config.cases;
+    let mut runner =
+        TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+    let entries = prop::collection::vec(
+        (
+            "[a-zA-Z0-9._/-]{1,12}",
+            any::<[u8; 32]>(),
+            0u32..20,
+            0u64..1_000_000,
+            any::<bool>(),
+        ),
+        0..12,
+    );
+    let byte = prop_oneof![
+        prop::sample::select(b":\n0123456789abcdef.48/".to_vec()),
+        any::<u8>()
+    ];
+    let edits = prop::collection::vec((any::<usize>(), 0u8..8, byte), 1..4);
+    let (parsed, rejected) = (Cell::new(0u32), Cell::new(0u32));
+    runner
+        .run(&(entries, any::<bool>(), edits), |(entries, v4, edits)| {
+            let mut seen = HashSet::new();
+            let text: String = std::iter::once("3\n".to_owned())
+                .chain(entries.iter().filter(|e| seen.insert(e.0.clone())).map(
+                    |(n, h, s, z, root)| {
+                        format!(
+                            "{}:{}:{n}:{s}:{z}\n",
+                            Hash(*h).to_hex(),
+                            if *root { "80000000" } else { "0" }
+                        )
+                    },
+                ))
+                .collect();
+            let base = Index::parse(text.as_bytes()).unwrap();
+            let mut bytes = base.serialize(if v4 { Schema::V4 } else { Schema::V3 });
+            for e in edits {
+                edit(&mut bytes, e);
+            }
+            let counter = if index_oracle(&bytes)? {
+                &parsed
+            } else {
+                &rejected
+            };
+            counter.set(counter.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+    let (parsed, rejected) = (parsed.get(), rejected.get());
+    println!("{cases} edited indexes: {parsed} parsed, {rejected} rejected");
+    assert!(parsed >= cases / 8, "edited indexes that parsed: {parsed}");
+    assert!(rejected >= cases / 8, "edited indexes rejected: {rejected}");
 }
