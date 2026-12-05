@@ -369,3 +369,203 @@ fn an_over_budget_page_keeps_the_same_strokes_on_any_number_of_threads() {
         );
     }
 }
+
+// Controller additions (fix round 1): `AnchoredGroup.origin_x`, `HighlightRect.layer`.
+
+use pl_format::crdt::{CrdtId, Lww};
+use pl_format::rm::blocks::{Glyph, GlyphItem, GroupItem, ItemEnvelope, LineItem, SceneTreeOp};
+
+/// An encoded block (header and payload) for a view with the given kind and versions.
+fn block(view: &BlockView, kind: u8, min: u8, cur: u8) -> Vec<u8> {
+    encode_block(view, kind, min, cur).unwrap()
+}
+
+/// A fresh synthetic id (author 1, counters far above the fixtures').
+fn fresh(k: u64) -> CrdtId {
+    CrdtId {
+        author: 1,
+        counter: 100_000 + k,
+    }
+}
+
+#[test]
+fn two_groups_on_one_anchor_character_with_different_origins_stay_separate() {
+    // typed_text_page has one group anchored to a bullet at origin_x -460; append a copy of it,
+    // anchored to the same character at origin_x -300, with copies of its two strokes.
+    let bytes = fixtures::typed_text_page(2);
+    let file = RmFile::parse(&bytes).unwrap();
+    let mut node = None;
+    let mut item = None;
+    let mut lines = Vec::new();
+    for b in file.blocks() {
+        match b.view() {
+            Some(BlockView::TreeNode(t)) if t.anchor_id.is_some() => {
+                node = Some((t.clone(), b.header()))
+            }
+            Some(BlockView::GroupItem(g)) => item = Some((g.clone(), b.header())),
+            Some(BlockView::Line(l)) => lines.push((l.clone(), b.header())),
+            _ => {}
+        }
+    }
+    let (tree, tree_h) = node.unwrap();
+    let (group_item, item_h) = item.unwrap();
+    assert_eq!(
+        group_item.node,
+        Some(tree.node_id),
+        "the one group item places the anchored group"
+    );
+    let layer = group_item.envelope.parent;
+    let g2 = fresh(1);
+    let mut out = bytes.clone();
+    out.extend(block(
+        &BlockView::SceneTree(SceneTreeOp {
+            tree_id: g2,
+            node_id: CrdtId::NULL,
+            is_update: true,
+            parent_id: layer,
+        }),
+        0x01,
+        1,
+        1,
+    ));
+    let mut tree2 = tree.clone();
+    tree2.node_id = g2;
+    tree2.anchor_origin_x = Some(Lww {
+        ts: fresh(2),
+        value: -300.0,
+    });
+    out.extend(block(
+        &BlockView::TreeNode(tree2),
+        0x02,
+        tree_h.min_version,
+        tree_h.cur_version,
+    ));
+    out.extend(block(
+        &BlockView::GroupItem(GroupItem {
+            envelope: ItemEnvelope {
+                parent: layer,
+                id: fresh(3),
+                left: group_item.envelope.id,
+                right: CrdtId::NULL,
+                deleted_length: 0,
+            },
+            node: Some(g2),
+        }),
+        0x04,
+        item_h.min_version,
+        item_h.cur_version,
+    ));
+    let mut left = CrdtId::NULL;
+    for (k, (l, h)) in lines
+        .iter()
+        .filter(|(l, _)| l.envelope.parent == tree.node_id)
+        .enumerate()
+    {
+        let id = fresh(10 + k as u64);
+        let copy = LineItem {
+            envelope: ItemEnvelope {
+                parent: g2,
+                id,
+                left,
+                right: CrdtId::NULL,
+                deleted_length: 0,
+            },
+            line: l.line.clone(),
+        };
+        out.extend(block(
+            &BlockView::Line(copy),
+            0x05,
+            h.min_version,
+            h.cur_version,
+        ));
+        left = id;
+    }
+    let ink = ink_of(&out);
+    let groups: Vec<(f32, std::ops::Range<u32>)> = ink
+        .anchored
+        .iter()
+        .map(|g| (g.origin_x, g.mesh_range.clone()))
+        .collect();
+    assert_eq!(groups, vec![(-460.0, 1..2), (-300.0, 2..3)]);
+    assert_eq!(ink.anchored[0].anchor_char, ink.anchored[1].anchor_char);
+}
+
+#[test]
+fn a_highlight_carries_its_layer_so_a_hidden_layer_hides_it() {
+    // A two-layer notebook page; a GlyphRange is added to the second layer, which is then hidden.
+    let spec = fixtures::PageSpec {
+        strokes: 4,
+        points_per_stroke: 10,
+        layers: 2,
+        text: false,
+        template: "Blank",
+    };
+    let doc = fixtures::notebook(7, 1, &spec);
+    let bytes = doc
+        .files
+        .iter()
+        .find(|(n, _)| n.ends_with(".rm"))
+        .unwrap()
+        .1
+        .clone();
+    let file = RmFile::parse(&bytes).unwrap();
+    let second = file.scene().unwrap().layers()[1].id;
+    let mut out = bytes[..43].to_vec();
+    for b in file.blocks() {
+        let h = b.header();
+        match b.view() {
+            Some(BlockView::TreeNode(t)) if t.node_id == second => {
+                let mut t = t.clone();
+                t.visible = Some(Lww {
+                    ts: fresh(20),
+                    value: false,
+                });
+                out.extend(block(
+                    &BlockView::TreeNode(t),
+                    h.kind,
+                    h.min_version,
+                    h.cur_version,
+                ));
+            }
+            _ => {
+                out.extend(h.len.to_le_bytes());
+                out.extend([0, h.min_version, h.cur_version, h.kind]);
+                out.extend(b.raw());
+            }
+        }
+    }
+    out.extend(block(
+        &BlockView::Glyph(GlyphItem {
+            envelope: ItemEnvelope {
+                parent: second,
+                id: fresh(21),
+                left: CrdtId::NULL,
+                right: CrdtId::NULL,
+                deleted_length: 0,
+            },
+            glyph: Some(Glyph {
+                start: Some(0),
+                length: Some(11),
+                color: 9,
+                text: "placeholder".to_owned(),
+                rects: vec![[10.0, 20.0, 30.0, 40.0]],
+                argb: Some(0xFF12_3456),
+            }),
+        }),
+        0x03,
+        1,
+        1,
+    ));
+    let file = RmFile::parse(&out).unwrap();
+    let scene = file.scene().unwrap();
+    assert!(!scene.layers()[1].visible, "the second layer is hidden");
+    let ink = tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 1);
+    assert_eq!(ink.highlights.len(), 1);
+    assert_eq!(ink.highlights[0].layer, 1);
+    let shown = ink
+        .highlights
+        .iter()
+        .filter(|h| scene.layers()[h.layer as usize].visible)
+        .count();
+    assert_eq!(shown, 0, "a drawer that honours layer visibility hides it");
+}

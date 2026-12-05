@@ -115,6 +115,8 @@ pub struct HighlightRect {
     pub rect: Rect,
     /// `0xRRGGBBAA`.
     pub rgba: u32,
+    /// Layer index in tree order (as [`InkMesh::layer`]): a hidden layer hides its highlights.
+    pub layer: u8,
 }
 
 /// Meshes positioned relative to a typed-text character; the text layout translates them at draw time.
@@ -122,6 +124,9 @@ pub struct HighlightRect {
 pub struct AnchoredGroup {
     /// The anchor character.
     pub anchor_char: CrdtId,
+    /// The group's x origin (`TextAnchor::origin_x`); groups on one character with different
+    /// origins are separate groups.
+    pub origin_x: f32,
     /// Indices into [`PageInk::meshes`].
     pub mesh_range: std::ops::Range<u32>,
 }

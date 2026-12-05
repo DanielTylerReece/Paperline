@@ -37,7 +37,7 @@ pub const MESH_BUDGET: u64 = 64 << 20;
 const ESTIMATED_PAGES: usize = 32;
 
 /// A page's mesh weight in bytes (CR3): Σ vertices × 32 + indices × 2 over its meshes, plus
-/// highlights × 20 and image placements × 56 (each item's size in memory).
+/// highlights × 24 and image placements × 56 (each item's size in memory).
 pub fn weight_of(ink: &PageInk) -> u64 {
     let bytes = |count: usize, size: usize| (count as u64).saturating_mul(size as u64);
     ink.meshes
@@ -209,7 +209,8 @@ mod tests {
             highlights: vec![
                 HighlightRect {
                     rect: Rect::default(),
-                    rgba: 0
+                    rgba: 0,
+                    layer: 0
                 };
                 highlights
             ],
@@ -236,10 +237,10 @@ mod tests {
                 size_of::<HighlightRect>(),
                 size_of::<ImagePlacement>()
             ),
-            (32, 20, 56)
+            (32, 24, 56)
         );
-        // 10 × 32 + 15 × 2 + 2 × 20 + 1 × 56 = 446.
-        assert_eq!(weight_of(&page(10, 15, 2, 1)), 446);
+        // 10 × 32 + 15 × 2 + 2 × 24 + 1 × 56 = 454.
+        assert_eq!(weight_of(&page(10, 15, 2, 1)), 454);
         assert_eq!(weight_of(&page(0, 0, 0, 0)), 0);
         // An empty page still weighs its headers in the cache, so it can be evicted.
         assert!(entry_weight(&page(0, 0, 0, 0)) > 0);

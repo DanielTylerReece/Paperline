@@ -102,9 +102,10 @@ fn pass(
     for (index, layer) in scene.layers().iter().enumerate() {
         let layer_index = u8::try_from(index).unwrap_or(u8::MAX);
         let mut batch: Vec<&LineView<'_>> = Vec::new();
-        let mut anchor: Option<CrdtId> = None;
+        let mut anchor: Option<(CrdtId, u32)> = None;
         // Depth first through groups (pl-format bounds their depth); one batch per run of lines
-        // with the same anchor, each tessellated before the item that ends it.
+        // with the same anchor (character and x origin), each tessellated before the item that
+        // ends it.
         let mut stack = vec![layer.items.iter()];
         while let Some(top) = stack.last_mut() {
             let Some(item) = top.next() else {
@@ -114,7 +115,7 @@ fn pass(
             match item {
                 ItemView::Group(group) => stack.push(group.items.iter()),
                 ItemView::Line(line) => {
-                    let key = line.anchor.map(|a| a.char_id);
+                    let key = line.anchor.map(|a| (a.char_id, a.origin_x.to_bits()));
                     if key != anchor {
                         page.flush(&mut batch, anchor, layer_index)?;
                         anchor = key;
@@ -123,7 +124,7 @@ fn pass(
                 }
                 ItemView::Glyph(glyph) => {
                     page.flush(&mut batch, anchor, layer_index)?;
-                    page.highlights(glyph);
+                    page.highlights(glyph, layer_index);
                 }
                 ItemView::Image(image) => {
                     page.flush(&mut batch, anchor, layer_index)?;
@@ -165,7 +166,7 @@ impl Page<'_> {
     fn flush(
         &mut self,
         batch: &mut Vec<&LineView<'_>>,
-        anchor: Option<CrdtId>,
+        anchor: Option<(CrdtId, u32)>,
         layer: u8,
     ) -> Option<()> {
         if batch.is_empty() {
@@ -196,11 +197,12 @@ impl Page<'_> {
             self.ink.meshes.extend(chunk.meshes);
         }
         let end = self.ink.meshes.len();
-        if let Some(anchor_char) = anchor
+        if let Some((anchor_char, origin_bits)) = anchor
             && end > start
         {
             self.ink.anchored.push(AnchoredGroup {
                 anchor_char,
+                origin_x: f32::from_bits(origin_bits),
                 mesh_range: index_u32(start)..index_u32(end),
             });
         }
@@ -209,7 +211,7 @@ impl Page<'_> {
 
     /// A GlyphRange's rectangles as highlights in the highlighter's colour; rectangles that are
     /// not finite or have no area are left out.
-    fn highlights(&mut self, item: &GlyphItem) {
+    fn highlights(&mut self, item: &GlyphItem, layer: u8) {
         let Some(glyph) = &item.glyph else {
             return;
         };
@@ -231,7 +233,9 @@ impl Page<'_> {
             if !self.budget.grow(&mut self.ink.highlights, 1, usize::MAX) {
                 return;
             }
-            self.ink.highlights.push(HighlightRect { rect, rgba });
+            self.ink
+                .highlights
+                .push(HighlightRect { rect, rgba, layer });
         }
     }
 
@@ -385,11 +389,12 @@ mod tests {
                 argb: Some(0xFF12_3456),
             }),
         };
-        p.highlights(&glyph);
+        p.highlights(&glyph, 3);
         // Synthetic ARGB 0xFF123456 → 0x123456FF, alpha 255 × 0.3 = 76.5 → 77 (0x4D).
         let expect = |x, y, w, h| HighlightRect {
             rect: Rect { x, y, w, h },
             rgba: 0x1234_564D,
+            layer: 3,
         };
         assert_eq!(
             p.ink.highlights,
