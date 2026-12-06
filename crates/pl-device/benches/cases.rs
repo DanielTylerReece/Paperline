@@ -200,51 +200,31 @@ macro_rules! cases {
                 worker: "*::backup::hash_copies",
             }
             list_backups => pl_device::backup::list_backups {
-                // Two real backups of the bench tree, renamed to fixed stamps, then the listing is
-                // measured (the receipts read, the names parsed, the newest-first sort). The real
-                // names carry the time of the run, which moved Ir and, with a `-2` suffix, DHAT
-                // between runs; fixed names make every run list the same. The same-second
-                // tie-break is a unit test, not a bench.
+                // Two backup folders with the receipt `backup` writes, then the listing is
+                // measured (the receipts read and parsed, the folder names parsed, the
+                // newest-first sort). They are written here, not by `backup`: the heap two real
+                // backups leave behind (SSH, runtime) differed from run to run and moved malloc's
+                // paths, and so the Ir, by up to 2 %. Setup checks that both list as verified, so
+                // a change of the receipt format fails loudly instead of measuring a fallback.
                 setup: {
-                    let rig = pl_testkit::ssh::BenchRig::start();
-                    let session = rig
-                        .block_on(pl_device::ssh::SshSession::connect(
-                            &pl_device::ssh::SshConfig {
-                                host: rig.host(),
-                                port: rig.port(),
-                                known_fingerprint: Some(rig.fingerprint()),
-                            },
-                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
-                        ))
-                        .expect("fixture connect");
-                    let plan = pl_device::backup::BackupPlan {
-                        dest_root: rig.dest().to_path_buf(),
-                        set: pl_device::backup::BackupSet::bundled(),
-                    };
-                    for _ in 0..2 {
-                        rig.block_on(pl_device::backup::backup(
-                            &session,
-                            &plan,
-                            &|_: pl_device::backup::BackupProgress| {},
-                            tokio_util::sync::CancellationToken::new(),
-                        ))
-                        .expect("bench backup");
+                    let dest = tempfile::tempdir().expect("bench folder");
+                    for (n, taken) in ["2023-11-14T22:13:20Z", "2023-11-14T22:13:21Z"].iter().enumerate() {
+                        let folder = dest.path().join(format!("rm2-20231114-22132{n}"));
+                        std::fs::create_dir_all(folder.join("files/etc")).expect("backup folder");
+                        std::fs::write(folder.join("files/etc/hosts"), b"127.0.0.1 localhost\n").expect("copy");
+                        let receipt = format!(
+                            "# Paperline tablet backup receipt (spec 11.4). Written once, never changed.\n\
+                             format = 1\nmodel = \"rm2\"\nsoftware = \"20261101120000\"\ntaken = \"{taken}\"\n\
+                             roots = [\"home/root\", \"etc\", \"usr/local\"]\nfiles = 15\nlinks = 1\n\
+                             bytes = 337045\nverified = true\nmismatches = []\n"
+                        );
+                        std::fs::write(folder.join("receipt.toml"), receipt).expect("receipt");
                     }
-                    let slug = rig.block_on(session.info()).expect("tablet info").model.slug();
-                    let mut made: Vec<std::path::PathBuf> = std::fs::read_dir(rig.dest())
-                        .expect("backup folder")
-                        .map(|entry| entry.expect("backup folder entry").path())
-                        .collect();
-                    made.sort();
-                    for (n, from) in made.iter().enumerate() {
-                        std::fs::rename(from, rig.dest().join(format!("{slug}-20231114-22132{n}")))
-                            .expect("fixed backup name");
-                    }
-                    (rig, session)
+                    let listed = pl_device::backup::list_backups(dest.path());
+                    assert!(listed.len() == 2 && listed.iter().all(|s| s.verified), "receipts must parse: {listed:?}");
+                    dest
                 },
-                run: |input: &(pl_testkit::ssh::BenchRig, pl_device::ssh::SshSession)| {
-                    pl_device::backup::list_backups(input.0.dest())
-                },
+                run: |dest: &tempfile::TempDir| pl_device::backup::list_backups(dest.path()),
             }
             // --- end d4 ---
         }
