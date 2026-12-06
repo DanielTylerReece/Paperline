@@ -1498,7 +1498,8 @@ fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
     // Each inked page copies its resources' entries. A shared /Resources with 400,000 entries over
     // 50 inked pages needs about 20,000,000 entry copies, past the export's budget of
     // 16,000,000: the export fails with a clear error and leaves no file behind.
-    let junk: String = (0..400_000).map(|i| format!("/K{i} 0 ")).collect();
+    // Keys in sorted order, so MuPDF (unoptimised in debug builds) appends rather than inserts.
+    let junk: String = (0..400_000).map(|i| format!("/K{i:06} 0 ")).collect();
     let bytes = shared_resources_source(50, &format!("<< /Font << /F1 {{F1}} >> {junk}>>"));
     let dir = tempfile::tempdir().unwrap();
     let job = job(
