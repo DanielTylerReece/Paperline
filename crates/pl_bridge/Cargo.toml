@@ -10,19 +10,67 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+autobenches = false
 
 [lib]
-crate-type = ["staticlib"]
+# staticlib: what Corrosion links into the Qt executables (CMake imports this type only).
+# rlib: lets benches/ and tests/ use pl_bridge::logic and pl_bridge::notify.
+crate-type = ["staticlib", "rlib"]
 bench = false
 
+[features]
+# C++/QML test seams (ffi_core::seam_*): a synthetic catalogue and view-state overrides. Turned on by
+# the CMake option PAPERLINE_TEST_SEAMS (default ON); release packaging builds without it.
+test-seams = ["pl-format/fixtures"]
+# Opt-in Tracy profiling, forwarded to pl-render (index, Tracy bullet; C13).
+profiling = ["pl-render/profiling"]
+profiling-vm = ["pl-render/profiling-vm"]
+
 [dependencies]
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
+libc.workspace = true
+pl-device.workspace = true
+pl-format.workspace = true
 pl-render.workspace = true
+pl-secrets.workspace = true
+pl-store.workspace = true
+pl-sync.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+gungraun.workspace = true
+pl-bench.workspace = true
+pl-device = { workspace = true, features = ["fake"] }
+pl-format = { workspace = true, features = ["fixtures"] }
+pl-sync = { workspace = true, features = ["fake"] }
+pl-testkit.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true
+
+[[bench]]
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
+harness = false
 
 [lints]
 workspace = true
