@@ -1171,6 +1171,503 @@ fn annotations_of_a_grafted_page_are_kept_without_pulling_in_other_pages() {
     );
 }
 
+/// The `/F1` font of `resources` (a `/Resources` dictionary) resolved: it must be the source's
+/// Helvetica, never `null` and never another object.
+fn assert_f1_is_helvetica(resources: &mupdf::pdf::PdfObject, what: &str) {
+    let f1 = resources
+        .get_dict("Font")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: no /Font"))
+        .get_dict("F1")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: no /F1 (null)"));
+    assert!(
+        f1.is_dict().unwrap(),
+        "{what}: /F1 is not a font dictionary"
+    );
+    let base = f1
+        .get_dict("BaseFont")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: /F1 names another object (no /BaseFont)"));
+    assert_eq!(base.as_name().unwrap(), b"Helvetica", "{what}");
+}
+
+#[test]
+fn pages_grafted_from_one_shared_resources_object_keep_their_fonts() {
+    // pl-testkit's PDFs share one /Resources object between their pages. Each exported page with
+    // an overlay gets its own copy of it, and MuPDF rewrites references in place when it
+    // renumbers objects on save: a direct /Font dictionary shared by those copies was renumbered
+    // once per page and ended as `null`, so viewers other than MuPDF lost the pages' text (found
+    // by Task C11a's render demo). The damage needs the font's object number to move on save:
+    // here the grafted original resources object, numbered below the font, is dropped once every
+    // page has its own copy.
+    let dir = tempfile::tempdir().unwrap();
+    let pages = [0_u16, 90, 180, 270]
+        .into_iter()
+        .enumerate()
+        .map(|(n, rotate)| {
+            let mut p = pdf_page(n as u32, 540.0, 696.0, rotate);
+            p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
+            p
+        })
+        .collect();
+    let out = run(&dir, Some(pdf::rotated_cropped_pdf(1)), pages, None, false);
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 4);
+    for n in 0..4 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+}
+
+#[test]
+fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
+    // Two pages whose one /Resources object is also the /Resources of a form both pages draw
+    // (common in real files): after the export the pages' copies and the form's original are all
+    // live, and none may lose /F1. The resources also hold two identical ExtGState objects, which
+    // the graft numbers before the font (ExtGState sorts before Font) and the save merges: the
+    // font's object number moves down on save, which is what turns a direct /Font dictionary
+    // shared by several live objects into a wrong or `null` reference (renumbered once per
+    // holder). Without an object dropped below the font the renumbering is the identity and the
+    // shared dictionary survives by luck.
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(2, 612.0, 792.0, 5)).unwrap();
+    let f1 = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let mut gs = || {
+        let obj = src
+            .new_object_from_str("<< /Type /ExtGState /ca 1 >>")
+            .unwrap();
+        src.add_object(&obj).unwrap().as_indirect().unwrap()
+    };
+    let (ga, gb) = (gs(), gs());
+    let shared = src
+        .new_object_from_str(&format!(
+            "<< /ExtGState << /GA {ga} 0 R /GB {gb} 0 R >> /Font << /F1 {f1} 0 R >> >>"
+        ))
+        .unwrap();
+    let mut resources = src.add_object(&shared).unwrap();
+    let mut form_dict = src
+        .new_object_from_str("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] >>")
+        .unwrap();
+    form_dict.dict_put("Resources", resources.clone()).unwrap();
+    let form = src
+        .add_stream(
+            &mupdf::Buffer::from_copied_bytes(b"BT /F1 12 Tf 72 40 Td (form text) Tj ET").unwrap(),
+            Some(&form_dict),
+            false,
+        )
+        .unwrap();
+    let mut xobjects = src.new_dict().unwrap();
+    xobjects.dict_put("Fm0", form).unwrap();
+    resources.dict_put("XObject", xobjects).unwrap();
+    for n in 0..2 {
+        let mut page_ref = src.find_page(n).unwrap();
+        page_ref.dict_put("Resources", resources.clone()).unwrap();
+        let mut contents = src.new_array().unwrap();
+        contents
+            .array_push(page_ref.get_dict("Contents").unwrap().unwrap())
+            .unwrap();
+        let extra = src
+            .add_stream(
+                &mupdf::Buffer::from_copied_bytes(b"q /Fm0 Do Q").unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+        contents.array_push(extra).unwrap();
+        page_ref.dict_put("Contents", contents).unwrap();
+    }
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let pages = (0..2)
+        .map(|n| {
+            let mut p = pdf_page(n, 612.0, 792.0, 0);
+            p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
+            p
+        })
+        .collect();
+    let out = run(&dir, Some(bytes), pages, None, false);
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+        let form = res
+            .get_dict("XObject")
+            .unwrap()
+            .unwrap()
+            .get_dict("Fm0")
+            .unwrap()
+            .unwrap();
+        let form_res = form.get_dict("Resources").unwrap().unwrap();
+        assert_f1_is_helvetica(&form_res, &format!("the form on page {n}"));
+        assert!(
+            text(&doc, n).contains("form text"),
+            "page {n}: the form is still drawn"
+        );
+    }
+}
+
+/// A source of `pages` text pages whose one shared /Resources object is `resources` (PDF syntax;
+/// `{F1}` stands for the fixture font's reference).
+fn shared_resources_source(pages: u32, resources: &str) -> Vec<u8> {
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(pages, 612.0, 792.0, 6)).unwrap();
+    let f1 = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let dict = src
+        .new_object_from_str(&resources.replace("{F1}", &format!("{f1} 0 R")))
+        .unwrap();
+    let shared = src.add_object(&dict).unwrap();
+    for n in 0..pages {
+        src.find_page(n as i32)
+            .unwrap()
+            .dict_put("Resources", shared.clone())
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+    bytes
+}
+
+/// Page `n` of a letter PDF with the annotated `.rm` of A9's PDF shell on it (a highlighter
+/// stroke, which Paperline draws through a form, so the page's /XObject gets an entry).
+fn annotated_letter(n: u32) -> ExportPage {
+    let rm = fixtures::pdf_shell(3, b"%PDF placeholder".to_vec(), 1, &[0])
+        .files
+        .into_iter()
+        .find(|(name, _)| name.ends_with(".rm"))
+        .unwrap()
+        .1;
+    let mut p = pdf_page(n, 612.0, 792.0, 0);
+    p.rm_bytes = Some(Arc::from(rm));
+    p
+}
+
+#[test]
+fn many_inked_pages_sharing_resources_with_many_images_export_quickly() {
+    // A legitimate shape: 500 inked pages sharing one /Resources that lists 2,000 images. Each
+    // page copies only what it adds to (its /XObject: 2,000 entries plus its own form), the rest
+    // is shared by reference, so the work grows with the pages plus the resources, not their
+    // product.
+    let base = shared_resources_source(500, "<< /Font << /F1 {F1} >> >>");
+    let mut src = PdfDocument::from_copied_bytes(&base).unwrap();
+    let mut names = String::new();
+    for i in 0..2_000_u32 {
+        let dict = src
+            .new_object_from_str(
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 >>",
+            )
+            .unwrap();
+        let pixel = [u8::try_from(i % 256).unwrap()];
+        let image = src
+            .add_stream(
+                &mupdf::Buffer::from_copied_bytes(&pixel).unwrap(),
+                Some(&dict),
+                false,
+            )
+            .unwrap();
+        names.push_str(&format!("/Im{i} {} 0 R ", image.as_indirect().unwrap()));
+    }
+    let xobjects = src.new_object_from_str(&format!("<< {names}>>")).unwrap();
+    src.find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .dict_put("XObject", xobjects)
+        .unwrap();
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..500).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    eprintln!("500 pages x 2,000 shared images: {:?}", started.elapsed());
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 500);
+    for n in [0, 499] {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        let xobjects = res.get_dict("XObject").unwrap().unwrap();
+        assert!(
+            xobjects.dict_len().unwrap() > 2_000,
+            "page {n}: the 2,000 images and Paperline's form"
+        );
+        for name in ["Im0", "Im1999"] {
+            assert!(
+                xobjects
+                    .get_dict(name)
+                    .unwrap()
+                    .unwrap()
+                    .is_stream()
+                    .unwrap(),
+                "page {n}: /{name}"
+            );
+        }
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+}
+
+#[test]
+fn a_huge_direct_array_in_shared_resources_is_shared_not_copied_per_page() {
+    // A 350,000-element direct array in a shared /Resources becomes one indirect object that
+    // every inked page refers to; the pages copy only their resources' entries.
+    let bytes = shared_resources_source(
+        3,
+        &format!(
+            "<< /Font << /F1 {{F1}} >> /Wide [{}] >>",
+            "0 ".repeat(350_000)
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..3).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    let wide: Vec<i32> = (0..3)
+        .map(|n| {
+            let res = doc
+                .find_page(n)
+                .unwrap()
+                .get_dict_inheritable("Resources")
+                .unwrap()
+                .unwrap();
+            let wide = res.get_dict("Wide").unwrap().unwrap();
+            assert_eq!(wide.len().unwrap(), 350_000, "page {n}");
+            wide.as_indirect().unwrap()
+        })
+        .collect();
+    assert!(
+        wide[0] > 0 && wide.iter().all(|w| *w == wide[0]),
+        "{wide:?}"
+    );
+}
+
+#[test]
+fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
+    // Each inked page copies its resources' entries. A shared /Resources with 400,000 entries over
+    // 20 inked pages needs about 8,400,000 entry copies, past the export's budget of 6,000,000:
+    // the export fails (at page 15) with a clear error and leaves no file behind.
+    // Keys in sorted order, so MuPDF (unoptimised in debug builds) appends rather than inserts.
+    let junk: String = (0..400_000).map(|i| format!("/K{i:06} 0 ")).collect();
+    let bytes = shared_resources_source(20, &format!("<< /Font << /F1 {{F1}} >> {junk}>>"));
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(
+        &dir,
+        Some(bytes),
+        (0..20).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let err = export(
+        &job,
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    match err {
+        RenderError::MuPdf(m) => assert_eq!(
+            m,
+            "the source's page resources are too large to copy: over 6,000,000 dictionary \
+             entries in one export"
+        ),
+        other => panic!("{other}"),
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "src.pdf")
+        .collect();
+    assert!(left.is_empty(), "no output or .part file: {left:?}");
+}
+
+#[test]
+fn a_shared_resources_dictionary_of_101_unsorted_entries_keeps_its_fonts() {
+    // MuPDF keeps a dictionary of up to 101 entries in insertion order and sorts one of more than
+    // 100 on its first write. Here 99 scalars and a direct array come before /Font: lifting the
+    // array sorts the dictionary and moves /Font to the front, so a walk by index that writes as
+    // it goes would pass /Font by and leave it a direct dictionary shared by every page's copy.
+    let junk: String = (0..99).map(|i| format!("/K{i:03} 0 ")).collect();
+    let bytes = shared_resources_source(
+        2,
+        &format!("<< {junk}/Zed [1 2 3] /Font << /F1 {{F1}} >> >>"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..2).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+        assert!(
+            res.get_dict("K098").unwrap().is_some(),
+            "page {n}: its own entries kept"
+        );
+    }
+}
+
+#[test]
+fn a_dictionary_met_as_a_kind_and_then_as_resources_is_normalised_for_both() {
+    // Page 0's /Resources lists dictionary D as its /XObject; page 1 uses D itself as its
+    // /Resources. D's /ExtGState holds a direct graphics state whose soft mask names a form. Met
+    // first as a kind, D's own entries are lifted; met again as a page's resources, its
+    // /ExtGState must still be normalised, or page 1's copy of it shares the direct graphics
+    // state with the lifted original and the soft mask's reference is renumbered twice on save.
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(2, 612.0, 792.0, 7)).unwrap();
+    let f1 = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let form_dict = src
+        .new_object_from_str("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] >>")
+        .unwrap();
+    let form = src
+        .add_stream(
+            &mupdf::Buffer::from_copied_bytes(b"0 0 1 1 re f").unwrap(),
+            Some(&form_dict),
+            false,
+        )
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let d = src
+        .new_object_from_str(&format!(
+            "<< /Font << /F1 {f1} 0 R >> /ExtGState << /GA << /Type /ExtGState \
+             /SMask << /S /Luminosity /G {form} 0 R >> >> >> >>"
+        ))
+        .unwrap();
+    let d = src.add_object(&d).unwrap();
+    let r1 = src
+        .new_object_from_str(&format!(
+            "<< /Font << /F1 {f1} 0 R >> /XObject {} 0 R >>",
+            d.as_indirect().unwrap()
+        ))
+        .unwrap();
+    let r1 = src.add_object(&r1).unwrap();
+    src.find_page(0).unwrap().dict_put("Resources", r1).unwrap();
+    src.find_page(1).unwrap().dict_put("Resources", d).unwrap();
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..2).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+    let res = doc
+        .find_page(1)
+        .unwrap()
+        .get_dict_inheritable("Resources")
+        .unwrap()
+        .unwrap();
+    let g = res
+        .get_dict("ExtGState")
+        .unwrap()
+        .unwrap()
+        .get_dict("GA")
+        .unwrap()
+        .expect("page 1: /GA")
+        .get_dict("SMask")
+        .unwrap()
+        .expect("page 1: /GA /SMask")
+        .get_dict("G")
+        .unwrap()
+        .expect("page 1: the soft mask's form (null)");
+    assert!(
+        g.is_stream().unwrap(),
+        "page 1: the soft mask names a stream"
+    );
+    assert_eq!(
+        g.get_dict("Subtype").unwrap().unwrap().as_name().unwrap(),
+        b"Form",
+        "page 1: the soft mask names the form, not another object"
+    );
+}
+
 /// A small opaque PNG `w × h`: a red-to-green gradient.
 fn png(w: i32, h: i32) -> Vec<u8> {
     let mut pix =
