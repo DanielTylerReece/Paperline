@@ -130,14 +130,30 @@ fn px_y(g: &PageGeometry, y: f32, s: f32) -> f32 {
     g.units_to_pt(0.0, y).1 * s
 }
 
+/// Tiles `first..=last` along one axis, and how many the view wanted before the
+/// [`MAX_AXIS_TILES`] cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    first: u16,
+    last: u16,
+    wanted: u32,
+}
+
+impl Span {
+    /// How many tiles the span keeps.
+    fn kept(self) -> u32 {
+        u32::from(self.last - self.first) + 1
+    }
+}
+
 impl Axis {
-    /// The tiles `first..=last` along this axis that `[lo, hi)` (page units) covers inside the
-    /// page, or `None`. An end at or past a page edge is that edge of the raster exactly
-    /// (`raster_px`'s 0 or its length), so a view reaching an edge always wants the edge tile the
-    /// pool renders there; elsewhere the end is mapped to pixels, and a view must reach
-    /// [`EDGE_SLACK_PX`] past a tile edge to want the next tile. At most [`MAX_AXIS_TILES`] tiles,
-    /// those nearest the view centre.
-    fn span(&self, g: &PageGeometry, s: f32, lo: f32, hi: f32) -> Option<(u16, u16)> {
+    /// The tiles along this axis that `[lo, hi)` (page units) covers inside the page, or `None`.
+    /// An end at or past a page edge is that edge of the raster exactly (`raster_px`'s 0 or its
+    /// length), so a view reaching an edge always wants the edge tile the pool renders there;
+    /// elsewhere the end is mapped to pixels, and a view must reach [`EDGE_SLACK_PX`] past a tile
+    /// edge to want the next tile. At most [`MAX_AXIS_TILES`] tiles, those nearest the view
+    /// centre.
+    fn span(&self, g: &PageGeometry, s: f32, lo: f32, hi: f32) -> Option<Span> {
         let (start, end) = self.page;
         // `start` and `end` are finite, so neither side is NaN (`max` and `min` skip a NaN).
         if lo.max(start) >= hi.min(end) {
@@ -161,7 +177,8 @@ impl Axis {
             .floor()
             .clamp(first, last_tile);
         let (first, last) = (first as u32, last as u32);
-        let (first, last) = if last - first < MAX_AXIS_TILES {
+        let wanted = last - first + 1;
+        let (first, last) = if wanted <= MAX_AXIS_TILES {
             (first, last)
         } else {
             let start = self
@@ -170,24 +187,25 @@ impl Axis {
                 .clamp(first, last - (MAX_AXIS_TILES - 1));
             (start, start + MAX_AXIS_TILES - 1)
         };
-        Some((
-            u16::try_from(first).unwrap_or(u16::MAX),
-            u16::try_from(last).unwrap_or(u16::MAX),
-        ))
+        Some(Span {
+            first: u16::try_from(first).unwrap_or(u16::MAX),
+            last: u16::try_from(last).unwrap_or(u16::MAX),
+            wanted,
+        })
     }
 }
 
 /// Every tile of the columns `cols` and rows `rows`, nearest `centre` (raster pixels) first, ties
 /// by row then column, leaving out those in `skip`.
 fn tiles(
-    cols: (u16, u16),
-    rows: (u16, u16),
+    cols: Span,
+    rows: Span,
     centre: (f64, f64),
     skip: &HashSet<(u16, u16)>,
 ) -> Vec<(u16, u16)> {
     let cell = |i: u16| (f64::from(i) + 0.5) * f64::from(TILE_PX);
-    let mut keyed: Vec<(f64, (u16, u16))> = (rows.0..=rows.1)
-        .flat_map(|ty| (cols.0..=cols.1).map(move |tx| (tx, ty)))
+    let mut keyed: Vec<(f64, (u16, u16))> = (rows.first..=rows.last)
+        .flat_map(|ty| (cols.first..=cols.last).map(move |tx| (tx, ty)))
         .filter(|t| !skip.contains(t))
         .map(|(tx, ty)| {
             let (dx, dy) = (cell(tx) - centre.0, cell(ty) - centre.1);
@@ -248,6 +266,17 @@ fn plan(
     };
     let none = HashSet::new();
     if let (Some(cols), Some(rows)) = (ax.span(&g, s, x, x + vw), ay.span(&g, s, y, y + vh)) {
+        if cols.kept() < cols.wanted || rows.kept() < rows.wanted {
+            // Documented behaviour (no screen asks for this many tiles: a view much larger than
+            // its zoom implies), so it is logged, not asserted. Counts only.
+            tracing::debug!(
+                wanted_cols = cols.wanted,
+                wanted_rows = rows.wanted,
+                kept_cols = cols.kept(),
+                kept_rows = rows.kept(),
+                "visible tiles cut to those around the view centre"
+            );
+        }
         out.visible = tiles(cols, rows, centre, &none);
     }
     if prefetch {
@@ -271,7 +300,8 @@ fn plan(
 /// each side (spec §8.3 "an extended viewport of one screen on each side") that are not visible.
 /// Both are ordered nearest the view centre first (squared distance from the centre of a tile's
 /// 512-pixel cell to the view centre in raster pixels, ties by row then column), have no
-/// duplicates, and hold at most 128 × 128 tiles (a larger view is planned around its centre).
+/// duplicates, and hold at most 128 × 128 tiles: a larger view is planned around its centre, and
+/// cutting visible tiles logs a debug event with the counts.
 ///
 /// Tiles are planned only for a PDF page described from its document's `RenderEvent::Info`:
 /// `page` must be the geometry [`PageGeometry::pdf_backed`] makes from `info`'s box for its PDF
@@ -527,16 +557,94 @@ mod tests {
             },
         );
         // The whole axis, centre near its start: the first 128 tiles.
-        assert_eq!(ax.span(&g, 1.0, -1.0, 2.0), Some((0, 127)));
+        assert_eq!(ax.span(&g, 1.0, -1.0, 2.0), Some(window(0)));
         let near_end = Axis {
             centre: 65_530,
             ..ax
         };
-        assert_eq!(near_end.span(&g, 1.0, -1.0, 2.0), Some((65_408, 65_535)));
+        assert_eq!(near_end.span(&g, 1.0, -1.0, 2.0), Some(window(65_408)));
         let middle = Axis {
             centre: 1000,
             ..near_end
         };
-        assert_eq!(middle.span(&g, 1.0, -1.0, 2.0), Some((937, 1064)));
+        assert_eq!(middle.span(&g, 1.0, -1.0, 2.0), Some(window(937)));
+    }
+
+    /// The 128 tiles from `first`, of the 65,536 the whole axis wants.
+    fn window(first: u16) -> Span {
+        Span {
+            first,
+            last: first + 127,
+            wanted: 65_536,
+        }
+    }
+
+    /// The events of the test's own thread as `LEVEL field=value …` lines (pl-render has no
+    /// tracing-subscriber; the same minimal subscriber as template_draw's tests).
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Logs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            use std::fmt::Write as _;
+            let mut line = event.metadata().level().to_string();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    let _ = write!(line, " {}={value:?}", field.name());
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn cutting_visible_tiles_logs_the_counts_and_nothing_else() {
+        let logs = Logs::default();
+        let _capture = tracing::subscriber::set_default(logs.clone());
+        let b = PdfPageBox {
+            crop_w_pt: 734_603.0,
+            crop_h_pt: 734_603.0,
+            rotate: 0,
+        };
+        let info = PdfInfo { pages: vec![b] };
+        let g = PageGeometry::pdf_backed(0, &b);
+        let full = Rect {
+            x: -g.width / 2.0,
+            y: 0.0,
+            w: g.width,
+            h: g.height,
+        };
+        let zoom = crate::pool::level_scale(MAX_LEVEL);
+        assert_eq!(
+            plan_tiles(&g, Some(&info), full, zoom).visible.len(),
+            128 * 128
+        );
+        assert_eq!(
+            *logs.0.lock().unwrap(),
+            [
+                "DEBUG message=visible tiles cut to those around the view centre wanted_cols=65536 \
+                 wanted_rows=65536 kept_cols=128 kept_rows=128"
+            ]
+        );
+        // A screen-sized view at the same zoom wants no cut, and logs nothing.
+        logs.0.lock().unwrap().clear();
+        let screen = Rect {
+            x: 0.0,
+            y: 1000.0,
+            w: 2880.0 / zoom,
+            h: 1920.0 / zoom,
+        };
+        assert!(!plan_tiles(&g, Some(&info), screen, zoom).visible.is_empty());
+        assert!(logs.0.lock().unwrap().is_empty());
     }
 }

@@ -344,53 +344,190 @@ fn distance2(t: (u16, u16), c: (f64, f64)) -> f64 {
     dx * dx + dy * dy
 }
 
+/// How far past a tile edge a view must reach to want that tile (the planner's `EDGE_SLACK_PX`).
+const SLACK_PX: f64 = 1e-3;
+
+/// `[lo, hi)` on one axis, page units in, raster pixels out, as the planner sees it: clipped to
+/// the page `[start, end)`, an end at or past a page edge is the raster's own edge (0 or `len`),
+/// anything else is mapped with `map` and held to the raster. `None` when it misses the page.
+fn px_span(
+    lo: f32,
+    hi: f32,
+    (start, end): (f32, f32),
+    len: u32,
+    map: impl Fn(f32) -> f32,
+) -> Option<(f64, f64)> {
+    if lo.max(start) >= hi.min(end) {
+        return None;
+    }
+    let len = f64::from(len);
+    let lo_px = if lo <= start {
+        0.0
+    } else {
+        f64::from(map(lo)).clamp(0.0, len)
+    };
+    let hi_px = if hi >= end {
+        len
+    } else {
+        f64::from(map(hi)).clamp(0.0, len)
+    };
+    Some((lo_px, hi_px))
+}
+
+/// Whether tile `t` of a raster `len` pixels long is one a pixel span `[lo, hi)` wants: it holds
+/// the span's first pixel (the last tile also holds a start at the raster's very end), or it
+/// overlaps the span and starts more than [`SLACK_PX`] before the span's end.
+fn wanted(t: u16, (lo, hi): (f64, f64), len: u32) -> bool {
+    let (tile, len) = (f64::from(TILE_PX), f64::from(len));
+    let start = f64::from(t) * tile;
+    let end = (start + tile).min(len);
+    let holds_first = start <= lo && (lo < end || end == len);
+    holds_first || (end > lo && start <= hi - SLACK_PX)
+}
+
+/// The plan of an `x, y, w, h` view of `page` at zoom `z`, checked against what it must hold:
+/// - on the grid, no tile twice, at the zoom's level;
+/// - coverage: every corner and the centre of view ∩ page in a visible tile, and the corners of
+///   the grown view (the view widened by its own size each way, spec §8.3) inside the page in a
+///   visible or prefetch tile;
+/// - nothing extra: each visible tile wanted by view ∩ page, each prefetch tile by the grown view;
+/// - both lists nearest the view centre first, ties by row then column.
+fn check_plan(
+    page: &(PageGeometry, PdfInfo),
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: f32,
+) -> Result<(), TestCaseError> {
+    let g = &page.0;
+    let plan = plan(page, rect(x, y, w, h), z);
+    let level = plan.level;
+    prop_assert_eq!(level, level_for(z));
+    let grid = tile_grid(g, Some(&page.1), level).unwrap();
+    let (rw, rh) = g.raster_px(level).unwrap();
+    let all: Vec<_> = plan.visible.iter().chain(&plan.prefetch).copied().collect();
+    let set: HashSet<_> = all.iter().copied().collect();
+    prop_assert_eq!(set.len(), all.len(), "no tile twice");
+    prop_assert!(
+        all.iter()
+            .all(|&(tx, ty)| u32::from(tx) < grid.0 && u32::from(ty) < grid.1)
+    );
+    // Coverage of view ∩ page. The far corner is taken 0.05 units inside (at least 0.0034 px
+    // at the lowest level, past SLACK_PX), but not before the near corner.
+    let half = g.width / 2.0;
+    let (x0, x1) = (x.max(-half), (x + w).min(half));
+    let (y0, y1) = (y.max(0.0), (y + h).min(g.height));
+    if x0 < x1 && y0 < y1 {
+        let far = ((x1 - 0.05).max(x0), (y1 - 0.05).max(y0));
+        for (px, py) in [(x0, y0), far, ((x0 + x1) / 2.0, (y0 + y1) / 2.0)] {
+            let t = tile_of(to_px(g, level, px, py), grid);
+            prop_assert!(
+                plan.visible.contains(&t),
+                "{:?} missing for point ({}, {})",
+                t,
+                px,
+                py
+            );
+        }
+    } else {
+        prop_assert!(plan.visible.is_empty());
+    }
+    // Coverage of the grown view inside the page (points kept 0.05 units inside its edges).
+    let (gx0, gx1) = ((x - w).max(-half) + 0.05, (x + 2.0 * w).min(half) - 0.05);
+    let (gy0, gy1) = ((y - h).max(0.0) + 0.05, (y + 2.0 * h).min(g.height) - 0.05);
+    if gx0 < gx1 && gy0 < gy1 {
+        for (px, py) in [(gx0, gy0), (gx1, gy0), (gx0, gy1), (gx1, gy1)] {
+            let t = tile_of(to_px(g, level, px, py), grid);
+            prop_assert!(
+                set.contains(&t),
+                "{:?} missing for point ({}, {})",
+                t,
+                px,
+                py
+            );
+        }
+    }
+    // Nothing extra: an extra ring of tiles, or a tile only grazed within the slack, fails here.
+    let map_x = |v: f32| to_px(g, level, v, 0.0).0;
+    let map_y = |v: f32| to_px(g, level, 0.0, v).1;
+    let boxes = [
+        (&plan.visible, x, x + w, y, y + h, "visible"),
+        (
+            &plan.prefetch,
+            x - w,
+            x + 2.0 * w,
+            y - h,
+            y + 2.0 * h,
+            "prefetch",
+        ),
+    ];
+    for (list, lx, hx, ly, hy, name) in boxes {
+        let sx = px_span(lx, hx, (-half, half), rw, map_x);
+        let sy = px_span(ly, hy, (0.0, g.height), rh, map_y);
+        for &(tx, ty) in list {
+            let (Some(sx), Some(sy)) = (sx, sy) else {
+                return Err(TestCaseError::fail(format!(
+                    "{name} tile {tx},{ty} for a view off the page"
+                )));
+            };
+            prop_assert!(
+                wanted(tx, sx, rw) && wanted(ty, sy, rh),
+                "{} tile {:?} not wanted by {:?} × {:?}",
+                name,
+                (tx, ty),
+                sx,
+                sy
+            );
+        }
+    }
+    // Both lists are ordered nearest the view centre first, ties by row then column.
+    let (c0, c1) = (to_px(g, level, x, y), to_px(g, level, x + w, y + h));
+    let centre = (
+        (f64::from(c0.0) + f64::from(c1.0)) / 2.0,
+        (f64::from(c0.1) + f64::from(c1.1)) / 2.0,
+    );
+    for list in [&plan.visible, &plan.prefetch] {
+        for pair in list.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (da, db) = (distance2(a, centre), distance2(b, centre));
+            prop_assert!(
+                da < db || (da == db && (a.1, a.0) < (b.1, b.0)),
+                "{:?} before {:?}",
+                a,
+                b
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Info boxes (unrotated points, `/UserUnit` already applied as Info reports them) of turned and
+/// scaled pages for the property test.
+const TURNED: [(f32, f32, u16); 5] = [
+    (612.0, 792.0, 90),
+    (595.276, 841.89, 270),
+    (750.75, 1001.75, 90), // 300.3 × 400.7 pt at /UserUnit 2.5
+    (174.37, 236.17, 180),
+    (402.829, 1055.974, 270), // 302.13 × 792 pt at /UserUnit 1.3333
+];
+
 proptest! {
     #[test]
     fn plans_cover_the_view_stay_on_the_grid_and_never_repeat(
         x in -2000.0_f32..2000.0, y in -500.0_f32..2500.0, w in 1.0_f32..3000.0, h in 1.0_f32..3000.0, z in 0.05_f32..12.0,
     ) {
-        let page = pdf_page(W, H);
-        let g = &page.0;
-        let plan = plan(&page, rect(x, y, w, h), z);
-        prop_assert_eq!(plan.level, level_for(z));
-        let grid = tile_grid(g, Some(&page.1), plan.level).unwrap();
-        let all: Vec<_> = plan.visible.iter().chain(&plan.prefetch).copied().collect();
-        let set: HashSet<_> = all.iter().copied().collect();
-        prop_assert_eq!(set.len(), all.len(), "no tile twice");
-        prop_assert!(all.iter().all(|&(tx, ty)| u32::from(tx) < grid.0 && u32::from(ty) < grid.1));
-        // Every corner and the centre of view ∩ page lies in a visible tile. The far corner is
-        // taken 0.05 units inside (at least 0.0034 px at the lowest level): a view that ends less
-        // than 0.001 px past a tile edge does not want the next tile.
-        let (x0, x1) = (x.max(-g.width / 2.0), (x + w).min(g.width / 2.0));
-        let (y0, y1) = (y.max(0.0), (y + h).min(g.height));
-        if x0 < x1 && y0 < y1 {
-            for (px, py) in [(x0, y0), (x1 - 0.05, y1 - 0.05), ((x0 + x1) / 2.0, (y0 + y1) / 2.0)] {
-                let t = tile_of(to_px(g, plan.level, px, py), grid);
-                prop_assert!(plan.visible.contains(&t), "{:?} missing for point ({}, {})", t, px, py);
-            }
-        } else {
-            prop_assert!(plan.visible.is_empty());
-        }
-        // The view grown by its own size on each side (spec §8.3), inside the page, is covered
-        // by the visible and prefetch tiles together (points kept 0.05 units inside its edges).
-        let (gx0, gx1) = ((x - w).max(-g.width / 2.0) + 0.05, (x + 2.0 * w).min(g.width / 2.0) - 0.05);
-        let (gy0, gy1) = ((y - h).max(0.0) + 0.05, (y + 2.0 * h).min(g.height) - 0.05);
-        if gx0 < gx1 && gy0 < gy1 {
-            for (px, py) in [(gx0, gy0), (gx1, gy0), (gx0, gy1), (gx1, gy1)] {
-                let t = tile_of(to_px(g, plan.level, px, py), grid);
-                prop_assert!(set.contains(&t), "{:?} missing for point ({}, {})", t, px, py);
-            }
-        }
-        // Both lists are ordered nearest the view centre first, ties by row then column.
-        let (c0, c1) = (to_px(g, plan.level, x, y), to_px(g, plan.level, x + w, y + h));
-        let centre = ((f64::from(c0.0) + f64::from(c1.0)) / 2.0, (f64::from(c0.1) + f64::from(c1.1)) / 2.0);
-        for list in [&plan.visible, &plan.prefetch] {
-            for pair in list.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let (da, db) = (distance2(a, centre), distance2(b, centre));
-                prop_assert!(da < db || (da == db && (a.1, a.0) < (b.1, b.0)), "{:?} before {:?}", a, b);
-            }
-        }
+        check_plan(&pdf_page(W, H), x, y, w, h, z)?;
+    }
+
+    #[test]
+    fn plans_of_turned_and_scaled_pages_hold_the_same_rules(
+        i in 0..TURNED.len(), fx in -0.4_f32..1.2, fy in -0.4_f32..1.2, fw in 0.001_f32..1.5, fh in 0.001_f32..1.5, z in 0.05_f32..12.0,
+    ) {
+        let (cw, ch, rotate) = TURNED[i];
+        let page = pdf_page_pt(cw, ch, rotate);
+        let (pw, ph) = (page.0.width, page.0.height);
+        check_plan(&page, -pw / 2.0 + fx * pw, fy * ph, fw * pw, fh * ph, z)?;
     }
 
     #[test]
@@ -622,6 +759,29 @@ fn a_tile_heavier_than_the_budget_is_not_kept() {
     cache.insert(key(1, 0), buf(2 << 20));
     assert!(cache.get(&key(1, 0)).is_none());
     assert_eq!(cache.weight(), 0);
+}
+
+#[test]
+fn a_tile_up_to_97_percent_of_the_budget_is_kept_and_a_heavier_one_is_not() {
+    let cache = TileCache::new(100_000);
+    for mode in [MemoryMode::Normal, MemoryMode::Hidden] {
+        cache.set_mode(mode);
+        let budget = cache.budget();
+        // About 96 % (pixels plus the cache's few bytes of bookkeeping per tile): kept.
+        cache.insert(key(1, 0), buf((budget as usize) * 959 / 1000));
+        assert!(cache.get(&key(1, 0)).is_some(), "{mode:?}: 96 % is kept");
+        let w = cache.weight();
+        assert!(
+            (budget * 955 / 1000..=budget * 965 / 1000).contains(&w),
+            "{mode:?}: {w} of {budget}"
+        );
+        // About 98 %: not stored, and the kept tile stays.
+        cache.insert(key(1, 1), buf((budget as usize) * 98 / 100));
+        assert!(cache.get(&key(1, 1)).is_none(), "{mode:?}: 98 % is refused");
+        assert!(cache.get(&key(1, 0)).is_some());
+        assert_eq!(cache.weight(), w);
+        cache.take(&key(1, 0));
+    }
 }
 
 #[test]
