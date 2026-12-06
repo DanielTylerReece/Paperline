@@ -2,11 +2,13 @@
 //! `cargo run --release -p pl-render --example calib_fit -- <dir>` (Task C11b, spec §8.5
 //! calibration plan): fits every pen drawn in a directory of scrubbed calibration pairs
 //! (`<name>.rm` + `<name>.png`, the tablet's rendering at 226 dpi) against the tablet's
-//! rendering, 300 Nelder–Mead evaluations per pen after the grid search, and prints one row per
-//! tool: `| tool | before | after | held-out | evaluations | pass |`. Only when every pen reaches
-//! the held-out SSIM of `CALIB_PASS` (0.95) does it rewrite `crates/pl-render/pen-models.toml`
-//! (of the checkout it was built from) with the fitted values and `version` + 1; otherwise it
-//! exits 1 and leaves the file alone. Exit 2 for a usage error. Takes minutes per pen.
+//! rendering, up to 300 Nelder–Mead evaluations per pen after the grid search, and prints one
+//! row per tool: `| tool | before | grid | after | held-out | threshold | evaluations | pass |`.
+//! Only when every pen reaches its held-out threshold does it rewrite
+//! `crates/pl-render/pen-models.toml` (of the checkout it was built from) with the fitted values
+//! and `version` + 1; otherwise it exits 1 and leaves the file alone. That file is the only copy
+//! of the bundled values, so nothing else needs editing: only the render and thumbnail goldens,
+//! which show the new pens, are approved again. Exit 2 for a usage error. Takes minutes per pen.
 
 #[path = "../tests/support/calib_tools.rs"]
 mod calib_tools;
@@ -51,8 +53,7 @@ fn main() -> ExitCode {
     }
     let Some(new) = fit.toml else {
         return fail(format!(
-            "not every pen reached a held-out SSIM of {}; {} is unchanged",
-            pl_render::golden::calib::CALIB_PASS,
+            "not every pen reached its held-out threshold; {} is unchanged",
             file.display()
         ));
     };
@@ -63,10 +64,9 @@ fn main() -> ExitCode {
     }
     println!("calib-fit: wrote {}", file.display());
     println!(
-        "calib-fit: next, set PenConfig::fallback() in crates/pl-render/src/pens/config.rs to the \
-         new values and version (test the_fallback_literal_equals_the_bundled_file) and the pens \
-         tests' version assertions, re-approve the render goldens (cargo xtask golden --approve), \
-         and review every diff before committing"
+        "calib-fit: next, approve the render goldens again (cargo xtask golden --approve) and the \
+         thumbnail goldens (PL_THUMB_GOLDEN_APPROVE=1 cargo nextest run -p pl-render --test \
+         thumbs -E 'test(thumbnails_match_their_goldens)'), and review the PNGs before committing"
     );
     ExitCode::SUCCESS
 }

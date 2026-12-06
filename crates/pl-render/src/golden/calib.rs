@@ -41,8 +41,10 @@ use crate::pens::PenRegistry;
 use crate::pens::config::PenConfig;
 use crate::vector::{FontFace, FontSet, TextLine};
 
-/// The held-out mean SSIM every pen must reach before a fitted file is written (spec §8.5,
-/// approved in §20 #35).
+/// The spec's single held-out threshold (spec §8.5, approved in §20 #35), on the plan's whole-crop
+/// mean SSIM. Not the pass rule any more (Task C11b pre-review fix, a deviation from spec §8.5
+/// recorded in spike #6): on those crops a blank page scored 0.96-0.97, so the fit now scores
+/// SSIM over ink against a threshold derived per pen ([`FitReport::threshold`]).
 pub const CALIB_PASS: f64 = 0.95;
 
 /// One pass of the calibration guide: what is drawn in a box.
@@ -497,21 +499,27 @@ pub struct CalibPage {
     pub device: RgbaImage,
 }
 
-/// What [`fit_pen`] found for one pen.
+/// What [`fit_pen`] (or [`score_pen`]) found for one pen. Scores are the mean SSIM over ink of
+/// the crops (see [`fit_pen`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitReport {
     /// The tool the fit was asked for.
     pub tool: u32,
-    /// Mean SSIM of the training crops with the starting parameters.
+    /// Mean score of the training crops with the starting parameters.
     pub before: f64,
-    /// Mean SSIM of the training crops with the fitted parameters.
+    /// Mean score of the training crops at the best grid point (`before` for a pen without grid
+    /// parameters).
+    pub grid: f64,
+    /// Mean score of the training crops with the fitted parameters.
     pub after: f64,
-    /// Mean SSIM of the held-out crops with the fitted parameters.
+    /// Mean score of the held-out crops with the fitted parameters.
     pub held_out: f64,
+    /// The pen's pass threshold.
+    pub threshold: f64,
     /// Objective evaluations the search made (grid search and Nelder–Mead), each one render of
     /// the training pages unless the same parameters were already measured.
     pub evaluations: u32,
-    /// `held_out` ≥ [`CALIB_PASS`].
+    /// `held_out` ≥ `threshold`.
     pub passed: bool,
 }
 
@@ -710,6 +718,47 @@ impl Section {
         }
     }
 
+    /// The held-out score (SSIM over ink times ink overlap, [`crop_score`]) the pen must reach
+    /// (Task C11b pre-review fix; replaces the plan's single [`CALIB_PASS`], which a blank page
+    /// passed on the plan's crops).
+    ///
+    /// Derived from synthetic runs (`tests/calib.rs`, `derive_the_pass_thresholds`, release
+    /// build, 2026-12-06), on the pinned rmc values (`tests/data/pen-models-rmc.toml`): two pages
+    /// of twelve 40-point strokes per pen, the default model scored against "devices" drawn with
+    /// the pen's first grid parameter 0.75× and 1.25× (the main width parameter of every pen but
+    /// the mechanical pencil, whose first parameter is its opacity). Rule: halfway between the
+    /// better of those two scores (the harder error to see) and a perfect match (1.0), rounded
+    /// down to 0.01, so the margin to each side is half the gap. A blank device scores 0.0000 for
+    /// every pen.
+    ///
+    /// | Pen | ×0.75 | ×1.25 | Threshold |
+    /// |---|---|---|---|
+    /// | ballpoint `w_width` | 0.7782 | 0.7671 | 0.88 |
+    /// | fineliner `k` | 0.8520 | 0.8498 | 0.92 |
+    /// | marker `a` | 0.8026 | 0.7911 | 0.90 |
+    /// | pencil `a` | 0.9089 | 0.9113 | 0.95 |
+    /// | mechanical pencil `opacity` | 0.9550 | 0.9698 | 0.98 |
+    /// | paintbrush `a` | 0.1445 | 0.2186 | 0.60 |
+    /// | calligraphy `a` | 0.5477 | 0.5150 | 0.77 |
+    /// | highlighter `width` | 0.4460 | 0.5102 | 0.75 |
+    /// | shader `width` | 0.7226 | 0.7566 | 0.87 |
+    /// | eraser `k` | 0.8602 | 0.7026 | 0.93 |
+    /// | erase area | (no parameter) | | 0.93, the eraser's (it erases the same strokes) |
+    fn threshold(self) -> f64 {
+        match self {
+            Section::Ballpoint => 0.88,
+            Section::Fineliner => 0.92,
+            Section::Marker => 0.90,
+            Section::Pencil => 0.95,
+            Section::Mechanical => 0.98,
+            Section::Paintbrush => 0.60,
+            Section::Calligraphy => 0.77,
+            Section::Highlighter => 0.75,
+            Section::Shader => 0.87,
+            Section::Eraser | Section::EraseArea => 0.93,
+        }
+    }
+
     fn params(self, cfg: &PenConfig) -> Vec<f64> {
         let mut copy = cfg.clone();
         self.fields(&mut copy)
@@ -725,14 +774,16 @@ impl Section {
     }
 }
 
-/// What the search scores a parameter vector it cannot use with (one that makes an invalid pen
-/// file, a failed render or an inexact one): worse than any real score, since `1 − SSIM` is at
-/// most 2.
+/// What the search scores a parameter vector it cannot use (one that makes an invalid pen file,
+/// a failed render or an inexact one): worse than any real score, since `1 − SSIM` is at most 2.
 const UNUSABLE: f64 = 3.0;
 /// Grid points per varied parameter (0.5× to 1.5× of the start in steps of 0.125).
 const GRID_STEPS: u32 = 9;
-/// Nelder–Mead stops once the simplex's objective spread is below this.
-const SPREAD_TOL: f64 = 1e-4;
+/// Nelder–Mead stops once every vertex lies within this fraction of its initial step (10 % of
+/// each parameter's value) of the best vertex: the parameters are then known to 0.1 % of their
+/// own scale (Task C11b pre-review fix; the plan's objective-spread rule stopped at once, because
+/// near a match every vertex scores within 1e-4).
+const SIMPLEX_TOL: f64 = 1e-2;
 /// Nelder–Mead's initial step for a parameter that is 0 (otherwise 10 % of its value).
 const ZERO_STEP: f64 = 0.05;
 
@@ -743,17 +794,82 @@ struct Target {
     device: RgbaImage,
 }
 
-/// The fit of one pen: the starting file, the section varied and the crops.
-struct Problem<'a> {
+/// The calibration of one pen: the starting file, the section varied and the crops.
+struct Problem {
+    tool: u32,
     cfg: PenConfig,
     section: Section,
     pages: Vec<ExportPage>,
-    fonts: &'a FontSet,
+    fonts: FontSet,
     train: Vec<Target>,
     held: Vec<Target>,
 }
 
-impl Problem<'_> {
+impl Problem {
+    /// Parses the file, finds the pen drawing `tool` and cuts its training and held-out crops
+    /// (see [`fit_pen`]).
+    fn new(pens_toml: &str, tool: u32, pages: &[CalibPage]) -> Result<Problem, RenderError> {
+        let cfg = PenConfig::parse(pens_toml).map_err(RenderError::BadPenFile)?;
+        let section = Section::of(&cfg, tool)
+            .ok_or_else(|| RenderError::BadPenFile(format!("tool {tool} has no pen")))?;
+        let unsupported = |why: &'static str| RenderError::Format(FormatError::Unsupported(why));
+        let mut found: Vec<(usize, Crop)> = Vec::new();
+        for (i, page) in pages.iter().enumerate() {
+            for c in crops(&page.rm, None)? {
+                if section.tools(&cfg).contains(&c.tool) {
+                    found.push((i, c));
+                }
+            }
+        }
+        if found.len() < 2 {
+            return Err(unsupported(
+                "calibration needs at least two crops of the pen (one is held out)",
+            ));
+        }
+        found.sort_by(|(pa, a), (pb, b)| {
+            pa.cmp(pb)
+                .then(a.rect.y.total_cmp(&b.rect.y))
+                .then(a.rect.x.total_cmp(&b.rect.x))
+        });
+        let n = found.len();
+        let mut train = Vec::new();
+        let mut held = Vec::new();
+        for (k, (page, c)) in found.into_iter().enumerate() {
+            let device = &pages
+                .get(page)
+                .ok_or(unsupported("calibration crop without its page"))?
+                .device;
+            let expected = NOTE_W as u64 * NOTE_H as u64 * 4;
+            if (device.width, device.height) != (NOTE_W as u32, NOTE_H as u32)
+                || device.data.len() as u64 != expected
+            {
+                return Err(unsupported(
+                    "device raster that is not the 1404 × 1872 note page at one pixel per unit",
+                ));
+            }
+            let target = Target {
+                page,
+                rect: c.rect,
+                device: crop_image(device, c.rect, NOTE_W),
+            };
+            let held_out = if n < 4 { k == n - 1 } else { k % 4 == 3 };
+            if held_out {
+                held.push(target);
+            } else {
+                train.push(target);
+            }
+        }
+        Ok(Problem {
+            tool,
+            cfg,
+            section,
+            pages: pages.iter().map(|p| note_page(&p.rm)).collect(),
+            fonts: FontSet::default(),
+            train,
+            held,
+        })
+    }
+
     /// The registry with `theta` substituted; `None` when that makes an invalid pen file.
     fn registry(&self, theta: &[f64]) -> Option<PenRegistry> {
         let mut cfg = self.cfg.clone();
@@ -761,7 +877,14 @@ impl Problem<'_> {
         PenRegistry::from_toml(&cfg.to_toml()).ok()
     }
 
-    /// Mean SSIM of `targets` rendered with `pens`, each page rendered once.
+    /// The registry of `theta`, as an error when it is not a valid file.
+    fn registry_or_err(&self, theta: &[f64]) -> Result<PenRegistry, RenderError> {
+        self.registry(theta).ok_or_else(|| {
+            RenderError::BadPenFile("the pen's values do not make a valid file".into())
+        })
+    }
+
+    /// The mean [`crop_score`] of `targets` rendered with `pens`, each page rendered once.
     fn score(&self, pens: &PenRegistry, targets: &[Target]) -> Result<f64, RenderError> {
         let mut sum = 0.0;
         let mut rendered: Option<(usize, RgbaImage)> = None;
@@ -773,7 +896,7 @@ impl Problem<'_> {
                         .ok_or(RenderError::Format(FormatError::Unsupported(
                             "calibration crop without its page",
                         )))?;
-                let img = render_page_cpu(page, pens, self.fonts, None, NOTE_W as u32)?;
+                let img = render_page_cpu(page, pens, &self.fonts, None, NOTE_W as u32)?;
                 if img.approximated {
                     return Err(RenderError::Format(FormatError::Unsupported(
                         "calibration page that does not render exactly",
@@ -782,42 +905,104 @@ impl Problem<'_> {
                 rendered = Some((t.page, img));
             }
             if let Some((_, img)) = &rendered {
-                sum += super::ssim(&crop_image(img, t.rect, NOTE_W), &t.device);
+                sum += crop_score(&crop_image(img, t.rect, NOTE_W), &t.device);
             }
         }
         Ok(sum / targets.len().max(1) as f64)
     }
 
-    /// The search objective: mean `1 − SSIM` of the training crops, [`UNUSABLE`] for parameters
+    /// The search objective: mean `1 − score` of the training crops, [`UNUSABLE`] for parameters
     /// that cannot be drawn exactly.
     fn objective(&self, theta: &[f64]) -> f64 {
         self.registry(theta)
             .and_then(|pens| self.score(&pens, &self.train).ok())
             .map_or(UNUSABLE, |s| 1.0 - s)
     }
+
+    /// A report for parameters `theta` after a search that found `grid` and `after`.
+    fn report(
+        &self,
+        before: f64,
+        grid: f64,
+        theta: &[f64],
+        evaluations: u32,
+    ) -> Result<FitReport, RenderError> {
+        let pens = self.registry_or_err(theta)?;
+        let after = self.score(&pens, &self.train)?;
+        let held_out = self.score(&pens, &self.held)?;
+        let threshold = self.section.threshold();
+        Ok(FitReport {
+            tool: self.tool,
+            before,
+            grid,
+            after,
+            held_out,
+            threshold,
+            evaluations,
+            passed: held_out >= threshold,
+        })
+    }
+}
+
+/// How well a render's crop matches the device's (Task C11b pre-review fix of spike #6's finding;
+/// both factors in `golden/ssim.rs`): SSIM over ink, where only the 11 × 11 windows with ink near
+/// their centre in either crop count, so the paper between strokes cannot carry a match;
+/// multiplied by the ink overlap, the share of both crops' ink that lies within a pixel of the
+/// other's, so ink the device does not show (a blank device, or a pen faded almost to paper by
+/// the fit) scores 0. 1 for identical crops.
+fn crop_score(render: &RgbaImage, device: &RgbaImage) -> f64 {
+    super::ssim::ink_ssim(render, device) * super::ssim::ink_overlap(render, device)
+}
+
+/// Measures the file's model of the pen that draws `tool` against the tablet's renderings in
+/// `pages`, without fitting: the crops, the held-out split and the score of [`fit_pen`], with
+/// the file's values as they are (`before`, `grid` and `after` are all the training score,
+/// `evaluations` is 0). For checking a pen file against device captures (spec §8.5).
+///
+/// Renders with MuPDF's shared context on the caller's thread: never call it on the GUI thread.
+///
+/// # Errors
+///
+/// As [`fit_pen`].
+pub fn score_pen(
+    pens_toml: &str,
+    tool: u32,
+    pages: &[CalibPage],
+) -> Result<FitReport, RenderError> {
+    let problem = Problem::new(pens_toml, tool, pages)?;
+    let theta = problem.section.params(&problem.cfg);
+    let pens = problem.registry_or_err(&theta)?;
+    let train = problem.score(&pens, &problem.train)?;
+    problem.report(train, train, &theta, 0)
 }
 
 /// Fits the parameters of the pen that draws `tool` to the tablet's renderings in `pages` (spec
-/// §8.5 calibration plan) and returns the rewritten `pen-models.toml` text with the report.
+/// §8.5 calibration plan, with the Task C11b pre-review changes) and returns the rewritten
+/// `pen-models.toml` text with the report.
 ///
 /// - Crops: [`crops`] of each page without a guide, those of the pen's tools (both ids of a pen
 ///   draw the same), ordered by `(page, top, left)`; every fourth (index % 4 == 3) is held out,
 ///   or the last one when there are fewer than four.
-/// - Objective: for a parameter vector θ, the mean over the training crops of `1 − ssim` of the
-///   crop of [`render_page_cpu`] (the page at one pixel per unit, with a registry made from the
-///   file with θ substituted) against the same crop of the device raster. Each page is rendered
-///   once per evaluation; parameters that make an invalid file score 3, worse than any render.
+/// - Score of a crop: SSIM over ink (the mean SSIM of the 11 × 11 windows with ink within 3
+///   pixels of their centre in either image, so the paper between strokes does not count) times
+///   the ink overlap (the share of both images' ink within a pixel of the other's; 0 when the
+///   device shows none). Objective for a parameter vector θ: the mean over the training crops
+///   of `1 − score` of the crop of [`render_page_cpu`] (the page at one pixel per unit, with a
+///   registry made from the file with θ substituted) against the same crop of the device
+///   raster. Each page is rendered once per evaluation; parameters that make an invalid file
+///   score 3, worse than any render.
 /// - Search: a grid over the pen's first parameters (ballpoint `w_width`, `w0`; fineliner `k`;
 ///   marker `a`, `tilt`; pencil `a`, `o_offset`; mechanical pencil `opacity`, `grain`;
 ///   paintbrush `a`, `l_gain`; calligraphy `a`, `tilt`; highlighter and shader `width`,
 ///   `opacity`; eraser `k`) at 9 values from 0.5× to 1.5× of the start, then Nelder–Mead over
 ///   all its numeric parameters from the best grid point (initial step 10 % of each value, 0.05
-///   for 0), stopping after `max_evals` evaluations or when the simplex's objective spread is
-///   below 1e-4. The erase area has no parameters: it is only measured.
+///   for 0), stopping after `max_evals` evaluations or once every vertex is within 1 % of its
+///   initial step of the best one. The erase area has no parameters: it is only measured.
+/// - Pass: the held-out mean score reaches the pen's threshold (`FitReport::threshold`), derived
+///   per pen from synthetic runs (see `Section::threshold`).
 /// - Result: the file with the fitted values and `version` + 1, whatever the outcome (any
-///   parameter change must invalidate caches keyed on the version, CA49); the report's `passed`
-///   says whether the held-out mean SSIM reached [`CALIB_PASS`]. The caller writes the file only
-///   when every pen passed.
+///   parameter change must invalidate caches keyed on the version, CA49). The caller writes the
+///   file only when every pen passed.
 ///
 /// Renders with MuPDF's shared context on the caller's thread: never call it on the GUI thread.
 /// A pen with strokes over most of two pages takes about a minute in a release build.
@@ -835,69 +1020,10 @@ pub fn fit_pen(
     pages: &[CalibPage],
     max_evals: u32,
 ) -> Result<(String, FitReport), RenderError> {
-    let cfg = PenConfig::parse(pens_toml).map_err(RenderError::BadPenFile)?;
-    let section = Section::of(&cfg, tool)
-        .ok_or_else(|| RenderError::BadPenFile(format!("tool {tool} has no pen")))?;
-    let unsupported = |why: &'static str| RenderError::Format(FormatError::Unsupported(why));
-    let mut found: Vec<(usize, Crop)> = Vec::new();
-    for (i, page) in pages.iter().enumerate() {
-        for c in crops(&page.rm, None)? {
-            if section.tools(&cfg).contains(&c.tool) {
-                found.push((i, c));
-            }
-        }
-    }
-    if found.len() < 2 {
-        return Err(unsupported(
-            "calibration needs at least two crops of the pen (one is held out)",
-        ));
-    }
-    found.sort_by(|(pa, a), (pb, b)| {
-        pa.cmp(pb)
-            .then(a.rect.y.total_cmp(&b.rect.y))
-            .then(a.rect.x.total_cmp(&b.rect.x))
-    });
-    let n = found.len();
-    let mut train = Vec::new();
-    let mut held = Vec::new();
-    for (k, (page, c)) in found.into_iter().enumerate() {
-        let device = &pages
-            .get(page)
-            .ok_or(unsupported("calibration crop without its page"))?
-            .device;
-        let expected = NOTE_W as u64 * NOTE_H as u64 * 4;
-        if (device.width, device.height) != (NOTE_W as u32, NOTE_H as u32)
-            || device.data.len() as u64 != expected
-        {
-            return Err(unsupported(
-                "device raster that is not the 1404 × 1872 note page at one pixel per unit",
-            ));
-        }
-        let target = Target {
-            page,
-            rect: c.rect,
-            device: crop_image(device, c.rect, NOTE_W),
-        };
-        let held_out = if n < 4 { k == n - 1 } else { k % 4 == 3 };
-        if held_out {
-            held.push(target);
-        } else {
-            train.push(target);
-        }
-    }
-    let fonts = FontSet::default();
-    let problem = Problem {
-        cfg: cfg.clone(),
-        section,
-        pages: pages.iter().map(|p| note_page(&p.rm)).collect(),
-        fonts: &fonts,
-        train,
-        held,
-    };
-    let theta0 = section.params(&cfg);
-    let start = problem
-        .registry(&theta0)
-        .ok_or_else(|| RenderError::BadPenFile("the starting values do not round-trip".into()))?;
+    let problem = Problem::new(pens_toml, tool, pages)?;
+    let section = problem.section;
+    let theta0 = section.params(&problem.cfg);
+    let start = problem.registry_or_err(&theta0)?;
     let before = problem.score(&start, &problem.train)?;
 
     // Repeated points (the grid's centre is the start; Nelder–Mead starts at the grid's best) are
@@ -920,40 +1046,27 @@ pub fn fit_pen(
         if gf < best_f {
             (best, best_f) = (g, gf);
         }
-        if max_evals > 0 {
-            let step: Vec<f64> = best
-                .iter()
-                .map(|v| if *v == 0.0 { ZERO_STEP } else { 0.1 * v.abs() })
-                .collect();
-            let (x, fx, ne) = nelder_mead(&objective, &best, &step, max_evals, SPREAD_TOL);
-            evaluations = evaluations.saturating_add(ne);
-            if fx < best_f {
-                (best, best_f) = (x, fx);
-            }
+    }
+    let grid = 1.0 - best_f;
+    if !theta0.is_empty() && max_evals > 0 {
+        let step: Vec<f64> = best
+            .iter()
+            .map(|v| if *v == 0.0 { ZERO_STEP } else { 0.1 * v.abs() })
+            .collect();
+        let (x, fx, ne) = nelder_mead(&objective, &best, &step, max_evals, SIMPLEX_TOL);
+        evaluations = evaluations.saturating_add(ne);
+        if fx < best_f {
+            best = x;
         }
     }
-    let fitted = problem
-        .registry(&best)
-        .ok_or_else(|| RenderError::BadPenFile("the fitted values do not round-trip".into()))?;
-    let after = 1.0 - best_f;
-    let held_out = problem.score(&fitted, &problem.held)?;
-    let mut out = cfg;
+    let report = problem.report(before, grid, &best, evaluations)?;
+    let mut out = problem.cfg.clone();
     section.set(&mut out, &best);
     out.version = out
         .version
         .checked_add(1)
         .ok_or_else(|| RenderError::BadPenFile("version cannot be raised".into()))?;
-    Ok((
-        out.to_toml(),
-        FitReport {
-            tool,
-            before,
-            after,
-            held_out,
-            evaluations,
-            passed: held_out >= CALIB_PASS,
-        },
-    ))
+    Ok((out.to_toml(), report))
 }
 
 /// Author index 1 in every committed page (contract C0).

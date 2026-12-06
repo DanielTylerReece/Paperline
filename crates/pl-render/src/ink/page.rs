@@ -396,7 +396,9 @@ mod tests {
 
     #[test]
     fn highlights_take_the_highlighter_opacity_and_skip_rects_without_area() {
-        let pens = PenRegistry::builtin();
+        // rmc's pinned values (highlighter opacity 0.3): a calibration of the bundled file must
+        // not break this test (Task C11b).
+        let pens = PenRegistry::from_toml(crate::pens::config::RMC).unwrap();
         let current = AtomicU64::new(0);
         let mut p = page(&pens, &current);
         let glyph = GlyphItem {
@@ -435,7 +437,7 @@ mod tests {
         assert_eq!(p.skipped_items, 5);
         // A palette code at a mid-range opacity: code 7 (0xB33E39FF) at 0.5 → 127.5 → 128.
         let half = PenRegistry::from_toml(
-            &crate::pens::config::BUILTIN
+            &crate::pens::config::RMC
                 .replace("width = 15.0\nopacity = 0.3", "width = 15.0\nopacity = 0.5"),
         )
         .unwrap();

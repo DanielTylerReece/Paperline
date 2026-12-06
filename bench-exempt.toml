@@ -186,6 +186,10 @@ reason = "test helper that wraps a zeroed Vec; it exists so integration tests ca
 path = "pl_render::golden::calib::fit_pen"
 reason = "developer tool (calibration fit, run by hand with examples/calib_fit.rs); each evaluation is one render_page_cpu of the page, which has its own cases (render_page_cpu_dense, render_page_cpu_pdf), and its grid search alone renders a full page 81 times, far beyond the pl-render gungraun suite budget"
 
+[[exempt]]
+path = "pl_render::golden::calib::score_pen"
+reason = "developer tool (scores a pen file against device calibration pairs without fitting; Task C11b pre-review); each call is one render_page_cpu of every page with training or held-out crops at 1404 px, which has its own cases (render_page_cpu_dense, render_page_cpu_pdf), plus the crop scores; a full-page 1404 px render per page is beyond the pl-render gungraun suite budget"
+
 # --- pl-device ---
 
 [[exempt]]

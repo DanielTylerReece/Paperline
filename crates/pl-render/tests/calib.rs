@@ -18,14 +18,18 @@ use pl_render::error::RenderError;
 use pl_render::export::{RgbaImage, render_page_cpu};
 use pl_render::geom::Rect;
 use pl_render::golden::calib::{
-    CALIB_PASS, CalibPage, Crop, GuideBox, Pass, crop_image, crops, fit_pen, guide_layout,
-    guide_pages, note_page, scrub_rm,
+    CalibPage, Crop, GuideBox, Pass, crop_image, crops, fit_pen, guide_layout, guide_pages,
+    note_page, scrub_rm,
 };
-use pl_render::golden::ssim;
 use pl_render::pens::PenRegistry;
 use pl_render::vector::FontSet;
 
+/// The bundled pen file (calibrations rewrite it): only the version tests use it.
 const DEFAULT_TOML: &str = include_str!("../pen-models.toml");
+
+/// rmc's starting values, pinned (never calibrated): the fits, scores and thresholds are proven
+/// from it, so a calibration of the bundled file breaks none of these tests. Version 1.
+const RMC_TOML: &str = include_str!("data/pen-models-rmc.toml");
 
 fn device(rm: &[u8], toml: &str) -> RgbaImage {
     let pens = PenRegistry::from_toml(toml).unwrap();
@@ -737,13 +741,13 @@ fn fit_pen_refuses_what_it_cannot_fit() {
         fit_pen("not toml [", 17, &two, 10),
         Err(RenderError::BadPenFile(_))
     ));
-    match fit_pen(DEFAULT_TOML, 9, &two, 10) {
+    match fit_pen(RMC_TOML, 9, &two, 10) {
         Err(RenderError::BadPenFile(m)) => assert!(m.contains("tool 9"), "{m}"),
         other => panic!("tool 9 is not a pen: {:?}", other.map(|r| r.1)),
     }
     let too_few = |pages: &[CalibPage]| {
         matches!(
-            fit_pen(DEFAULT_TOML, 17, pages, 10),
+            fit_pen(RMC_TOML, 17, pages, 10),
             Err(RenderError::Format(FormatError::Unsupported(_)))
         )
     };
@@ -766,29 +770,207 @@ fn a_fitted_file_always_has_a_new_version() {
     // Thumbnails are keyed on `PenRegistry::version` (CA49): a calibrated file must never keep the
     // version of the file it came from. Erase area has no parameters, so this fit renders only
     // its measurements (cheap in a debug build) and must still raise the version.
-    let pages: Vec<CalibPage> = (0..2)
-        .map(|i| {
-            let rm = fixtures::pen_page(20 + i, 8, 2, 12);
-            CalibPage {
-                device: device(&rm, DEFAULT_TOML),
-                rm,
-            }
-        })
-        .collect();
+    let pages = calib_pages(8, 20, DEFAULT_TOML);
     let (fitted, report) = fit_pen(DEFAULT_TOML, 8, &pages, 50).unwrap();
     assert_eq!(report.evaluations, 0, "nothing to search");
     assert_eq!(
-        (report.before, report.after, report.held_out),
-        (1.0, 1.0, 1.0)
+        (report.before, report.grid, report.after, report.held_out),
+        (1.0, 1.0, 1.0, 1.0)
     );
     assert!(report.passed);
+    let version = PenRegistry::builtin().version();
     let registry = PenRegistry::from_toml(&fitted).unwrap();
-    assert_eq!(registry.version(), PenRegistry::builtin().version() + 1);
+    assert_eq!(registry.version(), version + 1);
     assert_eq!(
-        fitted.replacen("version = 2\n", "version = 1\n", 1),
+        fitted.replacen(
+            &format!("version = {}\n", version + 1),
+            &format!("version = {version}\n"),
+            1
+        ),
         DEFAULT_TOML,
         "only the version changed, and the file keeps its layout"
     );
+}
+
+/// One synthetic calibration page for `tool`: twelve 40-point strokes of the pen; for the
+/// eraser (6) and the erase area (8), six ballpoint strokes with the eraser drawn along the same
+/// paths over them, so its crops show what it leaves of the ink.
+fn calib_rm(tool: u32, seed: u64) -> Vec<u8> {
+    if tool != 6 && tool != 8 {
+        return fixtures::pen_page(seed, tool, 12, 40);
+    }
+    let rm = fixtures::pen_page(seed, 15, 12, 40);
+    let under = lines(&rm);
+    let mut k = 0;
+    rewrite(&rm, |v| match v {
+        BlockView::Line(item) => {
+            let line = item.line.as_mut().unwrap();
+            if k >= 6 {
+                line.tool = tool;
+                line.points = under[k - 6].points.clone();
+            }
+            k += 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Two calibration pages for `tool` whose "device" rasters Paperline renders with `toml`.
+fn calib_pages(tool: u32, seed: u64, toml: &str) -> Vec<CalibPage> {
+    (0..2)
+        .map(|i| {
+            let rm = calib_rm(tool, seed + i);
+            CalibPage {
+                device: device(&rm, toml),
+                rm,
+            }
+        })
+        .collect()
+}
+
+/// Every tool the guide calibrates, with the table and key of its first grid parameter (`None`
+/// for the erase area, which has no parameters).
+const PEN_FIRST_PARAMETER: [(u32, Option<(&str, &str)>); 11] = [
+    (15, Some(("ballpoint", "w_width"))),
+    (17, Some(("fineliner", "k"))),
+    (16, Some(("marker", "a"))),
+    (14, Some(("pencil", "a"))),
+    (13, Some(("mechanical_pencil", "opacity"))),
+    (12, Some(("paintbrush", "a"))),
+    (21, Some(("calligraphy", "a"))),
+    (18, Some(("highlighter", "width"))),
+    (23, Some(("shader", "width"))),
+    (6, Some(("eraser", "k"))),
+    (8, None),
+];
+
+/// `toml` with `key` of `[table]` multiplied by `factor`.
+fn scaled(toml: &str, table: &str, key: &str, factor: f32) -> String {
+    let header = format!("[{table}]\n");
+    let start = toml.find(&header).unwrap() + header.len();
+    let prefix = format!("{key} = ");
+    let at = start
+        + toml[start..]
+            .find(&format!("\n{prefix}"))
+            .map_or(0, |i| i + 1);
+    assert!(toml[at..].starts_with(&prefix), "{table}.{key}");
+    let end = at + toml[at..].find('\n').unwrap();
+    let value: f32 = toml[at + prefix.len()..end].parse().unwrap();
+    format!(
+        "{}{prefix}{:?}{}",
+        &toml[..at],
+        value * factor,
+        &toml[end..]
+    )
+}
+
+/// The error a calibration must catch: the pen's first parameter 25 % too large (the main width
+/// parameter of every pen but the mechanical pencil, whose width is fixed and whose first
+/// parameter is its opacity).
+const WRONG: f32 = 1.25;
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
+    for (tool, first) in PEN_FIRST_PARAMETER {
+        let truth = calib_pages(tool, 70, RMC_TOML);
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &truth).unwrap();
+        assert!(
+            r.passed && r.held_out == 1.0 && r.after == 1.0,
+            "tool {tool}, true: {r:?}"
+        );
+        let blank: Vec<CalibPage> = truth
+            .iter()
+            .map(|p| CalibPage {
+                rm: p.rm.clone(),
+                device: white(1404, 1872),
+            })
+            .collect();
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &blank).unwrap();
+        assert!(
+            !r.passed && r.held_out < r.threshold,
+            "tool {tool}, blank: {r:?}"
+        );
+        // On other pages than the thresholds were derived from (seed 40): a 25 % error in either
+        // direction fails.
+        if let Some((table, key)) = first {
+            for factor in [2.0 - WRONG, WRONG] {
+                let wrong = scaled(RMC_TOML, table, key, factor);
+                let pages = calib_pages(tool, 70, &wrong);
+                let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
+                println!("tool {tool}: {table}.{key} × {factor}: {:.4}", r.held_out);
+                assert!(!r.passed, "tool {tool}, {table}.{key} × {factor}: {r:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn a_fit_cannot_pass_a_blank_device_by_drawing_the_pen_invisible() {
+    // Highlighter and shader opacity may fall to 0, which draws nothing: against a blank device
+    // the fit must still fail, never "match" by erasing its own ink.
+    for tool in [18, 23] {
+        let pages: Vec<CalibPage> = calib_pages(tool, 50, RMC_TOML)
+            .into_iter()
+            .map(|p| CalibPage {
+                rm: p.rm,
+                device: white(1404, 1872),
+            })
+            .collect();
+        let (_, r) = fit_pen(RMC_TOML, tool, &pages, 60).unwrap();
+        assert!(!r.passed && r.held_out < r.threshold, "tool {tool}: {r:?}");
+    }
+}
+
+/// Reproduces the measurements behind the per-pen thresholds (`Section::threshold` in
+/// `golden/calib.rs`); run with `--run-ignored only --no-capture` in a release build: the
+/// held-out score of the default model against devices drawn with the pen's first parameter
+/// scaled, and against a blank device.
+#[test]
+#[ignore = "threshold derivation printout, not a check"]
+fn derive_the_pass_thresholds() {
+    for (tool, first) in PEN_FIRST_PARAMETER {
+        let truth = calib_pages(tool, 40, RMC_TOML);
+        let mut row = format!("tool {tool}:");
+        // The rule: halfway between the harder-to-see 25 % error and a perfect match, rounded
+        // down to 0.01.
+        let mut wrong: f64 = 0.0;
+        if let Some((table, key)) = first {
+            for factor in [0.75_f32, 0.9, 1.1, 1.25, 1.5] {
+                let toml = scaled(RMC_TOML, table, key, factor);
+                if PenRegistry::from_toml(&toml).is_err() {
+                    row += &format!(" {table}.{key}×{factor} n/a (invalid);");
+                    continue;
+                }
+                let pages = calib_pages(tool, 40, &toml);
+                let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
+                row += &format!(" {table}.{key}×{factor} {:.4};", r.held_out);
+                if factor == 0.75 || factor == WRONG {
+                    wrong = wrong.max(r.held_out);
+                }
+            }
+            let rule = ((wrong + 1.0) / 2.0 * 100.0).floor() / 100.0;
+            row += &format!(" rule gives {rule:.2};");
+        }
+        let blank: Vec<CalibPage> = truth
+            .iter()
+            .map(|p| CalibPage {
+                rm: p.rm.clone(),
+                device: white(1404, 1872),
+            })
+            .collect();
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &blank).unwrap();
+        row += &format!(" blank {:.4}; threshold {}", r.held_out, r.threshold);
+        println!("{row}");
+    }
 }
 
 #[test]
@@ -800,7 +982,7 @@ fn a_fitted_file_always_has_a_new_version() {
 )]
 fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
     // "Device" = Paperline itself with known, perturbed parameters; the fit starts from the defaults.
-    let truth = DEFAULT_TOML
+    let truth = RMC_TOML
         .replace("w_width = 1.0", "w_width = 1.15")
         .replace("w0 = 0.5", "w0 = 0.8")
         .replace("width = 15.0", "width = 17.0")
@@ -816,26 +998,18 @@ fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
                 }
             })
             .collect();
-        let (fitted, report) = fit_pen(DEFAULT_TOML, tool, &pages, 120).unwrap();
-        // For the spike record: what the held-out crop scores against blank paper, i.e. how much
-        // of the score the paper between the strokes gives for free.
-        let held = crops(&pages[1].rm, None).unwrap();
-        let blank = white(1404, 1872);
-        let paper = ssim(
-            &crop_image(&pages[1].device, held[0].rect, 1404.0),
-            &crop_image(&blank, held[0].rect, 1404.0),
-        );
+        let (fitted, report) = fit_pen(RMC_TOML, tool, &pages, 120).unwrap();
         println!(
-            "tool {tool}: before {:.5}, after {:.5}, held-out {:.5}, {} evaluations, passed {}, \
-             {:.1} s; held-out crop {}x{} scores {paper:.5} against blank paper",
+            "tool {tool}: before {:.5}, best grid point {:.5}, after {:.5}, held-out {:.5} \
+             (threshold {}), {} evaluations, passed {}, {:.1} s",
             report.before,
+            report.grid,
             report.after,
             report.held_out,
+            report.threshold,
             report.evaluations,
             report.passed,
             started.elapsed().as_secs_f64(),
-            held[0].rect.w,
-            held[0].rect.h,
         );
         // The fitted values of the pen's table (truth: ballpoint w_width 1.15, w0 0.8;
         // highlighter width 17, opacity 0.36).
@@ -860,9 +1034,16 @@ fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
             report.after
         );
         assert!(
-            report.held_out >= CALIB_PASS && report.passed,
-            "tool {tool}: held-out SSIM {}",
-            report.held_out
+            report.after > report.grid,
+            "tool {tool}: Nelder–Mead refined the best grid point ({} → {})",
+            report.grid,
+            report.after
+        );
+        assert!(
+            report.held_out >= report.threshold && report.passed,
+            "tool {tool}: held-out score {} (threshold {})",
+            report.held_out,
+            report.threshold
         );
         assert!(
             PenRegistry::from_toml(&fitted).is_ok(),
@@ -1078,7 +1259,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
 )]
 fn a_directory_fit_writes_one_new_version_only_when_every_pen_passes() {
-    let truth = DEFAULT_TOML.replace("k = 1.8", "k = 2.1");
+    let truth = RMC_TOML.replace("k = 1.8", "k = 2.1");
     let dir = tempfile::tempdir().unwrap();
     for i in 0..2_u64 {
         let rm = fixtures::pen_page(30 + i, 17, 4, 30);
@@ -1098,7 +1279,7 @@ fn a_directory_fit_writes_one_new_version_only_when_every_pen_passes() {
     }
     let pages = calib_tools::load_pages(dir.path()).unwrap();
     assert_eq!(pages.len(), 2);
-    let fit = calib_tools::fit_dir(&pages, DEFAULT_TOML, 20).unwrap();
+    let fit = calib_tools::fit_dir(&pages, RMC_TOML, 20).unwrap();
     assert_eq!(fit.rows.len(), 1, "one pen present");
     let row = fit.rows[0].1.as_ref().unwrap();
     assert_eq!(fit.rows[0].0, 17);
@@ -1109,11 +1290,8 @@ fn a_directory_fit_writes_one_new_version_only_when_every_pen_passes() {
         2,
         "version + 1, once"
     );
-    assert_ne!(
-        toml,
-        DEFAULT_TOML.replace("version = 1", "version = 2"),
-        "k moved"
-    );
+    let k = |t: &str| t.lines().find(|l| l.starts_with("k = ")).map(str::to_owned);
+    assert_ne!(k(&toml), k(RMC_TOML), "the fineliner's k moved");
     // A device raster that matches nothing fails, and no file is offered.
     let black = |p: &CalibPage| CalibPage {
         rm: p.rm.clone(),
@@ -1123,7 +1301,7 @@ fn a_directory_fit_writes_one_new_version_only_when_every_pen_passes() {
         },
     };
     let failing: Vec<CalibPage> = pages.iter().map(black).collect();
-    let fit = calib_tools::fit_dir(&failing, DEFAULT_TOML, 2).unwrap();
+    let fit = calib_tools::fit_dir(&failing, RMC_TOML, 2).unwrap();
     assert!(!fit.rows[0].1.as_ref().unwrap().passed);
     assert!(fit.toml.is_none());
 }
@@ -1175,10 +1353,12 @@ fn the_fit_table_has_a_row_per_tool() {
     let report = |tool, held_out: f64| pl_render::golden::calib::FitReport {
         tool,
         before: 0.91234,
+        grid: 0.95,
         after: 0.98765,
         held_out,
+        threshold: 0.93,
         evaluations: 201,
-        passed: held_out >= CALIB_PASS,
+        passed: held_out >= 0.93,
     };
     let rows = vec![
         (15, Ok(report(15, 0.97))),
@@ -1188,11 +1368,11 @@ fn the_fit_table_has_a_row_per_tool() {
     assert_eq!(
         calib_tools::table(&rows),
         [
-            "| tool | before | after | held-out | evaluations | pass |",
-            "|---|---|---|---|---|---|",
-            "| 15 | 0.9123 | 0.9877 | 0.9700 | 201 | yes |",
-            "| 18 | 0.9123 | 0.9877 | 0.9000 | 201 | no |",
-            "| 9 | error: pen-models file: tool 9 has no pen | | | | no |",
+            "| tool | before | grid | after | held-out | threshold | evaluations | pass |",
+            "|---|---|---|---|---|---|---|---|",
+            "| 15 | 0.9123 | 0.9500 | 0.9877 | 0.9700 | 0.93 | 201 | yes |",
+            "| 18 | 0.9123 | 0.9500 | 0.9877 | 0.9000 | 0.93 | 201 | no |",
+            "| 9 | error: pen-models file: tool 9 has no pen | | | | | | no |",
         ]
     );
 }

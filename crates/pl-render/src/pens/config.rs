@@ -18,8 +18,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The bundled file.
+/// The bundled file, embedded at build time: the only copy of the bundled values (the
+/// calibration fit rewrites it; nothing else needs updating, Task C11b pre-review fix).
 pub(crate) const BUILTIN: &str = include_str!("../../pen-models.toml");
+
+/// rmc's starting values, pinned for tests (`tests/data/pen-models-rmc.toml`, never calibrated):
+/// the formula and parser tests use it, so a calibration of [`BUILTIN`] breaks none of them.
+#[cfg(test)]
+pub(crate) const RMC: &str = include_str!("../../tests/data/pen-models-rmc.toml");
 
 /// The SPDX line and standard comment every written pen file starts with (the bundled file's
 /// first four lines; a test keeps them equal).
@@ -36,7 +42,7 @@ pub(crate) const PEN_TOOLS: [u32; 18] = [
 ];
 
 /// Every pen's parameters; field names are the file's table and key names.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PenConfig {
     pub(crate) version: u32,
@@ -55,7 +61,7 @@ pub(crate) struct PenConfig {
 }
 
 /// Ballpoint: width from pressure, width and speed; grey from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ballpoint {
     pub(crate) tools: Vec<u32>,
@@ -70,7 +76,7 @@ pub(crate) struct Ballpoint {
 }
 
 /// Fineliner and eraser: a constant `k × thickness_scale`.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fineliner {
     pub(crate) tools: Vec<u32>,
@@ -78,7 +84,7 @@ pub(crate) struct Fineliner {
 }
 
 /// Marker and calligraphy: `a·(… − tilt·t) + smooth·last`.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Smoothed {
     pub(crate) tools: Vec<u32>,
@@ -88,7 +94,7 @@ pub(crate) struct Smoothed {
 }
 
 /// Pencil: width from pressure, width, tilt and speed, capped; opacity from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pencil {
     pub(crate) tools: Vec<u32>,
@@ -106,7 +112,7 @@ pub(crate) struct Pencil {
 }
 
 /// Mechanical pencil: width `thickness_scale²`, fixed opacity and grain.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mechanical {
     pub(crate) tools: Vec<u32>,
@@ -115,7 +121,7 @@ pub(crate) struct Mechanical {
 }
 
 /// Paintbrush: width from pressure, width, tilt and speed; lightness from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Paintbrush {
     pub(crate) tools: Vec<u32>,
@@ -130,7 +136,7 @@ pub(crate) struct Paintbrush {
 }
 
 /// Highlighter and shader: fixed width and opacity.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Flat {
     pub(crate) tools: Vec<u32>,
@@ -139,7 +145,7 @@ pub(crate) struct Flat {
 }
 
 /// Erase area: only its tool ids.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tools {
     pub(crate) tools: Vec<u32>,
@@ -284,87 +290,6 @@ impl PenConfig {
             ("eraser.k", self.eraser.k, Positive),
         ]
     }
-
-    /// The bundled values as a Rust literal: [`crate::pens::PenRegistry::builtin`] falls back to
-    /// them if [`BUILTIN`] ever fails to parse. A test keeps the two equal.
-    pub(crate) fn fallback() -> PenConfig {
-        PenConfig {
-            version: 1,
-            min_width: 0.5,
-            ballpoint: Ballpoint {
-                tools: vec![2, 15],
-                w0: 0.5,
-                w_pressure: 1.0,
-                w_width: 1.0,
-                w_speed: -0.5,
-                i0: 0.5,
-                i_pressure: 1.2,
-                i_speed: -0.1,
-                grey_cap: 60.0,
-            },
-            fineliner: Fineliner {
-                tools: vec![4, 17],
-                k: 1.8,
-            },
-            marker: Smoothed {
-                tools: vec![3, 16],
-                a: 0.9,
-                tilt: 0.4,
-                smooth: 0.1,
-            },
-            pencil: Pencil {
-                tools: vec![1, 14],
-                a: 0.7,
-                base_k: 0.8,
-                pressure: 0.5,
-                tilt: 0.25,
-                tilt_exp: 1.8,
-                speed: 0.6,
-                cap: 10.0,
-                o_pressure: 1.0,
-                o_speed: -0.1,
-                o_offset: -0.1,
-                grain: 0.6,
-            },
-            mechanical_pencil: Mechanical {
-                tools: vec![7, 13],
-                opacity: 0.7,
-                grain: 0.25,
-            },
-            paintbrush: Paintbrush {
-                tools: vec![0, 12],
-                a: 0.7,
-                pressure: 1.4,
-                tilt: 0.5,
-                speed: 1.0,
-                l_exp: 1.5,
-                l_speed: 0.2,
-                l_gain: 1.5,
-                grain: 0.4,
-            },
-            calligraphy: Smoothed {
-                tools: vec![21],
-                a: 0.9,
-                tilt: 0.3,
-                smooth: 0.1,
-            },
-            highlighter: Flat {
-                tools: vec![5, 18],
-                width: 15.0,
-                opacity: 0.3,
-            },
-            shader: Flat {
-                tools: vec![23],
-                width: 12.0,
-                opacity: 0.1,
-            },
-            eraser: Fineliner {
-                tools: vec![6],
-                k: 2.0,
-            },
-            erase_area: Tools { tools: vec![8] },
-        }
-    }
 }
 
 /// What a number in the file must be, beyond finite.
@@ -423,7 +348,10 @@ mod tests {
     #[test]
     fn the_bundled_file_parses_and_maps_every_spec_tool_once() {
         let c = PenConfig::parse(BUILTIN).unwrap();
-        assert_eq!(c.version, 1);
+        // Its version as the file states it (calibrations raise it), read without this parser.
+        let table: toml::Table = toml::from_str(BUILTIN).unwrap();
+        assert_eq!(table["version"].as_integer(), Some(i64::from(c.version)));
+        assert!(c.version >= 1);
         let mut tools: Vec<u32> = c.tool_table().into_iter().map(|(t, _)| t).collect();
         tools.sort_unstable();
         assert_eq!(
@@ -436,33 +364,48 @@ mod tests {
 
     #[test]
     fn bad_files_are_rejected_with_the_reason() {
-        let dup = BUILTIN.replace("tools = [4, 17]", "tools = [4, 15]");
+        let dup = RMC.replace("tools = [4, 17]", "tools = [4, 15]");
         assert!(PenConfig::parse(&dup).unwrap_err().contains("tool 15"));
-        let unknown = BUILTIN.replace("k = 1.8", "k = 1.8\nkk = 2.0");
+        let unknown = RMC.replace("k = 1.8", "k = 1.8\nkk = 2.0");
         assert!(PenConfig::parse(&unknown).unwrap_err().contains("kk"));
-        let v0 = BUILTIN.replace("version = 1", "version = 0");
+        let v0 = RMC.replace("version = 1", "version = 0");
         assert!(PenConfig::parse(&v0).unwrap_err().contains("version"));
-        let nan = BUILTIN.replace("w0 = 0.5", "w0 = nan");
+        let nan = RMC.replace("w0 = 0.5", "w0 = nan");
         assert!(PenConfig::parse(&nan).unwrap_err().contains("w0"));
-        let opacity = BUILTIN.replace("opacity = 0.3", "opacity = 1.5");
+        let opacity = RMC.replace("opacity = 0.3", "opacity = 1.5");
         assert!(PenConfig::parse(&opacity).unwrap_err().contains("opacity"));
         assert!(PenConfig::parse("not toml [").is_err());
     }
 
     #[test]
-    fn the_fallback_literal_equals_the_bundled_file() {
-        assert_eq!(PenConfig::parse(BUILTIN), Ok(PenConfig::fallback()));
+    fn the_pinned_rmc_values_parse_as_version_1() {
+        let c = PenConfig::parse(RMC).unwrap();
+        assert_eq!(
+            (c.version, c.fineliner.k, c.highlighter.opacity),
+            (1, 1.8, 0.3)
+        );
+        assert_eq!(
+            c.tool_table(),
+            PenConfig::parse(BUILTIN).unwrap().tool_table(),
+            "the same tools as the bundled file"
+        );
+    }
+
+    #[test]
+    fn a_default_config_has_no_pens() {
+        // What `PenRegistry::builtin` draws with if the bundled file ever failed to parse.
+        assert!(PenConfig::default().tool_table().is_empty());
     }
 
     #[test]
     fn to_toml_writes_the_bundled_file_back_byte_for_byte() {
         assert!(BUILTIN.starts_with(HEADER));
-        assert_eq!(PenConfig::fallback().to_toml(), BUILTIN);
+        assert_eq!(PenConfig::parse(BUILTIN).unwrap().to_toml(), BUILTIN);
     }
 
     #[test]
     fn to_toml_round_trips_every_value_exactly() {
-        let mut c = PenConfig::fallback();
+        let mut c = PenConfig::parse(RMC).unwrap();
         c.version = 7;
         // Values with no short decimal form, a negative zero, tiny and huge magnitudes.
         c.ballpoint.w0 = 0.1 + 0.2;
@@ -485,37 +428,37 @@ mod tests {
 
     #[test]
     fn every_rule_names_its_field() {
-        let inf = BUILTIN.replace("grey_cap = 60.0", "grey_cap = inf");
+        let inf = RMC.replace("grey_cap = 60.0", "grey_cap = inf");
         assert_eq!(
             PenConfig::parse(&inf).unwrap_err(),
             "ballpoint.grey_cap is not finite"
         );
-        let zero = BUILTIN.replace("min_width = 0.5", "min_width = 0.0");
+        let zero = RMC.replace("min_width = 0.5", "min_width = 0.0");
         assert_eq!(
             PenConfig::parse(&zero).unwrap_err(),
             "min_width must be greater than 0"
         );
-        let negative = BUILTIN.replace("k = 2.0", "k = -2.0");
+        let negative = RMC.replace("k = 2.0", "k = -2.0");
         assert_eq!(
             PenConfig::parse(&negative).unwrap_err(),
             "eraser.k must be greater than 0"
         );
-        let cap = BUILTIN.replace("cap = 10.0", "cap = 0.0");
+        let cap = RMC.replace("cap = 10.0", "cap = 0.0");
         assert_eq!(
             PenConfig::parse(&cap).unwrap_err(),
             "pencil.cap must be greater than 0"
         );
-        let grain = BUILTIN.replace("grain = 0.25", "grain = -0.01");
+        let grain = RMC.replace("grain = 0.25", "grain = -0.01");
         assert_eq!(
             PenConfig::parse(&grain).unwrap_err(),
             "mechanical_pencil.grain must be between 0 and 1"
         );
-        let same_pen = BUILTIN.replace("tools = [21]", "tools = [21, 21]");
+        let same_pen = RMC.replace("tools = [21]", "tools = [21, 21]");
         assert_eq!(
             PenConfig::parse(&same_pen).unwrap_err(),
             "tool 21 is used by calligraphy and calligraphy"
         );
-        let missing = BUILTIN.replace("width = 12.0\n", "");
+        let missing = RMC.replace("width = 12.0\n", "");
         assert!(PenConfig::parse(&missing).unwrap_err().contains("width"));
     }
 
@@ -523,12 +466,12 @@ mod tests {
     fn every_tablet_pen_tool_needs_a_pen() {
         // An emptied list and a list that swaps a spec id for an unknown one both leave a tool
         // without a model: refused, naming the tool.
-        let empty = BUILTIN.replace("tools = [21]", "tools = []");
+        let empty = RMC.replace("tools = [21]", "tools = []");
         assert_eq!(PenConfig::parse(&empty).unwrap_err(), "tool 21 has no pen");
-        let moved = BUILTIN.replace("tools = [2, 15]", "tools = [2, 99]");
+        let moved = RMC.replace("tools = [2, 15]", "tools = [2, 99]");
         assert_eq!(PenConfig::parse(&moved).unwrap_err(), "tool 15 has no pen");
         // Extra ids beyond the spec's are allowed (a future tool can be given a pen).
-        let extra = BUILTIN.replace("tools = [21]", "tools = [21, 99]");
+        let extra = RMC.replace("tools = [21]", "tools = [21, 99]");
         assert!(PenConfig::parse(&extra).is_ok());
         assert_eq!(
             PenConfig::parse(BUILTIN).unwrap().tool_table().len(),
@@ -539,7 +482,7 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_parse_names_the_line_and_never_quotes_a_string_value() {
-        let words = BUILTIN.replace("w0 = 0.5", "w0 = \"synthetic private words\"");
+        let words = RMC.replace("w0 = 0.5", "w0 = \"synthetic private words\"");
         let e = PenConfig::parse(&words).unwrap_err();
         assert!(!e.contains("synthetic private words"), "{e}");
         assert!(e.starts_with("line 10: "), "{e}");

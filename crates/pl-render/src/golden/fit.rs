@@ -41,10 +41,13 @@ fn eval(f: &dyn Fn(&[f64]) -> f64, x: &[f64], evals: &mut u32) -> f64 {
 /// Minimises `f` with the standard Nelder–Mead simplex method from `x0`: the initial simplex is
 /// `x0` and `x0 + step[i]·eᵢ` for each dimension (a missing step is 0), then reflection (1),
 /// expansion (2), outside or inside contraction (0.5) and shrink towards the best vertex (0.5).
-/// It stops after `max_evals` evaluations of `f` or once the spread of the simplex's values
-/// (worst − best) is below `tol`. Returns the best point, its value and the evaluations made
-/// (never more than `max_evals`); a NaN value counts as +∞, and with `max_evals` 0 nothing is
-/// evaluated and the value is +∞.
+/// It stops after `max_evals` evaluations of `f`, or once the simplex has shrunk relative to the
+/// parameters' scale: every vertex lies within `tol` × |`step[i]`| of the best vertex in each
+/// dimension `i` (dimensions without a step are not measured). The scale, not the spread of the
+/// values, decides convergence (Task C11b pre-review fix): near a match every vertex can score
+/// within a tiny spread long before the parameters are found. Returns the best point, its value
+/// and the evaluations made (never more than `max_evals`); a NaN value counts as +∞, and with
+/// `max_evals` 0 nothing is evaluated and the value is +∞.
 pub(crate) fn nelder_mead(
     f: &dyn Fn(&[f64]) -> f64,
     x0: &[f64],
@@ -57,6 +60,21 @@ pub(crate) fn nelder_mead(
     if max_evals == 0 {
         return (x0.to_vec(), f64::INFINITY, 0);
     }
+    let scale: Vec<f64> = (0..n)
+        .map(|i| step.get(i).copied().unwrap_or(0.0).abs())
+        .collect();
+    // True when every vertex is within `tol` of the best (sorted first) in units of `scale`.
+    let small = |simplex: &[(Vec<f64>, f64)]| {
+        let Some((best, _)) = simplex.first() else {
+            return true;
+        };
+        simplex.iter().skip(1).all(|(x, _)| {
+            x.iter()
+                .zip(best)
+                .zip(&scale)
+                .all(|((v, b), s)| *s == 0.0 || (v - b).abs() <= tol * s)
+        })
+    };
     let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n + 1);
     simplex.push((x0.to_vec(), eval(f, x0, &mut evals)));
     for i in 0..n {
@@ -78,7 +96,7 @@ pub(crate) fn nelder_mead(
         };
         let (f_best, f_worst) = (best.1, worst.1);
         let f_second = simplex.get(n - 1).map_or(f_worst, |v| v.1);
-        if f_worst - f_best < tol || evals >= max_evals {
+        if small(&simplex) || evals >= max_evals {
             break;
         }
         let x_worst = worst.0.clone();
@@ -296,6 +314,28 @@ mod tests {
             nelder_mead(&|_: &[f64]| 0.5, &[], &[], 10, 1e-3),
             (vec![], 0.5, 1)
         );
+    }
+
+    #[test]
+    fn nelder_mead_stops_when_the_simplex_is_small_relative_to_its_steps() {
+        // Converged: the point is known to about tol × step, well before the cap.
+        let f = |x: &[f64]| (x[0] - 3.0).powi(2) + 2.0 * (x[1] + 1.0).powi(2);
+        let (x, _, evals) = nelder_mead(&f, &[0.0, 0.0], &[0.5, 0.5], 10_000, 1e-3);
+        assert!(evals < 400, "stopped on the size rule: {evals}");
+        assert!(
+            (x[0] - 3.0).abs() < 5e-3 && (x[1] + 1.0).abs() < 5e-3,
+            "{x:?}"
+        );
+        // A flat objective (every value within any spread) is not "converged": the simplex
+        // shrinks until it is small, then stops.
+        let flat = |_: &[f64]| 1.0;
+        let (x, fx, evals) = nelder_mead(&flat, &[1.0, 2.0], &[1.0, 1.0], 1_000, 1e-3);
+        assert!(evals > 3 && evals < 200, "{evals}");
+        assert_eq!((x, fx), (vec![1.0, 2.0], 1.0));
+        // The scale is the step: a large step with the same tolerance stops at a coarser size.
+        let (_, _, coarse) = nelder_mead(&f, &[0.0, 0.0], &[5.0, 5.0], 10_000, 1e-1);
+        let (_, _, fine) = nelder_mead(&f, &[0.0, 0.0], &[5.0, 5.0], 10_000, 1e-4);
+        assert!(coarse < fine, "{coarse} {fine}");
     }
 
     #[test]

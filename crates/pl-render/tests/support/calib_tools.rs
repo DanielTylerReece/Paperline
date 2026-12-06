@@ -364,23 +364,26 @@ fn column_of(boxes: &[GuideBox], b: &GuideBox) -> usize {
 }
 
 /// The fit's result as a Markdown table, one row per tool:
-/// `| tool | before | after | held-out | evaluations | pass |` (SSIM to four decimals).
+/// `| tool | before | grid | after | held-out | threshold | evaluations | pass |` (scores to four
+/// decimals; `grid` is the best grid point, before Nelder–Mead).
 pub fn table(rows: &[(u32, Result<FitReport, String>)]) -> Vec<String> {
     let mut out = vec![
-        "| tool | before | after | held-out | evaluations | pass |".to_owned(),
-        "|---|---|---|---|---|---|".to_owned(),
+        "| tool | before | grid | after | held-out | threshold | evaluations | pass |".to_owned(),
+        "|---|---|---|---|---|---|---|---|".to_owned(),
     ];
     for (tool, row) in rows {
         out.push(match row {
             Ok(r) => format!(
-                "| {tool} | {:.4} | {:.4} | {:.4} | {} | {} |",
+                "| {tool} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {} | {} |",
                 r.before,
+                r.grid,
                 r.after,
                 r.held_out,
+                r.threshold,
                 r.evaluations,
                 if r.passed { "yes" } else { "no" }
             ),
-            Err(e) => format!("| {tool} | error: {e} | | | | no |"),
+            Err(e) => format!("| {tool} | error: {e} | | | | | | no |"),
         });
     }
     out
