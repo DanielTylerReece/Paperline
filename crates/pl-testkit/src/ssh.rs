@@ -41,6 +41,8 @@ struct State {
     pumps: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Set by `refuse_commands`: every exec request is answered with a channel failure.
     refuse_exec: AtomicBool,
+    /// Set by `stall_authentication`: a password attempt is counted and never answered.
+    stall_auth: AtomicBool,
 }
 
 /// The fake tablet. Dropping it stops the server.
@@ -83,6 +85,7 @@ impl SshFixture {
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
+            stall_auth: AtomicBool::new(false),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -154,6 +157,12 @@ impl SshFixture {
         self.state.refuse_exec.store(true, SeqCst);
     }
 
+    /// From now on, counts each password attempt and never answers it, as a misbehaving host
+    /// would; tests that the client gives up instead of hanging at sign-in.
+    pub fn stall_authentication(&self) {
+        self.state.stall_auth.store(true, SeqCst);
+    }
+
     /// Cuts every open connection, as if the tablet had left the network.
     pub fn drop_connections(&self) {
         for pump in self.state.pumps.lock().unwrap().drain(..) {
@@ -193,6 +202,9 @@ impl server::Handler for Conn {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.state.auths.fetch_add(1, SeqCst);
+        if self.state.stall_auth.load(SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if user == "root" && password == self.state.password {
             Ok(Auth::Accept)
         } else {
@@ -801,6 +813,7 @@ mod tests {
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
+            stall_auth: AtomicBool::new(false),
         };
         assert_eq!(
             run_command(&state, "cat /sys/devices/soc0/machine"),
@@ -832,6 +845,7 @@ mod tests {
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
+            stall_auth: AtomicBool::new(false),
         };
         let command =
             format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");

@@ -12,13 +12,16 @@ use russh::{Channel, ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tokio::io::AsyncReadExt;
+use tokio::time::{Instant, timeout_at};
 
 use crate::error::DeviceError;
 
 /// The tablet's only account.
 const USER: &str = "root";
-/// TCP connect plus SSH handshake.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// TCP connect, SSH handshake and password authentication together. Commands that run
+/// afterwards have no time limit (a backup manifest can take long); callers cancel them by
+/// dropping the future.
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A dead connection is noticed after three missed keepalives.
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const FILE_TYPE_MASK: u32 = 0o170_000;
@@ -72,12 +75,13 @@ pub(crate) struct Conn {
     handle: Handle<Client>,
 }
 
-/// Connects far enough to see the host key. Returns the handshake result (`None` on timeout)
-/// and the fingerprint the server presented, if it got that far.
+/// Connects far enough to see the host key, giving up at `deadline`. Returns the handshake
+/// result (`None` on timeout) and the fingerprint the server presented, if it got that far.
 async fn dial(
     host: &str,
     port: u16,
     check: KeyCheck,
+    deadline: Instant,
 ) -> (Option<Result<Handle<Client>, russh::Error>>, Option<String>) {
     let seen = Arc::new(Mutex::new(None));
     let client = Client {
@@ -90,19 +94,17 @@ async fn dial(
         keepalive_max: 3,
         ..Default::default()
     });
-    let attempt = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client::connect(config, (host, port), client),
-    )
-    .await
-    .ok();
+    let attempt = timeout_at(deadline, client::connect(config, (host, port), client))
+        .await
+        .ok();
     let fingerprint = seen.lock().ok().and_then(|seen| seen.clone());
     (attempt, fingerprint)
 }
 
 /// The host-key fingerprint of the server, without authenticating.
 pub(crate) async fn peek(host: &str, port: u16) -> Result<String, DeviceError> {
-    let (attempt, fingerprint) = dial(host, port, KeyCheck::Peek).await;
+    let (attempt, fingerprint) =
+        dial(host, port, KeyCheck::Peek, Instant::now() + CONNECT_TIMEOUT).await;
     if let Some(Ok(handle)) = attempt {
         // Peek never accepts a key, so no session should exist; close it if one does.
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
@@ -110,15 +112,23 @@ pub(crate) async fn peek(host: &str, port: u16) -> Result<String, DeviceError> {
     fingerprint.ok_or(DeviceError::Unreachable)
 }
 
-/// Connects, checks the host key against `known`, then authenticates with the password.
-/// The password is sent only after the host key matched.
+/// Connects, checks the host key against `known`, then authenticates with the password, all
+/// within `CONNECT_TIMEOUT`. The password is sent only after the host key matched.
 pub(crate) async fn connect(
     host: &str,
     port: u16,
     known: Option<&str>,
     password: &[u8],
 ) -> Result<Conn, DeviceError> {
-    let (attempt, fingerprint) = dial(host, port, KeyCheck::Expect(known.map(str::to_owned))).await;
+    // One deadline for the whole sign-in, so a host that stalls at any step cannot hang it.
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let (attempt, fingerprint) = dial(
+        host,
+        port,
+        KeyCheck::Expect(known.map(str::to_owned)),
+        deadline,
+    )
+    .await;
     let mut handle = match (attempt, fingerprint, known) {
         (Some(Ok(handle)), Some(_), _) => handle,
         (_, Some(found), None) => return Err(DeviceError::HostKeyUnknown { fingerprint: found }),
@@ -132,9 +142,10 @@ pub(crate) async fn connect(
     };
     // russh takes the password as a String; that copy is outside Paperline's zeroising.
     let password = String::from_utf8_lossy(password).into_owned();
-    let auth = handle
-        .authenticate_password(USER, password)
+    // Past the deadline the handle is dropped, which closes the connection.
+    let auth = timeout_at(deadline, handle.authenticate_password(USER, password))
         .await
+        .map_err(|_| DeviceError::Unreachable)?
         .map_err(|_| DeviceError::Unreachable)?;
     if !auth.success() {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;

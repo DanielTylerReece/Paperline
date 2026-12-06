@@ -282,6 +282,42 @@ mod tests {
         assert_eq!(fixture.write_attempts(), 0);
     }
 
+    /// A host that takes the password and never answers must not hang the sign-in: the TCP
+    /// connect, the handshake and the password together stay within the connect limit. (The
+    /// outer guard is twice the limit, below the 30 s the keepalives would need to notice.)
+    #[tokio::test]
+    async fn a_stalled_authentication_fails_within_the_connect_limit() {
+        let tree = tempfile::tempdir().unwrap();
+        tablet_tree(tree.path(), 1, 5).unwrap();
+        let fixture = SshFixture::start(tree.path(), PASSWORD).await;
+        fixture.stall_authentication();
+        let cfg = SshConfig {
+            host: "127.0.0.1".to_owned(),
+            port: fixture.addr().port(),
+            known_fingerprint: Some(fixture.fingerprint()),
+        };
+        let password = Secret::new(PASSWORD.as_bytes().to_vec());
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            wire::CONNECT_TIMEOUT * 2,
+            SshSession::connect(&cfg, &password),
+        )
+        .await
+        .expect("a stalled sign-in must give up within the connect limit");
+        let elapsed = started.elapsed();
+        match result {
+            Err(DeviceError::Unreachable) => {}
+            Err(other) => panic!("expected Unreachable, got {other}"),
+            Ok(_) => panic!("a stalled sign-in connected"),
+        }
+        assert!(
+            elapsed < wire::CONNECT_TIMEOUT + std::time::Duration::from_secs(2),
+            "took {elapsed:?}"
+        );
+        assert_eq!(fixture.auth_attempts(), 1, "the password was sent once");
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
     #[tokio::test]
     async fn sftp_reads_stats_and_links_and_never_writes() {
         let (tree, fixture, session) = connected().await;

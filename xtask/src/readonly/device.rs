@@ -30,7 +30,7 @@ const TEST_CRATES: [&str; 2] = ["pl-testkit", "pl-bench"];
 /// before a `(` outside its `#[cfg(test)]` items. Each is a read, a connection step or plain
 /// Rust. Anything else (every write-capable method of russh and russh-sftp included) is a
 /// finding; adding a name here is a reviewed change to the gate.
-const WIRE_CALLS: [&str; 43] = [
+const WIRE_CALLS: [&str; 44] = [
     // Rust and std: constructors, patterns, Option/Result/Mutex/str helpers.
     "Some",
     "Ok",
@@ -52,8 +52,9 @@ const WIRE_CALLS: [&str; 43] = [
     "to_owned",
     "into_owned",
     "from_utf8_lossy",
-    // tokio
-    "timeout",
+    // tokio: one deadline for the sign-in
+    "now",
+    "timeout_at",
     // pl-device's own items
     "invalid",
     "dial",
