@@ -1040,3 +1040,91 @@ async fn a_file_of_many_ssh_messages_is_copied_and_verified() {
     assert_eq!(std::fs::read(copy).unwrap(), bytes);
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
+
+/// A tablet that refuses a command makes `estimate` fail with a refusal naming the template, not
+/// with invalid data the user cannot act on.
+#[tokio::test]
+async fn estimate_reports_a_refused_command_by_template() {
+    let rig = rig().await;
+    rig.fixture.refuse_commands();
+    let err = estimate(&rig.session, &BackupSet::bundled())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            DeviceError::Refused {
+                template: "backup-size"
+            }
+        ),
+        "got {err}"
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A refusal before anything is created (the model read, or the size report once the model is
+/// known) stops the backup with that refusal and leaves the destination empty.
+#[tokio::test]
+async fn a_refusal_before_the_backup_starts_creates_nothing() {
+    for model_known in [false, true] {
+        let rig = rig().await;
+        if model_known {
+            rig.session.info().await.unwrap();
+        }
+        rig.fixture.refuse_commands();
+        let err = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        let expected = if model_known { "backup-size" } else { "model" };
+        assert!(
+            matches!(err, DeviceError::Refused { template } if template == expected),
+            "model known {model_known}: got {err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(rig.dest.path()).unwrap().count(),
+            0,
+            "nothing is created"
+        );
+        assert_eq!(rig.fixture.write_attempts(), 0);
+    }
+}
+
+/// A refusal once the backup folder exists stops the backup with the refusal; the folder keeps
+/// `INCOMPLETE`, has no receipt and lists as unverified.
+#[tokio::test]
+async fn a_refusal_while_hashing_stops_the_backup_and_names_the_template() {
+    let rig = rig().await;
+    let fired = AtomicBool::new(false);
+    let on_progress = |p: BackupProgress| {
+        if p.phase == BackupPhase::Hashing && !fired.swap(true, Ordering::SeqCst) {
+            rig.fixture.refuse_commands();
+        }
+    };
+    let err = backup(
+        &rig.session,
+        &rig.plan(),
+        &on_progress,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(fired.load(Ordering::SeqCst), "the trigger never fired");
+    assert!(
+        matches!(
+            err,
+            DeviceError::Refused {
+                template: "backup-manifest"
+            }
+        ),
+        "got {err}"
+    );
+    let dir = only_backup(rig.dest.path());
+    assert!(dir.join("INCOMPLETE").exists());
+    assert!(!dir.join("receipt.toml").exists());
+    let listed = list_backups(rig.dest.path());
+    assert_eq!((listed.len(), listed[0].verified), (1, false));
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
