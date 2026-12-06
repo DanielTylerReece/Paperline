@@ -86,11 +86,12 @@ impl SshSession {
         let mut out = Vec::new();
         while let Some(chunk) = exec.chunk().await {
             if out.len() + chunk.len() > cap {
+                exec.close().await;
                 return Err(DeviceError::invalid("command output larger than its limit"));
             }
             out.extend_from_slice(&chunk);
         }
-        finish(template, exec.exit())?;
+        finish(template, &exec)?;
         Ok(out)
     }
 
@@ -108,11 +109,12 @@ impl SshSession {
         while let Some(chunk) = exec.chunk().await {
             written += chunk.len() as u64;
             if written > cap {
+                exec.close().await;
                 return Err(DeviceError::invalid("command output larger than its limit"));
             }
             file.write_all(&chunk).await?;
         }
-        finish(template, exec.exit())?;
+        finish(template, &exec)?;
         Ok(written)
     }
 
@@ -123,9 +125,14 @@ impl SshSession {
     }
 }
 
-/// Logs the step (template name and exit code only, spec §13.3) and maps the exit status.
-fn finish(template: Template, exit: Option<u32>) -> Result<(), DeviceError> {
-    match exit {
+/// Logs the step (template name and exit code only, spec §13.3) and maps how the command
+/// ended: refused by the tablet, an exit status, or no status (connection lost).
+fn finish(template: Template, exec: &wire::Exec) -> Result<(), DeviceError> {
+    if exec.refused() {
+        tracing::warn!(template = template.name(), "ssh step refused");
+        return Err(DeviceError::invalid("the tablet refused the command"));
+    }
+    match exec.exit() {
         Some(0) => {
             tracing::info!(template = template.name(), exit = 0u32, "ssh step");
             Ok(())
@@ -217,17 +224,21 @@ mod tests {
 
     #[tokio::test]
     async fn output_beyond_the_cap_is_refused() {
-        let (_tree, _fixture, session) = connected().await;
+        let (_tree, fixture, session) = connected().await;
         let err = session.run(Template::ReadModel, 4).await.err().unwrap();
         match err {
             DeviceError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
             other => panic!("expected InvalidData, got {other}"),
         }
+        // The over-long command's channel was closed; the session itself still works.
+        let again = session.run(Template::ReadModel, 1024).await.unwrap();
+        assert_eq!(again, b"reMarkable 2.0\n");
+        assert_eq!(fixture.write_attempts(), 0);
     }
 
     #[tokio::test]
     async fn run_to_file_streams_stdout() {
-        let (_tree, _fixture, session) = connected().await;
+        let (_tree, fixture, session) = connected().await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out");
         let mut file = tokio::fs::File::create(&path).await.unwrap();
@@ -238,6 +249,7 @@ mod tests {
         file.sync_all().await.unwrap();
         assert_eq!(written, 15);
         assert_eq!(std::fs::read(&path).unwrap(), b"reMarkable 2.0\n");
+        assert_eq!(fixture.write_attempts(), 0);
     }
 
     #[tokio::test]
@@ -246,6 +258,28 @@ mod tests {
         fixture.drop_connections();
         let err = session.run(Template::ReadModel, 1024).await.err().unwrap();
         assert!(matches!(err, DeviceError::Interrupted), "got {err}");
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// A tablet that answers the exec request with a failure leaves the channel open and sends
+    /// nothing else; `run` must report that at once instead of waiting for output.
+    #[tokio::test]
+    async fn a_refused_command_fails_at_once() {
+        let (_tree, fixture, session) = connected().await;
+        fixture.refuse_commands();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.run(Template::ReadModel, 1024),
+        )
+        .await
+        .expect("a refused command must not wait for output");
+        match result {
+            Err(DeviceError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            Err(other) => panic!("expected InvalidData, got {other}"),
+            Ok(_) => panic!("a refused command produced output"),
+        }
+        assert_eq!(fixture.exec_log(), ["cat /sys/devices/soc0/machine"]);
+        assert_eq!(fixture.write_attempts(), 0);
     }
 
     #[tokio::test]

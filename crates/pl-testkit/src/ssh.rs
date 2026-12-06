@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,8 @@ struct State {
     auths: AtomicU32,
     execs: Mutex<Vec<String>>,
     pumps: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Set by `refuse_commands`: every exec request is answered with a channel failure.
+    refuse_exec: AtomicBool,
 }
 
 /// The fake tablet. Dropping it stops the server.
@@ -80,6 +82,7 @@ impl SshFixture {
             auths: AtomicU32::new(0),
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
+            refuse_exec: AtomicBool::new(false),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -101,6 +104,7 @@ impl SshFixture {
                     state: Arc::clone(&shared),
                     channels: HashMap::new(),
                     sftp: HashSet::new(),
+                    execs: HashSet::new(),
                 };
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
@@ -143,6 +147,13 @@ impl SshFixture {
         self.state.execs.lock().unwrap().clone()
     }
 
+    /// From now on, answers every exec request with a channel failure and runs nothing, as an
+    /// SSH server that does not allow commands would. Not counted as a write attempt: it tests
+    /// the client's handling of a refused command.
+    pub fn refuse_commands(&self) {
+        self.state.refuse_exec.store(true, SeqCst);
+    }
+
     /// Cuts every open connection, as if the tablet had left the network.
     pub fn drop_connections(&self) {
         for pump in self.state.pumps.lock().unwrap().drain(..) {
@@ -164,6 +175,9 @@ struct Conn {
     /// Channels running the SFTP subsystem. russh hands every channel data packet to `data`, the
     /// SFTP requests included; those are checked request by request by `Sftp` instead.
     sftp: HashSet<ChannelId>,
+    /// Channels that have run their one exec. Everything the client sends on them afterwards is
+    /// counted (`data`, `extended_data`, `signal`, `agent_request`, and the refused requests).
+    execs: HashSet<ChannelId>,
 }
 
 impl Conn {
@@ -207,12 +221,28 @@ impl server::Handler for Conn {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).into_owned();
+        // A second exec on one channel, or an exec on the SFTP channel: no read-only client
+        // sends either.
+        if self.sftp.contains(&id) || !self.execs.insert(id) {
+            self.state.execs.lock().unwrap().push(command);
+            return self.refuse(id, session);
+        }
+        // An exec channel needs no reader on this side. Dropping its object also means a later
+        // subsystem request on it finds no channel and is refused (and counted).
+        self.channels.remove(&id);
+        if self.state.refuse_exec.load(SeqCst) {
+            self.state.execs.lock().unwrap().push(command);
+            session.channel_failure(id)?;
+            return Ok(());
+        }
         let (output, code) = run_command(&self.state, &command);
         session.channel_success(id)?;
         session.data(id, output)?;
         session.exit_status_request(id, code)?;
         session.eof(id)?;
-        session.close(id)?;
+        // The channel stays open: russh drops whatever arrives on a closed channel before any
+        // handler sees it, so closing here would hide stdin, signals and requests sent after the
+        // exec. Open, they reach the handlers below and are counted. The client closes it.
         Ok(())
     }
 
@@ -770,6 +800,7 @@ mod tests {
             auths: AtomicU32::new(0),
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
+            refuse_exec: AtomicBool::new(false),
         };
         assert_eq!(
             run_command(&state, "cat /sys/devices/soc0/machine"),
@@ -800,6 +831,7 @@ mod tests {
             auths: AtomicU32::new(0),
             execs: Mutex::new(Vec::new()),
             pumps: Mutex::new(Vec::new()),
+            refuse_exec: AtomicBool::new(false),
         };
         let command =
             format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");
@@ -837,6 +869,111 @@ mod tests {
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
+    }
+
+    /// A fixture over a one-document tree and a client authenticated to it.
+    async fn client() -> (tempfile::TempDir, SshFixture, russh::client::Handle<AnyKey>) {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let fixture = SshFixture::start(dir.path(), "pw").await;
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect(config, fixture.addr(), AnyKey)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .authenticate_password("root", "pw")
+                .await
+                .unwrap()
+                .success()
+        );
+        (dir, fixture, handle)
+    }
+
+    /// Reads a command's channel until both its exit status and the end of its output have
+    /// arrived (or the channel closed), and returns the exit status.
+    async fn drain(channel: &mut Channel<russh::client::Msg>) -> Option<u32> {
+        let (mut exit, mut eof) = (None, false);
+        while exit.is_none() || !eof {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                Some(russh::ChannelMsg::Eof) => eof = true,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        exit
+    }
+
+    /// Runs a read on a fresh channel and waits for its end. The server handles one connection's
+    /// messages in order, so once this returns, every message sent before it has been handled.
+    async fn probe(handle: &russh::client::Handle<AnyKey>) {
+        let mut probe = handle.channel_open_session().await.unwrap();
+        probe.exec(true, "cat /etc/hosts").await.unwrap();
+        assert_eq!(drain(&mut probe).await, Some(0));
+        let _ = probe.close().await;
+    }
+
+    #[tokio::test]
+    async fn stdin_after_an_exec_on_the_same_channel_is_counted() {
+        let (_dir, fixture, handle) = client().await;
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "cat /etc/hosts").await.unwrap();
+        assert_eq!(drain(&mut channel).await, Some(0));
+        // Not unwrapped: a server that already closed the channel makes this send fail, and the
+        // count below is what this test is about.
+        let _ = channel.data_bytes(&b"synthetic"[..]).await;
+        probe(&handle).await;
+        assert_eq!(fixture.write_attempts(), 1, "stdin sent after the exec");
+    }
+
+    #[tokio::test]
+    async fn every_request_sent_after_an_exec_is_counted() {
+        let (_dir, fixture, handle) = client().await;
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "cat /etc/hosts").await.unwrap();
+        assert_eq!(drain(&mut channel).await, Some(0));
+        let _ = channel.data_bytes(&b"synthetic"[..]).await;
+        let _ = channel.extended_data_bytes(1, &b"synthetic"[..]).await;
+        let _ = channel.signal(russh::Sig::TERM).await;
+        let _ = channel.set_env(true, "SYNTHETIC", "1").await;
+        let _ = channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]).await;
+        let _ = channel.request_shell(true).await;
+        let _ = channel
+            .request_x11(true, false, "MIT-MAGIC-COOKIE-1", "00", 0)
+            .await;
+        let _ = channel.agent_forward(true).await;
+        let _ = channel.request_subsystem(true, "sftp").await;
+        let _ = channel.exec(true, "cat /etc/hosts").await;
+        probe(&handle).await;
+        assert_eq!(
+            fixture.write_attempts(),
+            10,
+            "stdin, extended data, signal, env, pty, shell, X11, agent, subsystem, a second exec"
+        );
+        assert_eq!(
+            fixture.exec_log().len(),
+            3,
+            "the exec, the refused second exec, the probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_pty_env_extended_data_and_other_subsystems_are_counted() {
+        let (_dir, fixture, handle) = client().await;
+        let channel = handle.channel_open_session().await.unwrap();
+        let _ = channel.request_shell(true).await;
+        let _ = channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]).await;
+        let _ = channel.set_env(true, "SYNTHETIC", "1").await;
+        let _ = channel.extended_data_bytes(1, &b"synthetic"[..]).await;
+        let other = handle.channel_open_session().await.unwrap();
+        let _ = other.request_subsystem(true, "synthetic-subsystem").await;
+        probe(&handle).await;
+        assert_eq!(
+            fixture.write_attempts(),
+            5,
+            "shell, pty, env, extended data, a subsystem other than sftp"
+        );
     }
 
     #[tokio::test]
@@ -883,9 +1020,7 @@ mod tests {
         channel.signal(russh::Sig::TERM).await.unwrap();
         // The server handles one connection's messages in order: once this read has finished,
         // the three channel requests before it have been handled.
-        let mut probe = handle.channel_open_session().await.unwrap();
-        probe.exec(true, "cat /etc/hosts").await.unwrap();
-        while probe.wait().await.is_some() {}
+        probe(&handle).await;
         assert_eq!(
             fixture.write_attempts(),
             7,
@@ -942,9 +1077,7 @@ mod tests {
         let stdin = handle.channel_open_session().await.unwrap();
         stdin.data(&b"synthetic"[..]).await.unwrap();
         // Messages on one connection are handled in order (see the test above).
-        let mut probe = handle.channel_open_session().await.unwrap();
-        probe.exec(true, "cat /etc/hosts").await.unwrap();
-        while probe.wait().await.is_some() {}
+        probe(&handle).await;
         assert_eq!(
             fixture.write_attempts(),
             4,

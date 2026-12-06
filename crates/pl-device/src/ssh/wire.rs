@@ -147,24 +147,53 @@ pub(crate) async fn connect(
 pub(crate) struct Exec {
     channel: Channel<client::Msg>,
     exit: Option<u32>,
+    /// The end of the command's output has arrived.
+    eof: bool,
+    /// The tablet answered the exec request with a failure: the command never ran.
+    refused: bool,
+    /// `chunk` has returned `None` and closed the channel.
+    done: bool,
 }
 
 impl Exec {
-    /// The next chunk of stdout; `None` when the channel has closed. stderr is discarded.
+    /// The next chunk of stdout; `None` once the command is over. stderr is discarded.
+    ///
+    /// The command is over when both its exit status and the end of its output have arrived
+    /// (in either order: servers differ), when the tablet refused it, or when the channel
+    /// closed. Then this side closes the channel, which a server may already have done.
     pub(crate) async fn chunk(&mut self) -> Option<Vec<u8>> {
-        loop {
-            match self.channel.wait().await? {
-                ChannelMsg::Data { data } => return Some(data.to_vec()),
-                ChannelMsg::ExitStatus { exit_status } => self.exit = Some(exit_status),
-                _ => {}
+        while !self.done && !self.refused && !(self.eof && self.exit.is_some()) {
+            match self.channel.wait().await {
+                Some(ChannelMsg::Data { data }) => return Some(data.to_vec()),
+                Some(ChannelMsg::ExitStatus { exit_status }) => self.exit = Some(exit_status),
+                Some(ChannelMsg::Eof) => self.eof = true,
+                Some(ChannelMsg::Failure) => self.refused = true,
+                Some(_) => {}
+                None => break,
             }
+        }
+        self.close().await;
+        None
+    }
+
+    /// Closes this side of the channel, once; used when the command is over and when the caller
+    /// stops reading early (output over its limit), so the tablet stops sending.
+    pub(crate) async fn close(&mut self) {
+        if !self.done {
+            self.done = true;
+            let _ = self.channel.close().await;
         }
     }
 
     /// The exit status, once `chunk` has returned `None`. `None` means the connection was lost
-    /// before the command reported one.
+    /// before the command reported one, or the tablet refused the command.
     pub(crate) fn exit(&self) -> Option<u32> {
         self.exit
+    }
+
+    /// Whether the tablet refused to run the command, once `chunk` has returned `None`.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused
     }
 }
 
@@ -183,6 +212,9 @@ impl Conn {
         Ok(Exec {
             channel,
             exit: None,
+            eof: false,
+            refused: false,
+            done: false,
         })
     }
 
@@ -235,7 +267,9 @@ pub(crate) struct RemoteFile {
     inner: russh_sftp::client::fs::File,
 }
 
-/// `Ok(None)` for "not there" and "not readable"; a lost connection is `Interrupted`.
+/// `Ok(None)` for "not there" and "not readable". Any other answer from the tablet (a generic
+/// failure, an unsupported request) is an error of its own, never `Interrupted`: the connection
+/// is fine. Only a transport failure (closed channel, timeout) is `Interrupted`.
 fn absent<T>(error: russh_sftp::client::error::Error) -> Result<Option<T>, DeviceError> {
     match error {
         russh_sftp::client::error::Error::Status(status)
@@ -246,6 +280,18 @@ fn absent<T>(error: russh_sftp::client::error::Error) -> Result<Option<T>, Devic
         {
             Ok(None)
         }
+        // The SFTP draft's pseudo-errors for a missing or lost connection.
+        russh_sftp::client::error::Error::Status(status)
+            if matches!(
+                status.status_code,
+                StatusCode::NoConnection | StatusCode::ConnectionLost
+            ) =>
+        {
+            Err(DeviceError::Interrupted)
+        }
+        russh_sftp::client::error::Error::Status(_) => Err(DeviceError::invalid(
+            "the tablet could not serve a file request",
+        )),
         _ => Err(DeviceError::Interrupted),
     }
 }
@@ -334,5 +380,48 @@ mod tests {
             presented(&PublicKeyOrCertificate::Certificate(certificate)),
             None
         );
+    }
+
+    /// SFTP answers: "not there" and "not readable" are `None`; any other answer from the tablet
+    /// is an error of its own; only a transport failure is `Interrupted`.
+    #[test]
+    fn sftp_errors_map_to_absent_refused_or_interrupted() {
+        use russh_sftp::client::error::Error;
+        use russh_sftp::protocol::Status;
+
+        let status = |status_code| {
+            Error::Status(Status {
+                id: 1,
+                status_code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        for code in [StatusCode::NoSuchFile, StatusCode::PermissionDenied] {
+            assert!(matches!(absent::<()>(status(code)), Ok(None)));
+        }
+        for code in [
+            StatusCode::Failure,
+            StatusCode::BadMessage,
+            StatusCode::OpUnsupported,
+            StatusCode::Eof,
+        ] {
+            match absent::<()>(status(code)) {
+                Err(DeviceError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData)
+                }
+                Err(other) => panic!("expected InvalidData, got {other}"),
+                Ok(_) => panic!("expected an error"),
+            }
+        }
+        for error in [
+            status(StatusCode::NoConnection),
+            status(StatusCode::ConnectionLost),
+            Error::Timeout,
+            Error::IO("synthetic".to_owned()),
+            Error::UnexpectedBehavior("synthetic".to_owned()),
+        ] {
+            assert!(matches!(absent::<()>(error), Err(DeviceError::Interrupted)));
+        }
     }
 }

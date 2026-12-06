@@ -1,81 +1,351 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Device rules of `cargo xtask readonly-gate`: in M1 nothing can write to the tablet.
-//! R1 reads tokens, so comments and string literals never trip it (the bridge's log filter names
-//! the SSH crates' targets as strings, CA12). The other rules are textual on purpose: they are
-//! meant to be obvious, and a false positive is fixed by rewording a comment.
+//!
+//! - R1 reads tokens, so comments and string literals never trip it (the bridge's log filter
+//!   names the SSH crates' targets as strings, CA12).
+//! - R2 is an allow-list: outside its tests, `ssh/wire.rs` may call only the functions and
+//!   methods named in `WIRE_CALLS` (read by tokens), plus a textual deny list kept as a second
+//!   net, a rule that `OpenFlags` only ever appears as `OpenFlags::READ`, and a rule that only
+//!   the SFTP channel becomes a byte stream.
+//! - R5 reads every command line as the shell would: a forbidden program is found as the first
+//!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
+//!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
+//!   device paths and the boot environment are found anywhere.
+//! - The rest is textual on purpose: obvious, and a false positive is fixed by rewording a
+//!   comment.
 
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const WIRE: &str = "crates/pl-device/src/ssh/wire.rs";
 const TEMPLATES: &str = "crates/pl-device/src/ssh/templates.rs";
 const BUILD: &str = "crates/pl-device/build.rs";
+const DEVICE_CRATE: &str = "crates/pl-device";
 const DEVICE_SRC: &str = "crates/pl-device/src";
 /// Test-only crates: they hold the fixture server, which needs the SSH crates.
 const TEST_CRATES: [&str; 2] = ["pl-testkit", "pl-bench"];
 
-/// R2: SFTP and channel calls that could change the tablet.
-const WIRE_FORBIDDEN: [&str; 24] = [
+/// R2 (allow-list): every function, method, constructor and tuple pattern `ssh/wire.rs` may name
+/// before a `(` outside its `#[cfg(test)]` items. Each is a read, a connection step or plain
+/// Rust. Anything else (every write-capable method of russh and russh-sftp included) is a
+/// finding; adding a name here is a reviewed change to the gate.
+const WIRE_CALLS: [&str; 43] = [
+    // Rust and std: constructors, patterns, Option/Result/Mutex/str helpers.
+    "Some",
+    "Ok",
+    "Err",
+    "new",
+    "default",
+    "from_secs",
+    "map",
+    "map_err",
+    "ok",
+    "ok_or",
+    "and_then",
+    "unwrap_or",
+    "is_some",
+    "clone",
+    "lock",
+    "to_vec",
+    "to_string",
+    "to_owned",
+    "into_owned",
+    "from_utf8_lossy",
+    // tokio
+    "timeout",
+    // pl-device's own items
+    "invalid",
+    "dial",
+    "absent",
+    "presented",
+    "Expect",
+    // Patterns over the SSH crates' enums.
+    "Status",
+    "Certificate",
+    // russh: connect, check the key, authenticate, run one command, read its output, close.
+    "connect",
+    "fingerprint",
+    "authenticate_password",
+    "success",
+    "channel_open_session",
+    "exec",
+    "request_subsystem",
+    "wait",
+    "close",
+    "disconnect",
+    // russh-sftp: the SFTP channel's stream, the session, and reads.
+    "into_stream",
+    "symlink_metadata",
+    "open_with_flags",
+    "read_link",
+    "read",
+];
+
+/// R2 (allow-list): the only macro `ssh/wire.rs` may invoke outside its tests.
+const WIRE_MACROS: [&str; 1] = ["matches"];
+
+/// R2 (second net): write-capable names of the pinned russh 0.65.4 and russh-sftp 4.0.0, found
+/// as text anywhere in `ssh/wire.rs` (tests and comments included).
+const WIRE_FORBIDDEN: [&str; 53] = [
     "OpenFlags::WRITE",
     "OpenFlags::CREATE",
     "OpenFlags::APPEND",
     "OpenFlags::TRUNCATE",
     "OpenFlags::EXCLUDE",
+    "OpenFlags::all",
+    "from_bits",
     ".create(",
     ".create_dir(",
     ".remove_file(",
     ".remove_dir(",
+    ".remove(",
     ".rename(",
+    "posix_rename(",
+    "hardlink(",
     ".symlink(",
     ".set_metadata(",
+    "setstat(",
+    "mkdir(",
+    "rmdir(",
+    "fsync(",
+    ".extended(",
+    ".set_len(",
+    ".sync_all(",
+    ".flush(",
+    ".shutdown(",
     ".write(",
     ".write_all(",
+    "write_all_buf(",
+    "write_buf(",
+    "write_vectored(",
+    "write_nowait",
+    "RawSftpSession",
+    "AsyncWrite",
+    "io::copy",
+    "copy_bidirectional",
     ".data(",
+    "data_bytes(",
+    "extended_data(",
+    "extended_data_bytes(",
+    ".exit_status(",
     ".request_shell(",
     ".request_pty(",
     ".set_env(",
     ".signal(",
+    ".window_change(",
+    ".split(",
     "tcpip",
     "streamlocal",
     "x11",
     "agent",
     "make_writer",
+    "send_global_request",
 ];
 
-/// R5: shell tokens that can write, delete, change state, create a temp file or fetch. (the
-/// tablet's root filesystem has little free space: a template may not even create a temp file.)
-const SHELL_FORBIDDEN: [&str; 32] = [
-    ">",
-    "<",
-    "`",
-    "$(",
-    " rm ",
-    "rm -",
-    " mv ",
-    " cp ",
-    " dd ",
+/// R2 (second net): never in `ssh/wire.rs`.
+const WIRE_UNSAFE: [&str; 2] = ["unsafe", "transmute"];
+
+/// R5: programs and shell builtins a tablet command line may never run as a command (first word
+/// of a command, path stripped). They write, delete, move, change permissions or system state,
+/// fetch or send, touch disks, flash or the boot environment, install packages, or run another
+/// program (shells, wrappers, `eval`, `exec`, `xargs`).
+const SHELL_COMMANDS: &[&str] = &[
+    // files
+    "rm",
+    "rmdir",
+    "unlink",
+    "mv",
+    "cp",
+    "dd",
+    "ln",
+    "link",
+    "install",
     "tee",
-    "sed",
-    "chmod",
-    "chown",
-    "mkdir",
+    "truncate",
+    "shred",
     "touch",
-    " ln ",
-    "systemctl",
-    "mount",
-    "reboot",
+    "mkdir",
+    "mknod",
+    "mkfifo",
+    "mktemp",
+    "split",
+    "csplit",
+    "sed",
+    "awk",
+    "gawk",
+    "patch",
+    "tar",
+    "cpio",
+    "gzip",
+    "gunzip",
+    "bzip2",
+    "bunzip2",
+    "xz",
+    "unxz",
+    "zip",
+    "unzip",
+    "rsync",
+    // network
+    "scp",
+    "sftp",
+    "ssh",
     "wget",
     "curl",
-    "scp",
-    "tar ",
+    "nc",
+    "netcat",
+    "socat",
+    "ftpget",
+    "ftpput",
+    "tftp",
+    // permissions
+    "chmod",
+    "chown",
+    "chgrp",
+    "chattr",
+    "setfacl",
+    "setfattr",
+    "chcon",
+    "restorecon",
+    // system state
+    "systemctl",
+    "service",
+    "mount",
+    "umount",
+    "swapon",
+    "swapoff",
+    "reboot",
+    "poweroff",
+    "halt",
+    "shutdown",
+    "init",
+    "telinit",
     "kill",
+    "killall",
+    "pkill",
+    "renice",
+    "sysctl",
+    "modprobe",
+    "insmod",
+    "rmmod",
+    "hwclock",
+    "date",
+    "timedatectl",
+    "hostname",
+    "hostnamectl",
+    "ip",
+    "ifconfig",
+    "route",
+    "iptables",
+    "ip6tables",
+    "nft",
+    "udhcpc",
+    "wpa_cli",
+    "rfkill",
+    "crontab",
+    "at",
+    "journalctl",
+    "loginctl",
     "passwd",
-    "eval",
-    "sh -c",
-    "truncate",
-    "install ",
+    "chpasswd",
+    "useradd",
+    "usermod",
+    "userdel",
+    "adduser",
+    "deluser",
+    "groupadd",
+    "groupdel",
+    "xochitl",
+    // disks, flash, boot environment
+    "fdisk",
+    "sfdisk",
+    "parted",
+    "losetup",
+    "blkdiscard",
+    "wipefs",
+    "flash_erase",
+    "flash_eraseall",
+    "flash_lock",
+    "flash_unlock",
+    "flashcp",
+    "nandwrite",
+    "nanddump",
+    "nandtest",
+    "mtd_debug",
+    "ubiformat",
+    "ubimkvol",
+    "ubirmvol",
+    "ubiattach",
+    "ubidetach",
+    "ubiupdatevol",
+    "fw_setenv",
+    "fw_printenv",
+    "mkswap",
+    "tune2fs",
+    "resize2fs",
+    "e2label",
+    // packages and updates
     "opkg",
-    "mktemp",
+    "toltecctl",
+    "update_engine_client",
+    "swupdate",
+    "rauc",
+    // other programs: shells, wrappers, interpreters
+    "sh",
+    "bash",
+    "ash",
+    "dash",
+    "zsh",
+    "busybox",
+    "env",
+    "exec",
+    "eval",
+    "source",
+    ".",
+    "command",
+    "builtin",
+    "nohup",
+    "nice",
+    "ionice",
+    "timeout",
     "xargs",
+    "sudo",
+    "su",
+    "doas",
+    "chroot",
+    "setsid",
+    "stdbuf",
+    "watch",
+    "flock",
+    "start-stop-daemon",
+    "perl",
+    "python",
+    "python3",
+    "lua",
+];
+
+/// R5: program-name prefixes that are never allowed (filesystem makers and checkers).
+const SHELL_COMMAND_PREFIXES: [&str; 5] = ["mkfs", "mke2fs", "mkdosfs", "fsck", "e2fsck"];
+
+/// R5: fragments never allowed anywhere in a command line: redirections (`>` also covers `>>`
+/// and `2>`), command substitution, find's deleting and file-writing actions, device paths, and
+/// the boot environment (no command touches the boot partitions).
+const SHELL_FRAGMENTS: [&str; 9] = [
+    ">", "<", "`", "$(", "-delete", "-fprint", "-fls", "/dev/", "uboot",
+];
+
+/// R5: shell words after which the next word is a command again.
+const SHELL_KEYWORDS: [&str; 11] = [
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "time",
+];
+
+/// R5: find actions whose next word is a program find runs.
+const FIND_EXEC: [&str; 4] = ["-exec", "-execdir", "-ok", "-okdir"];
+
+/// Rust keywords that can stand before a `(` without being a call.
+const RUST_KEYWORDS: [&str; 16] = [
+    "as", "async", "await", "break", "else", "fn", "for", "if", "in", "let", "match", "move",
+    "mut", "pub", "return", "while",
 ];
 
 const BEGIN: &str = "// BEGIN COMMAND LINES";
@@ -131,36 +401,15 @@ fn findings(repo_root: &Path) -> Vec<String> {
             ));
         }
         if rel == WIRE {
-            // R2
-            for token in WIRE_FORBIDDEN {
-                if text.contains(token) {
-                    findings.push(format!("{rel}: contains {token} (R2)"));
-                }
-            }
-            // R3, wire half
-            if !text.contains("command: &'static str") {
-                findings.push(format!(
-                    "{rel}: exec must take `command: &'static str` (R3)"
-                ));
-            }
-            if text.matches(".exec(").count() != 1 {
-                findings.push(format!("{rel}: exactly one .exec( call is allowed (R3)"));
-            }
-            let subsystems: Vec<&str> = text
-                .lines()
-                .filter(|line| line.contains("request_subsystem("))
-                .collect();
-            if subsystems.len() != 1 || !subsystems.iter().all(|line| line.contains("\"sftp\"")) {
-                findings.push(format!(
-                    "{rel}: exactly one request_subsystem( call, for \"sftp\", is allowed (R3)"
-                ));
-            }
+            findings.extend(wire_findings(&rel, &text));
         } else {
             for line in text.lines().filter(|line| line.contains(".exec(")) {
                 device_exec_lines.push((rel.clone(), line.trim().to_owned()));
             }
         }
     }
+
+    let device_crate = repo_root.join(DEVICE_CRATE).is_dir();
 
     // R3, caller half. Skipped when the crate does not exist yet.
     if repo_root.join(WIRE).exists() {
@@ -181,38 +430,445 @@ fn findings(repo_root: &Path) -> Vec<String> {
 
     // R5
     for (rel, required) in [(TEMPLATES, true), (BUILD, false)] {
-        let Ok(text) = std::fs::read_to_string(repo_root.join(rel)) else {
-            continue;
+        let text = match std::fs::read_to_string(repo_root.join(rel)) {
+            Ok(text) => text,
+            // A missing template file must fail, never pass unscanned.
+            Err(_) if required && device_crate => {
+                findings.push(format!(
+                    "{rel}: the template file is missing or unreadable (R5)"
+                ));
+                continue;
+            }
+            Err(_) => continue,
         };
         let regions = command_regions(&text);
-        if regions.is_empty() && required && repo_root.join(WIRE).exists() {
+        if regions.is_empty() && required && device_crate {
             findings.push(format!("{rel}: no `{BEGIN}` … `{END}` region (R5)"));
         }
-        for line in regions {
-            for token in SHELL_FORBIDDEN {
-                if line.contains(token) {
-                    findings.push(format!(
-                        "{rel}: command line contains {token:?} (R5): {}",
-                        line.trim()
-                    ));
-                }
-            }
+        let region = regions.join("\n");
+        for problem in shell_problems(&region) {
+            findings.push(format!("{rel}: command line {problem} (R5)"));
         }
     }
     findings
 }
 
-/// R1: whether `text` names an SSH crate as an identifier. Comments, doc comments and string
-/// literals are not identifiers, so they do not count. A file that does not tokenise counts as
-/// naming one (fail closed; A1's token rules report it as an error too).
+/// R2 and the wire half of R3, for the text of `ssh/wire.rs`.
+fn wire_findings(rel: &str, text: &str) -> Vec<String> {
+    let mut findings = Vec::new();
+    // R2, allow-list
+    match text.parse::<TokenStream>() {
+        Ok(tokens) => {
+            let mut used = WireUse::default();
+            wire_use(tokens, false, &mut used);
+            for name in &used.calls {
+                if !WIRE_CALLS.contains(&name.as_str()) {
+                    findings.push(format!(
+                        "{rel}: calls {name}, which is not on the allow-list (R2)"
+                    ));
+                }
+            }
+            for name in &used.macros {
+                if !WIRE_MACROS.contains(&name.as_str()) {
+                    findings.push(format!(
+                        "{rel}: invokes {name}!, which is not on the allow-list (R2)"
+                    ));
+                }
+            }
+            if used.open_flags_other_than_read {
+                findings.push(format!(
+                    "{rel}: OpenFlags may only appear as a lone OpenFlags::READ argument (R2)"
+                ));
+            }
+            // R3, wire half: the command parameter is a compile-time string, and nothing else
+            // in the file is called `command` with another type.
+            if used.static_commands == 0 {
+                findings.push(format!(
+                    "{rel}: exec must take `command: &'static str` (R3)"
+                ));
+            }
+            if used.other_commands > 0 {
+                findings.push(format!(
+                    "{rel}: every `command:` must be a `&'static str` (R3)"
+                ));
+            }
+        }
+        Err(_) => findings.push(format!("{rel}: does not tokenise (R2, R3)")),
+    }
+    // R2, second net
+    for token in WIRE_FORBIDDEN {
+        if text.contains(token) {
+            findings.push(format!("{rel}: contains {token} (R2)"));
+        }
+    }
+    for word in WIRE_UNSAFE {
+        if contains_word(text, word) {
+            findings.push(format!("{rel}: contains {word} (R2)"));
+        }
+    }
+    // R2: only the SFTP channel becomes a byte stream, straight into the SFTP session.
+    let streams: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("into_stream("))
+        .collect();
+    if streams.len() > 1
+        || !streams
+            .iter()
+            .all(|line| line.contains("SftpSession::new("))
+    {
+        findings.push(format!(
+            "{rel}: into_stream( is allowed once, as the argument of SftpSession::new( (R2)"
+        ));
+    }
+    // R3, wire half (the `command:` checks are with the tokens above)
+    if text.matches(".exec(").count() != 1 || !text.contains(".exec(true, command)") {
+        findings.push(format!(
+            "{rel}: exactly one exec call is allowed, `.exec(true, command)` (R3)"
+        ));
+    }
+    let subsystems: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("request_subsystem("))
+        .collect();
+    if subsystems.len() != 1 || !subsystems.iter().all(|line| line.contains("\"sftp\"")) {
+        findings.push(format!(
+            "{rel}: exactly one request_subsystem( call, for \"sftp\", is allowed (R3)"
+        ));
+    }
+    findings
+}
+
+/// What `ssh/wire.rs` names, outside its `#[cfg(test)]` items and attributes.
+#[derive(Default)]
+struct WireUse {
+    /// Names directly before a `(` (or a turbofish and a `(`): calls, constructors, tuple
+    /// patterns. Function definitions and Rust keywords are left out.
+    calls: BTreeSet<String>,
+    /// Names directly before `!` and a group.
+    macros: BTreeSet<String>,
+    /// `OpenFlags` somewhere other than a `use` item or a lone `OpenFlags::READ` argument.
+    open_flags_other_than_read: bool,
+    /// `command: &'static str` (R3).
+    static_commands: usize,
+    /// `command:` followed by any other type (R3).
+    other_commands: usize,
+}
+
+/// Walks one token stream for `WireUse`. `in_use` is true inside a `use` item.
+fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    let mut in_use_item = in_use;
+    while let Some(tree) = trees.get(i) {
+        match tree {
+            TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                let inner =
+                    matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                let at = if inner { i + 2 } else { i + 1 };
+                if let Some(TokenTree::Group(group)) = trees.get(at)
+                    && group.delimiter() == Delimiter::Bracket
+                {
+                    let attribute: String = group.stream().to_string().split_whitespace().collect();
+                    i = if attribute == "cfg(test)" && !inner {
+                        skip_item(&trees, at + 1)
+                    } else {
+                        at + 1
+                    };
+                    continue;
+                }
+            }
+            TokenTree::Punct(punct) if punct.as_char() == ';' => in_use_item = in_use,
+            TokenTree::Ident(ident) => {
+                let name = ident_name(ident);
+                if name == "use" {
+                    in_use_item = true;
+                } else if name == "OpenFlags" && !in_use_item && !lone_read_argument(&trees, i) {
+                    used.open_flags_other_than_read = true;
+                } else if name == "command" && typed(&trees, i) {
+                    if static_str(&trees, i + 2) {
+                        used.static_commands += 1;
+                    } else {
+                        used.other_commands += 1;
+                    }
+                }
+                let after_fn = i > 0
+                    && matches!(trees.get(i - 1), Some(TokenTree::Ident(p)) if ident_name(p) == "fn");
+                let keyword = RUST_KEYWORDS.contains(&name.as_str());
+                match trees.get(i + 1) {
+                    Some(TokenTree::Group(group))
+                        if group.delimiter() == Delimiter::Parenthesis && !after_fn && !keyword =>
+                    {
+                        used.calls.insert(name);
+                    }
+                    Some(TokenTree::Punct(p))
+                        if p.as_char() == '!'
+                            && matches!(trees.get(i + 2), Some(TokenTree::Group(_))) =>
+                    {
+                        used.macros.insert(name);
+                    }
+                    Some(TokenTree::Punct(p))
+                        if p.as_char() == ':'
+                            && !after_fn
+                            && !keyword
+                            && turbofish_call(&trees, i + 1) =>
+                    {
+                        used.calls.insert(name);
+                    }
+                    _ => {}
+                }
+            }
+            TokenTree::Group(group) => wire_use(group.stream(), in_use_item, used),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// The index after the item that starts at `start` (attributes already skipped): through its
+/// first brace group, or its `;`.
+fn skip_item(trees: &[TokenTree], start: usize) -> usize {
+    let mut i = start;
+    while let Some(tree) = trees.get(i) {
+        i += 1;
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => break,
+            TokenTree::Punct(punct) if punct.as_char() == ';' => break,
+            _ => {}
+        }
+    }
+    i
+}
+
+/// Whether `trees[at..]` is `::<…>(` (a call with a turbofish).
+fn turbofish_call(trees: &[TokenTree], at: usize) -> bool {
+    let punct =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    if !(punct(at, ':') && punct(at + 1, ':') && punct(at + 2, '<')) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = at + 2;
+    while let Some(tree) = trees.get(i) {
+        if let TokenTree::Punct(p) = tree {
+            let arrow = p.as_char() == '>'
+                && matches!(trees.get(i.wrapping_sub(1)), Some(TokenTree::Punct(q)) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+            match p.as_char() {
+                '<' => depth += 1,
+                '>' if !arrow => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(trees.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the `OpenFlags` at `trees[at]` is `OpenFlags::READ` standing alone as an argument:
+/// followed by `,` or the end of its group, and not preceded by an operator.
+fn lone_read_argument(trees: &[TokenTree], at: usize) -> bool {
+    let punct =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let read = matches!(trees.get(at + 3), Some(TokenTree::Ident(i)) if ident_name(i) == "READ");
+    let ends = trees.get(at + 4).is_none() || punct(at + 4, ',');
+    let starts = at == 0 || punct(at - 1, ',');
+    punct(at + 1, ':') && punct(at + 2, ':') && read && ends && starts
+}
+
+/// Whether the identifier at `trees[at]` is followed by a single `:` (a type or field, not a
+/// `::` path) and is not itself the end of a path.
+fn typed(trees: &[TokenTree], at: usize) -> bool {
+    let single_colon = matches!(trees.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Alone);
+    let after_path =
+        at > 0 && matches!(trees.get(at - 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+    single_colon && !after_path
+}
+
+/// Whether `trees[at..]` is `&'static str`.
+fn static_str(trees: &[TokenTree], at: usize) -> bool {
+    let punct =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let ident = |i: usize, s: &str| matches!(trees.get(i), Some(TokenTree::Ident(id)) if id == s);
+    punct(at, '&') && punct(at + 1, '\'') && ident(at + 2, "static") && ident(at + 3, "str")
+}
+
+/// An identifier's text without a raw `r#` prefix.
+fn ident_name(ident: &proc_macro2::Ident) -> String {
+    let name = ident.to_string();
+    name.strip_prefix("r#").map(str::to_owned).unwrap_or(name)
+}
+
+/// Whether `word` occurs in `text` as a whole identifier.
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !ident(before) && !ident(after)
+    })
+}
+
+/// R1: whether `text` names an SSH crate as an identifier (a raw `r#` identifier included).
+/// Comments, doc comments and string literals are not identifiers, so they do not count. A
+/// file that does not tokenise counts as naming one (fail closed; A1's token rules report it as
+/// an error too).
 fn names_ssh_crate(text: &str) -> bool {
-    let Ok(tokens) = text.parse::<proc_macro2::TokenStream>() else {
+    let Ok(tokens) = text.parse::<TokenStream>() else {
         return true;
     };
     let mut flat = Vec::new();
     super::flatten(tokens, &mut flat);
-    flat.iter()
-        .any(|token| token == "russh" || token == "russh_sftp")
+    flat.iter().any(|token| {
+        let token = token.strip_prefix("r#").unwrap_or(token);
+        token == "russh" || token == "russh_sftp"
+    })
+}
+
+/// R5: what is wrong with the command-line region `region` (its lines joined), one phrase per
+/// problem. The region is read twice: as raw text (comments and Rust included), and as the
+/// unescaped contents of each string literal in it, where a literal's start is the start of a
+/// command.
+fn shell_problems(region: &str) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    let mut texts = vec![region.to_owned()];
+    texts.extend(string_literals(region));
+    for text in &texts {
+        for fragment in SHELL_FRAGMENTS {
+            if text.contains(fragment) {
+                problems.insert(format!("contains {fragment:?}"));
+            }
+        }
+        if lone_pipe(text) {
+            problems.insert("pipes into another program (a lone |)".to_owned());
+        }
+        for word in command_words(text) {
+            let forbidden = SHELL_COMMANDS.contains(&word.as_str())
+                || SHELL_COMMAND_PREFIXES
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix));
+            if forbidden {
+                problems.insert(format!("runs {word:?}"));
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Whether `text` has a `|` that is not part of `||`.
+fn lone_pipe(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(i, b)| {
+        *b == b'|' && bytes.get(i + 1) != Some(&b'|') && (i == 0 || bytes.get(i - 1) != Some(&b'|'))
+    })
+}
+
+/// The words of `text` that the shell would run as a program, path stripped (`/bin/rm` gives
+/// `rm`). Quotes and backslashes are removed first; a command starts at the beginning, after a
+/// newline, `;`, `&`, `|`, `(`, backtick or `{`, after a shell keyword (`do`, `then`, …), after
+/// variable assignments, and after find's `-exec`.
+fn command_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut at_command = true;
+    let mut word = String::new();
+    for c in text.chars() {
+        match c {
+            '"' | '\'' | '\\' => {}
+            ';' | '&' | '|' | '(' | '`' | '{' | '\n' => {
+                take_word(&mut word, &mut at_command, &mut words);
+                at_command = true;
+            }
+            ')' | '}' => take_word(&mut word, &mut at_command, &mut words),
+            c if c.is_whitespace() => take_word(&mut word, &mut at_command, &mut words),
+            c => word.push(c),
+        }
+    }
+    take_word(&mut word, &mut at_command, &mut words);
+    words
+}
+
+/// Ends the current word of `command_words`.
+fn take_word(word: &mut String, at_command: &mut bool, words: &mut Vec<String>) {
+    if word.is_empty() {
+        return;
+    }
+    let text = std::mem::take(word);
+    if *at_command {
+        if text == "for" || text == "case" {
+            // A loop variable or a case word follows, not a program.
+            *at_command = false;
+        } else if SHELL_KEYWORDS.contains(&text.as_str()) {
+            // The next word is a command again.
+        } else if text.contains('=') && !text.starts_with('=') {
+            // An assignment: the program, if any, comes next.
+        } else {
+            words.push(text.rsplit('/').next().unwrap_or_default().to_owned());
+            *at_command = false;
+        }
+    } else if FIND_EXEC.contains(&text.as_str()) {
+        *at_command = true;
+    }
+}
+
+/// The unescaped contents of the string literals in `text` (Rust syntax; `//` comments outside
+/// a literal are skipped).
+fn string_literals(text: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut current: Option<String> = None;
+    while let Some(c) = chars.next() {
+        match current.as_mut() {
+            None => match c {
+                '"' => current = Some(String::new()),
+                '/' if chars.peek() == Some(&'/') => {
+                    for rest in chars.by_ref() {
+                        if rest == '\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Some(literal) => match c {
+                '"' => literals.extend(current.take()),
+                '\\' => match chars.next() {
+                    Some('n') => literal.push('\n'),
+                    Some('r') => literal.push('\r'),
+                    Some('t') => literal.push('\t'),
+                    Some('0') => literal.push('\0'),
+                    Some('\n') => {
+                        // A line continuation: the newline and the next line's indent vanish.
+                        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                            chars.next();
+                        }
+                    }
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        literal.extend(u8::from_str_radix(&hex, 16).ok().map(char::from));
+                    }
+                    Some('u') => {
+                        let mut hex = String::new();
+                        for c in chars.by_ref() {
+                            match c {
+                                '{' => {}
+                                '}' => break,
+                                c => hex.push(c),
+                            }
+                        }
+                        literal.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                    }
+                    Some(other) => literal.push(other),
+                    None => {}
+                },
+                c => literal.push(c),
+            },
+        }
+    }
+    literals.extend(current);
+    literals
 }
 
 /// Lines between the command-line markers.
@@ -305,9 +961,30 @@ mod tests {
         findings.join("\n")
     }
 
+    /// The device findings for a repository whose `wire.rs` is `GOOD_WIRE` plus `extra`.
+    fn wire_with(extra: &str) -> String {
+        let text = format!("{GOOD_WIRE}{extra}\n");
+        rules(&findings(
+            repo(&[("crates/pl-device/src/ssh/wire.rs", &text)]).path(),
+        ))
+    }
+
+    /// The R5 problems of a template file holding `line` as a string constant.
+    fn template_problems(line: &str) -> Vec<String> {
+        let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+        shell_problems(&format!("const A: &str = \"{escaped}\";"))
+    }
+
     #[test]
     fn a_clean_tree_passes() {
         assert_eq!(findings(repo(&[]).path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_real_tree_passes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert!(root.join(WIRE).exists(), "run from the repository");
+        assert_eq!(findings(root), Vec::<String>::new());
     }
 
     #[test]
@@ -348,6 +1025,11 @@ mod tests {
             rules(&findings(dir.path())).contains("(R1)"),
             "a path through russh_sftp"
         );
+        let dir = repo(&[("crates/pl_bridge/src/device.rs", "use r#russh::client;\n")]);
+        assert!(
+            rules(&findings(dir.path())).contains("(R1)"),
+            "a raw identifier"
+        );
     }
 
     #[test]
@@ -375,6 +1057,124 @@ mod tests {
         );
     }
 
+    /// Completeness: every write-capable or state-changing call of the pinned russh 0.65.4 and
+    /// russh-sftp 4.0.0 (read from their sources: `channels/mod.rs`, `client/mod.rs`,
+    /// `client/session.rs`, `client/fs/file.rs`, `client/rawsession.rs`), tokio's copy helpers
+    /// and every way to build open flags other than `OpenFlags::READ`, is a finding.
+    #[test]
+    fn every_write_capable_call_of_the_pinned_crates_is_found() {
+        let calls = [
+            // russh Channel
+            "channel.data(r)",
+            "channel.data_bytes(b)",
+            "channel.extended_data(1, r)",
+            "channel.extended_data_bytes(1, b)",
+            "channel.request_pty(true, t, 80, 24, 0, 0, &[])",
+            "channel.request_shell(true)",
+            "channel.set_env(true, a, b)",
+            "channel.signal(s)",
+            "channel.request_x11(true, false, a, b, 0)",
+            "channel.agent_forward(true)",
+            "channel.window_change(80, 24, 0, 0)",
+            "channel.make_writer()",
+            "channel.make_writer_ext(None)",
+            "channel.split()",
+            "channel.exit_status(0)",
+            "channel.eof()",
+            "channel.exec(true, command)",
+            "channel.request_subsystem(true, \"sftp\")",
+            "tokio::io::copy(&mut r, &mut channel.into_stream())",
+            "let stream = channel.into_stream()",
+            // russh client Handle
+            "handle.data(id, b)",
+            "handle.channel_open_x11(a, 1)",
+            "handle.channel_open_direct_tcpip(a, 1, b, 2)",
+            "handle.channel_open_direct_streamlocal(p)",
+            "handle.tcpip_forward(a, 0)",
+            "handle.cancel_tcpip_forward(a, 0)",
+            "handle.streamlocal_forward(p)",
+            "handle.cancel_streamlocal_forward(p)",
+            "handle.send_global_request(r)",
+            "handle.send_keepalive(true)",
+            "handle.send_ping()",
+            "handle.no_more_sessions()",
+            "handle.hostkeys_prove(k)",
+            "handle.rekey_soon()",
+            "handle.authenticate_publickey(u, k)",
+            "handle.authenticate_keyboard_interactive_start(u, None)",
+            // russh-sftp SftpSession
+            "sftp.create(p)",
+            "sftp.write(p, d)",
+            "sftp.open(p)",
+            "sftp.open_with_flags_and_attributes(p, f, a)",
+            "sftp.create_dir(p)",
+            "sftp.remove_dir(p)",
+            "sftp.remove_file(p)",
+            "sftp.rename(a, b)",
+            "sftp.posix_rename(a, b)",
+            "sftp.hardlink(a, b)",
+            "sftp.symlink(a, b)",
+            "sftp.set_metadata(p, m)",
+            "sftp.expand_path(p)",
+            // russh-sftp File (AsyncWrite and its own methods)
+            "file.write(b)",
+            "file.write_all(b)",
+            "file.write_all_buf(b)",
+            "file.write_buf(b)",
+            "file.write_vectored(b)",
+            "file.flush()",
+            "file.shutdown()",
+            "file.set_len(0)",
+            "file.set_metadata(m)",
+            "file.sync_all()",
+            // russh-sftp RawSftpSession
+            "RawSftpSession::new(s)",
+            "raw.setstat(p, a)",
+            "raw.fsetstat(h, a)",
+            "raw.mkdir(p, a)",
+            "raw.rmdir(p)",
+            "raw.remove(p)",
+            "raw.extended(n, d)",
+            "raw.fsync(h)",
+            "raw.write_nowait(h, 0, d)",
+            // tokio copies
+            "tokio::io::copy(&mut a, &mut b)",
+            "tokio::io::copy_bidirectional(&mut a, &mut b)",
+            "tokio::io::copy_buf(&mut a, &mut b)",
+            "f.collect::<Vec<u8>>()",
+            // open flags other than a lone OpenFlags::READ
+            "sftp.open_with_flags(p, OpenFlags::WRITE)",
+            "sftp.open_with_flags(p, OpenFlags::READ | OpenFlags::WRITE)",
+            "sftp.open_with_flags(p, OpenFlags::from_bits_truncate(2))",
+            "sftp.open_with_flags(p, OpenFlags::from_bits_retain(2))",
+            "sftp.open_with_flags(p, OpenFlags::all())",
+            "sftp.open_with_flags(p, OpenFlags::READ.union(f))",
+            "sftp.open_with_flags(p, !OpenFlags::READ)",
+            "sftp.open_with_flags(p, x | OpenFlags::READ)",
+            "let flags = OpenFlags::CREATE",
+            "unsafe { std::mem::transmute::<u32, Flags>(2) }",
+        ];
+        for call in calls {
+            let found = wire_with(&format!("fn x() {{ {call}; }}"));
+            assert!(
+                found.contains("(R2)") || found.contains("(R3)"),
+                "not found: {call}\n{found}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_allow_list_ignores_tests_attributes_definitions_and_keywords() {
+        let allowed = "#[cfg_attr(not(test), allow(dead_code))]\npub(crate) async fn read(x: u8) -> Result<(), E> { if (a) { return Ok(()); } match (a, b) { _ => Err(e) } }\nfn f() { let s = SftpSession::new(channel.into_stream()); s.open_with_flags(p, OpenFlags::READ); }\n#[cfg(test)]\nmod tests { fn t() { a.frobnicate(); } }\nuse russh_sftp::protocol::{OpenFlags, StatusCode};\n";
+        assert_eq!(wire_with(allowed), "", "allowed constructs");
+        assert!(wire_with("fn f() { a.frobnicate(); }").contains("calls frobnicate"));
+        assert!(wire_with("fn f() { println!(\"x\"); }").contains("invokes println!"));
+        assert!(
+            wire_with("#[cfg(not(test))]\nfn f() { a.frobnicate(); }").contains("calls frobnicate"),
+            "only cfg(test) items are skipped"
+        );
+    }
+
     #[test]
     fn exec_must_take_a_static_str_from_a_template() {
         let dir = repo(&[(
@@ -394,6 +1194,10 @@ mod tests {
         assert!(
             rules(&findings(dir.path())).contains("(R3)"),
             "a second caller"
+        );
+        assert!(
+            wire_with("fn other(command: String) {}").contains("(R3)"),
+            "a second, owned `command:`"
         );
     }
 
@@ -444,6 +1248,130 @@ mod tests {
         assert!(
             rules(&findings(dir.path())).contains("(R5)"),
             "the build script is scanned too"
+        );
+    }
+
+    /// Every forbidden program is found as the first word of a command: at the start and after
+    /// every separator, in a string literal (with real and escaped newlines) and in raw text.
+    #[test]
+    fn every_forbidden_program_is_found_after_every_separator() {
+        let separators = [
+            "",
+            "\n",
+            ";",
+            " ; ",
+            "&&",
+            " && ",
+            "||",
+            "|",
+            "&",
+            "(",
+            "$(",
+            "`",
+            "{ ",
+            "; do ",
+            "; then ",
+            " -exec ",
+            " && FOO=1 ",
+            "; if ! ",
+        ];
+        let mut programs: Vec<&str> = SHELL_COMMANDS.to_vec();
+        programs.extend([
+            "mkfs.ext4",
+            "mkfs",
+            "fsck.vfat",
+            "/bin/rm",
+            "/usr/sbin/flash_erase",
+        ]);
+        for program in programs {
+            for separator in separators {
+                let line = if separator.is_empty() {
+                    format!("{program} /etc/x")
+                } else {
+                    format!("cat /etc/version{separator}{program} /etc/x")
+                };
+                assert!(!template_problems(&line).is_empty(), "not found: {line:?}");
+                assert!(
+                    !shell_problems(&line).is_empty(),
+                    "not found in raw text: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_command_lines_are_found() {
+        for line in [
+            "dd if=/dev/zero of=/dev/mmcblk2boot0",
+            "cat /dev/mtd0",
+            "cat /etc/x;rm /etc/x",
+            "cat /etc/x|sh",
+            "cat /etc/x | sh",
+            "find /home/root -delete",
+            "find /home/root -fprint /home/root/x",
+            "find /home/root -exec rm {} +",
+            "find /home/root -execdir /bin/mv {} /tmp +",
+            "fw_setenv bootcmd x",
+            "cat /var/lib/uboot/uboot.env",
+            "cat /etc/x > /etc/y",
+            "cat /etc/x >> /etc/y",
+            "cat /etc/x 2>/etc/y",
+            "cat < /etc/x",
+            "echo `rm /etc/x`",
+            "echo $(rm /etc/x)",
+            "for r in etc; do rm \"$r\"; done",
+            "s=0 rm /etc/x",
+            "(cd / && rm x)",
+            "busybox rm /etc/x",
+            "env rm /etc/x",
+            "nohup reboot",
+            "xargs rm",
+            "tee /etc/x",
+            "truncate -s 0 /etc/x",
+            "mkfs.ext4 /dev/mmcblk2p4",
+            "flash_erase /dev/mtd0 0 0",
+            "nandwrite -p /dev/mtd0 image",
+            ". /etc/x",
+            "sh -c 'cat /etc/x'",
+        ] {
+            assert!(!template_problems(line).is_empty(), "not found: {line:?}");
+        }
+        // An escaped newline inside a Rust literal starts a new command too.
+        assert!(!shell_problems("const A: &str = \"cat /etc/version\\nrm /etc/x\";").is_empty());
+    }
+
+    /// The real command lines pass: D2's templates and the backup commands D4 adds to
+    /// `build.rs` (the phase D plan's text, verbatim).
+    #[test]
+    fn the_read_and_backup_command_lines_pass() {
+        let templates = "/// The device model string (path confirmed on a reMarkable 2, research note R6).\nconst READ_MODEL: &str = \"cat /sys/devices/soc0/machine\";\n/// The software build stamp (path confirmed on a reMarkable 2, research note R6).\nconst READ_VERSION: &str = \"cat /etc/version\";\n/// The software release, the IMG_VERSION= line (path confirmed on a reMarkable 2, research note R6).\nconst READ_OS_RELEASE: &str = \"cat /etc/os-release\";";
+        assert_eq!(shell_problems(templates), Vec::<String>::new());
+        let backup = "/// BusyBox-safe (research note R6): find -exec sha256sum {} + and du -sk; nothing written.\nconst LOOP_HEAD: &str = \"cd / && s=0 && for r in \";\nconst MANIFEST_TAIL: &str =\n    \"; do if [ -e \\\"$r\\\" ]; then find \\\"$r\\\" -type f -exec sha256sum {} + || s=1; fi; done; exit $s\";\nconst LINKS_TAIL: &str = \"; do if [ -e \\\"$r\\\" ]; then find \\\"$r\\\" -type l || s=1; fi; done; exit $s\";\nconst SIZE_TAIL: &str = \"; do if [ -e \\\"$r\\\" ]; then du -sk \\\"$r\\\" || s=1; fi; done; exit $s\";";
+        assert_eq!(shell_problems(backup), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_missing_template_file_fails() {
+        let dir = repo(&[]);
+        std::fs::rename(
+            dir.path().join(TEMPLATES),
+            dir.path().join("crates/pl-device/src/ssh/commands.rs"),
+        )
+        .unwrap();
+        assert!(
+            rules(&findings(dir.path())).contains("template file is missing"),
+            "{:?}",
+            findings(dir.path())
+        );
+    }
+
+    #[test]
+    fn string_literals_are_unescaped() {
+        assert_eq!(
+            string_literals(
+                "let a = \"x\\ny\\t\\\"z\\\"\\x41\\u{42}\"; // \"not a literal\"\nlet b = \"c\\\n    d\";"
+            ),
+            ["x\ny\t\"z\"AB", "cd"]
         );
     }
 }
