@@ -10,6 +10,7 @@ members = [
     "crates/pl-render",
     "crates/pl-device",
     "crates/pl-testkit",
+    "crates/pl-logic",
     "crates/pl_bridge",
     "xtask",
 ]
@@ -35,6 +36,7 @@ pl-sync = { path = "crates/pl-sync" }
 pl-render = { path = "crates/pl-render" }
 pl-device = { path = "crates/pl-device" }
 pl-testkit = { path = "crates/pl-testkit" }
+pl-logic = { path = "crates/pl-logic" }
 # M0 pins
 cxx = "=1.0.205"
 cxx-qt = "=0.10.0"

@@ -19,7 +19,8 @@ pub mod textstyle;
 pub mod thumbs;
 
 /// Settings as `logic` types see them: the app's settings actor in production
-/// (`app_core::settings_actor::SettingsHandle`), [`MemorySettings`] in tests and benches.
+/// (pl_bridge's `app_core::settings_actor::SettingsHandle`), [`MemorySettings`] in tests and
+/// benches.
 /// Getters apply the spec defaults (CA17); writes are fire-and-forget.
 pub trait SettingsAccess: Send + Sync {
     /// A string setting.

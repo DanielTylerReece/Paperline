@@ -10,12 +10,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+# No benchmark targets: the benchmarked surface (`logic`, `notify`) lives in pl-logic, whose bench
+# binary links no Qt library (E1a split round); the QObjects are measured by the C++ QBENCHMARK slots.
 autobenches = false
 
 [lib]
 # staticlib: what Corrosion links into the Qt executables (CMake imports this type only).
-# rlib: lets benches/ and tests/ use pl_bridge::logic and pl_bridge::notify.
+# rlib: lets tests/ use pl_bridge::logic and pl_bridge::notify (pl-logic's modules, re-exported).
 crate-type = ["staticlib", "rlib"]
 bench = false
 
@@ -36,6 +37,7 @@ cxx-qt-lib.workspace = true
 libc.workspace = true
 pl-device.workspace = true
 pl-format.workspace = true
+pl-logic.workspace = true
 pl-render.workspace = true
 pl-secrets.workspace = true
 pl-store.workspace = true
@@ -51,9 +53,6 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-divan.workspace = true
-gungraun.workspace = true
-pl-bench.workspace = true
 pl-device = { workspace = true, features = ["fake"] }
 pl-format = { workspace = true, features = ["fixtures"] }
 pl-sync = { workspace = true, features = ["fake"] }
@@ -63,14 +62,6 @@ wiremock.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true
-
-[[bench]]
-name = "divan"
-harness = false
-
-[[bench]]
-name = "gungraun"
-harness = false
 
 [lints]
 workspace = true

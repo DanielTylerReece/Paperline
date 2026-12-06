@@ -2546,6 +2546,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pl-logic"
+version = "0.0.0"
+dependencies = [
+ "crossbeam-channel",
+ "divan",
+ "gungraun",
+ "pl-bench",
+ "pl-store",
+]
+
+[[package]]
 name = "pl-render"
 version = "0.0.0"
 dependencies = [
@@ -2701,12 +2712,10 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
- "divan",
- "gungraun",
  "libc",
- "pl-bench",
  "pl-device",
  "pl-format",
+ "pl-logic",
  "pl-render",
  "pl-secrets",
  "pl-store",
