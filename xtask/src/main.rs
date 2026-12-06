@@ -22,8 +22,15 @@
 //! ever a dev-dependency. Exit codes: 0 `readonly-gate ok`, 1 findings (stdout, one `READONLY`
 //! line each), 2 errors (stderr).
 //!
-//! Reserved (index CA26), each answering exit 2 until its task fills it: `render-demo`, `golden`
-//! and `calib-scrub` (Task C11a), `gen-library` (Task F2b), `perf-report` (Task F2d).
+//! `cargo xtask render-demo [dir]` writes PDF, PNG and SVG of every synthetic render fixture
+//! (default `$CARGO_TARGET_DIR/render-demo`, else `target/render-demo`); `cargo xtask golden
+//! [--approve]` runs pl-render's render goldens, or rewrites them for review; `cargo xtask
+//! calib-scrub <dir>` runs Task C11b's calibration scrubber (exit 2 until C11b adds it). Each
+//! runs cargo (`$CARGO`, else `cargo`) from the workspace root with inherited output and exits
+//! with its code, so xtask never links MuPDF; exit 2 on bad arguments or when cargo cannot start.
+//!
+//! Reserved (index CA26), each answering exit 2 until its task fills it: `gen-library` (Task
+//! F2b), `perf-report` (Task F2d).
 
 mod bench_cases;
 mod coverage;
@@ -65,10 +72,10 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
             worker_calls(cwd, file, dir, Some(name))
         }
         [command] if command == "readonly-gate" => readonly_gate(cwd),
-        // Reserved (index CA26): C11a, F2b and F2d fill these modules and never edit this match.
         [command, ..] if matches!(command.as_str(), "render-demo" | "golden" | "calib-scrub") => {
-            render::run(args)
+            render::run(args, cwd)
         }
+        // Reserved (index CA26): F2b and F2d fill these modules and never edit this match.
         [command, ..] if command == "gen-library" => reflib::run(args),
         [command, ..] if command == "perf-report" => perf_report::run(args),
         _ => usage(),
@@ -349,10 +356,9 @@ mod tests {
     #[test]
     fn reserved_commands_exit_2_naming_the_task_that_fills_them() {
         let dir = tempfile::tempdir().unwrap();
+        // C11a's commands are real now and start cargo builds: `render::tests` covers them
+        // without starting one.
         for (args, task) in [
-            (&["render-demo"][..], "C11a"),
-            (&["golden", "--approve"][..], "C11a"),
-            (&["calib-scrub", "d"][..], "C11a"),
             (&["gen-library", "--shape", "small"][..], "F2b"),
             (&["perf-report", "r"][..], "F2d"),
         ] {
@@ -364,6 +370,8 @@ mod tests {
             "readonly-gate",
             "bench-coverage",
             "render-demo",
+            "golden [--approve]",
+            "calib-scrub <dir>",
             "gen-library",
             "perf-report",
         ] {
