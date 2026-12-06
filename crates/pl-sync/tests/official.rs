@@ -6,7 +6,9 @@
 //! (`docs/validation/official-cloud-checklist.md`) reads: numbers, scopes and the root's fields, never
 //! an account id, a token or a host.
 
-use std::sync::{Arc, Mutex};
+mod support;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -23,6 +25,7 @@ use pl_sync::mirror::{Mirror, MirrorOutcome};
 use pl_sync::server::{ServerKind, cloud_limit_warning};
 use pl_sync::transport::{BlobKind, HttpTransport, Transport};
 use serde_json::json;
+use support::Logs;
 use wiremock::matchers::{header, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -249,57 +252,6 @@ async fn reads_go_to_the_sync_host_and_every_blob_carries_rm_filename() {
 }
 
 // --- The debug lines the manual checklist reads (rows on token claims, the root pointer) ---
-
-/// The `pl_sync` events of the test's own thread as `LEVEL field=value …` lines (pl-sync has no tracing-subscriber;
-/// the same minimal subscriber as the mirror and notify unit tests). `#[tokio::test]` runs on that thread.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<String>>>);
-
-impl Logs {
-    /// Every line whose message is `message`.
-    fn named(&self, message: &str) -> Vec<String> {
-        let needle = format!(" message={message}");
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line.contains(&needle))
-            .cloned()
-            .collect()
-    }
-
-    fn all(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl tracing::Subscriber for Logs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        use std::fmt::Write as _;
-        // Paperline's own lines only: hyper's TRACE lines name the host (the product's log filter keeps
-        // those crates quiet, E1/F3).
-        if !event.metadata().target().starts_with("pl_sync") {
-            return;
-        }
-        let mut line = event.metadata().level().to_string();
-        event.record(
-            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                let _ = write!(line, " {}={value:?}", field.name());
-            },
-        );
-        self.0.lock().unwrap().push(line);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
 
 /// No line holds the account id, a token, a host, a URL or an e-mail-like value.
 fn assert_clean(logs: &Logs, token: &str) {

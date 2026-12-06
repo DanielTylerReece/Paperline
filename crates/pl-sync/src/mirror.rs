@@ -484,14 +484,12 @@ impl Mirror {
     }
 
     /// State for a blob the server answers 404 for (`Archived` on the official cloud, B8).
-    #[allow(dead_code)] // B6 (engine) passes B8's `ServerKind::missing_blob_state`
     pub(crate) fn with_missing_state(mut self, state: DocState) -> Mirror {
         self.missing_state = state;
         self
     }
 
     /// `(documents done, documents to fetch)` while a poll is fetching.
-    #[allow(dead_code)] // B6 (engine) publishes it in the status snapshot
     pub(crate) fn progress(&self) -> Option<(u32, u32)> {
         self.progress.active.load(Ordering::SeqCst).then(|| {
             (
@@ -1174,7 +1172,6 @@ impl Mirror {
     }
 
     /// The whole payload at background priority (prefetch, rest of a document after its first pages).
-    #[allow(dead_code)] // B6 (engine) runs prefetch and the rest of an opened document through it
     pub(crate) async fn fetch_payload_background(&self, doc: DocId) -> Result<(), SyncError> {
         self.fetch_payload_with(doc, &[], true).await
     }
@@ -1370,7 +1367,6 @@ impl Mirror {
     }
 
     /// Re-fetches one document's index and JSON (the Retry badge); one catalogue transaction.
-    #[allow(dead_code)] // B6 (engine) runs it for `SyncHandle::retry`
     pub(crate) async fn refetch(&self, doc: DocId) -> Result<(), SyncError> {
         let _applying = self.applying.lock().await;
         let job = {
