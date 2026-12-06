@@ -32,9 +32,13 @@
 //!   module (inline, from a file or with `#[path]`), use a macro that makes text (`stringify!`,
 //!   `concat!`, `include!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`), hold a
 //!   byte or C string, hold a char literal other than `/ . _ -`, or read any input but the data
-//!   file (`read_to_string(DATA)`) and `var(OUT_DIR)`. So no text written in the script or read
-//!   by it reaches a command line unscanned; characters computed at run time (a `char` made from
-//!   a number) are deliberate obfuscation, outside the threat model.
+//!   file (`read_to_string(DATA)`) and `var(OUT_DIR)`. The gate also reads that data file,
+//!   `tablet-backup-set.toml`, and checks every root itself (the build script's rules: the
+//!   character set, the components, the never-read roots, no overlap; plus R5's fragments), so
+//!   text read from the data file reaches a command line as roots the gate has checked. The
+//!   gate does not read the build script's code: any other use of the data file's text, and
+//!   characters computed at run time (a `char` made from a number), are left to review and to
+//!   the template tests.
 //! - The rest is textual on purpose: obvious, and a false positive is fixed by rewording a
 //!   comment.
 
@@ -45,6 +49,8 @@ use std::path::{Path, PathBuf};
 const WIRE: &str = "crates/pl-device/src/ssh/wire.rs";
 const TEMPLATES: &str = "crates/pl-device/src/ssh/templates.rs";
 const BUILD: &str = "crates/pl-device/build.rs";
+/// The backup set the build script turns into the backup command lines; the gate checks its roots.
+const BACKUP_SET: &str = "crates/pl-device/tablet-backup-set.toml";
 const DEVICE_CRATE: &str = "crates/pl-device";
 const DEVICE_SRC: &str = "crates/pl-device/src";
 /// Test-only crates: they hold the fixture server, which needs the SSH crates.
@@ -551,6 +557,18 @@ fn findings(repo_root: &Path) -> Vec<String> {
         if rel == BUILD {
             for problem in build_script_problems(&text) {
                 findings.push(format!("{rel}: {problem} (R5)"));
+            }
+            // The roots the build script splices into the lines: checked here, not by trusting
+            // the build script's own checks.
+            match std::fs::read_to_string(repo_root.join(BACKUP_SET)) {
+                Ok(set) => {
+                    for problem in backup_set_problems(&set) {
+                        findings.push(format!("{BACKUP_SET}: {problem} (R5)"));
+                    }
+                }
+                Err(_) => findings.push(format!(
+                    "{BACKUP_SET}: the backup set is missing or unreadable (R5)"
+                )),
             }
         }
     }
@@ -1566,6 +1584,88 @@ fn build_script_problems(text: &str) -> Vec<String> {
     problems.into_iter().collect()
 }
 
+/// R5 for the backup set: the gate checks every root itself, with the build script's rules (the
+/// character set `[A-Za-z0-9._/-]`, 1-64 bytes, relative, no empty component, none made only
+/// of dots, none starting with `-`; never `var` or `boot` or anything on, above or below them;
+/// never in `dev`, `proc` or `sys`; no root inside another) and R5's fragments. So a root that
+/// reaches a command line has been checked here, whatever the build script's own code accepts.
+/// One phrase per problem.
+fn backup_set_problems(text: &str) -> Vec<String> {
+    let table: toml::Table = match text.parse() {
+        Ok(table) => table,
+        Err(_) => return vec!["is not TOML".to_owned()],
+    };
+    let mut problems = Vec::new();
+    if table.keys().any(|key| key != "roots") {
+        problems.push("holds a key other than roots (only the key roots is allowed)".to_owned());
+    }
+    let Some(list) = table.get("roots").and_then(toml::Value::as_array) else {
+        problems.push("roots must be an array of strings".to_owned());
+        return problems;
+    };
+    if list.is_empty() {
+        problems.push("lists no root".to_owned());
+    }
+    let mut roots = Vec::new();
+    for value in list {
+        let Some(root) = value.as_str() else {
+            problems.push("holds a root that is not a string".to_owned());
+            continue;
+        };
+        problems.extend(
+            root_problems(root)
+                .into_iter()
+                .map(|why| format!("root {root:?} {why}")),
+        );
+        roots.push(root);
+    }
+    for (i, a) in roots.iter().enumerate() {
+        for b in roots.iter().skip(i + 1) {
+            if a == b || below(a, b) || below(b, a) {
+                problems.push(format!("roots {a:?} and {b:?} overlap"));
+            }
+        }
+    }
+    problems
+}
+
+/// What is wrong with one backup root, by the build script's rules and R5's fragments.
+fn root_problems(root: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let plain = root
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    let parts = root
+        .split('/')
+        .all(|part| !part.is_empty() && !part.bytes().all(|b| b == b'.') && !part.starts_with('-'));
+    if root.is_empty() || root.len() > 64 || !plain || !parts {
+        problems.push("is not a plain relative path".to_owned());
+    }
+    let near = |never: &&str| root == *never || below(root, never) || below(never, root);
+    if ["var", "boot"].iter().any(near) {
+        problems.push("is var or boot or below them, where the boot partition lives".to_owned());
+    }
+    let inside = |fs: &&str| root == *fs || below(fs, root);
+    if ["dev", "proc", "sys"].iter().any(inside) {
+        problems.push("is in a kernel or device filesystem (dev, proc, sys)".to_owned());
+    }
+    // Spliced between slashes and spaces in a command line, as R5 reads it.
+    let spliced = format!("/{root}/");
+    for fragment in SHELL_FRAGMENTS {
+        if spliced.contains(fragment) {
+            problems.push(format!("contains {fragment:?}"));
+        }
+    }
+    problems
+}
+
+/// True when `child` is below `parent`.
+fn below(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The char literals the build script may hold: path characters for its root checks. None of
 /// them can redirect, chain, quote or substitute.
 const BUILD_CHARS: [&str; 8] = ["'/'", "'.'", "'_'", "'-'", "b'/'", "b'.'", "b'_'", "b'-'"];
@@ -2536,9 +2636,21 @@ fn main() -> Result<(), String> {
 }
 "#;
 
-    /// The device findings for a repository whose build script is `text`.
+    /// A backup set like the real one.
+    const GOOD_SET: &str = "roots = [\"home/root\", \"etc\", \"usr/local\"]\n";
+
+    /// The device findings for a repository whose build script is `text` (with `GOOD_SET`).
     fn build_findings(text: &str) -> String {
-        rules(&findings(repo(&[(BUILD, text)]).path()))
+        rules(&findings(
+            repo(&[(BUILD, text), (BACKUP_SET, GOOD_SET)]).path(),
+        ))
+    }
+
+    /// The device findings for a repository with `GOOD_BUILD` and the backup set `set`.
+    fn set_findings(set: &str) -> String {
+        rules(&findings(
+            repo(&[(BUILD, GOOD_BUILD), (BACKUP_SET, set)]).path(),
+        ))
     }
 
     #[test]
@@ -2720,6 +2832,97 @@ fn main() -> Result<(), String> {
             "let _ = (std::env::var(OUT_DIR), shown);",
         );
         assert_eq!(build_findings(&out_dir), "");
+    }
+
+    /// The gate checks the backup set's roots itself (the D4 re-review 2's Minor 1): a root
+    /// holding `>` fails, whatever the build script would accept.
+    #[test]
+    fn a_root_holding_shell_text_fails_the_gate() {
+        let found = set_findings("roots = [\"etc\", \"usr/local>x\"]\n");
+        assert!(
+            found.contains("tablet-backup-set.toml: root \"usr/local>x\""),
+            "{found}"
+        );
+        assert!(found.contains("(R5)"), "{found}");
+    }
+
+    /// The re-review's M7: the real build script with its character check relaxed accepts a
+    /// root holding `>`; the gate refuses the root from the data file all the same.
+    #[test]
+    fn a_relaxed_build_script_and_a_shell_root_fail_the_gate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let real = std::fs::read_to_string(root.join(BUILD)).unwrap();
+        let strict = "b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')";
+        assert!(
+            real.contains(strict),
+            "the build script's character check moved"
+        );
+        let relaxed = real.replace(strict, "b.is_ascii_graphic()");
+        let set = "roots = [\"home/root\", \"etc\", \"usr/local>x\"]\n";
+        let found = rules(&findings(
+            repo(&[(BUILD, &relaxed), (BACKUP_SET, set)]).path(),
+        ));
+        assert!(
+            found.contains("root \"usr/local>x\" is not a plain relative path"),
+            "{found}"
+        );
+        assert_eq!(
+            rules(&findings(
+                repo(&[(BUILD, &relaxed), (BACKUP_SET, GOOD_SET)]).path()
+            )),
+            "",
+            "the relaxed script alone passes: the gate reads no build-script logic"
+        );
+    }
+
+    #[test]
+    fn every_root_the_build_script_refuses_fails_the_gate() {
+        for (set, why) in [
+            ("roots = [\"../etc\"]", "not a plain relative path"),
+            ("roots = [\"/etc\"]", "not a plain relative path"),
+            ("roots = [\"-rf\"]", "not a plain relative path"),
+            ("roots = [\".\"]", "not a plain relative path"),
+            ("roots = [\"etc/...\"]", "not a plain relative path"),
+            ("roots = [\"etc//x\"]", "not a plain relative path"),
+            ("roots = [\"etc; rm\"]", "not a plain relative path"),
+            ("roots = [\"etc $(x)\"]", "not a plain relative path"),
+            ("roots = [\"\"]", "not a plain relative path"),
+            ("roots = [\"var\"]", "boot partition"),
+            ("roots = [\"var/lib/uboot\"]", "boot partition"),
+            ("roots = [\"var/log\"]", "boot partition"),
+            ("roots = [\"boot/efi\"]", "boot partition"),
+            ("roots = [\"proc\"]", "kernel or device filesystem"),
+            ("roots = [\"sys/kernel\"]", "kernel or device filesystem"),
+            ("roots = [\"dev\"]", "kernel or device filesystem"),
+            ("roots = [\"etc/uboot\"]", "contains \"uboot\""),
+            ("roots = [\"usr/dev/x\"]", "contains \"/dev/\""),
+            ("roots = [\"etc\", \"etc/hosts\"]", "overlap"),
+            ("roots = [\"etc\", \"etc\"]", "overlap"),
+            ("roots = []", "no root"),
+            ("roots = [\"etc\", 1]", "not a string"),
+            ("other = 1", "only the key roots"),
+            ("roots = \"etc\"", "array of strings"),
+            ("roots = [", "not TOML"),
+        ] {
+            let found = set_findings(&format!("{set}\n"));
+            assert!(
+                found.contains(why) && found.contains("(R5)"),
+                "{set}: {found}"
+            );
+        }
+        // The spec's strict list (option a) passes, so switching to it needs no gate change.
+        let strict = "roots = [\"home/root/.local/share/remarkable/xochitl\", \"home/root/.config/remarkable\", \"home/root/rmfakecloud\", \"usr/local/share/ca-certificates\", \"etc/ssl/certs\", \"etc/systemd/system\", \"etc/hosts\"]\n";
+        assert_eq!(set_findings(strict), "");
+    }
+
+    /// A build script without its data file fails: the roots would go unchecked.
+    #[test]
+    fn a_build_script_without_its_backup_set_fails() {
+        let found = rules(&findings(repo(&[(BUILD, GOOD_BUILD)]).path()));
+        assert!(
+            found.contains("tablet-backup-set.toml: the backup set is missing"),
+            "{found}"
+        );
     }
 
     /// Macros that make text from tokens, files or the environment would bypass the literal
