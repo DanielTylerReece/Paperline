@@ -50,7 +50,7 @@ keep_cases() {
     function unclosed(where) { refuse("case " id " (line " opened ") is not closed by a } line at its own indentation before " where) }
     BEGIN { n = split(ids, list, " "); for (i = 1; i <= n; i++) count[list[i]] = 0 }
     state == "after" { print; next }
-    state == "" { print; if (index($0, "pl_bench::benches! {")) { state = "list"; list_line = FNR }; next }
+    state == "" { print; if ($0 ~ /^        pl_bench::benches! \{/) { state = "list"; list_line = FNR }; next }
     $0 == "        }" { if (keep) unclosed("the case list closes"); print; state = "after"; next }
     /^            [A-Za-z_][A-Za-z0-9_]* => / {
       if (keep) unclosed("the next case starts")
@@ -64,7 +64,7 @@ keep_cases() {
     { next }
     END {
       if (bad) exit 1
-      if (state == "") refuse("no case list (no line holding pl_bench::benches! {)")
+      if (state == "") refuse("no case list (no line starting with pl_bench::benches! { indented 8 spaces)")
       if (state == "list") refuse("the case list (line " list_line ") is never closed by a } line indented 8 spaces")
       for (i = 1; i <= n; i++) {
         if (count[list[i]] == 0) refuse(list[i] " is not a case in the case list")

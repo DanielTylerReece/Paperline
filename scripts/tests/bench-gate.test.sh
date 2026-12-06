@@ -630,7 +630,16 @@ expect 1 "a kept case still open where the case list closes: refused" \
   keep_cases keep/open-end.rs gamma
 sed 's/pl_bench::benches! {/other::benches! {/' keep/cases.rs >keep/no-list.rs
 expect 1 "no pl_bench::benches! line: refused" \
-  'keep_cases: keep/no-list.rs: no case list (no line holding pl_bench::benches! {)' keep_cases keep/no-list.rs alpha
+  'keep_cases: keep/no-list.rs: no case list (no line starting with pl_bench::benches! { indented 8 spaces)' \
+  keep_cases keep/no-list.rs alpha
+sed 's/^        pl_bench::benches! {/    pl_bench::benches! {/' keep/cases.rs >keep/indent.rs
+expect 1 "the macro line at another indentation: refused" \
+  'keep_cases: keep/indent.rs: no case list (no line starting with pl_bench::benches! { indented 8 spaces)' \
+  keep_cases keep/indent.rs alpha
+sed '2a // pl_bench::benches! { opens the case list below' keep/cases.rs >keep/comment.rs
+expect 0 "a comment naming the macro above it: not taken for the case list" "" kept keep/comment.rs alpha beta
+expect 0 "the comment is kept as scaffolding, the cases are the same" "" \
+  cmp keep/got <(sed '2a // pl_bench::benches! { opens the case list below' keep/alpha-beta.want)
 sed '/^        }$/d' keep/cases.rs >keep/unclosed.rs
 expect 1 "a case list that never closes: refused" \
   'keep_cases: keep/unclosed.rs: the case list (line 5) is never closed by a } line indented 8 spaces' \
