@@ -107,9 +107,10 @@ pub struct RgbaImage {
     /// `width × height × 4` bytes, row-major.
     pub data: Vec<u8>,
     /// The drawing is not exact, and a warning with counts was logged: an eraser plan was over
-    /// its work budget and merged masks, so later ink may be over-erased, or the page's ink was
-    /// over its memory budget and only what fitted was drawn (as `PageInk::over_budget`). Only
-    /// hostile or pathological pages set it; always `false` for an image from elsewhere.
+    /// its work budget and merged masks, so later ink may be over-erased; the page's ink was
+    /// over its memory budget and only what fitted was drawn (as `PageInk::over_budget`); or an
+    /// image asset declared more than 64 Mi pixels and was left out. Only hostile or pathological
+    /// pages set it; always `false` for an image from elsewhere.
     pub approximated: bool,
 }
 
@@ -165,15 +166,12 @@ pub fn render_page_cpu(
     };
     let scale = width_px as f32 / vp.size_pt.0;
     let height = raster::edge(vp.size_pt.1, scale)?;
-    let pixels = u64::from(width_px) * u64::from(height);
-    if pixels > raster::MAX_CPU_PIXELS {
-        return Err(RenderError::MuPdf("raster too large".into()));
-    }
-    let depth = raster::mask_depth(pixels);
+    raster::check_raster(width_px, height)?;
+    let depth = raster::mask_depth(u64::from(width_px) * u64::from(height));
     let mut fonts = Fonts::new(fonts);
     let (list, stats) = raster::record(&vp, &mut fonts, doc.as_ref(), depth)?;
     let mut image = raster::rgba(&list, width_px, height, scale)?;
-    image.approximated = vp.truncated || stats.merged_layers > 0;
+    image.approximated = vp.truncated || stats.approximated();
     Ok(image)
 }
 
@@ -191,7 +189,7 @@ pub fn render_page_cpu(
 /// # Errors
 ///
 /// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
-/// [`render_page_cpu`] (also a dpi of 0, a PNG over 256 Mi pixels and a destination without a
+/// [`render_page_cpu`] (also a dpi of 0, a PNG over 32 Mi pixels and a destination without a
 /// file name). The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,

@@ -26,19 +26,28 @@ use pl_format::rm::scene::{ItemView, LayerView, TextAnchor};
 use crate::error::RenderError;
 use crate::export::{AnchorOffset, ExportPage};
 use crate::geom::Background;
-use crate::ink::PAGE_INK_BUDGET;
 use crate::ink::page::{anchor_key, glyph_highlights, image_quad};
+use crate::ink::{InkVertex, PAGE_INK_BUDGET};
 use crate::pens::InkClass;
 use crate::pens::PenRegistry;
 use crate::vector::{LayerItem, LayerItems, VItem, VectorPage};
 
 /// What one segment costs once replayed (review Minor 3): its capsule path packed into the MuPDF
 /// display list (about 120-180 B: a move, two lines, four to six cubic Béziers and a close in
-/// floats, plus the node) and its 28 B `Seg`. A page holds [`PAGE_INK_BUDGET`] of these, the mesh
-/// path's budget, so about 120,000 segments (P10's whole page is 100,000); past it the ink that
-/// fits, in z-order, is drawn and a warning is logged, so a hostile page cannot allocate without
-/// bound.
+/// floats, plus the node) and its 28 B `Seg`.
 pub(crate) const BYTES_PER_SEGMENT: u64 = 208;
+/// What one capsule segment costs the mesh path within [`PAGE_INK_BUDGET`] (C6): four 32 B
+/// `InkVertex`es and six `u16` indices, 140 B.
+const MESH_BYTES_PER_CAPSULE: u64 = 4 * size_of::<InkVertex>() as u64 + 6 * size_of::<u16>() as u64;
+/// The capsule segments the mesh path's budget holds: 179,755.
+const MESH_CAPSULE_CAPACITY: u64 = PAGE_INK_BUDGET.div_ceil(MESH_BYTES_PER_CAPSULE);
+/// The vector page's budget (review, fix round 2): room for every capsule segment the mesh path
+/// holds, at [`BYTES_PER_SEGMENT`] each (about 35.7 MiB), so a page that draws whole on the canvas
+/// draws whole in exports and thumbnails (P10's whole page is 100,000 segments). Past it the ink
+/// that fits, in z-order, is drawn, the result is flagged `approximated` and a warning is logged,
+/// so a hostile page cannot allocate without bound. A test ties it to the mesh path's measured
+/// cost, so the two capacities cannot drift apart.
+pub(crate) const VECTOR_PAGE_BUDGET: u64 = MESH_CAPSULE_CAPACITY * BYTES_PER_SEGMENT;
 /// What a highlight costs: its `HighlightRect` and its rectangle path in the list.
 const BYTES_PER_HIGHLIGHT: u64 = 96;
 /// What an image placement costs: its `LayerItem` and its list node (the asset's bytes are the
@@ -67,7 +76,7 @@ const BYTES_PER_IMAGE: u64 = 160;
 /// `RenderError::Format` for a `.rm` that does not parse; `RenderError::MuPdf` for a page size
 /// that is not finite and positive.
 pub(crate) fn build(page: &ExportPage, pens: &PenRegistry) -> Result<VectorPage, RenderError> {
-    build_budgeted(page, pens, PAGE_INK_BUDGET)
+    build_budgeted(page, pens, VECTOR_PAGE_BUDGET)
 }
 
 /// [`build`] with a page budget of `budget` bytes.
@@ -204,9 +213,11 @@ impl Walk<'_> {
                     if self.truncated {
                         continue;
                     }
-                    // Charged per point (at most one segment each) before the segments are built.
+                    // Charged before the segments are built, for as many as the line can make (one
+                    // fewer than its points, a dot one), as the mesh path counts capsules.
                     let points = u64::try_from(line.line.points.len()).unwrap_or(u64::MAX);
-                    if !self.charge(points.saturating_mul(BYTES_PER_SEGMENT)) {
+                    let segments = points.saturating_sub(1).max(1);
+                    if !self.charge(segments.saturating_mul(BYTES_PER_SEGMENT)) {
                         continue;
                     }
                     let Some(offset) = self.offset(line.anchor) else {
@@ -471,8 +482,9 @@ mod tests {
             }
             (strokes, highlights, images)
         };
-        // An annotated PDF page: a 40-point highlighter stroke, one glyph rectangle, then two
-        // ballpoint strokes. A budget for the first stroke and less than a highlight keeps only it.
+        // An annotated PDF page: a 40-point (39-segment) highlighter stroke, one glyph rectangle,
+        // then two ballpoint strokes. A budget for the first stroke and less than a highlight keeps
+        // only it.
         let doc = fixtures::pdf_shell(4, b"%PDF placeholder".to_vec(), 1, &[0]);
         let rm = doc
             .files
@@ -484,13 +496,13 @@ mod tests {
         let p = page(Some(rm), Background::None);
         assert_eq!(summary(&build(&p, &pens).unwrap()), (3, 1, 0));
         let tight =
-            build_budgeted(&p, &pens, 40 * BYTES_PER_SEGMENT + BYTES_PER_HIGHLIGHT - 1).unwrap();
+            build_budgeted(&p, &pens, 39 * BYTES_PER_SEGMENT + BYTES_PER_HIGHLIGHT - 1).unwrap();
         assert_eq!(
             summary(&tight),
             (1, 0, 0),
             "the highlight does not fit, nor what follows"
         );
-        // The image page: a 24-point stroke, an image, a 24-point stroke.
+        // The image page: a 24-point (23-segment) stroke, an image, a 24-point stroke.
         let rm = fixtures::image_page(5);
         let file = RmFile::parse(&rm).unwrap();
         let asset =
@@ -499,11 +511,36 @@ mod tests {
         p.images = vec![(asset, Arc::from(&b"bytes"[..]))];
         assert_eq!(summary(&build(&p, &pens).unwrap()), (2, 0, 1));
         let tight =
-            build_budgeted(&p, &pens, 24 * BYTES_PER_SEGMENT + BYTES_PER_IMAGE - 1).unwrap();
+            build_budgeted(&p, &pens, 23 * BYTES_PER_SEGMENT + BYTES_PER_IMAGE - 1).unwrap();
         assert_eq!(
             summary(&tight),
             (1, 0, 0),
             "the image does not fit, nor what follows"
+        );
+    }
+
+    #[test]
+    fn the_vector_page_holds_every_capsule_segment_the_mesh_path_holds() {
+        // The mesh path's real cost of a capsule segment, measured from its builder: 10 ballpoint
+        // strokes of 101 points (1,000 segments).
+        let rm = fixtures::pen_page(1, 15, 10, 101);
+        let file = RmFile::parse(&rm).unwrap();
+        let ink =
+            crate::ink::tessellate_page(&file.scene().unwrap(), &PenRegistry::builtin(), 0.25, 0);
+        let (v, i) = ink.meshes.iter().fold((0, 0), |(v, i), m| {
+            (v + m.vertices.len(), i + m.indices.len())
+        });
+        let per_segment =
+            (v * size_of::<crate::ink::InkVertex>() + i * size_of::<u16>()) as u64 / 1000;
+        assert_eq!(
+            per_segment, MESH_BYTES_PER_CAPSULE,
+            "the mesh path's capsule cost changed"
+        );
+        let mesh_capacity = PAGE_INK_BUDGET / per_segment;
+        let vector_capacity = VECTOR_PAGE_BUDGET / BYTES_PER_SEGMENT;
+        assert!(
+            vector_capacity >= mesh_capacity,
+            "vector page {vector_capacity} segments < mesh path {mesh_capacity}"
         );
     }
 
@@ -525,7 +562,7 @@ mod tests {
             })
             .sum();
         assert_eq!(strokes, 1000);
-        const { assert!(100_000 * BYTES_PER_SEGMENT <= PAGE_INK_BUDGET) };
+        const { assert!(100_000 * BYTES_PER_SEGMENT <= VECTOR_PAGE_BUDGET) };
     }
 
     #[test]

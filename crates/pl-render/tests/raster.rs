@@ -718,13 +718,105 @@ fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
 
 #[test]
 fn a_page_over_its_ink_budget_says_it_is_approximated() {
-    // 1,250 ballpoint strokes of 100 points: more than the page budget holds (about 121,000
-    // segments), so only what fits is drawn and the result says so.
+    // 1,900 ballpoint strokes of 100 points (188,100 segments): more than the page budget holds
+    // (the mesh path's capacity, about 180,000 capsule segments), so only what fits is drawn and
+    // the result says so. 1,500 strokes (148,500 segments) draw whole on the canvas, so they must
+    // draw whole here too (review, fix round 2).
     let pens = PenRegistry::builtin();
     let big = note_page(
-        Some(fixtures::pen_page(10, 15, 1250, 100)),
+        Some(fixtures::pen_page(10, 15, 1900, 100)),
         Background::None,
     );
     let img = render_page_cpu(&big, &pens, &FontSet::default(), None, 240).unwrap();
     assert!(img.approximated, "{img:?}");
+    let canvas_sized = note_page(
+        Some(fixtures::pen_page(10, 15, 1500, 100)),
+        Background::None,
+    );
+    let img = render_page_cpu(&canvas_sized, &pens, &FontSet::default(), None, 240).unwrap();
+    assert!(!img.approximated, "{img:?}");
+}
+
+#[test]
+fn a_png_over_the_raster_cap_is_refused_not_scaled() {
+    // 810 dpi makes a note page 5032 × 6710 = 33.8 M pixels, over the 32 Mi px cap that keeps one
+    // full-page eraser mask within the 128 MiB budget (review, fix round 2).
+    let dir = tempfile::tempdir().unwrap();
+    let err = export(
+        &job(
+            dir.path(),
+            ExportFormat::Png { dpi: 810 },
+            vec![note_page(None, Background::None)],
+        ),
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    match err {
+        pl_render::error::RenderError::MuPdf(m) => assert!(m.contains("pixel"), "{m}"),
+        other => panic!("expected a raster-size error, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "no file left"
+    );
+    // 800 dpi (32.9 M pixels) is within the cap.
+    assert!(
+        export(
+            &job(
+                dir.path(),
+                ExportFormat::Png { dpi: 800 },
+                vec![note_page(None, Background::None)],
+            ),
+            &PenRegistry::builtin(),
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_rename_that_fails_midway_restores_the_previous_export() {
+    // notes-002.png cannot be moved aside (a directory full of something squats on its backup
+    // name), so committing page 2 fails after page 1 was renamed: page 1's previous file must come
+    // back (review, fix round 2).
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (
+        dir.path().join("notes-001.png"),
+        dir.path().join("notes-002.png"),
+    );
+    std::fs::write(&first, b"previous page 1").unwrap();
+    std::fs::write(&second, b"previous page 2").unwrap();
+    let squatter = dir.path().join("notes-002.png.prev");
+    std::fs::create_dir(&squatter).unwrap();
+    std::fs::write(squatter.join("keep"), b"x").unwrap();
+    let err = export(
+        &job(
+            dir.path(),
+            ExportFormat::Png { dpi: 72 },
+            vec![note_page(None, Background::None); 2],
+        ),
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, pl_render::error::RenderError::Io(_)),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&first).unwrap(), b"previous page 1");
+    assert_eq!(std::fs::read(&second).unwrap(), b"previous page 2");
+    let mut left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["notes-001.png", "notes-002.png", "notes-002.png.prev"]
+    );
 }

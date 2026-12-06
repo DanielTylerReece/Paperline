@@ -31,20 +31,42 @@ use crate::vector::layers::MAX_MASKS;
 use crate::vector::text::Fonts;
 use crate::vector::{VectorPage, build, device, docs};
 
-/// Most pixels one raster may have (256 Mi, 768 MiB of RGB): a page that would need more at the
-/// requested size is an error, not an allocation failure. A note page at 600 dpi is 15 Mi.
-pub(crate) const MAX_RASTER_PIXELS: u64 = 1 << 28;
-
 /// Most memory the eraser masks of one render may hold: MuPDF's draw device keeps at least 4 B per
 /// pixel of the raster for each open mask (a 1 B mask plus a copy of the destination, review I1).
+///
+/// Not counted: the knockout group of a translucent or grained stroke and its grain mask (about
+/// 11 B per pixel of that one stroke's area, never nested, freed when the stroke ends). They are
+/// bounded by [`MAX_RASTER_PIXELS`] (at most about 350 MiB, transient, for a stroke covering the
+/// largest raster); counting them would mean capping rasters near 9 Mi pixels, below 600 dpi on
+/// a note page.
 pub(crate) const MASK_BUDGET: u64 = 128 << 20;
 
 /// Bytes MuPDF's draw device holds per raster pixel for each open mask.
 const MASK_BYTES_PER_PX: u64 = 4;
 
-/// Most pixels a CPU render (`render_page_cpu`: thumbnails, goldens) may have: 32 Mi, its RGB
-/// raster and RGBA copy then stay under 224 MiB. A note page at 600 dpi is 18.5 Mi.
-pub(crate) const MAX_CPU_PIXELS: u64 = 1 << 25;
+/// Most pixels one raster may have, for `render_page_cpu` and PNG export alike: 32 Mi, so that
+/// one eraser mask over the whole raster stays within [`MASK_BUDGET`] even at mask depth 1
+/// (review, fix round 2); its RGB raster and an RGBA copy stay under 224 MiB. A larger request
+/// is refused with an error that says so, never scaled down. A note page reaches it near 807 dpi;
+/// letter and A4 pages just above 599 and 589 dpi.
+pub(crate) const MAX_RASTER_PIXELS: u64 = MASK_BUDGET / MASK_BYTES_PER_PX;
+
+/// The error for a `w × h` raster over [`MAX_RASTER_PIXELS`].
+pub(crate) fn too_large(w: u64, h: u64) -> RenderError {
+    RenderError::MuPdf(format!(
+        "a raster of {w} × {h} pixels is over the limit of {} Mi pixels; lower the resolution",
+        MAX_RASTER_PIXELS >> 20
+    ))
+}
+
+/// Refuses a `w × h` raster that is empty or over [`MAX_RASTER_PIXELS`].
+pub(crate) fn check_raster(w: u32, h: u32) -> Result<(), RenderError> {
+    let (w, h) = (u64::from(w), u64::from(h));
+    if w == 0 || h == 0 || w * h > MAX_RASTER_PIXELS {
+        return Err(too_large(w, h));
+    }
+    Ok(())
+}
 
 /// How deep eraser masks may nest on a raster of `raster_px` pixels: as many as
 /// [`MASK_BUDGET`] holds at 4 B per pixel each, at least 1 (erasers still work, the one mask
@@ -86,13 +108,11 @@ pub(crate) fn edge(extent_pt: f32, scale: f32) -> Result<u32, RenderError> {
 /// The list rasterised to exactly `w × h` RGB pixels at `scale` pixels per point, white under the
 /// page.
 fn raster(list: &DisplayList, w: u32, h: u32, scale: f32) -> Result<Pixmap, RenderError> {
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_RASTER_PIXELS {
-        return Err(RenderError::MuPdf("raster too large".into()));
-    }
-    let too_large = |_| RenderError::MuPdf("raster too large".into());
+    check_raster(w, h)?;
+    let big = |_| too_large(u64::from(w), u64::from(h));
     let (wi, hi) = (
-        i32::try_from(w).map_err(too_large)?,
-        i32::try_from(h).map_err(too_large)?,
+        i32::try_from(w).map_err(big)?,
+        i32::try_from(h).map_err(big)?,
     );
     let mut pix = Pixmap::new_with_w_h(&Colorspace::device_rgb(), wi, hi, false)?;
     pix.clear_with(255)?;
@@ -215,10 +235,7 @@ pub(crate) fn export_pages(
             parts.push((name, tmp, approximated));
             progress(u32::try_from(n).unwrap_or(u32::MAX), total);
         }
-        for (name, tmp, _) in &parts {
-            std::fs::rename(tmp, name)?;
-        }
-        Ok(())
+        commit(&parts)
     })();
     match result {
         Ok(()) => Ok(parts
@@ -237,6 +254,55 @@ pub(crate) fn export_pages(
     }
 }
 
+/// Renames each `.part` to its name. A name that exists is first moved aside to `<name>.prev`;
+/// if any step fails, the files renamed so far are put back as they were (best effort: the
+/// rollback's own failures are ignored) and the error is returned; on success the moved-aside
+/// files are removed. So a rename that fails midway leaves the previous export as it was
+/// (review, fix round 2).
+fn commit(parts: &[(PathBuf, PathBuf, bool)]) -> Result<(), RenderError> {
+    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+    let mut failed: Option<std::io::Error> = None;
+    for (name, tmp, _) in parts {
+        let backup = if std::fs::symlink_metadata(name).is_ok() {
+            let mut aside = name.clone().into_os_string();
+            aside.push(".prev");
+            let aside = PathBuf::from(aside);
+            if let Err(e) = std::fs::rename(name, &aside) {
+                failed = Some(e);
+                break;
+            }
+            Some(aside)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(tmp, name) {
+            if let Some(aside) = &backup {
+                let _ = std::fs::rename(aside, name);
+            }
+            failed = Some(e);
+            break;
+        }
+        done.push((name, backup));
+    }
+    match failed {
+        None => {
+            for aside in done.iter().filter_map(|(_, b)| b.as_ref()) {
+                let _ = std::fs::remove_file(aside);
+            }
+            Ok(())
+        }
+        Some(e) => {
+            for (name, backup) in done.iter().rev() {
+                let _ = std::fs::remove_file(name);
+                if let Some(aside) = backup {
+                    let _ = std::fs::rename(aside, name);
+                }
+            }
+            Err(e.into())
+        }
+    }
+}
+
 /// One page recorded and written to `path`: PNG at its dpi (eraser masks as deep as its raster
 /// allows), SVG with masks [`MAX_MASKS`] deep. True when the drawing is approximated
 /// (`RgbaImage::approximated`).
@@ -251,6 +317,7 @@ fn write_page(
         PageFormat::Png(dpi) => {
             let scale = dpi as f32 / 72.0;
             let (w, h) = (edge(vp.size_pt.0, scale)?, edge(vp.size_pt.1, scale)?);
+            check_raster(w, h)?;
             let (list, stats) = record(vp, fonts, doc, mask_depth(u64::from(w) * u64::from(h)))?;
             let mut pix = raster(&list, w, h, scale)?;
             let res = i32::try_from(dpi).unwrap_or(i32::MAX);
@@ -267,7 +334,7 @@ fn write_page(
             stats
         }
     };
-    Ok(vp.truncated || stats.merged_layers > 0)
+    Ok(vp.truncated || stats.approximated())
 }
 
 #[cfg(test)]
@@ -307,6 +374,12 @@ mod tests {
             1,
             "at least one, so erasers still work"
         );
+        const {
+            assert!(
+                4 * MAX_RASTER_PIXELS <= MASK_BUDGET,
+                "one mask over the largest raster fits the budget"
+            )
+        };
         assert_eq!(mask_depth(0), MAX_MASKS);
         for px in [240 * 320, note(226.0), note(600.0)] {
             assert!(mask_depth(px) as u64 * 4 * px <= MASK_BUDGET, "{px}");
@@ -342,7 +415,10 @@ mod tests {
                 }
             }
             assert_eq!(deepest, 1, "{px} pixels");
-            assert!(px != px600 || deepest as u64 * 4 * px <= MASK_BUDGET);
+            assert!(
+                deepest as u64 * 4 * px <= MASK_BUDGET,
+                "within the budget at {px} pixels"
+            );
         }
     }
 }

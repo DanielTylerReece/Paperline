@@ -53,8 +53,9 @@ const GRAIN_IMAGE_PX: f64 = 16_777_216.0;
 /// size, so a larger one is left out (debug log).
 const MAX_IMAGE_PX: u64 = 1 << 26;
 
-/// Most eraser segments one replay fills into masks (the page budget measured as segments, as
-/// strokes are): an exact plan that would pass it merges masks instead (`layers::plan_within`).
+/// Most eraser segments one replay fills into masks: [`PAGE_INK_BUDGET`] measured at
+/// [`BYTES_PER_SEGMENT`] (about 121,000 fills, the controller's figure). An exact plan that would
+/// pass it merges masks instead (`layers::plan_within`) and the result is flagged `approximated`.
 const MASK_WORK_BUDGET: u64 = PAGE_INK_BUDGET / BYTES_PER_SEGMENT;
 
 /// Replays `vp` into `dev`: `ctm` maps points to the device (identity for a display list), `src`
@@ -122,6 +123,16 @@ pub(crate) struct ReplayStats {
     pub(crate) max_masks: usize,
     /// Layers whose exact eraser plan was over the work budget and merged its masks.
     pub(crate) merged_layers: usize,
+    /// Image assets left out for declaring more than [`MAX_IMAGE_PX`] pixels.
+    pub(crate) oversized_images: usize,
+}
+
+impl ReplayStats {
+    /// Something was left out or merged to stay within a budget (merged eraser masks, an
+    /// oversized image): with `VectorPage::truncated`, the result's `approximated` flag.
+    pub(crate) fn approximated(&self) -> bool {
+        self.merged_layers > 0 || self.oversized_images > 0
+    }
 }
 
 /// One replay's state.
@@ -489,9 +500,10 @@ impl Replay<'_> {
     }
 
     /// An image placed on the parallelogram of its quad's first three corners. One that does not
-    /// decode, or declares more than [`MAX_IMAGE_PX`] pixels, or has a corner beyond
-    /// [`COORD_LIMIT`], is left out (debug log, ids never logged).
-    fn image(&self, quad: &[[f32; 2]; 4], png: &[u8]) -> Result<(), RenderError> {
+    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged);
+    /// one that declares more than [`MAX_IMAGE_PX`] pixels is left out, counted in
+    /// `oversized_images` and logged as a warning with its size only.
+    fn image(&mut self, quad: &[[f32; 2]; 4], png: &[u8]) -> Result<(), RenderError> {
         let near = |v: f32| f64::from(v.abs()) <= COORD_LIMIT;
         if !quad.iter().flatten().all(|&v| near(v)) {
             tracing::debug!("image placement outside the drawable range; not drawn");
@@ -502,7 +514,14 @@ impl Replay<'_> {
             return Ok(());
         };
         if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PX {
-            tracing::debug!("image asset too large; not drawn");
+            // A resource cap, like the page budget: the result is flagged `approximated`.
+            self.stats.oversized_images += 1;
+            tracing::warn!(
+                width = image.width(),
+                height = image.height(),
+                limit = MAX_IMAGE_PX,
+                "image asset over its pixel limit; not drawn"
+            );
             return Ok(());
         }
         let [c0, c1, c2, c3] = *quad;
@@ -885,6 +904,61 @@ mod tests {
             "and is erased in the middle"
         );
         assert_eq!(px(&data, 30, 30), [0, 0, 255]);
+    }
+
+    /// A PNG that declares `w × h` pixels (IHDR, an empty IDAT and IEND, CRCs right): only its
+    /// header is ever read.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFF_u32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc(&body).to_be_bytes());
+            out
+        };
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(
+            b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        ));
+        png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    #[test]
+    fn an_image_over_its_size_cap_is_left_out_and_counted() {
+        let quad = [[-60.0, 40.0], [60.0, 40.0], [60.0, 160.0], [-60.0, 160.0]];
+        let image = |w, h| LayerItem::Image {
+            quad,
+            png: std::sync::Arc::from(png_header(w, h)),
+        };
+        // 9,000 × 9,000 = 81 M pixels, over the 64 Mi cap: left out, and the replay says so.
+        let (data, stats) = render_at(vec![image(9000, 9000)], MAX_MASKS);
+        assert_eq!(stats.oversized_images, 1);
+        assert_eq!(px(&data, 100, 100), [0, 0, 255], "not drawn");
+        // 4 × 4 is within the cap: not counted (it then fails to decode at draw time, which the
+        // display list swallows).
+        let (_, stats) = render_at(vec![image(4, 4)], MAX_MASKS);
+        assert_eq!(stats.oversized_images, 0);
     }
 
     #[test]
