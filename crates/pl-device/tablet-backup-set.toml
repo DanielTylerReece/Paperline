@@ -13,9 +13,9 @@
 # With these roots the local backup holds /etc/shadow (the tablet's root password hash) and the
 # tablet's SSH host private keys, in 0600 files inside 0700 folders: keep the backup folder private.
 #
-# Never add var, var/lib, var/lib/uboot or boot: the tablet's boot partition is left alone, and
-# build.rs refuses any root on, above or below that path. It also refuses dev, proc and sys and
-# anything below them: reading some kernel files changes the tablet's state.
+# Never add var or boot or anything below them: the tablet's boot partition is left alone (it is
+# mounted at /var/lib/uboot on a reMarkable 2), and build.rs refuses those roots. It also refuses
+# dev, proc and sys and anything below them: reading some kernel files changes the tablet's state.
 #
 # Alternative, the strict list of spec §11.4 (option a); replace the line below with:
 # roots = ["home/root/.local/share/remarkable/xochitl", "home/root/.config/remarkable",

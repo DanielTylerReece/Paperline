@@ -24,7 +24,11 @@
 //! - R5 reads every command line as the shell would: a forbidden program is found as the first
 //!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
 //!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
-//!   device paths and the boot environment are found anywhere.
+//!   device paths and the boot environment are found anywhere. A template file or build script
+//!   that exists must have its region. In the build script, which composes the backup command
+//!   lines, every string literal outside the region may hold only format placeholders, spaces
+//!   and colons, and no macro may make text (`stringify!`, `concat!`, `include*!`, `env!`), so
+//!   command text can only live in the scanned region.
 //! - The rest is textual on purpose: obvious, and a false positive is fixed by rewording a
 //!   comment.
 
@@ -529,12 +533,19 @@ fn findings(repo_root: &Path) -> Vec<String> {
             Err(_) => continue,
         };
         let regions = command_regions(&text);
-        if regions.is_empty() && required && device_crate {
+        // A file that exists must have its region: without one it would pass unscanned. Only a
+        // missing build script is optional (the crate may have none).
+        if regions.is_empty() {
             findings.push(format!("{rel}: no `{BEGIN}` … `{END}` region (R5)"));
         }
         let region = regions.join("\n");
         for problem in shell_problems(&region) {
             findings.push(format!("{rel}: command line {problem} (R5)"));
+        }
+        if rel == BUILD {
+            for problem in build_script_problems(&text) {
+                findings.push(format!("{rel}: {problem} (R5)"));
+            }
         }
     }
     findings
@@ -1523,6 +1534,121 @@ fn string_literals(text: &str) -> Vec<String> {
     literals
 }
 
+/// R5 for the build script: everything that can reach a generated command line must sit in
+/// the scanned region. Outside it, every string literal may hold only format placeholders,
+/// spaces and colons (`placeholder_only`), and no macro may make text from tokens, files or the
+/// environment. One phrase per problem.
+fn build_script_problems(text: &str) -> Vec<String> {
+    let outside = outside_regions(text);
+    let mut problems = BTreeSet::new();
+    for literal in string_literals(&outside) {
+        if !placeholder_only(&literal) {
+            let shown: String = literal.chars().take(40).collect();
+            problems.insert(format!(
+                "a string literal outside the command-line region holds text: {shown:?}"
+            ));
+        }
+    }
+    match text.parse::<TokenStream>() {
+        Ok(stream) => {
+            for name in text_macros(stream) {
+                problems.insert(format!("makes text with a macro: {name}!"));
+            }
+        }
+        Err(_) => {
+            problems.insert("cannot be read as Rust tokens".to_owned());
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Macros that turn tokens, files or the environment into text, which no literal check sees.
+const TEXT_MACROS: [&str; 7] = [
+    "concat",
+    "env",
+    "include",
+    "include_bytes",
+    "include_str",
+    "option_env",
+    "stringify",
+];
+
+/// The `TEXT_MACROS` invoked anywhere in `stream`.
+fn text_macros(stream: TokenStream) -> Vec<String> {
+    let mut found = Vec::new();
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let name = ident_name(ident);
+                let bang =
+                    matches!(trees.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                if bang && TEXT_MACROS.contains(&name.as_str()) {
+                    found.push(name);
+                }
+            }
+            TokenTree::Group(group) => found.extend(text_macros(group.stream())),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The lines of `text` outside every command-line region, markers excluded.
+fn outside_regions(text: &str) -> String {
+    let mut inside = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        match line.trim() {
+            BEGIN => inside = true,
+            END => inside = false,
+            _ if inside => {}
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Whether `literal` is made only of format placeholders (`{}`, `{name}` or `{0}`, each with an
+/// optional `:?` or `:#?`), spaces and colons. Colons separate a file name from an error in the
+/// build script's messages; a colon cannot redirect, chain or start a program. Newlines, tabs
+/// and every other character are refused: a separator between two scanned texts could start a
+/// new command.
+fn placeholder_only(literal: &str) -> bool {
+    let mut rest = literal;
+    loop {
+        let Some(c) = rest.chars().next() else {
+            return true;
+        };
+        if c == ' ' || c == ':' {
+            rest = rest.get(1..).unwrap_or_default();
+            continue;
+        }
+        let Some(open) = rest.strip_prefix('{') else {
+            return false;
+        };
+        let Some((inner, after)) = open.split_once('}') else {
+            return false;
+        };
+        let (argument, spec) = inner.split_once(':').unwrap_or((inner, ""));
+        let named = argument
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && argument
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let numbered = argument.chars().all(|c| c.is_ascii_digit());
+        if !(named || numbered) || !matches!(spec, "" | "?" | "#?") {
+            return false;
+        }
+        rest = after;
+    }
+}
+
 /// Lines between the command-line markers.
 fn command_regions(text: &str) -> Vec<&str> {
     let mut inside = false;
@@ -2310,5 +2436,129 @@ mod tests {
             ),
             ["x\ny\t\"z\"AB", "cd"]
         );
+    }
+
+    /// A build script shaped like `crates/pl-device/build.rs`: all text in the command-line
+    /// region; outside it, literals hold only placeholders, spaces and colons.
+    const GOOD_BUILD: &str = r#"// BEGIN COMMAND LINES
+const HEAD: &str = "cd / && s=0 && for r in ";
+const TAIL: &str = "; do if [ -e \"$r\" ]; then du -sk \"$r\" || s=1; fi; done; exit $s";
+const DATA: &str = "tablet-backup-set.toml";
+const SEP: &str = " ";
+// END COMMAND LINES
+fn main() -> Result<(), String> {
+    // A comment outside the region may say anything: "rm -rf" > x.
+    let joined = [DATA].join(SEP);
+    let line = format!("{HEAD}{joined}{TAIL}");
+    let text = std::fs::read_to_string(DATA).map_err(|e| format!("{DATA}: {e}"))?;
+    let shown = format!("{}: {line:?} {text:#?} {0}", DATA);
+    let _ = (shown, " ");
+    Ok(())
+}
+"#;
+
+    /// The device findings for a repository whose build script is `text`.
+    fn build_findings(text: &str) -> String {
+        rules(&findings(repo(&[(BUILD, text)]).path()))
+    }
+
+    #[test]
+    fn a_build_script_with_all_its_text_in_the_region_passes() {
+        assert_eq!(build_findings(GOOD_BUILD), "");
+    }
+
+    /// The D4 review's three mutations of the build script (Important 1): each fails the gate.
+    #[test]
+    fn the_reviewed_build_script_mutations_are_found() {
+        // 1. A deleting find action inside the region.
+        let delete = GOOD_BUILD.replace("du -sk", "find . -delete -o du -sk");
+        assert!(
+            build_findings(&delete).contains("command line contains \"-delete\" (R5)"),
+            "{}",
+            build_findings(&delete)
+        );
+        // 2. A redirection appended to the composition in main, outside the region.
+        let redirect = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL} > x\"");
+        assert_ne!(redirect, GOOD_BUILD);
+        assert!(
+            build_findings(&redirect).contains("outside the command-line region holds text"),
+            "{}",
+            build_findings(&redirect)
+        );
+        // 3. The markers renamed (no region any more) and rm in the tail.
+        let renamed = GOOD_BUILD
+            .replace("// BEGIN COMMAND LINES", "// BEGIN LINES")
+            .replace("// END COMMAND LINES", "// END LINES")
+            .replace("du -sk", "rm -rf");
+        let found = build_findings(&renamed);
+        assert!(found.contains("no `// BEGIN COMMAND LINES`"), "{found}");
+        assert!(
+            found.contains("outside the command-line region holds text"),
+            "{found}"
+        );
+    }
+
+    /// An existing build script must have its region; only a missing build script is optional.
+    #[test]
+    fn a_build_script_without_its_region_fails() {
+        let found = build_findings("fn main() {}\n");
+        assert!(
+            found.contains("build.rs: no `// BEGIN COMMAND LINES`"),
+            "{found}"
+        );
+        assert!(!rules(&findings(repo(&[]).path())).contains("build.rs"));
+    }
+
+    #[test]
+    fn literals_outside_the_region_may_hold_only_placeholders_spaces_and_colons() {
+        for good in [
+            "",
+            " ",
+            "{}",
+            "{e}",
+            "{0}{1}",
+            "{DATA}: {e}",
+            "{root:?} {b:#?}",
+            "{HEAD}{joined}{TAIL}",
+            "{_x:}",
+        ] {
+            assert!(placeholder_only(good), "{good:?}");
+        }
+        for bad in [
+            "x", "{a} b", "{{", "}}", "{a:>8}", "{a", "a}", "{a.b}", "{-}", "{a}>{b}", "{a};{b}",
+            "{a}|{b}", "{a}\n{b}", "{a}\t{b}", "{a}&{b}",
+        ] {
+            assert!(!placeholder_only(bad), "{bad:?}");
+        }
+        // Escapes are read: "\x3e" is a `>`.
+        let escaped = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL}\\x3ex\"");
+        assert!(build_findings(&escaped).contains("holds text"));
+        // Byte strings and raw strings are literals too.
+        for literal in ["b\"etc > x\"", "r\"> x\"", "r#\"> x\"#"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({literal}, shown);"),
+            );
+            assert!(build_findings(&text).contains("holds text"), "{literal}");
+        }
+    }
+
+    /// Macros that make text from tokens, files or the environment would bypass the literal
+    /// check, so the build script may not use them.
+    #[test]
+    fn text_making_macros_in_the_build_script_are_found() {
+        for call in [
+            "stringify!(rm)",
+            "concat!(1, 2)",
+            "include_str!(DATA)",
+            "include_bytes!(DATA)",
+            "include!(DATA)",
+            "env!(DATA)",
+            "option_env!(DATA)",
+        ] {
+            let text = GOOD_BUILD.replace("Ok(())", &format!("let _ = {call};\n    Ok(())"));
+            let found = build_findings(&text);
+            assert!(found.contains("makes text with a macro"), "{call}: {found}");
+        }
     }
 }
