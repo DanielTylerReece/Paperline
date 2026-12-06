@@ -2,6 +2,7 @@
 //! `cargo xtask render-demo | golden | calib-scrub`: thin launchers for pl-render's examples and
 //! golden tests, so xtask itself never links MuPDF. Task C11a.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// A parsed render command.
@@ -46,8 +47,44 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
+/// The warning `run` prints when `render-demo` has no directory and `CARGO_TARGET_DIR`
+/// (`target_dir`) is set but not valid Unicode: [`cargo_line`] passes arguments as `String`s
+/// (the plan's signature), so it falls back to `target/render-demo` rather than a lossy copy
+/// naming some other directory. `None` in every other case.
+fn fallback_warning(cmd: &Command, target_dir: Option<&OsStr>) -> Option<String> {
+    match (cmd, target_dir) {
+        (Command::RenderDemo { out: None }, Some(dir))
+            if !dir.is_empty() && dir.to_str().is_none() =>
+        {
+            Some(format!(
+                "render-demo: warning: CARGO_TARGET_DIR ({}) is not valid Unicode; writing to \
+                 target/render-demo in the workspace instead\n",
+                Path::new(dir).display()
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The error `run` stops with when the command's directory, made absolute, is not valid Unicode:
+/// [`cargo_line`] passes it as a `String`, and a lossy copy would name another directory.
+fn non_unicode_dir(cmd: &Command) -> Option<String> {
+    let (name, dir) = match cmd {
+        Command::RenderDemo { out: Some(dir) } => ("render-demo", dir),
+        Command::CalibScrub { dir } => ("calib-scrub", dir),
+        _ => return None,
+    };
+    dir.to_str().is_none().then(|| {
+        format!(
+            "{name}: the directory {} is not valid Unicode; give one that is\n",
+            dir.display()
+        )
+    })
+}
+
 /// The default `render-demo` directory: `$CARGO_TARGET_DIR/render-demo` when the variable is
-/// set (and Unicode), else `target/render-demo`, which `run` resolves against the workspace root.
+/// set (and Unicode), else `target/render-demo`, which `run` resolves against the workspace root
+/// (with [`fallback_warning`] when the variable is set but not Unicode).
 fn default_demo_dir() -> String {
     match std::env::var("CARGO_TARGET_DIR") {
         Ok(dir) if !dir.is_empty() => Path::new(&dir).join("render-demo").display().to_string(),
@@ -145,6 +182,13 @@ pub fn run(args: &[String], cwd: &Path) -> (u8, String, String) {
         );
     }
     let cmd = resolve(cmd, cwd);
+    if let Some(e) = non_unicode_dir(&cmd) {
+        return (2, String::new(), e);
+    }
+    if let Some(w) = fallback_warning(&cmd, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
+        // Printed before cargo starts, not with the returned stderr after it ends.
+        eprint!("{w}");
+    }
     let (line, env) = cargo_line(&cmd);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut child = std::process::Command::new(cargo);
@@ -332,6 +376,57 @@ mod tests {
             resolve(Command::Golden { approve: true }, cwd),
             Command::Golden { approve: true }
         );
+    }
+
+    #[test]
+    fn a_non_unicode_target_dir_warns_and_a_non_unicode_directory_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"/tmp/c11a-\xff");
+        let warning = fallback_warning(&Command::RenderDemo { out: None }, Some(bad)).unwrap();
+        assert!(
+            warning.starts_with("render-demo: warning: CARGO_TARGET_DIR (")
+                && warning.contains("writing to target/render-demo"),
+            "{warning}"
+        );
+        let unicode = OsStr::new("/tmp/c11a-ok");
+        assert_eq!(
+            fallback_warning(&Command::RenderDemo { out: None }, Some(unicode)),
+            None
+        );
+        assert_eq!(
+            fallback_warning(&Command::RenderDemo { out: None }, None),
+            None
+        );
+        assert_eq!(
+            fallback_warning(&Command::RenderDemo { out: None }, Some(OsStr::new(""))),
+            None
+        );
+        let given = Command::RenderDemo {
+            out: Some(PathBuf::from("demo")),
+        };
+        assert_eq!(
+            fallback_warning(&given, Some(bad)),
+            None,
+            "a directory was given"
+        );
+        assert_eq!(non_unicode_dir(&given), None);
+        let lossy = Command::RenderDemo {
+            out: Some(PathBuf::from(bad)),
+        };
+        assert!(
+            non_unicode_dir(&lossy)
+                .unwrap()
+                .starts_with("render-demo: the directory ")
+        );
+        let scrub = Command::CalibScrub {
+            dir: PathBuf::from(bad),
+        };
+        assert!(
+            non_unicode_dir(&scrub)
+                .unwrap()
+                .starts_with("calib-scrub: the directory ")
+        );
+        assert_eq!(non_unicode_dir(&Command::Golden { approve: true }), None);
     }
 
     #[test]
