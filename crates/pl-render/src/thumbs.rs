@@ -17,7 +17,12 @@
 //! The disk cache is Paperline's own: directories are created mode 0700 and files 0600 (spec
 //! §8.2), each file is written as a uniquely named `.part` and renamed into place, and a file that
 //! cannot be read or decoded is deleted and treated as a miss. Only exact drawings are written
-//! (an `approximated` render stays in memory), so a thumbnail read back from disk is exact.
+//! (an `approximated` render stays in memory), so a thumbnail read back from disk is exact. The
+//! directory carries a `CACHEDIR.TAG` and holds at most about [`THUMB_DISK_BUDGET`]: a write that
+//! takes it over the budget starts a pass on a background thread that deletes the least recently
+//! used thumbnails (by modification time, which a disk hit refreshes at most once a day) down to
+//! 90 % of it; when a thumbnailer starts, a pass also deletes `.part` files older than an hour and
+//! files that are not thumbnails by name (`disk`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -34,6 +39,8 @@
     )
 )]
 
+mod disk;
+
 use std::borrow::Cow;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -41,6 +48,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use mupdf::{Colorspace, Image, ImageFormat, Pixmap};
 use pl_format::ids::{DocId, Hash, PageId};
@@ -59,10 +67,17 @@ use crate::vector::FontSet;
 /// is hidden or under memory pressure ([`Thumbnailer::set_mode`]).
 pub const THUMB_BUDGET: usize = 32 << 20;
 
-/// The first bytes hashed by [`thumb_content_hash`]: they version the layout. Change the `1` when
-/// the layout changes, or when thumbnails are drawn differently in a way the hashed inputs do not
-/// capture, so that thumbnails already on disk are no longer found.
-const HASH_LAYOUT: &[u8] = b"paperline-thumb\x001\x00";
+/// The disk budget of one thumbnail cache directory (controller decision): 256 MiB. Past it, the
+/// least recently used thumbnails are deleted down to 90 % of it.
+pub const THUMB_DISK_BUDGET: u64 = 256 << 20;
+
+/// The version of the key layout, hashed first by [`thumb_content_hash`] (the `1` in
+/// `"paperline-thumb\0" "1\0"`). Bump it when the layout changes, or when thumbnails are drawn
+/// differently in a way the hashed inputs do not capture (template look-alikes, compositing, pen
+/// formulas without a `pen-models.toml` version change), so thumbnails already on disk are no
+/// longer found. `tests/thumbs.rs` pins the pixels of a set of thumbnails to make a forgotten bump
+/// fail.
+const THUMB_KEY_LAYOUT: u32 = 1;
 
 /// `estimated_items` for the memory cache, a sizing hint (eviction goes by weight): about the
 /// number of 240 × 320 thumbnails in [`THUMB_BUDGET`], doubled for narrower ones.
@@ -120,13 +135,24 @@ pub struct Thumbnailer {
     mem: Cache<ThumbKey, Arc<RgbaImage>, ThumbWeighter>,
     /// A failed disk write was logged as a warning: later ones are logged at debug level.
     warned: AtomicBool,
+    /// The directory's disk budget and its maintenance passes.
+    disk: Arc<disk::Disk>,
 }
 
 impl Thumbnailer {
     /// Thumbnails cached in `dir`, with `mem_budget` bytes of them in memory ([`THUMB_BUDGET`] in
-    /// the app). Creates nothing: `dir` and its subdirectories are created by the first
-    /// [`Thumbnailer::make`].
+    /// the app) and at most about [`THUMB_DISK_BUDGET`] on disk. Creates nothing: `dir` and its
+    /// subdirectories are created by the first [`Thumbnailer::make`]. Does no I/O on the caller's
+    /// thread: it starts the directory's startup pass (stale `.part` files and files that are not
+    /// thumbnails deleted, the bytes on disk counted, the least recently used evicted if over the
+    /// budget) on a short-lived background thread, which touches only a directory that carries
+    /// Paperline's `CACHEDIR.TAG`.
     pub fn new(dir: PathBuf, mem_budget: usize) -> Thumbnailer {
+        Thumbnailer::with_budgets(dir, mem_budget, THUMB_DISK_BUDGET)
+    }
+
+    /// [`Thumbnailer::new`] with a disk budget of `disk_budget` bytes.
+    fn with_budgets(dir: PathBuf, mem_budget: usize, disk_budget: u64) -> Thumbnailer {
         let full = mem_budget as u64;
         let mem = match OptionsBuilder::new()
             .estimated_items_capacity(ESTIMATED_THUMBS)
@@ -144,19 +170,23 @@ impl Thumbnailer {
             // at one shard as well.
             Err(_) => Cache::with_weighter(32, full, ThumbWeighter),
         };
+        let disk = disk::Disk::new(dir.clone(), disk_budget);
+        disk.start(disk::Pass::Startup);
         Thumbnailer {
             dir,
             full,
             budget: Mutex::new(full),
             mem,
             warned: AtomicBool::new(false),
+            disk,
         }
     }
 
     /// The thumbnail `key` from memory, else from its file on disk (then kept in memory); `None`
     /// when neither has it. Never renders. A file that cannot be read or is not a PNG of
     /// `key.width_px` RGB pixels across is deleted and is a miss (logged at debug level without
-    /// its path), so the caller makes it again.
+    /// its path), so the caller makes it again. A disk hit sets the file's modification time to
+    /// now when it is more than a day off, so eviction keeps what is used.
     ///
     /// Reads and decodes a file on the caller's thread with MuPDF's shared context: call it on a
     /// background thread, never on the GUI thread.
@@ -165,8 +195,8 @@ impl Thumbnailer {
             return Some(image);
         }
         let path = self.file_of(key);
-        let bytes = match read_capped(&path, MAX_FILE_BYTES) {
-            Ok(bytes) => bytes,
+        let (file, bytes) = match read_capped(&path, MAX_FILE_BYTES) {
+            Ok(read) => read,
             Err(e) if e.kind() == ErrorKind::NotFound => return None,
             Err(_) => {
                 discard(&path);
@@ -177,6 +207,7 @@ impl Thumbnailer {
             discard(&path);
             return None;
         };
+        disk::touch_if_stale(&file, SystemTime::now());
         let image = Arc::new(image);
         self.mem.insert(*key, Arc::clone(&image));
         Some(image)
@@ -195,7 +226,9 @@ impl Thumbnailer {
     ///
     /// A thumbnail that cannot be written to disk (disk full, unwritable directory) is still kept
     /// in memory and returned, so the library keeps working (spec §13.1); the failure is logged by
-    /// kind only, as a warning the first time and at debug level after that.
+    /// kind only, as a warning the first time and at debug level after that. A write that takes
+    /// the directory over [`THUMB_DISK_BUDGET`] starts an eviction pass on a background thread
+    /// (never deleting the file just written); `make` does not wait for it.
     ///
     /// Renders on the caller's thread with MuPDF's shared context and writes a file: call it on a
     /// background thread, never on the GUI thread.
@@ -245,8 +278,9 @@ impl Thumbnailer {
     }
 
     /// `image` as a PNG at `key`'s path: the directories created private if missing (and
-    /// tightened to 0700 if not), the file written as a new 0600 `.part` and renamed over the
-    /// name. A failed write removes its `.part`.
+    /// tightened to 0700 if not) and tagged with `CACHEDIR.TAG`, the file written as a new 0600
+    /// `.part` and renamed over the name, then counted against the disk budget. A failed write
+    /// removes its `.part`.
     fn write(&self, key: &ThumbKey, image: &RgbaImage) -> Result<(), RenderError> {
         let png = encode_png(image)?;
         let path = self.file_of(key);
@@ -259,12 +293,15 @@ impl Thumbnailer {
             .create(shard)?;
         private(&self.dir)?;
         private(shard)?;
+        disk::ensure_tag(&self.dir)?;
         let tmp = part_path(&path);
         let written = write_new(&tmp, &png).and_then(|()| fs::rename(&tmp, &path));
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        Ok(written?)
+        written?;
+        self.disk.wrote(png.len() as u64, &path);
+        Ok(())
     }
 
     /// Logs a failed disk write by kind only (never the path): a warning the first time.
@@ -305,7 +342,8 @@ impl Thumbnailer {
 /// descriptor's, `hide_template` its local "hide template" state and `pens_version`
 /// [`PenRegistry::version`].
 ///
-/// The bytes hashed, in order: `"paperline-thumb\0" "1\0"` (the layout's version); `rm` as `1`
+/// The bytes hashed, in order: `"paperline-thumb\0"`, the layout's version `THUMB_KEY_LAYOUT` in
+/// decimal (now `1`) and `\0`; `rm` as `1`
 /// and its 32 bytes, or `0` and 32 zero bytes; the background as `N`, or `P`, the PDF's hash and
 /// the page as 4 big-endian bytes, or `TB` and the built-in name, or `TM` and the Methods
 /// template's hash; the template name as `0` (none) or `1` and the name; `hide_template` as one
@@ -319,7 +357,10 @@ pub fn thumb_content_hash(
     pens_version: u32,
 ) -> Hash {
     let mut b = Vec::with_capacity(160);
-    b.extend_from_slice(HASH_LAYOUT);
+    b.extend_from_slice(b"paperline-thumb\0");
+    // Writing to a Vec cannot fail.
+    let _ = write!(b, "{THUMB_KEY_LAYOUT}");
+    b.push(0);
     match rm {
         Some(h) => {
             b.push(1);
@@ -425,11 +466,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-/// The bytes of `path`; an `InvalidData` error when it is longer than `cap` bytes (nothing past
-/// `cap + 1` is read).
-fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+/// `path` opened and its bytes; an `InvalidData` error when it is longer than `cap` bytes (nothing
+/// past `cap + 1` is read).
+fn read_capped(path: &Path, cap: u64) -> io::Result<(File, Vec<u8>)> {
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
-    File::open(path)?
+    (&file)
         .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
@@ -438,7 +480,7 @@ fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
             "thumbnail file over its size limit",
         ));
     }
-    Ok(bytes)
+    Ok((file, bytes))
 }
 
 /// Deletes the unusable cache file `path` (best effort) and says so without its path.
@@ -681,7 +723,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, b"12345").unwrap();
-        assert_eq!(read_capped(&path, 5).unwrap(), b"12345");
+        assert_eq!(read_capped(&path, 5).unwrap().1, b"12345");
         assert_eq!(
             read_capped(&path, 4).unwrap_err().kind(),
             ErrorKind::InvalidData
@@ -706,6 +748,57 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn the_startup_pass_counts_the_directory_and_a_write_past_the_disk_budget_evicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<ThumbKey> = (0..6).map(|i| key(i, 32)).collect();
+        let first = Thumbnailer::with_budgets(dir.path().to_owned(), THUMB_BUDGET, u64::MAX);
+        for (i, k) in keys.iter().enumerate() {
+            first.keep(*k, &Arc::new(image(32, 40, i as u8)));
+        }
+        first.disk.wait_idle();
+        let now = SystemTime::now();
+        let on_disk = |t: &Thumbnailer, k: &ThumbKey| {
+            std::fs::metadata(t.file_of(k))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        for (i, k) in keys.iter().enumerate() {
+            // Key 0 is the least recently used.
+            File::options()
+                .write(true)
+                .open(first.file_of(k))
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(3600 * (10 - i as u64)))
+                .unwrap();
+        }
+        let total: u64 = keys.iter().map(|k| on_disk(&first, k)).sum();
+
+        let budget = total + 1;
+        let t = Thumbnailer::with_budgets(dir.path().to_owned(), THUMB_BUDGET, budget);
+        t.disk.wait_idle();
+        assert_eq!(
+            t.disk.usage(),
+            total,
+            "the startup pass counts what is there"
+        );
+        assert!(keys.iter().all(|k| t.file_of(k).exists()), "under budget");
+
+        let new = key(99, 32);
+        t.keep(new, &Arc::new(image(32, 40, 99)));
+        t.disk.wait_idle();
+        let left: u64 = keys.iter().chain([&new]).map(|k| on_disk(&t, k)).sum();
+        assert!(left <= budget * 9 / 10, "{left} of {budget}");
+        assert_eq!(t.disk.usage(), left);
+        assert!(t.file_of(&new).exists(), "never the file just written");
+        assert!(
+            !t.file_of(&keys[0]).exists(),
+            "the least recently used goes first"
+        );
+        assert!(t.file_of(&keys[5]).exists());
+        assert!(t.get(&keys[0]).is_none(), "an evicted thumbnail is a miss");
     }
 
     #[test]

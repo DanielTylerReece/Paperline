@@ -14,7 +14,9 @@ use pl_render::geom::{
 };
 use pl_render::pens::PenRegistry;
 use pl_render::template_draw::builtin_template;
-use pl_render::thumbs::{THUMB_BUDGET, ThumbKey, Thumbnailer, thumb_content_hash};
+use pl_render::thumbs::{
+    THUMB_BUDGET, THUMB_DISK_BUDGET, ThumbKey, Thumbnailer, thumb_content_hash,
+};
 use pl_render::vector::{FontFace, FontSet, TextLine};
 
 fn note(rm: Vec<u8>) -> ExportPage {
@@ -46,14 +48,21 @@ fn key(page: u128, hash: Hash, width: u32) -> ThumbKey {
     }
 }
 
+/// Files under `dir` other than the cache directory's `CACHEDIR.TAG` (the brief's tests count
+/// thumbnails; the tag was added with the disk budget).
 fn files_in(dir: &Path) -> usize {
     walk(dir)
+}
+
+fn is_tag(e: &std::fs::DirEntry) -> bool {
+    e.file_name() == "CACHEDIR.TAG"
 }
 
 fn walk(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .map(|it| {
             it.flatten()
+                .filter(|e| !is_tag(e))
                 .map(|e| {
                     if e.path().is_dir() {
                         walk(&e.path())
@@ -68,7 +77,11 @@ fn walk(dir: &Path) -> usize {
 
 fn walkdir(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
+    for e in std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| !is_tag(e))
+    {
         if e.path().is_dir() {
             out.extend(walkdir(&e.path()))
         } else {
@@ -608,4 +621,288 @@ fn a_thumbnailer_is_shared_across_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<Thumbnailer>();
     shared::<ThumbKey>();
+}
+
+#[test]
+fn the_cache_directory_is_tagged_for_backup_tools_on_the_first_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("thumbs");
+    let t = Thumbnailer::new(cache.clone(), THUMB_BUDGET);
+    let rm = fixtures::dense_page(13, 100);
+    t.make(
+        key(1, Hash::of(&rm), 128),
+        &note(rm),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+    )
+    .unwrap();
+    let tag = std::fs::read(cache.join("CACHEDIR.TAG")).unwrap();
+    assert!(tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55\n"));
+    assert_eq!(mode(&cache.join("CACHEDIR.TAG")), 0o600);
+    assert_eq!(THUMB_DISK_BUDGET, 256 << 20);
+}
+
+#[test]
+fn a_disk_hit_records_the_access_at_most_once_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let rm = fixtures::dense_page(14, 100);
+    let k = key(1, Hash::of(&rm), 128);
+    Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
+        .make(
+            k,
+            &note(rm),
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            None,
+        )
+        .unwrap();
+    let file = path_of(dir.path(), &k);
+    let hours = |h: u64| std::time::Duration::from_secs(h * 3600);
+    let set = |t: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+    let mtime = || std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    let read_at = std::time::SystemTime::now() - hours(23);
+    set(read_at);
+    assert!(
+        Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
+            .get(&k)
+            .is_some()
+    );
+    assert_eq!(mtime(), read_at, "read within the day: no write");
+
+    set(std::time::SystemTime::now() - hours(25));
+    let before = std::time::SystemTime::now();
+    assert!(
+        Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
+            .get(&k)
+            .is_some()
+    );
+    assert!(mtime() >= before, "older than a day: the hit is recorded");
+}
+
+/// Renders `page` as a `width` px thumbnail and returns `(width, height, SHA-256 of the pixels)`.
+fn pixels(
+    t: &Thumbnailer,
+    n: u128,
+    width: u32,
+    page: &ExportPage,
+    pdf: Option<&Path>,
+) -> (u32, u32, String) {
+    let img = t
+        .make(
+            key(n, Hash::of(&n.to_be_bytes()), width),
+            page,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            pdf,
+        )
+        .unwrap();
+    assert!(!img.approximated);
+    (img.width, img.height, Hash::of(&img.data).to_hex())
+}
+
+/// A 4 × 4 RGB PNG in four colours (an image asset for the compositing case).
+fn small_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 4, 4);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let data: Vec<u8> = (0..16_u8)
+        .flat_map(|i| match (i % 4 < 2, i / 8 == 0) {
+            (true, true) => [200, 40, 40],
+            (false, true) => [40, 160, 60],
+            (true, false) => [30, 60, 200],
+            (false, false) => [230, 200, 30],
+        })
+        .collect();
+    enc.write_header().unwrap().write_image_data(&data).unwrap();
+    out
+}
+
+#[test]
+fn thumbnails_are_drawn_as_pinned() {
+    // A change of what these thumbnails look like (template look-alikes, compositing, pens) leaves
+    // their keys as they were, so thumbnails already on disk would go on showing the old drawing
+    // unless THUMB_KEY_LAYOUT is bumped. A pen-models.toml change that bumps that file's own
+    // version already changes every key: then only the pins need updating.
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().join("thumbs"), THUMB_BUDGET);
+    let mut got: Vec<(String, (u32, u32, String))> = Vec::new();
+
+    // Each built-in template family on an empty note page, at the library's largest width (512
+    // px): at 160 px the 2-unit dots of `Dots` cover no pixel sample.
+    for (i, name) in [
+        "Blank",
+        "P Lines medium",
+        "P Grid medium",
+        "P Grid margin med",
+        "P Dots M",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            pl_render::template_draw::template_names().contains(&name),
+            "{name}"
+        );
+        let prims = builtin_template(name, NOTE_W, NOTE_H);
+        assert_eq!(prims.is_empty(), name == "Blank", "{name} draws");
+        let mut page = note(Vec::new());
+        page.rm_bytes = None;
+        page.desc.background = Background::Template(TemplateRef::Builtin(name.to_owned()));
+        page.template = Some(prims);
+        got.push((name.to_owned(), pixels(&t, i as u128, 512, &page, None)));
+    }
+
+    // Every pen, colour and width on one page.
+    got.push((
+        "pen matrix".to_owned(),
+        pixels(&t, 10, 160, &note(fixtures::pen_matrix_page(1)), None),
+    ));
+
+    // Ink, an image and a template: strokes on either side of a decoded image, over a grid.
+    let rm = fixtures::image_page(2);
+    let scene_file = pl_format::rm::file::RmFile::parse(&rm).unwrap();
+    let asset = pl_render::ink::tessellate_page(
+        &scene_file.scene().unwrap(),
+        &PenRegistry::builtin(),
+        0.25,
+        0,
+    )
+    .images[0]
+        .asset;
+    let mut page = note(rm);
+    page.images = vec![(asset, Arc::from(small_png()))];
+    page.desc.background = Background::Template(TemplateRef::Builtin("P Grid small".to_owned()));
+    page.template = Some(builtin_template("P Grid small", NOTE_W, NOTE_H));
+    got.push((
+        "ink, image, template".to_owned(),
+        pixels(&t, 11, 160, &page, None),
+    ));
+
+    let mut no_image = page.clone();
+    no_image.images.clear();
+    assert_ne!(
+        pixels(&t, 13, 160, &no_image, None).2,
+        got.last().unwrap().1.2,
+        "the image asset decodes and is drawn"
+    );
+
+    // A PDF page under a highlighter stroke, a text highlight and ballpoint strokes.
+    let src = dir.path().join("a.pdf");
+    let pdf = pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 3);
+    std::fs::write(&src, &pdf).unwrap();
+    let doc = fixtures::pdf_shell(3, pdf, 2, &[0]);
+    let annotated = doc
+        .files
+        .iter()
+        .find(|(name, _)| name.ends_with(".rm"))
+        .map(|(_, bytes)| bytes.clone())
+        .unwrap();
+    let mut page = note(annotated);
+    page.desc.geometry = PageGeometry::pdf_backed(
+        0,
+        &PdfPageBox {
+            crop_w_pt: 612.0,
+            crop_h_pt: 792.0,
+            rotate: 0,
+        },
+    );
+    page.desc.background = Background::Pdf {
+        source: Hash::of(b"a.pdf"),
+        page: 0,
+    };
+    got.push((
+        "PDF page, highlighter, highlight, ink".to_owned(),
+        pixels(&t, 12, 160, &page, Some(&src)),
+    ));
+
+    let distinct: HashSet<&String> = got.iter().map(|(_, (_, _, h))| h).collect();
+    assert_eq!(
+        distinct.len(),
+        got.len(),
+        "every case draws something different"
+    );
+    let pins: [(&str, (u32, u32, &str)); 8] = [
+        (
+            "Blank",
+            (
+                512,
+                683,
+                "9834dd31656e76a0ee99bb8b4e3b69a99cfe1c792b3e4e6bef7cac5e85ff81be",
+            ),
+        ),
+        (
+            "P Lines medium",
+            (
+                512,
+                683,
+                "17410c44df619f7e8854773fec128fed9c5641e9f9584d17632a33048998c4fe",
+            ),
+        ),
+        (
+            "P Grid medium",
+            (
+                512,
+                683,
+                "335bd43cd3000b4f98e4686bff7319e22d1954eb677a21e223f23f7a4f0bcff4",
+            ),
+        ),
+        (
+            "P Grid margin med",
+            (
+                512,
+                683,
+                "5f43e24ca302467b1c17b27c5b075900fb0aaaa6e0014e5af589aae6f38530a6",
+            ),
+        ),
+        (
+            "P Dots M",
+            (
+                512,
+                683,
+                "96697364f154a53765b6a7f31b52b81d8a5bbe58e176db2047228bb9e33e05e1",
+            ),
+        ),
+        (
+            "pen matrix",
+            (
+                160,
+                213,
+                "7913c9617deca568c0bb71f5ded0e2eed87ac96e4dba227d4193bbce27d5c0c9",
+            ),
+        ),
+        (
+            "ink, image, template",
+            (
+                160,
+                213,
+                "600af63a4900d82c4266db1e521d267450eb5754ff3f5445d85612a84d4d844f",
+            ),
+        ),
+        (
+            "PDF page, highlighter, highlight, ink",
+            (
+                160,
+                207,
+                "5ed7c7327595888ed946b90f24eca7bef65163c28dc1567c840b95b72ee75a20",
+            ),
+        ),
+    ];
+    let want: Vec<(String, (u32, u32, String))> = pins
+        .iter()
+        .map(|(n, (w, h, p))| ((*n).to_owned(), (*w, *h, (*p).to_owned())))
+        .collect();
+    assert_eq!(
+        got, want,
+        "thumbnail output changed: bump THUMB_KEY_LAYOUT (the '1' in the layout tag) and update these pins"
+    );
 }
