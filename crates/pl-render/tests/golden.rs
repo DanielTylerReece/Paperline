@@ -387,6 +387,27 @@ fn the_colour_guard_fails_a_red_blue_swap_on_every_colour_golden() {
 }
 
 #[test]
+fn the_case_lists_name_every_approved_golden() {
+    // The swap test renders `CASES` and requires the coloured ones to be `COLOUR_CASES`; this
+    // ties `CASES` to the approved PNGs, so a golden added without being listed fails here. An
+    // approval run is writing the PNGs, so it is checked on the checking run only.
+    if std::env::var_os("PL_GOLDEN_APPROVE").is_some() {
+        return;
+    }
+    let mut approved: Vec<String> = std::fs::read_dir(goldens())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    approved.sort();
+    let mut listed: Vec<String> = CASES.iter().map(|c| (*c).to_owned()).collect();
+    listed.sort();
+    assert_eq!(listed, approved, "CASES and tests/goldens/*.png");
+    assert!(COLOUR_CASES.iter().all(|c| CASES.contains(c)));
+}
+
+#[test]
 fn a_render_below_the_ssim_threshold_is_written_with_its_score() {
     let golden = render_case("pen_matrix");
     // The top third of the page painted grey: its ink is gone (no colour left to compare there
