@@ -18,14 +18,43 @@ autobenches = false
 [lib]
 bench = false
 
+[features]
+# Test seams of the logic modules (F-CR6's tablet SSH port, CR-E14-2's session override). pl_bridge's
+# `test-seams` turns it on; release packaging builds without it.
+test-seams = ["pl-format/fixtures"]
+
+# Every Qt-free dependency the logic modules of Tasks E3-E15 and F2 need, declared here by E1 because
+# no later E task may change Cargo.lock (E1a split fix round). Each stays unused, with Cargo's
+# "unused dependency" warning, until its task uses it. None may bring Qt: the unit test
+# `the_dependency_tree_names_no_qt_crate` reads `cargo tree -e normal,build`.
 [dependencies]
+arc-swap.workspace = true
 crossbeam-channel.workspace = true
+pl-device.workspace = true
+pl-format.workspace = true
+pl-render.workspace = true
+pl-secrets.workspace = true
 pl-store.workspace = true
+pl-sync.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 divan.workspace = true
 gungraun.workspace = true
 pl-bench.workspace = true
+pl-device = { workspace = true, features = ["fake"] }
+pl-format = { workspace = true, features = ["fixtures"] }
+pl-sync = { workspace = true, features = ["fake"] }
+pl-testkit.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
+zip.workspace = true
 
 [[bench]]
 name = "divan"

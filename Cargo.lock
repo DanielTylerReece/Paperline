@@ -2549,11 +2549,28 @@ dependencies = [
 name = "pl-logic"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "crossbeam-channel",
  "divan",
  "gungraun",
  "pl-bench",
+ "pl-device",
+ "pl-format",
+ "pl-render",
+ "pl-secrets",
  "pl-store",
+ "pl-sync",
+ "pl-testkit",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "wiremock",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

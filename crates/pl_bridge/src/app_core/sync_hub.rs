@@ -300,14 +300,20 @@ impl SyncHub {
 impl HubInner {
     /// Starts, keeps, adjusts or stops the engine to match the settings (restart's body).
     fn replace_engine(&self, env: &EngineEnv, secrets: Arc<dyn SecretStore>) {
-        let mut running = lock(&self.running);
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        // Before taking `running`, so `shutdown` never waits behind a barrier. Every restart waits
+        // for its own barrier and then reads the snapshot under the lock, so the last one to take
+        // the lock applies settings at least as new as any earlier restart saw.
         if !env.settings.barrier(SETTINGS_BARRIER) {
             tracing::warn!(
                 "sync restart: the settings actor did not answer; using the settings it has published"
             );
+        }
+        let mut running = lock(&self.running);
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
         }
         let settings = env.settings.snapshot();
         let wanted = engine_settings(&settings);

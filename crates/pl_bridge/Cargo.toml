@@ -23,7 +23,7 @@ bench = false
 [features]
 # C++/QML test seams (ffi_core::seam_*): a synthetic catalogue and view-state overrides. Turned on by
 # the CMake option PAPERLINE_TEST_SEAMS (default ON); release packaging builds without it.
-test-seams = ["pl-format/fixtures"]
+test-seams = ["pl-format/fixtures", "pl-logic/test-seams"]
 # Opt-in Tracy profiling, forwarded to pl-render (index, Tracy bullet; C13).
 profiling = ["pl-render/profiling"]
 profiling-vm = ["pl-render/profiling-vm"]
