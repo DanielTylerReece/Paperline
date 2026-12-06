@@ -12,8 +12,8 @@
 #     such a case bench-noise.toml may let ONE metric rise up to its entry's limit_pct (a whole number over 2, at most
 #     10), printed as a notice over +2 %. Every other metric of that case, and every other case, keeps +2 %. gungraun
 #     enforces the DHAT limits too (--dhat-limits; one limit per metric for a whole run, so a package's limit is the
-#     highest limit_pct its entries give that metric, else 2 %), and the gate checks every case against its own limit,
-#     so every regression line reads `old -> new (+change, +percent)`.
+#     highest limit_pct its entries give that metric plus 0.5, else 2 %; see dhat_limits_flag), and the gate checks
+#     every case against its own limit, so every regression line reads `old -> new (+change, +percent)`.
 #   A bench-noise.toml entry may also name a case's Callgrind instructions (metric instructions), for a case whose
 #     instruction count moves the same way: its +2 % becomes the entry's limit_pct, a rise over +2 % within it is a
 #     notice, and a rise over it still fails only when it is also over +16 instructions, so an entry never makes the
@@ -63,6 +63,7 @@ ir_limit_pct=2
 ir_limit_abs=16
 dhat_limit_pct=2
 noise_limit_max=10 # the highest limit_pct a bench-noise.toml entry may give
+noise_gungraun_margin=0.5 # added to an allowance in gungraun's --dhat-limits (dhat_limits_flag says why)
 
 # gungraun-runner 0.20.1 terminal output (src/runner/format.rs): a benchmark starts with an unindented header
 # `<module path>[ <id>[:<args>]]`, here `gungraun::benches::<case> case:(<setup>)`. The args are display text,
@@ -237,16 +238,24 @@ check_removed_packages() {
 # file order, the reason trimmed of surrounding blanks. It reads only the subset that file documents: comments, blank
 # lines, `[[noise]]`, `package`, `id`, `metric` and `reason` set to plain "..." strings (no escapes, no tabs) and
 # `limit_pct` set to a bare whole number, each once per entry and all five present; the metric totalblocks, totalbytes
-# or instructions, limit_pct over dhat_limit_pct and at most noise_limit_max, the package a package name, the reason
-# not blank, and no package, id and metric listed twice. Anything else is refused with the file and line (returns 1).
+# or instructions, limit_pct over the percentage of the rule it relaxes (dhat_limit_pct for a DHAT metric,
+# ir_limit_pct for instructions) and at most noise_limit_max, the package a package name, the reason not blank, and no
+# package, id and metric listed twice. Anything else is refused with the file and line (returns 1); limit_pct is
+# refused at its own line, also when the metric that sets its lower bound comes later in the entry.
 read_noise() {
-  awk -v min="$dhat_limit_pct" -v max="$noise_limit_max" '
+  awk -v dhat_min="$dhat_limit_pct" -v ir_min="$ir_limit_pct" -v max="$noise_limit_max" '
     function refuse(line, why) { print "bench-gate: " FILENAME ":" line ": " why > "/dev/stderr"; bad = 1; exit 1 }
+    # The lower bound of limit_pct for a metric ("" before the entry names one: the lower of the two).
+    function min_for(metric) { return metric == "instructions" ? ir_min : metric == "" ? lowest : dhat_min }
+    function limit_why(metric) {
+      return "limit_pct must be a whole number over " min_for(metric) " and at most " max ", without quotes"
+    }
     function flush(   k, reason) {
       if (!open) return
       for (k = 1; k <= 5; k++) {
         if (!(keys[k] in entry)) refuse(start, "the [[noise]] entry has no " keys[k])
       }
+      if (entry["limit_pct"] + 0 <= min_for(entry["metric"])) refuse(limit_line, limit_why(entry["metric"]))
       reason = entry["reason"]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", reason)
       if (reason == "") refuse(start, "the [[noise]] entry has an empty reason")
       if (entry["package"] == "") refuse(start, "the [[noise]] entry has an empty package")
@@ -264,8 +273,8 @@ read_noise() {
     }
     BEGIN {
       split("package id metric limit_pct reason", keys, " ")
-      min += 0; max += 0
-      limit_why = "limit_pct must be a whole number over " min " and at most " max ", without quotes"
+      dhat_min += 0; ir_min += 0; max += 0
+      lowest = dhat_min < ir_min ? dhat_min : ir_min
     }
     /^[[:space:]]*(#.*)?$/ { next }
     /^[[:space:]]*\[\[[[:space:]]*noise[[:space:]]*\]\][[:space:]]*(#.*)?$/ { flush(); open = 1; start = FNR; next }
@@ -285,12 +294,14 @@ read_noise() {
     }
     /^[[:space:]]*limit_pct[[:space:]]*=/ {
       if (!open) refuse(FNR, "a key outside a [[noise]] entry")
+      metric = ("metric" in entry) ? entry["metric"] : "" # the bound is checked again once the entry is complete
       value = $0; sub(/^[^=]*=[[:space:]]*/, "", value)
-      if (value !~ /^[1-9][0-9]*[[:space:]]*(#.*)?$/) refuse(FNR, limit_why)
+      if (value !~ /^[1-9][0-9]*[[:space:]]*(#.*)?$/) refuse(FNR, limit_why(metric))
       sub(/[^0-9].*/, "", value)
-      if (value + 0 <= min || value + 0 > max) refuse(FNR, limit_why)
+      if (value + 0 <= min_for(metric) || value + 0 > max) refuse(FNR, limit_why(metric))
       if ("limit_pct" in entry) refuse(FNR, "repeated key limit_pct")
       entry["limit_pct"] = value
+      limit_line = FNR
       next
     }
     { refuse(FNR, "only comments, [[noise]] and package, id, metric, limit_pct and reason are allowed here") }
@@ -318,13 +329,20 @@ check_noise() {
 
 # dhat_limits_flag <package> <read_noise output>: the --dhat-limits argument of gungraun's compare run of <package>.
 # gungraun applies one limit per metric to a whole run, so each metric gets the highest limit_pct that the package's
-# entries give it, or dhat_limit_pct when none names it; check_limits still holds every other case to dhat_limit_pct.
+# entries give it plus noise_gungraun_margin (0.5), or dhat_limit_pct when none names it; check_limits still holds
+# every other case to dhat_limit_pct. The margin: gungraun-runner 0.20.1 takes a rise as ((new - old) / old) * 100.0 in
+# f64 and regresses it when that is over its limit, so an exact +7 % rise reads as 7.000000000000001 and would fail a
+# 7 % limit that check_limits (exact, in integers) allows. Half a percent is far above that rounding for every
+# limit_pct from 3 to 10, so gungraun never fails a rise the gate allows; the gate stays the judge at limit_pct itself.
 # Entries for other packages, and instructions entries (gungraun gets no instruction limit), are ignored.
 dhat_limits_flag() {
-  awk -F'\t' -v package="$1" -v pct="$dhat_limit_pct" '
+  awk -F'\t' -v package="$1" -v pct="$dhat_limit_pct" -v margin="$noise_gungraun_margin" '
     BEGIN { limit["totalbytes"] = pct + 0; limit["totalblocks"] = pct + 0 }
-    $1 == package && ($3 in limit) && $4 + 0 > limit[$3] { limit[$3] = $4 + 0 }
-    END { print "--dhat-limits=totalbytes=" limit["totalbytes"] "%,totalblocks=" limit["totalblocks"] "%" }' "$2"
+    $1 == package && ($3 in limit) && $4 + 0 > limit[$3] { limit[$3] = $4 + 0; allowed[$3] = 1 }
+    END {
+      for (m in allowed) limit[m] += margin
+      print "--dhat-limits=totalbytes=" limit["totalbytes"] "%,totalblocks=" limit["totalblocks"] "%"
+    }' "$2"
 }
 
 # noise_allowances <package> <read_noise output>: one line per entry of <package>, in file order, saying which metric
@@ -732,7 +750,7 @@ removed="$work/removed.tsv"
 if [[ -e "$root/bench-removed.toml" ]] && ! read_removed "$root/bench-removed.toml" >"$removed"; then
   exit 1
 fi
-# The per-case DHAT allowances, read from the working tree like the removals, before anything is built.
+# The per-case allowances, read from the working tree like the removals, before anything is built.
 noise="$work/noise.tsv"
 : >"$noise"
 if [[ -e "$root/bench-noise.toml" ]] && ! read_noise "$root/bench-noise.toml" >"$noise"; then

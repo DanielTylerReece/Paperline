@@ -383,6 +383,23 @@ for limit in '"6"' 6.5 6% 06 -6 2 0 11 100; do
     "bad-noise.toml:6: limit_pct must be a whole number over 2 and at most 10, without quotes" \
     "$(noise_with limit_pct "$limit")"
 done
+# limit_pct's lower bound is the rule the entry relaxes: dhat_limit_pct for a DHAT metric, ir_limit_pct for
+# instructions. Both are 2, so each is moved to 4 here in turn to tell them apart; the metric may come after limit_pct.
+# shellcheck disable=SC2034 # read_noise reads these locals (bash scoping is dynamic)
+noise_bounds() { local dhat_limit_pct=$1 ir_limit_pct=$2; read_noise "$3" >noise.tsv; } # <dhat> <ir> <file>
+printf '[[noise]]\n%s\n' "$(noise_with limit_pct 3)" >noise-3.toml
+printf '[[noise]]\n%s\n' "$(noise_with limit_pct 3 | sed 's/^metric = .*/metric = "instructions"/')" >noise-3-ir.toml
+printf '[[noise]]\npackage = "p"\nid = "i"\nlimit_pct = 3\nmetric = "instructions"\nreason = "r"\n' >noise-3-ir-late.toml
+expect 1 "read_noise: an instructions limit_pct at or under ir_limit_pct is refused, with that bound" \
+  "noise-3-ir.toml:5: limit_pct must be a whole number over 4 and at most 10, without quotes" noise_bounds 2 4 noise-3-ir.toml
+expect 1 "also when metric comes after limit_pct (refused at limit_pct's line)" \
+  "noise-3-ir-late.toml:4: limit_pct must be a whole number over 4 and at most 10, without quotes" \
+  noise_bounds 2 4 noise-3-ir-late.toml
+expect 0 "while a DHAT entry's limit_pct 3 is accepted" "" noise_bounds 2 4 noise-3.toml
+expect 1 "read_noise: a DHAT limit_pct at or under dhat_limit_pct is refused, with that bound" \
+  "noise-3.toml:5: limit_pct must be a whole number over 4 and at most 10, without quotes" noise_bounds 4 2 noise-3.toml
+expect 0 "while an instructions entry's limit_pct 3 is accepted" "" noise_bounds 4 2 noise-3-ir.toml
+expect 0 "and so is one whose metric comes after limit_pct" "" noise_bounds 4 2 noise-3-ir-late.toml
 bad_noise "read_noise: an unknown key is refused" \
   "bad-noise.toml:3: only comments, [[noise]] and package, id, metric, limit_pct and reason are allowed here" \
   "${noise_entry/package = /name = }"
@@ -431,7 +448,8 @@ cat noise-stale.tsv noise-nobench.tsv >noise-two-bad.tsv
 expect 1 "check_noise: two bad entries, the first named" "$stale_three" check_noise noise-two-bad.tsv noise-declared
 expect 1 "and the second" "$no_bench_z" check_noise noise-two-bad.tsv noise-declared
 
-# dhat_limits_flag: gungraun's --dhat-limits for one package, each metric at the highest allowance its entries give it.
+# dhat_limits_flag: gungraun's --dhat-limits for one package, each metric at the highest allowance its entries give it
+# plus 0.5 (gungraun's floating-point percentage must never fail an exact +limit_pct rise the gate allows), else 2 %.
 flag_is() { # <package> <read_noise output> <the flag dhat_limits_flag must print>
   local got
   got=$(dhat_limits_flag "$1" "$2") || return
@@ -440,18 +458,18 @@ flag_is() { # <package> <read_noise output> <the flag dhat_limits_flag must prin
 printf 'pl-format\tgungraun::benches::alpha case\ttotalblocks\t6\ttest allowance\n' >noise-alpha.tsv
 expect 0 "dhat_limits_flag: no entries, 2 % for both metrics" "" \
   flag_is pl-format none.tsv "--dhat-limits=totalbytes=2%,totalblocks=2%"
-expect 0 "an entry's limit for its metric in its package" "" \
-  flag_is pl-format noise-alpha.tsv "--dhat-limits=totalbytes=2%,totalblocks=6%"
+expect 0 "an entry's limit plus 0.5 for its metric in its package" "" \
+  flag_is pl-format noise-alpha.tsv "--dhat-limits=totalbytes=2%,totalblocks=6.5%"
 expect 0 "and not in another package" "" flag_is pl-other noise-alpha.tsv "--dhat-limits=totalbytes=2%,totalblocks=2%"
 printf 'pl-format\tgungraun::benches::alpha case\ttotalblocks\t4\tr\npl-format\tgungraun::benches::beta case\ttotalblocks\t6\tr\n' >noise-4-6.tsv
 expect 0 "two entries for one metric: the higher limit (4, then 6)" "" \
-  flag_is pl-format noise-4-6.tsv "--dhat-limits=totalbytes=2%,totalblocks=6%"
+  flag_is pl-format noise-4-6.tsv "--dhat-limits=totalbytes=2%,totalblocks=6.5%"
 tac noise-4-6.tsv >noise-6-4.tsv
 expect 0 "two entries for one metric: the higher limit (6, then 4)" "" \
-  flag_is pl-format noise-6-4.tsv "--dhat-limits=totalbytes=2%,totalblocks=6%"
+  flag_is pl-format noise-6-4.tsv "--dhat-limits=totalbytes=2%,totalblocks=6.5%"
 printf 'pl-format\tgungraun::benches::alpha case\ttotalbytes\t5\tr\npl-format\tgungraun::benches::alpha case\ttotalblocks\t6\tr\n' >noise-5-6.tsv
 expect 0 "an entry for each metric: each its own limit" "" \
-  flag_is pl-format noise-5-6.tsv "--dhat-limits=totalbytes=5%,totalblocks=6%"
+  flag_is pl-format noise-5-6.tsv "--dhat-limits=totalbytes=5.5%,totalblocks=6.5%"
 printf 'pl-format\tgungraun::benches::alpha case\tinstructions\t6\ttest allowance\n' >noise-alpha-ir.tsv
 expect 0 "an instructions entry gives gungraun nothing (it gets no instruction limit)" "" \
   flag_is pl-format noise-alpha-ir.tsv "--dhat-limits=totalbytes=2%,totalblocks=2%"
@@ -580,12 +598,23 @@ noise_log '1070|1000'
 expect 3 "an instruction rise over the allowance is an error annotation on GitHub Actions" \
   "::error title=bench-gate::pl-format: REGRESSION gungraun::benches::alpha case: Callgrind instructions 1000 -> 1070 (+70, +7.00 %25), over both its +6 %25 allowance (bench-noise.toml) and +16 instructions" \
   noise_limits_on_github noise-alpha-ir.tsv
+noise_log '10|0'
+expect 0 "an instruction rise from 0 not over +16 instructions is a notice with an entry, as without one" \
+  "Callgrind instructions 0 -> 10 (+10, from 0), over its +6 % allowance (bench-noise.toml) but not over +16 instructions, so not a regression" \
+  noise_limits noise-alpha-ir.tsv
+lacks "and is not called a regression" "REGRESSION"
 
 # judge_run passes its 7th argument, the allowances, to check_limits.
 noise_log '' '' '104|100'
 expect 0 "judge_run with the allowances: the allowed rise passes" "$alpha_notice" \
   judge_run pl-format d2f3ceb base.ids base-dhat2.tsv none.tsv noise.log noise-alpha.tsv
 expect 3 "judge_run without them: the same rise is a regression" "over +2 %" \
+  judge_run pl-format d2f3ceb base.ids base-dhat2.tsv none.tsv noise.log
+noise_log '1040|1000'
+expect 0 "judge_run with an instructions entry: the allowed instruction rise passes" "$ir_notice" \
+  judge_run pl-format d2f3ceb base.ids base-dhat2.tsv none.tsv noise.log noise-alpha-ir.tsv
+expect 3 "judge_run without it: the same rise is a regression" \
+  "Callgrind instructions 1000 -> 1040 (+40, +4.00 %), over both +2 % and +16 instructions" \
   judge_run pl-format d2f3ceb base.ids base-dhat2.tsv none.tsv noise.log
 
 # The repository's own bench-noise.toml, read relative to this script (this CI step builds nothing, so the cases are
@@ -691,9 +720,10 @@ expect 0 "and lists exactly its members" "" cmp members.got members.want
 # revision are read from calls.log. FAKE_IR sets the instructions a compare run measures (default 100, the base's).
 # FAKE_DHAT_FILE=<path> adds a DHAT section to every case, Total bytes and Total blocks as the bench helper prints them:
 # 100|N/A when saving; <new>|100 when comparing, <new> from the file's `<package>\t<id>\t<bytes>\t<blocks>` line for the
-# case, else 100. A compare run then judges like gungraun: a value over 100 plus the percentage of its own
-# --dhat-limits=totalbytes=<B>%,totalblocks=<K>% argument regresses, and any regression makes the summary
-# `Gungraun result: Regressed. ...` and the exit 3. FAKE_CARGO_LIMITS=<path> gets one line per compare run:
+# case, else 100. A compare run then judges as gungraun-runner 0.20.1 does: a value regresses when ((new - 100) / 100) *
+# 100.0, in floating point (src/util.rs percentage_diff), is over the percentage of its own
+# --dhat-limits=totalbytes=<B>%,totalblocks=<K>% argument (a whole or decimal number), and any regression makes the
+# summary `Gungraun result: Regressed. ...` and the exit 3. FAKE_CARGO_LIMITS=<path> gets one line per compare run:
 # `<package> <its --dhat-limits= argument, or none>`.
 # Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs, no gungraun.rs).
 mkdir -p e2e-bin
@@ -715,11 +745,11 @@ case "$args" in
     echo "bench $(basename "$PWD") $package $mode" >>"$FAKE_CARGO_CALLS"
     if [[ -n "${FAKE_CARGO_LIMITS:-}" && "$mode" == compare ]]; then echo "$package ${limits:-none}" >>"$FAKE_CARGO_LIMITS"; fi
     if [[ -n "${FAKE_DHAT_FILE:-}" && "$mode" == compare ]]; then
-      if [[ ! "$limits" =~ ^--dhat-limits=totalbytes=([0-9]+)%,totalblocks=([0-9]+)%$ ]]; then
+      if [[ ! "$limits" =~ ^--dhat-limits=totalbytes=([0-9]+(\.[0-9]+)?)%,totalblocks=([0-9]+(\.[0-9]+)?)%$ ]]; then
         echo "stand-in cargo: cannot read the DHAT limits: ${limits:-none}" >&2
         exit 99
       fi
-      bytes_limit=${BASH_REMATCH[1]} blocks_limit=${BASH_REMATCH[2]}
+      bytes_limit=${BASH_REMATCH[1]} blocks_limit=${BASH_REMATCH[3]}
     fi
     crate=$(dirname "$(grep -lx "name = \"$package\"" crates/*/Cargo.toml)")
     n=0 regressed=0
@@ -732,7 +762,10 @@ case "$args" in
           while IFS=$'\t' read -r p i b k; do
             if [[ "$p" == "$package" && "$i" == "$id" ]]; then bytes=$b blocks=$k; fi
           done <"$FAKE_DHAT_FILE"
-          if ((bytes > 100 + bytes_limit || blocks > 100 + blocks_limit)); then regressed=$((regressed + 1)); fi
+          if awk -v b="$bytes" -v k="$blocks" -v bl="$bytes_limit" -v kl="$blocks_limit" \
+            'BEGIN { exit !(((b - 100) / 100) * 100.0 > bl + 0 || ((k - 100) / 100) * 100.0 > kl + 0) }'; then
+            regressed=$((regressed + 1))
+          fi
         fi
         printf '  ======= DHAT ========================================================================================\n'
         printf '  Total bytes:                                        %-21s(No change)\n' "$bytes|$base"
@@ -880,7 +913,7 @@ noise_gate() { : >limits.log; whole_gate FAKE_DHAT_FILE="$dir/dhat.tsv" FAKE_CAR
 measure() { printf '%s\tgungraun::benches::%s case\t%s\t%s\n' "$@" >dhat.tsv; } # <package> <case> <bytes> <blocks>
 pl_a_result() { sed -n '/^bench-gate: compare pl-a /,/^Gungraun result:/p' "$1" | grep '^Gungraun result:'; } # <log>
 printf 'pl-a --dhat-limits=totalbytes=2%%,totalblocks=2%%\npl-b --dhat-limits=totalbytes=2%%,totalblocks=2%%\n' >limits-2.want
-printf 'pl-a --dhat-limits=totalbytes=2%%,totalblocks=6%%\npl-b --dhat-limits=totalbytes=2%%,totalblocks=2%%\n' >limits-6.want
+printf 'pl-a --dhat-limits=totalbytes=2%%,totalblocks=6.5%%\npl-b --dhat-limits=totalbytes=2%%,totalblocks=2%%\n' >limits-6.want
 printf 'pl-b --dhat-limits=totalbytes=2%%,totalblocks=2%%\n' >limits-b.want
 stale_e7='bench-gate: bench-noise.toml lists gungraun::benches::three case of pl-a (totalblocks), which its cases.rs does not declare in the working tree: a stale entry (the case was renamed or removed); delete the entry, or fix the id'
 : >dhat.tsv
@@ -898,7 +931,7 @@ expect 0 "with a notice" "" grep -qxF \
   "bench-gate: pl-a: notice: gungraun::benches::one case: DHAT total blocks 100 -> 104 (+4, +4.00 %), over +2 % but within its +6 % allowance (bench-noise.toml), so not a regression" \
   noise-gate.out
 expect 0 "and no regression" "" test "$(tail -n 1 noise-gate.out)" == "bench-gate: no regression against HEAD"
-expect 0 "gungraun gets 6 % for pl-a's total blocks, 2 % for the rest" "" cmp limits.log limits-6.want
+expect 0 "gungraun gets 6.5 % for pl-a's total blocks, 2 % for the rest" "" cmp limits.log limits-6.want
 expect 0 "every package built at base and head" "" cmp calls.log every.calls
 measure pl-a one 100 107
 expect 3 "a rise over the allowance is a regression (E2)" \
@@ -912,7 +945,7 @@ measure pl-a two 100 104
 expect 3 "another case of the package keeps +2 % (E3)" \
   "bench-gate: pl-a: REGRESSION gungraun::benches::two case: DHAT total blocks 100 -> 104 (+4, +4.00 %), over +2 %" noise_gate
 cp out noise-gate.out
-expect 0 "although gungraun, at 6 % for the package, let it through" "" \
+expect 0 "although gungraun, at 6.5 % for the package, let it through" "" \
   test "$(pl_a_result noise-gate.out)" == "Gungraun result: Ok. 2 without regressions; 0 regressed; 0 filtered; 2 benchmarks finished in 0.1s"
 measure pl-a one 104 100
 expect 3 "the other metric of the listed case keeps +2 % (E4)" \
@@ -961,6 +994,20 @@ expect 3 "an instructions entry leaves the case's total blocks at +2 % (E12)" \
 cp out noise-gate.out
 expect 0 "and gungraun, at 2 % for pl-a's total blocks, regressed it too" "" \
   test "$(pl_a_result noise-gate.out)" == "Gungraun result: Regressed. 1 without regressions; 1 regressed; 0 filtered; 2 benchmarks finished in 0.1s"
+# A rise of exactly +limit_pct: the gate allows it (its check is exact), and gungraun must too. gungraun's f64
+# percentage reads +7 % as 7.000000000000001, over a limit of exactly 7, so the gate gives it limit_pct + 0.5.
+expect 0 "gungraun's floating-point percentage reads an exact +7 % rise as over 7" "" \
+  awk 'BEGIN { exit !(((107 - 100) / 100) * 100.0 > 7) }'
+for limit in 3 4 5 6 7 8 9 10; do
+  noise_toml pl-a 'gungraun::benches::one case' "$limit"
+  measure pl-a one 100 $((100 + limit))
+  expect 0 "an exact +$limit % rise under a $limit % allowance: the gate passes it with a notice" \
+    "DHAT total blocks 100 -> $((100 + limit)) (+$limit, +$limit.00 %), over +2 % but within its +$limit % allowance (bench-noise.toml), so not a regression" \
+    noise_gate
+  cp out noise-gate.out
+  expect 0 "and gungraun agrees (+$limit %)" "" \
+    test "$(pl_a_result noise-gate.out)" == "Gungraun result: Ok. 2 without regressions; 0 regressed; 0 filtered; 2 benchmarks finished in 0.1s"
+done
 rm gaterepo/bench-noise.toml
 # A package renamed in place is restricted by its working-tree name, and compared against its base results.
 sed -i 's/^name = "pl-b"$/name = "pl-b2"/' gaterepo/crates/pl-b/Cargo.toml
@@ -1203,6 +1250,32 @@ expect 0 "and deleting them gives the probe pair back" "" \
   cmp <(drop_lines probe/add.rs $((${n:-0} - 4)) $((${n:-0} - 1))) keep/probe-base.rs
 expect 1 "probe_add on a file without the level_for case: refused, the file unchanged" "" \
   untouched probe_add probe/no-anchor.rs
+
+# --- the self-test's clone drops bench-noise.toml (scripts/guardrail-selftest.sh) -----------------------------------
+# The block that drops it is cut from the script by its content and run, as written, on a throwaway repository: with
+# the file, one commit that deletes only it; without the file, no commit. Nothing else in CI runs it before the
+# self-test does, and today the self-test would pass without it (the one entry is pl-device's).
+drop_block=$(sed -n '/^# The self-test proves bench-gate at its global limits/,/^fi$/p' "$selftest_script")
+expect 0 "the self-test's bench-noise.toml block is found, and removes the file with git rm" "" \
+  grep -qx '  git rm --quiet -- bench-noise.toml' <<<"$drop_block"
+git init -q -b main droprepo
+drop_git() { GIT_CONFIG_GLOBAL="$dir/e2e.gitconfig" git -C droprepo "$@"; }
+drop_git config user.name t && drop_git config user.email 0+t@users.noreply.github.com
+drop_git config commit.gpgsign false
+printf '[[noise]]\n' >droprepo/bench-noise.toml && printf 'kept\n' >droprepo/other.txt
+drop_git add -A && drop_git commit -q -m fixture
+run_drop() { (cd droprepo && GIT_CONFIG_GLOBAL="$dir/e2e.gitconfig" bash -e -c "$drop_block"); }
+expect 0 "the block runs on a clone that has bench-noise.toml" "" run_drop
+expect 0 "the file is no longer tracked" "" test -z "$(git -C droprepo ls-files bench-noise.toml)"
+expect 1 "nor in the working tree" "" test -e droprepo/bench-noise.toml
+expect 0 "it is one commit with the block's subject" "" \
+  test "$(git -C droprepo log -1 --format=%s)" = 'test: the self-test clone has no bench-noise.toml allowances'
+expect 0 "that deletes that file and nothing else" "" \
+  test "$(git -C droprepo show --name-status --format= HEAD)" = $'D\tbench-noise.toml'
+expect 0 "and the tree is clean after it" "" test -z "$(git -C droprepo status --porcelain)"
+drop_head=$(git -C droprepo rev-parse HEAD)
+expect 0 "the block runs on a clone without the file" "" run_drop
+expect 0 "and commits nothing" "" test "$(git -C droprepo rev-parse HEAD)" = "$drop_head"
 
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"
