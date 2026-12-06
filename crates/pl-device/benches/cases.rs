@@ -200,9 +200,11 @@ macro_rules! cases {
                 worker: "*::backup::hash_copies",
             }
             list_backups => pl_device::backup::list_backups {
-                // Three real backups of the bench tree, then the listing is measured. Each backup
-                // starts in a new second, so no folder name gets a `-2` suffix and every run lists
-                // names of the same length (two backups in one second made DHAT differ by 16 B).
+                // Two real backups of the bench tree, then the listing is measured (the receipts
+                // read, the copy numbers parsed, the newest-first sort). The second backup starts
+                // in a new second, so no folder name gets a `-2` suffix and every run lists names of
+                // the same length (two backups in one second made DHAT differ by 16 B). The
+                // same-second tie-break is a unit test, not a bench: its timing cannot be fixed.
                 setup: {
                     let rig = pl_testkit::ssh::BenchRig::start();
                     let session = rig
@@ -219,7 +221,14 @@ macro_rules! cases {
                         dest_root: rig.dest().to_path_buf(),
                         set: pl_device::backup::BackupSet::bundled(),
                     };
-                    for _ in 0..3 {
+                    for n in 0..2 {
+                        if n > 0 {
+                            let into_second = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .expect("clock after 1970")
+                                .subsec_nanos();
+                            std::thread::sleep(std::time::Duration::from_nanos(u64::from(1_000_000_000 - into_second)));
+                        }
                         rig.block_on(pl_device::backup::backup(
                             &session,
                             &plan,
@@ -227,11 +236,6 @@ macro_rules! cases {
                             tokio_util::sync::CancellationToken::new(),
                         ))
                         .expect("bench backup");
-                        let into_second = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .expect("clock after 1970")
-                            .subsec_nanos();
-                        std::thread::sleep(std::time::Duration::from_nanos(u64::from(1_000_000_000 - into_second)));
                     }
                     (rig, session)
                 },
