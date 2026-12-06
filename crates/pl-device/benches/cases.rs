@@ -138,6 +138,58 @@ macro_rules! cases {
             }
             // --- end d2 ---
             // --- d3: tablet info ---
+            // `SshSession::info` (which runs this task's `read`) is measured by D2's `ssh_info`
+            // case, `TabletModel::slug` by D2's `tablet_model_slug`.
+            tablet_model_display_name => pl_device::ssh::TabletModel::display_name {
+                // `display_name` returns a borrow of the model, so the input is built once in a
+                // static and the case returns that borrow (Global Constraints, "Benchmark cases").
+                setup: {
+                    static MODEL: std::sync::OnceLock<pl_device::ssh::TabletModel> = std::sync::OnceLock::new();
+                    MODEL.get_or_init(|| pl_device::ssh::TabletModel::Unknown("reMarkable 9.0".to_owned()))
+                },
+                run: |model: &'static pl_device::ssh::TabletModel| pl_device::ssh::TabletModel::display_name(model),
+            }
+            default_page_size => pl_device::ssh::info::default_page_size {
+                setup: pl_device::ssh::TabletModel::PaperPro,
+                run: |model: &pl_device::ssh::TabletModel| pl_device::ssh::info::default_page_size(model),
+            }
+            save_cached => pl_device::ssh::info::save_cached {
+                setup: {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let path = dir.path().join("settings.toml");
+                    std::fs::write(&path, "").expect("empty settings file");
+                    let settings = pl_store::settings::Settings::load(&path).expect("settings");
+                    let info = pl_device::ssh::TabletInfo {
+                        model: pl_device::ssh::TabletModel::Rm2,
+                        software: "3.29.1.0".to_owned(),
+                        read_ms: 1_700_000_000_000,
+                    };
+                    (dir, settings, info)
+                },
+                run: |input: &mut (tempfile::TempDir, pl_store::settings::Settings, pl_device::ssh::TabletInfo)| {
+                    pl_device::ssh::info::save_cached(&mut input.1, &input.2)
+                },
+            }
+            load_cached => pl_device::ssh::info::load_cached {
+                setup: {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let path = dir.path().join("settings.toml");
+                    std::fs::write(&path, "").expect("empty settings file");
+                    let mut settings = pl_store::settings::Settings::load(&path).expect("settings");
+                    let info = pl_device::ssh::TabletInfo {
+                        model: pl_device::ssh::TabletModel::Rm2,
+                        software: "3.29.1.0".to_owned(),
+                        read_ms: 1_700_000_000_000,
+                    };
+                    pl_device::ssh::info::save_cached(&mut settings, &info);
+                    // Fails loudly if the cache did not round-trip, instead of measuring `None`.
+                    assert_eq!(pl_device::ssh::info::load_cached(&settings), Some(info), "cache must load");
+                    (dir, settings)
+                },
+                run: |input: &(tempfile::TempDir, pl_store::settings::Settings)| {
+                    pl_device::ssh::info::load_cached(&input.1)
+                },
+            }
             // --- end d3 ---
             // --- d4: backup ---
             backup_set_bundled => pl_device::backup::BackupSet::bundled {
