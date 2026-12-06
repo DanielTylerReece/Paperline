@@ -305,8 +305,10 @@ impl HubInner {
         }
         // Before taking `running`, so `shutdown` never waits behind a barrier. Every restart waits
         // for its own barrier and then reads the snapshot under the lock, so the last one to take
-        // the lock applies settings at least as new as any earlier restart saw.
-        if !env.settings.barrier(SETTINGS_BARRIER) {
+        // the lock applies settings at least as new as any earlier restart saw. A barrier that fails
+        // because shutdown stopped the hub (and then the settings actor) meanwhile is not worth a
+        // warning: the `stopped` check below returns.
+        if !env.settings.barrier(SETTINGS_BARRIER) && !self.stopped.load(Ordering::SeqCst) {
             tracing::warn!(
                 "sync restart: the settings actor did not answer; using the settings it has published"
             );
@@ -773,6 +775,59 @@ mod tests {
             .unwrap();
         wait_until(|| ticks.load(Ordering::SeqCst) > before);
         drop(store);
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// A `MakeWriter` target collecting formatted events in memory.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_restart_waiting_on_its_barrier_during_shutdown_logs_no_warning() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        wait_until(|| core.secrets.get().is_some());
+        // Hold the settings actor, so the restart's barrier cannot be answered.
+        let (started_tx, started) = crossbeam_channel::bounded(1);
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        core.settings.update(move |_| {
+            let _ = started_tx.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Shutdown arrives while the restart waits on its barrier (it is past the first `stopped`
+        // check within a few microseconds of the call; 200 ms is ample).
+        let stopping = Arc::clone(&core);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stopping.sync.shutdown();
+        });
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || core.sync.restart(&core));
+        stopper.join().unwrap();
+        release.send(()).unwrap();
+        let text = String::from_utf8(lock(&log.0).clone()).unwrap();
+        assert!(
+            !text.contains("did not answer"),
+            "a stopping hub's restart is silent: {text}"
+        );
+        assert!(core.sync.handle().is_none(), "and starts nothing");
         core.shutdown(Duration::from_millis(500));
     }
 }
