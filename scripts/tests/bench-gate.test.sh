@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Tests for the parts of scripts/bench-gate.sh that read files: bench-removed.toml and gungraun's output, and for the
-# package selection, including the BENCH_GATE_ONLY_PACKAGE switch (whole-gate runs with a stand-in cargo). The logs
-# below are synthetic, in the format of gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real
+# package selection, including the BENCH_GATE_ONLY_PACKAGE switch (whole-gate runs with a stand-in cargo), and for
+# keep_cases, which scripts/guardrail-selftest.sh uses to leave only pl-render's M0 cases in its clone. The logs below
+# are synthetic, in the format of gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real
 # benchmarks are in scripts/guardrail-selftest.sh. Run: scripts/tests/bench-gate.test.sh
 set -euo pipefail
 gate_script="$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
@@ -532,6 +533,132 @@ expect 0 "set to another package: compared alone" "bench-gate: pl-a: 2 of 2 benc
 lacks "and the rename of a package not compared is not reported" "pl-b2"
 expect 0 "only that package is built" "" cmp calls.log only-a.calls
 git -C gaterepo checkout -q -- crates/pl-b/Cargo.toml
+
+# --- the self-test's bench: keep_cases (scripts/guardrail-selftest.sh) ----------------------------------------------
+# The self-test runs its bench-gate probes on pl-render with only the M0 cases left in cases.rs. keep_cases makes that
+# file: the listed cases kept verbatim, in file order, and every other line of the case list dropped.
+selftest_script="$(dirname "$gate_script")/guardrail-selftest.sh"
+# shellcheck source=/dev/null # the script is linted on its own
+source "$selftest_script"
+mkdir -p keep
+cat >keep/cases.rs <<'EOF'
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Synthetic cases.rs for the keep_cases tests.
+macro_rules! cases {
+    ($harness:ident) => {
+        pl_bench::benches! { $harness;
+            // --- c0: before ---
+            early => pl_x::early {
+                setup: match 0u8 {
+                    alpha => alpha,
+                },
+                run: |v: u8| pl_x::early(v),
+            }
+            alpha => pl_x::alpha {
+                setup: {
+                    let v = 1;
+                    v
+                },
+                run: |v: &u8| pl_x::alpha(*v),
+            }
+            beta => pl_x::beta {
+                setup: (),
+                run: |u: ()| { let () = u; pl_x::beta() },
+            }
+            // --- c2: after ---
+            one_line => pl_x::one { setup: (), run: |u: ()| { let () = u; pl_x::one() } }
+            gamma => pl_x::gamma {
+                setup: (),
+                run: |u: ()| { let () = u; pl_x::gamma() },
+                worker: "*::x::job",
+            }
+            // --- end c2 ---
+        }
+    };
+}
+EOF
+cat >keep/alpha-beta.want <<'EOF'
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Synthetic cases.rs for the keep_cases tests.
+macro_rules! cases {
+    ($harness:ident) => {
+        pl_bench::benches! { $harness;
+            alpha => pl_x::alpha {
+                setup: {
+                    let v = 1;
+                    v
+                },
+                run: |v: &u8| pl_x::alpha(*v),
+            }
+            beta => pl_x::beta {
+                setup: (),
+                run: |u: ()| { let () = u; pl_x::beta() },
+            }
+        }
+    };
+}
+EOF
+kept() { keep_cases "$@" >keep/got 2>keep/err; } # <cases.rs> <id>...: stdout in keep/got, stderr in keep/err
+expect 0 "keep_cases keeps the listed cases" "" kept keep/cases.rs alpha beta
+expect 0 "verbatim and in file order; other cases, comments, and a match arm inside a dropped case, are gone" "" \
+  cmp keep/got keep/alpha-beta.want
+expect 1 "and says nothing on stderr" "" test -s keep/err
+expect 0 "listed in another order: the same file" "" kept keep/cases.rs beta alpha
+expect 0 "file order, not argument order" "" cmp keep/got keep/alpha-beta.want
+expect 0 "one case listed" "" kept keep/cases.rs gamma
+expect 0 "only that case is left, its worker: line included" "" \
+  cmp keep/got <(sed -e '/^            \/\/ --- c0/,/^            \/\/ --- c2: after ---$/d' -e '/one_line/d' -e '/end c2/d' keep/cases.rs)
+expect 1 "an id that is not a case: refused" "keep_cases: keep/cases.rs: nope is not a case in the case list" \
+  keep_cases keep/cases.rs alpha nope
+expect 1 "no id: refused" "keep_cases: no case ids given" keep_cases keep/cases.rs
+expect 1 "an id that is not an identifier: refused" "keep_cases: 'a b' is not a case id" keep_cases keep/cases.rs 'a b'
+expect 1 "a pattern as an id: refused" "keep_cases: 'al.*' is not a case id" keep_cases keep/cases.rs 'al.*'
+expect 1 "a missing file: refused" "keep_cases: keep/none.rs: no such file" keep_cases keep/none.rs alpha
+sed '/^            beta => /,/^            }$/s/beta/alpha/' keep/cases.rs >keep/twice.rs
+expect 1 "a case declared twice: refused" "keep_cases: keep/twice.rs: alpha is declared 2 times in the case list" \
+  keep_cases keep/twice.rs alpha
+expect 1 "a kept case written on one line: refused (where it ends cannot be read)" \
+  "keep_cases: keep/cases.rs: case one_line (line 25) does not open a block: its line must end in {" \
+  keep_cases keep/cases.rs one_line
+sed '/^                run: |v: &u8| pl_x::alpha(\*v),$/{n;d}' keep/cases.rs >keep/open.rs
+expect 1 "a kept case still open at the next case: refused" \
+  'keep_cases: keep/open.rs: case alpha (line 13) is not closed by a } line at its own indentation before the next case starts' \
+  keep_cases keep/open.rs alpha
+sed '/^                worker: "\*::x::job",$/{n;d}' keep/cases.rs >keep/open-end.rs
+expect 1 "a kept case still open where the case list closes: refused" \
+  'keep_cases: keep/open-end.rs: case gamma (line 26) is not closed by a } line at its own indentation before the case list closes' \
+  keep_cases keep/open-end.rs gamma
+sed 's/pl_bench::benches! {/other::benches! {/' keep/cases.rs >keep/no-list.rs
+expect 1 "no pl_bench::benches! line: refused" \
+  'keep_cases: keep/no-list.rs: no case list (no line starting with pl_bench::benches! { indented 8 spaces)' \
+  keep_cases keep/no-list.rs alpha
+sed 's/^        pl_bench::benches! {/    pl_bench::benches! {/' keep/cases.rs >keep/indent.rs
+expect 1 "the macro line at another indentation: refused" \
+  'keep_cases: keep/indent.rs: no case list (no line starting with pl_bench::benches! { indented 8 spaces)' \
+  keep_cases keep/indent.rs alpha
+sed '2a // pl_bench::benches! { opens the case list below' keep/cases.rs >keep/comment.rs
+expect 0 "a comment naming the macro above it: not taken for the case list" "" kept keep/comment.rs alpha beta
+expect 0 "the comment is kept as scaffolding, the cases are the same" "" \
+  cmp keep/got <(sed '2a // pl_bench::benches! { opens the case list below' keep/alpha-beta.want)
+sed '/^        }$/d' keep/cases.rs >keep/unclosed.rs
+expect 1 "a case list that never closes: refused" \
+  'keep_cases: keep/unclosed.rs: the case list (line 5) is never closed by a } line indented 8 spaces' \
+  keep_cases keep/unclosed.rs alpha
+# The real file the self-test reduces: what is left is exactly its two M0 cases, as the file writes them, inside the
+# file's own scaffolding (read here with sed, not with keep_cases's awk).
+pl_render_cases="$(dirname "$gate_script")/../crates/pl-render/benches/cases.rs"
+{
+  sed -n '1,/pl_bench::benches! {/p' "$pl_render_cases"
+  sed -n '/^            stroke_polyline => /,/^            }$/p' "$pl_render_cases"
+  sed -n '/^            test_mesh => /,/^            }$/p' "$pl_render_cases"
+  sed -n '/^        }$/,$p' "$pl_render_cases"
+} >keep/m0.want
+case_lines='^            [A-Za-z_][A-Za-z0-9_]* => '
+expect 0 "pl-render's cases.rs: keep_cases keeps stroke_polyline and test_mesh" "" \
+  kept "$pl_render_cases" stroke_polyline test_mesh
+expect 0 "and the result is the M0 pair inside the file's scaffolding" "" cmp keep/got keep/m0.want
+expect 0 "two cases left" "" test "$(grep -cE "$case_lines" keep/got)" -eq 2
+expect 0 "of more than two" "" test "$(grep -cE "$case_lines" "$pl_render_cases")" -gt 2
 
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"
