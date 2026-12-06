@@ -7,8 +7,9 @@ qt_add_qml_module(paperline_ui
   VERSION 1.0
   QML_FILES qml/Main.qml
   SOURCES src/pagecanvas.h src/pagecanvas.cpp
-  IMPORT_PATH ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
+  IMPORT_PATH ${PAPERLINE_BRIDGE_TOOLING_DIR}
 )
+add_dependencies(paperline_ui paperline_bridge_tooling)
 target_include_directories(paperline_ui PUBLIC src)
 target_link_libraries(paperline_ui PUBLIC Qt::Quick pl_bridge paperline_style)
 

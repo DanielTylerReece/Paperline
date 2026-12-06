@@ -64,6 +64,23 @@ if(NOT PAPERLINE_CXXQT_EXPORT_DIR)
   message(FATAL_ERROR "pl_bridge has no CXX_QT_EXPORT_DIR property; cxx_qt_import_crate sets it")
 endif()
 cmake_path(APPEND PAPERLINE_CXXQT_EXPORT_DIR qml_modules OUTPUT_VARIABLE PAPERLINE_CXXQT_QML_IMPORT_DIR)
+# QML tooling reads a rewritten copy of the Paperline.Bridge module (scripts/fix-bridge-qmltypes.sh, Task E1):
+# Qt value types lint as QML builtins and the InstanceSingleton aliases resolve to their Qt bases. The
+# runtime uses the static plugin, never this directory. Every qmllint and qmlcachegen import path below
+# names PAPERLINE_BRIDGE_TOOLING_DIR instead of PAPERLINE_CXXQT_QML_IMPORT_DIR.
+set(PAPERLINE_BRIDGE_TOOLING_DIR ${CMAKE_BINARY_DIR}/qml-tooling)
+set(PAPERLINE_BRIDGE_MODULE_SRC ${PAPERLINE_CXXQT_QML_IMPORT_DIR}/Paperline/Bridge)
+set(PAPERLINE_BRIDGE_MODULE_DST ${PAPERLINE_BRIDGE_TOOLING_DIR}/Paperline/Bridge)
+add_custom_target(paperline_bridge_tooling ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${PAPERLINE_BRIDGE_MODULE_DST}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PAPERLINE_BRIDGE_MODULE_SRC}/qmldir ${PAPERLINE_BRIDGE_MODULE_DST}/qmldir
+  COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/fix-bridge-qmltypes.sh
+          ${PAPERLINE_BRIDGE_MODULE_SRC}/plugin.qmltypes ${PAPERLINE_BRIDGE_MODULE_DST}/plugin.qmltypes
+  BYPRODUCTS ${PAPERLINE_BRIDGE_MODULE_DST}/qmldir ${PAPERLINE_BRIDGE_MODULE_DST}/plugin.qmltypes
+  COMMENT "Paperline.Bridge qmltypes for QML tooling"
+  VERBATIM)
+# The cargo build that writes plugin.qmltypes (Corrosion names it cargo-build_<crate>).
+add_dependencies(paperline_bridge_tooling cargo-build_pl_bridge)
 
 # One version: the Cargo workspace's. AppInfo.version is pl_bridge's CARGO_PKG_VERSION (version.workspace = true), so
 # project(VERSION) must equal it; the app and tst_qml receive it as PAPERLINE_VERSION. Editing either manifest re-runs

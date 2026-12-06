@@ -45,7 +45,9 @@ if(NOT PAPERLINE_QML_TEST_FILES)
   message(FATAL_ERROR "no tests/qml/tst_*.qml files to lint")
 endif()
 add_test(NAME qmllint_tests
-  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
+  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_BRIDGE_TOOLING_DIR}
           ${PAPERLINE_QML_TEST_FILES})
 set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)
 # The exports_<target> tests of every executable are added at the end of the root CMakeLists.txt.
+add_test(NAME qmltypes_fix_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fix-bridge-qmltypes.test.sh)
+set_tests_properties(qmltypes_fix_selftest PROPERTIES LABELS lint)
