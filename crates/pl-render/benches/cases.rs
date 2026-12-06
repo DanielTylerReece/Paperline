@@ -654,12 +654,21 @@ macro_rules! cases {
             // --- end c8 ---
             // --- c9: thumbnails ---
             // Each case's temp dir travels in its borrowed input, so its deletion is not measured;
-            // pages, pens and fonts are built in setup and borrowed; results are returned.
+            // pages, pens and fonts are built in setup and borrowed; results are returned. Keys are
+            // the pages' own `thumb_content_hash`, so `make` writes them to disk.
             thumbnailer_new => pl_render::thumbs::Thumbnailer::new {
-                // `new` touches no file (the first `make` creates the directory), so the path is
-                // never created.
-                setup: std::path::PathBuf::from("thumbs"),
-                run: |dir: std::path::PathBuf| pl_render::thumbs::Thumbnailer::new(dir, pl_render::thumbs::THUMB_BUDGET),
+                // An absolute path in a temp dir that is never created: `new` does no I/O on the
+                // calling thread; its startup pass runs on a thread of its own (not measured) and
+                // finds no directory. The temp dir is returned with the thumbnailer.
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("thumbs");
+                    (dir, path)
+                },
+                run: |s: (tempfile::TempDir, std::path::PathBuf)| {
+                    let (dir, path) = s;
+                    (dir, pl_render::thumbs::Thumbnailer::new(path, pl_render::thumbs::THUMB_BUDGET))
+                },
             }
             // Setup makes one 240 px thumbnail of a 200-point dense note page; `run` finds it in
             // memory.
@@ -667,47 +676,51 @@ macro_rules! cases {
                 setup: {
                     let dir = tempfile::tempdir().unwrap();
                     let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
-                    let rm = pl_format::fixtures::dense_page(1, 200);
-                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let rm = Some(pl_format::fixtures::dense_page(1, 200));
                     let page = pl_render::export::ExportPage {
-                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
-                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: rm.as_ref().map(|b: &Vec<u8>| pl_format::ids::Hash::of(b)), template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: rm.map(std::sync::Arc::from), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    t.make(key, &page, &pl_render::pens::PenRegistry::builtin(), &pl_render::vector::FontSet::default(), None).unwrap();
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_render::thumbs::thumb_content_hash(&page.desc, &[], false, pens.version()), width_px: 240 };
+                    t.make(key, &page, &pens, &pl_render::vector::FontSet::default(), None).unwrap();
                     (dir, t, key)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey)| pl_render::thumbs::Thumbnailer::get(&s.1, &s.2),
             }
             // The same thumbnail made by one instance; `run` asks a fresh instance on the same
-            // directory, which reads and decodes the PNG (and keeps it in memory).
+            // directory, which reads, checks and decodes the PNG (and keeps it in memory).
             thumbnailer_get_disk_hit => pl_render::thumbs::Thumbnailer::get {
                 setup: {
                     let dir = tempfile::tempdir().unwrap();
-                    let rm = pl_format::fixtures::dense_page(1, 200);
-                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let rm = Some(pl_format::fixtures::dense_page(1, 200));
                     let page = pl_render::export::ExportPage {
-                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
-                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: rm.as_ref().map(|b: &Vec<u8>| pl_format::ids::Hash::of(b)), template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: rm.map(std::sync::Arc::from), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET).make(key, &page, &pl_render::pens::PenRegistry::builtin(), &pl_render::vector::FontSet::default(), None).unwrap();
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_render::thumbs::thumb_content_hash(&page.desc, &[], false, pens.version()), width_px: 240 };
+                    pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET).make(key, &page, &pens, &pl_render::vector::FontSet::default(), None).unwrap();
                     let fresh = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
                     (dir, fresh, key)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey)| pl_render::thumbs::Thumbnailer::get(&s.1, &s.2),
             }
-            // A 2,000-point dense note page at 240 px (the render_page_cpu_dense page), rendered,
-            // encoded as PNG, written as .part and renamed, and kept in memory.
+            // A 2,000-point dense note page at 240 px (the render_page_cpu_dense page): rendered,
+            // checked against its key, encoded as PNG, written as .part and renamed, counted against
+            // the disk budget and kept in memory.
             thumbnailer_make => pl_render::thumbs::Thumbnailer::make {
                 setup: {
                     let dir = tempfile::tempdir().unwrap();
                     let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
-                    let rm = pl_format::fixtures::dense_page(1, 2000);
-                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let rm = Some(pl_format::fixtures::dense_page(1, 2000));
                     let page = pl_render::export::ExportPage {
-                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
-                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: rm.as_ref().map(|b: &Vec<u8>| pl_format::ids::Hash::of(b)), template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: rm.map(std::sync::Arc::from), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    (dir, t, key, page, pl_render::pens::PenRegistry::builtin(), pl_render::vector::FontSet::default())
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_render::thumbs::thumb_content_hash(&page.desc, &[], false, pens.version()), width_px: 240 };
+                    (dir, t, key, page, pens, pl_render::vector::FontSet::default())
                 },
                 run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey, pl_render::export::ExportPage, pl_render::pens::PenRegistry, pl_render::vector::FontSet)| pl_render::thumbs::Thumbnailer::make(&s.1, s.2, &s.3, &s.4, &s.5, None),
             }
@@ -717,13 +730,15 @@ macro_rules! cases {
                 setup: {
                     let dir = tempfile::tempdir().unwrap();
                     let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), 1_300_000);
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let rm: Option<Vec<u8>> = None;
                     let page = pl_render::export::ExportPage {
-                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
-                        rm_bytes: None, template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: rm.as_ref().map(|b: &Vec<u8>| pl_format::ids::Hash::of(b)), template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: rm.map(std::sync::Arc::from), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let (pens, fonts) = (pl_render::pens::PenRegistry::builtin(), pl_render::vector::FontSet::default());
+                    let fonts = pl_render::vector::FontSet::default();
                     let held: Vec<std::sync::Arc<pl_render::export::RgbaImage>> = (0..4_u128).map(|i| {
-                        let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(i)), content_hash: pl_format::ids::Hash::EMPTY_SHA256, width_px: 240 };
+                        let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(i)), content_hash: pl_render::thumbs::thumb_content_hash(&page.desc, &[], false, pens.version()), width_px: 240 };
                         t.make(key, &page, &pens, &fonts, None).unwrap()
                     }).collect();
                     (dir, t, held)
@@ -731,9 +746,12 @@ macro_rules! cases {
                 run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, Vec<std::sync::Arc<pl_render::export::RgbaImage>>)| pl_render::thumbs::Thumbnailer::set_mode(&s.1, pl_render::pool::MemoryMode::Hidden),
             }
             thumb_content_hash => pl_render::thumbs::thumb_content_hash {
-                // A built-in template page, as the library hashes one.
-                setup: (pl_format::ids::Hash::of(b"rm"), pl_render::geom::Background::Template(pl_render::geom::TemplateRef::Builtin("P Lines medium".to_owned()))),
-                run: |s: &(pl_format::ids::Hash, pl_render::geom::Background)| pl_render::thumbs::thumb_content_hash(Some(&s.0), &s.1, Some("P Lines medium"), false, 1),
+                // A built-in template page with a .rm and one image asset, as the library hashes one.
+                setup: (
+                    pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: Some(pl_format::ids::Hash::of(b"rm")), template: Some("P Lines medium".to_owned()), background: pl_render::geom::Background::Template(pl_render::geom::TemplateRef::Builtin("P Lines medium".to_owned())) },
+                    vec![([7_u8; 16], pl_format::ids::Hash::of(b"png"))],
+                ),
+                run: |s: &(pl_render::geom::PageDescriptor, Vec<([u8; 16], pl_format::ids::Hash)>)| pl_render::thumbs::thumb_content_hash(&s.0, &s.1, false, 1),
             }
             // --- end c9 ---
             // --- c10: export ---

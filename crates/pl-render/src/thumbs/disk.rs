@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The thumbnail cache directory on disk: its `CACHEDIR.TAG`, the sweep when a [`super::Thumbnailer`]
-//! starts, and the disk budget with its eviction. Task C9 (pre-review fixes).
+//! The thumbnail cache directory on disk: whether it is Paperline's, its sweep when a
+//! [`super::Thumbnailer`] starts, and the disk budget with its eviction. Task C9 (pre-review fixes
+//! and fix round 1).
 //!
-//! Every pass runs on a short-lived background thread of its own, never on the thread that asked
-//! for a thumbnail, and visits at most [`MAX_SCAN_ENTRIES`] directory entries. A pass deletes
-//! nothing unless the directory carries Paperline's own `CACHEDIR.TAG` (written with the first
-//! thumbnail), so a cache directory given by mistake (the account's cache root, a blob store) never
-//! loses a file. Symbolic links are never followed, and directories are never deleted. Failures are
-//! logged with counts and I/O kinds only, never paths, and never fail a thumbnail request.
+//! **Ownership.** A directory is Paperline's thumbnail cache only when it carries Paperline's own
+//! `CACHEDIR.TAG`, and Paperline writes that tag only into a directory it creates or finds empty
+//! ([`claim`]). A directory that has other contents and no tag (a home directory, a blob store, a
+//! cache root given by mistake) is never tagged, written to, swept or evicted: its files are never
+//! touched. Symbolic links are never followed, and directories are never deleted.
+//!
+//! **Budget.** Thumbnail names are SHA-256 hex, so the 256 two-hex shards share them evenly. Each
+//! shard holds at most `budget / 256` bytes: when a write takes a shard over its share, a pass
+//! deletes that shard's least recently used thumbnails (oldest modification time first, never the
+//! file just written) down to 90 % of the share. So the directory holds at most the budget
+//! whatever the sizes of its files, and a pass reads one shard, never the whole directory. A
+//! shard's bytes are counted exactly by a pass that read all of it; a pass stopped by the entry cap
+//! leaves the count unknown (never a partial figure) and deletes the oldest half of what it saw,
+//! so repeated writes bring even an overfull shard under its share. A pass that cannot get a shard
+//! under its share (files that cannot be deleted) is retried only after a tenth of the share has
+//! been written to it again.
+//!
+//! Every pass runs on a short-lived background thread, never on the thread that asked for a
+//! thumbnail, and visits at most [`MAX_SCAN_ENTRIES`] entries. Failures are logged with counts and
+//! I/O kinds only, never paths, and never fail a thumbnail request.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,15 +40,16 @@
 )]
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 /// The tag's file name (Cache Directory Tagging Specification): backup tools skip a directory that
-/// holds it, and Paperline deletes files only in a directory whose tag is exactly [`TAG`].
+/// holds it.
 pub(crate) const TAG_NAME: &str = "CACHEDIR.TAG";
 
 /// The tag's contents: the specification's signature line, then comments naming Paperline.
@@ -41,21 +57,21 @@ pub(crate) const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by Paperline for its page thumbnails.\n\
 # For information about cache directory tags see https://bford.info/cachedir/\n";
 
-/// An eviction pass deletes the oldest thumbnails until the directory holds at most this share of
-/// its budget (controller decision: 90 %).
+/// Shards: two hex digits.
+pub(crate) const SHARDS: usize = 256;
+
+/// An eviction pass deletes the oldest thumbnails until the shard holds at most this share of its
+/// budget (controller decision: 90 %).
 const LOW_WATER_PERCENT: u64 = 90;
 
-/// Most directory entries one pass visits (the root's and its shards' entries together): enough
-/// for the budget's worth of thumbnails of 3 KiB or more. Past it the pass works with what it saw
-/// (logged at debug level).
+/// Most directory entries one pass visits.
 pub(crate) const MAX_SCAN_ENTRIES: usize = 100_000;
 
-/// A `.part` file older than this was left by a write that never finished (a crash): the startup
-/// sweep deletes it.
+/// A `.part` file older than this was left by a write that never finished (a crash).
 pub(crate) const STALE_PART: Duration = Duration::from_secs(60 * 60);
 
-/// A disk hit records the access in the file's modification time only when that time is older than
-/// this, so eviction is roughly least-recently-used without a write per read.
+/// A disk hit records the access in the file's modification time only when that time is more than
+/// this off, so eviction is roughly least-recently-used without a write per read.
 pub(crate) const TOUCH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a directory entry inside a shard is, by its name alone.
@@ -83,6 +99,20 @@ fn shard_name(name: &OsStr) -> Option<&str> {
     name.to_str().filter(|s| s.len() == 2 && is_lower_hex(s))
 }
 
+/// The shard of the thumbnail file `path` (`<dir>/<xx>/<xx…>.png`), from its name.
+pub(crate) fn shard_of(path: &Path) -> Option<usize> {
+    let name = path.file_name()?.to_str()?;
+    usize::from_str_radix(name.get(..2)?, 16).ok()
+}
+
+/// `<pid>.<n>.part` after `prefix`.
+fn is_part_of(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|r| r.strip_suffix(".part"))
+        .and_then(|r| r.split_once('.'))
+        .is_some_and(|(pid, n)| is_digits(pid) && is_digits(n))
+}
+
 /// What the entry `name` inside shard `shard` is.
 pub(crate) fn classify(name: &OsStr, shard: &str) -> Kind {
     let Some(name) = name.to_str() else {
@@ -95,14 +125,12 @@ pub(crate) fn classify(name: &OsStr, shard: &str) -> Kind {
         return Kind::Foreign;
     }
     if rest == ".png" {
-        return Kind::Thumb;
+        Kind::Thumb
+    } else if is_part_of(rest, ".png.") {
+        Kind::Part
+    } else {
+        Kind::Foreign
     }
-    let part = rest
-        .strip_prefix(".png.")
-        .and_then(|r| r.strip_suffix(".part"))
-        .and_then(|r| r.split_once('.'))
-        .is_some_and(|(pid, n)| is_digits(pid) && is_digits(n));
-    if part { Kind::Part } else { Kind::Foreign }
 }
 
 /// How long ago `mtime` was; a time in the future is no time ago.
@@ -110,14 +138,27 @@ fn age(now: SystemTime, mtime: SystemTime) -> Duration {
     now.duration_since(mtime).unwrap_or(Duration::ZERO)
 }
 
-/// Whether `dir` holds Paperline's tag, exactly. A missing directory is `Ok(None)`.
-fn tagged(dir: &Path) -> io::Result<Option<bool>> {
+/// What a directory is, as a thumbnail cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// It does not exist.
+    Missing,
+    /// It has no `CACHEDIR.TAG`.
+    Untagged,
+    /// Its `CACHEDIR.TAG` is Paperline's.
+    Paperline,
+    /// Its `CACHEDIR.TAG` is another program's.
+    Other,
+}
+
+/// Who owns `dir`, by its tag.
+pub(crate) fn owner(dir: &Path) -> io::Result<Owner> {
     let file = match File::open(dir.join(TAG_NAME)) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return match fs::symlink_metadata(dir) {
-                Ok(_) => Ok(Some(false)),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Ok(_) => Ok(Owner::Untagged),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Owner::Missing),
                 Err(e) => Err(e),
             };
         }
@@ -125,25 +166,48 @@ fn tagged(dir: &Path) -> io::Result<Option<bool>> {
     };
     let mut bytes = Vec::new();
     file.take(TAG.len() as u64 + 1).read_to_end(&mut bytes)?;
-    Ok(Some(bytes == TAG))
+    Ok(if bytes == TAG {
+        Owner::Paperline
+    } else {
+        Owner::Other
+    })
 }
 
-/// Writes Paperline's tag into `dir` (mode 0600, as a `.part` renamed into place) unless a file of
-/// that name exists.
-pub(crate) fn ensure_tag(dir: &Path) -> io::Result<()> {
-    let tag = dir.join(TAG_NAME);
-    match fs::symlink_metadata(&tag) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let tmp = super::part_path(&tag);
-            let written = super::write_new(&tmp, TAG).and_then(|()| fs::rename(&tmp, &tag));
-            if written.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            written
+/// Whether `dir` holds nothing but leftovers of an interrupted tag write.
+fn is_empty(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| is_part_of(n, "CACHEDIR.TAG."))
+        {
+            return Ok(false);
         }
-        Err(e) => Err(e),
     }
+    Ok(true)
+}
+
+/// Makes `dir` Paperline's thumbnail cache if it may: true when it carries Paperline's tag, or did
+/// not exist (created, mode 0700) or was empty, and now carries the tag; false for a directory
+/// with other contents and no tag, or another program's tag, which is left exactly as it was.
+pub(crate) fn claim(dir: &Path) -> io::Result<bool> {
+    match owner(dir)? {
+        Owner::Paperline => return Ok(true),
+        Owner::Other => return Ok(false),
+        Owner::Untagged if !is_empty(dir)? => return Ok(false),
+        Owner::Untagged => {}
+        Owner::Missing => DirBuilder::new().recursive(true).mode(0o700).create(dir)?,
+    }
+    let tag = dir.join(TAG_NAME);
+    let tmp = super::part_path(&tag);
+    // A hard link never replaces an existing name, so a tag written meanwhile is kept.
+    let linked = super::write_new(&tmp, TAG).and_then(|()| match fs::hard_link(&tmp, &tag) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    });
+    let _ = fs::remove_file(&tmp);
+    linked?;
+    Ok(owner(dir)? == Owner::Paperline)
 }
 
 /// Records a disk hit in `file`'s modification time when that time is more than [`TOUCH_AFTER`]
@@ -175,11 +239,11 @@ pub(crate) struct Entry {
 /// What a pass saw and did.
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
-    /// Thumbnail files, as seen.
+    /// Thumbnail files kept, as seen.
     pub(crate) thumbs: Vec<Entry>,
-    /// Bytes of the thumbnails and `.part` files on disk (less what the pass deleted).
+    /// Bytes of the thumbnails and `.part` files seen and kept.
     pub(crate) total: u64,
-    /// The pass stopped at [`MAX_SCAN_ENTRIES`].
+    /// The pass stopped at its entry cap: `total` is not the whole shard.
     pub(crate) capped: bool,
     /// Stale `.part` files deleted.
     pub(crate) parts_removed: u64,
@@ -194,7 +258,7 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    /// Deletes `path` (a file or a symbolic link), counting it in `removed` or as a failure.
+    /// Deletes `path` (a file or a symbolic link), counting it as foreign or as a stale part.
     fn remove(&mut self, path: &Path, foreign: bool) {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -211,23 +275,17 @@ impl Scan {
         }
     }
 
-    /// Visits one shard's entries; false when the entry cap was reached.
-    fn shard(
-        &mut self,
-        dir: &Path,
-        shard: &str,
-        sweep: bool,
-        now: SystemTime,
-        left: &mut usize,
-    ) -> bool {
+    /// Reads shard `shard` (the directory `dir`), deleting stale `.part` files and foreign files,
+    /// visiting at most `*left` entries (decremented).
+    fn read_shard(&mut self, dir: &Path, shard: &str, now: SystemTime, left: &mut usize) {
         let Ok(entries) = fs::read_dir(dir) else {
             self.failures += 1;
-            return true;
+            return;
         };
         for entry in entries {
             if *left == 0 {
                 self.capped = true;
-                return false;
+                return;
             }
             *left -= 1;
             let Ok(entry) = entry else {
@@ -248,9 +306,7 @@ impl Scan {
                 Kind::Foreign
             };
             if kind == Kind::Foreign {
-                if sweep {
-                    self.remove(&entry.path(), true);
-                }
+                self.remove(&entry.path(), true);
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -258,7 +314,7 @@ impl Scan {
                 continue;
             };
             let mtime = meta.modified().unwrap_or(now);
-            if kind == Kind::Part && sweep && age(now, mtime) > STALE_PART {
+            if kind == Kind::Part && age(now, mtime) > STALE_PART {
                 self.remove(&entry.path(), false);
                 continue;
             }
@@ -271,23 +327,30 @@ impl Scan {
                 });
             }
         }
-        true
     }
 
-    /// Deletes the least recently used thumbnails (oldest modification time first) until the
-    /// total is at most [`LOW_WATER_PERCENT`] of `budget`, if it is over `budget`; never `keep`.
-    /// A thumbnail whose modification time changed since the scan (a hit, a rewrite) is skipped.
-    fn evict(&mut self, budget: u64, keep: Option<&Path>) {
-        if self.total <= budget {
+    /// Brings the shard under `share` bytes. Read whole: if over `share`, deletes the least
+    /// recently used thumbnails until at most [`LOW_WATER_PERCENT`] of it is left. Stopped by the
+    /// cap: deletes the older half of the thumbnails seen (the shard holds more than the cap, so
+    /// each such pass makes room). Never `keep`; a thumbnail whose modification time changed since
+    /// it was seen (a hit, a rewrite) is skipped.
+    fn evict(&mut self, share: u64, keep: Option<&Path>) {
+        let target =
+            u64::try_from(u128::from(share) * u128::from(LOW_WATER_PERCENT) / 100).unwrap_or(share);
+        if !self.capped && self.total <= share {
             return;
         }
-        let target = u64::try_from(u128::from(budget) * u128::from(LOW_WATER_PERCENT) / 100)
-            .unwrap_or(budget);
         let mut thumbs = std::mem::take(&mut self.thumbs);
         thumbs.sort_by_key(|e| e.mtime);
+        let mut to_delete = if self.capped { thumbs.len() / 2 } else { 0 };
         let mut kept = Vec::with_capacity(thumbs.len());
         for entry in thumbs {
-            if self.total <= target || keep == Some(entry.path.as_path()) {
+            let done = if self.capped {
+                to_delete == 0
+            } else {
+                self.total <= target
+            };
+            if done || keep == Some(entry.path.as_path()) {
                 kept.push(entry);
                 continue;
             }
@@ -311,9 +374,11 @@ impl Scan {
                 Ok(()) => {
                     self.total = self.total.saturating_sub(entry.len);
                     self.evicted += 1;
+                    to_delete = to_delete.saturating_sub(1);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     self.total = self.total.saturating_sub(entry.len);
+                    to_delete = to_delete.saturating_sub(1);
                 }
                 Err(_) => {
                     self.failures += 1;
@@ -325,97 +390,136 @@ impl Scan {
     }
 }
 
-/// One maintenance pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Pass {
-    /// When a thumbnailer starts: sweep stale `.part` files and foreign files, count, evict if over.
-    Startup,
-    /// A write took the directory over budget: count and evict, never the file just written.
-    Evict(PathBuf),
+/// One shard's share of `budget` (at least one byte).
+pub(crate) fn share(budget: u64) -> u64 {
+    (budget / SHARDS as u64).max(1)
 }
 
-/// What a pass found.
-#[derive(Debug)]
-pub(crate) enum Outcome {
-    /// The directory does not exist yet.
-    Missing,
-    /// The directory has no `CACHEDIR.TAG`, or one that is not Paperline's: nothing was deleted.
-    NotOurs,
-    /// The pass ran.
-    Done(Scan),
-}
-
-/// Runs `pass` over `dir` at time `now`, visiting at most `cap` entries.
-pub(crate) fn maintain(
+/// One pass over shard `shard` of the Paperline-owned directory `dir`: sweeps it, counts it and
+/// brings it under its share of `budget`, never deleting `keep`. `None` when `dir` is not
+/// Paperline's (nothing read or deleted).
+pub(crate) fn shard_pass(
     dir: &Path,
+    shard: usize,
+    keep: Option<&Path>,
     budget: u64,
-    pass: &Pass,
     now: SystemTime,
     cap: usize,
-) -> io::Result<Outcome> {
-    match tagged(dir)? {
-        None => return Ok(Outcome::Missing),
-        Some(false) => return Ok(Outcome::NotOurs),
-        Some(true) => {}
+) -> io::Result<Option<Scan>> {
+    if owner(dir)? != Owner::Paperline {
+        return Ok(None);
     }
-    let sweep = *pass == Pass::Startup;
+    let name = format!("{shard:02x}");
     let mut scan = Scan::default();
+    let mut left = cap;
+    match fs::symlink_metadata(dir.join(&name)) {
+        Ok(meta) if meta.is_dir() => scan.read_shard(&dir.join(&name), &name, now, &mut left),
+        Ok(_) => scan.failures += 1,
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    scan.evict(share(budget), keep);
+    Ok(Some(scan))
+}
+
+/// What the startup pass counted.
+#[derive(Debug, Default)]
+pub(crate) struct Startup {
+    /// Shards read whole, with their bytes after eviction.
+    pub(crate) counted: Vec<(usize, u64)>,
+    /// Everything the pass did, summed over the root and the shards it read.
+    pub(crate) sums: Scan,
+}
+
+/// The pass when a thumbnailer starts: deletes files in `dir`'s root that are not the tag, then
+/// reads shards (sweeping each and bringing it under its share of `budget`) until `cap` entries
+/// were visited. `None` when `dir` is missing or not Paperline's (nothing read or deleted).
+pub(crate) fn startup_pass(
+    dir: &Path,
+    budget: u64,
+    now: SystemTime,
+    cap: usize,
+) -> io::Result<Option<Startup>> {
+    if owner(dir)? != Owner::Paperline {
+        return Ok(None);
+    }
+    let mut out = Startup::default();
     let mut left = cap;
     for entry in fs::read_dir(dir)? {
         if left == 0 {
-            scan.capped = true;
+            out.sums.capped = true;
             break;
         }
         left -= 1;
         let Ok(entry) = entry else {
-            scan.failures += 1;
+            out.sums.failures += 1;
             continue;
         };
         let Ok(file_type) = entry.file_type() else {
-            scan.failures += 1;
+            out.sums.failures += 1;
             continue;
         };
         let name = entry.file_name();
         if name == TAG_NAME && file_type.is_file() {
             continue;
         }
-        if file_type.is_dir() {
-            match shard_name(&name) {
-                Some(shard) => {
-                    if !scan.shard(&entry.path(), shard, sweep, now, &mut left) {
-                        break;
-                    }
-                }
-                None => scan.dirs_left += 1,
-            }
-        } else if sweep {
-            scan.remove(&entry.path(), true);
+        if !file_type.is_dir() {
+            out.sums.remove(&entry.path(), true);
+            continue;
+        }
+        let Some(shard) = shard_name(&name).and_then(|s| usize::from_str_radix(s, 16).ok()) else {
+            out.sums.dirs_left += 1;
+            continue;
+        };
+        let mut scan = Scan::default();
+        scan.read_shard(&entry.path(), &format!("{shard:02x}"), now, &mut left);
+        scan.evict(share(budget), None);
+        if !scan.capped {
+            out.counted.push((shard, scan.total));
+        }
+        let s = &mut out.sums;
+        s.total = s.total.saturating_add(scan.total);
+        s.capped |= scan.capped;
+        s.parts_removed += scan.parts_removed;
+        s.foreign_removed += scan.foreign_removed;
+        s.evicted += scan.evicted;
+        s.dirs_left += scan.dirs_left;
+        s.failures += scan.failures;
+        if scan.capped {
+            break;
         }
     }
-    let keep = match pass {
-        Pass::Evict(path) => Some(path.as_path()),
-        Pass::Startup => None,
-    };
-    scan.evict(budget, keep);
-    Ok(Outcome::Done(scan))
+    Ok(Some(out))
 }
 
-/// The bookkeeping between passes.
-#[derive(Debug, Default)]
+/// The bookkeeping between passes, per shard.
+#[derive(Debug)]
 struct State {
-    /// Bytes on disk as the last pass counted them, plus every write since: never less than the
-    /// truth while this process is the only writer, so a pass runs no later than it should.
-    usage: u64,
-    /// A pass is running.
+    /// Bytes on disk as a whole-shard pass counted them, plus every write since; `None` until a
+    /// pass has read the shard whole (never a partial figure).
+    usage: Vec<Option<u64>>,
+    /// Bytes ever written to each shard (a running total).
+    written: Vec<u64>,
+    /// After a pass that could not get the shard under its share: `written` must reach this
+    /// before the next pass of that shard.
+    retry_at: Vec<u64>,
+    /// The shard needs a pass.
+    pending: Vec<bool>,
+    /// The file written last in each shard (its pass never deletes it).
+    last: Vec<Option<PathBuf>>,
+    /// The startup pass has not run yet.
+    startup: bool,
+    /// A pass thread is running.
     busy: bool,
-    /// Bytes written since the running pass started (added to its count when it ends).
-    during: u64,
+    /// Shard passes recorded (tests count them).
+    passes: u64,
 }
 
 /// One cache directory's disk budget, shared by its thumbnailer and its pass threads.
 pub(crate) struct Disk {
     dir: PathBuf,
     budget: u64,
+    cap: usize,
     state: Mutex<State>,
     /// The last pass thread started (tests wait for it).
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -425,40 +529,47 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Marks the directory idle when a pass ends, even if it panicked.
-struct Idle<'a>(&'a Disk);
+/// Marks the pass thread gone if it panics, so later writes can start another.
+struct OnPanic<'a>(&'a Disk);
 
-impl Drop for Idle<'_> {
+impl Drop for OnPanic<'_> {
     fn drop(&mut self) {
-        lock(&self.0.state).busy = false;
+        if std::thread::panicking() {
+            lock(&self.0.state).busy = false;
+        }
     }
 }
 
 impl Disk {
-    /// The disk side of a cache in `dir` with `budget` bytes. Touches nothing.
-    pub(crate) fn new(dir: PathBuf, budget: u64) -> Arc<Disk> {
-        Arc::new(Disk {
+    /// The disk side of a cache in `dir` with `budget` bytes, passes visiting at most `cap`
+    /// entries; its startup pass starts on a thread of its own.
+    pub(crate) fn start(dir: PathBuf, budget: u64, cap: usize) -> Arc<Disk> {
+        let disk = Arc::new(Disk {
             dir,
             budget,
-            state: Mutex::new(State::default()),
+            cap,
+            state: Mutex::new(State {
+                usage: vec![None; SHARDS],
+                written: vec![0; SHARDS],
+                retry_at: vec![0; SHARDS],
+                pending: vec![false; SHARDS],
+                last: vec![None; SHARDS],
+                startup: true,
+                busy: true,
+                passes: 0,
+            }),
             worker: Mutex::new(None),
-        })
+        });
+        disk.spawn();
+        disk
     }
 
-    /// Starts `pass` on a thread of its own, unless a pass is running.
-    pub(crate) fn start(self: &Arc<Self>, pass: Pass) {
-        {
-            let mut state = lock(&self.state);
-            if state.busy {
-                return;
-            }
-            state.busy = true;
-            state.during = 0;
-        }
+    /// Starts the pass thread (the caller has set `busy`).
+    fn spawn(self: &Arc<Self>) {
         let disk = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("pl-thumbs-disk".into())
-            .spawn(move || disk.run(&pass));
+            .spawn(move || disk.run());
         match spawned {
             Ok(handle) => *lock(&self.worker) = Some(handle),
             Err(e) => {
@@ -468,62 +579,163 @@ impl Disk {
         }
     }
 
-    /// Runs `pass` and records what it counted.
-    fn run(&self, pass: &Pass) {
-        let _idle = Idle(self);
-        let outcome = maintain(
-            &self.dir,
-            self.budget,
-            pass,
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        );
-        let mut state = lock(&self.state);
-        let counted = match outcome {
-            Ok(Outcome::Done(scan)) => {
-                tracing::debug!(
-                    bytes = scan.total,
-                    thumbnails = scan.thumbs.len(),
-                    evicted = scan.evicted,
-                    parts_removed = scan.parts_removed,
-                    foreign_removed = scan.foreign_removed,
-                    dirs_left = scan.dirs_left,
-                    failures = scan.failures,
-                    capped = scan.capped,
-                    "thumbnail cache pass"
-                );
-                scan.total
-            }
-            Ok(Outcome::Missing) => 0,
-            Ok(Outcome::NotOurs) => {
-                tracing::debug!("thumbnail cache directory has no Paperline tag; nothing deleted");
-                0
-            }
-            Err(e) => {
-                tracing::debug!(io = ?e.kind(), "thumbnail cache pass failed");
-                0
-            }
-        };
-        state.usage = counted.saturating_add(state.during);
-    }
-
-    /// A thumbnail of `bytes` bytes was written at `path`: counts it, and starts an eviction pass
-    /// when the count passes the budget (the pass never deletes `path`).
-    pub(crate) fn wrote(self: &Arc<Self>, bytes: u64, path: &Path) {
-        let over = {
-            let mut state = lock(&self.state);
-            state.usage = state.usage.saturating_add(bytes);
-            if state.busy {
-                state.during = state.during.saturating_add(bytes);
-            }
-            !state.busy && state.usage > self.budget
-        };
-        if over {
-            self.start(Pass::Evict(path.to_owned()));
+    /// The pass thread: the startup pass if due, then every pending shard, then it ends.
+    fn run(&self) {
+        let _guard = OnPanic(self);
+        let startup = std::mem::take(&mut lock(&self.state).startup);
+        if startup {
+            self.startup();
+        }
+        loop {
+            let job = {
+                let mut state = lock(&self.state);
+                match state.pending.iter().position(|p| *p) {
+                    Some(shard) => {
+                        if let Some(p) = state.pending.get_mut(shard) {
+                            *p = false;
+                        }
+                        let mark = state.written.get(shard).copied().unwrap_or(0);
+                        let keep = state.last.get(shard).cloned().flatten();
+                        Some((shard, mark, keep))
+                    }
+                    None => {
+                        state.busy = false;
+                        None
+                    }
+                }
+            };
+            let Some((shard, mark, keep)) = job else {
+                return;
+            };
+            let pass = shard_pass(
+                &self.dir,
+                shard,
+                keep.as_deref(),
+                self.budget,
+                SystemTime::now(),
+                self.cap,
+            );
+            self.record(shard, mark, pass);
         }
     }
 
-    /// Waits until no pass is running.
+    /// Runs the startup pass and records the shards it counted.
+    fn startup(&self) {
+        let marks = lock(&self.state).written.clone();
+        // Per shard: the bytes found on disk, or `None` when the pass could not tell.
+        let found: Vec<Option<u64>> =
+            match startup_pass(&self.dir, self.budget, SystemTime::now(), self.cap) {
+                Ok(Some(out)) => {
+                    log_scan("thumbnail cache startup pass", &out.sums);
+                    // Read whole, a shard the pass did not meet holds nothing.
+                    let unmet = if out.sums.capped { None } else { Some(0) };
+                    let mut found = vec![unmet; SHARDS];
+                    for (shard, bytes) in out.counted {
+                        if let Some(f) = found.get_mut(shard) {
+                            *f = Some(bytes);
+                        }
+                    }
+                    found
+                }
+                // Missing, or not Paperline's: nothing of Paperline's is there.
+                Ok(None) => vec![Some(0); SHARDS],
+                Err(e) => {
+                    tracing::debug!(io = ?e.kind(), "thumbnail cache startup pass failed");
+                    vec![None; SHARDS]
+                }
+            };
+        let share = share(self.budget);
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        for (shard, bytes) in found.into_iter().enumerate() {
+            let written = state.written.get(shard).copied().unwrap_or(0);
+            let since = written.saturating_sub(marks.get(shard).copied().unwrap_or(0));
+            let usage = bytes.map(|b| b.saturating_add(since));
+            if let Some(u) = state.usage.get_mut(shard) {
+                *u = usage;
+            }
+            // A write during the pass asked for a pass of a shard the pass has now counted.
+            if let Some(p) = state.pending.get_mut(shard) {
+                *p = *p && usage.is_none_or(|u| u > share);
+            }
+        }
+    }
+
+    /// Records a shard pass: its count (whole shard) or none (stopped by the cap), and a back-off
+    /// when it could not get the shard under its share.
+    fn record(&self, shard: usize, mark: u64, pass: io::Result<Option<Scan>>) {
+        let share = share(self.budget);
+        let mut state = lock(&self.state);
+        state.passes += 1;
+        let written = state.written.get(shard).copied().unwrap_or(0);
+        let since = written.saturating_sub(mark);
+        let (usage, stuck) = match pass {
+            Ok(Some(scan)) => {
+                log_scan("thumbnail cache pass", &scan);
+                if scan.capped {
+                    (None, scan.evicted == 0)
+                } else {
+                    let usage = scan.total.saturating_add(since);
+                    (Some(usage), scan.total > share)
+                }
+            }
+            Ok(None) => (None, true),
+            Err(e) => {
+                tracing::debug!(io = ?e.kind(), "thumbnail cache pass failed");
+                (None, true)
+            }
+        };
+        if let Some(u) = state.usage.get_mut(shard) {
+            *u = usage;
+        }
+        if let Some(r) = state.retry_at.get_mut(shard) {
+            *r = if stuck {
+                written.saturating_add(share / 10)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// A thumbnail of `bytes` bytes was written at `path`: counts it against its shard, and starts
+    /// a pass for the shard when its count is unknown or over its share (unless backing off).
+    pub(crate) fn wrote(self: &Arc<Self>, bytes: u64, path: &Path) {
+        let Some(shard) = shard_of(path).filter(|s| *s < SHARDS) else {
+            return;
+        };
+        let share = share(self.budget);
+        let start = {
+            let mut guard = lock(&self.state);
+            let state = &mut *guard;
+            let (Some(written), Some(usage), Some(retry_at), Some(pending), Some(last)) = (
+                state.written.get_mut(shard),
+                state.usage.get_mut(shard),
+                state.retry_at.get(shard),
+                state.pending.get_mut(shard),
+                state.last.get_mut(shard),
+            ) else {
+                return;
+            };
+            *written = written.saturating_add(bytes);
+            if let Some(u) = usage.as_mut() {
+                *u = u.saturating_add(bytes);
+            }
+            *last = Some(path.to_owned());
+            if *written >= *retry_at && usage.is_none_or(|u| u > share) {
+                *pending = true;
+            }
+            let start = *pending && !state.busy;
+            if start {
+                state.busy = true;
+            }
+            start
+        };
+        if start {
+            self.spawn();
+        }
+    }
+
+    /// Waits until no pass thread is running.
     #[cfg(test)]
     pub(crate) fn wait_idle(&self) {
         loop {
@@ -538,11 +750,26 @@ impl Disk {
         }
     }
 
-    /// The bytes counted on disk.
+    /// The bytes counted for `shard`.
     #[cfg(test)]
-    pub(crate) fn usage(&self) -> u64 {
-        lock(&self.state).usage
+    pub(crate) fn usage(&self, shard: usize) -> Option<u64> {
+        lock(&self.state).usage.get(shard).copied().flatten()
     }
+}
+
+/// Logs what a pass did, counts only.
+fn log_scan(what: &'static str, scan: &Scan) {
+    tracing::debug!(
+        bytes = scan.total,
+        thumbnails = scan.thumbs.len(),
+        evicted = scan.evicted,
+        parts_removed = scan.parts_removed,
+        foreign_removed = scan.foreign_removed,
+        dirs_left = scan.dirs_left,
+        failures = scan.failures,
+        capped = scan.capped,
+        "{what}"
+    );
 }
 
 #[cfg(test)]
@@ -554,26 +781,6 @@ mod tests {
 
     fn hex(i: u32) -> String {
         format!("ab{i:062x}")
-    }
-
-    /// A tagged cache dir with `n` thumbnails of `len` bytes in shard `ab`, the i-th modified
-    /// `n - i` hours ago (so thumbnail 0 is the oldest).
-    fn cache(n: u32, len: usize) -> (tempfile::TempDir, Vec<PathBuf>) {
-        let dir = tempfile::tempdir().unwrap();
-        ensure_tag(dir.path()).unwrap();
-        fs::create_dir(dir.path().join("ab")).unwrap();
-        let now = SystemTime::now();
-        let paths = (0..n)
-            .map(|i| {
-                let p = dir.path().join("ab").join(format!("{}.png", hex(i)));
-                fs::write(&p, vec![7; len]).unwrap();
-                let f = File::options().write(true).open(&p).unwrap();
-                f.set_modified(now - Duration::from_secs(3600 * u64::from(n - i)))
-                    .unwrap();
-                p
-            })
-            .collect();
-        (dir, paths)
     }
 
     /// Files (not directories) under `dir`, recursively.
@@ -600,11 +807,34 @@ mod tests {
             .unwrap();
     }
 
-    fn done(o: io::Result<Outcome>) -> Scan {
-        match o.unwrap() {
-            Outcome::Done(scan) => scan,
-            other => panic!("{other:?}"),
-        }
+    /// A claimed (tagged) cache dir with `n` thumbnails of `len` bytes in shard `ab`, the i-th
+    /// modified `n - i` hours ago (so thumbnail 0 is the oldest).
+    fn cache(n: u32, len: usize) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(claim(dir.path()).unwrap());
+        fs::create_dir(dir.path().join("ab")).unwrap();
+        let paths = (0..n)
+            .map(|i| {
+                let p = dir.path().join("ab").join(format!("{}.png", hex(i)));
+                fs::write(&p, vec![7; len]).unwrap();
+                set_age(&p, Duration::from_secs(3600 * u64::from(n - i)));
+                p
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    fn pass(dir: &Path, keep: Option<&Path>, share: u64, cap: usize) -> Scan {
+        shard_pass(
+            dir,
+            0xab,
+            keep,
+            share * SHARDS as u64,
+            SystemTime::now(),
+            cap,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -634,6 +864,42 @@ mod tests {
         for not_shard in ["AB", "abc", "a", "zz", ".."] {
             assert_eq!(shard_name(OsStr::new(not_shard)), None, "{not_shard}");
         }
+        assert_eq!(shard_of(Path::new("/c/ab/abcd.png")), Some(0xab));
+        assert_eq!(shard_of(Path::new("/c/x")), None);
+    }
+
+    #[test]
+    fn only_a_new_or_empty_directory_is_claimed() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("a").join("thumbs");
+        assert!(claim(&missing).unwrap(), "created");
+        assert_eq!(
+            fs::metadata(&missing).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(missing.join(TAG_NAME)).unwrap(), TAG);
+        assert!(claim(&missing).unwrap(), "already Paperline's");
+
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::write(empty.join("CACHEDIR.TAG.12.3.part"), b"half").unwrap();
+        assert!(claim(&empty).unwrap(), "empty but for a broken tag write");
+
+        let full = root.path().join("full");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join(".bashrc"), b"x").unwrap();
+        assert!(!claim(&full).unwrap(), "other contents: not Paperline's");
+        assert_eq!(files(&full), 1, "left exactly as it was");
+
+        let other = root.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join(TAG_NAME),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n# another program\n",
+        )
+        .unwrap();
+        assert!(!claim(&other).unwrap(), "another program's tag");
+        assert_eq!(owner(&other).unwrap(), Owner::Other);
     }
 
     #[test]
@@ -661,17 +927,14 @@ mod tests {
         fs::create_dir(&other).unwrap();
         fs::write(other.join("inside.txt"), b"x").unwrap();
 
-        let scan = done(maintain(
-            root,
-            u64::MAX,
-            &Pass::Startup,
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        ));
-        assert_eq!(scan.parts_removed, 1);
-        assert_eq!(scan.foreign_removed, 4, "{scan:?}");
-        assert_eq!(scan.dirs_left, 1);
-        assert_eq!((scan.thumbs.len(), scan.total), (2, 2 * 10 + 4));
+        let out = startup_pass(root, u64::MAX, SystemTime::now(), MAX_SCAN_ENTRIES)
+            .unwrap()
+            .unwrap();
+        let s = &out.sums;
+        assert_eq!(s.parts_removed, 1);
+        assert_eq!(s.foreign_removed, 4, "{s:?}");
+        assert_eq!(s.dirs_left, 1);
+        assert_eq!(out.counted, vec![(0xab, 2 * 10 + 4)]);
         assert!(!stale.exists() && fresh.exists());
         assert!(!foreign_in_shard.exists() && !foreign_in_root.exists());
         assert!(fs::symlink_metadata(&link).is_err() && fs::symlink_metadata(&link_dir).is_err());
@@ -685,83 +948,65 @@ mod tests {
     }
 
     #[test]
-    fn without_paperlines_tag_nothing_is_deleted() {
+    fn a_directory_that_is_not_paperlines_is_never_read_or_changed() {
         let (dir, _) = cache(1, 10);
         let stray = dir.path().join("stray.txt");
         fs::write(&stray, b"x").unwrap();
+        fs::write(dir.path().join("ab").join("blob"), b"x").unwrap();
         fs::remove_file(dir.path().join(TAG_NAME)).unwrap();
         let now = SystemTime::now();
-        assert!(matches!(
-            maintain(dir.path(), 0, &Pass::Startup, now, MAX_SCAN_ENTRIES).unwrap(),
-            Outcome::NotOurs
-        ));
-        fs::write(
-            dir.path().join(TAG_NAME),
-            b"Signature: 8a477f597d28d172789f06886806bc55\n# another program\n",
-        )
-        .unwrap();
-        assert!(matches!(
-            maintain(dir.path(), 0, &Pass::Startup, now, MAX_SCAN_ENTRIES).unwrap(),
-            Outcome::NotOurs
-        ));
+        for tag in [
+            None,
+            Some(&b"Signature: 8a477f597d28d172789f06886806bc55\n# another\n"[..]),
+        ] {
+            if let Some(tag) = tag {
+                fs::write(dir.path().join(TAG_NAME), tag).unwrap();
+            }
+            assert!(
+                startup_pass(dir.path(), 0, now, MAX_SCAN_ENTRIES)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                shard_pass(dir.path(), 0xab, None, 0, now, MAX_SCAN_ENTRIES)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         assert!(stray.exists());
-        assert_eq!(files(dir.path()), 3);
-        assert!(matches!(
-            maintain(
-                &dir.path().join("missing"),
-                0,
-                &Pass::Startup,
-                now,
-                MAX_SCAN_ENTRIES
-            )
-            .unwrap(),
-            Outcome::Missing
-        ));
-        assert!(!dir.path().join("missing").exists());
+        assert_eq!(files(dir.path()), 4);
+        let missing = dir.path().join("missing");
+        assert!(
+            startup_pass(&missing, 0, now, MAX_SCAN_ENTRIES)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!missing.exists());
     }
 
     #[test]
-    fn eviction_goes_under_90_percent_oldest_first_and_never_the_kept_file() {
-        // Ten thumbnails of 100 B, 1,000 B in all, over a budget of 900 B: down to at most 810 B.
+    fn a_shard_over_its_share_goes_to_90_percent_oldest_first_never_the_kept_file() {
+        // Ten thumbnails of 100 B, 1,000 B in all, over a share of 900 B: down to at most 810 B.
         let (dir, paths) = cache(10, 100);
         let keep = paths[0].clone(); // the oldest
-        let scan = done(maintain(
-            dir.path(),
-            900,
-            &Pass::Evict(keep.clone()),
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        ));
-        assert_eq!(scan.total, 800, "{scan:?}");
-        assert_eq!(scan.evicted, 2);
+        let scan = pass(dir.path(), Some(&keep), 900, MAX_SCAN_ENTRIES);
+        assert_eq!((scan.total, scan.evicted, scan.capped), (800, 2, false));
         assert!(keep.exists(), "the file just written survives");
         assert!(
             !paths[1].exists() && !paths[2].exists(),
             "the oldest others go"
         );
         assert!(paths[3..].iter().all(|p| p.exists()));
-
-        // Under budget, nothing is deleted.
-        let scan = done(maintain(
-            dir.path(),
-            900,
-            &Pass::Startup,
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        ));
-        assert_eq!((scan.total, scan.evicted), (800, 0));
+        let scan = pass(dir.path(), None, 900, MAX_SCAN_ENTRIES);
+        assert_eq!((scan.total, scan.evicted), (800, 0), "under its share");
+        assert_eq!(share(900 * SHARDS as u64), 900);
+        assert_eq!(share(0), 1);
     }
 
     #[test]
     fn a_thumbnail_read_since_the_scan_is_not_evicted() {
         let (dir, paths) = cache(3, 100);
-        let mut scan = done(maintain(
-            dir.path(),
-            u64::MAX,
-            &Pass::Startup,
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        ));
+        let mut scan = pass(dir.path(), None, u64::MAX / 512, MAX_SCAN_ENTRIES);
         set_age(&paths[0], Duration::ZERO);
         scan.evict(150, None);
         assert!(paths[0].exists(), "touched after the scan");
@@ -770,32 +1015,129 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_visits_at_most_the_cap() {
-        let (dir, _) = cache(10, 1);
-        let scan = done(maintain(
-            dir.path(),
-            u64::MAX,
-            &Pass::Startup,
-            SystemTime::now(),
-            6,
-        ));
+    fn a_pass_stopped_by_the_cap_deletes_the_older_half_of_what_it_saw() {
+        let (dir, paths) = cache(10, 1);
+        let scan = pass(dir.path(), None, u64::MAX / 512, 6);
         assert!(scan.capped);
-        assert!(scan.thumbs.len() <= 5, "the tag and the shard count too");
+        assert_eq!(
+            scan.evicted, 3,
+            "half of the six seen, though far under the share"
+        );
+        assert_eq!(paths.iter().filter(|p| p.exists()).count(), 7);
+        let out = startup_pass(dir.path(), u64::MAX, SystemTime::now(), 4)
+            .unwrap()
+            .unwrap();
+        assert!(out.sums.capped);
+        assert!(
+            out.counted.is_empty(),
+            "a shard read in part is not counted"
+        );
     }
 
     #[test]
-    fn the_tag_is_written_once_owner_only_and_never_replaced() {
+    fn repeated_writes_bring_a_shard_with_more_tiny_files_than_the_cap_under_its_share() {
+        // 300 files of 10 B (3,000 B) in one shard, a share of 1,000 B, passes of 20 entries.
+        let (dir, _) = cache(300, 10);
+        let share = 1000;
+        let disk = Disk::start(dir.path().to_owned(), share * SHARDS as u64, 20);
+        disk.wait_idle();
+        let bytes = |dir: &Path| -> u64 {
+            fs::read_dir(dir.join("ab"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let mut writes = 0;
+        let mut last = PathBuf::new();
+        while bytes(dir.path()) > share && writes < 100 {
+            last = dir
+                .path()
+                .join("ab")
+                .join(format!("{}.png", hex(1000 + writes)));
+            fs::write(&last, [1; 10]).unwrap();
+            disk.wrote(10, &last);
+            disk.wait_idle();
+            writes += 1;
+        }
+        assert!(
+            bytes(dir.path()) <= share,
+            "{} B after {writes} writes",
+            bytes(dir.path())
+        );
+        assert!(writes > 1, "it took several bounded passes");
+        assert!(last.exists(), "never the file just written");
+        let now = bytes(dir.path());
+        assert!(
+            disk.usage(0xab).is_none_or(|u| u == now),
+            "a shard read in part is never given a partial figure"
+        );
+    }
+
+    #[test]
+    fn a_shard_that_cannot_get_under_its_share_backs_off() {
+        let (dir, paths) = cache(4, 100);
+        let shard = dir.path().join("ab");
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(shard.join("probe"), b"x").is_ok() {
+            let _ = fs::remove_file(shard.join("probe"));
+            fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "SKIPPED thumbs::disk::tests::a_shard_that_cannot_get_under_its_share_backs_off: running as root, directory permissions do not apply"
+            );
+            return;
+        }
+        let share = 200;
+        let disk = Disk::start(
+            dir.path().to_owned(),
+            share * SHARDS as u64,
+            MAX_SCAN_ENTRIES,
+        );
+        disk.wait_idle();
+        assert_eq!(disk.usage(0xab), Some(400), "counted, could not evict");
+        let at = paths[3].clone();
+        let passes = |disk: &Disk| lock(&disk.state).passes;
+        disk.wrote(1, &at);
+        disk.wait_idle();
+        assert_eq!(passes(&disk), 1);
+        assert_eq!(
+            lock(&disk.state).retry_at[0xab],
+            1 + share / 10,
+            "a stuck pass backs off a tenth of the share"
+        );
+        for _ in 0..5 {
+            disk.wrote(1, &at);
+            disk.wait_idle();
+        }
+        assert_eq!(passes(&disk), 1, "no pass while backing off");
+        disk.wrote(20, &at);
+        disk.wait_idle();
+        assert_eq!(
+            passes(&disk),
+            2,
+            "a tenth of the share later, it tries again"
+        );
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(paths.iter().all(|p| p.exists()));
+        let scan = pass(dir.path(), Some(&at), share, MAX_SCAN_ENTRIES);
+        assert_eq!(scan.evicted, 3, "deletable again: down to the kept file");
+    }
+
+    #[test]
+    fn the_tag_is_owner_only_and_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        ensure_tag(dir.path()).unwrap();
+        assert!(claim(dir.path()).unwrap());
         let tag = dir.path().join(TAG_NAME);
         assert_eq!(fs::read(&tag).unwrap(), TAG);
-        assert!(TAG.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"));
+        assert!(TAG.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55\n"));
         assert_eq!(
             fs::metadata(&tag).unwrap().permissions().mode() & 0o777,
             0o600
         );
         fs::write(&tag, b"someone else's").unwrap();
-        ensure_tag(dir.path()).unwrap();
+        assert!(!claim(dir.path()).unwrap());
         assert_eq!(fs::read(&tag).unwrap(), b"someone else's");
         assert_eq!(files(dir.path()), 1, "no .part left");
     }
@@ -833,8 +1175,6 @@ mod tests {
         if fs::write(&probe, b"x").is_ok() {
             let _ = fs::remove_file(&probe);
             fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
-            // Running as root: permissions do not apply. Written to the process's stderr directly,
-            // which the test harness does not capture, so the vacuous pass shows in the output.
             use std::io::Write;
             let _ = writeln!(
                 io::stderr(),
@@ -842,15 +1182,37 @@ mod tests {
             );
             return;
         }
-        let scan = done(maintain(
-            dir.path(),
-            200,
-            &Pass::Evict(paths[3].clone()),
-            SystemTime::now(),
-            MAX_SCAN_ENTRIES,
-        ));
+        let scan = pass(dir.path(), Some(&paths[3]), 200, MAX_SCAN_ENTRIES);
         fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!((scan.evicted, scan.failures, scan.total), (0, 3, 400));
         assert!(paths.iter().all(|p| p.exists()));
+    }
+
+    #[test]
+    fn after_a_whole_startup_pass_writes_under_the_share_start_no_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = dir.path().join("thumbs");
+        let disk = Disk::start(thumbs.clone(), 1 << 20, MAX_SCAN_ENTRIES);
+        disk.wait_idle();
+        assert_eq!(
+            disk.usage(0x12),
+            Some(0),
+            "a missing directory holds nothing"
+        );
+        assert!(claim(&thumbs).unwrap());
+        fs::create_dir(thumbs.join("12")).unwrap();
+        let p = thumbs.join("12").join(format!("12{}.png", "0".repeat(62)));
+        fs::write(&p, [0; 10]).unwrap();
+        disk.wrote(10, &p);
+        disk.wait_idle();
+        assert_eq!(lock(&disk.state).passes, 0, "counted already: no pass");
+        assert_eq!(disk.usage(0x12), Some(10));
+
+        // A startup pass stopped by its cap knows only the shards it read whole.
+        let (big, _) = cache(30, 10);
+        let disk = Disk::start(big.path().to_owned(), u64::MAX, 5);
+        disk.wait_idle();
+        assert_eq!(disk.usage(0xab), None);
+        assert_eq!(disk.usage(0x12), None, "unread: unknown, not zero");
     }
 }

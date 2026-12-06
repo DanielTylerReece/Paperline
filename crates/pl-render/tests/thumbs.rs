@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use pl_format::fixtures;
 use pl_format::ids::{DocId, Hash, PageId};
-use pl_render::export::{ExportPage, render_page_cpu};
+use pl_render::export::{ExportPage, RgbaImage, render_page_cpu};
 use pl_render::geom::{
     Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, PdfPageBox, TemplateRef,
 };
@@ -19,6 +19,7 @@ use pl_render::thumbs::{
 };
 use pl_render::vector::{FontFace, FontSet, TextLine};
 
+/// A note page drawing `rm`, its descriptor naming that blob.
 fn note(rm: Vec<u8>) -> ExportPage {
     ExportPage {
         desc: PageDescriptor {
@@ -26,7 +27,7 @@ fn note(rm: Vec<u8>) -> ExportPage {
             page: PageId(uuid::Uuid::nil()),
             number: 1,
             geometry: PageGeometry::note(NOTE_W, NOTE_H),
-            rm: None,
+            rm: Some(Hash::of(&rm)),
             template: None,
             background: Background::None,
         },
@@ -39,11 +40,32 @@ fn note(rm: Vec<u8>) -> ExportPage {
     }
 }
 
-fn key(page: u128, hash: Hash, width: u32) -> ThumbKey {
+/// A note page without a `.rm`.
+fn blank() -> ExportPage {
+    let mut page = note(Vec::new());
+    page.desc.rm = None;
+    page.rm_bytes = None;
+    page
+}
+
+fn version() -> u32 {
+    PenRegistry::builtin().version()
+}
+
+/// The assets of `page` as the key hashes them.
+fn assets(page: &ExportPage) -> Vec<([u8; 16], Hash)> {
+    page.images
+        .iter()
+        .map(|(id, bytes)| (*id, Hash::of(bytes)))
+        .collect()
+}
+
+/// The key of page `n` showing `page`, `width` pixels wide.
+fn key_for(n: u128, page: &ExportPage, width: u32) -> ThumbKey {
     ThumbKey {
         doc: DocId(uuid::Uuid::from_u128(1)),
-        page: PageId(uuid::Uuid::from_u128(page)),
-        content_hash: hash,
+        page: PageId(uuid::Uuid::from_u128(n)),
+        content_hash: thumb_content_hash(&page.desc, &assets(page), page.hide_template, version()),
         width_px: width,
     }
 }
@@ -88,6 +110,7 @@ fn walkdir(dir: &Path) -> Vec<PathBuf> {
             out.push(e.path())
         }
     }
+    out.sort();
     out
 }
 
@@ -107,23 +130,19 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+fn make(t: &Thumbnailer, k: ThumbKey, page: &ExportPage) -> Arc<RgbaImage> {
+    t.make(k, page, &PenRegistry::builtin(), &FontSet::default(), None)
+        .unwrap()
+}
+
 #[test]
 fn make_renders_once_get_reads_memory_then_disk() {
     let dir = tempfile::tempdir().unwrap();
-    let rm = fixtures::dense_page(2, 3000);
-    let h = Hash::of(&rm);
-    let k = key(1, h, 240);
+    let page = note(fixtures::dense_page(2, 3000));
+    let k = key_for(1, &page, 240);
     let t = Thumbnailer::new(dir.path().to_owned(), 32 << 20);
     assert!(t.get(&k).is_none(), "nothing exists until it is asked for");
-    let made = t
-        .make(
-            k,
-            &note(rm),
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            None,
-        )
-        .unwrap();
+    let made = make(&t, k, &page);
     assert_eq!((made.width, made.height), (240, 320));
     assert!(!made.approximated);
     assert_eq!(files_in(dir.path()), 1);
@@ -141,68 +160,61 @@ fn make_renders_once_get_reads_memory_then_disk() {
 
 #[test]
 fn the_content_hash_changes_with_everything_that_changes_the_picture() {
-    let rm = Hash::of(b"rm");
-    let base = thumb_content_hash(
-        Some(&rm),
-        &Background::None,
-        Some("P Lines medium"),
-        false,
-        1,
-    );
-    assert_ne!(
-        base,
-        thumb_content_hash(
-            Some(&Hash::of(b"rm2")),
-            &Background::None,
-            Some("P Lines medium"),
-            false,
-            1
-        )
-    );
-    assert_ne!(
-        base,
-        thumb_content_hash(Some(&rm), &Background::None, Some("P Grid small"), false, 1)
-    );
-    assert_ne!(
-        base,
-        thumb_content_hash(
-            Some(&rm),
-            &Background::None,
-            Some("P Lines medium"),
-            true,
-            1
-        )
-    );
-    assert_ne!(
-        base,
-        thumb_content_hash(
-            Some(&rm),
-            &Background::None,
-            Some("P Lines medium"),
-            false,
-            2
-        ),
-        "pen-model version"
-    );
-    assert_ne!(
-        base,
-        thumb_content_hash(None, &Background::None, Some("P Lines medium"), false, 1)
+    let mut d = note(Vec::new()).desc;
+    d.rm = Some(Hash::of(b"rm"));
+    d.template = Some("P Lines medium".to_owned());
+    d.background = Background::Template(TemplateRef::Builtin("P Lines medium".to_owned()));
+    let image = ([7; 16], Hash::of(b"png"));
+    let h = |d: &PageDescriptor, assets: &[([u8; 16], Hash)], hide: bool, v: u32| {
+        thumb_content_hash(d, assets, hide, v)
+    };
+    let base = h(&d, &[image], false, 1);
+    assert_eq!(base, h(&d.clone(), &[image], false, 1));
+    let changed = |f: &dyn Fn(&mut PageDescriptor)| {
+        let mut d2 = d.clone();
+        f(&mut d2);
+        h(&d2, &[image], false, 1)
+    };
+    let all = [
+        changed(&|d| d.rm = Some(Hash::of(b"rm2"))),
+        changed(&|d| d.rm = None),
+        changed(&|d| d.template = Some("P Grid small".to_owned())),
+        changed(&|d| {
+            d.background = Background::Template(TemplateRef::Builtin("P Grid small".to_owned()))
+        }),
+        changed(&|d| d.geometry = PageGeometry::note(NOTE_W, NOTE_H * 2.0)),
+        changed(&|d| d.geometry.width_pt += 1.0),
+        changed(&|d| d.geometry.to_pdf[4] += 0.5),
+        h(&d, &[image], true, 1),
+        h(&d, &[image], false, 2),
+        h(&d, &[], false, 1),
+        h(&d, &[([7; 16], Hash::of(b"other png"))], false, 1),
+        h(&d, &[([8; 16], image.1)], false, 1),
+    ];
+    for (i, other) in all.iter().enumerate() {
+        assert_ne!(base, *other, "change {i}");
+    }
+    let two = [image, ([1; 16], Hash::of(b"b"))];
+    assert_eq!(
+        h(&d, &two, false, 1),
+        h(&d, &[two[1], two[0], two[1]], false, 1),
+        "the asset order and repeats do not matter"
     );
     assert_eq!(
+        changed(&|d| d.number = 9),
         base,
-        thumb_content_hash(
-            Some(&rm),
-            &Background::None,
-            Some("P Lines medium"),
-            false,
-            1
-        )
+        "the page's position does not change its picture"
     );
 }
 
 #[test]
 fn backgrounds_and_names_never_share_a_content_hash() {
-    let h = |bg: Background, t: Option<&str>| thumb_content_hash(None, &bg, t, false, 1);
+    let h = |bg: Background, t: Option<&str>| {
+        let mut d = blank().desc;
+        d.background = bg;
+        d.template = t.map(str::to_owned);
+        thumb_content_hash(&d, &[], false, 1)
+    };
     let builtin = |s: &str| Background::Template(TemplateRef::Builtin(s.to_owned()));
     let all = [
         h(Background::None, None),
@@ -243,9 +255,11 @@ fn backgrounds_and_names_never_share_a_content_hash() {
     ];
     let distinct: HashSet<Hash> = all.iter().copied().collect();
     assert_eq!(distinct.len(), all.len(), "{all:?}");
+    let mut zero = blank().desc;
+    zero.rm = Some(Hash([0; 32]));
     assert_ne!(
-        thumb_content_hash(Some(&Hash([0; 32])), &Background::None, None, false, 1),
-        thumb_content_hash(None, &Background::None, None, false, 1),
+        thumb_content_hash(&zero, &[], false, 1),
+        thumb_content_hash(&blank().desc, &[], false, 1),
         "a page without a .rm is not a page whose .rm hash is all zeros"
     );
 }
@@ -254,21 +268,17 @@ fn backgrounds_and_names_never_share_a_content_hash() {
 fn a_small_memory_budget_still_keeps_every_thumbnail_on_disk_and_a_corrupt_file_is_a_miss() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().to_owned(), 600_000); // about two 240 × 320 thumbnails
-    for i in 0..6 {
-        let rm = fixtures::dense_page(i, 200);
-        t.make(
-            key(u128::from(i), Hash::of(&rm), 240),
-            &note(rm),
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            None,
-        )
-        .unwrap();
+    let pages: Vec<ExportPage> = (0..6).map(|i| note(fixtures::dense_page(i, 200))).collect();
+    let keys: Vec<ThumbKey> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| key_for(i as u128, p, 240))
+        .collect();
+    for (k, p) in keys.iter().zip(&pages) {
+        make(&t, *k, p);
     }
     assert_eq!(files_in(dir.path()), 6, "every thumbnail is on disk");
-    let rm = fixtures::dense_page(0, 200);
-    let k = key(0, Hash::of(&rm), 240);
-    let empty_key = key(1, Hash::of(&fixtures::dense_page(1, 200)), 240);
+    let (k, empty_key) = (keys[0], keys[1]);
     for entry in walkdir(dir.path()) {
         let bytes: &[u8] = if entry == path_of(dir.path(), &empty_key) {
             b""
@@ -300,8 +310,7 @@ fn ten_thumbnails_of_a_2400_page_pdf_touch_only_those_pages() {
     let t = Thumbnailer::new(cache.clone(), 32 << 20);
     let start = std::time::Instant::now();
     for n in [0_u32, 1, 2, 3, 4, 1195, 1196, 2397, 2398, 2399] {
-        let mut page = note(Vec::new());
-        page.rm_bytes = None;
+        let mut page = blank();
         page.desc.geometry = PageGeometry::pdf_backed(
             n,
             &PdfPageBox {
@@ -314,11 +323,12 @@ fn ten_thumbnails_of_a_2400_page_pdf_touch_only_those_pages() {
             source: Hash::of(b"big"),
             page: n,
         };
-        let k = key(
-            u128::from(n) + 10,
-            thumb_content_hash(None, &page.desc.background, None, false, 1),
-            160,
-        );
+        let k = ThumbKey {
+            doc: DocId(uuid::Uuid::from_u128(1)),
+            page: PageId(uuid::Uuid::from_u128(u128::from(n) + 10)),
+            content_hash: thumb_content_hash(&page.desc, &[], false, version()),
+            width_px: 160,
+        };
         t.make(
             k,
             &page,
@@ -339,17 +349,10 @@ fn ten_thumbnails_of_a_2400_page_pdf_touch_only_those_pages() {
 #[test]
 fn the_file_is_the_sha256_of_the_key_under_its_first_two_hex_digits() {
     let dir = tempfile::tempdir().unwrap();
-    let rm = fixtures::dense_page(4, 100);
-    let k = key(7, Hash::of(&rm), 128);
+    let page = note(fixtures::dense_page(4, 100));
+    let k = key_for(7, &page, 128);
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
-    t.make(
-        k,
-        &note(rm),
-        &PenRegistry::builtin(),
-        &FontSet::default(),
-        None,
-    )
-    .unwrap();
+    make(&t, k, &page);
     assert_eq!(walkdir(dir.path()), vec![path_of(dir.path(), &k)]);
     assert_eq!(THUMB_BUDGET, 32 << 20);
 }
@@ -359,7 +362,7 @@ fn nothing_is_created_until_a_thumbnail_is_made() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("thumbs");
     let t = Thumbnailer::new(cache.clone(), THUMB_BUDGET);
-    assert!(t.get(&key(1, Hash::of(b"x"), 240)).is_none());
+    assert!(t.get(&key_for(1, &blank(), 240)).is_none());
     t.set_mode(pl_render::pool::MemoryMode::Hidden);
     assert!(!cache.exists(), "new, get and set_mode create no directory");
 }
@@ -369,44 +372,29 @@ fn the_cache_directories_and_files_are_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("account").join("thumbs");
     let t = Thumbnailer::new(cache.clone(), THUMB_BUDGET);
-    let rm = fixtures::dense_page(5, 100);
-    let k = key(1, Hash::of(&rm), 128);
-    t.make(
-        k,
-        &note(rm),
-        &PenRegistry::builtin(),
-        &FontSet::default(),
-        None,
-    )
-    .unwrap();
+    let page = note(fixtures::dense_page(5, 100));
+    let k = key_for(1, &page, 128);
+    make(&t, k, &page);
     let file = path_of(&cache, &k);
     assert_eq!(mode(&cache), 0o700, "the cache directory");
     assert_eq!(mode(file.parent().unwrap()), 0o700, "the shard directory");
     assert_eq!(mode(&file), 0o600, "the thumbnail");
+    assert_eq!(mode(&cache.join("CACHEDIR.TAG")), 0o600, "the tag");
 
-    // A cache directory that exists with wider permissions is tightened when written to.
+    // An empty cache directory that exists with wider permissions is taken and tightened; so is
+    // a shard directory widened since.
     let open = dir.path().join("open");
     std::fs::create_dir(&open).unwrap();
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let t = Thumbnailer::new(open.clone(), THUMB_BUDGET);
-    let rm = fixtures::dense_page(6, 100);
-    let k = key(2, Hash::of(&rm), 128);
-    std::fs::create_dir(path_of(&open, &k).parent().unwrap()).unwrap();
-    std::fs::set_permissions(
-        path_of(&open, &k).parent().unwrap(),
-        std::fs::Permissions::from_mode(0o775),
-    )
-    .unwrap();
-    t.make(
-        k,
-        &note(rm),
-        &PenRegistry::builtin(),
-        &FontSet::default(),
-        None,
-    )
-    .unwrap();
+    let t = Thumbnailer::new(open.clone(), 0);
+    let page = note(fixtures::dense_page(6, 100));
+    let k = key_for(2, &page, 128);
+    make(&t, k, &page);
     assert_eq!(mode(&open), 0o700);
-    assert_eq!(mode(path_of(&open, &k).parent().unwrap()), 0o700);
+    let shard = path_of(&open, &k).parent().unwrap().to_owned();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o775)).unwrap();
+    make(&t, k, &page);
+    assert_eq!(mode(&shard), 0o700);
     assert_eq!(mode(&path_of(&open, &k)), 0o600);
 }
 
@@ -418,31 +406,63 @@ fn a_cache_that_cannot_be_written_still_returns_the_thumbnail() {
     let blocked = dir.path().join("thumbs");
     std::fs::write(&blocked, b"a file").unwrap();
     let t = Thumbnailer::new(blocked.clone(), THUMB_BUDGET);
-    let rm = fixtures::dense_page(3, 100);
-    let k = key(1, Hash::of(&rm), 128);
-    let made = t
-        .make(
-            k,
-            &note(rm),
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            None,
-        )
-        .unwrap();
+    let page = note(fixtures::dense_page(3, 100));
+    let k = key_for(1, &page, 128);
+    let made = make(&t, k, &page);
     assert!(Arc::ptr_eq(&t.get(&k).unwrap(), &made), "kept in memory");
     assert_eq!(std::fs::read(&blocked).unwrap(), b"a file");
     assert!(Thumbnailer::new(blocked, THUMB_BUDGET).get(&k).is_none());
 }
 
 #[test]
+fn a_directory_with_other_contents_is_never_tagged_written_or_changed() {
+    // A home directory or a blob store given by mistake: files at the root, a two-hex directory
+    // with a blob in it, and files named like Paperline's own.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".bashrc"), b"export X=1\n").unwrap();
+    std::fs::create_dir(root.join("ab")).unwrap();
+    let blob = format!("ab{}", "0".repeat(60));
+    std::fs::write(root.join("ab").join(&blob), b"blob").unwrap();
+    let lookalike = format!("ab{}.png", "1".repeat(62));
+    std::fs::write(root.join("ab").join(&lookalike), b"not ours").unwrap();
+    let before: Vec<(PathBuf, Vec<u8>)> = walkdir(root)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect();
+
+    let t = Thumbnailer::new(root.to_owned(), THUMB_BUDGET);
+    let page = note(fixtures::dense_page(15, 100));
+    let k = key_for(1, &page, 128);
+    let made = make(&t, k, &page);
+    assert!(
+        Arc::ptr_eq(&t.get(&k).unwrap(), &made),
+        "served from memory"
+    );
+    make(&t, key_for(2, &page, 128), &page);
+    let after: Vec<(PathBuf, Vec<u8>)> = walkdir(root)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect();
+    assert_eq!(after, before, "nothing written, deleted or changed");
+    assert!(!root.join("CACHEDIR.TAG").exists(), "never tagged");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
 fn a_memory_hit_does_not_read_the_disk_and_a_zero_budget_always_does() {
     let dir = tempfile::tempdir().unwrap();
-    let rm = fixtures::dense_page(8, 100);
-    let k = key(1, Hash::of(&rm), 128);
-    let (pens, fonts) = (PenRegistry::builtin(), FontSet::default());
+    let page = note(fixtures::dense_page(8, 100));
+    let k = key_for(1, &page, 128);
 
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
-    let made = t.make(k, &note(rm.clone()), &pens, &fonts, None).unwrap();
+    let made = make(&t, k, &page);
     std::fs::remove_file(path_of(dir.path(), &k)).unwrap();
     assert!(Arc::ptr_eq(&t.get(&k).unwrap(), &made), "memory hit");
     assert!(
@@ -452,7 +472,7 @@ fn a_memory_hit_does_not_read_the_disk_and_a_zero_budget_always_does() {
     );
 
     let none = Thumbnailer::new(dir.path().to_owned(), 0);
-    let made = none.make(k, &note(rm), &pens, &fonts, None).unwrap();
+    let made = make(&none, k, &page);
     let first = none.get(&k).unwrap();
     assert!(!Arc::ptr_eq(&first, &made), "nothing is kept in memory");
     assert_eq!(first.data, made.data, "but the disk serves it");
@@ -461,38 +481,103 @@ fn a_memory_hit_does_not_read_the_disk_and_a_zero_budget_always_does() {
 #[test]
 fn a_valid_png_under_another_keys_name_is_a_miss_and_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    let rm = fixtures::dense_page(9, 100);
-    let k = key(1, Hash::of(&rm), 240);
+    let page = note(fixtures::dense_page(9, 100));
+    let k = key_for(1, &page, 240);
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
-    t.make(
-        k,
-        &note(rm),
-        &PenRegistry::builtin(),
-        &FontSet::default(),
-        None,
-    )
-    .unwrap();
+    make(&t, k, &page);
     // The 240 px picture where the 200 px one of the same page would be.
     let other = ThumbKey { width_px: 200, ..k };
     let path = path_of(dir.path(), &other);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::copy(path_of(dir.path(), &k), &path).unwrap();
     let fresh = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
-    assert!(fresh.get(&other).is_none(), "the width does not match");
+    assert!(fresh.get(&other).is_none(), "the file names another key");
     assert!(!path.exists());
     assert!(fresh.get(&k).is_some(), "the right file still reads");
 }
 
 #[test]
+fn the_same_rm_on_another_geometry_is_another_thumbnail() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+    let page = note(fixtures::dense_page(16, 200));
+    let mut tall = page.clone();
+    tall.desc.geometry = PageGeometry::note(NOTE_W, NOTE_H * 1.5);
+    let (k, k_tall) = (key_for(1, &page, 240), key_for(1, &tall, 240));
+    assert_ne!(k, k_tall, "same page and .rm, another size: another key");
+    assert_eq!(make(&t, k, &page).height, 320);
+    assert_eq!(make(&t, k_tall, &tall).height, 480);
+    let fresh = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+    assert_eq!(fresh.get(&k).unwrap().height, 320);
+    assert_eq!(fresh.get(&k_tall).unwrap().height, 480);
+}
+
+#[test]
+fn a_disk_file_of_the_wrong_height_is_rejected_and_rendered_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().to_owned(), 0);
+    let page = note(fixtures::dense_page(17, 200));
+    let mut tall = page.clone();
+    tall.desc.geometry = PageGeometry::note(NOTE_W, NOTE_H * 1.5);
+    let (k, k_tall) = (key_for(1, &page, 240), key_for(1, &tall, 240));
+    make(&t, k, &page);
+    make(&t, k_tall, &tall);
+    // A 240 × 480 picture under the 240 × 320 thumbnail's name.
+    std::fs::copy(path_of(dir.path(), &k_tall), path_of(dir.path(), &k)).unwrap();
+    assert!(t.get(&k).is_none(), "rejected");
+    assert!(!path_of(dir.path(), &k).exists(), "and deleted");
+    assert_eq!(make(&t, k, &page).height, 320);
+    assert_eq!(t.get(&k).unwrap().height, 320, "rendered and written again");
+}
+
+#[test]
+fn incomplete_inputs_are_kept_in_memory_and_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+    let page = note(fixtures::dense_page(18, 200));
+
+    // The descriptor names a .rm whose bytes did not arrive.
+    let mut no_bytes = page.clone();
+    no_bytes.rm_bytes = None;
+    let k = key_for(1, &no_bytes, 128);
+    let made = make(&t, k, &no_bytes);
+    assert!(Arc::ptr_eq(&t.get(&k).unwrap(), &made), "kept in memory");
+    // Bytes that are not the blob the descriptor names.
+    let mut wrong = page.clone();
+    wrong.rm_bytes = Some(Arc::from(fixtures::dense_page(19, 200)));
+    make(&t, key_for(2, &wrong, 128), &wrong);
+    // A key that does not describe the page (another pen-model version).
+    let mut stale = key_for(3, &page, 128);
+    stale.content_hash = thumb_content_hash(&page.desc, &[], false, version() + 1);
+    make(&t, stale, &page);
+    // A page whose .rm places an image asset it does not carry.
+    let rm = fixtures::image_page(3);
+    let no_asset = note(rm.clone());
+    make(&t, key_for(4, &no_asset, 128), &no_asset);
+    assert_eq!(files_in(dir.path()), 0, "none of them is on disk");
+    assert!(
+        Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
+            .get(&k)
+            .is_none()
+    );
+
+    // The same pages complete are written.
+    make(&t, key_for(1, &page, 128), &page);
+    let mut with_asset = no_asset;
+    with_asset.images = vec![(placed_asset(&rm), Arc::from(small_png()))];
+    make(&t, key_for(4, &with_asset, 128), &with_asset);
+    assert_eq!(files_in(dir.path()), 2);
+}
+
+#[test]
 fn a_failed_render_stores_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let mut page = note(Vec::new());
-    page.rm_bytes = None;
+    let mut page = blank();
     page.desc.background = Background::Pdf {
         source: Hash::of(b"missing"),
         page: 0,
     };
-    let k = key(1, Hash::of(b"missing"), 128);
+    let k = key_for(1, &page, 128);
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
     let err = t.make(k, &page, &PenRegistry::builtin(), &FontSet::default(), None);
     assert!(err.is_err(), "a PDF page needs its source");
@@ -500,7 +585,7 @@ fn a_failed_render_stores_nothing() {
     assert!(
         t.make(
             zero,
-            &note(Vec::new()),
+            &blank(),
             &PenRegistry::builtin(),
             &FontSet::default(),
             None
@@ -518,11 +603,8 @@ fn typed_text_and_methods_templates_are_left_out_and_builtin_templates_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
     let (pens, fonts) = (PenRegistry::builtin(), FontSet::default());
-    let rm = fixtures::dense_page(11, 300);
-    let base = note(rm.clone());
-    let plain = t
-        .make(key(1, Hash::of(b"plain"), 240), &base, &pens, &fonts, None)
-        .unwrap();
+    let base = note(fixtures::dense_page(11, 300));
+    let plain = make(&t, key_for(1, &base, 240), &base);
 
     let mut typed = base.clone();
     typed.text = vec![TextLine {
@@ -540,9 +622,7 @@ fn typed_text_and_methods_templates_are_left_out_and_builtin_templates_drawn() {
         plain.data,
         "the text would be visible"
     );
-    let made = t
-        .make(key(2, Hash::of(b"typed"), 240), &typed, &pens, &fonts, None)
-        .unwrap();
+    let made = make(&t, key_for(2, &typed, 240), &typed);
     assert_eq!(made.data, plain.data, "typed text is left out");
     assert_eq!(typed.text.len(), 1, "the caller's page is not changed");
 
@@ -556,36 +636,30 @@ fn typed_text_and_methods_templates_are_left_out_and_builtin_templates_drawn() {
             .data,
         plain.data
     );
-    let made = t
-        .make(
-            key(3, Hash::of(b"methods"), 240),
-            &methods,
-            &pens,
-            &fonts,
-            None,
-        )
-        .unwrap();
+    let made = make(&t, key_for(3, &methods, 240), &methods);
     assert_eq!(made.data, plain.data, "a Methods template is left out");
+
+    // Primitives the descriptor does not name are not drawn either: the key could not tell.
+    let mut unnamed = base.clone();
+    unnamed.template = Some(prims.clone());
+    let made = make(&t, key_for(5, &unnamed, 240), &unnamed);
+    assert_eq!(
+        made.data, plain.data,
+        "only the descriptor's template is drawn"
+    );
 
     let mut builtin = base;
     builtin.desc.background =
         Background::Template(TemplateRef::Builtin("P Lines medium".to_owned()));
-    builtin.template = Some(prims);
-    let made = t
-        .make(
-            key(4, Hash::of(b"builtin"), 240),
-            &builtin,
-            &pens,
-            &fonts,
-            None,
-        )
-        .unwrap();
+    let made = make(&t, key_for(4, &builtin, 240), &builtin);
     assert_ne!(made.data, plain.data, "a built-in template is drawn");
+    builtin.template = Some(prims);
     assert_eq!(
         made.data,
         render_page_cpu(&builtin, &pens, &fonts, None, 240)
             .unwrap()
-            .data
+            .data,
+        "from the descriptor's name, as the caller would evaluate it"
     );
 }
 
@@ -593,9 +667,8 @@ fn typed_text_and_methods_templates_are_left_out_and_builtin_templates_drawn() {
 fn concurrent_makes_of_one_key_leave_one_complete_file() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
-    let rm = fixtures::dense_page(12, 400);
-    let k = key(1, Hash::of(&rm), 240);
-    let page = note(rm);
+    let page = note(fixtures::dense_page(12, 400));
+    let k = key_for(1, &page, 240);
     let (pens, fonts) = (PenRegistry::builtin(), FontSet::default());
     let made: Vec<Arc<_>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..4)
@@ -628,15 +701,8 @@ fn the_cache_directory_is_tagged_for_backup_tools_on_the_first_write() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("thumbs");
     let t = Thumbnailer::new(cache.clone(), THUMB_BUDGET);
-    let rm = fixtures::dense_page(13, 100);
-    t.make(
-        key(1, Hash::of(&rm), 128),
-        &note(rm),
-        &PenRegistry::builtin(),
-        &FontSet::default(),
-        None,
-    )
-    .unwrap();
+    let page = note(fixtures::dense_page(13, 100));
+    make(&t, key_for(1, &page, 128), &page);
     let tag = std::fs::read(cache.join("CACHEDIR.TAG")).unwrap();
     assert!(tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55\n"));
     assert_eq!(mode(&cache.join("CACHEDIR.TAG")), 0o600);
@@ -646,17 +712,13 @@ fn the_cache_directory_is_tagged_for_backup_tools_on_the_first_write() {
 #[test]
 fn a_disk_hit_records_the_access_at_most_once_a_day() {
     let dir = tempfile::tempdir().unwrap();
-    let rm = fixtures::dense_page(14, 100);
-    let k = key(1, Hash::of(&rm), 128);
-    Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
-        .make(
-            k,
-            &note(rm),
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            None,
-        )
-        .unwrap();
+    let page = note(fixtures::dense_page(14, 100));
+    let k = key_for(1, &page, 128);
+    make(
+        &Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET),
+        k,
+        &page,
+    );
     let file = path_of(dir.path(), &k);
     let hours = |h: u64| std::time::Duration::from_secs(h * 3600);
     let set = |t: std::time::SystemTime| {
@@ -688,27 +750,6 @@ fn a_disk_hit_records_the_access_at_most_once_a_day() {
     assert!(mtime() >= before, "older than a day: the hit is recorded");
 }
 
-/// Renders `page` as a `width` px thumbnail and returns `(width, height, SHA-256 of the pixels)`.
-fn pixels(
-    t: &Thumbnailer,
-    n: u128,
-    width: u32,
-    page: &ExportPage,
-    pdf: Option<&Path>,
-) -> (u32, u32, String) {
-    let img = t
-        .make(
-            key(n, Hash::of(&n.to_be_bytes()), width),
-            page,
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            pdf,
-        )
-        .unwrap();
-    assert!(!img.approximated);
-    (img.width, img.height, Hash::of(&img.data).to_hex())
-}
-
 /// A 4 × 4 RGB PNG in four colours (an image asset for the compositing case).
 fn small_png() -> Vec<u8> {
     let mut out = Vec::new();
@@ -727,77 +768,49 @@ fn small_png() -> Vec<u8> {
     out
 }
 
-#[test]
-fn thumbnails_are_drawn_as_pinned() {
-    // A change of what these thumbnails look like (template look-alikes, compositing, pens) leaves
-    // their keys as they were, so thumbnails already on disk would go on showing the old drawing
-    // unless THUMB_KEY_LAYOUT is bumped. A pen-models.toml change that bumps that file's own
-    // version already changes every key: then only the pins need updating.
-    let dir = tempfile::tempdir().unwrap();
-    let t = Thumbnailer::new(dir.path().join("thumbs"), THUMB_BUDGET);
-    let mut got: Vec<(String, (u32, u32, String))> = Vec::new();
+/// The asset id of the one image `rm` places.
+fn placed_asset(rm: &[u8]) -> [u8; 16] {
+    let file = pl_format::rm::file::RmFile::parse(rm).unwrap();
+    pl_render::ink::tessellate_page(&file.scene().unwrap(), &PenRegistry::builtin(), 0.25, 0).images
+        [0]
+    .asset
+}
 
+/// The golden cases: `(name, width, page, source PDF)`, written into `dir` where they need a file.
+fn golden_cases(dir: &Path) -> Vec<(&'static str, u32, ExportPage, Option<PathBuf>)> {
+    let mut cases = Vec::new();
     // Each built-in template family on an empty note page, at the library's largest width (512
     // px): at 160 px the 2-unit dots of `Dots` cover no pixel sample.
-    for (i, name) in [
+    for name in [
         "Blank",
         "P Lines medium",
         "P Grid medium",
         "P Grid margin med",
         "P Dots M",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         assert!(
             pl_render::template_draw::template_names().contains(&name),
             "{name}"
         );
-        let prims = builtin_template(name, NOTE_W, NOTE_H);
-        assert_eq!(prims.is_empty(), name == "Blank", "{name} draws");
-        let mut page = note(Vec::new());
-        page.rm_bytes = None;
+        assert_eq!(
+            builtin_template(name, NOTE_W, NOTE_H).is_empty(),
+            name == "Blank",
+            "{name} draws"
+        );
+        let mut page = blank();
         page.desc.background = Background::Template(TemplateRef::Builtin(name.to_owned()));
-        page.template = Some(prims);
-        got.push((name.to_owned(), pixels(&t, i as u128, 512, &page, None)));
+        cases.push((name, 512, page, None));
     }
-
     // Every pen, colour and width on one page.
-    got.push((
-        "pen matrix".to_owned(),
-        pixels(&t, 10, 160, &note(fixtures::pen_matrix_page(1)), None),
-    ));
-
+    cases.push(("pen matrix", 160, note(fixtures::pen_matrix_page(1)), None));
     // Ink, an image and a template: strokes on either side of a decoded image, over a grid.
     let rm = fixtures::image_page(2);
-    let scene_file = pl_format::rm::file::RmFile::parse(&rm).unwrap();
-    let asset = pl_render::ink::tessellate_page(
-        &scene_file.scene().unwrap(),
-        &PenRegistry::builtin(),
-        0.25,
-        0,
-    )
-    .images[0]
-        .asset;
-    let mut page = note(rm);
-    page.images = vec![(asset, Arc::from(small_png()))];
+    let mut page = note(rm.clone());
+    page.images = vec![(placed_asset(&rm), Arc::from(small_png()))];
     page.desc.background = Background::Template(TemplateRef::Builtin("P Grid small".to_owned()));
-    page.template = Some(builtin_template("P Grid small", NOTE_W, NOTE_H));
-    got.push((
-        "ink, image, template".to_owned(),
-        pixels(&t, 11, 160, &page, None),
-    ));
-
-    let mut no_image = page.clone();
-    no_image.images.clear();
-    assert_ne!(
-        pixels(&t, 13, 160, &no_image, None).2,
-        got.last().unwrap().1.2,
-        "the image asset decodes and is drawn"
-    );
-
+    cases.push(("ink, image, template", 160, page, None));
     // A PDF page under a highlighter stroke, a text highlight and ballpoint strokes.
-    let src = dir.path().join("a.pdf");
+    let src = dir.join("a.pdf");
     let pdf = pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 3);
     std::fs::write(&src, &pdf).unwrap();
     let doc = fixtures::pdf_shell(3, pdf, 2, &[0]);
@@ -820,89 +833,277 @@ fn thumbnails_are_drawn_as_pinned() {
         source: Hash::of(b"a.pdf"),
         page: 0,
     };
-    got.push((
-        "PDF page, highlighter, highlight, ink".to_owned(),
-        pixels(&t, 12, 160, &page, Some(&src)),
+    cases.push((
+        "PDF page, highlighter, highlight, ink",
+        160,
+        page,
+        Some(src),
     ));
+    cases
+}
 
-    let distinct: HashSet<&String> = got.iter().map(|(_, (_, _, h))| h).collect();
-    assert_eq!(
-        distinct.len(),
-        got.len(),
-        "every case draws something different"
-    );
-    let pins: [(&str, (u32, u32, &str)); 8] = [
-        (
-            "Blank",
-            (
-                512,
-                683,
-                "9834dd31656e76a0ee99bb8b4e3b69a99cfe1c792b3e4e6bef7cac5e85ff81be",
-            ),
-        ),
-        (
-            "P Lines medium",
-            (
-                512,
-                683,
-                "17410c44df619f7e8854773fec128fed9c5641e9f9584d17632a33048998c4fe",
-            ),
-        ),
-        (
-            "P Grid medium",
-            (
-                512,
-                683,
-                "335bd43cd3000b4f98e4686bff7319e22d1954eb677a21e223f23f7a4f0bcff4",
-            ),
-        ),
-        (
-            "P Grid margin med",
-            (
-                512,
-                683,
-                "5f43e24ca302467b1c17b27c5b075900fb0aaaa6e0014e5af589aae6f38530a6",
-            ),
-        ),
-        (
-            "P Dots M",
-            (
-                512,
-                683,
-                "96697364f154a53765b6a7f31b52b81d8a5bbe58e176db2047228bb9e33e05e1",
-            ),
-        ),
-        (
-            "pen matrix",
-            (
-                160,
-                213,
-                "7913c9617deca568c0bb71f5ded0e2eed87ac96e4dba227d4193bbce27d5c0c9",
-            ),
-        ),
-        (
-            "ink, image, template",
-            (
-                160,
-                213,
-                "600af63a4900d82c4266db1e521d267450eb5754ff3f5445d85612a84d4d844f",
-            ),
-        ),
-        (
-            "PDF page, highlighter, highlight, ink",
-            (
-                160,
-                207,
-                "5ed7c7327595888ed946b90f24eca7bef65163c28dc1567c840b95b72ee75a20",
-            ),
-        ),
-    ];
-    let want: Vec<(String, (u32, u32, String))> = pins
+/// The goldens' directory.
+fn goldens() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/thumb-goldens")
+}
+
+fn golden_file(name: &str) -> PathBuf {
+    goldens().join(format!(
+        "{}.png",
+        name.replace([' ', ','], "-").replace("--", "-")
+    ))
+}
+
+/// A golden PNG as `(width, height, RGB bytes)`.
+fn read_golden(path: &Path) -> (u32, u32, Vec<u8>) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+fn write_golden(path: &Path, img: &RgbaImage) {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, img.width, img.height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::High);
+    let rgb: Vec<u8> = img
+        .data
+        .as_chunks::<4>()
+        .0
         .iter()
-        .map(|(n, (w, h, p))| ((*n).to_owned(), (*w, *h, (*p).to_owned())))
+        .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
-    assert_eq!(
-        got, want,
-        "thumbnail output changed: bump THUMB_KEY_LAYOUT (the '1' in the layout tag) and update these pins"
+    enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+/// How far `img` is from a golden: the largest difference of any channel of any pixel, and the
+/// mean difference over every channel of every pixel; `None` when the sizes differ.
+fn distance(img: &RgbaImage, golden: &(u32, u32, Vec<u8>)) -> Option<(u8, f64)> {
+    if (img.width, img.height) != (golden.0, golden.1) {
+        return None;
+    }
+    let mut max = 0_u8;
+    let mut sum = 0_u64;
+    for (p, g) in img
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(golden.2.as_chunks::<3>().0)
+    {
+        for c in 0..3 {
+            let d = p[c].abs_diff(g[c]);
+            max = max.max(d);
+            sum += u64::from(d);
+        }
+    }
+    Some((max, sum as f64 / golden.2.len() as f64))
+}
+
+/// The tolerance of the golden comparison: the largest difference of any channel, and the mean
+/// difference over every channel. Chosen from measured noise (`measure_golden_noise`, report fix
+/// round 1): shifting every case's page transform by 1e-7 to 1e-6 relative (the scale of libm or
+/// compiler differences) moved at most 8 levels and 0.006 on average, by 1e-5 at most 8 and
+/// 0.036; a real change (the `P Dots S` template against `P Dots M`) moved 95 and 0.886.
+const MAX_CHANNEL: u8 = 24;
+const MAX_MEAN: f64 = 0.05;
+
+fn within(d: Option<(u8, f64)>) -> bool {
+    d.is_some_and(|(max, mean)| max <= MAX_CHANNEL && mean <= MAX_MEAN)
+}
+
+fn render_cases(dir: &Path) -> Vec<(&'static str, Arc<RgbaImage>)> {
+    let t = Thumbnailer::new(dir.join("thumbs"), THUMB_BUDGET);
+    golden_cases(dir)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, width, page, pdf))| {
+            let img = t
+                .make(
+                    key_for(i as u128, &page, width),
+                    &page,
+                    &PenRegistry::builtin(),
+                    &FontSet::default(),
+                    pdf.as_deref(),
+                )
+                .unwrap();
+            assert!(!img.approximated, "{name}");
+            (name, img)
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "measurement for choosing the golden tolerance"]
+fn measure_golden_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().join("thumbs"), 0);
+    for (i, (name, width, page, pdf)) in golden_cases(dir.path()).into_iter().enumerate() {
+        let render = |p: &ExportPage, n: u128| {
+            t.make(
+                key_for(n, p, width),
+                p,
+                &PenRegistry::builtin(),
+                &FontSet::default(),
+                pdf.as_deref(),
+            )
+            .unwrap()
+        };
+        let base = render(&page, i as u128);
+        let rgb = |img: &RgbaImage| {
+            (
+                img.width,
+                img.height,
+                img.data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2]])
+                    .collect::<Vec<u8>>(),
+            )
+        };
+        let g = rgb(&base);
+        for eps in [1e-7_f32, 1e-6, 1e-5, 1e-4] {
+            let mut p = page.clone();
+            for v in [0, 1, 2, 3] {
+                p.desc.geometry.to_pdf[v] *= 1.0 + eps;
+            }
+            p.desc.geometry.to_pdf[4] += eps * 10.0;
+            p.desc.geometry.to_pdf[5] += eps * 10.0;
+            let img = render(&p, 1000 + i as u128);
+            eprintln!("{name}: scale/offset eps {eps:e}: {:?}", distance(&img, &g));
+        }
+    }
+    let cases = golden_cases(dir.path());
+    let dots_s = {
+        let mut p = blank();
+        p.desc.background = Background::Template(TemplateRef::Builtin("P Dots S".to_owned()));
+        p
+    };
+    let img = t
+        .make(
+            key_for(2000, &dots_s, 512),
+            &dots_s,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            None,
+        )
+        .unwrap();
+    let dots_m = t
+        .make(
+            key_for(2001, &cases[4].2, 512),
+            &cases[4].2,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            None,
+        )
+        .unwrap();
+    let g = (
+        dots_m.width,
+        dots_m.height,
+        dots_m
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<u8>>(),
     );
+    eprintln!("P Dots S vs M: {:?}", distance(&img, &g));
+}
+
+#[test]
+fn thumbnails_match_their_goldens() {
+    // A change of what these thumbnails look like (template look-alikes, compositing, pens) leaves
+    // their keys as they were, so thumbnails already on disk would go on showing the old drawing
+    // unless THUMB_KEY_LAYOUT is bumped. A pen-models.toml change that bumps that file's own
+    // version already changes every key: then only the goldens need approving again.
+    let dir = tempfile::tempdir().unwrap();
+    let approve = std::env::var_os("PL_THUMB_GOLDEN_APPROVE").is_some();
+    let rendered = render_cases(dir.path());
+    for (i, (a, img_a)) in rendered.iter().enumerate() {
+        for (b, img_b) in rendered.iter().skip(i + 1) {
+            let rgb = (
+                img_b.width,
+                img_b.height,
+                img_b
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2]])
+                    .collect::<Vec<u8>>(),
+            );
+            assert!(
+                !within(distance(img_a, &rgb)),
+                "{a} and {b} must be told apart by the tolerance"
+            );
+        }
+    }
+    let mut changed = Vec::new();
+    for (name, img) in &rendered {
+        let path = golden_file(name);
+        if approve {
+            write_golden(&path, img);
+            continue;
+        }
+        let d = distance(img, &read_golden(&path));
+        if !within(d) {
+            changed.push(format!("{name}: (max channel, mean) {d:?}"));
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "thumbnail output changed: bump THUMB_KEY_LAYOUT (the '2' in the layout tag) and approve the \
+         goldens again (PL_THUMB_GOLDEN_APPROVE=1); or, if no drawing code changed, this host's \
+         MuPDF build or libm draws differently from the one that approved them beyond the \
+         tolerance: then approve them again only. {changed:?}"
+    );
+}
+
+#[test]
+fn a_real_drawing_change_fails_the_golden_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().join("thumbs"), 0);
+    let draw = |n: u128, page: &ExportPage, width: u32| {
+        t.make(
+            key_for(n, page, width),
+            page,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            None,
+        )
+        .unwrap()
+    };
+    let template = |name: &str| {
+        let mut page = blank();
+        page.desc.background = Background::Template(TemplateRef::Builtin(name.to_owned()));
+        page
+    };
+    // Another size of one family, and another family, against the stored goldens.
+    for (drawn, golden) in [
+        ("P Dots S", "P Dots M"),
+        ("P Lines medium", "P Grid medium"),
+    ] {
+        let d = distance(
+            &draw(1, &template(drawn), 512),
+            &read_golden(&golden_file(golden)),
+        );
+        assert!(!within(d), "{drawn} passes for {golden}: {d:?}");
+    }
+    // The composite without its image.
+    let mut cases = golden_cases(dir.path());
+    let (name, width, mut page, _) = cases.swap_remove(6);
+    assert_eq!(name, "ink, image, template");
+    page.images.clear();
+    let d = distance(&draw(2, &page, width), &read_golden(&golden_file(name)));
+    assert!(!within(d), "the image is part of the golden: {d:?}");
 }
