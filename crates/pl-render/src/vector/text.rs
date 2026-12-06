@@ -27,7 +27,7 @@ use crate::error::RenderError;
 use crate::vector::{COORD_LIMIT, FontFace, FontSet, TextLine};
 
 /// The largest font size drawn, page units (a 64 px title is the largest style).
-const MAX_SIZE: f32 = 4096.0;
+pub(crate) const MAX_SIZE: f32 = 4096.0;
 
 /// The faces of one call, loaded on first use: from their [`FontSet`] file, or base-14.
 pub(crate) struct Fonts<'s> {

@@ -47,16 +47,16 @@ use crate::vector::{
 
 /// Most pixels of one grain image (16 Mi, one byte each): a page whose area in page units is
 /// larger gets a coarser image (`units_per_px` above 1), interpolated when drawn.
-const GRAIN_IMAGE_PX: f64 = 16_777_216.0;
+pub(crate) const GRAIN_IMAGE_PX: f64 = 16_777_216.0;
 
 /// Most pixels an image asset may declare (64 Mi): MuPDF decodes a PNG whole whatever its drawn
 /// size, so a larger one is left out (debug log).
-const MAX_IMAGE_PX: u64 = 1 << 26;
+pub(crate) const MAX_IMAGE_PX: u64 = 1 << 26;
 
 /// Most eraser segments one replay fills into masks: [`PAGE_INK_BUDGET`] measured at
 /// [`BYTES_PER_SEGMENT`] (about 121,000 fills, the controller's figure). An exact plan that would
 /// pass it merges masks instead (`layers::plan_within`) and the result is flagged `approximated`.
-const MASK_WORK_BUDGET: u64 = PAGE_INK_BUDGET / BYTES_PER_SEGMENT;
+pub(crate) const MASK_WORK_BUDGET: u64 = PAGE_INK_BUDGET / BYTES_PER_SEGMENT;
 
 /// Replays `vp` into `dev`: `ctm` maps points to the device (identity for a display list), `src`
 /// is the source document when `vp.needs_source()`, `fonts` the call's typed-text faces, and
@@ -546,7 +546,7 @@ impl Replay<'_> {
 
 /// For each op of a layer's plan, the union of the bounds (page units) of everything drawn under
 /// it while it is open (`BeginMask` only; `None` elsewhere, and for a mask over nothing).
-fn mask_areas(layer: &LayerItems, plan: &[Op]) -> Vec<Option<[f64; 4]>> {
+pub(crate) fn mask_areas(layer: &LayerItems, plan: &[Op]) -> Vec<Option<[f64; 4]>> {
     let mut areas = vec![None; plan.len()];
     let mut open: Vec<(usize, Option<[f64; 4]>)> = Vec::new();
     let join = |a: Option<[f64; 4]>, b: Option<[f64; 4]>| match (a, b) {
