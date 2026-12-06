@@ -653,6 +653,88 @@ macro_rules! cases {
             }
             // --- end c8 ---
             // --- c9: thumbnails ---
+            // Each case's temp dir travels in its borrowed input, so its deletion is not measured;
+            // pages, pens and fonts are built in setup and borrowed; results are returned.
+            thumbnailer_new => pl_render::thumbs::Thumbnailer::new {
+                // `new` touches no file (the first `make` creates the directory), so the path is
+                // never created.
+                setup: std::path::PathBuf::from("thumbs"),
+                run: |dir: std::path::PathBuf| pl_render::thumbs::Thumbnailer::new(dir, pl_render::thumbs::THUMB_BUDGET),
+            }
+            // Setup makes one 240 px thumbnail of a 200-point dense note page; `run` finds it in
+            // memory.
+            thumbnailer_get_memory_hit => pl_render::thumbs::Thumbnailer::get {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
+                    let rm = pl_format::fixtures::dense_page(1, 200);
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    t.make(key, &page, &pl_render::pens::PenRegistry::builtin(), &pl_render::vector::FontSet::default(), None).unwrap();
+                    (dir, t, key)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey)| pl_render::thumbs::Thumbnailer::get(&s.1, &s.2),
+            }
+            // The same thumbnail made by one instance; `run` asks a fresh instance on the same
+            // directory, which reads and decodes the PNG (and keeps it in memory).
+            thumbnailer_get_disk_hit => pl_render::thumbs::Thumbnailer::get {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let rm = pl_format::fixtures::dense_page(1, 200);
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET).make(key, &page, &pl_render::pens::PenRegistry::builtin(), &pl_render::vector::FontSet::default(), None).unwrap();
+                    let fresh = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
+                    (dir, fresh, key)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey)| pl_render::thumbs::Thumbnailer::get(&s.1, &s.2),
+            }
+            // A 2,000-point dense note page at 240 px (the render_page_cpu_dense page), rendered,
+            // encoded as PNG, written as .part and renamed, and kept in memory.
+            thumbnailer_make => pl_render::thumbs::Thumbnailer::make {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), pl_render::thumbs::THUMB_BUDGET);
+                    let rm = pl_format::fixtures::dense_page(1, 2000);
+                    let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), content_hash: pl_format::ids::Hash::of(&rm), width_px: 240 };
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(rm)), template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    (dir, t, key, page, pl_render::pens::PenRegistry::builtin(), pl_render::vector::FontSet::default())
+                },
+                run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, pl_render::thumbs::ThumbKey, pl_render::export::ExportPage, pl_render::pens::PenRegistry, pl_render::vector::FontSet)| pl_render::thumbs::Thumbnailer::make(&s.1, s.2, &s.3, &s.4, &s.5, None),
+            }
+            // Halving with four blank 240 px thumbnails (about 1.23 MB) cached under a budget of
+            // 1,300,000 B, so two are evicted; the input still holds them, so nothing is freed.
+            thumbnailer_set_mode => pl_render::thumbs::Thumbnailer::set_mode {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let t = pl_render::thumbs::Thumbnailer::new(dir.path().to_owned(), 1_300_000);
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(1)), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: None, template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let (pens, fonts) = (pl_render::pens::PenRegistry::builtin(), pl_render::vector::FontSet::default());
+                    let held: Vec<std::sync::Arc<pl_render::export::RgbaImage>> = (0..4_u128).map(|i| {
+                        let key = pl_render::thumbs::ThumbKey { doc: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), page: pl_format::ids::PageId(uuid::Uuid::from_u128(i)), content_hash: pl_format::ids::Hash::EMPTY_SHA256, width_px: 240 };
+                        t.make(key, &page, &pens, &fonts, None).unwrap()
+                    }).collect();
+                    (dir, t, held)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::thumbs::Thumbnailer, Vec<std::sync::Arc<pl_render::export::RgbaImage>>)| pl_render::thumbs::Thumbnailer::set_mode(&s.1, pl_render::pool::MemoryMode::Hidden),
+            }
+            thumb_content_hash => pl_render::thumbs::thumb_content_hash {
+                // A built-in template page, as the library hashes one.
+                setup: (pl_format::ids::Hash::of(b"rm"), pl_render::geom::Background::Template(pl_render::geom::TemplateRef::Builtin("P Lines medium".to_owned()))),
+                run: |s: &(pl_format::ids::Hash, pl_render::geom::Background)| pl_render::thumbs::thumb_content_hash(Some(&s.0), &s.1, Some("P Lines medium"), false, 1),
+            }
             // --- end c9 ---
             // --- c10: export ---
             // A 2,000-point dense note page at 240 px: the thumbnail case. The page, pens and
