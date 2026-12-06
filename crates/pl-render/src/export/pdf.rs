@@ -1023,13 +1023,15 @@ impl Overlay {
 /// Entries one export may copy or rewrite while giving inked pages their own resources (see
 /// [`ResourceCopies`]): a backstop against hostile files only. A page costs the entries of its
 /// resources dictionary plus those of each `/ExtGState`, `/XObject` or `/Font` dictionary it adds
-/// to, all shallow copies; a shared resources object is rewritten once per export. 16,000,000
-/// entries are about 400 MB of dictionary entries; a document whose 500 inked pages share one
-/// `/Resources` listing 2,000 images (and get a form each) needs about 1,000,000.
-const COPY_BUDGET: u64 = 16_000_000;
+/// to, all shallow copies; a shared resources object is rewritten once per export. 6,000,000
+/// entries are about 150 MB at the measured ~25 bytes an entry, the scale of `MASK_BUDGET`. The
+/// worst legitimate shape under the scale assumptions (2,400 pages), every page inked and adding
+/// to a shared `/XObject` that lists 2,400 images, needs about 5,800,000; 500 such pages sharing
+/// 2,000 images need about 1,000,000.
+const COPY_BUDGET: u64 = 6_000_000;
 
 /// The error an export over [`COPY_BUDGET`] fails with (the UI shows it).
-const COPY_BUDGET_ERROR: &str = "the source's page resources are too large to copy: over 16,000,000 dictionary entries in one export";
+const COPY_BUDGET_ERROR: &str = "the source's page resources are too large to copy: over 6,000,000 dictionary entries in one export";
 
 /// The kinds of resources [`Overlay::attach`] adds entries to.
 const EDITED_KINDS: [&str; 3] = ["ExtGState", "XObject", "Font"];
@@ -1053,8 +1055,10 @@ const EDITED_KINDS: [&str; 3] = ["ExtGState", "XObject", "Font"];
 struct ResourceCopies {
     /// Entries left of [`COPY_BUDGET`].
     left: u64,
-    /// Indirect objects (output numbers) already normalised.
-    normalised: HashSet<i32>,
+    /// Indirect objects (output numbers) already normalised, with the role they were met in:
+    /// `true` as a page's resources (its own entries and its three kinds), `false` as one of
+    /// the kinds (its own entries only). An object met in both roles is done for both.
+    normalised: HashSet<(i32, bool)>,
     /// Paperline's name prefix for each shared resources object (output number).
     prefixes: HashMap<i32, String>,
 }
@@ -1080,16 +1084,23 @@ impl ResourceCopies {
 
     /// Makes the dictionary `obj` (resolved when it is a reference) hold no direct dictionary or
     /// array, each becoming an indirect object; then does the same to its `/ExtGState`,
-    /// `/XObject` and `/Font` dictionaries when `top`. Once per indirect object; a direct `obj`
-    /// is private to one page and done each time.
+    /// `/XObject` and `/Font` dictionaries when `top`. Once per indirect object and role (a
+    /// resources pass covers the kind role too); a direct `obj` is private to one page and done
+    /// each time.
     fn normalise(
         &mut self,
         out: &mut PdfDocument,
         obj: &PdfObject,
         top: bool,
     ) -> Result<(), RenderError> {
-        if obj.is_indirect()? && !self.normalised.insert(obj.as_indirect()?) {
-            return Ok(());
+        if obj.is_indirect()? {
+            let num = obj.as_indirect()?;
+            if !self.normalised.insert((num, top)) {
+                return Ok(());
+            }
+            if top {
+                self.normalised.insert((num, false));
+            }
         }
         let Some(mut dict) = obj.resolve()? else {
             return Ok(());
@@ -1099,6 +1110,9 @@ impl ResourceCopies {
         }
         let n = dict.dict_len()?;
         self.spend(n)?;
+        // Collect first, write after: MuPDF sorts an unsorted dictionary of more than 100 entries
+        // on its first write, which would move entries under a walk by index and skip some.
+        let mut lift = Vec::new();
         for i in 0..n {
             let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("resources".into()))?;
             // The key is read only for a container that moves (most entries are references).
@@ -1107,9 +1121,12 @@ impl ResourceCopies {
                 && (val.is_dict()? || val.is_array()?)
                 && let Some(key) = dict.get_dict_key(i)?
             {
-                let held = out.add_object(&val)?;
-                dict.dict_put(key, held)?;
+                lift.push((key, val));
             }
+        }
+        for (key, val) in lift {
+            let held = out.add_object(&val)?;
+            dict.dict_put(key, held)?;
         }
         if top {
             for kind in EDITED_KINDS {
@@ -1264,6 +1281,17 @@ mod tests {
             .unwrap()
             .dict_put("F1", font.clone())
             .unwrap();
+        // What every container that will be lifted holds, printed before it moves.
+        let printed = |res: &PdfObject, key: &str| {
+            let v = res.get_dict(key).unwrap().unwrap();
+            v.resolve().unwrap().unwrap().to_string()
+        };
+        let before: Vec<(&str, String)> = ["Font", "ProcSet", "ColorSpace"]
+            .into_iter()
+            .map(|k| (k, printed(&direct, k)))
+            .collect();
+        let before_g = printed(&direct.get_dict("ExtGState").unwrap().unwrap(), "G");
+        assert_eq!(before_g, "<</ca .5>>");
         let shared = doc.add_object(&direct).unwrap();
         let mut copies = ResourceCopies::new(COPY_BUDGET);
         let a = copies.page_copy(&mut doc, &shared).unwrap();
@@ -1285,6 +1313,12 @@ mod tests {
                 gs.get_dict("G").unwrap().unwrap().is_indirect().unwrap(),
                 "{what} /G"
             );
+            // Every lifted object holds exactly what the container held.
+            for (key, text) in &before {
+                assert_eq!(&printed(&res, key), text, "{what} /{key}");
+            }
+            let gs = gs.resolve().unwrap().unwrap();
+            assert_eq!(printed(&gs, "G"), before_g, "{what} /G");
         }
         // The reference to the font is the same object.
         let f1 = a
@@ -1318,6 +1352,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_dictionary_met_as_a_kind_is_normalised_again_as_resources() {
+        let mut doc = PdfDocument::new();
+        let d = doc
+            .add_object(
+                &doc.new_object_from_str("<< /ExtGState << /GA << /ca 0.5 >> >> >>")
+                    .unwrap(),
+            )
+            .unwrap();
+        let r1 = doc
+            .add_object(
+                &doc.new_object_from_str(&format!(
+                    "<< /XObject {} 0 R >>",
+                    d.as_indirect().unwrap()
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut copies = ResourceCopies::new(COPY_BUDGET);
+        // Met as r1's /XObject: only d's own entries are lifted.
+        copies.page_copy(&mut doc, &r1).unwrap();
+        let ext = d
+            .resolve()
+            .unwrap()
+            .unwrap()
+            .get_dict("ExtGState")
+            .unwrap()
+            .unwrap();
+        assert!(ext.is_indirect().unwrap());
+        let ga = |ext: &PdfObject| {
+            ext.resolve()
+                .unwrap()
+                .unwrap()
+                .get_dict("GA")
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            !ga(&ext).is_indirect().unwrap(),
+            "a kind's own entries are not walked"
+        );
+        // Met as a page's resources: its /ExtGState is normalised too.
+        copies.page_copy(&mut doc, &d).unwrap();
+        assert!(
+            ga(&ext).is_indirect().unwrap(),
+            "d as resources normalises its kinds"
+        );
+        assert!(
+            copies
+                .normalised
+                .contains(&(d.as_indirect().unwrap(), true))
+        );
+        assert!(
+            copies
+                .normalised
+                .contains(&(d.as_indirect().unwrap(), false))
+        );
+    }
     #[test]
     fn the_resource_budget_counts_entries_and_fails_without_taking_any() {
         let mut doc = PdfDocument::new();

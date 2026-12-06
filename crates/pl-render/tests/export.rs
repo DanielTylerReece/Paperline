@@ -1496,16 +1496,16 @@ fn a_huge_direct_array_in_shared_resources_is_shared_not_copied_per_page() {
 #[test]
 fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
     // Each inked page copies its resources' entries. A shared /Resources with 400,000 entries over
-    // 50 inked pages needs about 20,000,000 entry copies, past the export's budget of
-    // 16,000,000: the export fails with a clear error and leaves no file behind.
+    // 20 inked pages needs about 8,400,000 entry copies, past the export's budget of 6,000,000:
+    // the export fails (at page 15) with a clear error and leaves no file behind.
     // Keys in sorted order, so MuPDF (unoptimised in debug builds) appends rather than inserts.
     let junk: String = (0..400_000).map(|i| format!("/K{i:06} 0 ")).collect();
-    let bytes = shared_resources_source(50, &format!("<< /Font << /F1 {{F1}} >> {junk}>>"));
+    let bytes = shared_resources_source(20, &format!("<< /Font << /F1 {{F1}} >> {junk}>>"));
     let dir = tempfile::tempdir().unwrap();
     let job = job(
         &dir,
         Some(bytes),
-        (0..50).map(annotated_letter).collect(),
+        (0..20).map(annotated_letter).collect(),
         None,
         false,
     );
@@ -1519,7 +1519,7 @@ fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
     match err {
         RenderError::MuPdf(m) => assert_eq!(
             m,
-            "the source's page resources are too large to copy: over 16,000,000 dictionary \
+            "the source's page resources are too large to copy: over 6,000,000 dictionary \
              entries in one export"
         ),
         other => panic!("{other}"),
@@ -1530,6 +1530,142 @@ fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
         .filter(|n| n != "src.pdf")
         .collect();
     assert!(left.is_empty(), "no output or .part file: {left:?}");
+}
+
+#[test]
+fn a_shared_resources_dictionary_of_101_unsorted_entries_keeps_its_fonts() {
+    // MuPDF keeps a dictionary of up to 101 entries in insertion order and sorts one of more than
+    // 100 on its first write. Here 99 scalars and a direct array come before /Font: lifting the
+    // array sorts the dictionary and moves /Font to the front, so a walk by index that writes as
+    // it goes would pass /Font by and leave it a direct dictionary shared by every page's copy.
+    let junk: String = (0..99).map(|i| format!("/K{i:03} 0 ")).collect();
+    let bytes = shared_resources_source(
+        2,
+        &format!("<< {junk}/Zed [1 2 3] /Font << /F1 {{F1}} >> >>"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..2).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+        assert!(
+            res.get_dict("K098").unwrap().is_some(),
+            "page {n}: its own entries kept"
+        );
+    }
+}
+
+#[test]
+fn a_dictionary_met_as_a_kind_and_then_as_resources_is_normalised_for_both() {
+    // Page 0's /Resources lists dictionary D as its /XObject; page 1 uses D itself as its
+    // /Resources. D's /ExtGState holds a direct graphics state whose soft mask names a form. Met
+    // first as a kind, D's own entries are lifted; met again as a page's resources, its
+    // /ExtGState must still be normalised, or page 1's copy of it shares the direct graphics
+    // state with the lifted original and the soft mask's reference is renumbered twice on save.
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(2, 612.0, 792.0, 7)).unwrap();
+    let f1 = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let form_dict = src
+        .new_object_from_str("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] >>")
+        .unwrap();
+    let form = src
+        .add_stream(
+            &mupdf::Buffer::from_copied_bytes(b"0 0 1 1 re f").unwrap(),
+            Some(&form_dict),
+            false,
+        )
+        .unwrap()
+        .as_indirect()
+        .unwrap();
+    let d = src
+        .new_object_from_str(&format!(
+            "<< /Font << /F1 {f1} 0 R >> /ExtGState << /GA << /Type /ExtGState \
+             /SMask << /S /Luminosity /G {form} 0 R >> >> >> >>"
+        ))
+        .unwrap();
+    let d = src.add_object(&d).unwrap();
+    let r1 = src
+        .new_object_from_str(&format!(
+            "<< /Font << /F1 {f1} 0 R >> /XObject {} 0 R >>",
+            d.as_indirect().unwrap()
+        ))
+        .unwrap();
+    let r1 = src.add_object(&r1).unwrap();
+    src.find_page(0).unwrap().dict_put("Resources", r1).unwrap();
+    src.find_page(1).unwrap().dict_put("Resources", d).unwrap();
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(bytes),
+        (0..2).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+    let res = doc
+        .find_page(1)
+        .unwrap()
+        .get_dict_inheritable("Resources")
+        .unwrap()
+        .unwrap();
+    let g = res
+        .get_dict("ExtGState")
+        .unwrap()
+        .unwrap()
+        .get_dict("GA")
+        .unwrap()
+        .expect("page 1: /GA")
+        .get_dict("SMask")
+        .unwrap()
+        .expect("page 1: /GA /SMask")
+        .get_dict("G")
+        .unwrap()
+        .expect("page 1: the soft mask's form (null)");
+    assert!(
+        g.is_stream().unwrap(),
+        "page 1: the soft mask names a stream"
+    );
+    assert_eq!(
+        g.get_dict("Subtype").unwrap().unwrap().as_name().unwrap(),
+        b"Form",
+        "page 1: the soft mask names the form, not another object"
+    );
 }
 
 /// A small opaque PNG `w × h`: a red-to-green gradient.
