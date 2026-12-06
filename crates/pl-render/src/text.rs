@@ -17,33 +17,46 @@
     )
 )]
 
+pub mod find;
+mod select;
+
 use crate::geom::Rect;
 
 /// The characters of one page with their quads, grouped into lines. No `Debug`: document text.
+/// Hit testing, selection and copy are its methods (`text/select.rs`); characters are numbered
+/// in MuPDF's reading order, from 0.
 pub struct PageText {
-    #[allow(dead_code)] // used by Task C4, which removes this line
     pub(crate) chars: Vec<CharBox>,
-    #[allow(dead_code)] // used by Task C4, which removes this line
     pub(crate) lines: Vec<LineSpan>,
 }
 
 /// One character and where it is.
-#[allow(dead_code)] // used by Task C4, which removes this line
 pub(crate) struct CharBox {
+    /// Its quad in page units, every coordinate finite.
     pub(crate) quad: Quad,
+    /// The character (U+FFFD where the PDF gives no Unicode for a glyph).
     pub(crate) ch: char,
+    /// Index of its line in [`PageText::lines`].
     pub(crate) line: u32,
 }
 
-/// Characters `first..end` of [`PageText::chars`] form one line with box `bbox`.
-#[allow(dead_code)] // used by Task C4, which removes this line
+/// Characters `first..end` of [`PageText::chars`] form one line (a run of characters MuPDF puts
+/// on one baseline), measured in its own direction so vertical and rotated text work like
+/// horizontal text. Built by `LineSpan::measure` (`text/select.rs`), which fills the frame.
 pub(crate) struct LineSpan {
     pub(crate) first: u32,
     pub(crate) end: u32,
-    pub(crate) bbox: Rect,
+    /// Unit vector along the text: the characters' mean baseline direction, `(1, 0)` if none.
+    pub(crate) u: [f32; 2],
+    /// Extent across the text (along `u` turned a quarter, top to bottom), over every corner.
+    pub(crate) band: (f32, f32),
+    /// Extent along `u`, over every corner.
+    pub(crate) extent: (f32, f32),
 }
 
 impl PageText {
+    /// A page without text (tests; the worker builds pages with `pool::jobs_text`).
+    #[cfg(test)]
     pub(crate) fn empty() -> PageText {
         PageText {
             chars: Vec::new(),

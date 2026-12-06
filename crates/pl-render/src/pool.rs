@@ -243,8 +243,12 @@ pub enum RenderEvent {
         doc: DocKey,
         /// 0-based page index.
         page: u32,
-        /// One quad per hit fragment.
+        /// One quad per hit fragment (a hit across a line break has one per line), whole hits only,
+        /// at most 512 quads in reading order.
         quads: Vec<Quad>,
+        /// Hits were left out because the page had more than 512 quads of them, so E10 can say
+        /// there are more matches than shown.
+        truncated: bool,
         /// The request's epoch.
         epoch: u64,
     },
