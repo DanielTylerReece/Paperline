@@ -26,7 +26,6 @@ pub(crate) enum Template {
     /// Reads the software build stamp.
     ReadVersion,
     /// Reads the OS release file.
-    #[cfg_attr(not(test), allow(dead_code))] // used by tablet info (Task D3)
     ReadOsRelease,
     /// Lists every regular file under the bundled backup roots with its SHA-256, computed on the
     /// tablet.

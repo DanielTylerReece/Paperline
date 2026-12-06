@@ -44,6 +44,13 @@ pub enum DeviceError {
         /// Exit status.
         exit: u32,
     },
+    /// The tablet refused to run a fixed command template (its SSH server answered the exec
+    /// request with a failure). Not an unknown value: no later command would run either.
+    #[error("the tablet refused the command {template}")]
+    Refused {
+        /// Template name (never the command output).
+        template: &'static str,
+    },
     /// A local I/O error, or tablet output that is not in the expected form (`InvalidData`).
     #[error("I/O error: {}", .0.kind())]
     Io(#[from] std::io::Error),
