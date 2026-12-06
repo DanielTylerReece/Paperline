@@ -1123,7 +1123,7 @@ fn thumbnails_match_their_goldens() {
         }
         let d = distance(img, &read_golden(&path));
         if !within(d) {
-            changed.push(format!("{name}: (max channel, mean) {d:?}"));
+            changed.push(format!("{name}: {d:?}"));
         }
     }
     assert!(

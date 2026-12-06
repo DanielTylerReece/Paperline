@@ -8,10 +8,12 @@
 //! ([`claim`]). A directory that has other contents and no tag (a home directory, a blob store, a
 //! cache root given by mistake) is never tagged, written to, swept or evicted: its files are never
 //! touched. The tag is synced to disk, and its directory after it, before the directory is used. A
-//! damaged tag (empty, cut short, unreadable: a crash while it was first written) is written again
+//! damaged tag (empty, or Paperline's cut short past the standard signature line) is written again
 //! only when the directory holds nothing but Paperline's own layout, so a foreign directory is
-//! never adopted and an interrupted first write does not disable the cache. Symbolic links are
-//! never followed, and directories are never deleted.
+//! never adopted and an interrupted first write does not disable the cache; a bare standard tag is
+//! another program's. A tag that cannot be read (too many open files, I/O, permissions) is
+//! unknown: that pass or write leaves the directory alone and the next one tries again. Symbolic
+//! links are never followed, and directories are never deleted.
 //!
 //! **Budget.** Thumbnail names are SHA-256 hex, so the 256 two-hex shards share them evenly. Each
 //! shard holds at most `budget / 256` bytes: a thumbnail larger than that share is never written
@@ -155,12 +157,14 @@ pub(crate) enum Owner {
     Paperline,
     /// Its `CACHEDIR.TAG` is another program's.
     Other,
-    /// Its `CACHEDIR.TAG` is empty, a strict beginning of Paperline's, or cannot be read: a first
-    /// write interrupted by a crash, or another program's file.
+    /// Its `CACHEDIR.TAG` is empty, or a strict beginning of Paperline's that goes past the
+    /// standard signature line (so it is Paperline's, cut short). A bare standard tag is
+    /// [`Owner::Other`]; a tag that cannot be opened or read is an error (unknown, not damaged).
     Damaged,
 }
 
-/// Who owns `dir`, by its tag.
+/// Who owns `dir`, by its tag. An error (the tag cannot be opened or read: too many open files,
+/// I/O, permissions) means unknown: no pass runs on it, and a write tries again.
 pub(crate) fn owner(dir: &Path) -> io::Result<Owner> {
     let file = match File::open(dir.join(TAG_NAME)) {
         Ok(file) => file,
@@ -171,24 +175,22 @@ pub(crate) fn owner(dir: &Path) -> io::Result<Owner> {
                 Err(e) => Err(e),
             };
         }
-        Err(_) => return Ok(Owner::Damaged),
+        Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    if file
-        .take(TAG.len() as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Ok(Owner::Damaged);
-    }
+    file.take(TAG.len() as u64 + 1).read_to_end(&mut bytes)?;
     Ok(if bytes == TAG {
         Owner::Paperline
-    } else if TAG.starts_with(&bytes) {
+    } else if bytes.is_empty() || (bytes.len() > SIGNATURE_LINE && TAG.starts_with(&bytes)) {
         Owner::Damaged
     } else {
         Owner::Other
     })
 }
+
+/// The standard tag's first line with its newline: a tag no longer than this that begins
+/// Paperline's could be any program's.
+const SIGNATURE_LINE: usize = b"Signature: 8a477f597d28d172789f06886806bc55\n".len();
 
 /// Whether `dir` holds nothing but Paperline's own layout: its tag (and leftovers of a tag write),
 /// and two-hex shard directories holding only thumbnails and their `.part` files. A directory
@@ -704,27 +706,41 @@ impl Disk {
     fn startup(&self) {
         let marks = lock(&self.state).written.clone();
         // Per shard: the bytes found on disk, or `None` when the pass could not tell.
-        let found: Vec<Option<u64>> =
-            match startup_pass(&self.dir, self.budget, SystemTime::now(), self.cap) {
-                Ok(Some(out)) => {
-                    log_scan("thumbnail cache startup pass", &out.sums);
-                    // Read whole, a shard the pass did not meet holds nothing.
-                    let unmet = if out.sums.capped { None } else { Some(0) };
-                    let mut found = vec![unmet; SHARDS];
-                    for (shard, bytes) in out.counted {
-                        if let Some(f) = found.get_mut(shard) {
-                            *f = Some(bytes);
+        let found: Vec<Option<u64>> = match owner(&self.dir) {
+            // Nothing of Paperline's is there, and nothing of it will be written into a directory
+            // with other contents: nothing to count.
+            Ok(Owner::Missing | Owner::Untagged) => vec![Some(0); SHARDS],
+            // A damaged tag may hold Paperline's files that a write will adopt by repairing it;
+            // another program's tag, or a tag that cannot be read, tells nothing: unknown, so the
+            // first write to each shard counts it.
+            Ok(Owner::Damaged | Owner::Other) => vec![None; SHARDS],
+            Err(e) => {
+                tracing::debug!(io = ?e.kind(), "thumbnail cache tag not read");
+                vec![None; SHARDS]
+            }
+            Ok(Owner::Paperline) => {
+                match startup_pass(&self.dir, self.budget, SystemTime::now(), self.cap) {
+                    Ok(Some(out)) => {
+                        log_scan("thumbnail cache startup pass", &out.sums);
+                        // Read whole, a shard the pass did not meet holds nothing.
+                        let unmet = if out.sums.capped { None } else { Some(0) };
+                        let mut found = vec![unmet; SHARDS];
+                        for (shard, bytes) in out.counted {
+                            if let Some(f) = found.get_mut(shard) {
+                                *f = Some(bytes);
+                            }
                         }
+                        found
                     }
-                    found
+                    // The tag changed since it was read: count each shard on its first write.
+                    Ok(None) => vec![None; SHARDS],
+                    Err(e) => {
+                        tracing::debug!(io = ?e.kind(), "thumbnail cache startup pass failed");
+                        vec![None; SHARDS]
+                    }
                 }
-                // Missing, or not Paperline's: nothing of Paperline's is there.
-                Ok(None) => vec![Some(0); SHARDS],
-                Err(e) => {
-                    tracing::debug!(io = ?e.kind(), "thumbnail cache startup pass failed");
-                    vec![None; SHARDS]
-                }
-            };
+            }
+        };
         let share = share(self.budget);
         let mut guard = lock(&self.state);
         let state = &mut *guard;
@@ -1308,9 +1324,9 @@ mod tests {
         let tag = dir.path().join(TAG_NAME);
         let part = dir.path().join("ab").join(format!("{H}.png.1.2.part"));
         fs::write(&part, b"half").unwrap();
-        for damaged in [&b""[..], &TAG[..20]] {
+        for damaged in [&b""[..], &TAG[..SIGNATURE_LINE + 1], &TAG[..TAG.len() - 1]] {
             fs::write(&tag, damaged).unwrap();
-            assert_eq!(owner(dir.path()).unwrap(), Owner::Damaged);
+            assert_eq!(owner(dir.path()).unwrap(), Owner::Damaged, "{damaged:?}");
             assert!(
                 startup_pass(dir.path(), 0, SystemTime::now(), MAX_SCAN_ENTRIES)
                     .unwrap()
@@ -1320,16 +1336,108 @@ mod tests {
             assert!(claim(dir.path()).unwrap(), "{damaged:?}: repaired");
             assert_eq!(fs::read(&tag).unwrap(), TAG);
         }
-        // Unreadable (a non-root user cannot open it): written again in its place.
-        fs::set_permissions(&tag, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(claim(dir.path()).unwrap());
-        fs::set_permissions(&tag, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(fs::read(&tag).unwrap(), TAG);
         assert!(
             thumbs.iter().all(|p| p.exists()) && part.exists(),
             "nothing else touched"
         );
         assert_eq!(files(dir.path()), 5, "no .part of the tag left");
+    }
+
+    #[test]
+    fn a_standard_tag_or_a_short_prefix_is_another_programs_and_never_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let signature = &TAG[..SIGNATURE_LINE - 1];
+        assert_eq!(signature, b"Signature: 8a477f597d28d172789f06886806bc55");
+        for (i, theirs) in [signature, &TAG[..SIGNATURE_LINE], &TAG[..20]]
+            .into_iter()
+            .enumerate()
+        {
+            // An empty directory, and one of Paperline's own layout.
+            let empty = root.path().join(format!("empty{i}"));
+            fs::create_dir(&empty).unwrap();
+            let (ours, _) = cache(2, 10);
+            for dir in [empty.as_path(), ours.path()] {
+                fs::write(dir.join(TAG_NAME), theirs).unwrap();
+                assert_eq!(owner(dir).unwrap(), Owner::Other, "{theirs:?}");
+                assert!(!claim(dir).unwrap(), "{theirs:?}: never adopted");
+                assert_eq!(fs::read(dir.join(TAG_NAME)).unwrap(), theirs);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_that_cannot_be_read_is_unknown_not_damaged() {
+        let (dir, thumbs) = cache(2, 10);
+        let tag = dir.path().join(TAG_NAME);
+        // A read error whoever runs the test: a directory where the tag should be.
+        fs::remove_file(&tag).unwrap();
+        fs::create_dir(&tag).unwrap();
+        assert!(owner(dir.path()).is_err(), "unknown");
+        assert!(claim(dir.path()).is_err(), "a write tries again later");
+        assert!(startup_pass(dir.path(), 0, SystemTime::now(), MAX_SCAN_ENTRIES).is_err());
+        assert!(
+            shard_pass(
+                dir.path(),
+                0xab,
+                None,
+                0,
+                SystemTime::now(),
+                MAX_SCAN_ENTRIES
+            )
+            .is_err()
+        );
+        let disk = Disk::start(dir.path().to_owned(), 0, MAX_SCAN_ENTRIES);
+        disk.wait_idle();
+        assert_eq!(disk.usage(0xab), None, "nothing counted");
+        assert!(thumbs.iter().all(|p| p.exists()), "nothing deleted");
+        fs::remove_dir(&tag).unwrap();
+        fs::write(&tag, TAG).unwrap();
+        assert!(claim(dir.path()).unwrap(), "readable again: Paperline's");
+
+        // Permissions: an unreadable tag is an error too, not a damaged tag to write over.
+        fs::set_permissions(&tag, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&tag).is_ok() {
+            fs::set_permissions(&tag, fs::Permissions::from_mode(0o600)).unwrap();
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "SKIPPED thumbs::disk::tests::a_tag_that_cannot_be_read_is_unknown_not_damaged (permission part): running as root, file permissions do not apply"
+            );
+            return;
+        }
+        assert!(claim(dir.path()).is_err());
+        fs::set_permissions(&tag, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&tag).unwrap(), TAG, "left as it was");
+        assert!(claim(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn after_a_repair_the_files_already_there_are_counted() {
+        // 1,000 B in shard ab under a damaged tag, a share of 500 B.
+        let (dir, _) = cache(10, 100);
+        fs::write(dir.path().join(TAG_NAME), b"").unwrap();
+        let share = 500;
+        let disk = Disk::start(
+            dir.path().to_owned(),
+            share * SHARDS as u64,
+            MAX_SCAN_ENTRIES,
+        );
+        disk.wait_idle();
+        assert_eq!(disk.usage(0xab), None, "a damaged tag: unknown, not empty");
+        assert_eq!(disk.usage(0x12), None);
+        assert!(claim(dir.path()).unwrap(), "repaired by the first write");
+        let new = dir.path().join("ab").join(format!("{}.png", hex(999)));
+        fs::write(&new, [1; 100]).unwrap();
+        disk.wrote(100, &new);
+        disk.wait_idle();
+        let bytes: u64 = fs::read_dir(dir.path().join("ab"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.metadata().unwrap().len())
+            .sum();
+        assert!(bytes <= share, "{bytes} B in a shard of {share} B");
+        assert!(new.exists());
+        assert_eq!(disk.usage(0xab), Some(bytes));
     }
 
     #[test]

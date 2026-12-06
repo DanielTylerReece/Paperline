@@ -1311,4 +1311,30 @@ mod tests {
             "a share as large as it holds it"
         );
     }
+
+    #[test]
+    fn a_tag_that_cannot_be_read_for_a_while_never_turns_the_disk_cache_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+        t.keep(key(1, 16), &Arc::new(image(16, 16, 1)), None);
+        assert!(t.file_of(&key(1, 16)).exists());
+        let tag = dir.path().join(disk::TAG_NAME);
+        // The tag cannot be read (a directory in its place: an error whoever runs the test).
+        std::fs::remove_file(&tag).unwrap();
+        std::fs::create_dir(&tag).unwrap();
+        t.keep(key(2, 16), &Arc::new(image(16, 16, 2)), None);
+        assert!(!t.file_of(&key(2, 16)).exists(), "not written meanwhile");
+        assert!(t.get(&key(2, 16)).is_some(), "kept in memory");
+        assert!(
+            !*t.not_ours.lock().unwrap(),
+            "not taken for another program's"
+        );
+        std::fs::remove_dir(&tag).unwrap();
+        std::fs::write(&tag, disk::TAG).unwrap();
+        t.keep(key(3, 16), &Arc::new(image(16, 16, 3)), None);
+        assert!(
+            t.file_of(&key(3, 16)).exists(),
+            "written again once it reads"
+        );
+    }
 }
