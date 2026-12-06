@@ -552,7 +552,7 @@ fn wire_findings(rel: &str, text: &str) -> Vec<String> {
                 russh,
                 ..WireUse::default()
             };
-            wire_use(tokens, false, &mut used);
+            wire_use(tokens, false, false, &mut used);
             // R2, type allow-list, conversion impls and impl headers.
             for named in &used.foreign_types {
                 findings.push(format!(
@@ -841,12 +841,19 @@ fn signature_types(trees: &[TokenTree], start: usize) -> (String, Vec<String>) {
         Some(Tok::Ident(name)) => name.clone(),
         _ => String::new(),
     };
-    let types = toks
-        .iter()
+    (name, type_names(&toks, name_at))
+}
+
+/// The type names among `toks` (skipping the token at `skip`, an item's own name): identifiers
+/// that are not keywords, lifetimes, names before `:` or `=`, or path segments before `::`.
+fn type_names(toks: &[Tok], skip: Option<usize>) -> Vec<String> {
+    let lifetime = |k: usize| k > 0 && toks.get(k - 1) == Some(&Tok::Punct('\''));
+    let before = |k: usize, c: char| toks.get(k + 1) == Some(&Tok::Punct(c));
+    toks.iter()
         .enumerate()
         .filter_map(|(k, t)| match t {
             Tok::Ident(w)
-                if Some(k) != name_at
+                if Some(k) != skip
                     && !NOT_TYPES.contains(&w.as_str())
                     && !lifetime(k)
                     && !before(k, ':')
@@ -856,8 +863,48 @@ fn signature_types(trees: &[TokenTree], start: usize) -> (String, Vec<String>) {
             }
             _ => None,
         })
-        .collect();
-    (name, types)
+        .collect()
+}
+
+/// For the `pub` item whose signature starts at `trees[start]`, if it is an enum: each variant
+/// with a payload, as (variant, payload type names). A variant is as public as its enum, so its
+/// tuple or struct payload is part of the public surface. Variant attributes are skipped.
+fn enum_payload_types(trees: &[TokenTree], start: usize) -> Vec<(String, Vec<String>)> {
+    let mut is_enum = false;
+    let mut body = None;
+    for tree in trees.iter().skip(start) {
+        match tree {
+            TokenTree::Ident(ident) if ident_name(ident) == "enum" => is_enum = true,
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                body = Some(group.stream());
+                break;
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => break,
+            _ => {}
+        }
+    }
+    let (true, Some(body)) = (is_enum, body) else {
+        return Vec::new();
+    };
+    let variants: Vec<TokenTree> = body.into_iter().collect();
+    let mut payloads = Vec::new();
+    for (k, tree) in variants.iter().enumerate() {
+        let TokenTree::Group(group) = tree else {
+            continue;
+        };
+        if group.delimiter() == Delimiter::Bracket {
+            // A variant attribute.
+            continue;
+        }
+        let variant = match k.checked_sub(1).and_then(|p| variants.get(p)) {
+            Some(TokenTree::Ident(ident)) => ident_name(ident),
+            _ => String::new(),
+        };
+        let mut toks = Vec::new();
+        push_tokens(group.stream(), &mut toks);
+        payloads.push((variant, type_names(&toks, None)));
+    }
+    payloads
 }
 
 /// Checks the `impl` item at `trees[at]`: no conversion-style trait, no SSH name in its header
@@ -1096,8 +1143,23 @@ fn uncalled_russh_paths(trees: &[TokenTree], at: usize) -> Vec<String> {
     found
 }
 
-/// Walks one token stream for `WireUse`. `in_use` is true inside a `use` item.
-fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
+/// Whether the brace group at `trees[at]` is an enum's body: an `enum` keyword comes before it
+/// in the same item (after its name and any generics).
+fn enum_body(trees: &[TokenTree], at: usize) -> bool {
+    for k in (0..at).rev() {
+        match trees.get(k) {
+            Some(TokenTree::Ident(ident)) if ident_name(ident) == "enum" => return true,
+            Some(TokenTree::Punct(p)) if p.as_char() == ';' => return false,
+            Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Walks one token stream for `WireUse`. `in_use` is true inside a `use` item; `variants` is
+/// true in an enum body, where a name before `(` defines a tuple variant instead of calling.
+fn wire_use(stream: TokenStream, in_use: bool, variants: bool, used: &mut WireUse) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
     let mut in_use_item = in_use;
@@ -1140,6 +1202,12 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                         for ty in types.iter().filter(|t| !TYPE_ALLOW.contains(&t.as_str())) {
                             used.foreign_types.insert(format!("{item} names {ty}"));
                         }
+                        for (variant, types) in enum_payload_types(&trees, start) {
+                            for ty in types.iter().filter(|t| !TYPE_ALLOW.contains(&t.as_str())) {
+                                used.foreign_types
+                                    .insert(format!("{item}::{variant} names {ty}"));
+                            }
+                        }
                     }
                 } else if name == "impl" && !in_use_item && starts_item(&trees, i) {
                     check_impl(&trees, i, used);
@@ -1163,8 +1231,11 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                         used.other_commands += 1;
                     }
                 }
-                let after_fn = i > 0
-                    && matches!(trees.get(i - 1), Some(TokenTree::Ident(p)) if ident_name(p) == "fn");
+                // A definition, not a call: a name after an item keyword (`fn f(`, a tuple
+                // `struct S(`), or a tuple variant in an enum body.
+                let after_fn = variants
+                    || (i > 0
+                        && matches!(trees.get(i - 1), Some(TokenTree::Ident(p)) if ITEM_KEYWORDS.contains(&ident_name(p).as_str())));
                 let keyword = RUST_KEYWORDS.contains(&name.as_str());
                 match trees.get(i + 1) {
                     Some(TokenTree::Group(group))
@@ -1196,7 +1267,8 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                 if computed_callee {
                     used.value_calls += 1;
                 }
-                wire_use(group.stream(), in_use_item, used);
+                let enum_variants = group.delimiter() == Delimiter::Brace && enum_body(&trees, i);
+                wire_use(group.stream(), in_use_item, enum_variants, used);
             }
             _ => {}
         }
@@ -1881,6 +1953,48 @@ mod tests {
                 "not found: {sample}\n{found}"
             );
         }
+    }
+
+    /// A `pub` enum's variants are as public as the enum: their payload types (tuple and struct
+    /// variants) must pass the type allow-list too (Minor 16), even when the enum reuses an
+    /// allowed name.
+    #[test]
+    fn pub_enum_variant_payloads_are_checked() {
+        for (sample, expected) in [
+            (
+                "pub(crate) enum Stat { Raw(Channel<client::Msg>) }",
+                "Stat::Raw names Channel",
+            ),
+            (
+                "pub enum Exec { Open { channel: Handle<Client>, size: u64 } }",
+                "Exec::Open names Handle",
+            ),
+            (
+                "pub(super) enum Conn { A(u8), B(std::time::Instant) }",
+                "Conn::B names Instant",
+            ),
+        ] {
+            let found = wire_with(&format!("{SSH_IMPORTS}{sample}"));
+            assert!(
+                found.contains(expected) && found.contains("(R2)"),
+                "not found: {sample}\n{found}"
+            );
+        }
+        // Allowed payloads, unit variants, discriminants and variant attributes pass; a private
+        // enum is not checked.
+        let allowed = "pub(crate) enum Stat { Unit, Tuple(u8, Option<String>), Named { size: u64 }, Fixed = 3, #[allow(dead_code)] Marked(bool) }\nenum Private { Raw(Channel<client::Msg>) }\nstruct Wrapper(u8);\n";
+        assert_eq!(
+            wire_with(&format!("{SSH_IMPORTS}{allowed}")),
+            "",
+            "allowed constructs; variant and tuple-struct definitions are not calls"
+        );
+        // Constructing a variant is still a call the allow-list checks.
+        assert!(
+            wire_with(&format!(
+                "{SSH_IMPORTS}enum Private {{ Raw(u8) }}\nfn f() {{ let _ = Private::Raw(1); }}"
+            ))
+            .contains("calls Raw")
+        );
     }
 
     /// No conversion, borrow, deref, iteration or indexing impl in wire.rs, and every other
