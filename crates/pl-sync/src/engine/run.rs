@@ -867,12 +867,15 @@ impl Engine {
     }
 
     /// Fails every request that waited for the keyring's answer: held downloads with `PayloadFailed`, a waiting verify
-    /// with `VerifyFailed`.
+    /// with `VerifyFailed`. The background queue goes with them (it would read the keyring again for nothing; the next
+    /// successful poll plans prefetch again, B6f fix round 3).
     fn fail_keyring_waiters(&mut self) {
         self.drop_held_downloads();
         if std::mem::take(&mut self.verify_waiting) {
             self.emit(SyncEvent::VerifyFailed);
         }
+        self.clear_background();
+        self.background_waiting = false;
     }
 
     /// Reads the keyring again while `KeyringUnreadable` shows (Sync now, or a request that waits for it), one read at a
@@ -2574,6 +2577,84 @@ mod tests {
                     assert!(engine.fetch_again.is_empty() && !engine.verify_waiting);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_background_queue_that_waited_for_the_keyring_is_dropped_when_no_device_token_is_held() {
+        // B6f fix round 3 (re-review 2 m1): the rest of a partial download, queued while the keyring's answer was
+        // unknown, is dropped with the other waiters when no device token is held, so it reads the keyring no more
+        // (the next successful poll plans prefetch again).
+        #[derive(Debug, Clone, Copy)]
+        enum Case {
+            NoToken,
+            FailedRead,
+            RefusedPairingAfterNoToken,
+        }
+        for case in [
+            Case::NoToken,
+            Case::FailedRead,
+            Case::RefusedPairingAfterNoToken,
+        ] {
+            let rt = runtime();
+            let _guard = rt.enter();
+            let (mut engine, events, _dir) = engine(&rt, MANUAL);
+            with_account(&mut engine);
+            let doc = DocId(Uuid::from_u128(1));
+            // A recorded unpair stands in for the startup read, so a download runs; the keyring refuses the delete and
+            // is read.
+            engine.unpairing = Some(false);
+            engine.unpair_at_start = true;
+            engine.spawn(
+                Job::Fetch {
+                    doc,
+                    background: false,
+                },
+                std::future::pending(),
+            );
+            let generation = engine.auth.as_ref().map(|auth| auth.device_generation());
+            rt.block_on(
+                engine.unpair_answered(Err(SyncError::Secret(SecretError::Locked)), generation),
+            );
+            assert_eq!(reads(&engine), 1);
+            // The download ends with part of it fetched: its rest waits in the background queue.
+            forget_jobs(&mut engine, |job| job.doc().is_some());
+            rt.block_on(engine.finished(Done::Fetch {
+                doc,
+                background: false,
+                partial: true,
+                result: Ok(Downloaded::Done),
+            }));
+            engine.after_jobs_changed();
+            assert!(engine.queued.contains(&doc) && engine.background_waiting);
+            match case {
+                Case::NoToken => answer_keyring(&rt, &mut engine, Ok(false)),
+                Case::FailedRead => answer_keyring(&rt, &mut engine, locked()),
+                Case::RefusedPairingAfterNoToken => {
+                    engine.spawn(Job::Pair, std::future::pending());
+                    answer_keyring(&rt, &mut engine, Ok(false));
+                    assert!(
+                        engine.queued.contains(&doc),
+                        "{case:?}: the pairing decides first"
+                    );
+                    end_pairing(
+                        &rt,
+                        &mut engine,
+                        Err(PairFailure::Refused(PairError::CodeRejected)),
+                    );
+                }
+            }
+            assert!(
+                !engine.is_running(|job| job.doc().is_some()),
+                "{case:?}: no background download runs (it would read the keyring again for nothing)"
+            );
+            assert!(
+                engine.background.is_empty()
+                    && engine.queued.is_empty()
+                    && !engine.background_waiting,
+                "{case:?}: the queue went with the other waiters"
+            );
+            drop(events);
         }
     }
 }
