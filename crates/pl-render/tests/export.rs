@@ -1172,7 +1172,7 @@ fn annotations_of_a_grafted_page_are_kept_without_pulling_in_other_pages() {
 }
 
 /// The `/F1` font of `resources` (a `/Resources` dictionary) resolved: it must be the source's
-/// Helvetica, never `null`.
+/// Helvetica, never `null` and never another object.
 fn assert_f1_is_helvetica(resources: &mupdf::pdf::PdfObject, what: &str) {
     let f1 = resources
         .get_dict("Font")
@@ -1180,16 +1180,16 @@ fn assert_f1_is_helvetica(resources: &mupdf::pdf::PdfObject, what: &str) {
         .unwrap_or_else(|| panic!("{what}: no /Font"))
         .get_dict("F1")
         .unwrap()
-        .unwrap_or_else(|| panic!("{what}: no /F1"));
+        .unwrap_or_else(|| panic!("{what}: no /F1 (null)"));
     assert!(
         f1.is_dict().unwrap(),
         "{what}: /F1 is not a font dictionary"
     );
-    assert_eq!(
-        f1.get_dict("BaseFont").unwrap().unwrap().as_name().unwrap(),
-        b"Helvetica",
-        "{what}"
-    );
+    let base = f1
+        .get_dict("BaseFont")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: /F1 names another object (no /BaseFont)"));
+    assert_eq!(base.as_name().unwrap(), b"Helvetica", "{what}");
 }
 
 #[test]
@@ -1198,7 +1198,9 @@ fn pages_grafted_from_one_shared_resources_object_keep_their_fonts() {
     // an overlay gets its own copy of it, and MuPDF rewrites references in place when it
     // renumbers objects on save: a direct /Font dictionary shared by those copies was renumbered
     // once per page and ended as `null`, so viewers other than MuPDF lost the pages' text (found
-    // by Task C11a's render demo).
+    // by Task C11a's render demo). The damage needs the font's object number to move on save:
+    // here the grafted original resources object, numbered below the font, is dropped once every
+    // page has its own copy.
     let dir = tempfile::tempdir().unwrap();
     let pages = [0_u16, 90, 180, 270]
         .into_iter()
@@ -1227,18 +1229,40 @@ fn pages_grafted_from_one_shared_resources_object_keep_their_fonts() {
 fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
     // Two pages whose one /Resources object is also the /Resources of a form both pages draw
     // (common in real files): after the export the pages' copies and the form's original are all
-    // live, and none may lose /F1.
+    // live, and none may lose /F1. The resources also hold two identical ExtGState objects, which
+    // the graft numbers before the font (ExtGState sorts before Font) and the save merges: the
+    // font's object number moves down on save, which is what turns a direct /Font dictionary
+    // shared by several live objects into a wrong or `null` reference (renumbered once per
+    // holder). Without an object dropped below the font the renumbering is the identity and the
+    // shared dictionary survives by luck.
     let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(2, 612.0, 792.0, 5)).unwrap();
-    let mut resources = src
+    let f1 = src
         .find_page(0)
         .unwrap()
         .get_dict("Resources")
         .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
         .unwrap();
-    assert!(
-        resources.is_indirect().unwrap(),
-        "the fixture shares one resources object"
-    );
+    let mut gs = || {
+        let obj = src
+            .new_object_from_str("<< /Type /ExtGState /ca 1 >>")
+            .unwrap();
+        src.add_object(&obj).unwrap().as_indirect().unwrap()
+    };
+    let (ga, gb) = (gs(), gs());
+    let shared = src
+        .new_object_from_str(&format!(
+            "<< /ExtGState << /GA {ga} 0 R /GB {gb} 0 R >> /Font << /F1 {f1} 0 R >> >>"
+        ))
+        .unwrap();
+    let mut resources = src.add_object(&shared).unwrap();
     let mut form_dict = src
         .new_object_from_str("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] >>")
         .unwrap();
@@ -1255,6 +1279,7 @@ fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
     resources.dict_put("XObject", xobjects).unwrap();
     for n in 0..2 {
         let mut page_ref = src.find_page(n).unwrap();
+        page_ref.dict_put("Resources", resources.clone()).unwrap();
         let mut contents = src.new_array().unwrap();
         contents
             .array_push(page_ref.get_dict("Contents").unwrap().unwrap())
