@@ -18,7 +18,6 @@ pub(crate) struct PollTimer {
     last_focus: Option<Instant>,
 }
 
-#[allow(dead_code)] // B6 (engine) owns one and wires every trigger through it
 impl PollTimer {
     /// A timer for `schedule`, counting the first interval from `now`.
     pub(crate) fn new(schedule: PollSchedule, now: Instant) -> PollTimer {

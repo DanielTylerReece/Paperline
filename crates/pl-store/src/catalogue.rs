@@ -407,6 +407,33 @@ fn remove_tree_if_present(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Deletes an account's catalogue (with its journal files and the copies moved aside), blob cache and thumbnails,
+/// under `claim`: the lock file goes last, while it is still held, so no `open` can start meanwhile.
+fn delete_account(paths: &AccountPaths, claim: Option<OpenGuard>) -> Result<(), StoreError> {
+    for suffix in [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        ".corrupt",
+        ".corrupt-wal",
+        ".corrupt-shm",
+    ] {
+        remove_file_if_present(&suffixed(&paths.catalogue, suffix))?;
+    }
+    remove_tree_if_present(&paths.blobs)?;
+    remove_tree_if_present(&paths.thumbs)?;
+    if let Some(cache_account) = paths.blobs.parent() {
+        remove_dir_if_empty(cache_account)?;
+    }
+    if let Some(claim) = &claim {
+        remove_file_if_present(&claim.path)?;
+    }
+    remove_dir_if_empty(&paths.data_dir)?;
+    drop(claim);
+    Ok(())
+}
+
 fn remove_dir_if_empty(path: &Path) -> Result<(), StoreError> {
     match fs::remove_dir(path) {
         Ok(()) => Ok(()),
@@ -521,29 +548,7 @@ impl StoreHandle {
         })?;
         let claim = inner.open.take();
         drop(inner);
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            "-journal",
-            ".corrupt",
-            ".corrupt-wal",
-            ".corrupt-shm",
-        ] {
-            remove_file_if_present(&suffixed(&paths.catalogue, suffix))?;
-        }
-        remove_tree_if_present(&paths.blobs)?;
-        remove_tree_if_present(&paths.thumbs)?;
-        if let Some(cache_account) = paths.blobs.parent() {
-            remove_dir_if_empty(cache_account)?;
-        }
-        // The lock file goes last, while it is still held.
-        if let Some(claim) = &claim {
-            remove_file_if_present(&claim.path)?;
-        }
-        remove_dir_if_empty(&paths.data_dir)?;
-        drop(claim);
-        Ok(())
+        delete_account(paths, claim)
     }
 
     /// True when `open` found the catalogue corrupt and recreated it (spec §13.1).
@@ -584,6 +589,29 @@ impl StoreHandle {
             .lock()
             .map_err(|_| StoreError::Corrupt("reader connection poisoned"))?;
         f(&conn)
+    }
+}
+
+/// The claim [`StoreHandle::open`] takes on a catalogue, taken without opening it (B6 fix round 2): unpair with
+/// "delete" (ACC-05) removes an account whatever its catalogue holds, a newer Paperline's catalogue (which `open`
+/// refuses, ACC-09) among them. Released when dropped.
+pub struct CatalogueClaim {
+    guard: OpenGuard,
+}
+
+impl CatalogueClaim {
+    /// Claims the catalogue of `paths` as `open` does (creating its directory, 0700): `Io(ResourceBusy)` while a
+    /// handle holds it, in this process or another. Reads nothing in it: no schema check, no migration, no repair.
+    pub fn take(paths: &AccountPaths) -> Result<CatalogueClaim, StoreError> {
+        private_dir(&paths.data_dir)?;
+        let guard = OpenGuard::claim(&paths.catalogue)?;
+        Ok(CatalogueClaim { guard })
+    }
+
+    /// Deletes the account's catalogue, blob cache and thumbnails as [`StoreHandle::wipe`] does, whatever the
+    /// catalogue holds (any schema, a corrupt file); the claim is released last, after the files are gone.
+    pub fn wipe(self, paths: &AccountPaths) -> Result<(), StoreError> {
+        delete_account(paths, Some(self.guard))
     }
 }
 

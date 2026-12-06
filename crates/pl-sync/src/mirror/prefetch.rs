@@ -12,7 +12,6 @@ use pl_store::catalogue::{CatalogueSnapshot, DocRow, DocState};
 use crate::server::ServerKind;
 
 /// 30 days.
-#[allow(dead_code)] // B6 (engine) reads the window with the plan
 pub(crate) const WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// How far ahead of this clock a `lastModified` may be and still count as recent (a tablet clock running fast).
 const AHEAD_MS: i64 = 24 * 60 * 60 * 1000;
@@ -24,7 +23,6 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 /// in `MetadataOnly`, modified in the last 30 days. `lastModified` comes from the server, so the age saturates
 /// instead of overflowing; a document dated up to a day ahead of this clock (a tablet clock running fast) counts as
 /// recent, and one dated later is an ordinary bogus date that never jumps the queue.
-#[allow(dead_code)] // B6 (engine) runs the plan after each poll
 pub(crate) fn plan(snapshot: &CatalogueSnapshot, now_ms: i64, lan_rmfakecloud: bool) -> Vec<DocId> {
     if !lan_rmfakecloud {
         return Vec::new();
@@ -49,7 +47,6 @@ pub(crate) fn plan(snapshot: &CatalogueSnapshot, now_ms: i64, lan_rmfakecloud: b
 
 /// RFC 1918, loopback, link-local, IPv6 unique-local; IPv4-mapped addresses by their IPv4 part.
 /// Shared address space (100.64/10, CGNAT and tailnets) is not "the LAN".
-#[allow(dead_code)] // B6 (engine), through `lan_rmfakecloud`
 pub(crate) fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
@@ -65,7 +62,6 @@ pub(crate) fn is_private(ip: IpAddr) -> bool {
 
 /// An rmfakecloud whose host is, or resolves only to, private addresses (a name that does not resolve within two
 /// seconds is not on the LAN). The official cloud never is.
-#[allow(dead_code)] // B6 (engine) decides once per server whether to prefetch
 pub(crate) async fn lan_rmfakecloud(server: &ServerKind) -> bool {
     let ServerKind::RmFakeCloud { base } = server else {
         return false;
