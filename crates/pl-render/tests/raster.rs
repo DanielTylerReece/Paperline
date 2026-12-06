@@ -566,7 +566,7 @@ fn rss_and_peak() -> (u64, u64) {
 fn a_hostile_eraser_page_at_600_dpi_stays_within_the_mask_budget() {
     // Review I1: two dots in opposite corners, then 64 × (eraser, dot). Every outer mask holds
     // the corner dots, so each would cover the whole page: 64 nested masks of 18.5 M pixels were
-    // about 4.7 GB. Nested no deeper than the 128 MiB budget allows, the render's growth stays
+    // about 4.7 GB. Nested no deeper than the 144 MiB budget allows, the render's growth stays
     // within the masks' budget plus the RGB raster and the RGBA copy (7 B per pixel) and slack.
     let mut lines = vec![
         line(17, 2.0, &[(-690.0, 10.0)]),
@@ -587,7 +587,7 @@ fn a_hostile_eraser_page_at_600_dpi_stays_within_the_mask_budget() {
     let (_, peak) = rss_and_peak();
     let pixels = u64::from(img.width) * u64::from(img.height);
     assert!(pixels > 18_000_000, "{pixels}");
-    let bound = (128 << 20) + 7 * pixels + (64 << 20);
+    let bound = (144 << 20) + 7 * pixels + (64 << 20);
     let grew = peak.saturating_sub(before);
     eprintln!("render grew {} MiB, bound {} MiB", grew >> 20, bound >> 20);
     assert!(
@@ -671,11 +671,12 @@ fn alternating_page(pairs: usize) -> ExportPage {
 
 #[test]
 fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
-    // 600 pairs at 600 dpi (mask depth 1): an exact plan needs 180,300 fills, over the ~121,000
-    // budget, so masks are merged and the result says so; 20 pairs (210 fills) stay exact.
+    // 800 pairs at 600 dpi (mask depth 2 under the 144 MiB budget): an exact plan needs 160,400
+    // fills, over the ~121,000 budget, so masks are merged and the result says so; 20 pairs stay
+    // exact.
     let pens = PenRegistry::builtin();
     let over = render_page_cpu(
-        &alternating_page(600),
+        &alternating_page(800),
         &pens,
         &FontSet::default(),
         None,
@@ -692,14 +693,14 @@ fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
     )
     .unwrap();
     assert!(!normal.approximated, "{normal:?}");
-    // Export: the PNG at 600 dpi is approximated; the SVG nests 64 deep (about 2,800 fills) and is
+    // Export: the PNG at 600 dpi is approximated; the SVG nests 64 deep (about 5,400 fills) and is
     // exact.
     let dir = tempfile::tempdir().unwrap();
     let png = export(
         &job(
             dir.path(),
             ExportFormat::Png { dpi: 600 },
-            vec![alternating_page(600), alternating_page(20)],
+            vec![alternating_page(800), alternating_page(20)],
         ),
         &pens,
         &|_, _| {},
@@ -710,7 +711,7 @@ fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
         png.iter().map(|f| f.approximated).collect::<Vec<_>>(),
         vec![true, false]
     );
-    let mut svg = job(dir.path(), ExportFormat::Svg, vec![alternating_page(600)]);
+    let mut svg = job(dir.path(), ExportFormat::Svg, vec![alternating_page(800)]);
     svg.dest = dir.path().join("notes.svg");
     let out = export(&svg, &pens, &|_, _| {}, &AtomicBool::new(false)).unwrap();
     assert!(!out[0].approximated);
@@ -739,13 +740,41 @@ fn a_page_over_its_ink_budget_says_it_is_approximated() {
 
 #[test]
 fn a_png_over_the_raster_cap_is_refused_not_scaled() {
-    // 810 dpi makes a note page 5032 × 6710 = 33.8 M pixels, over the 32 Mi px cap that keeps one
-    // full-page eraser mask within the 128 MiB budget (review, fix round 2).
+    // The cap is 36 Mi px (144 MiB of mask at 4 B per pixel): letter (5100 × 6600 = 33.7 M) and
+    // A4 (4961 × 7016 = 34.8 M) pages export at 600 dpi; a note page at 857 dpi (5324 × 7099 =
+    // 37.8 M, 0.1 % over) is refused with an error that says so (fix rounds 2 and 2b).
     let dir = tempfile::tempdir().unwrap();
+    let sized = |w_pt: f32, h_pt: f32| {
+        let mut p = note_page(None, Background::None);
+        p.desc.geometry = PageGeometry::pdf_backed(
+            0,
+            &PdfPageBox {
+                crop_w_pt: w_pt,
+                crop_h_pt: h_pt,
+                rotate: 0,
+            },
+        );
+        p
+    };
+    let ok = export(
+        &job(
+            dir.path(),
+            ExportFormat::Png { dpi: 600 },
+            vec![sized(612.0, 792.0), sized(595.28, 841.89)],
+        ),
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 2, "letter and A4 at 600 dpi");
+    for f in &ok {
+        std::fs::remove_file(&f.path).unwrap();
+    }
     let err = export(
         &job(
             dir.path(),
-            ExportFormat::Png { dpi: 810 },
+            ExportFormat::Png { dpi: 857 },
             vec![note_page(None, Background::None)],
         ),
         &PenRegistry::builtin(),
@@ -754,27 +783,18 @@ fn a_png_over_the_raster_cap_is_refused_not_scaled() {
     )
     .unwrap_err();
     match err {
-        pl_render::error::RenderError::MuPdf(m) => assert!(m.contains("pixel"), "{m}"),
+        pl_render::error::RenderError::MuPdf(m) => {
+            assert!(
+                m.contains("5324 × 7099") && m.contains("36 Mi pixels"),
+                "{m}"
+            )
+        }
         other => panic!("expected a raster-size error, got {other:?}"),
     }
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         0,
         "no file left"
-    );
-    // 800 dpi (32.9 M pixels) is within the cap.
-    assert!(
-        export(
-            &job(
-                dir.path(),
-                ExportFormat::Png { dpi: 800 },
-                vec![note_page(None, Background::None)],
-            ),
-            &PenRegistry::builtin(),
-            &|_, _| {},
-            &AtomicBool::new(false),
-        )
-        .is_ok()
     );
 }
 

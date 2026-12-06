@@ -145,7 +145,7 @@ pub struct ExportedFile {
 /// # Errors
 ///
 /// [`RenderError::Password`] for an encrypted source; `Format` for a `.rm` that does not parse;
-/// `Io` for an unreadable source; `MuPdf` for a width of 0, a raster over 32 Mi pixels, a PDF
+/// `Io` for an unreadable source; `MuPdf` for a width of 0, a raster over 36 Mi pixels, a PDF
 /// page without `source_pdf`, or a MuPDF failure (whose text may contain the source's path: log
 /// errors by kind only).
 pub fn render_page_cpu(
@@ -181,7 +181,7 @@ pub fn render_page_cpu(
 /// it), SVG keeps points with text as paths. Pages are written as `<name>.part` and renamed only
 /// once all are written, so a failed or cancelled export leaves no new file and the files of a
 /// previous export unchanged. `progress(done, total)` follows each page; `cancel` is checked
-/// before each page. Eraser masks nest as deep as a PNG's raster allows (128 MiB of masks). A source PDF is opened once with `job.password` (VIEW-11: an encrypted
+/// before each page. Eraser masks nest as deep as a PNG's raster allows (144 MiB of masks). A source PDF is opened once with `job.password` (VIEW-11: an encrypted
 /// source exports once the session has its password). PDF export arrives with Task C10b.
 ///
 /// Runs on the caller's thread with MuPDF's shared context: never call it on the GUI thread.
@@ -189,7 +189,7 @@ pub fn render_page_cpu(
 /// # Errors
 ///
 /// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
-/// [`render_page_cpu`] (also a dpi of 0, a PNG over 32 Mi pixels and a destination without a
+/// [`render_page_cpu`] (also a dpi of 0, a PNG over 36 Mi pixels and a destination without a
 /// file name). The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,

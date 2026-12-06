@@ -33,22 +33,24 @@ use crate::vector::{VectorPage, build, device, docs};
 
 /// Most memory the eraser masks of one render may hold: MuPDF's draw device keeps at least 4 B per
 /// pixel of the raster for each open mask (a 1 B mask plus a copy of the destination, review I1).
+/// 144 MiB (controller, fix round 2b): large enough that letter and A4 pages export at 600 dpi
+/// under [`MAX_RASTER_PIXELS`], which follows from it.
 ///
 /// Not counted: the knockout group of a translucent or grained stroke and its grain mask (about
 /// 11 B per pixel of that one stroke's area, never nested, freed when the stroke ends). They are
-/// bounded by [`MAX_RASTER_PIXELS`] (at most about 350 MiB, transient, for a stroke covering the
-/// largest raster); counting them would mean capping rasters near 9 Mi pixels, below 600 dpi on
+/// bounded by [`MAX_RASTER_PIXELS`] (at most about 400 MiB, transient, for a stroke covering the
+/// largest raster); counting them would mean capping rasters near 10 Mi pixels, below 600 dpi on
 /// a note page.
-pub(crate) const MASK_BUDGET: u64 = 128 << 20;
+pub(crate) const MASK_BUDGET: u64 = 144 << 20;
 
 /// Bytes MuPDF's draw device holds per raster pixel for each open mask.
 const MASK_BYTES_PER_PX: u64 = 4;
 
-/// Most pixels one raster may have, for `render_page_cpu` and PNG export alike: 32 Mi, so that
-/// one eraser mask over the whole raster stays within [`MASK_BUDGET`] even at mask depth 1
-/// (review, fix round 2); its RGB raster and an RGBA copy stay under 224 MiB. A larger request
-/// is refused with an error that says so, never scaled down. A note page reaches it near 807 dpi;
-/// letter and A4 pages just above 599 and 589 dpi.
+/// Most pixels one raster may have, for `render_page_cpu` and PNG export alike: `MASK_BUDGET / 4`,
+/// 36 Mi, so that one eraser mask over the whole raster stays within [`MASK_BUDGET`] even at mask
+/// depth 1 (review, fix rounds 2 and 2b); its RGB raster and an RGBA copy stay under 252 MiB. A
+/// larger request is refused with an error that says so, never scaled down. Letter and A4 pages
+/// reach it near 635 and 624 dpi, a note page near 856 dpi.
 pub(crate) const MAX_RASTER_PIXELS: u64 = MASK_BUDGET / MASK_BYTES_PER_PX;
 
 /// The error for a `w × h` raster over [`MAX_RASTER_PIXELS`].
@@ -71,7 +73,7 @@ pub(crate) fn check_raster(w: u32, h: u32) -> Result<(), RenderError> {
 /// How deep eraser masks may nest on a raster of `raster_px` pixels: as many as
 /// [`MASK_BUDGET`] holds at 4 B per pixel each, at least 1 (erasers still work, the one mask
 /// alone may pass the budget on the largest rasters) and at most `MAX_MASKS` (review I1). A
-/// 240 px thumbnail nests 64 deep, a note page at 226 dpi 12, at 600 dpi 1.
+/// 240 px thumbnail nests 64 deep, a note page at 226 dpi 14, at 600 dpi 2.
 pub(crate) fn mask_depth(raster_px: u64) -> usize {
     let per_mask = raster_px.saturating_mul(MASK_BYTES_PER_PX).max(1);
     usize::try_from(MASK_BUDGET / per_mask)
@@ -350,6 +352,13 @@ mod tests {
     }
 
     #[test]
+    fn the_raster_cap_is_exactly_36_mi_pixels() {
+        assert!(check_raster(6144, 6144).is_ok(), "6144² is the cap itself");
+        assert!(check_raster(6144, 6145).is_err(), "one row more is over it");
+        assert!(check_raster(0, 10).is_err());
+    }
+
+    #[test]
     fn mask_depth_follows_the_raster_size_within_the_budget() {
         let note = |dpi: f64| {
             let (w, h) = (
@@ -359,15 +368,17 @@ mod tests {
             (w * h) as u64
         };
         assert_eq!(mask_depth(240 * 320), MAX_MASKS, "thumbnails nest fully");
+        assert_eq!(MASK_BUDGET, 144 << 20, "the controller's budget");
+        assert_eq!(MAX_RASTER_PIXELS, 36 << 20);
         assert_eq!(
             mask_depth(note(226.0)),
-            12,
-            "2.6 M pixels: 12 masks of 10.5 MB"
+            14,
+            "2.6 M pixels: 14 masks of 10.5 MB"
         );
         assert_eq!(
             mask_depth(note(600.0)),
-            1,
-            "18.5 M pixels: one mask of 74 MB"
+            2,
+            "18.5 M pixels: two masks of 74 MB"
         );
         assert_eq!(
             mask_depth(MAX_RASTER_PIXELS),
@@ -414,7 +425,11 @@ mod tests {
                     crate::vector::layers::Op::Draw(_) => {}
                 }
             }
-            assert_eq!(deepest, 1, "{px} pixels");
+            assert_eq!(
+                deepest, depth,
+                "{px} pixels: as deep as the budget allows, no deeper"
+            );
+            assert_eq!(depth, if px == px600 { 2 } else { 1 });
             assert!(
                 deepest as u64 * 4 * px <= MASK_BUDGET,
                 "within the budget at {px} pixels"
