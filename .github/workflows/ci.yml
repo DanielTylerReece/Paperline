@@ -125,9 +125,10 @@ jobs:
           cargo tree --locked --workspace -e normal,features > /tmp/workspace-tree.txt
           test -s /tmp/workspace-tree.txt
           if grep -qi tracy /tmp/workspace-tree.txt; then echo "a default workspace build pulls in Tracy:"; grep -i tracy /tmp/workspace-tree.txt; exit 1; fi
-      - name: The opt-in profiling build links Tracy and listens on loopback only (C13a)
+      - name: The opt-in profiling build links Tracy, listens on loopback only and names zones by span (C13a, C13b)
         # profiling-vm: GitHub runners may hide invariant TSC, which aborts the plain `profiling` client (spike #4).
-        run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client
+        # The filterset keeps every no_tracy_client test and, from the lib, only the profiling:: unit tests.
+        run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client --lib -E 'kind(test) | test(/^profiling::/)'
       - run: cargo bench --locked -p pl-render --bench divan -- --test
       - run: scripts/tests/check-identity.test.sh
       - run: scripts/tests/check-spdx.test.sh

@@ -32,6 +32,7 @@ use crate::ink::{
     AnchoredGroup, HighlightRect, ImagePlacement, InkMesh, MeshBuilder, PAGE_INK_BUDGET, PageInk,
 };
 use crate::pens::PenRegistry;
+use crate::profiling::{SPAN_TESSELLATE_CHUNK, SPAN_TESSELLATE_PAGE};
 
 /// Lines per rayon job (spec §5.5: the epoch is checked between chunks).
 const LINES_PER_CHUNK: usize = 256;
@@ -65,6 +66,10 @@ pub(crate) fn run(
     epoch: u64,
     current: &AtomicU64,
 ) -> Option<PageInk> {
+    // Tracy zones (C13b): counts only, never text. On a rayon worker, a thread waiting in
+    // `par_chunks` may steal other work (another page's chunks) that then runs inside this zone:
+    // still nested, but the zone's time can include it; per-chunk zones are the exact measure.
+    let _zone = tracing::trace_span!(SPAN_TESSELLATE_PAGE, layers = scene.layers().len()).entered();
     let (ink, parallel) = pass(scene, pens, tol, epoch, current, true)?;
     if !(ink.over_budget && parallel) {
         return Some(ink);
@@ -340,6 +345,7 @@ fn tessellate_chunk(
     epoch: u64,
     budget: &Arc<InkBudget>,
 ) -> Chunk {
+    let _zone = tracing::trace_span!(SPAN_TESSELLATE_CHUNK, lines = lines.len()).entered();
     let mut builder = MeshBuilder::with_budget(layer, tol, epoch, Arc::clone(budget));
     let mut skipped = 0;
     for line in lines {
