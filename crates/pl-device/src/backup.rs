@@ -39,6 +39,10 @@ const LINKS_CAP: usize = 8 * 1024 * 1024;
 const MANIFEST_CAP: u64 = 256 * 1024 * 1024;
 /// Copy progress is reported at least this often (bytes), and after every file.
 const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
+/// `lstat` requests the size pass keeps in flight on the one SFTP session (russh-sftp matches
+/// replies to requests by id; D2's session sets no request limit of its own). It hides the
+/// round trip to the tablet over Wi-Fi without flooding it.
+const LSTAT_IN_FLIGHT: usize = 32;
 /// Names inside a backup folder.
 const INCOMPLETE: &str = "INCOMPLETE";
 const RECEIPT: &str = "receipt.toml";
@@ -57,10 +61,12 @@ pub struct BackupPlan {
     pub set: BackupSet,
 }
 
-/// The three phases of a backup, in order.
+/// The three phases of a backup, in order. Hashing reaches half the estimate when the tablet has
+/// hashed every file, and the estimate once it has reported each listed file's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupPhase {
-    /// The tablet hashes every file of the set.
+    /// The tablet hashes every file of the set, then reports each listed file's size (the
+    /// second space check).
     Hashing,
     /// The files are copied to the destination.
     Copying,
@@ -226,7 +232,13 @@ impl Job<'_> {
     async fn run(&self, info: &TabletInfo, taken: &str) -> Result<BackupReceipt, DeviceError> {
         let mut mismatches = Vec::new();
         let (mut entries, links) = self.hash_on_tablet(&mut mismatches).await?;
+        // The second space check, before anything is copied: the sizes of the listed files.
+        let listed = self.listed_bytes(&entries).await?;
+        let dir = self.dir.to_path_buf();
+        let have = blocking(move || free_bytes(&dir)).await?;
+        manifest::check_space(listed, have)?;
         let files_dir = self.dir.join(FILES);
+        make_private_dir(&files_dir, false).await?;
         let mut buf = vec![0u8; BUF];
         self.copy_files(&files_dir, &mut entries, &mut buf, &mut mismatches)
             .await?;
@@ -272,8 +284,9 @@ impl Job<'_> {
         })
     }
 
-    /// Phase Hashing: the tablet hashes every file of the set; the list streams to disk and is
-    /// parsed from a memory map, so a large library costs no heap.
+    /// Phase Hashing, first half: the tablet hashes every file of the set; the list streams to
+    /// disk and is parsed from a memory map, so a large library costs no heap. Progress reaches
+    /// half the estimate; `listed_bytes` takes it the rest of the way.
     async fn hash_on_tablet(
         &self,
         mismatches: &mut Vec<String>,
@@ -321,13 +334,11 @@ impl Job<'_> {
         .await?;
         mismatches.extend(refused);
         let links = manifest::parse_link_list(&links_raw, BUNDLED_ROOTS, mismatches);
-        self.report(BackupPhase::Hashing, self.estimate, self.estimate);
+        self.report(BackupPhase::Hashing, self.estimate / 2, self.estimate);
         Ok((entries, links))
     }
 
-    /// Phase Copying: first the second space check (the sizes of the listed files against the
-    /// free space, before anything is copied), then every listed file over SFTP read, straight
-    /// to `files/<path>` (0600).
+    /// Phase Copying: every listed file over SFTP read, straight to `files/<path>` (0600).
     async fn copy_files(
         &self,
         files_dir: &Path,
@@ -339,11 +350,6 @@ impl Job<'_> {
         let mut done = 0u64;
         let mut reported = 0u64;
         self.report(BackupPhase::Copying, 0, self.estimate);
-        let listed = self.listed_bytes(sftp, entries).await?;
-        let dir = self.dir.to_path_buf();
-        let have = blocking(move || free_bytes(&dir)).await?;
-        manifest::check_space(listed, have)?;
-        make_private_dir(files_dir, false).await?;
         for entry in entries.iter_mut() {
             let remote = format!("/{}", entry.path);
             let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await? else {
@@ -411,22 +417,48 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// The bytes the listed regular files hold on the tablet now (`lstat` sizes; a file that is
-    /// gone or not regular counts nothing). Unlike `du`, which counts allocated blocks, this is
-    /// what SFTP writes locally: a sparse file is copied in full.
-    async fn listed_bytes(
-        &self,
-        sftp: &crate::ssh::wire::SftpRead,
-        entries: &[FileEntry],
-    ) -> Result<u64, DeviceError> {
+    /// Phase Hashing, second half: the bytes the listed regular files hold on the tablet now
+    /// (`lstat` sizes; a file that is gone or not regular counts nothing). Unlike `du`, which
+    /// counts allocated blocks, this is what SFTP writes locally: a sparse file is copied in
+    /// full. Up to `LSTAT_IN_FLIGHT` requests are in flight, so a large library does not wait
+    /// one round trip per file, and progress climbs from half the estimate to the estimate as
+    /// the sizes come back (at least every 1 % of the files).
+    async fn listed_bytes(&self, entries: &[FileEntry]) -> Result<u64, DeviceError> {
+        use futures_util::StreamExt as _;
+        let sftp = guard(self.cancel, self.session.sftp()).await?;
+        let half = self.estimate / 2;
+        let rest = self.estimate - half;
+        let count = entries.len() as u64;
+        let step = (count / 100).max(1);
+        // By index, so the closure takes no borrowed argument (a closure over `&FileEntry` makes
+        // the backup future fail the `Send` check: rustc's higher-ranked lifetime limitation).
+        let sizes = in_flight(0..entries.len(), LSTAT_IN_FLIGHT, |index| {
+            let remote = entries.get(index).map(|entry| format!("/{}", entry.path));
+            async move {
+                match remote {
+                    Some(remote) => sftp.lstat(&remote).await,
+                    None => Ok(None),
+                }
+            }
+        });
+        let mut sizes = std::pin::pin!(sizes);
         let mut total = 0u64;
-        for entry in entries {
-            let remote = format!("/{}", entry.path);
-            if let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await?
+        let mut done = 0u64;
+        while let Some(stat) = guard(self.cancel, async { Ok(sizes.next().await) }).await? {
+            if let Some(stat) = stat?
                 && stat.regular
             {
                 total = total.saturating_add(stat.size);
             }
+            done += 1;
+            if done.is_multiple_of(step) || done == count {
+                let part = u128::from(rest) * u128::from(done) / u128::from(count);
+                let part = u64::try_from(part).unwrap_or(rest);
+                self.report(BackupPhase::Hashing, half + part, self.estimate);
+            }
+        }
+        if count == 0 {
+            self.report(BackupPhase::Hashing, self.estimate, self.estimate);
         }
         Ok(total)
     }
@@ -615,6 +647,22 @@ async fn create_local(files_dir: &Path, rel: &str) -> std::io::Result<tokio::fs:
     create_private(&path).await
 }
 
+/// `work` applied to every item with at most `limit` futures running at once; the results come
+/// in item order.
+fn in_flight<I, F, Fut>(
+    items: I,
+    limit: usize,
+    work: F,
+) -> impl futures_util::Stream<Item = Fut::Output>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future,
+{
+    use futures_util::StreamExt as _;
+    futures_util::stream::iter(items).map(work).buffered(limit)
+}
+
 /// Runs blocking file-system work (a `statvfs` probe, the manifest parse) on the blocking pool,
 /// like every other local file operation of a backup, so the async executor never waits on the
 /// disk.
@@ -627,14 +675,55 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// The error that stops a backup when `files/<rel>` cannot be created for a reason other than a
-/// name clash: its text names the relative path and the system's reason (a FAT folder refuses
-/// `:`, every filesystem an over-long name), for the backup dialog. `DeviceError`'s own text
-/// stays the error kind alone, so logs never show the path.
+/// name clash (a FAT folder refuses `:`, every filesystem an over-long name). Its text, for the
+/// backup dialog, names the relative path and the system's reason; its `Debug` (`NotCreated`)
+/// keeps the reason and hides the path, and `DeviceError`'s own text is the error kind alone,
+/// so no log shows the path.
 fn not_created(rel: &str, error: &std::io::Error) -> DeviceError {
+    let reason = match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    };
     DeviceError::Io(std::io::Error::new(
         error.kind(),
-        format!("the backup folder cannot hold \"{rel}\": {error}"),
+        NotCreated {
+            rel: rel.to_owned(),
+            reason,
+        },
     ))
+}
+
+/// Why a file of the backup could not be created: the tablet-relative path and the system's
+/// reason. `Display` is the dialog text with both; `Debug`, which `?err` logging prints, keeps
+/// only the reason (spec §13.3: file names are never logged).
+struct NotCreated {
+    rel: String,
+    reason: std::io::Error,
+}
+
+impl std::fmt::Display for NotCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the backup folder cannot hold \"{}\": {}",
+            self.rel, self.reason
+        )
+    }
+}
+
+impl std::fmt::Debug for NotCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotCreated")
+            .field("rel", &"<tablet path>")
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+impl std::error::Error for NotCreated {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
+    }
 }
 
 /// A local name clash caused by the tablet's listing (a file where a folder is needed, or the
@@ -852,6 +941,35 @@ mod tests {
         );
     }
 
+    /// The size pass's helper: never more than the limit at once, the limit reached when there
+    /// is enough work (the requests really overlap), and the results in item order.
+    #[tokio::test]
+    async fn at_most_the_limit_runs_at_once_and_results_keep_their_order() {
+        use futures_util::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let items: Vec<u32> = (0..200).collect();
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let results: Vec<u32> = in_flight(items.iter().copied(), LSTAT_IN_FLIGHT, |item| {
+            let (running, peak) = (&running, &peak);
+            async move {
+                let now = running.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, SeqCst);
+                item * 2
+            }
+        })
+        .collect()
+        .await;
+        assert_eq!(
+            results,
+            items.iter().map(|item| item * 2).collect::<Vec<_>>()
+        );
+        assert_eq!(peak.load(SeqCst), LSTAT_IN_FLIGHT);
+    }
+
     #[tokio::test]
     async fn backup_folders_take_the_next_free_number_up_to_99() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -904,6 +1022,14 @@ mod tests {
             !not_created(&long, &error).to_string().contains("etc/"),
             "Display names no path"
         );
+        // Debug (what `?err` logs) keeps the reason but never the tablet name (spec §13.3).
+        let debug = format!("{:?}", not_created(&long, &error));
+        assert!(
+            !debug.contains("etc/") && !debug.contains("nnnn"),
+            "{debug}"
+        );
+        assert!(debug.contains("InvalidFilename"), "{debug}");
+        assert!(debug.contains(&format!("{:?}", error.kind())), "{debug}");
     }
 
     fn ignore(_: BackupProgress) {}

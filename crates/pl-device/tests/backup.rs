@@ -648,6 +648,7 @@ async fn interrupted(
     dir
 }
 
+/// The first report of the backup, sent before the tablet starts hashing.
 fn hashing(p: &BackupProgress) -> bool {
     p.phase == BackupPhase::Hashing
 }
@@ -662,14 +663,14 @@ fn verified_all(p: &BackupProgress) -> bool {
 }
 
 #[tokio::test]
-async fn a_cancel_while_the_tablet_hashes_leaves_the_backup_incomplete() {
+async fn a_cancel_before_the_tablet_hashes_leaves_the_backup_incomplete() {
     let rig = rig().await;
     let dir = interrupted(&rig, Cut::Cancel, &hashing).await;
     assert!(!dir.join("files").exists(), "nothing was copied");
 }
 
 #[tokio::test]
-async fn a_lost_connection_while_the_tablet_hashes_leaves_the_backup_incomplete() {
+async fn a_connection_lost_before_the_tablet_hashes_leaves_the_backup_incomplete() {
     let rig = rig().await;
     let dir = interrupted(&rig, Cut::Connection, &hashing).await;
     assert!(!dir.join("files").exists(), "nothing was copied");
@@ -814,6 +815,15 @@ async fn a_name_the_destination_refuses_stops_the_backup_and_says_which() {
         !err.to_string().contains("home/root"),
         "the error's own text names no path"
     );
+    let debug = format!("{err:?}");
+    assert!(
+        !debug.contains("home/root") && !debug.contains("aaaa"),
+        "Debug names no path: {debug}"
+    );
+    assert!(
+        debug.contains("InvalidFilename"),
+        "Debug keeps the reason: {debug}"
+    );
     let dir = only_backup(&deep_dest);
     assert!(dir.join("INCOMPLETE").exists());
     assert!(!dir.join("receipt.toml").exists());
@@ -849,8 +859,8 @@ async fn files_larger_than_the_free_space_stop_the_backup_before_any_copy() {
                 stop.cancel();
             }
         }
-        let hashed =
-            p.phase == BackupPhase::Hashing && p.done_bytes == p.total_bytes && p.total_bytes > 0;
+        // The first Hashing report past 0: the manifest is in, the size pass has not started.
+        let hashed = p.phase == BackupPhase::Hashing && p.done_bytes > 0;
         if hashed && !made.swap(true, Ordering::SeqCst) {
             let file = std::fs::File::create(&huge).unwrap();
             file.set_len(8 << 40).unwrap();
@@ -913,4 +923,100 @@ async fn backslash_names_are_backed_up_from_busybox_output() {
 #[tokio::test]
 async fn backslash_names_are_backed_up_from_gnu_output() {
     backslash_names_are_backed_up(true).await;
+}
+
+/// The tablet stops in the middle of the manifest (`stall_manifest`): part of the output has
+/// arrived, then nothing. `cut` then interrupts the running command. The backup ends
+/// `Interrupted` and keeps what the tablet sent, marked incomplete.
+async fn cut_mid_manifest(cut: Cut) {
+    const PART: usize = 100;
+    let rig = rig().await;
+    rig.fixture.stall_manifest(PART);
+    let cancel = CancellationToken::new();
+    let dest = rig.dest.path();
+    let partial = || {
+        std::fs::read_dir(dest)
+            .ok()
+            .and_then(|mut dirs| dirs.next())
+            .and_then(Result::ok)
+            .and_then(|dir| std::fs::metadata(dir.path().join("manifest-tablet.txt")).ok())
+            .map_or(0, |meta| meta.len())
+    };
+    let watch = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while partial() < PART as u64 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the partial manifest never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        match cut {
+            Cut::Cancel => cancel.cancel(),
+            Cut::Connection => rig.fixture.drop_connections(),
+        }
+    };
+    let plan = rig.plan();
+    let (result, ()) = tokio::join!(backup(&rig.session, &plan, &ignore, cancel.clone()), watch);
+    let err = result.err().unwrap();
+    assert!(matches!(err, DeviceError::Interrupted), "got {err}");
+    let dir = only_backup(dest);
+    assert!(dir.join("INCOMPLETE").exists());
+    assert!(!dir.join("receipt.toml").exists());
+    assert!(!dir.join("files").exists(), "nothing was copied");
+    assert_eq!(
+        std::fs::metadata(dir.join("manifest-tablet.txt"))
+            .unwrap()
+            .len(),
+        PART as u64,
+        "the manifest is kept as far as it came"
+    );
+    assert!(!list_backups(dest)[0].verified);
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+#[tokio::test]
+async fn a_cancel_in_the_middle_of_the_manifest_leaves_the_backup_incomplete() {
+    cut_mid_manifest(Cut::Cancel).await;
+}
+
+#[tokio::test]
+async fn a_connection_lost_in_the_middle_of_the_manifest_leaves_the_backup_incomplete() {
+    cut_mid_manifest(Cut::Connection).await;
+}
+
+/// After the tablet hashed, Paperline asks it for the size of every listed file (the second
+/// space check). Progress keeps moving through that pass: Hashing reaches half the estimate when
+/// the manifest is in, then climbs to the estimate as the sizes come back.
+#[tokio::test]
+async fn progress_moves_while_the_file_sizes_are_read() {
+    let rig = rig().await;
+    for n in 0..300 {
+        std::fs::write(rig.tree.path().join(format!("home/root/n{n:03}.txt")), b"x").unwrap();
+    }
+    let events = Mutex::new(Vec::new());
+    let record = |p: BackupProgress| events.lock().unwrap().push(p);
+    let receipt = backup(&rig.session, &rig.plan(), &record, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    let hashing: Vec<(u64, u64)> = events
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.phase == BackupPhase::Hashing)
+        .map(|p| (p.done_bytes, p.total_bytes))
+        .collect();
+    let total = hashing[0].1;
+    assert!(hashing.windows(2).all(|w| w[0].0 <= w[1].0), "{hashing:?}");
+    assert_eq!(hashing.last(), Some(&(total, total)));
+    let during = hashing
+        .iter()
+        .filter(|(done, _)| *done > total / 2 && *done < total)
+        .count();
+    assert!(
+        during >= 10,
+        "progress stood still during the size pass: {hashing:?}"
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
 }

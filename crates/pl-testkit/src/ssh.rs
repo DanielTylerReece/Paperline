@@ -54,6 +54,8 @@ struct State {
     tamper_size: Mutex<(Vec<u8>, u32)>,
     /// Set by `escape_names_like_gnu`: the manifest escapes names as GNU coreutils does.
     gnu_escapes: AtomicBool,
+    /// Set by `stall_manifest`: the manifest command sends this many bytes, then nothing.
+    stall_manifest: Mutex<Option<usize>>,
 }
 
 impl State {
@@ -72,6 +74,7 @@ impl State {
             tamper_links: Mutex::new((Vec::new(), 0)),
             tamper_size: Mutex::new((Vec::new(), 0)),
             gnu_escapes: AtomicBool::new(false),
+            stall_manifest: Mutex::new(None),
         }
     }
 }
@@ -219,6 +222,13 @@ impl SshFixture {
     pub fn escape_names_like_gnu(&self) {
         self.state.gnu_escapes.store(true, SeqCst);
     }
+
+    /// From now on, the backup manifest command sends only the first `after` bytes of its
+    /// output and then nothing: no exit status and no end of output, as a tablet that stopped
+    /// mid-stream would. For tests that cut a running command (cancel, lost connection).
+    pub fn stall_manifest(&self, after: usize) {
+        *self.state.stall_manifest.lock().unwrap() = Some(after);
+    }
 }
 
 impl Drop for SshFixture {
@@ -301,6 +311,15 @@ impl server::Handler for Conn {
         }
         let (output, code) = run_command(&self.state, &command);
         session.channel_success(id)?;
+        let stall = *self.state.stall_manifest.lock().unwrap();
+        if let Some(after) = stall
+            && shaped(&command, MANIFEST_TAIL).is_some()
+        {
+            // Part of the output, then silence: the channel stays open with no exit status.
+            let part = output.get(..after.min(output.len())).unwrap_or_default();
+            session.data(id, part.to_vec())?;
+            return Ok(());
+        }
         session.data(id, output)?;
         session.exit_status_request(id, code)?;
         session.eof(id)?;
@@ -1251,6 +1270,43 @@ mod tests {
             3,
             "two window changes and an X11 channel open"
         );
+    }
+
+    /// A stalled manifest command sends its first bytes and then neither more output nor an
+    /// exit status; other commands are not affected.
+    #[tokio::test]
+    async fn a_stalled_manifest_stops_mid_stream() {
+        let (_dir, fixture, handle) = client().await;
+        fixture.stall_manifest(10);
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel
+            .exec(true, format!("{LOOP_HEAD}etc{MANIFEST_TAIL}"))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while got.len() < 10 {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => got.extend_from_slice(&data),
+                Some(_) => {}
+                None => panic!("the channel closed"),
+            }
+        }
+        assert_eq!(got.len(), 10);
+        let rest = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Data { .. } | russh::ChannelMsg::ExitStatus { .. }) => {
+                        return true;
+                    }
+                    Some(_) => {}
+                    None => return true,
+                }
+            }
+        })
+        .await;
+        assert!(rest.is_err(), "nothing more arrives");
+        probe(&handle).await;
+        assert_eq!(fixture.write_attempts(), 0);
     }
 
     /// The client closing an exec channel is recorded with the command it ran.
