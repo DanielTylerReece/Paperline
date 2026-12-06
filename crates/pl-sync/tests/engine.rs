@@ -1935,9 +1935,10 @@ fn a_halting_notice_hidden_by_keyring_unreadable_shows_again_once_the_keyring_an
 
 #[test]
 fn a_download_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_ends_the_notice() {
-    // B6f fix round 1 (controller): a download needs the device token, so it asks for the engine's keyring read instead
-    // of reading the keyring itself. That read's answer is handled as Sync now's is, so the status never says the keyring
-    // could not be read while a download goes on with a token.
+    // B6f fix rounds 1 and 2: a download needs the device token. Within 30 s of a failed read it fails at once (no unlock
+    // prompt per download in a row); otherwise it waits for the engine's keyring read instead of reading the keyring
+    // itself, and that read's answer is handled as any other, so the status never says the keyring could not be read
+    // while a download goes on with a token.
     let rig = Rig::paired(MANUAL);
     let doc = pdf_doc(&library()).id;
     let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);
@@ -1951,8 +1952,10 @@ fn a_download_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_e
         })
     };
 
-    handle.fetch_payload(doc, Vec::new());
-    assert_eq!(outcome(&events), SyncEvent::PayloadFailed(doc));
+    for _ in 0..3 {
+        handle.fetch_payload(doc, Vec::new());
+        assert_eq!(outcome(&events), SyncEvent::PayloadFailed(doc));
+    }
     let status = handle.status();
     assert_eq!(
         status.notice,
@@ -1960,19 +1963,38 @@ fn a_download_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_e
         "a failed read keeps the notice"
     );
     assert!(!status.paired);
-    assert_eq!(keyring.reads(), 2, "the download asked for one read");
+    assert_eq!(
+        keyring.reads(),
+        1,
+        "downloads in a row within 30 s of the failed read read nothing"
+    );
     assert_eq!(rig.requests(), requests, "nothing was asked of the server");
 
+    // Sync now reads; a download asked for while that read waits on the unlock prompt waits for its answer.
+    keyring.hold_reads();
     keyring.refuse_reads(false);
+    handle.sync_now();
+    wait_until(Duration::from_secs(5), "Sync now's read", || {
+        keyring.reads() == 2
+    });
     handle.fetch_payload(doc, Vec::new());
+    quiet(&events, Duration::from_millis(300), |e| {
+        matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+    });
+    assert_eq!(
+        handle.status().notice,
+        Some(SyncNotice::KeyringUnreadable),
+        "not answered yet"
+    );
+    keyring.release_reads();
     assert_eq!(outcome(&events), SyncEvent::PayloadReady(doc));
     let status = handle.status();
     assert_eq!(status.notice, None, "the read answered");
     assert!(status.paired);
     assert_eq!(
         keyring.reads(),
-        3,
-        "one read answered the download, which used the device token it found"
+        2,
+        "the download used the device token that read found"
     );
     assert_eq!(state_of(&handle, doc), DocState::Ready);
 }
@@ -1990,17 +2012,28 @@ fn a_verify_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_end
         })
     };
 
-    handle.verify_library();
-    assert_eq!(outcome(&events), SyncEvent::VerifyFailed);
+    for _ in 0..3 {
+        handle.verify_library();
+        assert_eq!(outcome(&events), SyncEvent::VerifyFailed);
+    }
     assert_eq!(
         handle.status().notice,
         Some(SyncNotice::KeyringUnreadable),
         "a failed read keeps the notice"
     );
-    assert_eq!(keyring.reads(), 2, "the verify asked for one read");
+    assert_eq!(keyring.reads(), 1, "verifies in a row read nothing");
 
+    keyring.hold_reads();
     keyring.refuse_reads(false);
+    handle.sync_now();
+    wait_until(Duration::from_secs(5), "Sync now's read", || {
+        keyring.reads() == 2
+    });
     handle.verify_library();
+    quiet(&events, Duration::from_millis(300), |e| {
+        matches!(e, SyncEvent::Verified(_) | SyncEvent::VerifyFailed)
+    });
+    keyring.release_reads();
     let event = outcome(&events);
     assert!(matches!(event, SyncEvent::Verified(_)), "{event:?}");
     let SyncEvent::Verified(report) = event else {
@@ -2010,7 +2043,7 @@ fn a_verify_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_end
     let status = handle.status();
     assert_eq!(status.notice, None, "the read answered");
     assert!(status.paired);
-    assert_eq!(keyring.reads(), 3);
+    assert_eq!(keyring.reads(), 2);
 }
 
 /// The document ids of a fixture library.

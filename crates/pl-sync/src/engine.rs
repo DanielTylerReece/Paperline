@@ -221,8 +221,9 @@ pub enum SyncNotice {
     /// false and nothing is polled, but the cached library stays open: the GUI keeps showing it, with this notice,
     /// instead of first run. Sync now reads the keyring again, and so does a request that needs the device token
     /// (downloading a payload, a retry, a verify), which waits for that read's answer instead of reading the keyring
-    /// itself. The notice goes once a read answers, a pairing stores a device token or an unpair completes. It
-    /// outranks every other notice.
+    /// itself; within 30 s of a failed read such a request fails at once instead (no unlock prompt for each one). The
+    /// notice goes once a read answers, a pairing stores a device token or an unpair completes. It outranks every other
+    /// notice.
     KeyringUnreadable,
 }
 

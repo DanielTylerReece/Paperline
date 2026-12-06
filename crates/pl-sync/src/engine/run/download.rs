@@ -125,9 +125,9 @@ impl Engine {
     }
 
     /// A priority download of `doc` ended: the request that came meanwhile runs now (unless a pairing runs, which
-    /// holds it until it ends).
+    /// holds it until it ends, or the keyring has not answered, B6f fix round 2: `resume` starts it once it has).
     pub(super) fn fetch_follow_up(&mut self, doc: DocId) {
-        if self.is_running(|job| job == Job::Pair) {
+        if self.is_running(|job| job == Job::Pair) || self.keyring_unknown() {
             return;
         }
         match self.fetch_again.remove(&doc) {
@@ -188,8 +188,13 @@ impl Engine {
         self.is_running(|job| job.doc() == Some(doc))
     }
 
-    /// Starts the next background download unless one runs (prefetch is one document at a time).
+    /// Starts the next background download unless one runs (prefetch is one document at a time), or, while the keyring
+    /// has not answered, notes that the queue waits (B6f fix round 2: `resume` starts it once it has).
     pub(super) fn pump_background(&mut self) {
+        if self.keyring_unknown() {
+            self.background_waiting |= !self.background.is_empty();
+            return;
+        }
         if self.is_running(|job| {
             matches!(
                 job,

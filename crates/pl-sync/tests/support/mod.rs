@@ -458,6 +458,9 @@ pub struct TestKeyring {
     gate: tokio::sync::Semaphore,
     held: bool,
     reads: AtomicUsize,
+    /// `true` while reads wait (from [`TestKeyring::hold_reads`] until [`TestKeyring::release_reads`]); unlike
+    /// [`TestKeyring::locked`], it can be held again.
+    read_hold: tokio::sync::watch::Sender<bool>,
     refuse_reads: std::sync::atomic::AtomicBool,
     refuse_deletes: std::sync::atomic::AtomicBool,
     /// Open while deletes wait (a wallet waiting on its unlock prompt); closed lets them through.
@@ -474,6 +477,7 @@ impl TestKeyring {
             gate: tokio::sync::Semaphore::new(0),
             held: false,
             reads: AtomicUsize::new(0),
+            read_hold: tokio::sync::watch::channel(false).0,
             refuse_reads: std::sync::atomic::AtomicBool::new(false),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
             delete_gate: tokio::sync::Semaphore::new(0),
@@ -504,6 +508,17 @@ impl TestKeyring {
     /// still held while the keyring is [`TestKeyring::locked`].
     pub fn refuse_reads(&self, refuse: bool) {
         self.refuse_reads.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Reads wait from now on (an unlock prompt not answered yet) until [`TestKeyring::release_reads`]; still counted
+    /// when they start.
+    pub fn hold_reads(&self) {
+        self.read_hold.send_replace(true);
+    }
+
+    /// Lets every waiting and later read through (until the next [`TestKeyring::hold_reads`]).
+    pub fn release_reads(&self) {
+        self.read_hold.send_replace(false);
     }
 
     /// Deletes fail with `Locked` from now on (or work again).
@@ -541,6 +556,7 @@ impl pl_secrets::store::SecretStore for TestKeyring {
                 // No permit is ever added: this returns once the gate is closed.
                 let _ = self.gate.acquire().await;
             }
+            let _ = self.read_hold.subscribe().wait_for(|held| !*held).await;
             if self.refuse_reads.load(Ordering::SeqCst) {
                 return Err(pl_secrets::store::SecretError::Locked);
             }
