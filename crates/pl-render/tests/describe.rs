@@ -210,11 +210,12 @@ fn methods_template_names_are_left_for_the_caller_to_resolve() {
 }
 
 #[test]
-fn describing_2400_pages_is_linear_and_quick() {
-    // The time grows with the page count, not faster: 2,400 pages against 240, each the fastest of
-    // five runs, with the fixture, `FileRef`s and Info built outside the timed region. Linear is a
-    // ratio near 10 (9.4 to 9.8 measured in a debug build); quadratic would be near 100. The bound
-    // leaves room for a loaded build host or CI runner.
+fn describing_10000_pages_is_linear_and_quick() {
+    // The time grows with the page count, not faster: 10,000 pages against 1,000, each the fastest
+    // of five runs, with the fixture, `FileRef`s and Info built outside the timed region. Linear is a
+    // ratio near 10; quadratic would be near 100. The small case is about 10 ms even in a debug build,
+    // so runner noise cannot dominate it (240 pages took about 1 ms and a CI runner once measured a
+    // ratio of 24.5); the bound of 30 leaves room for a loaded runner and still fails quadratic growth.
     let fastest = |n: u32| {
         let doc = fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), n, &[0, n / 2 - 1, n - 1]);
         let files = refs(&doc.files);
@@ -231,10 +232,10 @@ fn describing_2400_pages_is_linear_and_quick() {
         }
         best
     };
-    let (small, large) = (fastest(240), fastest(2400));
+    let (small, large) = (fastest(1_000), fastest(10_000));
     assert!(
-        large < small * 20,
-        "2,400 pages took {large:?}, 240 pages {small:?}"
+        large < small * 30,
+        "10,000 pages took {large:?}, 1,000 pages {small:?}"
     );
 }
 
