@@ -6,7 +6,7 @@
 # and level_for in its clone and make its bench-gate probes there. The logs below are synthetic, in the format of
 # gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real benchmarks are in
 # scripts/guardrail-selftest.sh. Run: scripts/tests/bench-gate.test.sh
-# bench-noise.toml (per-case DHAT allowances) is tested like bench-removed.toml, through check_limits, and end to end
+# bench-noise.toml (per-case allowances) is tested like bench-removed.toml, through check_limits, and end to end
 # with the stand-in cargo.
 set -euo pipefail
 gate_script="$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
@@ -351,9 +351,11 @@ noise_with() { # <key> <value as written>: the entry lines of $noise_entry with 
   done <<<"$noise_entry"
   printf '%s' "$out"
 }
-printf '[[noise]]\n%s\n[[noise]]\n%s\n' "$noise_entry" "$(noise_with metric '"totalbytes"')" >noise-both.toml
-expect 0 "read_noise: one case may have an entry for each metric" "" noise_entries noise-both.toml
-expect 0 "two lines" "" test "$(wc -l <noise.tsv)" -eq 2
+printf '[[noise]]\n%s\n[[noise]]\n%s\n[[noise]]\n%s\n' "$noise_entry" "$(noise_with metric '"totalbytes"')" \
+  "$(noise_with metric '"instructions"')" >noise-both.toml
+expect 0 "read_noise: one case may have an entry for each metric, instructions included" "" noise_entries noise-both.toml
+printf 'p\ti\t%s\t6\tr\n' totalblocks totalbytes instructions >noise-both.want
+expect 0 "three lines, one per metric" "" cmp noise.tsv noise-both.want
 
 bad_noise() { # <description> <text of the error> <entry lines>
   printf '# SPDX-License-Identifier: AGPL-3.0-or-later\n[[noise]]\n%s\n' "$3" >bad-noise.toml
@@ -371,9 +373,10 @@ bad_noise "read_noise: an empty id is refused" "the [[noise]] entry has an empty
 bad_noise "read_noise: a package that is not a package name is refused" \
   "bad-noise.toml:2: the [[noise]] entry's package \"pl/x\" is not a package name (letters, digits, - and _ only)" \
   "$(noise_with package '"pl/x"')"
-for metric in totalunits TotalBlocks ''; do
+for metric in totalunits TotalBlocks '' Instructions ir; do
   bad_noise "read_noise: metric \"$metric\" is refused" \
-    "bad-noise.toml:5: metric must be totalblocks or totalbytes, not \"$metric\"" "$(noise_with metric "\"$metric\"")"
+    "bad-noise.toml:5: metric must be totalblocks, totalbytes or instructions, not \"$metric\"" \
+    "$(noise_with metric "\"$metric\"")"
 done
 for limit in '"6"' 6.5 6% 06 -6 2 0 11 100; do
   bad_noise "read_noise: limit_pct $limit is refused" \
@@ -449,6 +452,9 @@ expect 0 "two entries for one metric: the higher limit (6, then 4)" "" \
 printf 'pl-format\tgungraun::benches::alpha case\ttotalbytes\t5\tr\npl-format\tgungraun::benches::alpha case\ttotalblocks\t6\tr\n' >noise-5-6.tsv
 expect 0 "an entry for each metric: each its own limit" "" \
   flag_is pl-format noise-5-6.tsv "--dhat-limits=totalbytes=5%,totalblocks=6%"
+printf 'pl-format\tgungraun::benches::alpha case\tinstructions\t6\ttest allowance\n' >noise-alpha-ir.tsv
+expect 0 "an instructions entry gives gungraun nothing (it gets no instruction limit)" "" \
+  flag_is pl-format noise-alpha-ir.tsv "--dhat-limits=totalbytes=2%,totalblocks=2%"
 
 # noise_allowances: the line the gate prints for each entry of the package it compares.
 allowances_are() { # <package> <read_noise output> <the lines noise_allowances must print, or "">
@@ -461,14 +467,16 @@ expect 0 "noise_allowances: one line for the package's entry" "" allowances_are 
 expect 0 "nothing for another package" "" allowances_are pl-other noise-alpha.tsv ""
 expect 0 "total bytes named as such, entries in file order" "" allowances_are pl-format noise-5-6.tsv \
   $'bench-gate: pl-format: bench-noise.toml allows gungraun::benches::alpha case a DHAT total bytes rise of up to +5 %: r\nbench-gate: pl-format: bench-noise.toml allows gungraun::benches::alpha case a DHAT total blocks rise of up to +6 %: r'
+expect 0 "instructions named as Callgrind instructions" "" allowances_are pl-format noise-alpha-ir.tsv \
+  "bench-gate: pl-format: bench-noise.toml allows gungraun::benches::alpha case a Callgrind instructions rise of up to +6 %: test allowance"
 
 # check_limits with the allowances: alpha and beta both reported both DHAT metrics at the base, all at 100|100 unless
 # named; noise-alpha.tsv lets alpha's total blocks rise up to +6 %.
 printf 'gungraun::benches::alpha case\tTotal bytes,Total blocks\ngungraun::benches::beta case\tTotal bytes,Total blocks\n' >base-dhat2.tsv
-# noise_log [<alpha Instructions> [<alpha bytes> [<alpha blocks> [<beta blocks>]]]]: noise.log, each value new|old,
-# 100|100 when "" or not given.
+# noise_log [<alpha Instructions> [<alpha bytes> [<alpha blocks> [<beta blocks> [<beta Instructions>]]]]]: noise.log,
+# each value new|old, 100|100 when "" or not given.
 noise_log() {
-  { bench alpha "${1:-100|100}" "${2:-100|100}" "${3:-100|100}"; bench beta '100|100' '100|100' "${4:-100|100}"; summary; } >noise.log
+  { bench alpha "${1:-100|100}" "${2:-100|100}" "${3:-100|100}"; bench beta "${5:-100|100}" '100|100' "${4:-100|100}"; summary; } >noise.log
 }
 noise_limits() { check_limits pl-format base-dhat2.tsv noise.log "$@"; } # [<read_noise output>]
 alpha_notice='bench-gate: pl-format: notice: gungraun::benches::alpha case: DHAT total blocks 100 -> 104 (+4, +4.00 %), over +2 % but within its +6 % allowance (bench-noise.toml), so not a regression'
@@ -519,6 +527,59 @@ noise_log '' '' '107|100'
 expect 3 "a rise over the allowance is an error annotation on GitHub Actions" \
   "::error title=bench-gate::pl-format: REGRESSION gungraun::benches::alpha case: DHAT total blocks 100 -> 107 (+7, +7.00 %25), over its +6 %25 allowance (bench-noise.toml)" \
   noise_limits_on_github noise-alpha.tsv
+
+# An instructions entry (noise-alpha-ir.tsv: alpha's Callgrind instructions up to +6 %) raises only the percentage of
+# the instruction rule: a rise over it still fails only when it is also over +16 instructions, as without an entry.
+ir_notice='bench-gate: pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 1000 -> 1040 (+40, +4.00 %), over +2 % but within its +6 % allowance (bench-noise.toml), so not a regression'
+noise_log '1040|1000'
+expect 0 "an instruction rise over +2 % but within its allowance passes with a notice" "$ir_notice" \
+  noise_limits noise-alpha-ir.tsv
+lacks "and is not called a regression" "REGRESSION"
+noise_log '1060|1000'
+expect 0 "an instruction rise of exactly the allowance passes" \
+  "Callgrind instructions 1000 -> 1060 (+60, +6.00 %), over +2 % but within its +6 % allowance (bench-noise.toml), so not a regression" \
+  noise_limits noise-alpha-ir.tsv
+noise_log '1070|1000'
+expect 3 "an instruction rise over the allowance and over +16 instructions fails" \
+  "bench-gate: pl-format: REGRESSION gungraun::benches::alpha case: Callgrind instructions 1000 -> 1070 (+70, +7.00 %), over both its +6 % allowance (bench-noise.toml) and +16 instructions" \
+  noise_limits noise-alpha-ir.tsv
+noise_log '107|100'
+expect 0 "an instruction rise over the allowance but not over +16 instructions passes with a notice (never stricter)" \
+  "Callgrind instructions 100 -> 107 (+7, +7.00 %), over its +6 % allowance (bench-noise.toml) but not over +16 instructions, so not a regression" \
+  noise_limits noise-alpha-ir.tsv
+lacks "and is not called a regression" "REGRESSION"
+noise_log '1020|1000'
+expect 0 "an instruction rise of +2 % or less prints nothing" "" noise_limits noise-alpha-ir.tsv
+lacks "silently" "alpha"
+noise_log '17|0'
+expect 3 "an instruction rise from 0 over +16 instructions fails" \
+  "Callgrind instructions 0 -> 17 (+17, from 0), over both its +6 % allowance (bench-noise.toml) and +16 instructions" \
+  noise_limits noise-alpha-ir.tsv
+noise_log '' '' '' '' '1030|1000'
+expect 3 "the instructions of another case keep +2 %" \
+  "REGRESSION gungraun::benches::beta case: Callgrind instructions 1000 -> 1030 (+30, +3.00 %), over both +2 % and +16 instructions" \
+  noise_limits noise-alpha-ir.tsv
+noise_log '1000|1000' '103|100' '100|100'
+expect 3 "the listed case's total bytes keep +2 %" \
+  "REGRESSION gungraun::benches::alpha case: DHAT total bytes 100 -> 103 (+3, +3.00 %), over +2 %" noise_limits noise-alpha-ir.tsv
+noise_log '1000|1000' '100|100' '103|100'
+expect 3 "and its total blocks" \
+  "REGRESSION gungraun::benches::alpha case: DHAT total blocks 100 -> 103 (+3, +3.00 %), over +2 %" noise_limits noise-alpha-ir.tsv
+noise_log '1040|1000'
+expect 3 "a DHAT entry for the case does not loosen its instructions" \
+  "REGRESSION gungraun::benches::alpha case: Callgrind instructions 1000 -> 1040 (+40, +4.00 %), over both +2 % and +16 instructions" \
+  noise_limits noise-alpha.tsv
+printf 'pl-other\tgungraun::benches::alpha case\tinstructions\t6\ttest allowance\n' >noise-other-ir.tsv
+expect 3 "an instructions entry for another package allows nothing here" \
+  "REGRESSION gungraun::benches::alpha case: Callgrind instructions 1000 -> 1040 (+40, +4.00 %), over both +2 % and +16 instructions" \
+  noise_limits noise-other-ir.tsv
+expect 0 "an allowed instruction rise is a notice annotation on GitHub Actions" \
+  "::notice title=bench-gate::pl-format: notice: gungraun::benches::alpha case: Callgrind instructions 1000 -> 1040 (+40, +4.00 %25), over +2 %25 but within its +6 %25 allowance (bench-noise.toml), so not a regression" \
+  noise_limits_on_github noise-alpha-ir.tsv
+noise_log '1070|1000'
+expect 3 "an instruction rise over the allowance is an error annotation on GitHub Actions" \
+  "::error title=bench-gate::pl-format: REGRESSION gungraun::benches::alpha case: Callgrind instructions 1000 -> 1070 (+70, +7.00 %25), over both its +6 %25 allowance (bench-noise.toml) and +16 instructions" \
+  noise_limits_on_github noise-alpha-ir.tsv
 
 # judge_run passes its 7th argument, the allowances, to check_limits.
 noise_log '' '' '104|100'
@@ -809,11 +870,11 @@ rm gaterepo/bench-removed.toml
 
 # bench-noise.toml, the whole gate: the stand-in reports DHAT and judges it at the --dhat-limits the gate gives each
 # package, and the gate holds every case to its own limit. The file is untracked in the working tree, as above.
-# noise_toml [<package> [<id> [<limit_pct>]]]: gaterepo/bench-noise.toml, six lines holding one totalblocks entry,
-# limit_pct on line 5; by default pl-a's one case at 6.
+# noise_toml [<package> [<id> [<limit_pct> [<metric>]]]]: gaterepo/bench-noise.toml, six lines holding one entry,
+# limit_pct on line 5; by default pl-a's one case, totalblocks, 6.
 noise_toml() {
-  printf '[[noise]]\npackage = "%s"\nid = "%s"\nmetric = "totalblocks"\nlimit_pct = %s\nreason = "test allowance"\n' \
-    "${1:-pl-a}" "${2:-gungraun::benches::one case}" "${3:-6}" >gaterepo/bench-noise.toml
+  printf '[[noise]]\npackage = "%s"\nid = "%s"\nmetric = "%s"\nlimit_pct = %s\nreason = "test allowance"\n' \
+    "${1:-pl-a}" "${2:-gungraun::benches::one case}" "${4:-totalblocks}" "${3:-6}" >gaterepo/bench-noise.toml
 }
 noise_gate() { : >limits.log; whole_gate FAKE_DHAT_FILE="$dir/dhat.tsv" FAKE_CARGO_LIMITS="$dir/limits.log" "$@"; }
 measure() { printf '%s\tgungraun::benches::%s case\t%s\t%s\n' "$@" >dhat.tsv; } # <package> <case> <bytes> <blocks>
@@ -879,6 +940,27 @@ noise_toml pl-a 'gungraun::benches::one case' 11
 expect 1 "a malformed entry is refused (E10)" \
   "bench-noise.toml:5: limit_pct must be a whole number over 2 and at most 10, without quotes" noise_gate
 expect 1 "before anything is built" "" test -s calls.log
+# An instructions entry: printed, judged by the gate alone, and no change to gungraun's --dhat-limits. Every case
+# measures 200 instructions against 100 (FAKE_IR), over any allowance and over +16 instructions.
+noise_toml pl-a 'gungraun::benches::one case' 6 instructions
+: >dhat.tsv
+expect 3 "an instructions entry: printed (E11)" \
+  "bench-gate: pl-a: bench-noise.toml allows gungraun::benches::one case a Callgrind instructions rise of up to +6 %: test allowance" \
+  noise_gate FAKE_IR=200
+cp out noise-gate.out
+expect 0 "the listed case is judged against its allowance" "" grep -qxF \
+  "bench-gate: pl-a: REGRESSION gungraun::benches::one case: Callgrind instructions 100 -> 200 (+100, +100.00 %), over both its +6 % allowance (bench-noise.toml) and +16 instructions" \
+  noise-gate.out
+expect 0 "another case of the package against +2 %" "" grep -qxF \
+  "bench-gate: pl-a: REGRESSION gungraun::benches::two case: Callgrind instructions 100 -> 200 (+100, +100.00 %), over both +2 % and +16 instructions" \
+  noise-gate.out
+expect 0 "gungraun gets 2 % for both DHAT metrics in every package" "" cmp limits.log limits-2.want
+measure pl-a one 100 104
+expect 3 "an instructions entry leaves the case's total blocks at +2 % (E12)" \
+  "bench-gate: pl-a: REGRESSION gungraun::benches::one case: DHAT total blocks 100 -> 104 (+4, +4.00 %), over +2 %" noise_gate
+cp out noise-gate.out
+expect 0 "and gungraun, at 2 % for pl-a's total blocks, regressed it too" "" \
+  test "$(pl_a_result noise-gate.out)" == "Gungraun result: Regressed. 1 without regressions; 1 regressed; 0 filtered; 2 benchmarks finished in 0.1s"
 rm gaterepo/bench-noise.toml
 # A package renamed in place is restricted by its working-tree name, and compared against its base results.
 sed -i 's/^name = "pl-b"$/name = "pl-b2"/' gaterepo/crates/pl-b/Cargo.toml

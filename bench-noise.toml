@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Per-case DHAT allowances for scripts/bench-gate.sh (spec §16.3 `bench-gate`). The gate fails a rise in DHAT total
-# bytes or total blocks over +2 %, because one binary allocates the same on every run. A case whose allocations also
-# depend on how threads interleave under valgrind can still move when the binary changes anywhere, even in code the
-# case never runs. For such a case only, and with an A/B of two builds that differ only in such code, an entry lets ONE
-# metric of that case rise up to limit_pct. Every other metric of the case, and every other case, keeps +2 %:
+# Per-case allowances for scripts/bench-gate.sh (spec §16.3 `bench-gate`). The gate fails a rise in DHAT total bytes or
+# total blocks over +2 %, because one binary allocates the same on every run, and a rise in Callgrind instructions over
+# both +2 % and +16 instructions. A case whose allocations or instructions also depend on how threads interleave under
+# valgrind can still move when the binary changes anywhere, even in code the case never runs. For such a case only, and
+# with an A/B of two builds that differ only in such code, an entry lets ONE metric of that case rise up to limit_pct
+# (an instruction rise over it still fails only when it is also over +16 instructions). Every other metric of the
+# case, and every other case, keeps its limits:
 #
 # [[noise]]
 # package = "pl-crate"
 # id = "gungraun::benches::some_case case"   # exactly as the gate prints it
-# metric = "totalblocks"                     # or "totalbytes"
+# metric = "totalblocks"                     # or "totalbytes", or "instructions" (Callgrind)
 # limit_pct = 6                              # a whole number over 2, at most 10
-# reason = "the A/B, and why this case's allocations depend on more than its own code"
+# reason = "the A/B, and why this case's allocations or instructions depend on more than its own code"
 #
 # The gate prints each allowance when it compares the package, and a notice for each rise over +2 % that an allowance
 # lets through. It refuses (exit 1, before anything is benchmarked) a malformed entry, an unknown metric, the same

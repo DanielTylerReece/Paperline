@@ -14,6 +14,10 @@
 #     enforces the DHAT limits too (--dhat-limits; one limit per metric for a whole run, so a package's limit is the
 #     highest limit_pct its entries give that metric, else 2 %), and the gate checks every case against its own limit,
 #     so every regression line reads `old -> new (+change, +percent)`.
+#   A bench-noise.toml entry may also name a case's Callgrind instructions (metric instructions), for a case whose
+#     instruction count moves the same way: its +2 % becomes the entry's limit_pct, a rise over +2 % within it is a
+#     notice, and a rise over it still fails only when it is also over +16 instructions, so an entry never makes the
+#     rule stricter. gungraun gets no instruction limit, so such an entry changes only the gate's own check.
 # A value the gate has to compare but cannot read fails closed (exit 1).
 # Crates are the gungraun packages of each tree (crates/*/benches/gungraun.rs), compared by package
 # name; a package renamed in place (same crate directory) is compared under its new name. A crate whose
@@ -232,9 +236,9 @@ check_removed_packages() {
 # read_noise <bench-noise.toml>: prints its entries as `<package>\t<id>\t<metric>\t<limit_pct>\t<reason>` lines, in
 # file order, the reason trimmed of surrounding blanks. It reads only the subset that file documents: comments, blank
 # lines, `[[noise]]`, `package`, `id`, `metric` and `reason` set to plain "..." strings (no escapes, no tabs) and
-# `limit_pct` set to a bare whole number, each once per entry and all five present; the metric totalblocks or
-# totalbytes, limit_pct over dhat_limit_pct and at most noise_limit_max, the package a package name, the reason not
-# blank, and no package, id and metric listed twice. Anything else is refused with the file and line (returns 1).
+# `limit_pct` set to a bare whole number, each once per entry and all five present; the metric totalblocks, totalbytes
+# or instructions, limit_pct over dhat_limit_pct and at most noise_limit_max, the package a package name, the reason
+# not blank, and no package, id and metric listed twice. Anything else is refused with the file and line (returns 1).
 read_noise() {
   awk -v min="$dhat_limit_pct" -v max="$noise_limit_max" '
     function refuse(line, why) { print "bench-gate: " FILENAME ":" line ": " why > "/dev/stderr"; bad = 1; exit 1 }
@@ -273,8 +277,8 @@ read_noise() {
       sub(/^"/, "", value); sub(/".*/, "", value)
       if (index(value, "\t")) refuse(FNR, "the value of " key " holds a tab")
       if (key in entry) refuse(FNR, "repeated key " key)
-      if (key == "metric" && value != "totalblocks" && value != "totalbytes") {
-        refuse(FNR, "metric must be totalblocks or totalbytes, not \"" value "\"")
+      if (key == "metric" && value != "totalblocks" && value != "totalbytes" && value != "instructions") {
+        refuse(FNR, "metric must be totalblocks, totalbytes or instructions, not \"" value "\"")
       }
       entry[key] = value
       next
@@ -315,7 +319,7 @@ check_noise() {
 # dhat_limits_flag <package> <read_noise output>: the --dhat-limits argument of gungraun's compare run of <package>.
 # gungraun applies one limit per metric to a whole run, so each metric gets the highest limit_pct that the package's
 # entries give it, or dhat_limit_pct when none names it; check_limits still holds every other case to dhat_limit_pct.
-# Entries for other packages are ignored.
+# Entries for other packages, and instructions entries (gungraun gets no instruction limit), are ignored.
 dhat_limits_flag() {
   awk -F'\t' -v package="$1" -v pct="$dhat_limit_pct" '
     BEGIN { limit["totalbytes"] = pct + 0; limit["totalblocks"] = pct + 0 }
@@ -323,14 +327,13 @@ dhat_limits_flag() {
     END { print "--dhat-limits=totalbytes=" limit["totalbytes"] "%,totalblocks=" limit["totalblocks"] "%" }' "$2"
 }
 
-# noise_allowances <package> <read_noise output>: one line per entry of <package>, in file order, saying which DHAT
-# metric of which case may rise how far and why; the gate prints them before it compares the package. Prints nothing
-# for a package without entries.
+# noise_allowances <package> <read_noise output>: one line per entry of <package>, in file order, saying which metric
+# of which case may rise how far and why; the gate prints them before it compares the package. Prints nothing for a
+# package without entries.
 noise_allowances() {
   awk -F'\t' -v package="$1" '
-    $1 == package {
-      print "bench-gate: " package ": bench-noise.toml allows " $2 " a DHAT " ($3 == "totalbytes" ? "total bytes" : "total blocks") " rise of up to +" $4 " %: " $5
-    }' "$2"
+    BEGIN { name["totalbytes"] = "DHAT total bytes"; name["totalblocks"] = "DHAT total blocks"; name["instructions"] = "Callgrind instructions" }
+    $1 == package { print "bench-gate: " package ": bench-noise.toml allows " $2 " a " name[$3] " rise of up to +" $4 " %: " $5 }' "$2"
 }
 
 # check_compared <package> <base sha> <base_benchmarks output> <read_removed output> <log of the working-tree run>:
@@ -438,15 +441,15 @@ check_worker_calls() {
 
 # check_limits <package> <base_benchmarks output> <log of the working-tree run> [<read_noise output>]: applies the
 # limits of the header comment to each benchmark of the run that also ran at the base: Callgrind instructions, and the
-# DHAT metrics the base reported, each case against its own limit. With <read_noise output>, a DHAT metric of a case
-# that an entry for <package> lists may rise up to the entry's limit_pct; a rise over +2 % within it is a notice, a rise
-# over it (or any rise from 0) a regression. Every other metric and case keeps the global limits; entries for other
-# packages are ignored. Prints each regression as `old -> new (+change, +percent)` with the rule it broke, and each
-# rise over +2 % that the +16-instruction floor or an allowance let through as a notice; both are also annotations
-# under GitHub Actions. A rise within the percentage, or a fall, prints nothing (GitHub shows at most 10 annotations
-# of a kind per step, so only meaningful ones are made). Returns 4 when a value it has to compare cannot be read (fail
-# closed) and something also regressed, 1 when only a value cannot be read or the allowances cannot be read, 3 when
-# only something regressed, else 0.
+# DHAT metrics the base reported, each case against its own limit. With <read_noise output>, a metric of a case that
+# an entry for <package> lists may rise up to the entry's limit_pct; a rise over +2 % within it is a notice, a rise over
+# it (or any rise from 0) a regression, for instructions only when it is also over +16 instructions (else a notice).
+# Every other metric and case keeps the global limits; entries for other packages are ignored. Prints each regression
+# as `old -> new (+change, +percent)` with the rule it broke, and each rise over +2 % that the +16-instruction floor or
+# an allowance let through as a notice; both are also annotations under GitHub Actions. A rise within the percentage,
+# or a fall, prints nothing (GitHub shows at most 10 annotations of a kind per step, so only meaningful ones are made).
+# Returns 4 when a value it has to compare cannot be read (fail closed) and something also regressed, 1 when only a
+# value cannot be read or the allowances cannot be read, 3 when only something regressed, else 0.
 check_limits() {
   local -a files=("$2" "$3")
   if (($# >= 4)); then files=("$2" "$4" "$3"); fi # the allowances are read in BEGIN, before the log
@@ -477,20 +480,25 @@ check_limits() {
         annotate("notice", message)
       }
     }
-    # A DHAT metric that a bench-noise.toml entry lists: a rise over dhat_pct but not over limit percent is a notice,
-    # a rise over limit (any rise from 0) regresses; anything else prints nothing.
-    function judge_allowed(metric, old, new, limit,   d, message) {
+    # A metric that a bench-noise.toml entry lists: a rise over pct but not over limit percent is a notice; a rise over
+    # limit (any rise from 0) regresses when it is also over floor instructions (floor < 0: no floor, as for DHAT), and
+    # is a notice when the floor waived it; anything else prints nothing.
+    function judge_allowed(metric, old, new, pct, limit, floor,   d, message) {
       d = new - old
-      if (d <= 0 || d * 100 <= dhat_pct * old) return
+      if (d <= 0 || d * 100 <= pct * old) return
       if (d * 100 <= limit * old) {
-        message = package ": notice: " id ": " metric " " change(old, new) ", over +" dhat_pct " % but within its +" limit " % allowance (bench-noise.toml), so not a regression"
+        message = package ": notice: " id ": " metric " " change(old, new) ", over +" pct " % but within its +" limit " % allowance (bench-noise.toml), so not a regression"
         print "bench-gate: " message
         annotate("notice", message)
-      } else {
-        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over its +" limit " % allowance (bench-noise.toml)"
+      } else if (floor < 0 || d > floor) {
+        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over " (floor < 0 ? "its +" limit " % allowance (bench-noise.toml)" : "both its +" limit " % allowance (bench-noise.toml) and +" floor " instructions")
         regressed = 1
         print "bench-gate: " message
         annotate("error", message)
+      } else {
+        message = package ": notice: " id ": " metric " " change(old, new) ", over its +" limit " % allowance (bench-noise.toml) but not over +" floor " instructions, so not a regression"
+        print "bench-gate: " message
+        annotate("notice", message)
       }
     }
     function unreadable(what, line) {
@@ -505,7 +513,11 @@ check_limits() {
       } else {
         sides(core)
         if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
-          judge("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, ir_abs)
+          if ((id, "instructions") in allowance) {
+            judge_allowed("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, allowance[id, "instructions"], ir_abs)
+          } else {
+            judge("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, ir_abs)
+          }
         } else {
           unreadable("the Callgrind Instructions line", core)
         }
@@ -517,7 +529,7 @@ check_limits() {
         if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
           metric = tolower(m[i]); gsub(/ /, "", metric) # Total blocks -> totalblocks, as bench-noise.toml names it
           if ((id, metric) in allowance) {
-            judge_allowed("DHAT " tolower(m[i]), side_old + 0, side_new + 0, allowance[id, metric])
+            judge_allowed("DHAT " tolower(m[i]), side_old + 0, side_new + 0, dhat_pct, allowance[id, metric], -1)
           } else {
             judge("DHAT " tolower(m[i]), side_old + 0, side_new + 0, dhat_pct, -1)
           }
@@ -537,7 +549,7 @@ check_limits() {
           if (f[1] == package) allowance[f[2], f[3]] = f[4] + 0
         }
         if (got < 0) {
-          print "bench-gate: " package ": cannot read the bench-noise.toml allowances (" noise_file "), so the DHAT limits cannot be applied"
+          print "bench-gate: " package ": cannot read the bench-noise.toml allowances (" noise_file "), so its limits cannot be applied"
           bad = 1
           exit
         }
