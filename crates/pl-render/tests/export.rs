@@ -382,6 +382,67 @@ fn a_kept_password_carries_the_source_permissions() {
     assert!(p & copy == 0, "copying stays forbidden: {p:#x}");
 }
 
+/// The `/Encrypt` dictionary's `/P` and `/O` of the PDF at `path`, or `None` when it is open.
+fn encryption(path: &std::path::Path) -> Option<(u32, Vec<u8>)> {
+    let doc = PdfDocument::open(path.to_str().unwrap()).unwrap();
+    let e = doc.trailer().unwrap().get_dict("Encrypt").unwrap()?;
+    let p = e.get_dict("P").unwrap().unwrap().as_int().unwrap() as u32;
+    let o = e.get_dict("O").unwrap().unwrap().as_bytes().unwrap();
+    Some((p, o))
+}
+
+#[test]
+fn an_owner_only_source_keeps_its_permissions_under_a_fresh_owner_password() {
+    // A source that opens without a password but allows printing only (owner password set, user
+    // password empty). Kept: the export opens without a password, carries the same flags, and its
+    // owner password is fresh (not the source's, different on every export). Not kept: open.
+    let src = PdfDocument::from_copied_bytes(&pdf::text_pdf(1, 612.0, 792.0, 4)).unwrap();
+    let mut options = mupdf::pdf::PdfWriteOptions::default();
+    options
+        .set_encryption(mupdf::pdf::Encryption::Aes256)
+        .set_user_password("")
+        .set_owner_password("synthetic-owner")
+        .set_permissions(mupdf::pdf::Permission::PRINT);
+    let mut bytes = Vec::new();
+    src.write_to_with_options(&mut bytes, options).unwrap();
+    drop(src);
+    let print = mupdf::pdf::Permission::PRINT.bits();
+    let copy = mupdf::pdf::Permission::COPY.bits();
+    let mut owners = Vec::new();
+    // Without a session password, and with the owner password as the session's.
+    for password in [None, Some("synthetic-owner")] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(
+            &dir,
+            Some(bytes.clone()),
+            vec![pdf_page(0, 612.0, 792.0, 0)],
+            password,
+            true,
+        );
+        let (p, o) = encryption(&out).expect("encrypted");
+        let mut doc = Document::open(out.to_str().unwrap()).unwrap();
+        assert!(!doc.needs_password().unwrap(), "opens without a password");
+        assert!(text(&doc, 0).starts_with(&format!("{} 1", pdf::PLACEHOLDER)));
+        assert!(
+            !doc.authenticate("synthetic-owner").unwrap(),
+            "the source's owner password is not reused"
+        );
+        assert!(p & print != 0, "printing stays allowed: {p:#x}");
+        assert!(p & copy == 0, "copying stays forbidden: {p:#x}");
+        owners.push(o);
+    }
+    assert_ne!(owners[0], owners[1], "a fresh owner password per export");
+    let dir = tempfile::tempdir().unwrap();
+    let open = run(
+        &dir,
+        Some(bytes),
+        vec![pdf_page(0, 612.0, 792.0, 0)],
+        None,
+        false,
+    );
+    assert!(encryption(&open).is_none(), "not kept: unprotected");
+}
+
 #[test]
 fn an_encrypted_source_cannot_be_kept_or_exported_without_its_password() {
     let dir = tempfile::tempdir().unwrap();

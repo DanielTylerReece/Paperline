@@ -17,11 +17,14 @@
 //!   original content. Resource names start with a prefix the page does not use yet (`Pl`
 //!   normally), and they are added to a copy of the page's resources, so a grafted page's own
 //!   resources are never changed in place.
-//! - **Saving.** Garbage collection level 3, compressed streams and fonts; with `keep_password`
-//!   and a session password for an encrypted source, AES-256 with the session password as user and
-//!   owner password and the source's permissions. Written to `<dest>.part`, renamed when complete;
-//!   on any error or cancel the `.part` file is removed and an earlier file at `dest` stays as it
-//!   was. An export of no pages writes nothing, as PNG and SVG.
+//! - **Saving.** Garbage collection level 3, compressed streams and fonts. With `keep_password` and
+//!   an encrypted source, AES-256 with the source's permission flags (its `/Encrypt /P`): a source
+//!   that needs a password to open gets the session password as user and owner password (the
+//!   original owner password is unknown); a source that opens without one (owner password only)
+//!   keeps an empty user password and gets a fresh random owner password, made per export and never
+//!   stored, logged or returned (controller decision, 2026-12-05). Written to `<dest>.part`, renamed
+//!   when complete; on any error or cancel the `.part` file is removed and an earlier file at
+//!   `dest` stays as it was. An export of no pages writes nothing, as PNG and SVG.
 //!
 //! Everything here runs on the caller's thread with MuPDF's shared context: never on the GUI
 //! thread.
@@ -42,7 +45,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,6 +53,8 @@ use mupdf::pdf::{
     Encryption, PdfDocument, PdfGraftMap, PdfObject, PdfPage, PdfWriteOptions, Permission,
 };
 use mupdf::{Buffer, Image, Matrix};
+
+use zeroize::Zeroizing;
 
 use crate::error::RenderError;
 use crate::export::pdf_annots::{self, REACH_BUDGET, Reach};
@@ -100,7 +105,8 @@ const BBOX_PAD: f64 = 4.0;
 /// protection); `MuPdf` for a destination without a file name, a password MuPDF cannot store
 /// (over 127 bytes: the message starts with [`UNKEEPABLE_PASSWORD`]), a source page that does not
 /// exist or is not a PDF page, a missing source, or a MuPDF failure (whose text may contain the
-/// source's path: log errors by kind only); `Io` and `Format` as `build`.
+/// source's path: log errors by kind only); `Io` and `Format` as `build` (`Io` also when no
+/// random bytes can be read for a kept owner-only protection).
 pub(crate) fn write(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -174,6 +180,77 @@ impl Source {
     fn encrypted(&self) -> Result<bool, RenderError> {
         Ok(self.doc.trailer()?.get_dict("Encrypt")?.is_some())
     }
+
+    /// The source's permission flags as its `/Encrypt /P` states them: what it allows a user who
+    /// opened it without the owner password (`permissions()` reports everything allowed once the
+    /// session's password happens to be the owner's).
+    fn flags(&self) -> Result<Permission, RenderError> {
+        let p = self
+            .doc
+            .trailer()?
+            .get_dict("Encrypt")?
+            .map(|e| e.get_dict("P"))
+            .transpose()?
+            .flatten();
+        Ok(match p {
+            Some(p) if p.is_int()? => Permission::from_bits_truncate(p.as_int()? as u32),
+            _ => self.doc.permissions(),
+        })
+    }
+}
+
+/// How an export is encrypted (EXP-03). Not `Debug`: it holds passwords.
+struct Protection {
+    user: Zeroizing<String>,
+    owner: Zeroizing<String>,
+    flags: Permission,
+}
+
+/// What `keep_password` keeps of `src` (see the module documentation): nothing without
+/// `keep_password` or for an open source; for a source that opens without a password (owner
+/// password only), its flags under an empty user password and a fresh random owner password; else
+/// its flags under the session password as user and owner password.
+///
+/// # Errors
+///
+/// `MuPdf` for a session password MuPDF cannot store or a MuPDF failure; `Io` when the source
+/// cannot be opened again or no random bytes can be read.
+fn protection(job: &ExportJob, src: &Source) -> Result<Option<Protection>, RenderError> {
+    if !job.keep_password || !src.encrypted()? {
+        return Ok(None);
+    }
+    let flags = src.flags()?;
+    // A fresh handle, so the session's authenticated one is not re-authenticated with "".
+    let path = job
+        .source_pdf
+        .as_deref()
+        .ok_or_else(|| RenderError::MuPdf("source PDF missing".into()))?;
+    if !mupdf::Document::open(path)?.needs_password()? {
+        return Ok(Some(Protection {
+            user: Zeroizing::new(String::new()),
+            owner: fresh_owner_password()?,
+            flags,
+        }));
+    }
+    Ok(kept_password(job)?.map(|password| Protection {
+        user: Zeroizing::new(password.to_owned()),
+        owner: Zeroizing::new(password.to_owned()),
+        flags,
+    }))
+}
+
+/// A random owner password for one export: 32 bytes from the operating system's random source
+/// (`/dev/urandom`) as 64 hex digits. Never stored, logged or returned.
+fn fresh_owner_password() -> Result<Zeroizing<String>, RenderError> {
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes[..])?;
+    let mut password = Zeroizing::new(String::with_capacity(64));
+    for b in bytes.iter() {
+        for nibble in [b >> 4, b & 0xF] {
+            password.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
+        }
+    }
+    Ok(password)
 }
 
 /// Builds the whole document and writes it to `part`; true when any page is approximated.
@@ -184,12 +261,14 @@ fn write_part(
     cancel: &AtomicBool,
     part: &Path,
 ) -> Result<bool, RenderError> {
-    let kept = kept_password(job)?;
     let mut source: Option<Source> = None;
+    let mut protection_kept: Option<Protection> = None;
     // Keeping the protection needs the source's state and permissions even when no page of it is
     // exported; without the password this is a `Password` error.
     if job.keep_password && job.source_pdf.is_some() {
-        source = Some(Source::open(job)?);
+        let src = Source::open(job)?;
+        protection_kept = protection(job, &src)?;
+        source = Some(src);
     }
     let mut out = PdfDocument::new();
     // One graft map for the whole export (declared after `out`, so dropped before it).
@@ -249,29 +328,21 @@ fn write_part(
         .set_garbage_level(3)
         .set_compress(true)
         .set_compress_fonts(true);
-    // The options keep a copy of the password (and MuPDF more while writing), freed but not
+    // The options keep a copy of the passwords (and MuPDF more while writing), freed but not
     // cleared: a documented residual. `PdfWriteOptions` is `Copy`, so blanking it afterwards
     // would reach none of the copies.
-    if let (Some(src), Some(password)) = (&source, kept)
-        && src.encrypted()?
-    {
-        encrypt_with(&mut options, password, &src.doc.permissions());
+    if let Some(p) = &protection_kept {
+        options
+            .set_encryption(Encryption::Aes256)
+            .set_user_password(&p.user)
+            .set_owner_password(&p.owner)
+            .set_permissions(Permission::from_bits_truncate(p.flags.bits()));
     }
     let mut file = std::fs::File::create(part)?;
     out.write_to_with_options(&mut file, options)?;
     file.flush()?;
     file.sync_all()?;
     Ok(approximated)
-}
-
-/// AES-256 with `password` as user and owner password (Paperline never learns the original owner
-/// password) and `permissions`.
-fn encrypt_with(options: &mut PdfWriteOptions, password: &str, permissions: &Permission) {
-    options
-        .set_encryption(Encryption::Aes256)
-        .set_user_password(password)
-        .set_owner_password(password)
-        .set_permissions(Permission::from_bits_truncate(permissions.bits()));
 }
 
 /// One page's overlay: its operators and resources, written in page units.
@@ -1159,6 +1230,18 @@ mod tests {
         let err = kept_password(&job(&longer, true)).unwrap_err();
         assert!(!err.to_string().contains(&longer), "never in the message");
         assert!(kept_password(&job("bad\0pass", true)).is_err());
+    }
+
+    #[test]
+    fn fresh_owner_passwords_are_64_random_hex_digits() {
+        let a = fresh_owner_password().unwrap();
+        let b = fresh_owner_password().unwrap();
+        for p in [&a, &b] {
+            assert_eq!(p.len(), 64);
+            assert!(p.chars().all(|c| c.is_ascii_hexdigit()), "hex");
+            assert!(p.len() <= MAX_PASSWORD_BYTES, "MuPDF stores it whole");
+        }
+        assert_ne!(*a, *b, "fresh every time");
     }
 
     #[test]

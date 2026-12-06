@@ -186,9 +186,11 @@ pub fn render_page_cpu(
 ///   PDF pages grafted as vector with their links, annotations and optional-content layers,
 ///   their original content kept apart from the overlay however unbalanced its `q`/`Q`; note
 ///   pages as new pages; and Paperline's ink, highlights, template and typed text (real,
-///   selectable text in embedded fonts) on top as vector. With `keep_password` and the
-///   session's password for an encrypted source, the output is AES-256 encrypted with that
-///   password and the source's permissions (EXP-03); otherwise it is open. Eraser masks nest at
+///   selectable text in embedded fonts) on top as vector. With `keep_password` and an encrypted
+///   source, the output is AES-256 encrypted with the source's permission flags (EXP-03): under
+///   the session's password as user and owner password, or, for a source that opens without a
+///   password (owner password only), under an empty user password and a fresh random owner
+///   password that is never stored, logged or returned. Otherwise it is open. Eraser masks nest at
 ///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated`
 ///   when any of its pages is (as `RgbaImage::approximated`). A job with no pages writes nothing
 ///   and returns no file, as PNG and SVG do.
