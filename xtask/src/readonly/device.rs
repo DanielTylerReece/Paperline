@@ -15,8 +15,12 @@
 //!   net, a rule that `OpenFlags` only ever appears as `OpenFlags::READ`, and a rule that only
 //!   the SFTP channel becomes a byte stream. So that the allow-list sees every call, call forms
 //!   it cannot attribute are refused (`)(`, `](`, and a function of the SSH crates named without
-//!   being called), and nothing of the SSH crates leaves the file: no `pub` item may name them
-//!   in its signature, there is no `pub use`, and `ssh/wire.rs` declares no module.
+//!   being called), and nothing of the SSH crates leaves the file: every type a `pub` signature
+//!   names must be on `TYPE_ALLOW` (Paperline's and std's, so neither an SSH type nor an alias
+//!   of one nor any other foreign type passes), as must the types of every trait impl other than
+//!   the SSH client handler's; no conversion, borrow, deref, iteration or index trait
+//!   (`FORBIDDEN_IMPLS`) is implemented; an alias of an SSH type counts as one; there is no
+//!   `pub use`; and `ssh/wire.rs` declares no module.
 //! - R5 reads every command line as the shell would: a forbidden program is found as the first
 //!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
 //!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
@@ -95,6 +99,64 @@ const WIRE_CALLS: [&str; 44] = [
 
 /// R2 (allow-list): the only macro `ssh/wire.rs` may invoke outside its tests.
 const WIRE_MACROS: [&str; 1] = ["matches"];
+
+/// R2 (type allow-list): every type a `pub`, `pub(crate)` or `pub(super)` signature of
+/// `ssh/wire.rs` may name (parameters, returns, fields, constants, aliases), and every type in
+/// the associated types and method signatures of its trait impls. Paperline's own wire types
+/// and the std types wire.rs uses today; anything else, an SSH type, an alias of one or any
+/// other foreign type, is a finding.
+const TYPE_ALLOW: [&str; 18] = [
+    // Paperline
+    "Conn",
+    "Exec",
+    "SftpRead",
+    "Stat",
+    "RemoteFile",
+    "DeviceError",
+    // std
+    "str",
+    "String",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "bool",
+    "Option",
+    "Result",
+    "Vec",
+    "Duration",
+];
+
+/// R2: traits whose impl would hand an inner value out (conversion, borrowing, deref,
+/// iteration, indexing). None may be implemented in `ssh/wire.rs`.
+const FORBIDDEN_IMPLS: [&str; 13] = [
+    "Deref",
+    "DerefMut",
+    "AsRef",
+    "AsMut",
+    "Borrow",
+    "BorrowMut",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "IntoIterator",
+    "Index",
+    "IndexMut",
+];
+
+/// Keywords and other words that are never type names in a signature.
+const NOT_TYPES: [&str; 24] = [
+    "self", "Self", "mut", "dyn", "impl", "where", "for", "crate", "super", "as", "fn", "unsafe",
+    "extern", "ref", "const", "async", "move", "static", "struct", "enum", "type", "trait",
+    "union", "pub",
+];
+
+/// Words that introduce an item and are followed by its name.
+const ITEM_KEYWORDS: [&str; 8] = [
+    "fn", "struct", "enum", "type", "const", "static", "trait", "union",
+];
 
 /// R2 (second net): write-capable names of the pinned russh 0.65.4 and russh-sftp 4.0.0, found
 /// as text anywhere in `ssh/wire.rs` (tests and comments included).
@@ -484,11 +546,29 @@ fn wire_findings(rel: &str, text: &str) -> Vec<String> {
     // R2, allow-list
     match text.parse::<TokenStream>() {
         Ok(tokens) => {
+            let mut russh = russh_imports(tokens.clone());
+            resolve_ssh_aliases(&tokens, &mut russh);
             let mut used = WireUse {
-                russh: russh_imports(tokens.clone()),
+                russh,
                 ..WireUse::default()
             };
             wire_use(tokens, false, &mut used);
+            // R2, type allow-list, conversion impls and impl headers.
+            for named in &used.foreign_types {
+                findings.push(format!(
+                    "{rel}: {named}, which is not on the type allow-list (R2)"
+                ));
+            }
+            for implemented in &used.forbidden_impls {
+                findings.push(format!(
+                    "{rel}: implements {implemented}; conversion, borrow, deref, iteration and index impls are not allowed in wire.rs (R2)"
+                ));
+            }
+            for header in &used.ssh_impl_headers {
+                findings.push(format!(
+                    "{rel}: an impl names the SSH crates' {header} in its header (R2)"
+                ));
+            }
             // R2, surface: no russh value or type leaves wire.rs, and wire.rs stays one file.
             for exposed in &used.exposed {
                 findings.push(format!(
@@ -618,6 +698,263 @@ struct WireUse {
     value_calls: usize,
     /// Paths into the SSH crates ending in a lower-case (function) name that is not called.
     fn_pointers: BTreeSet<String>,
+    /// `<item> names <type>`: a type outside `TYPE_ALLOW` in a `pub` signature or a trait impl.
+    foreign_types: BTreeSet<String>,
+    /// `<trait> for <type>`: impls of `FORBIDDEN_IMPLS`.
+    forbidden_impls: BTreeSet<String>,
+    /// SSH names in impl headers (other than the SSH client handler's own impl).
+    ssh_impl_headers: BTreeSet<String>,
+}
+
+/// Adds to `names` every top-level `type` alias of `ssh/wire.rs` whose right-hand side names one
+/// of them (repeated until nothing changes, so an alias of an alias counts too).
+fn resolve_ssh_aliases(stream: &TokenStream, names: &mut BTreeSet<String>) {
+    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+    let mut aliases: Vec<(String, Vec<String>)> = Vec::new();
+    for (i, tree) in trees.iter().enumerate() {
+        let TokenTree::Ident(keyword) = tree else {
+            continue;
+        };
+        if ident_name(keyword) != "type" {
+            continue;
+        }
+        let Some(TokenTree::Ident(name)) = trees.get(i + 1) else {
+            continue;
+        };
+        let mut rhs = Vec::new();
+        let mut seen_equals = false;
+        for tree in trees.iter().skip(i + 2) {
+            match tree {
+                TokenTree::Punct(p) if p.as_char() == ';' => break,
+                TokenTree::Punct(p) if p.as_char() == '=' => seen_equals = true,
+                _ if seen_equals => {
+                    let mut flat = Vec::new();
+                    super::flatten(std::iter::once(tree.clone()).collect(), &mut flat);
+                    rhs.extend(
+                        flat.into_iter()
+                            .map(|t| t.strip_prefix("r#").map(str::to_owned).unwrap_or(t)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        aliases.push((ident_name(name), rhs));
+    }
+    loop {
+        let before = names.len();
+        for (name, rhs) in &aliases {
+            if rhs.iter().any(|t| names.contains(t)) {
+                names.insert(name.clone());
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+}
+
+/// A token of a flattened signature: identifiers and punctuation, with group boundaries.
+#[derive(Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Punct(char),
+    Open,
+    Close,
+}
+
+/// Appends the tokens of `stream` to `out`, groups included between `Open` and `Close`.
+fn push_tokens(stream: TokenStream, out: &mut Vec<Tok>) {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(group) => {
+                out.push(Tok::Open);
+                push_tokens(group.stream(), out);
+                out.push(Tok::Close);
+            }
+            TokenTree::Ident(ident) => out.push(Tok::Ident(ident_name(&ident))),
+            TokenTree::Punct(punct) => out.push(Tok::Punct(punct.as_char())),
+            TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+/// The name and the type names of the item (or field) whose signature starts at
+/// `trees[start]`: up to its body (a brace group), its `;`, a `,` outside angle brackets (the
+/// end of a field), or a `=` outside angle brackets (a constant's value; an alias's right-hand
+/// side is part of its signature). A type name is an identifier that is not a keyword, a
+/// lifetime, a name before `:` (a parameter, field or generic) or a path segment before `::`.
+fn signature_types(trees: &[TokenTree], start: usize) -> (String, Vec<String>) {
+    let mut toks = Vec::new();
+    let mut depth = 0usize;
+    let mut alias = false;
+    let mut i = start;
+    while let Some(tree) = trees.get(i) {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => break,
+            TokenTree::Group(group) => {
+                toks.push(Tok::Open);
+                push_tokens(group.stream(), &mut toks);
+                toks.push(Tok::Close);
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => break,
+            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => break,
+            TokenTree::Punct(p) if p.as_char() == '=' && depth == 0 && !alias => break,
+            TokenTree::Punct(p) => {
+                let arrow = matches!(trees.get(i.wrapping_sub(1)), Some(TokenTree::Punct(q)) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+                match p.as_char() {
+                    '<' => depth += 1,
+                    '>' if !arrow => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                toks.push(Tok::Punct(p.as_char()));
+            }
+            TokenTree::Ident(ident) => {
+                let name = ident_name(ident);
+                if name == "type" {
+                    alias = true;
+                }
+                toks.push(Tok::Ident(name));
+            }
+            TokenTree::Literal(_) => {}
+        }
+        i += 1;
+    }
+    let lifetime = |k: usize| k > 0 && toks.get(k - 1) == Some(&Tok::Punct('\''));
+    let before = |k: usize, c: char| toks.get(k + 1) == Some(&Tok::Punct(c));
+    // The item's name: after an item keyword, or a leading field name before `:`; a tuple
+    // field has none.
+    let keyword = toks.iter().enumerate().position(|(k, t)| {
+        matches!(t, Tok::Ident(w) if ITEM_KEYWORDS.contains(&w.as_str())) && !lifetime(k)
+    });
+    let name_at = match keyword {
+        Some(k) => Some(k + 1),
+        None => toks
+            .iter()
+            .enumerate()
+            .find(|(k, t)| {
+                matches!(t, Tok::Ident(w) if !NOT_TYPES.contains(&w.as_str())) && !lifetime(*k)
+            })
+            .map(|(k, _)| k)
+            .filter(|k| before(*k, ':')),
+    };
+    let name = match name_at.and_then(|k| toks.get(k)) {
+        Some(Tok::Ident(name)) => name.clone(),
+        _ => String::new(),
+    };
+    let types = toks
+        .iter()
+        .enumerate()
+        .filter_map(|(k, t)| match t {
+            Tok::Ident(w)
+                if Some(k) != name_at
+                    && !NOT_TYPES.contains(&w.as_str())
+                    && !lifetime(k)
+                    && !before(k, ':')
+                    && !before(k, '=') =>
+            {
+                Some(w.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    (name, types)
+}
+
+/// Checks the `impl` item at `trees[at]`: no conversion-style trait, no SSH name in its header
+/// (except the SSH client handler's own `impl client::Handler for Client`), and for any other
+/// trait impl, only allowed types in its associated types and method signatures.
+fn check_impl(trees: &[TokenTree], at: usize, used: &mut WireUse) {
+    let mut header = Vec::new();
+    let mut body = None;
+    for tree in trees.iter().skip(at + 1) {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                body = Some(group.stream());
+                break;
+            }
+            other => header.push(other.clone()),
+        }
+    }
+    // Split at a depth-0 `for`: the trait before it, the self type after it.
+    let mut depth = 0usize;
+    let mut trait_part = Vec::new();
+    let mut self_part = Vec::new();
+    let mut in_self = false;
+    for (k, tree) in header.iter().enumerate() {
+        match tree {
+            TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                let arrow = matches!(header.get(k.wrapping_sub(1)), Some(TokenTree::Punct(q)) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+                if !arrow {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            TokenTree::Ident(ident) if depth == 0 => {
+                let name = ident_name(ident);
+                if name == "for" {
+                    in_self = true;
+                } else if in_self {
+                    self_part.push(name);
+                } else {
+                    trait_part.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !in_self {
+        // An inherent impl: its items carry their own `pub` and are checked as such.
+        return;
+    }
+    let trait_name = trait_part.last().cloned().unwrap_or_default();
+    let self_name = self_part.first().cloned().unwrap_or_default();
+    if FORBIDDEN_IMPLS.contains(&trait_name.as_str()) {
+        used.forbidden_impls
+            .insert(format!("{trait_name} for {self_name}"));
+    }
+    if trait_part == ["client", "Handler"] && self_part == ["Client"] {
+        // The SSH client handler wire.rs needs; `Client` is private to wire.rs.
+        return;
+    }
+    let mut header_names = Vec::new();
+    super::flatten(header.into_iter().collect(), &mut header_names);
+    for name in header_names {
+        let name = name.strip_prefix("r#").map(str::to_owned).unwrap_or(name);
+        if used.russh.contains(&name) {
+            used.ssh_impl_headers.insert(name);
+        }
+    }
+    let Some(body) = body else {
+        return;
+    };
+    let items: Vec<TokenTree> = body.into_iter().collect();
+    for (k, tree) in items.iter().enumerate() {
+        let TokenTree::Ident(ident) = tree else {
+            continue;
+        };
+        if !matches!(ident_name(ident).as_str(), "type" | "fn" | "const") {
+            continue;
+        }
+        let (item, types) = signature_types(&items, k);
+        for ty in types.iter().filter(|t| !TYPE_ALLOW.contains(&t.as_str())) {
+            used.foreign_types.insert(format!(
+                "impl {trait_name} for {self_name}: {item} names {ty}"
+            ));
+        }
+    }
+}
+
+/// Whether the `impl` at `trees[at]` starts an item (not `impl Trait` in a type).
+fn starts_item(trees: &[TokenTree], at: usize) -> bool {
+    match at.checked_sub(1).and_then(|k| trees.get(k)) {
+        None => true,
+        Some(TokenTree::Group(group)) => {
+            matches!(group.delimiter(), Delimiter::Brace | Delimiter::Bracket)
+        }
+        Some(TokenTree::Punct(p)) => p.as_char() == ';',
+        Some(TokenTree::Ident(ident)) => ident_name(ident) == "unsafe",
+        Some(TokenTree::Literal(_)) => false,
+    }
 }
 
 /// The names `use` items of `russh` and `russh_sftp` bring into `ssh/wire.rs` (path segments,
@@ -789,8 +1126,8 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                     || !matches!(trees.get(i - 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
                 if name == "pub" {
                     let start = after_visibility(&trees, i);
-                    if matches!(trees.get(start), Some(TokenTree::Ident(u)) if ident_name(u) == "use")
-                    {
+                    let reexport = matches!(trees.get(start), Some(TokenTree::Ident(u)) if ident_name(u) == "use");
+                    if reexport {
                         used.reexports += 1;
                     }
                     let signature = signature_idents(&trees, start);
@@ -798,6 +1135,14 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                     for exposed in signature.iter().filter(|t| used.russh.contains(*t)) {
                         used.exposed.insert(format!("{item} exposes {exposed}"));
                     }
+                    if !reexport {
+                        let (item, types) = signature_types(&trees, start);
+                        for ty in types.iter().filter(|t| !TYPE_ALLOW.contains(&t.as_str())) {
+                            used.foreign_types.insert(format!("{item} names {ty}"));
+                        }
+                    }
+                } else if name == "impl" && !in_use_item && starts_item(&trees, i) {
+                    check_impl(&trees, i, used);
                 } else if name == "mod" {
                     let module = match trees.get(i + 1) {
                         Some(TokenTree::Ident(m)) => ident_name(m),
@@ -1400,7 +1745,7 @@ mod tests {
 
     #[test]
     fn the_allow_list_ignores_tests_attributes_definitions_and_keywords() {
-        let allowed = "#[cfg_attr(not(test), allow(dead_code))]\npub(crate) async fn read(x: u8) -> Result<(), E> { if (a) { return Ok(()); } match (a, b) { _ => Err(e) } }\nfn f() { let s = SftpSession::new(channel.into_stream()); s.open_with_flags(p, OpenFlags::READ); }\n#[cfg(test)]\nmod tests { fn t() { a.frobnicate(); } }\nuse russh_sftp::protocol::{OpenFlags, StatusCode};\n";
+        let allowed = "#[cfg_attr(not(test), allow(dead_code))]\npub(crate) async fn read(x: u8) -> Result<(), DeviceError> { if (a) { return Ok(()); } match (a, b) { _ => Err(e) } }\nfn f() { let s = SftpSession::new(channel.into_stream()); s.open_with_flags(p, OpenFlags::READ); }\n#[cfg(test)]\nmod tests { fn t() { a.frobnicate(); } }\nuse russh_sftp::protocol::{OpenFlags, StatusCode};\n";
         assert_eq!(wire_with(allowed), "", "allowed constructs");
         assert!(wire_with("fn f() { a.frobnicate(); }").contains("calls frobnicate"));
         assert!(wire_with("fn f() { println!(\"x\"); }").contains("invokes println!"));
@@ -1495,7 +1840,102 @@ mod tests {
         }
         // Private items may use the SSH crates freely; pub items that do not name them pass;
         // constants and variants of the SSH crates are not function values.
-        let allowed = "pub(crate) struct Conn { handle: Handle<Client> }\nfn helper(c: &Channel<client::Msg>) -> Option<SftpSession> { None }\npub(crate) async fn open(&self, path: &str) -> Result<Option<u8>, E> { self.inner.open_with_flags(path, OpenFlags::READ).await }\npub(crate) struct Stat { pub(crate) size: u64, pub(crate) mode: u32 }\nfn k() -> bool { matches!(x, client::Msg::Close) }\n#[cfg(test)]\nmod tests { use super::*; }\n";
+        let allowed = "pub(crate) struct Conn { handle: Handle<Client> }\nfn helper(c: &Channel<client::Msg>) -> Option<SftpSession> { None }\npub(crate) async fn open(&self, path: &str) -> Result<Option<u8>, DeviceError> { self.inner.open_with_flags(path, OpenFlags::READ).await }\npub(crate) struct Stat { pub(crate) size: u64, pub(crate) mode: u32 }\nfn k() -> bool { matches!(x, client::Msg::Close) }\n#[cfg(test)]\nmod tests { use super::*; }\n";
+        assert_eq!(
+            wire_with(&format!("{SSH_IMPORTS}{allowed}")),
+            "",
+            "allowed constructs"
+        );
+    }
+
+    /// The check's four ways to hand an SSH value out without a `pub` item naming the crates
+    /// (Important 15), and a `pub` signature naming a foreign type that is not from the SSH
+    /// crates: each is a finding.
+    #[test]
+    fn handing_ssh_values_out_through_aliases_impls_or_foreign_types_is_found() {
+        for (sample, expected) in [
+            (
+                "type Session = Handle<Client>;\nimpl Conn { pub(crate) fn session(&self) -> &Session { &self.handle } }",
+                "session names Session",
+            ),
+            (
+                "impl std::ops::Deref for Conn { type Target = Handle<Client>; fn deref(&self) -> &Handle<Client> { &self.handle } }",
+                "implements Deref",
+            ),
+            (
+                "impl AsRef<Channel<client::Msg>> for Exec { fn as_ref(&self) -> &Channel<client::Msg> { &self.channel } }",
+                "implements AsRef",
+            ),
+            (
+                "impl From<Conn> for Handle<Client> { fn from(c: Conn) -> Self { c.handle } }",
+                "implements From",
+            ),
+            (
+                "impl Conn { pub(crate) fn started(&self) -> std::time::Instant { self.at } }",
+                "started names Instant",
+            ),
+        ] {
+            let found = wire_with(&format!("{SSH_IMPORTS}{sample}"));
+            assert!(
+                found.contains(expected) && found.contains("(R2)"),
+                "not found: {sample}\n{found}"
+            );
+        }
+    }
+
+    /// No conversion, borrow, deref, iteration or indexing impl in wire.rs, and every other
+    /// trait impl's associated types and method signatures use only allowed types; an alias of
+    /// an SSH type counts as that type.
+    #[test]
+    fn conversion_impls_and_other_trait_impls_are_checked() {
+        for name in [
+            "Deref",
+            "DerefMut",
+            "AsRef<u8>",
+            "AsMut<u8>",
+            "Borrow<u8>",
+            "BorrowMut<u8>",
+            "From<u8>",
+            "Into<u8>",
+            "TryFrom<u8>",
+            "TryInto<u8>",
+            "IntoIterator",
+            "Index<usize>",
+            "IndexMut<usize>",
+        ] {
+            let trait_name = name.split('<').next().unwrap();
+            let found = wire_with(&format!("impl {name} for Stat {{}}"));
+            assert!(
+                found.contains(&format!("implements {trait_name}")),
+                "not found: impl {name}\n{found}"
+            );
+        }
+        for (sample, expected) in [
+            (
+                "impl Iterator for Exec { type Item = Channel<client::Msg>; fn next(&mut self) -> Option<Self::Item> { None } }",
+                "Item names Channel",
+            ),
+            (
+                "impl std::future::Future for Exec { type Output = Handle<Client>; }",
+                "Output names Handle",
+            ),
+            (
+                "type Raw = Handle<Client>;\nimpl Probe for Raw {}",
+                "names the SSH crates' Raw",
+            ),
+            (
+                "type Raw = Handle<Client>;\npub(crate) fn raw(c: &Conn) -> Option<Raw> { None }",
+                "raw exposes Raw",
+            ),
+        ] {
+            let found = wire_with(&format!("{SSH_IMPORTS}{sample}"));
+            assert!(
+                found.contains(expected) && found.contains("(R2)"),
+                "not found: {sample}\n{found}"
+            );
+        }
+        // The SSH client handler wire.rs needs, and pub items using only allowed types, pass.
+        let allowed = "use russh::keys::PublicKeyOrCertificate;\nstruct Client;\nimpl client::Handler for Client { type Error = russh::Error; async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> { Ok(true) } }\npub(super) const LIMIT: Duration = Duration::from_secs(1);\npub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, DeviceError> { Ok(0) }\npub(crate) fn exit(&self) -> Option<u32> { None }\npub(crate) struct Stat { pub(crate) size: u64, pub(crate) regular: bool }\npub(crate) async fn peek(host: &str, port: u16, known: Option<&str>) -> Result<String, DeviceError> { Ok(String::new()) }\n";
         assert_eq!(
             wire_with(&format!("{SSH_IMPORTS}{allowed}")),
             "",
