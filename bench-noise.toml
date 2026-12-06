@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Per-case DHAT allowances for scripts/bench-gate.sh (spec §16.3 `bench-gate`). The gate fails a rise in DHAT total
+# bytes or total blocks over +2 %, because one binary allocates the same on every run. A case whose allocations also
+# depend on how threads interleave under valgrind can still move when the binary changes anywhere, even in code the
+# case never runs. For such a case only, and with an A/B of two builds that differ only in such code, an entry lets ONE
+# metric of that case rise up to limit_pct. Every other metric of the case, and every other case, keeps +2 %:
+#
+# [[noise]]
+# package = "pl-crate"
+# id = "gungraun::benches::some_case case"   # exactly as the gate prints it
+# metric = "totalblocks"                     # or "totalbytes"
+# limit_pct = 6                              # a whole number over 2, at most 10
+# reason = "the A/B, and why this case's allocations depend on more than its own code"
+#
+# The gate prints each allowance when it compares the package, and a notice for each rise over +2 % that an allowance
+# lets through. It refuses (exit 1, before anything is benchmarked) a malformed entry, an unknown metric, the same
+# package, id and metric listed twice, and an entry whose package has no gungraun bench, or whose case its cases.rs
+# does not declare, in the working tree: delete the entry in the change that removes or renames the case. Values are
+# plain "..." strings without escapes, limit_pct a bare whole number; the gate reads this file with bash and awk (xtask
+# does not read it).
+
+[[noise]]
+package = "pl-device"
+id = "gungraun::benches::backup_backup case"
+metric = "totalblocks"
+limit_pct = 6
+reason = "Total blocks differ by about 4 % (6,877 against 7,150) between two builds that differ only in an unrelated cases.rs edit, while total bytes differ by under 0.7 % and instructions by under 0.2 %. Inferred from the DHAT stacks, not proven: russh-sftp allocates one 24-byte bytes::Shared box for each SFTP reply it must hold in a buffer of its own, and whether a reply arrives alone, split across SSH messages or grouped with others depends on how valgrind interleaves the fixture server's thread with the client's, which moves with any change to the binary. Small files and a server thread of its own did not remove it (Task D4)."
