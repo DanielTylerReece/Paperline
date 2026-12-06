@@ -92,7 +92,6 @@ impl PenRegistry {
     }
 
     /// `line` as geometry, by its tool's model; `None` when nothing is drawn.
-    #[allow(dead_code)] // used by Task C10a, which removes this line
     pub(crate) fn geometry(&self, line: &Line) -> Option<StrokeGeom> {
         self.pens.geometry(line)
     }

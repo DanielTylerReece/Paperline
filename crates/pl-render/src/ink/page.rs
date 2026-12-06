@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pl_format::crdt::CrdtId;
-use pl_format::rm::blocks::{GlyphItem, ImageItem};
-use pl_format::rm::scene::{ItemView, LineView, SceneFlags, SceneView};
+use pl_format::rm::blocks::{GlyphItem, Image, ImageItem};
+use pl_format::rm::scene::{ItemView, LineView, SceneFlags, SceneView, TextAnchor};
 use rayon::prelude::*;
 
 use crate::geom::Rect;
@@ -115,7 +115,7 @@ fn pass(
             match item {
                 ItemView::Group(group) => stack.push(group.items.iter()),
                 ItemView::Line(line) => {
-                    let key = line.anchor.map(|a| (a.char_id, a.origin_x.to_bits()));
+                    let key = anchor_key(line.anchor);
                     if key != anchor {
                         page.flush(&mut batch, anchor, layer_index)?;
                         anchor = key;
@@ -209,33 +209,18 @@ impl Page<'_> {
         Some(())
     }
 
-    /// A GlyphRange's rectangles as highlights in the highlighter's colour; rectangles that are
-    /// not finite or have no area are left out.
+    /// A GlyphRange's rectangles as highlights ([`glyph_highlights`]); rectangles that are not
+    /// finite or have no area are left out.
     fn highlights(&mut self, item: &GlyphItem, layer: u8) {
-        let Some(glyph) = &item.glyph else {
-            return;
-        };
-        let rgba = self.pens.highlight_rgba(glyph.color, glyph.argb);
-        for &[x, y, w, h] in &glyph.rects {
-            let rect = Rect {
-                x: x as f32,
-                y: y as f32,
-                w: w as f32,
-                h: h as f32,
-            };
-            let finite = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]
-                .iter()
-                .all(|v| v.is_finite());
-            if !(finite && rect.w > 0.0 && rect.h > 0.0) {
+        for rect in glyph_highlights(item, layer, self.pens) {
+            let Some(rect) = rect else {
                 self.skipped_items += 1;
                 continue;
-            }
+            };
             if !self.budget.grow(&mut self.ink.highlights, 1, usize::MAX) {
                 return;
             }
-            self.ink
-                .highlights
-                .push(HighlightRect { rect, rgba, layer });
+            self.ink.highlights.push(rect);
         }
     }
 
@@ -245,14 +230,9 @@ impl Page<'_> {
         let Some(image) = &item.image else {
             return;
         };
-        let corner = |k: usize| -> Option<[f32; 2]> {
-            let x = *image.quad.get(4 * k)?;
-            let y = *image.quad.get(4 * k + 1)?;
-            (x.is_finite() && y.is_finite()).then_some([x, y])
-        };
-        let quad = match (corner(0), corner(1), corner(2), corner(3)) {
-            (Some(a), Some(b), Some(c), Some(d)) if image.quad.len() >= 16 => [a, b, c, d],
-            _ => {
+        let quad = match image_quad(image) {
+            Some(quad) => quad,
+            None => {
                 tracing::debug!(
                     floats = image.quad.len(),
                     "image placement without a usable quad; not drawn"
@@ -294,6 +274,55 @@ impl Page<'_> {
         }
         (self.ink, self.ran_parallel)
     }
+}
+
+/// The key anchored lines are batched by (C6): the anchor character and the bits of its x origin,
+/// so groups on one character with different origins stay apart. The vector page (C10a) places
+/// strokes by the same key.
+pub(crate) fn anchor_key(anchor: Option<TextAnchor>) -> Option<(CrdtId, u32)> {
+    anchor.map(|a| (a.char_id, a.origin_x.to_bits()))
+}
+
+/// A GlyphRange's rectangles as highlights in the highlighter's colour
+/// (`PenRegistry::highlight_rgba`) on `layer`, in order: `None` for a rectangle that is not finite
+/// or has no area. Shared by the mesh path and the vector page (C10a).
+pub(crate) fn glyph_highlights<'g>(
+    item: &'g GlyphItem,
+    layer: u8,
+    pens: &PenRegistry,
+) -> impl Iterator<Item = Option<HighlightRect>> + 'g {
+    let glyph = item.glyph.as_ref();
+    let rgba = glyph.map_or(0, |g| pens.highlight_rgba(g.color, g.argb));
+    glyph
+        .into_iter()
+        .flat_map(|g| g.rects.iter())
+        .map(move |&[x, y, w, h]| {
+            let rect = Rect {
+                x: x as f32,
+                y: y as f32,
+                w: w as f32,
+                h: h as f32,
+            };
+            let finite = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]
+                .iter()
+                .all(|v| v.is_finite());
+            (finite && rect.w > 0.0 && rect.h > 0.0).then_some(HighlightRect { rect, rgba, layer })
+        })
+}
+
+/// An image placement's corners in page units, from floats 0-1, 4-5, 8-9 and 12-13 of its quad
+/// (the stored order); `None` when the quad has fewer than 16 floats or a corner is not finite.
+/// Shared by the mesh path and the vector page (C10a).
+pub(crate) fn image_quad(image: &Image) -> Option<[[f32; 2]; 4]> {
+    if image.quad.len() < 16 {
+        return None;
+    }
+    let corner = |k: usize| -> Option<[f32; 2]> {
+        let x = *image.quad.get(4 * k)?;
+        let y = *image.quad.get(4 * k + 1)?;
+        (x.is_finite() && y.is_finite()).then_some([x, y])
+    };
+    Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
 }
 
 /// One rayon job: every line of `lines` through its pen model into one builder, in order. Lines

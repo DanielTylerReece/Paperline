@@ -1183,6 +1183,57 @@ fn a_stale_corrupt_wal_never_pairs_with_a_newer_corrupt_copy() {
 }
 
 #[test]
+fn a_claim_deletes_a_catalogue_without_opening_it_and_is_refused_while_a_handle_holds_it() {
+    // B6 fix round 2: unpair with "delete" (ACC-05) removes a newer Paperline's catalogue too, which `open` refuses
+    // (ACC-09), under the same claim `open` takes.
+    let (dir, paths) = account();
+    let store = StoreHandle::open(&paths).unwrap();
+    store
+        .apply_generation(change(1, vec![doc(1, "A")], vec![]))
+        .unwrap();
+    BlobCache::open(&paths.blobs)
+        .unwrap()
+        .put_verified(&Hash::of(b"c1"), b"c1")
+        .unwrap();
+    fs::create_dir_all(&paths.thumbs).unwrap();
+    let err = CatalogueClaim::take(&paths).err().expect("refused");
+    assert!(
+        matches!(&err, StoreError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy),
+        "refused while a handle holds it, as open is: {err:?}"
+    );
+    drop(store);
+    raw(&paths).pragma_update(None, "user_version", 99).unwrap();
+    assert!(matches!(
+        StoreHandle::open(&paths).unwrap_err(),
+        StoreError::NewerSchema { found: 99, .. }
+    ));
+    let claim = CatalogueClaim::take(&paths).unwrap();
+    let err = StoreHandle::open(&paths).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy),
+        "it is open's claim: {err:?}"
+    );
+    claim.wipe(&paths).unwrap();
+    for p in [
+        &paths.catalogue,
+        &paths.blobs,
+        &paths.thumbs,
+        &paths.data_dir,
+        paths.blobs.parent().unwrap(),
+    ] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+    let key = paths.data_dir.file_name().unwrap();
+    assert!(
+        tree(dir.path())
+            .keys()
+            .all(|p| !p.components().any(|c| c.as_os_str() == key)),
+        "nothing of the account is left, the lock file included"
+    );
+    drop(StoreHandle::open(&paths).unwrap());
+}
+
+#[test]
 fn wipe_also_removes_the_copies_moved_aside() {
     let (_dir, paths) = account();
     fs::create_dir_all(&paths.data_dir).unwrap();

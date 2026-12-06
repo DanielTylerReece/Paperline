@@ -140,8 +140,8 @@ jobs:
   protocol:
     # Spec §15.5: the container tests against the pinned rmfakecloud image, on the bare runner with docker (FakeCloud
     # publishes on 127.0.0.1 and bind-mounts its data directory, so the engine and the tests share a host). The build
-    # host has no container engine (decision #21), so this job is where they run. B1b runs pl-testkit's seven; B7
-    # replaces the last two steps with scripts/protocol-tests.sh; F1a keeps the job.
+    # host has no container engine (decision #21), so this job is where they run (scripts/protocol-tests.sh: the
+    # pl-sync protocol suite from B7 and pl-testkit's container tests from B1). F1a keeps the job.
     timeout-minutes: 45
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -164,27 +164,13 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: docker version --format '{{.Server.Version}}'
-      - name: Pull the pinned rmfakecloud image (B7 replaces this step and the next)
-        # The tests' own first engine call pulls with no deadline (B1 review), so the image is pulled here, with one,
-        # and only if it is the image pl-testkit pins: any other would leave the tests pulling theirs.
-        timeout-minutes: 10
-        env:
-          IMAGE: "docker.io/ddvk/rmfakecloud:0.0.32@sha256:630a5c9e0b412a12e236c2a39034cf62fe1cde29a186d53a3459195ce8aaaf1f"
-        run: |
-          grep -qxF "pub const IMAGE: &str = \"$IMAGE\";" crates/pl-testkit/src/cloud.rs ||
-            { echo "protocol: this image is not pl-testkit's cloud::IMAGE" >&2; exit 1; }
-          for attempt in 1 2 3; do
-            if timeout 180 docker pull --quiet "$IMAGE"; then exit 0; fi
-            echo "protocol: docker pull failed (attempt $attempt of 3)" >&2
-            sleep 10
-          done
-          exit 1
-      - name: pl-testkit container tests (B1)
-        # One test process at a time: each process keeps its own registry of the loopback ports its containers hold,
-        # so two processes could pick the same free port before either container binds it (B1 review).
-        env:
-          PAPERLINE_PROTOCOL: "1"
-        run: cargo nextest run --locked -p pl-testkit --test cloud --run-ignored only --test-threads 1 --no-fail-fast
+      - name: Tests of the runner script (test doubles; no engine, no build)
+        run: scripts/tests/protocol-tests.test.sh
+      - name: Protocol suite and pl-testkit container tests (the script pulls the pinned image)
+        # scripts/protocol-tests.sh pulls pl-testkit's cloud::IMAGE (read from its source) with a deadline and three tries,
+        # then runs the pl-sync protocol suite and pl-testkit's container tests one test process at a time (B1 review: each
+        # process keeps its own registry of the loopback ports its containers hold).
+        run: scripts/protocol-tests.sh
 
   sanitizers:
     timeout-minutes: 30

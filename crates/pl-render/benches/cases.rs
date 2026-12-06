@@ -464,6 +464,68 @@ macro_rules! cases {
             // --- c9: thumbnails ---
             // --- end c9 ---
             // --- c10: export ---
+            // A 2,000-point dense note page at 240 px: the thumbnail case. The page, pens and
+            // fonts are built in setup and borrowed; the image is returned.
+            render_page_cpu_dense => pl_render::export::render_page_cpu {
+                setup: (
+                    pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::dense_page(1, 2000))),
+                        template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    },
+                    pl_render::pens::PenRegistry::builtin(),
+                    pl_render::vector::FontSet::default(),
+                ),
+                run: |s: &(pl_render::export::ExportPage, pl_render::pens::PenRegistry, pl_render::vector::FontSet)| pl_render::export::render_page_cpu(&s.0, &s.1, &s.2, None, 240),
+            }
+            // Page 0 of a two-page text PDF written to a temp dir in setup, at 240 px. Setup renders
+            // it once, so the document is already open in this thread's cache (as on every page of
+            // a thumbnail run after the first) and `run` parses nothing.
+            render_page_cpu_pdf => pl_render::export::render_page_cpu {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("a.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::pdf_backed(0, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: None, template: None, background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::EMPTY_SHA256, page: 0 } },
+                        rm_bytes: None, template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let (pens, fonts) = (pl_render::pens::PenRegistry::builtin(), pl_render::vector::FontSet::default());
+                    pl_render::export::render_page_cpu(&page, &pens, &fonts, Some(&path), 240).unwrap();
+                    (dir, path, page, pens, fonts)
+                },
+                run: |s: &(tempfile::TempDir, std::path::PathBuf, pl_render::export::ExportPage, pl_render::pens::PenRegistry, pl_render::vector::FontSet)| pl_render::export::render_page_cpu(&s.2, &s.3, &s.4, Some(&s.1), 240),
+            }
+            // One note page (20 ballpoint strokes of 50 points) exported at 72 dpi into a temp dir
+            // that travels in the borrowed input, so its deletion is not measured; the paths are
+            // returned.
+            export_png => pl_render::export::export {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::pen_page(10, 15, 20, 50))),
+                        template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Png { dpi: 72 }, dest: dir.path().join("notes.png") };
+                    (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
+                },
+                run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
+            }
+            // The same page as SVG.
+            export_svg => pl_render::export::export {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::pen_page(10, 15, 20, 50))),
+                        template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Svg, dest: dir.path().join("notes.svg") };
+                    (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
+                },
+                run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
+            }
             // --- end c10 ---
             // --- c11: goldens and calibration ---
             // --- end c11 ---
