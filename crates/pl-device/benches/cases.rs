@@ -200,7 +200,9 @@ macro_rules! cases {
                 worker: "*::backup::hash_copies",
             }
             list_backups => pl_device::backup::list_backups {
-                // Three real backups of the bench tree, then the listing is measured.
+                // Three real backups of the bench tree, then the listing is measured. Each backup
+                // starts in a new second, so no folder name gets a `-2` suffix and every run lists
+                // names of the same length (two backups in one second made DHAT differ by 16 B).
                 setup: {
                     let rig = pl_testkit::ssh::BenchRig::start();
                     let session = rig
@@ -225,6 +227,11 @@ macro_rules! cases {
                             tokio_util::sync::CancellationToken::new(),
                         ))
                         .expect("bench backup");
+                        let into_second = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .expect("clock after 1970")
+                            .subsec_nanos();
+                        std::thread::sleep(std::time::Duration::from_nanos(u64::from(1_000_000_000 - into_second)));
                     }
                     (rig, session)
                 },
