@@ -17,33 +17,40 @@
     )
 )]
 
+pub mod find;
+mod select;
+
 use crate::geom::Rect;
 
 /// The characters of one page with their quads, grouped into lines. No `Debug`: document text.
+/// Hit testing, selection and copy are its methods (`text/select.rs`); characters are numbered
+/// in MuPDF's reading order, from 0.
 pub struct PageText {
-    #[allow(dead_code)] // used by Task C4, which removes this line
     pub(crate) chars: Vec<CharBox>,
-    #[allow(dead_code)] // used by Task C4, which removes this line
     pub(crate) lines: Vec<LineSpan>,
 }
 
 /// One character and where it is.
-#[allow(dead_code)] // used by Task C4, which removes this line
 pub(crate) struct CharBox {
+    /// Its quad in page units, every coordinate finite.
     pub(crate) quad: Quad,
+    /// The character (U+FFFD where the PDF gives no Unicode for a glyph).
     pub(crate) ch: char,
+    /// Index of its line in [`PageText::lines`].
     pub(crate) line: u32,
 }
 
-/// Characters `first..end` of [`PageText::chars`] form one line with box `bbox`.
-#[allow(dead_code)] // used by Task C4, which removes this line
+/// Characters `first..end` of [`PageText::chars`] form one line (a run of characters MuPDF puts
+/// on one baseline). A line has no stored box: hit testing measures each line in its own
+/// direction from its characters' quads, so vertical and rotated text work like horizontal text.
 pub(crate) struct LineSpan {
     pub(crate) first: u32,
     pub(crate) end: u32,
-    pub(crate) bbox: Rect,
 }
 
 impl PageText {
+    /// A page without text (tests; the worker builds pages with `pool::jobs_text`).
+    #[cfg(test)]
     pub(crate) fn empty() -> PageText {
         PageText {
             chars: Vec::new(),

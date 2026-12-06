@@ -302,6 +302,99 @@ macro_rules! cases {
             }
             // --- end c3 ---
             // --- c4: text ---
+            // The PageText cases each take page 0 of a one-page placeholder PDF, extracted in setup
+            // by a one-worker pool that setup also drops, and borrow it; each run covers the whole
+            // page (hit at the first character of the placeholder line).
+            page_text_char_count => pl_render::text::PageText::char_count {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("t.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.request_text(pl_render::geom::DocKey(1), 0, 0);
+                    let text = loop {
+                        if let pl_render::pool::RenderEvent::Text { text, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
+                            break text;
+                        }
+                    };
+                    drop(pool);
+                    text
+                },
+                run: |t: &std::sync::Arc<pl_render::text::PageText>| pl_render::text::PageText::char_count(t),
+            }
+            page_text_hit => pl_render::text::PageText::hit {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("t.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.request_text(pl_render::geom::DocKey(1), 0, 0);
+                    let text = loop {
+                        if let pl_render::pool::RenderEvent::Text { text, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
+                            break text;
+                        }
+                    };
+                    drop(pool);
+                    text
+                },
+                run: |t: &std::sync::Arc<pl_render::text::PageText>| pl_render::text::PageText::hit(t, -731.5, 216.0),
+            }
+            page_text_selection_quads => pl_render::text::PageText::selection_quads {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("t.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.request_text(pl_render::geom::DocKey(1), 0, 0);
+                    let text = loop {
+                        if let pl_render::pool::RenderEvent::Text { text, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
+                            break text;
+                        }
+                    };
+                    drop(pool);
+                    text
+                },
+                run: |t: &std::sync::Arc<pl_render::text::PageText>| pl_render::text::PageText::selection_quads(t, 0, t.char_count() - 1),
+            }
+            page_text_copy => pl_render::text::PageText::copy {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("t.pdf");
+                    std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, 1)).unwrap();
+                    let (tx, rx) = crossbeam_channel::bounded(64);
+                    let pool = pl_render::pool::RenderPool::new(1, 64 << 20, tx);
+                    pool.open(pl_render::geom::DocKey(1), path, None);
+                    pool.request_text(pl_render::geom::DocKey(1), 0, 0);
+                    let text = loop {
+                        if let pl_render::pool::RenderEvent::Text { text, .. } = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
+                            break text;
+                        }
+                    };
+                    drop(pool);
+                    text
+                },
+                run: |t: &std::sync::Arc<pl_render::text::PageText>| pl_render::text::PageText::copy(t, 0, t.char_count() - 1),
+            }
+            // Iterating is the work and the sum its result (the input is `Copy`).
+            scan_order => pl_render::text::find::scan_order {
+                setup: (1200_u32, 2400_u32),
+                run: |a: (u32, u32)| pl_render::text::find::scan_order(a.0, a.1).sum::<u32>(),
+            }
+            // The scene borrows its file, so both are built once in setup, in statics.
+            typed_text_hits => pl_render::text::find::typed_text_hits {
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new();
+                    S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::typed_text_page(3))).as_ref().ok().and_then(|f| f.scene().ok()))
+                },
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().and_then(|s| s.text()).map(|t| pl_render::text::find::typed_text_hits(t, "the")),
+            }
             // --- end c4 ---
             // --- c5: pens ---
             pen_registry_builtin => pl_render::pens::PenRegistry::builtin {
