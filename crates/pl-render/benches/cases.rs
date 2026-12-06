@@ -202,6 +202,104 @@ macro_rules! cases {
             }
             // --- end c2 ---
             // --- c3: tiles ---
+            level_for => pl_render::pool::tiles::level_for {
+                // 64 zooms from 0.1 to 8.0.
+                setup: (0..64).map(|i| 0.1_f32 + i as f32 * (7.9 / 63.0)).collect::<Vec<f32>>(),
+                run: |zooms: &Vec<f32>| zooms.iter().map(|&z| pl_render::pool::tiles::level_for(z)).collect::<Vec<i8>>(),
+            }
+            tile_grid => pl_render::pool::tiles::tile_grid {
+                // A 1404 × 1872 unit PDF page (447.3 × 596.4 pt) described from its Info, at levels -12..=12.
+                setup: {
+                    let b = pl_render::geom::PdfPageBox { crop_w_pt: 1404.0 / pl_render::geom::UNITS_PER_PT, crop_h_pt: 1872.0 / pl_render::geom::UNITS_PER_PT, rotate: 0 };
+                    (pl_render::geom::PageGeometry::pdf_backed(0, &b), pl_render::geom::PdfInfo { pages: vec![b] })
+                },
+                run: |p: &(pl_render::geom::PageGeometry, pl_render::geom::PdfInfo)| (-12_i8..=12).map(|l| pl_render::pool::tiles::tile_grid(&p.0, Some(&p.1), l)).collect::<Vec<Option<(u32, u32)>>>(),
+            }
+            plan_tiles => pl_render::pool::tiles::plan_tiles {
+                // A 2880 × 1920 px screen at zoom 1.5 over a US letter page (612 × 792 pt, 1921 × 2486 units).
+                setup: {
+                    let b = pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 };
+                    (pl_render::geom::PageGeometry::pdf_backed(0, &b), pl_render::geom::PdfInfo { pages: vec![b] }, pl_render::geom::Rect { x: -900.0, y: 300.0, w: 1920.0, h: 1280.0 }, 1.5_f32)
+                },
+                run: |i: &(pl_render::geom::PageGeometry, pl_render::geom::PdfInfo, pl_render::geom::Rect, f32)| pl_render::pool::tiles::plan_tiles(&i.0, Some(&i.1), i.2, i.3),
+            }
+            plan_adjacent => pl_render::pool::tiles::plan_adjacent {
+                // The first 1920 × 1280 unit screenful of the next letter page at zoom 1.5.
+                setup: {
+                    let b = pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 };
+                    (pl_render::geom::PageGeometry::pdf_backed(1, &b), pl_render::geom::PdfInfo { pages: vec![b, b] })
+                },
+                run: |p: &(pl_render::geom::PageGeometry, pl_render::geom::PdfInfo)| pl_render::pool::tiles::plan_adjacent(&p.0, Some(&p.1), 1920.0, 1280.0, 1.5, true),
+            }
+            // The cache cases use four 64 KiB tiles (a full tile is 1 MiB; small keeps the case cheap).
+            tile_cache_new => pl_render::pool::tiles::TileCache::new {
+                setup: pl_render::pool::tiles::CPU_TILE_BUDGET,
+                run: |budget: u64| pl_render::pool::tiles::TileCache::new(budget),
+            }
+            tile_cache_insert => pl_render::pool::tiles::TileCache::insert {
+                // Four tiles into an empty cache; the cache is returned so its drop stays outside.
+                setup: (
+                    pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET),
+                    (0..4_u16).map(|tx| (pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }, pl_render::pool::tiles::test_buffer(64 << 10))).collect::<Vec<_>>(),
+                ),
+                run: |i: (pl_render::pool::tiles::TileCache, Vec<(pl_render::pool::TileKey, pl_render::pool::PooledBuffer)>)| {
+                    let (cache, tiles) = i;
+                    for (key, buf) in tiles { pl_render::pool::tiles::TileCache::insert(&cache, key, buf); }
+                    cache
+                },
+            }
+            tile_cache_get => pl_render::pool::tiles::TileCache::get {
+                setup: {
+                    let cache = pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET);
+                    (0..4_u16).for_each(|tx| cache.insert(pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }, pl_render::pool::tiles::test_buffer(64 << 10)));
+                    cache
+                },
+                run: |c: &pl_render::pool::tiles::TileCache| pl_render::pool::tiles::TileCache::get(c, &pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx: 2, ty: 0 }),
+            }
+            tile_cache_take => pl_render::pool::tiles::TileCache::take {
+                // The taken tile is returned, so its buffer is freed outside the measurement.
+                setup: {
+                    let cache = pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET);
+                    (0..4_u16).for_each(|tx| cache.insert(pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }, pl_render::pool::tiles::test_buffer(64 << 10)));
+                    cache
+                },
+                run: |c: &pl_render::pool::tiles::TileCache| pl_render::pool::tiles::TileCache::take(c, &pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx: 2, ty: 0 }),
+            }
+            tile_cache_evict_doc => pl_render::pool::tiles::TileCache::evict_doc {
+                // Four tiles of one document, each also held by the input, so evicting frees nothing
+                // inside the measurement.
+                setup: {
+                    let cache = pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET);
+                    let keys: Vec<pl_render::pool::TileKey> = (0..4_u16).map(|tx| pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }).collect();
+                    keys.iter().for_each(|&k| cache.insert(k, pl_render::pool::tiles::test_buffer(64 << 10)));
+                    let held: Vec<std::sync::Arc<pl_render::pool::PooledBuffer>> = keys.iter().filter_map(|k| cache.get(k)).collect();
+                    (cache, held)
+                },
+                run: |c: &(pl_render::pool::tiles::TileCache, Vec<std::sync::Arc<pl_render::pool::PooledBuffer>>)| pl_render::pool::tiles::TileCache::evict_doc(&c.0, pl_render::geom::DocKey(1)),
+            }
+            tile_cache_set_mode => pl_render::pool::tiles::TileCache::set_mode {
+                // Halving with four cached tiles (still held by the input, so nothing is freed).
+                setup: {
+                    let cache = pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET);
+                    let keys: Vec<pl_render::pool::TileKey> = (0..4_u16).map(|tx| pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }).collect();
+                    keys.iter().for_each(|&k| cache.insert(k, pl_render::pool::tiles::test_buffer(64 << 10)));
+                    let held: Vec<std::sync::Arc<pl_render::pool::PooledBuffer>> = keys.iter().filter_map(|k| cache.get(k)).collect();
+                    (cache, held)
+                },
+                run: |c: &(pl_render::pool::tiles::TileCache, Vec<std::sync::Arc<pl_render::pool::PooledBuffer>>)| pl_render::pool::tiles::TileCache::set_mode(&c.0, pl_render::pool::MemoryMode::Hidden),
+            }
+            tile_cache_weight => pl_render::pool::tiles::TileCache::weight {
+                setup: {
+                    let cache = pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET);
+                    (0..4_u16).for_each(|tx| cache.insert(pl_render::pool::TileKey { doc: pl_render::geom::DocKey(1), page: 0, level: 0, tx, ty: 0 }, pl_render::pool::tiles::test_buffer(64 << 10)));
+                    cache
+                },
+                run: |c: &pl_render::pool::tiles::TileCache| pl_render::pool::tiles::TileCache::weight(c),
+            }
+            tile_cache_budget => pl_render::pool::tiles::TileCache::budget {
+                setup: pl_render::pool::tiles::TileCache::new(pl_render::pool::tiles::CPU_TILE_BUDGET),
+                run: |c: &pl_render::pool::tiles::TileCache| pl_render::pool::tiles::TileCache::budget(c),
+            }
             // --- end c3 ---
             // --- c4: text ---
             // --- end c4 ---

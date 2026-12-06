@@ -17,6 +17,7 @@
 //!   network links, for `app-network` (module `app`).
 
 mod app;
+mod device;
 mod escape;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -30,15 +31,15 @@ pub struct Finding {
     /// Path relative to the workspace root, `/`-separated.
     pub file: String,
     /// Rule name: `reqwest-file`, `reqwest-manifest`, `http-client`, `write-verb`,
-    /// `http-surface`, `http-escape`, `testkit-dep`, `app-network`.
+    /// `http-surface`, `http-escape`, `testkit-dep`, `app-network`, `tablet-readonly`.
     pub rule: &'static str,
     /// What was seen.
     pub detail: String,
 }
 
-/// Checks added by later tasks (D2 appends the `pl-device` fixed-template check). Each gets the
+/// Checks added by later tasks: the `pl-device` fixed-template rules (Task D2). Each gets the
 /// workspace root and returns its findings.
-pub const EXTRA_CHECKS: &[fn(&Path) -> Vec<Finding>] = &[];
+pub const EXTRA_CHECKS: &[fn(&Path) -> Vec<Finding>] = &[device::check];
 
 const NOT_PRODUCT: [&str; 2] = ["pl-testkit", "pl-bench"];
 const HTTP_FILE: &str = "crates/pl-sync/src/http.rs";
