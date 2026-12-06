@@ -893,10 +893,17 @@ pub fn tablet_tree(root: &Path, docs: u32, seed: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A fixture plus the runtime it lives on, for benchmarks (`setup:` builds one per iteration).
+/// A fixture serving from a thread of its own plus a client runtime, for benchmarks (`setup:`
+/// builds one per iteration). The fixture's server work (key exchange, the commands' directory
+/// walks, SFTP) never runs on the thread a bench case measures, so a case measures the client
+/// alone: the server's allocations and instructions neither count nor move it.
 pub struct BenchRig {
+    /// The client runtime; bench cases run on it with `block_on`.
     runtime: tokio::runtime::Runtime,
+    /// Dropped before `_server`, which it runs on: its tasks are aborted first.
     fixture: SshFixture,
+    /// The fixture's runtime: one worker thread of its own, kept alive with the rig.
+    _server: tokio::runtime::Runtime,
     _tree: tempfile::TempDir,
     dest: tempfile::TempDir,
 }
@@ -905,32 +912,42 @@ impl BenchRig {
     /// Password of the fixture's `root` user.
     pub const PASSWORD: &'static str = "fixture-password";
 
-    /// A current-thread runtime, a small tablet tree (2 documents) and a fixture serving it.
+    /// A current-thread client runtime, a small tablet tree (2 documents) and a fixture serving
+    /// it from a one-worker runtime of its own.
     ///
-    /// The runtime has one blocking-pool thread. A backup hands every local file operation to
-    /// that pool; with more allowed, how many threads tokio starts depends on whether the last
-    /// one has gone idle yet, so each bench run allocated a different amount (thread stacks and
-    /// the pool's bookkeeping) and the DHAT totals moved between runs. One thread runs the same
-    /// work in the same order.
+    /// The client runtime has one blocking-pool thread. A backup hands every local file
+    /// operation to that pool; with more allowed, how many threads tokio starts depends on
+    /// whether the last one has gone idle yet, so each bench run allocated a different amount
+    /// (thread stacks and the pool's bookkeeping) and the DHAT totals moved between runs. One
+    /// thread runs the same work in the same order.
     pub fn start() -> BenchRig {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
             .build()
             .unwrap();
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("bench-rig-fixture")
+            .enable_all()
+            .build()
+            .unwrap();
         let tree = tempfile::tempdir().unwrap();
         tablet_tree(tree.path(), 2, 7).unwrap();
-        let fixture = runtime.block_on(SshFixture::start(tree.path(), BenchRig::PASSWORD));
+        // `start` spawns the server's tasks onto `server`, whose worker keeps serving after it
+        // returns.
+        let fixture = server.block_on(SshFixture::start(tree.path(), BenchRig::PASSWORD));
         BenchRig {
             runtime,
             fixture,
+            _server: server,
             _tree: tree,
             dest: tempfile::tempdir().unwrap(),
         }
     }
 
-    /// Runs a client future on the same runtime as the server (a different runtime would never
-    /// poll the server, and the client would hang).
+    /// Runs a client future on the client runtime. The fixture serves from its own thread, so
+    /// nothing else needs to be polled.
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
@@ -1307,6 +1324,39 @@ mod tests {
         assert!(rest.is_err(), "nothing more arrives");
         probe(&handle).await;
         assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// The rig's fixture answers while no runtime of the caller runs: it serves from a thread
+    /// of its own, so a bench case measures the client alone. A plain blocking socket reads its
+    /// SSH banner; and a client on the rig's runtime connects and reads a file.
+    #[test]
+    fn the_bench_rig_serves_from_its_own_thread() {
+        use std::io::Read as _;
+        let rig = BenchRig::start();
+        let mut tcp = std::net::TcpStream::connect((rig.host().as_str(), rig.port())).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut banner = [0u8; 8];
+        tcp.read_exact(&mut banner).unwrap();
+        assert_eq!(&banner, b"SSH-2.0-");
+        drop(tcp);
+        let read = rig.block_on(async {
+            let config = Arc::new(russh::client::Config::default());
+            let mut handle = russh::client::connect(config, (rig.host(), rig.port()), AnyKey)
+                .await
+                .unwrap();
+            assert!(
+                handle
+                    .authenticate_password("root", BenchRig::PASSWORD)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let mut channel = handle.channel_open_session().await.unwrap();
+            channel.exec(true, "cat /etc/hosts").await.unwrap();
+            drain(&mut channel).await
+        });
+        assert_eq!(read, Some(0));
+        assert_eq!(rig.write_attempts(), 0);
     }
 
     /// The client closing an exec channel is recorded with the command it ran.
