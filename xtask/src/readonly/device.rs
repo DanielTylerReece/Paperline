@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Device rules of `cargo xtask readonly-gate`: in M1 nothing can write to the tablet.
 //!
+//! **Threat model.** These rules catch *accidental* write paths added by future contributors:
+//! an ordinary-looking call, refactor or command line that would let Paperline change the
+//! tablet. Deliberate obfuscation (macros, trait indirection, generics, calls built from
+//! strings, and the like) is out of scope and left to code review; the residuals known when
+//! this gate was written are listed in Task D2's report.
+//!
 //! - R1 reads tokens, so comments and string literals never trip it (the bridge's log filter
-//!   names the SSH crates' targets as strings, CA12).
+//!   names the SSH crates' targets as strings, CA12). It keeps the SSH crates' names out of every
+//!   product file other than `ssh/wire.rs`.
 //! - R2 is an allow-list: outside its tests, `ssh/wire.rs` may call only the functions and
 //!   methods named in `WIRE_CALLS` (read by tokens), plus a textual deny list kept as a second
 //!   net, a rule that `OpenFlags` only ever appears as `OpenFlags::READ`, and a rule that only
-//!   the SFTP channel becomes a byte stream.
+//!   the SFTP channel becomes a byte stream. So that the allow-list sees every call, call forms
+//!   it cannot attribute are refused (`)(`, `](`, and a function of the SSH crates named without
+//!   being called), and nothing of the SSH crates leaves the file: no `pub` item may name them
+//!   in its signature, there is no `pub use`, and `ssh/wire.rs` declares no module.
 //! - R5 reads every command line as the shell would: a forbidden program is found as the first
 //!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
 //!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
@@ -460,8 +470,36 @@ fn wire_findings(rel: &str, text: &str) -> Vec<String> {
     // R2, allow-list
     match text.parse::<TokenStream>() {
         Ok(tokens) => {
-            let mut used = WireUse::default();
+            let mut used = WireUse {
+                russh: russh_imports(tokens.clone()),
+                ..WireUse::default()
+            };
             wire_use(tokens, false, &mut used);
+            // R2, surface: no russh value or type leaves wire.rs, and wire.rs stays one file.
+            for exposed in &used.exposed {
+                findings.push(format!(
+                    "{rel}: {exposed} to other files; no pub item may name the SSH crates (R2)"
+                ));
+            }
+            if used.reexports > 0 {
+                findings.push(format!("{rel}: re-exports with `pub use` (R2)"));
+            }
+            for module in &used.modules {
+                findings.push(format!(
+                    "{rel}: declares module {module}; wire.rs must stay one file (R2)"
+                ));
+            }
+            // R2, call forms the allow-list cannot attribute.
+            if used.value_calls > 0 {
+                findings.push(format!(
+                    "{rel}: calls the value of a parenthesis or bracket (`)(` or `](`), which the allow-list cannot check (R2)"
+                ));
+            }
+            for path in &used.fn_pointers {
+                findings.push(format!(
+                    "{rel}: names {path} without calling it, a function value the allow-list cannot check (R2)"
+                ));
+            }
             for name in &used.calls {
                 if !WIRE_CALLS.contains(&name.as_str()) {
                     findings.push(format!(
@@ -553,6 +591,158 @@ struct WireUse {
     static_commands: usize,
     /// `command:` followed by any other type (R3).
     other_commands: usize,
+    /// Names the SSH crates' `use` items bring in (plus `russh` and `russh_sftp`), filled
+    /// before the walk.
+    russh: BTreeSet<String>,
+    /// `<item> exposes <name>`: a `pub` item whose signature names one of `russh`.
+    exposed: BTreeSet<String>,
+    /// `pub use` items.
+    reexports: usize,
+    /// Modules declared outside the tests.
+    modules: BTreeSet<String>,
+    /// `)(` and `](`: a call of a computed value.
+    value_calls: usize,
+    /// Paths into the SSH crates ending in a lower-case (function) name that is not called.
+    fn_pointers: BTreeSet<String>,
+}
+
+/// The names `use` items of `russh` and `russh_sftp` bring into `ssh/wire.rs` (path segments,
+/// leaves and aliases), plus the two crate names.
+fn russh_imports(stream: TokenStream) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = ["russh", "russh_sftp"].map(str::to_owned).into();
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while let Some(tree) = trees.get(i) {
+        match tree {
+            TokenTree::Ident(ident) if ident_name(ident) == "use" => {
+                let mut item = Vec::new();
+                i += 1;
+                while let Some(tree) = trees.get(i) {
+                    if matches!(tree, TokenTree::Punct(p) if p.as_char() == ';') {
+                        break;
+                    }
+                    item.push(tree.clone());
+                    i += 1;
+                }
+                let mut flat = Vec::new();
+                super::flatten(item.into_iter().collect(), &mut flat);
+                let idents: Vec<String> = flat
+                    .into_iter()
+                    .filter(|t| t.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+                    .map(|t| t.strip_prefix("r#").map(str::to_owned).unwrap_or(t))
+                    .collect();
+                if idents
+                    .first()
+                    .is_some_and(|first| first == "russh" || first == "russh_sftp")
+                {
+                    names.extend(
+                        idents
+                            .into_iter()
+                            .filter(|t| !matches!(t.as_str(), "as" | "self" | "super" | "crate")),
+                    );
+                }
+            }
+            TokenTree::Group(group) => names.extend(russh_imports(group.stream())),
+            _ => {}
+        }
+        i += 1;
+    }
+    names
+}
+
+/// For the `pub` at `trees[at]`: where the item after its visibility starts.
+fn after_visibility(trees: &[TokenTree], at: usize) -> usize {
+    match trees.get(at + 1) {
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis => at + 2,
+        _ => at + 1,
+    }
+}
+
+/// The identifiers of a `pub` item's signature starting at `trees[start]`: up to its body (a
+/// brace group), its `;`, or a `,` outside angle brackets (the end of a field). Parenthesis
+/// and bracket groups (parameters, tuple fields, array types) are included.
+fn signature_idents(trees: &[TokenTree], start: usize) -> Vec<String> {
+    let mut idents = Vec::new();
+    let mut depth = 0usize;
+    let mut i = start;
+    while let Some(tree) = trees.get(i) {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => break,
+            TokenTree::Group(group) => {
+                let mut flat = Vec::new();
+                super::flatten(group.stream(), &mut flat);
+                idents.extend(flat);
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => break,
+            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => break,
+            TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                let arrow = matches!(trees.get(i.wrapping_sub(1)), Some(TokenTree::Punct(q)) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+                if !arrow {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            TokenTree::Ident(ident) => idents.push(ident_name(ident)),
+            _ => {}
+        }
+        i += 1;
+    }
+    idents
+        .into_iter()
+        .map(|t| t.strip_prefix("r#").map(str::to_owned).unwrap_or(t))
+        .collect()
+}
+
+/// The name of a `pub` item from its signature identifiers (the first one that is not a
+/// keyword), or `pub use` for a re-export.
+fn item_name(idents: &[String]) -> String {
+    const ITEM_WORDS: [&str; 11] = [
+        "async", "const", "enum", "extern", "fn", "mut", "static", "struct", "trait", "type",
+        "unsafe",
+    ];
+    if idents.first().is_some_and(|first| first == "use") {
+        return "pub use".to_owned();
+    }
+    idents
+        .iter()
+        .find(|t| !ITEM_WORDS.contains(&t.as_str()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether `name` is a function-style (lower-case) name.
+fn lower_case(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+}
+
+/// For a path starting at `trees[at]` with a name from `russh`: every lower-case segment after a
+/// `::` that is neither called nor continued by another `::` (a function used as a value).
+fn uncalled_russh_paths(trees: &[TokenTree], at: usize) -> Vec<String> {
+    let punct =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let ident = |i: usize| match trees.get(i) {
+        Some(TokenTree::Ident(id)) => Some(ident_name(id)),
+        _ => None,
+    };
+    let mut found = Vec::new();
+    let mut path = ident(at).unwrap_or_default();
+    let mut j = at;
+    while punct(j + 1, ':') && punct(j + 2, ':') {
+        let Some(segment) = ident(j + 3) else {
+            break;
+        };
+        path.push_str("::");
+        path.push_str(&segment);
+        let seg = j + 3;
+        let called = matches!(trees.get(seg + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+            || turbofish_call(trees, seg + 1);
+        let continued = punct(seg + 1, ':') && punct(seg + 2, ':') && ident(seg + 3).is_some();
+        if lower_case(&segment) && !called && !continued {
+            found.push(path.clone());
+        }
+        j = seg;
+    }
+    found
 }
 
 /// Walks one token stream for `WireUse`. `in_use` is true inside a `use` item.
@@ -581,6 +771,28 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
             TokenTree::Punct(punct) if punct.as_char() == ';' => in_use_item = in_use,
             TokenTree::Ident(ident) => {
                 let name = ident_name(ident);
+                let path_start = i == 0
+                    || !matches!(trees.get(i - 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+                if name == "pub" {
+                    let start = after_visibility(&trees, i);
+                    if matches!(trees.get(start), Some(TokenTree::Ident(u)) if ident_name(u) == "use")
+                    {
+                        used.reexports += 1;
+                    }
+                    let signature = signature_idents(&trees, start);
+                    let item = item_name(&signature);
+                    for exposed in signature.iter().filter(|t| used.russh.contains(*t)) {
+                        used.exposed.insert(format!("{item} exposes {exposed}"));
+                    }
+                } else if name == "mod" {
+                    let module = match trees.get(i + 1) {
+                        Some(TokenTree::Ident(m)) => ident_name(m),
+                        _ => String::new(),
+                    };
+                    used.modules.insert(module);
+                } else if path_start && !in_use_item && used.russh.contains(&name) {
+                    used.fn_pointers.extend(uncalled_russh_paths(&trees, i));
+                }
                 if name == "use" {
                     in_use_item = true;
                 } else if name == "OpenFlags" && !in_use_item && !lone_read_argument(&trees, i) {
@@ -618,7 +830,15 @@ fn wire_use(stream: TokenStream, in_use: bool, used: &mut WireUse) {
                     _ => {}
                 }
             }
-            TokenTree::Group(group) => wire_use(group.stream(), in_use_item, used),
+            TokenTree::Group(group) => {
+                // `)(` or `](`: the callee is computed, so no name reaches the allow-list.
+                let computed_callee = group.delimiter() != Delimiter::Brace
+                    && matches!(trees.get(i + 1), Some(TokenTree::Group(next)) if next.delimiter() == Delimiter::Parenthesis);
+                if computed_callee {
+                    used.value_calls += 1;
+                }
+                wire_use(group.stream(), in_use_item, used);
+            }
             _ => {}
         }
         i += 1;
@@ -1174,6 +1394,137 @@ mod tests {
             wire_with("#[cfg(not(test))]\nfn f() { a.frobnicate(); }").contains("calls frobnicate"),
             "only cfg(test) items are skipped"
         );
+    }
+
+    /// Imports used by the round-2 samples, so the SSH crates' names are known to the rules.
+    const SSH_IMPORTS: &str = "use russh::client::{self, Handle};\nuse russh::Channel;\nuse russh_sftp::client::SftpSession;\nuse russh_sftp::protocol::OpenFlags;\n";
+
+    /// Call forms whose callee the allow-list cannot name (the re-review's samples): a call of
+    /// a parenthesis or bracket, and a function of the SSH crates named without being called.
+    #[test]
+    fn call_forms_the_allow_list_cannot_attribute_are_found() {
+        for (sample, expected) in [
+            ("fn x() { (SftpSession::remove_file)(s, \"/x\"); }", "`)(`"),
+            ("fn x() { (SftpSession::hardlink)(s, a, b); }", "`)(`"),
+            ("fn x() { (Channel::data_bytes)(c, b); }", "`)(`"),
+            (
+                "fn x() { let f = [Channel::data_bytes]; f[0](c, b); }",
+                "`](`",
+            ),
+            ("fn x() { (self.f)(c); }", "`)(`"),
+            (
+                "fn x() { let f = SftpSession::remove_file; }",
+                "SftpSession::remove_file",
+            ),
+            (
+                "fn x() { let f = [Channel::data_bytes]; }",
+                "Channel::data_bytes",
+            ),
+            ("fn x() { v.map(SftpSession::new); }", "SftpSession::new"),
+            (
+                "fn x() { let f = russh_sftp::client::SftpSession::symlink; }",
+                "russh_sftp::client::SftpSession::symlink",
+            ),
+            ("fn x() { let f = client::connect; }", "client::connect"),
+        ] {
+            let found = wire_with(&format!("{SSH_IMPORTS}{sample}"));
+            assert!(
+                found.contains(expected) && found.contains("(R2)"),
+                "not found: {sample}\n{found}"
+            );
+        }
+    }
+
+    /// Nothing of the SSH crates may leave wire.rs: no `pub` item naming them (accessors,
+    /// parameters, fields, aliases), no `pub use`, no module of its own.
+    #[test]
+    fn exposing_the_ssh_crates_from_wire_rs_is_found() {
+        for (sample, expected) in [
+            (
+                "impl Conn { pub(crate) fn raw(&self) -> &Handle<Client> { &self.handle } }",
+                "raw exposes Handle",
+            ),
+            (
+                "pub(crate) fn take(c: Channel<client::Msg>) {}",
+                "take exposes Channel",
+            ),
+            (
+                "pub(crate) struct Wrap { pub(crate) inner: SftpSession, size: u64 }",
+                "inner exposes SftpSession",
+            ),
+            (
+                "pub(crate) struct Tuple(pub(crate) Channel<client::Msg>);",
+                "exposes Channel",
+            ),
+            (
+                "pub(crate) type Raw = Handle<Client>;",
+                "Raw exposes Handle",
+            ),
+            (
+                "pub(super) const FLAGS: OpenFlags = OpenFlags::READ;",
+                "FLAGS exposes OpenFlags",
+            ),
+            (
+                "pub(crate) fn path() -> russh_sftp::client::fs::File { todo!() }",
+                "path exposes russh_sftp",
+            ),
+            ("pub(crate) use russh::Channel as RawChannel;", "re-exports"),
+            ("pub use crate::error::DeviceError;", "re-exports"),
+            ("mod helper;", "declares module helper"),
+            ("mod inline { fn f() {} }", "declares module inline"),
+        ] {
+            let found = wire_with(&format!("{SSH_IMPORTS}{sample}"));
+            assert!(
+                found.contains(expected) && found.contains("(R2)"),
+                "not found: {sample}\n{found}"
+            );
+        }
+        // Private items may use the SSH crates freely; pub items that do not name them pass;
+        // constants and variants of the SSH crates are not function values.
+        let allowed = "pub(crate) struct Conn { handle: Handle<Client> }\nfn helper(c: &Channel<client::Msg>) -> Option<SftpSession> { None }\npub(crate) async fn open(&self, path: &str) -> Result<Option<u8>, E> { self.inner.open_with_flags(path, OpenFlags::READ).await }\npub(crate) struct Stat { pub(crate) size: u64, pub(crate) mode: u32 }\nfn k() -> bool { matches!(x, client::Msg::Close) }\n#[cfg(test)]\nmod tests { use super::*; }\n";
+        assert_eq!(
+            wire_with(&format!("{SSH_IMPORTS}{allowed}")),
+            "",
+            "allowed constructs"
+        );
+    }
+
+    /// R1 keeps the SSH crates' names out of every pl-device file other than wire.rs, the
+    /// build script and a would-be submodule of wire.rs included.
+    #[test]
+    fn the_ssh_crates_are_named_nowhere_else_in_pl_device() {
+        for (path, text) in [
+            (
+                "crates/pl-device/src/ssh.rs",
+                "fn f(c: &russh::Channel<russh::client::Msg>) {}\n",
+            ),
+            (
+                "crates/pl-device/src/backup.rs",
+                "use russh_sftp::client::SftpSession;\n",
+            ),
+            (
+                "crates/pl-device/src/ssh/info.rs",
+                "fn f() -> r#russh::Error { todo!() }\n",
+            ),
+            (
+                "crates/pl-device/src/ssh/wire/helper.rs",
+                "use russh::Channel;\n",
+            ),
+            (
+                "crates/pl-device/src/backup/manifest.rs",
+                "type T = russh::client::Handle<()>;\n",
+            ),
+            (
+                "crates/pl-device/build.rs",
+                "fn main() { let _ = russh::Error::Disconnect; }\n",
+            ),
+        ] {
+            let found = rules(&findings(repo(&[(path, text)]).path()));
+            assert!(
+                found.contains(&format!("{path}: only {WIRE} may name the SSH crates (R1)")),
+                "not found: {path}\n{found}"
+            );
+        }
     }
 
     #[test]
