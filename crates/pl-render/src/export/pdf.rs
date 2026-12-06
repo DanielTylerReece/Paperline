@@ -920,9 +920,10 @@ impl Overlay {
     }
 
     /// Adds what was drawn to `pg`: a copy of its resources (the page's own entries kept, so
-    /// resources shared with other pages or inherited are never changed in place) with
-    /// Paperline's ExtGStates, forms, images and fonts under the overlay's prefix, and the content
-    /// stream appended as an overlay. A page with nothing drawn is left untouched.
+    /// resources shared with other pages or inherited are never changed in place; its direct
+    /// dictionaries and arrays copied too, see [`copy_direct`]) with Paperline's ExtGStates,
+    /// forms, images and fonts under the overlay's prefix, and the content stream appended as an
+    /// overlay. A page with nothing drawn is left untouched.
     fn attach(
         self,
         out: &mut PdfDocument,
@@ -937,7 +938,7 @@ impl Overlay {
         let (content, gss, forms) = self.ops.finish();
         let mut page_obj = pg.object();
         let resources = match page_obj.get_dict_inheritable("Resources")? {
-            Some(r) if r.is_dict()? => r.copy_dict()?,
+            Some(r) if r.is_dict()? => copy_direct(&r, 0)?,
             _ => out.new_dict()?,
         };
         // An indirect object, which the page and every form share.
@@ -1013,6 +1014,58 @@ impl Overlay {
         }
         pg.insert_contents(out, &content, true)?;
         Ok(())
+    }
+}
+
+/// Direct dictionaries and arrays nested deeper than this inside a page's resources make the
+/// export fail: MuPDF's parser and graft already recursed through them, so only a hostile file
+/// comes near it (real resources nest two or three levels).
+const MAX_COPY_DEPTH: u32 = 64;
+
+/// A copy of the dictionary or array `obj` (resolved when it is a reference) in which every
+/// direct dictionary and array it holds, at any depth, is copied too; references stay references
+/// and other values are shared (MuPDF never changes them).
+///
+/// Why: when MuPDF renumbers objects on save it rewrites the references inside each live object
+/// in place, once per object holding them. A direct dictionary held by two objects (two pages'
+/// copies of one shared `/Resources`, or a copy and its original still used by a form) is
+/// rewritten twice, and its references end as `null` or point at the wrong object: the pages'
+/// `/Font` entries became `null` and lost their text in other viewers (found by Task C11a).
+///
+/// # Errors
+///
+/// `MuPdf` past [`MAX_COPY_DEPTH`] or for a MuPDF failure.
+fn copy_direct(obj: &PdfObject, depth: u32) -> Result<PdfObject, RenderError> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(RenderError::MuPdf("resources nested too deeply".into()));
+    }
+    let own = |v: &PdfObject| -> Result<bool, RenderError> {
+        Ok(!v.is_indirect()? && (v.is_dict()? || v.is_array()?))
+    };
+    if obj.is_dict()? {
+        let mut copy = obj.copy_dict()?;
+        for i in 0..copy.dict_len()? {
+            let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("resources".into()))?;
+            if let (Some(key), Some(val)) = (copy.get_dict_key(i)?, copy.get_dict_val(i)?)
+                && own(&val)?
+            {
+                copy.dict_put(key, copy_direct(&val, depth + 1)?)?;
+            }
+        }
+        Ok(copy)
+    } else if obj.is_array()? {
+        let mut copy = obj.copy_array()?;
+        for i in 0..copy.len()? {
+            let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("resources".into()))?;
+            if let Some(val) = copy.get_array(i)?
+                && own(&val)?
+            {
+                copy.array_put(i, copy_direct(&val, depth + 1)?)?;
+            }
+        }
+        Ok(copy)
+    } else {
+        Ok(obj.try_clone()?)
     }
 }
 
@@ -1093,6 +1146,100 @@ fn alpha(rgba: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_direct_shares_no_direct_container_and_keeps_references() {
+        let mut doc = PdfDocument::new();
+        let font = doc
+            .add_object(&doc.new_object_from_str("<< /Type /Font >>").unwrap())
+            .unwrap();
+        let res = doc
+            .new_object_from_str(
+                "<< /Font << >> /ProcSet [/PDF [/Text]] /ExtGState << /G << /ca 0.5 >> >> >>",
+            )
+            .unwrap();
+        res.get_dict("Font")
+            .unwrap()
+            .unwrap()
+            .dict_put("F1", font.clone())
+            .unwrap();
+        let copy = copy_direct(&res, 0).unwrap();
+        // Change every nested container of the copy: the original must not see it.
+        copy.get_dict("Font")
+            .unwrap()
+            .unwrap()
+            .dict_put("F2", PdfObject::new_int(1).unwrap())
+            .unwrap();
+        copy.get_dict("ProcSet")
+            .unwrap()
+            .unwrap()
+            .get_array(1)
+            .unwrap()
+            .unwrap()
+            .array_push(PdfObject::new_name("X").unwrap())
+            .unwrap();
+        copy.get_dict("ExtGState")
+            .unwrap()
+            .unwrap()
+            .get_dict("G")
+            .unwrap()
+            .unwrap()
+            .dict_put("CA", PdfObject::new_real(0.5).unwrap())
+            .unwrap();
+        assert!(
+            res.get_dict("Font")
+                .unwrap()
+                .unwrap()
+                .get_dict("F2")
+                .unwrap()
+                .is_none()
+        );
+        let inner = res
+            .get_dict("ProcSet")
+            .unwrap()
+            .unwrap()
+            .get_array(1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inner.len().unwrap(), 1);
+        let g = res
+            .get_dict("ExtGState")
+            .unwrap()
+            .unwrap()
+            .get_dict("G")
+            .unwrap()
+            .unwrap();
+        assert!(g.get_dict("CA").unwrap().is_none());
+        // The reference is still the same object.
+        let f1 = copy
+            .get_dict("Font")
+            .unwrap()
+            .unwrap()
+            .get_dict("F1")
+            .unwrap()
+            .unwrap();
+        assert!(f1.is_indirect().unwrap());
+        assert_eq!(f1.as_indirect().unwrap(), font.as_indirect().unwrap());
+        // A copy through a reference copies the object it names.
+        let shared = doc.add_object(&res).unwrap();
+        let through = copy_direct(&shared, 0).unwrap();
+        assert!(!through.is_indirect().unwrap() && through.is_dict().unwrap());
+    }
+
+    #[test]
+    fn copy_direct_refuses_resources_nested_past_its_depth() {
+        let doc = PdfDocument::new();
+        let nested = |levels: u32| {
+            let src = format!(
+                "<< /A {}1{} >>",
+                "[".repeat(levels as usize),
+                "]".repeat(levels as usize)
+            );
+            doc.new_object_from_str(&src).unwrap()
+        };
+        assert!(copy_direct(&nested(MAX_COPY_DEPTH), 0).is_ok());
+        assert!(copy_direct(&nested(MAX_COPY_DEPTH + 1), 0).is_err());
+    }
 
     #[test]
     fn the_prefix_avoids_every_name_the_page_already_uses() {

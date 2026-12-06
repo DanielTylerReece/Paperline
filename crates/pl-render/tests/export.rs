@@ -1171,6 +1171,141 @@ fn annotations_of_a_grafted_page_are_kept_without_pulling_in_other_pages() {
     );
 }
 
+/// The `/F1` font of `resources` (a `/Resources` dictionary) resolved: it must be the source's
+/// Helvetica, never `null`.
+fn assert_f1_is_helvetica(resources: &mupdf::pdf::PdfObject, what: &str) {
+    let f1 = resources
+        .get_dict("Font")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: no /Font"))
+        .get_dict("F1")
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: no /F1"));
+    assert!(
+        f1.is_dict().unwrap(),
+        "{what}: /F1 is not a font dictionary"
+    );
+    assert_eq!(
+        f1.get_dict("BaseFont").unwrap().unwrap().as_name().unwrap(),
+        b"Helvetica",
+        "{what}"
+    );
+}
+
+#[test]
+fn pages_grafted_from_one_shared_resources_object_keep_their_fonts() {
+    // pl-testkit's PDFs share one /Resources object between their pages. Each exported page with
+    // an overlay gets its own copy of it, and MuPDF rewrites references in place when it
+    // renumbers objects on save: a direct /Font dictionary shared by those copies was renumbered
+    // once per page and ended as `null`, so viewers other than MuPDF lost the pages' text (found
+    // by Task C11a's render demo).
+    let dir = tempfile::tempdir().unwrap();
+    let pages = [0_u16, 90, 180, 270]
+        .into_iter()
+        .enumerate()
+        .map(|(n, rotate)| {
+            let mut p = pdf_page(n as u32, 540.0, 696.0, rotate);
+            p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
+            p
+        })
+        .collect();
+    let out = run(&dir, Some(pdf::rotated_cropped_pdf(1)), pages, None, false);
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 4);
+    for n in 0..4 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+}
+
+#[test]
+fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
+    // Two pages whose one /Resources object is also the /Resources of a form both pages draw
+    // (common in real files): after the export the pages' copies and the form's original are all
+    // live, and none may lose /F1.
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(2, 612.0, 792.0, 5)).unwrap();
+    let mut resources = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap();
+    assert!(
+        resources.is_indirect().unwrap(),
+        "the fixture shares one resources object"
+    );
+    let mut form_dict = src
+        .new_object_from_str("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] >>")
+        .unwrap();
+    form_dict.dict_put("Resources", resources.clone()).unwrap();
+    let form = src
+        .add_stream(
+            &mupdf::Buffer::from_copied_bytes(b"BT /F1 12 Tf 72 40 Td (form text) Tj ET").unwrap(),
+            Some(&form_dict),
+            false,
+        )
+        .unwrap();
+    let mut xobjects = src.new_dict().unwrap();
+    xobjects.dict_put("Fm0", form).unwrap();
+    resources.dict_put("XObject", xobjects).unwrap();
+    for n in 0..2 {
+        let mut page_ref = src.find_page(n).unwrap();
+        let mut contents = src.new_array().unwrap();
+        contents
+            .array_push(page_ref.get_dict("Contents").unwrap().unwrap())
+            .unwrap();
+        let extra = src
+            .add_stream(
+                &mupdf::Buffer::from_copied_bytes(b"q /Fm0 Do Q").unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+        contents.array_push(extra).unwrap();
+        page_ref.dict_put("Contents", contents).unwrap();
+    }
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let pages = (0..2)
+        .map(|n| {
+            let mut p = pdf_page(n, 612.0, 792.0, 0);
+            p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
+            p
+        })
+        .collect();
+    let out = run(&dir, Some(bytes), pages, None, false);
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    for n in 0..2 {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+        let form = res
+            .get_dict("XObject")
+            .unwrap()
+            .unwrap()
+            .get_dict("Fm0")
+            .unwrap()
+            .unwrap();
+        let form_res = form.get_dict("Resources").unwrap().unwrap();
+        assert_f1_is_helvetica(&form_res, &format!("the form on page {n}"));
+        assert!(
+            text(&doc, n).contains("form text"),
+            "page {n}: the form is still drawn"
+        );
+    }
+}
+
 /// A small opaque PNG `w × h`: a red-to-green gradient.
 fn png(w: i32, h: i32) -> Vec<u8> {
     let mut pix =
