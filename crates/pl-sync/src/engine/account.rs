@@ -146,8 +146,9 @@ pub(super) fn write_unpair_marker(path: &Path, delete: bool) -> Result<(), SyncE
     write_durable(path, if delete { b"delete\n" } else { b"keep\n" })
 }
 
-/// `Some(delete)` while an unpair is recorded. Only the exact word `delete` asks for the data to go; anything else
-/// (an oversized or unreadable file among it) still unpairs and keeps the data.
+/// `Some(delete)` while an unpair is recorded. Only the exact word `delete` asks for the data to go; `cancelled` (see
+/// [`cancel_unpair_marker`]) reads as no record; anything else (an oversized or unreadable file among it) still
+/// unpairs and keeps the data.
 pub(super) fn read_unpair_marker(path: &Path) -> Result<Option<bool>, SyncError> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -155,14 +156,32 @@ pub(super) fn read_unpair_marker(path: &Path) -> Result<Option<bool>, SyncError>
         Err(error) => return Err(io(error)),
     };
     let mut bytes = Vec::new();
-    let delete = match std::io::Read::read_to_end(
-        &mut std::io::Read::take(file, MAX_ACCOUNT_FILE),
-        &mut bytes,
-    ) {
-        Ok(_) => bytes.trim_ascii() == b"delete",
-        Err(_) => false,
+    let read =
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_ACCOUNT_FILE), &mut bytes);
+    match read {
+        Ok(_) if bytes.trim_ascii() == b"cancelled" => Ok(None),
+        Ok(_) => Ok(Some(bytes.trim_ascii() == b"delete")),
+        Err(_) => Ok(Some(false)),
+    }
+}
+
+/// Cancels a recorded unpair (B6 re-review R5-m1): removes its marker, or where the directory refuses the unlink,
+/// rewrites the file in place as `cancelled` (which needs only the file's own write permission) and fsyncs it, which
+/// reads as no record. An error only when both fail; a missing marker is fine.
+pub(super) fn cancel_unpair_marker(path: &Path) -> Result<(), SyncError> {
+    let removed = match remove(path) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
     };
-    Ok(Some(delete))
+    let rewritten = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .and_then(|mut file| {
+            file.write_all(b"cancelled\n")?;
+            file.sync_all()
+        });
+    rewritten.map_err(|_| removed)
 }
 
 /// Every account whose deletion a marker records (a name of any other shape is ignored).
@@ -247,6 +266,27 @@ mod tests {
             pending_wipes(&paths).unwrap().is_empty(),
             "not a wipe marker"
         );
+    }
+
+    #[test]
+    fn a_record_whose_directory_refuses_the_unlink_is_cancelled_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(dir.path());
+        let marker = unpair_marker(&paths, "0123456789abcdef0123456789abcdef");
+        write_unpair_marker(&marker, true).unwrap();
+        let servers = marker.parent().unwrap().to_owned();
+        std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let cancelled = cancel_unpair_marker(&marker);
+        std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cancelled.unwrap();
+        assert_eq!(
+            read_unpair_marker(&marker).unwrap(),
+            None,
+            "reads as no record"
+        );
+        cancel_unpair_marker(&marker).unwrap();
+        assert!(!marker.exists(), "removed once the directory allows it");
+        cancel_unpair_marker(&marker).unwrap();
     }
 
     #[test]

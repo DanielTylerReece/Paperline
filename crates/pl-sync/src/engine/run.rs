@@ -275,6 +275,9 @@ pub(crate) struct Engine {
     notices: Vec<SyncNotice>,
     /// The last unpair was asked to delete the account's data but nothing named the account (B6 re-review m4).
     unnamed_wipe: bool,
+    /// The start found recorded deletions (`.wipe` markers): an unpair it finishes again has its deletion recorded
+    /// even when no account names it any more (B6 re-review R5-m2).
+    wipes_found_at_start: bool,
     notifications: Option<(Notifications, mpsc::Receiver<NotifyEvent>)>,
     timer: PollTimer,
     lan: bool,
@@ -316,10 +319,11 @@ fn precedence(notice: &SyncNotice) -> u8 {
         SyncNotice::Sync10 => 2,
         SyncNotice::RePairNeeded => 3,
         SyncNotice::UnpairFailed => 4,
-        SyncNotice::CacheNotDeleted => 5,
-        SyncNotice::LocalDataUnavailable => 6,
-        SyncNotice::ServerBusy => 7,
-        SyncNotice::EmptyAccount => 8,
+        SyncNotice::UnpairRecordStuck => 5,
+        SyncNotice::CacheNotDeleted => 6,
+        SyncNotice::LocalDataUnavailable => 7,
+        SyncNotice::ServerBusy => 8,
+        SyncNotice::EmptyAccount => 9,
     }
 }
 
@@ -467,6 +471,7 @@ impl Engine {
             unpair_at_start: false,
             notices: Vec::new(),
             unnamed_wipe: false,
+            wipes_found_at_start: false,
             notifications: None,
             timer: PollTimer::new(cfg.schedule, Instant::now()),
             lan: false,
@@ -555,7 +560,9 @@ impl Engine {
     }
 
     fn publish(&self) {
-        self.shared.status.store(Arc::new(self.status.clone()));
+        let mut status = self.status.clone();
+        status.unpair_pending = self.unpairing.is_some();
+        self.shared.status.store(Arc::new(status));
     }
 
     fn emit(&self, event: SyncEvent) {
@@ -953,6 +960,13 @@ impl Engine {
     async fn pair(&mut self, code: String) {
         if self.is_running(|job| job == Job::Pair) {
             tracing::debug!("a pairing is already running; the new code is ignored");
+            return;
+        }
+        // A record an unpair left that could not be cleared then (R5-m1) is cleared first, or the pairing is refused:
+        // the next start would otherwise unpair the new pairing.
+        if self.unpairing.is_none() && !self.clear_unpair_record().await {
+            self.publish();
+            self.emit(SyncEvent::PairFailed(PairError::Other(0)));
             return;
         }
         if self.unpairing.is_some() {

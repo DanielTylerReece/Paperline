@@ -2892,3 +2892,175 @@ fn a_recorded_unpair_blocks_mirroring_and_pairing_at_the_next_start_until_it_is_
     });
     let _ = paths;
 }
+
+// --- B6 fix round 6 ---
+
+fn servers_dir(rig: &Rig) -> std::path::PathBuf {
+    Paths::for_tests(rig.dir.path()).data.join("servers")
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn an_unpair_record_that_cannot_be_unlinked_never_deletes_a_later_pairings_token() {
+    // B6 re-review R5-m1: the record of a finished unpair whose directory refuses the unlink is cancelled in place, so
+    // the next start does not unpair the pairing made afterwards.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    let server = rig_server(&rig.cloud);
+    let servers = servers_dir(&rig);
+    keyring.hold_deletes();
+    handle.unpair(false);
+    wait_until(Duration::from_secs(5), "the keyring delete", || {
+        keyring.deletes() >= 1
+    });
+    set_mode(&servers, 0o500);
+    keyring.release_deletes();
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    set_mode(&servers, 0o700);
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    let restarted = rig.restart(MANUAL);
+    let restarted_events = restarted.events();
+    quiet(&restarted_events, Duration::from_millis(1500), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(
+        keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
+        "the later pairing's token stays"
+    );
+    assert!(restarted.status().paired);
+}
+
+#[test]
+fn a_pairing_is_refused_while_an_unpair_record_cannot_be_cleared() {
+    // B6 re-review R5-m1: a record that can be neither removed nor rewritten is shown, and no pairing starts that the
+    // next start would undo.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    let server = rig_server(&rig.cloud);
+    let servers = servers_dir(&rig);
+    keyring.hold_deletes();
+    handle.unpair(false);
+    wait_until(Duration::from_secs(5), "the keyring delete", || {
+        keyring.deletes() >= 1
+    });
+    let record = servers.join(format!("{}.unpair", scope(&server)));
+    set_mode(&record, 0o400);
+    set_mode(&servers, 0o500);
+    keyring.release_deletes();
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    wait_until(Duration::from_secs(2), "the stuck record shown", || {
+        handle.status().notice == Some(SyncNotice::UnpairRecordStuck)
+    });
+    let device_new = rig.hits("/token/json/2/device/new");
+    handle.pair(CODE.to_owned());
+    assert_eq!(
+        wait(&events, Duration::from_secs(5), |e| matches!(
+            e,
+            SyncEvent::Paired(_) | SyncEvent::PairFailed(_)
+        )),
+        SyncEvent::PairFailed(PairError::Other(0))
+    );
+    assert_eq!(
+        rig.hits("/token/json/2/device/new"),
+        device_new,
+        "no pairing started"
+    );
+    assert_eq!(handle.status().notice, Some(SyncNotice::UnpairRecordStuck));
+    set_mode(&servers, 0o700);
+    set_mode(&record, 0o600);
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    assert_eq!(handle.status().notice, None);
+    assert_eq!(markers(rig.dir.path(), "unpair"), 0);
+}
+
+#[test]
+fn rerunning_a_nearly_finished_unpair_raises_no_false_alarm() {
+    // B6 re-review R5-m2: an unpair that had recorded its deletion and removed the account file, but not its own
+    // record, is finished again at the next start; its deletion is not "unnamed".
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let paths = rig.handle.account_paths().unwrap();
+    stop(&rig);
+    let servers = servers_dir(&rig);
+    let key = AccountKey::derive(&server.origin(), ACCOUNT);
+    std::fs::write(
+        servers.join(format!("{}.unpair", scope(&server))),
+        b"delete\n",
+    )
+    .unwrap();
+    std::fs::write(servers.join(format!("{}.wipe", key.0)), b"").unwrap();
+    for file in walk(rig.dir.path())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "account"))
+    {
+        std::fs::remove_file(file).unwrap();
+    }
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    wait_until(Duration::from_secs(5), "the data deleted", || {
+        deleted(&paths)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(handle.status().notice, None, "no false CacheNotDeleted");
+    assert_eq!(markers(rig.dir.path(), "unpair"), 0);
+    assert_eq!(markers(rig.dir.path(), "wipe"), 0);
+}
+
+#[test]
+fn the_status_says_an_unpair_is_pending_until_the_keyring_answers() {
+    // E1: the GUI can say that an unpair waits (an unlock prompt can hold it for minutes), at runtime and at the
+    // next start of a recorded one.
+    let rig = Rig::new(MANUAL);
+    let (keyring, handle, events) = paired_with_keyring(&rig);
+    assert!(!handle.status().unpair_pending);
+    keyring.hold_deletes();
+    handle.unpair(true);
+    wait_until(Duration::from_secs(2), "unpair_pending", || {
+        handle.status().unpair_pending
+    });
+    assert!(handle.status().paired, "still paired meanwhile");
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+    keyring.release_deletes();
+    drop(events);
+    let held = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    held.hold_deletes();
+    let restarted = start(
+        rig.rt.handle(),
+        config(rig_server(&rig.cloud), rig.dir.path(), held.clone(), MANUAL),
+    );
+    let restarted_events = restarted.events();
+    wait_until(
+        Duration::from_secs(2),
+        "unpair_pending at the next start",
+        || restarted.status().unpair_pending,
+    );
+    held.release_deletes();
+    wait(&restarted_events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(!restarted.status().unpair_pending);
+}

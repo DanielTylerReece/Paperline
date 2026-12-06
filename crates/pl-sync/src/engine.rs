@@ -153,6 +153,9 @@ pub struct SyncStatusSnapshot {
     pub downloads: Vec<(DocId, u32, u32)>,
     /// The one notice to show, if any.
     pub notice: Option<SyncNotice>,
+    /// An unpair was asked for (or recorded by an earlier run) and the keyring has not answered yet: the device is
+    /// still paired and its library still shown, until `Unpaired` or `UnpairFailed`.
+    pub unpair_pending: bool,
 }
 
 impl std::fmt::Debug for SyncStatusSnapshot {
@@ -165,13 +168,14 @@ impl std::fmt::Debug for SyncStatusSnapshot {
             .field("fetching", &self.fetching)
             .field("downloads", &self.downloads)
             .field("notice", &self.notice)
+            .field("unpair_pending", &self.unpair_pending)
             .finish()
     }
 }
 
 /// A persistent notice. Several can apply at once; `SyncStatusSnapshot::notice` shows one, in this order: what stops
-/// syncing (`LocalDataNewer`, `TlsUntrusted`, `Sync10`), then `RePairNeeded`, `UnpairFailed`, `CacheNotDeleted`,
-/// `LocalDataUnavailable`, `ServerBusy`, `EmptyAccount`. A notice another hides shows again once that one clears.
+/// syncing (`LocalDataNewer`, `TlsUntrusted`, `Sync10`), then `RePairNeeded`, `UnpairFailed`, `UnpairRecordStuck`,
+/// `CacheNotDeleted`, `LocalDataUnavailable`, `ServerBusy`, `EmptyAccount`. A notice another hides shows again once that one clears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncNotice {
     /// Three 403/429/5xx in a row: "Server busy, retrying".
@@ -195,6 +199,10 @@ pub enum SyncNotice {
     /// "Unpairing failed: the keyring did not delete the device token": still paired. Shown until the next successful
     /// poll, pairing or unpair.
     UnpairFailed,
+    /// "The record of an unpair could not be cleared from this computer": `<data>/servers` refused to remove or
+    /// rewrite it, so pairing is refused (the next start would otherwise unpair the new pairing). Goes once a pairing
+    /// clears it.
+    UnpairRecordStuck,
     /// "The library on this computer could not be opened": the account's catalogue failed to open (not a newer
     /// Paperline's, which is `LocalDataNewer`); opening is tried again with the next adoption.
     LocalDataUnavailable,

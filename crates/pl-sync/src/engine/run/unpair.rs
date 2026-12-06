@@ -82,6 +82,8 @@ impl Engine {
             }
         };
         self.record_unpair(delete).await;
+        // `unpair_pending` from here until the keyring answers.
+        self.publish();
         self.start_unpair_job();
     }
 
@@ -136,16 +138,36 @@ impl Engine {
             Some((key, true)) => Some(account::wipe_marker(&self.paths, &key)),
             _ => None,
         };
-        let removed = blocking(move || {
-            account::remove(&marker)?;
-            match wipe {
-                Some(wipe) => account::remove(&wipe),
-                None => Ok(()),
-            }
+        if let Some(wipe) = wipe
+            && let Err(error) = blocking(move || account::remove(&wipe)).await
+        {
+            tracing::error!(%error, "unpair: the refused request's deletion record was not removed");
+        }
+        if let Err(error) = blocking(move || account::cancel_unpair_marker(&marker)).await {
+            tracing::error!(%error, "unpair: the refused request's record could not be cleared");
+            self.raise(SyncNotice::UnpairRecordStuck);
+        }
+    }
+
+    /// Clears a record no pending unpair owns (one that could not be cleared when its unpair answered). `false` when it
+    /// is still there: shown as `UnpairRecordStuck` (B6 re-review R5-m1).
+    pub(super) async fn clear_unpair_record(&mut self) -> bool {
+        let marker = self.unpair_marker();
+        let cleared = blocking(move || match account::read_unpair_marker(&marker)? {
+            Some(_) => account::cancel_unpair_marker(&marker),
+            None => Ok(()),
         })
         .await;
-        if let Err(error) = removed {
-            tracing::error!(%error, "unpair: the refused request's record was not removed; the next start asks the keyring again");
+        match cleared {
+            Ok(()) => {
+                self.lower(|n| *n == SyncNotice::UnpairRecordStuck);
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, "an unpair's record could not be cleared; pairing is refused until it can be");
+                self.raise(SyncNotice::UnpairRecordStuck);
+                false
+            }
         }
     }
 
@@ -197,7 +219,7 @@ impl Engine {
         let delete_cache = self.unpairing.take().unwrap_or(false);
         let at_start = std::mem::take(&mut self.unpair_at_start);
         match deleted {
-            Ok(()) => self.finish_unpair(delete_cache).await,
+            Ok(()) => self.finish_unpair(delete_cache, at_start).await,
             Err(error) => {
                 tracing::error!(%error, "unpair: the keyring did not delete the device token; still paired");
                 self.forget_unpair_request().await;
@@ -244,7 +266,7 @@ impl Engine {
     /// The device token is gone: nothing of the account runs on, its data is deleted if asked, the request's record
     /// goes, and `Unpaired` is reported. No pairing runs here (an unpair waits for one, and one asked for meanwhile
     /// waits for the unpair); one that somehow still did would be cancelled and reported failed.
-    async fn finish_unpair(&mut self, delete_cache: bool) {
+    async fn finish_unpair(&mut self, delete_cache: bool, at_start: bool) {
         self.stop_notifications();
         let opening = self.opening.take();
         self.drop_held_downloads();
@@ -301,11 +323,19 @@ impl Engine {
         }
         // The token is confirmed gone and the deletions are recorded: the unpair's own record goes last.
         let marker = self.unpair_marker();
-        if let Err(error) = blocking(move || account::remove(&marker)).await {
-            tracing::warn!(%error, "unpair: its record was not removed; the next start deletes the (absent) token again");
-        }
+        let record_stuck = match blocking(move || account::cancel_unpair_marker(&marker)).await {
+            Ok(()) => false,
+            Err(error) => {
+                // Shown, and a pairing refuses to start while it stays (R5-m1).
+                tracing::error!(%error, "unpair: its record could not be cleared");
+                true
+            }
+        };
         self.release_account().await;
-        self.unnamed_wipe = delete_cache && wipe.is_empty();
+        // A recorded unpair finished again at start whose account no longer has an account file: the deletion was
+        // recorded by the run that got that far (R5-m2).
+        self.unnamed_wipe =
+            delete_cache && wipe.is_empty() && !(at_start && self.wipes_found_at_start);
         if self.unnamed_wipe {
             // No account open or opening and no account file: there is no key to delete by (B6 re-review m4).
             tracing::error!(
@@ -318,6 +348,9 @@ impl Engine {
         };
         self.notices.clear();
         self.update_wipe_notice();
+        if record_stuck {
+            self.raise(SyncNotice::UnpairRecordStuck);
+        }
         self.announced = false;
         self.halted = false;
         self.offline_announced = false;

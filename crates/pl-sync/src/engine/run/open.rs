@@ -57,6 +57,7 @@ impl Engine {
         let paths = self.paths.clone();
         match blocking(move || account::pending_wipes(&paths)).await {
             Ok(keys) => {
+                self.wipes_found_at_start = !keys.is_empty();
                 for key in keys {
                     if recorded == Some(true)
                         && stored
@@ -90,14 +91,20 @@ impl Engine {
                 tracing::warn!(%error, "the account file could not be read; the account is adopted online")
             }
         }
+        if let Some(delete) = recorded {
+            self.unpairing = Some(delete);
+            self.unpair_at_start = true;
+        }
+        // With `unpair_pending` when a recorded unpair is finished first.
         self.publish();
         match recorded {
-            Some(delete) => {
-                self.unpairing = Some(delete);
-                self.unpair_at_start = true;
-                self.start_unpair_job();
+            Some(_) => self.start_unpair_job(),
+            None => {
+                // A record cancelled in place (R5-m1) goes once the directory allows it; nothing else is there.
+                let marker = account::unpair_marker(&self.paths, &self.token_key.scope);
+                let _ = blocking(move || account::remove(&marker)).await;
+                self.start_keyring();
             }
-            None => self.start_keyring(),
         }
         self.start_wipes();
         // Resolving the host can take up to 2 s, so the LAN check runs as a job (a poll that finishes first just
