@@ -96,6 +96,13 @@ impl PenRegistry {
     pub(crate) fn geometry(&self, line: &Line) -> Option<StrokeGeom> {
         self.pens.geometry(line)
     }
+
+    /// The colour of a GlyphRange highlight (spec §8.1): [`color_rgba`] of `code` and `argb` with
+    /// the highlighter model's opacity applied to its alpha [I: the tablet's GlyphRange opacity is
+    /// not documented; calibrated with the highlighter]. Task C6.
+    pub(crate) fn highlight_rgba(&self, code: u32, argb: Option<u32>) -> u32 {
+        self.pens.highlight_rgba(code, argb)
+    }
 }
 
 /// The colour of tablet colour code `code` as `0xRRGGBBAA`, straight alpha: code 9 takes the

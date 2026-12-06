@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Tests for the parts of scripts/bench-gate.sh that read files: bench-removed.toml and gungraun's output. The logs
+# Tests for the parts of scripts/bench-gate.sh that read files: bench-removed.toml and gungraun's output, and for the
+# package selection, including the BENCH_GATE_ONLY_PACKAGE switch (whole-gate runs with a stand-in cargo). The logs
 # below are synthetic, in the format of gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real
 # benchmarks are in scripts/guardrail-selftest.sh. Run: scripts/tests/bench-gate.test.sh
 set -euo pipefail
+gate_script="$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
 # shellcheck source=/dev/null # the script is linted on its own
-source "$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
+source "$gate_script"
 unset GITHUB_ACTIONS # set only where a test asks for it (CI sets it for every step)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
@@ -342,6 +344,194 @@ expect 1 "a worker case that ran its worker another number of times makes the co
 stub_exit=2
 expect 1 "an unreadable output is not a pass either" "(worker-calls exit 2)" check_worker_calls "$dir" pl-x crates/pl-x/benches/cases.rs gh/pl-x/gungraun/benches
 unset -f cargo
+
+# --- workspace members ----------------------------------------------------------------------------------------------
+members_of() { workspace_members "$1" >members.got; } # <tree>
+mkdir -p ws1 ws2
+cat >ws1/Cargo.toml <<'EOF'
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[workspace]
+resolver = "3"
+members = [
+    "crates/pl-a", # "crates/commented-out"
+    'crates/pl-b',
+    # "crates/pl-old",
+    "crates/pl-c" ]
+exclude = ["fuzz"]
+
+[workspace.package]
+members = ["crates/not-workspace"]
+EOF
+printf 'crates/pl-a\ncrates/pl-b\ncrates/pl-c\n' >members.want
+expect 0 "workspace_members reads a multi-line members array: literal strings, comments, no other table" "" members_of ws1
+expect 0 "and lists exactly its members" "" cmp members.got members.want
+printf '[package]\nname = "solo"\n\n[workspace]\nmembers = ["crates/one", "crates/two"] # a comment\n' >ws2/Cargo.toml
+printf 'crates/one\ncrates/two\n' >members.want
+expect 0 "workspace_members reads a one-line members array" "" members_of ws2
+expect 0 "and lists exactly its members" "" cmp members.got members.want
+
+# --- package selection and BENCH_GATE_ONLY_PACKAGE, the whole gate --------------------------------------------------
+# scripts/bench-gate.sh runs in a throwaway repository whose cargo is a stand-in: it records each `cargo bench` as
+# `bench <checkout> <package> <save|compare>` (checkout `base` is <base-rev>'s worktree, `gaterepo` the working
+# tree), prints every case the package's cases.rs lists (one id per line here) as gungraun would, and answers
+# `xtask bench-cases` with those lines and `xtask worker-calls` with success. So the packages the gate builds at each
+# revision are read from calls.log. FAKE_IR sets the instructions a compare run measures (default 100, the base's).
+# Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs, no gungraun.rs).
+mkdir -p e2e-bin
+cat >e2e-bin/cargo <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+args=" $* "
+case "$args" in
+  *" -p xtask -- bench-cases "*) cat "${@: -1}" ;;
+  *" -p xtask -- worker-calls "*) ;;
+  *" bench "*)
+    package="" previous=""
+    for a in "$@"; do
+      if [[ "$previous" == -p ]]; then package=$a; fi
+      previous=$a
+    done
+    if [[ "$args" == *" --save-baseline=base "* ]]; then mode=save new=100 old=N/A; else mode=compare new=${FAKE_IR:-100} old=100; fi
+    echo "bench $(basename "$PWD") $package $mode" >>"$FAKE_CARGO_CALLS"
+    crate=$(dirname "$(grep -lx "name = \"$package\"" crates/*/Cargo.toml)")
+    n=0
+    while IFS= read -r id; do
+      printf '%s:(())\n  Instructions:     %s|%s    (No change)\n' "$id" "$new" "$old"
+      n=$((n + 1))
+    done <"$crate/benches/cases.rs"
+    printf '\nGungraun result: Ok. %d without regressions; 0 regressed; 0 filtered; %d benchmarks finished in 0.1s\n' "$n" "$n"
+    ;;
+  *) echo "stand-in cargo: unexpected call: $*" >&2; exit 99 ;;
+esac
+EOF
+chmod +x e2e-bin/cargo
+: >e2e.gitconfig
+git init -q -b main gaterepo
+printf '[workspace]\nresolver = "3"\nmembers = [\n    "crates/pl-a",\n    "crates/pl-b",\n    "crates/pl-c",\n    "crates/pl-d",\n]\n' >gaterepo/Cargo.toml
+mk_crate gaterepo pl-a pl-a && mk_crate gaterepo pl-b pl-b && mk_crate gaterepo pl-c pl-c no-bench && mk_crate gaterepo pl-d pl-d no-bench
+printf 'gungraun::benches::one case\ngungraun::benches::two case\n' >gaterepo/crates/pl-a/benches/cases.rs
+printf 'gungraun::benches::one case\n' >gaterepo/crates/pl-b/benches/cases.rs
+printf 'gungraun::benches::one case\n' >gaterepo/crates/pl-d/benches/cases.rs
+rmdir gaterepo/crates/pl-c/benches
+(
+  cd gaterepo
+  export GIT_CONFIG_GLOBAL="$dir/e2e.gitconfig"
+  git config user.name t && git config user.email 0+t@users.noreply.github.com && git config commit.gpgsign false
+  git add -A && git commit -q -m fixture
+)
+whole_gate() { # [<VAR=value>...]: scripts/bench-gate.sh HEAD in the throwaway repository, its cargo calls in calls.log
+  : >calls.log
+  (cd gaterepo && env -u GITHUB_JOB -u GITHUB_ACTIONS -u BENCH_GATE_ONLY_PACKAGE PATH="$dir/e2e-bin:$PATH" \
+    FAKE_CARGO_CALLS="$dir/calls.log" CARGO_TARGET_DIR="$dir/target" GIT_CONFIG_GLOBAL="$dir/e2e.gitconfig" "$@" \
+    bash "$gate_script" HEAD)
+}
+printf 'bench base pl-a save\nbench base pl-b save\nbench gaterepo pl-a compare\nbench gaterepo pl-b compare\n' >every.calls
+printf 'bench base pl-b save\nbench gaterepo pl-b compare\n' >only-b.calls
+restricted_line='bench-gate: restricted to pl-b (guardrail self-test only)'
+
+# `lacks` reads the output of the last `expect`, so it follows the gate run directly.
+expect 0 "unset: the gate compares every gungraun package" "bench-gate: no regression against HEAD" whole_gate
+lacks "and says nothing about a restriction" "restricted to"
+expect 0 "and builds each one at base and head, as before the switch existed" "" cmp calls.log every.calls
+expect 0 "empty: the same as unset" "bench-gate: pl-b: 1 of 1 benchmarks at" whole_gate BENCH_GATE_ONLY_PACKAGE=
+lacks "and nothing said about a restriction" "restricted to"
+expect 0 "every package built at base and head" "" cmp calls.log every.calls
+expect 0 "unset in the CI bench-gate job: unchanged" "bench-gate: pl-a: 2 of 2 benchmarks at" whole_gate GITHUB_JOB=bench-gate
+expect 0 "every package built at base and head" "" cmp calls.log every.calls
+
+expect 0 "set (in the guardrails job): the gate compares that one package" "bench-gate: pl-b: 1 of 1 benchmarks at" \
+  whole_gate GITHUB_JOB=guardrails BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "no other package is mentioned" "pl-a"
+expect 0 "its first line says so" "" test "$(head -n 1 out)" == "$restricted_line"
+expect 0 "and only that package is built, at base and at head" "" cmp calls.log only-b.calls
+
+expect 0 "set in a local run (GITHUB_JOB unset): honoured" "$restricted_line" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+expect 0 "set with GITHUB_JOB empty: honoured as a local run" "$restricted_line" \
+  whole_gate GITHUB_JOB= BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+# guardrails, the one CI job the switch is honoured in, must be the guardrails job's id in the workflow.
+expect 0 "guardrails is a job id in .github/workflows/ci.yml" "" \
+  grep -qx '  guardrails:' "$(dirname "$gate_script")/../.github/workflows/ci.yml"
+
+# Every other CI job is refused: the bench-gate job, a renamed one, any other.
+expect 2 "set in the CI bench-gate job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI bench-gate job" \
+  whole_gate GITHUB_JOB=bench-gate BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a renamed bench-gate job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI bench job" \
+  whole_gate GITHUB_JOB=bench BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in another CI job: refused" "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI lint job" \
+  whole_gate GITHUB_JOB=lint BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a job whose id only starts with guardrails: refused" \
+  "BENCH_GATE_ONLY_PACKAGE=pl-b is refused in the CI guardrails-old job" \
+  whole_gate GITHUB_JOB=guardrails-old BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 1 "before anything is built" "" test -s calls.log
+# Under GitHub Actions an empty or missing GITHUB_JOB is never taken for a local run; the guardrails job still passes.
+gha_refusal='BENCH_GATE_ONLY_PACKAGE=pl-b is refused: GITHUB_ACTIONS is set but GITHUB_JOB is empty'
+expect 2 "set in a CI step with GITHUB_JOB empty: refused" "$gha_refusal" \
+  whole_gate GITHUB_ACTIONS=true GITHUB_JOB= BENCH_GATE_ONLY_PACKAGE=pl-b
+lacks "and without claiming a restriction" "restricted to"
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set in a CI step with GITHUB_JOB unset: refused" "$gha_refusal" \
+  whole_gate GITHUB_ACTIONS=true BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 1 "before anything is built" "" test -s calls.log
+expect 0 "set in the guardrails job under GitHub Actions: honoured" "$restricted_line" \
+  whole_gate GITHUB_ACTIONS=true GITHUB_JOB=guardrails BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "only that package is built" "" cmp calls.log only-b.calls
+
+# The verdict line at the end of a restricted run names the restriction too; an unrestricted run's is unchanged.
+expect 0 "unrestricted, no regression" "" whole_gate
+expect 0 "the last line is the verdict, unchanged" "" test "$(tail -n 1 out)" == "bench-gate: no regression against HEAD"
+expect 0 "restricted, no regression" "" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: no regression against HEAD (restricted to pl-b)"
+expect 3 "unrestricted, a regression" "bench-gate: pl-a: REGRESSION" whole_gate FAKE_IR=200
+expect 0 "the verdict line is unchanged" "" test "$(tail -n 1 out)" == "bench-gate: REGRESSION against HEAD"
+expect 3 "restricted, a regression" "bench-gate: pl-b: REGRESSION" whole_gate FAKE_IR=200 BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: REGRESSION against HEAD (restricted to pl-b)"
+expect 1 "unrestricted, incomplete (a case measured 0 instructions)" "measured 0 Callgrind instructions" whole_gate FAKE_IR=0
+expect 0 "the verdict line is unchanged" "" \
+  test "$(tail -n 1 out)" == "bench-gate: INCOMPLETE comparison against HEAD: see the reasons above"
+expect 1 "restricted, incomplete" "measured 0 Callgrind instructions" whole_gate FAKE_IR=0 BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the verdict line names the restriction" "" \
+  test "$(tail -n 1 out)" == "bench-gate: INCOMPLETE comparison against HEAD (restricted to pl-b): see the reasons above"
+expect 2 "set to an unknown package: refused" "BENCH_GATE_ONLY_PACKAGE=pl-nope is not a member of the workspace" \
+  whole_gate BENCH_GATE_ONLY_PACKAGE=pl-nope
+expect 1 "before anything is built" "" test -s calls.log
+mk_crate gaterepo pl-x pl-x && printf 'gungraun::benches::one case\n' >gaterepo/crates/pl-x/benches/cases.rs
+expect 2 "set to a crate with a bench that is not a workspace member: refused" \
+  "BENCH_GATE_ONLY_PACKAGE=pl-x is not a member of the workspace" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-x
+expect 1 "before anything is built" "" test -s calls.log
+rm -r gaterepo/crates/pl-x
+expect 2 "set to a member without benches/cases.rs: refused" "BENCH_GATE_ONLY_PACKAGE=pl-c: crates/pl-c has no benches/cases.rs" \
+  whole_gate BENCH_GATE_ONLY_PACKAGE=pl-c
+expect 1 "before anything is built" "" test -s calls.log
+expect 2 "set to a member without a gungraun bench: refused" "BENCH_GATE_ONLY_PACKAGE=pl-d: crates/pl-d has no benches/gungraun.rs" \
+  whole_gate BENCH_GATE_ONLY_PACKAGE=pl-d
+expect 1 "before anything is built" "" test -s calls.log
+
+# bench-removed.toml entries are checked against every package, restricted or not.
+printf '[[removed]]\npackage = "pl-a"\nid = "gungraun::benches::gone case"\nreason = "test"\n' >gaterepo/bench-removed.toml
+expect 0 "set: a bench-removed.toml entry for another package is still accepted" "bench-gate: no regression against HEAD" \
+  whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "and only that package is built" "" cmp calls.log only-b.calls
+rm gaterepo/bench-removed.toml
+# A package renamed in place is restricted by its working-tree name, and compared against its base results.
+sed -i 's/^name = "pl-b"$/name = "pl-b2"/' gaterepo/crates/pl-b/Cargo.toml
+printf 'bench base pl-b save\nbench gaterepo pl-b2 compare\n' >only-b2.calls
+expect 0 "set to a package renamed in place: compared under its new name" \
+  "bench-gate: pl-b (crates/pl-b) is named pl-b2 in the working tree, compared as pl-b2" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b2
+expect 0 "built as pl-b at base and pl-b2 at head" "" cmp calls.log only-b2.calls
+printf 'bench base pl-a save\nbench gaterepo pl-a compare\n' >only-a.calls
+expect 0 "set to another package: compared alone" "bench-gate: pl-a: 2 of 2 benchmarks at" whole_gate BENCH_GATE_ONLY_PACKAGE=pl-a
+lacks "and the rename of a package not compared is not reported" "pl-b2"
+expect 0 "only that package is built" "" cmp calls.log only-a.calls
+git -C gaterepo checkout -q -- crates/pl-b/Cargo.toml
 
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"

@@ -25,6 +25,10 @@ pub(crate) mod queue;
 pub mod tiles;
 mod worker;
 
+/// Info's page boxes for `geom`'s agreement tests (MuPDF's layout against `PageGeometry`).
+#[cfg(test)]
+pub(crate) use jobs::page_info;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -61,7 +65,8 @@ pub fn level_scale(level: i8) -> f32 {
 const LEVELS: usize = (MAX_LEVEL as i16 - MIN_LEVEL as i16 + 1) as usize;
 
 /// [`level_scale`] of every level from `MIN_LEVEL` to `MAX_LEVEL`, evaluated at compile time.
-const LEVEL_SCALES: [f32; LEVELS] = {
+/// `geom::MAX_PAGE_PT` is derived from its last entry.
+pub(crate) const LEVEL_SCALES: [f32; LEVELS] = {
     let mut table = [0.0_f32; LEVELS];
     let mut rest: &mut [f32] = &mut table;
     let mut level = MIN_LEVEL;

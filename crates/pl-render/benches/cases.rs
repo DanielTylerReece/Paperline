@@ -268,10 +268,198 @@ macro_rules! cases {
             }
             // --- end c5 ---
             // --- c6: ink ---
+            p10_capsule_200x100 => pl_render::ink::tessellate_page {
+                // P10 (≤ 3 ms, one core, 1,000 × 100) is asserted in tests/budgets.rs; this one-chunk case is its regression gate
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| (F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::pen_page(10, 15, 200, 100))).as_ref().ok().and_then(|f| f.scene().ok()), pl_render::pens::PenRegistry::builtin()))
+                },
+                run: |s: &'static (Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)| s.0.as_ref().map(|scene| pl_render::ink::tessellate_page(scene, &s.1, 0.25, 0)),
+            }
+            p11_translucent_200x100 => pl_render::ink::tessellate_page {
+                // P11: ≤ 20 ms at 1,000 × 100, tests/budgets.rs
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| (F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::pen_page(11, 18, 200, 100))).as_ref().ok().and_then(|f| f.scene().ok()), pl_render::pens::PenRegistry::builtin()))
+                },
+                run: |s: &'static (Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)| s.0.as_ref().map(|scene| pl_render::ink::tessellate_page(scene, &s.1, 0.25, 0)),
+            }
+            p12_dense_20000 => pl_render::ink::tessellate_page {
+                // P12: ≤ 8 ms wall, interactive pool (strokes of up to 200 points: 100 lines, one chunk)
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| (F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::dense_page(12, 20_000))).as_ref().ok().and_then(|f| f.scene().ok()), pl_render::pens::PenRegistry::builtin()))
+                },
+                run: |s: &'static (Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry)| s.0.as_ref().map(|scene| pl_render::ink::tessellate_page(scene, &s.1, 0.25, 0)),
+            }
+            tessellate_page_cancellable => pl_render::ink::tessellate_page_cancellable {
+                // Not stale (counter equal to the epoch): one chunk of 100 ballpoint strokes of 50 points.
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry, std::sync::atomic::AtomicU64)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| (F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::pen_page(13, 15, 100, 50))).as_ref().ok().and_then(|f| f.scene().ok()), pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicU64::new(0)))
+                },
+                run: |s: &'static (Option<pl_format::rm::scene::SceneView<'static>>, pl_render::pens::PenRegistry, std::sync::atomic::AtomicU64)| s.0.as_ref().and_then(|scene| pl_render::ink::tessellate_page_cancellable(scene, &s.1, 0.25, 0, &s.2)),
+            }
+            mesh_cache_new => pl_render::ink::cache::MeshCache::new {
+                setup: pl_render::ink::cache::MESH_BUDGET,
+                run: |budget: u64| pl_render::ink::cache::MeshCache::new(budget),
+            }
+            mesh_cache_insert => pl_render::ink::cache::MeshCache::insert {
+                // A small page (10 ballpoint strokes of 10 points) into an empty cache; the cache is
+                // returned so its drop stays outside the measurement.
+                setup: {
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let mut b = pl_render::ink::MeshBuilder::new(0, 0.25, 0);
+                    let file = pl_format::rm::file::RmFile::parse(&pl_format::fixtures::pen_page(14, 15, 10, 10)).unwrap();
+                    let scene = file.scene().unwrap();
+                    scene.layers().iter().flat_map(|l| l.items.iter())
+                        .filter_map(|item| match item { pl_format::rm::scene::ItemView::Line(line) => Some(line), _ => None })
+                        .for_each(|line| pens.model(line.line.tool).into_iter().for_each(|m| pl_render::pens::PenModel::emit(m, line, &mut b)));
+                    let ink = pl_render::ink::PageInk { meshes: b.finish(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: scene.flags(), over_budget: false };
+                    (pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET), std::sync::Arc::new(ink))
+                },
+                run: |i: (pl_render::ink::cache::MeshCache, std::sync::Arc<pl_render::ink::PageInk>)| { let (cache, ink) = i; pl_render::ink::cache::MeshCache::insert(&cache, pl_render::geom::DocKey(1), 0, ink); cache },
+            }
+            mesh_cache_get => pl_render::ink::cache::MeshCache::get {
+                setup: {
+                    let cache = pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET);
+                    let ink = pl_render::ink::PageInk { meshes: Vec::new(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: Default::default(), over_budget: false };
+                    cache.insert(pl_render::geom::DocKey(1), 0, std::sync::Arc::new(ink));
+                    cache
+                },
+                run: |c: &pl_render::ink::cache::MeshCache| pl_render::ink::cache::MeshCache::get(c, pl_render::geom::DocKey(1), 0),
+            }
+            mesh_cache_set_visible => pl_render::ink::cache::MeshCache::set_visible {
+                // Replaces a document's three visible pages with three others.
+                setup: {
+                    let cache = pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET);
+                    cache.set_visible(pl_render::geom::DocKey(1), &[0, 1, 2]);
+                    cache
+                },
+                run: |c: &pl_render::ink::cache::MeshCache| pl_render::ink::cache::MeshCache::set_visible(c, pl_render::geom::DocKey(1), &[3, 4, 5]),
+            }
+            mesh_cache_evict_doc => pl_render::ink::cache::MeshCache::evict_doc {
+                // Eight pages of one document; the shared page is also held by the input, so evicting
+                // frees nothing inside the measurement.
+                setup: {
+                    let cache = pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET);
+                    let ink = std::sync::Arc::new(pl_render::ink::PageInk { meshes: Vec::new(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: Default::default(), over_budget: false });
+                    (0..8).for_each(|p| cache.insert(pl_render::geom::DocKey(1), p, std::sync::Arc::clone(&ink)));
+                    (cache, ink)
+                },
+                run: |c: &(pl_render::ink::cache::MeshCache, std::sync::Arc<pl_render::ink::PageInk>)| pl_render::ink::cache::MeshCache::evict_doc(&c.0, pl_render::geom::DocKey(1)),
+            }
+            mesh_cache_set_mode => pl_render::ink::cache::MeshCache::set_mode {
+                // Halving with eight cached pages (still held by the input, so nothing is freed).
+                setup: {
+                    let cache = pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET);
+                    let ink = std::sync::Arc::new(pl_render::ink::PageInk { meshes: Vec::new(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: Default::default(), over_budget: false });
+                    (0..8).for_each(|p| cache.insert(pl_render::geom::DocKey(1), p, std::sync::Arc::clone(&ink)));
+                    (cache, ink)
+                },
+                run: |c: &(pl_render::ink::cache::MeshCache, std::sync::Arc<pl_render::ink::PageInk>)| pl_render::ink::cache::MeshCache::set_mode(&c.0, pl_render::pool::MemoryMode::Hidden),
+            }
+            mesh_cache_weight => pl_render::ink::cache::MeshCache::weight {
+                setup: {
+                    let cache = pl_render::ink::cache::MeshCache::new(pl_render::ink::cache::MESH_BUDGET);
+                    let ink = pl_render::ink::PageInk { meshes: Vec::new(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: Default::default(), over_budget: false };
+                    cache.insert(pl_render::geom::DocKey(1), 0, std::sync::Arc::new(ink));
+                    cache
+                },
+                run: |c: &pl_render::ink::cache::MeshCache| pl_render::ink::cache::MeshCache::weight(c),
+            }
+            weight_of => pl_render::ink::cache::weight_of {
+                // The ink of a small page (10 ballpoint strokes of 10 points).
+                setup: {
+                    let pens = pl_render::pens::PenRegistry::builtin();
+                    let mut b = pl_render::ink::MeshBuilder::new(0, 0.25, 0);
+                    let file = pl_format::rm::file::RmFile::parse(&pl_format::fixtures::pen_page(14, 15, 10, 10)).unwrap();
+                    let scene = file.scene().unwrap();
+                    scene.layers().iter().flat_map(|l| l.items.iter())
+                        .filter_map(|item| match item { pl_format::rm::scene::ItemView::Line(line) => Some(line), _ => None })
+                        .for_each(|line| pens.model(line.line.tool).into_iter().for_each(|m| pl_render::pens::PenModel::emit(m, line, &mut b)));
+                    pl_render::ink::PageInk { meshes: b.finish(), highlights: Vec::new(), anchored: Vec::new(), images: Vec::new(), flags: scene.flags(), over_budget: false }
+                },
+                run: |ink: &pl_render::ink::PageInk| pl_render::ink::cache::weight_of(ink),
+            }
             // --- end c6 ---
             // --- c7: geometry ---
+            // A 2,400-page PDF document (pages 0, 1199 and 2399 annotated) with one Info box per
+            // page, built once in `static`s because the `FileRef`s borrow their names; `run` only
+            // describes it and returns the descriptors.
+            describe_pages_2400 => pl_render::geom::describe_pages {
+                setup: {
+                    static N: std::sync::OnceLock<Vec<(String, pl_format::ids::Hash)>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<(pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)> = std::sync::OnceLock::new();
+                    S.get_or_init(|| {
+                        let doc = pl_format::fixtures::pdf_shell(6, b"%PDF placeholder".to_vec(), 2400, &[0, 1199, 2399]);
+                        let names = N.get_or_init(|| doc.files.iter().map(|(n, b)| (n.clone(), pl_format::ids::Hash::of(b))).collect());
+                        let content = pl_format::json::Content::parse(&doc.files.iter().find(|(n, _)| n.ends_with(".content")).unwrap().1).unwrap();
+                        let files = names.iter().map(|(n, h)| pl_render::geom::FileRef { name: n, hash: *h }).collect();
+                        let rotations = [0_u16, 90, 180, 270];
+                        let pages = (0..2400).map(|i| pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: rotations[i % 4] }).collect();
+                        (content, files, pl_render::geom::PdfInfo { pages })
+                    })
+                },
+                run: |s: &'static (pl_format::json::Content, Vec<pl_render::geom::FileRef<'static>>, pl_render::geom::PdfInfo)| pl_render::geom::describe_pages(pl_render::geom::DocKey(1), &s.0, &s.1, Some(&s.2)),
+            }
+            page_geometry_note => pl_render::geom::PageGeometry::note {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H) },
+            }
+            page_geometry_pdf_backed => pl_render::geom::PageGeometry::pdf_backed {
+                setup: pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 },
+                run: |b: &pl_render::geom::PdfPageBox| pl_render::geom::PageGeometry::pdf_backed(3, b),
+            }
+            page_geometry_epub_pending => pl_render::geom::PageGeometry::epub_pending {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::geom::PageGeometry::epub_pending() },
+            }
+            page_geometry_units_to_pt => pl_render::geom::PageGeometry::units_to_pt {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::units_to_pt(g, 500.5, 1800.25),
+            }
+            page_geometry_pt_to_units => pl_render::geom::PageGeometry::pt_to_units {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::pt_to_units(g, 306.5, 400.25),
+            }
+            page_geometry_page_rect => pl_render::geom::PageGeometry::page_rect {
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::page_rect(g),
+            }
+            page_geometry_extend_content => pl_render::geom::PageGeometry::extend_content {
+                // Ink below and left of the page: two edges move.
+                setup: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H),
+                run: |g: &mut pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::extend_content(g, pl_render::geom::Rect { x: -900.0, y: 1800.0, w: 100.0, h: 900.0 }),
+            }
+            page_geometry_raster_px => pl_render::geom::PageGeometry::raster_px {
+                setup: pl_render::geom::PageGeometry::pdf_backed(3, &pl_render::geom::PdfPageBox { crop_w_pt: 540.0, crop_h_pt: 696.0, rotate: 90 }),
+                run: |g: &pl_render::geom::PageGeometry| pl_render::geom::PageGeometry::raster_px(g, 4),
+            }
             // --- end c7 ---
             // --- c8: templates ---
+            // "P Dots S" at the note size: the largest built-in drawing (1,376 dots).
+            builtin_template => pl_render::template_draw::builtin_template {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::builtin_template("P Dots S", 1404.0, 1872.0) },
+            }
+            template_names => pl_render::template_draw::template_names {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::template_names() },
+            }
+            // An invented Methods template (one rule repeated down the page, 30 rows at the note
+            // size), parsed in setup and borrowed.
+            methods_prims => pl_render::template_draw::methods_prims {
+                setup: pl_format::template::Template::parse(br#"{"name":"Paperline test rules","author":"Paperline tests","templateVersion":"1.0.0","formatVersion":1,
+                    "categories":[],"labels":[],"orientation":"portrait","constants":[{"step":64}],
+                    "items":[{"type":"group","boundingBox":{"x":0,"y":0,"width":"templateWidth","height":"step"},"repeat":{"rows":"down"},
+                    "children":[{"type":"path","data":["M",0,0,"L","templateWidth",0],"strokeWidth":2}]}]}"#).unwrap(),
+                run: |t: &pl_format::template::Template| pl_render::template_draw::methods_prims(t, 1404.0, 1872.0),
+            }
             // --- end c8 ---
             // --- c9: thumbnails ---
             // --- end c9 ---
