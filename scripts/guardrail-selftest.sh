@@ -7,9 +7,11 @@
 #   bench:    scripts/bench-gate.sh passes the unchanged tree, exits 3 on a deliberate regression of >= +5 %
 #             instructions, exits 1 when a case that ran at the base is renamed (so never compared), passes a case
 #             removed and listed in bench-removed.toml, and passes a new case as new, each run restricted to pl-render
-#             (BENCH_GATE_ONLY_PACKAGE, which every CI job but guardrails refuses); `cargo xtask bench-coverage`
-#             passes the tree and fails a pub fn without a benchmark. scripts/tests/bench-gate.test.sh covers the
-#             gate's parsing (the removal list, new metrics and tools) and package selection with synthetic output;
+#             (BENCH_GATE_ONLY_PACKAGE, which every CI job but guardrails refuses) and run on a commit of the clone
+#             that keeps only pl-render's M0 cases (keep_cases), so these runs cost the same however many cases
+#             pl-render gains; `cargo xtask bench-coverage` passes the tree and fails a pub fn without a benchmark.
+#             scripts/tests/bench-gate.test.sh covers the gate's parsing (the removal list, new metrics and tools),
+#             its package selection with synthetic output, and keep_cases;
 #   identity: scripts/check-identity.sh passes the clean history; a non-noreply email is refused by the hook and,
 #             forced through, fails check-identity.sh.
 # The secret checks run with a no-rules GITLEAKS_CONFIG exported and the first bench-gate run with a GUNGRAUN_FILTER,
@@ -18,6 +20,62 @@
 # Needs gitleaks, valgrind, gungraun-runner 0.20.1 and flock. Exit: 0 = every check passed, 1 = a check failed,
 # 2 = a setup step failed (nothing was proven).
 set -Eeuo pipefail
+
+# keep_cases <cases.rs> <id>...: prints <cases.rs> with only the listed cases left in its case list, each verbatim and
+# in file order. It reads the layout every cases.rs has: the case list opens on the line holding `pl_bench::benches! {`
+# and closes at the next line that is `}` indented 8 spaces; a case starts at a line `<id> => ` indented 12 spaces and
+# ends at the next line that is `}` indented 12 spaces (lines inside a case are indented further). Every other line of
+# the list (other cases, comments) is dropped; the lines around the list are kept. Returns 1, saying why on stderr, when
+# an id is not an identifier, is not exactly one case of the list, or opens no block on its own line, or when the file
+# does not have that layout. The bench section below checks the result with `cargo xtask bench-cases`.
+keep_cases() {
+  local file=$1 id
+  shift
+  if (($# == 0)); then
+    echo "keep_cases: no case ids given" >&2
+    return 1
+  fi
+  for id in "$@"; do
+    if [[ ! "$id" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "keep_cases: '$id' is not a case id" >&2
+      return 1
+    fi
+  done
+  if [[ ! -f "$file" ]]; then
+    echo "keep_cases: $file: no such file" >&2
+    return 1
+  fi
+  awk -v ids="$*" -v file="$file" '
+    function refuse(why) { print "keep_cases: " file ": " why > "/dev/stderr"; bad = 1; exit 1 }
+    function unclosed(where) { refuse("case " id " (line " opened ") is not closed by a } line at its own indentation before " where) }
+    BEGIN { n = split(ids, list, " "); for (i = 1; i <= n; i++) count[list[i]] = 0 }
+    state == "after" { print; next }
+    state == "" { print; if (index($0, "pl_bench::benches! {")) { state = "list"; list_line = FNR }; next }
+    $0 == "        }" { if (keep) unclosed("the case list closes"); print; state = "after"; next }
+    /^            [A-Za-z_][A-Za-z0-9_]* => / {
+      if (keep) unclosed("the next case starts")
+      id = $0; sub(/^ +/, "", id); sub(/ .*/, "", id)
+      if (!(id in count)) next
+      count[id]++
+      if ($0 !~ /\{[[:space:]]*$/) refuse("case " id " (line " FNR ") does not open a block: its line must end in {")
+      keep = 1; opened = FNR; print; next
+    }
+    keep { print; if ($0 == "            }") keep = 0; next }
+    { next }
+    END {
+      if (bad) exit 1
+      if (state == "") refuse("no case list (no line holding pl_bench::benches! {)")
+      if (state == "list") refuse("the case list (line " list_line ") is never closed by a } line indented 8 spaces")
+      for (i = 1; i <= n; i++) {
+        if (count[list[i]] == 0) refuse(list[i] " is not a case in the case list")
+        if (count[list[i]] > 1) refuse(list[i] " is declared " count[list[i]] " times in the case list")
+      }
+    }' "$file"
+}
+
+# Sourced by scripts/tests/bench-gate.test.sh: define the functions above, run nothing.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 # Any failure not handled below is a broken setup step (clone, hook install, branch switch, reset), never a check
 # result: report it and exit 2. A failing command substitution exits quietly; the shell that waited on it reports.
 # shellcheck disable=SC2329 # invoked by trap ERR
@@ -96,10 +154,11 @@ fake_key_found() { # $log holds a gitleaks --verbose finding of rule github-pat 
     /^File:[[:space:]]+fake-key\.txt$/ { file = 1 }
     END { exit !(found || (rule && file)) }'
 }
-reset_to_start() { # back to the start commit with a clean tree, whatever the last check left behind
-  git switch --quiet --discard-changes --detach "$start"
+reset_to() { # <commit>: back to <commit> with a clean tree, whatever the last check left behind
+  git switch --quiet --discard-changes --detach "$1"
   git clean --quiet -fd
 }
+reset_to_start() { reset_to "$start"; }
 
 # Secrets. The fake GitHub token is generated now, so no key-shaped string is ever stored in the repo, and every
 # gitleaks run redacts it and writes only to $log, so it is never printed either.
@@ -132,13 +191,31 @@ else
 fi
 reset_to_start
 
-# Bench gate. Every probe below edits only pl-render, so each run is restricted to it with BENCH_GATE_ONLY_PACKAGE
-# (bench_gate_only, which also checks the run said so). Every CI job but guardrails refuses that switch, so the CI
-# bench-gate job always compares every crate; the check after these runs shows it. The unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown
-# to ignore the environment: it must still compare every case pl-render declares. The regression adds about eight
-# instructions per segment to stroke_polyline; the result is unchanged.
+# Bench gate. Every probe below edits only pl-render's M0 cases (stroke_polyline, test_mesh), so each run is restricted
+# to pl-render with BENCH_GATE_ONLY_PACKAGE (bench_gate_only, which also checks the run said so). Every CI job but
+# guardrails refuses that switch, so the CI bench-gate job always compares every crate; the check after these runs
+# shows it. The runs start from a commit of the clone (a setup step) whose cases.rs keeps only the two M0 cases, so
+# each run builds and measures two cases at both revisions, however many cases pl-render gains. The probes still edit
+# the real cases.rs and mesh.rs, and the gate runs pl-render's own gungraun bench, as the CI bench-gate job does. The
+# unchanged tree runs with a GUNGRAUN_FILTER exported that keeps one case, so the gate is also shown to ignore the
+# environment: it must still compare every case pl-render declares. The regression adds about eight instructions per
+# segment to stroke_polyline; the result is unchanged.
 mesh=crates/pl-render/src/mesh.rs
 cases=crates/pl-render/benches/cases.rs
+m0_ids=$'gungraun::benches::stroke_polyline case\ngungraun::benches::test_mesh case'
+if ! keep_cases "$cases" stroke_polyline test_mesh >"$work/m0-cases.rs"; then
+  echo "guardrail self-test: cannot keep only the M0 cases of $cases (see above)" >&2
+  exit 2
+fi
+cp "$work/m0-cases.rs" "$cases"
+# --no-verify: a setup commit, not a check (the hook is tested above and below).
+git commit --quiet --no-verify -m 'test: pl-render keeps only its M0 benchmark cases' -- "$cases"
+m0=$(git rev-parse HEAD)
+declared_ids=$(cargo run --locked --quiet -p xtask -- bench-cases "$cases")
+if [[ "$declared_ids" != "$m0_ids" ]]; then
+  echo "guardrail self-test: $cases should declare only the M0 cases now, but declares: ${declared_ids//$'\n'/, }" >&2
+  exit 2
+fi
 restricted='bench-gate: restricted to pl-render (guardrail self-test only)'
 gate_runs=0
 unrestricted=0
@@ -148,7 +225,7 @@ bench_gate_only() { # [<VAR=value>...]: `run scripts/bench-gate.sh HEAD` restric
   gate_runs=$((gate_runs + 1))
   if [[ "$(head -n 1 "$log")" != "$restricted" ]]; then unrestricted=$((unrestricted + 1)); fi
 }
-declared=$(cargo run --locked --quiet -p xtask -- bench-cases "$cases" | wc -l)
+declared=$(wc -l <<<"$declared_ids")
 bench_gate_only GUNGRAUN_FILTER='*::test_mesh::*'
 verdict "bench-gate compares every case of an unchanged tree, ignoring GUNGRAUN_FILTER" 0 \
   "bench-gate: pl-render: $declared of $declared benchmarks at"
@@ -167,7 +244,7 @@ else
   fail "bench-gate fails a deliberate instruction regression (cannot apply the regression patch to $mesh)"
   fail "the regression is >= +5 % instructions (no regression patch)"
 fi
-reset_to_start
+reset_to "$m0"
 
 # Bench gate, benchmark identity. gungraun records a baseline for a case it has none for instead of comparing it, so a
 # renamed case would never be compared. Here the renamed case also measures 25 % more points, a regression that no
@@ -181,7 +258,7 @@ if [[ -f "$cases" ]] &&
 else
   fail "bench-gate fails a renamed case that hides a regression (cannot rename the case in $cases)"
 fi
-reset_to_start
+reset_to "$m0"
 # The same kind of change made on purpose: a case deleted and listed in bench-removed.toml passes, and says why.
 if [[ -f "$cases" ]] && sed -i '/^            test_mesh => /,/^            }$/d' "$cases" &&
   ! grep -q 'test_mesh' "$cases" &&
@@ -192,7 +269,7 @@ if [[ -f "$cases" ]] && sed -i '/^            test_mesh => /,/^            }$/d'
 else
   fail "bench-gate passes a removal listed in bench-removed.toml (cannot delete the test_mesh case or list it)"
 fi
-reset_to_start
+reset_to "$m0"
 if [[ -f "$cases" ]] &&
   sed -i 's#^            test_mesh => #            stroke_polyline_wide => pl_render::mesh::stroke_polyline {\n                setup: (0..64).map(|i| [i as f32 * 10.0, (i % 7) as f32]).collect::<Vec<[f32; 2]>>(),\n                run: |points: Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(\&points, 4.0),\n            }\n&#' "$cases" &&
   grep -q '^            stroke_polyline_wide => ' "$cases"; then
@@ -201,7 +278,7 @@ if [[ -f "$cases" ]] &&
 else
   fail "bench-gate passes a new case as new, not compared (cannot add a case to $cases)"
 fi
-reset_to_start
+reset_to_start # back to the committed tree, with every pl-render case, for the checks below
 if ((gate_runs > 0 && unrestricted == 0)); then
   pass "every bench-gate run above ($gate_runs) was restricted to pl-render"
 else
