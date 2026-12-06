@@ -1,26 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Task C11a: render-regression goldens (spec §15.6), SSIM ≥ 0.99 against approved PNGs.
-//! Approve with `cargo xtask golden --approve`, review the PNGs, commit them.
+//! Task C11a: render-regression goldens (spec §15.6), SSIM ≥ 0.99 against approved PNGs, plus a
+//! colour guard (luminance SSIM cannot see hue). Approve with `cargo xtask golden --approve`,
+//! review the PNGs, commit them.
 //!
-//! Every input is synthetic: ink from `pl_format::fixtures`, backgrounds from `pl_testkit::pdf`,
-//! a checkerboard image asset generated here, placeholder text.
+//! Every input is synthetic: the pages come from `support/golden_pages.rs`, which the render demo
+//! includes too, so both build them the same way.
+
+#[path = "support/golden_pages.rs"]
+mod golden_pages;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use pl_format::fixtures;
-use pl_format::ids::{Hash, PageId};
 use pl_render::export::{ExportPage, RgbaImage, render_page_cpu};
-use pl_render::geom::{
-    Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, PdfPageBox,
-};
 use pl_render::golden::ssim;
 use pl_render::pens::PenRegistry;
-use pl_render::template_draw::builtin_template;
-use pl_render::vector::{FontFace, FontSet, TextLine};
-use pl_testkit::pdf;
+use pl_render::vector::FontSet;
 
 const THRESHOLD: f64 = 0.99;
+
+/// Side of the colour guard's tiles, in pixels: each axis is cut into `len / 16` equal tiles, so a
+/// tile is 16 to 31 pixels wide and no thin remainder tile amplifies a few edge pixels.
+const COLOUR_TILE: u32 = 16;
+
+/// The colour guard's limit: the largest mean change of colour allowed in any tile (see
+/// [`colour_change`]), in 8-bit channel units.
+///
+/// Measured on the build host (2026-12-06) by `calibrate_the_colour_guard` below:
+/// - a page rendered twice: 0 (MuPDF's raster is deterministic);
+/// - the whole note page moved by a fraction of a pixel (a `PageGeometry::to_pdf` offset), the
+///   jitter a different rasteriser could plausibly add: `pen_matrix` 6.9 at 0.1 px and 16.8 at
+///   0.25 px (SSIM 0.9916, about the largest shift SSIM still passes), 32.9 at 0.5 px (SSIM
+///   0.9728, already failing); `image_page` 7.6 up to 0.5 px (SSIM 0.9934); grey pages
+///   (`typed_lines`, templates, black ink) 0 at any shift, since grey has no colour;
+/// - red and blue swapped (RGBA read as BGRA), which SSIM passes (0.9950, 0.9976): `pen_matrix`
+///   136.2, `image_page` 160.0; `dense_20000`, a few coloured strokes among black ones, 40.0
+///   (just inside the limit).
+///
+/// 40 sits 2.4 times above the largest jitter SSIM accepts and 3.4 times below the swapped
+/// colour-ink page, and above 0.5 px of jitter, so the guard never fails a render before SSIM
+/// does on geometry alone. The SSIM threshold stays as specified.
+const COLOUR_LIMIT: f64 = 40.0;
 
 fn goldens() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
@@ -69,6 +88,73 @@ fn read_png(path: &Path) -> Option<RgbaImage> {
     )
 }
 
+/// The colour guard's measure: the largest, over a grid of about 16-pixel tiles, of the tile's
+/// mean change of colour, where a pixel's colour is its two colour-difference channels R − G and
+/// B − G and its change is the mean of their absolute changes. Grey (text, templates, black ink,
+/// anti-aliasing against white paper) has no colour, so only coloured pixels can count; a tile
+/// keeps a local colour fault (one wrong-hued stroke) from being diluted by white paper. Both
+/// images are the same size.
+fn colour_change(a: &RgbaImage, b: &RgbaImage) -> f64 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let colour = |p: &[u8; 4]| {
+        let g = f64::from(p[1]);
+        (f64::from(p[0]) - g, f64::from(p[2]) - g)
+    };
+    let (pa, pb) = (a.data.as_chunks::<4>().0, b.data.as_chunks::<4>().0);
+    let edges = |len: u32| {
+        let n = (len / COLOUR_TILE).max(1);
+        (0..=n).map(move |i| i * len / n).collect::<Vec<u32>>()
+    };
+    let (xs, ys) = (edges(a.width), edges(a.height));
+    let mut worst: f64 = 0.0;
+    for rows in ys.windows(2) {
+        for cols in xs.windows(2) {
+            let (mut sum, mut count) = (0.0, 0.0);
+            for y in rows[0]..rows[1] {
+                for x in cols[0]..cols[1] {
+                    let i = (y * a.width + x) as usize;
+                    let (p, q) = (colour(&pa[i]), colour(&pb[i]));
+                    sum += ((p.0 - q.0).abs() + (p.1 - q.1).abs()) / 2.0;
+                    count += 1.0;
+                }
+            }
+            if count > 0.0 {
+                worst = worst.max(sum / count);
+            }
+        }
+    }
+    worst
+}
+
+/// Compares a render with its golden: SSIM ≥ [`THRESHOLD`] and [`colour_change`] ≤
+/// [`COLOUR_LIMIT`]. On a failure the render is written to `failures/<case>.png` and the error
+/// names every failing measure with its value.
+fn compare(case: &str, golden: &RgbaImage, img: &RgbaImage, failures: &Path) -> Result<(), String> {
+    let score = ssim(golden, img);
+    let mut failed = Vec::new();
+    if score < THRESHOLD {
+        failed.push(format!("SSIM {score:.4} < {THRESHOLD}"));
+    }
+    if (golden.width, golden.height) == (img.width, img.height) {
+        // A size mismatch scores 0.0 and is reported by SSIM alone.
+        let colour = colour_change(golden, img);
+        if colour > COLOUR_LIMIT {
+            failed.push(format!(
+                "colour guard: tile colour change {colour:.1} > {COLOUR_LIMIT}"
+            ));
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    write_png(&failures.join(format!("{case}.png")), img);
+    Err(format!(
+        "{case}: {}; render written to {}",
+        failed.join("; "),
+        failures.display()
+    ))
+}
+
 fn check(case: &str, img: RgbaImage) {
     assert!(
         !img.approximated,
@@ -84,49 +170,9 @@ fn check(case: &str, img: RgbaImage) {
             "no golden for {case}: run cargo xtask golden --approve, review the PNGs, commit them"
         )
     });
-    let score = ssim(&golden, &img);
-    if score < THRESHOLD {
-        write_png(&failures().join(format!("{case}.png")), &img);
-        panic!(
-            "{case}: SSIM {score:.4} < {THRESHOLD}; render written to {}",
-            failures().display()
-        );
+    if let Err(e) = compare(case, &golden, &img, &failures()) {
+        panic!("{e}");
     }
-}
-
-fn base(geometry: PageGeometry, background: Background, rm: Option<Vec<u8>>) -> ExportPage {
-    ExportPage {
-        desc: PageDescriptor {
-            doc: DocKey(1),
-            page: PageId(uuid::Uuid::nil()),
-            number: 1,
-            geometry,
-            rm: None,
-            template: None,
-            background,
-        },
-        rm_bytes: rm.map(Arc::from),
-        template: None,
-        text: Vec::new(),
-        hide_template: false,
-        anchors: Vec::new(),
-        images: Vec::new(),
-    }
-}
-
-fn note(rm: Option<Vec<u8>>) -> ExportPage {
-    base(PageGeometry::note(NOTE_W, NOTE_H), Background::None, rm)
-}
-
-/// The `.rm` of page 0 of A9's annotated PDF shell: a highlighter stroke, a glyph highlight and
-/// a ballpoint stroke.
-fn annotated_rm() -> Vec<u8> {
-    let doc = fixtures::pdf_shell(3, b"%PDF placeholder".to_vec(), 1, &[0]);
-    doc.files
-        .into_iter()
-        .find(|(n, _)| n.ends_with(".rm"))
-        .unwrap()
-        .1
 }
 
 fn render(page: &ExportPage, src: Option<&Path>, width: u32) -> RgbaImage {
@@ -140,165 +186,56 @@ fn render(page: &ExportPage, src: Option<&Path>, width: u32) -> RgbaImage {
     .unwrap()
 }
 
-fn on_pdf(bytes: Vec<u8>, n: u32, b: PdfPageBox, width: u32) -> RgbaImage {
+/// Renders `page` of the PDF `source` (written to a temporary file) at `width` pixels.
+fn on_pdf(source: &[u8], page: &ExportPage, width: u32) -> RgbaImage {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.pdf");
-    std::fs::write(&src, bytes).unwrap();
-    let page = base(
-        PageGeometry::pdf_backed(n, &b),
-        Background::Pdf {
-            source: Hash::EMPTY_SHA256,
-            page: n,
-        },
-        Some(annotated_rm()),
-    );
-    render(&page, Some(&src), width)
+    std::fs::write(&src, source).unwrap();
+    render(page, Some(&src), width)
 }
 
 #[test]
 fn golden_pen_matrix_and_dense_page() {
-    check(
-        "pen_matrix",
-        render(&note(Some(fixtures::pen_matrix_page(1))), None, 702),
-    );
+    check("pen_matrix", render(&golden_pages::pen_matrix(), None, 702));
     check(
         "dense_20000",
-        render(&note(Some(fixtures::dense_page(1, 20_000))), None, 702),
+        render(&golden_pages::dense_20000(), None, 702),
     );
 }
 
 #[test]
 fn golden_templates() {
-    for (case, name) in [
-        ("template_lines_medium", "P Lines medium"),
-        ("template_grid_margin_med", "P Grid margin med"),
-        ("template_dots_m", "P Dots M"),
-    ] {
-        let mut page = note(None);
-        let prims = builtin_template(name, NOTE_W, NOTE_H);
-        assert!(!prims.is_empty(), "{name} is a drawn built-in");
-        page.template = Some(prims);
-        check(case, render(&page, None, 468));
+    for (case, name) in golden_pages::TEMPLATES {
+        check(case, render(&golden_pages::template(name), None, 468));
     }
 }
 
 #[test]
 fn golden_pdf_pages_with_highlights_and_rotation() {
-    check(
-        "pdf_text_annotated",
-        on_pdf(
-            pdf::text_pdf(1, 612.0, 792.0, 1),
-            0,
-            PdfPageBox {
-                crop_w_pt: 612.0,
-                crop_h_pt: 792.0,
-                rotate: 0,
-            },
-            612,
-        ),
-    );
-    for (i, rotate) in [0_u16, 90, 180, 270].into_iter().enumerate() {
-        let b = PdfPageBox {
-            crop_w_pt: 540.0,
-            crop_h_pt: 696.0,
-            rotate,
-        };
+    let (source, pages) = golden_pages::pdf_text_annotated();
+    check("pdf_text_annotated", on_pdf(&source, &pages[0], 612));
+    let (source, pages) = golden_pages::pdf_rotated_cropped();
+    for (rotate, page) in golden_pages::ROTATIONS.into_iter().zip(&pages) {
         check(
             &format!("pdf_rotated_cropped_r{rotate}"),
-            on_pdf(pdf::rotated_cropped_pdf(1), i as u32, b, 600),
+            on_pdf(&source, page, 600),
         );
     }
-    check(
-        "epub_style_annotated",
-        on_pdf(
-            pdf::epub_style_pdf(1, 1),
-            0,
-            PdfPageBox {
-                crop_w_pt: 445.0,
-                crop_h_pt: 594.0,
-                rotate: 0,
-            },
-            445,
-        ),
-    );
+    let (source, pages) = golden_pages::epub_style_annotated();
+    check("epub_style_annotated", on_pdf(&source, &pages[0], 445));
 }
 
 #[test]
 fn golden_typed_lines() {
-    let mut page = note(None);
-    page.text = vec![
-        TextLine {
-            x: -600.0,
-            baseline_y: 200.0,
-            size_px: 64.0,
-            font: FontFace::SerifRegular,
-            text: "Placeholder title".to_owned(),
-            strike: false,
-        },
-        TextLine {
-            x: -600.0,
-            baseline_y: 300.0,
-            size_px: 46.0,
-            font: FontFace::SerifBold,
-            text: "Placeholder heading".to_owned(),
-            strike: false,
-        },
-        TextLine {
-            x: -600.0,
-            baseline_y: 380.0,
-            size_px: 32.0,
-            font: FontFace::PlexRegular,
-            text: "Body text in the sans face.".to_owned(),
-            strike: false,
-        },
-        TextLine {
-            x: -552.0,
-            baseline_y: 450.0,
-            size_px: 32.0,
-            font: FontFace::PlexItalic,
-            text: "A checked item".to_owned(),
-            strike: true,
-        },
-    ];
-    check("typed_lines", render(&page, None, 702));
-}
-
-/// A 64 × 64 blue-and-white checkerboard PNG (8-pixel squares): the synthetic image asset.
-fn checkerboard_png() -> Vec<u8> {
-    let mut png_bytes = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png_bytes, 64, 64);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let data: Vec<u8> = (0..64 * 64)
-            .flat_map(|i| {
-                if (i % 64 / 8 + i / 64 / 8) % 2 == 0 {
-                    [40, 90, 200, 255]
-                } else {
-                    [255, 255, 255, 255]
-                }
-            })
-            .collect();
-        enc.write_header().unwrap().write_image_data(&data).unwrap();
-    }
-    png_bytes
+    check(
+        "typed_lines",
+        render(&golden_pages::typed_lines(), None, 702),
+    );
 }
 
 #[test]
 fn golden_image_page() {
-    let rm = fixtures::image_page(5);
-    let file = pl_format::rm::file::RmFile::parse(&rm).unwrap();
-    let scene = file.scene().unwrap();
-    assert!(
-        scene.flags().has_images,
-        "A9's image page parses its image (pl-format's own fixture test asserts it)"
-    );
-    let ink = pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0);
-    assert!(!ink.images.is_empty(), "the image page places an image");
-    let asset = ink.images[0].asset;
-    let mut page = note(Some(rm.clone()));
-    page.images = vec![(asset, Arc::from(checkerboard_png()))];
-    let img = render(&page, None, 702);
+    let img = render(&golden_pages::image_page(), None, 702);
     // The premise of the golden: the asset is drawn, so blue checker pixels exist.
     let blue = img
         .data
@@ -309,4 +246,105 @@ fn golden_image_page() {
         .count();
     assert!(blue > 100, "the checkerboard is drawn ({blue} blue pixels)");
     check("image_page", img);
+}
+
+/// `img` with red and blue swapped: RGBA read as BGRA.
+fn bgra(img: &RgbaImage) -> RgbaImage {
+    let mut out = img.clone();
+    for p in out.data.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    out
+}
+
+#[test]
+fn the_colour_guard_fails_a_red_blue_swap_that_ssim_passes() {
+    // A fresh render stands in for the golden, so the test never reads a PNG an approval run may
+    // be rewriting at the same time.
+    let golden = render(&golden_pages::pen_matrix(), None, 702);
+    let swapped = bgra(&golden);
+    let score = ssim(&golden, &swapped);
+    assert!(
+        score >= THRESHOLD,
+        "luminance SSIM cannot see the swap ({score:.4})"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(compare("pen_matrix", &golden, &golden, dir.path()), Ok(()));
+    let err = compare("pen_matrix", &golden, &swapped, dir.path()).unwrap_err();
+    assert!(err.contains("colour guard: tile colour change"), "{err}");
+    assert!(!err.contains("SSIM"), "only the guard fails: {err}");
+    assert_eq!(
+        read_png(&dir.path().join("pen_matrix.png")).as_ref(),
+        Some(&swapped)
+    );
+}
+
+#[test]
+fn a_render_below_the_ssim_threshold_is_written_with_its_score() {
+    let golden = render(&golden_pages::pen_matrix(), None, 702);
+    // The top third of the page painted grey: its ink is gone (no colour left to compare there
+    // either, so the guard may fire too; SSIM must).
+    let mut damaged = golden.clone();
+    let pixels = (damaged.height / 3) as usize * damaged.width as usize;
+    for p in damaged.data.as_chunks_mut::<4>().0.iter_mut().take(pixels) {
+        *p = [128, 128, 128, 255];
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let err = compare("pen_matrix", &golden, &damaged, dir.path()).unwrap_err();
+    let score = ssim(&golden, &damaged);
+    assert!(score < THRESHOLD, "{score}");
+    assert!(
+        err.starts_with(&format!("pen_matrix: SSIM {score:.4} < 0.99")),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!("render written to {}", dir.path().display())),
+        "{err}"
+    );
+    assert_eq!(
+        read_png(&dir.path().join("pen_matrix.png")).as_ref(),
+        Some(&damaged)
+    );
+    // `check` itself writes under the build's target directory, never a relative path.
+    let real = failures();
+    assert!(
+        real.is_absolute() && real.ends_with("golden-failures"),
+        "{}",
+        real.display()
+    );
+}
+
+/// Reproduces the measurements behind [`COLOUR_LIMIT`] (run with `--run-ignored only`): the
+/// colour guard and SSIM of each note case against itself moved by a fraction of a pixel, and
+/// against its red/blue swap.
+#[test]
+#[ignore = "calibration printout, not a check"]
+fn calibrate_the_colour_guard() {
+    for (name, page) in [
+        ("pen_matrix", golden_pages::pen_matrix()),
+        ("dense_20000", golden_pages::dense_20000()),
+        ("typed_lines", golden_pages::typed_lines()),
+        ("image_page", golden_pages::image_page()),
+        ("template_dots_m", golden_pages::template("P Dots M")),
+    ] {
+        let golden = render(&page, None, 702);
+        let px_per_pt = 702.0 / page.desc.geometry.width_pt;
+        for shift_px in [0.0_f32, 0.1, 0.25, 0.5, 1.0] {
+            let mut moved = page.clone();
+            moved.desc.geometry.to_pdf[4] += shift_px / px_per_pt;
+            moved.desc.geometry.to_pdf[5] += shift_px / px_per_pt;
+            let img = render(&moved, None, 702);
+            println!(
+                "{name} moved {shift_px:.2} px: SSIM {:.4}, colour {:.1}",
+                ssim(&golden, &img),
+                colour_change(&golden, &img)
+            );
+        }
+        let swapped = bgra(&golden);
+        println!(
+            "{name} red/blue swapped: SSIM {:.4}, colour {:.1}",
+            ssim(&golden, &swapped),
+            colour_change(&golden, &swapped)
+        );
+    }
 }

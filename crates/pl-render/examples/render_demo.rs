@@ -3,30 +3,29 @@
 //! PNG (113 dpi) and SVG, plus a two-page notebook as `.rmdoc`, into `dir`, then checks what it
 //! wrote: every PDF re-opens in MuPDF with its page count (the encrypted one with its password,
 //! the linked one with its links) and every font, graphics state and form its pages name
-//! resolving to a real object, every PNG decodes at its page's size, every SVG holds an
-//! `<svg` element and the bundle reads back byte for byte. It prints
+//! resolving to a real object, every PNG decodes (its first frame) at its page's size, every SVG
+//! holds an `<svg` element and the bundle reads back byte for byte. It prints
 //! `render-demo: <n> files, 0 errors, in <dir>`; a failure prints `render-demo: <file>: <reason>`
 //! and the run exits 1.
 //!
-//! A developer tool that never ships: it panics with a message on a broken setup. Every input is
-//! synthetic (pl-format fixtures, pl-testkit PDFs, a generated checkerboard).
+//! The pages come from `tests/support/golden_pages.rs`, which the render goldens include too, so
+//! the demo builds them exactly as the golden cases do. A developer tool that never ships: it
+//! panics with a message on a broken setup. Every input is synthetic (pl-format fixtures,
+//! pl-testkit PDFs, a generated checkerboard).
+
+#[path = "../tests/support/golden_pages.rs"]
+mod golden_pages;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mupdf::Document;
 use mupdf::pdf::PdfDocument;
 use pl_format::fixtures;
-use pl_format::ids::{Hash, PageId};
 use pl_render::export::{ExportFormat, ExportJob, ExportPage, ExportedFile, export, export_rmdoc};
-use pl_render::geom::{
-    Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, PdfPageBox,
-};
 use pl_render::pens::PenRegistry;
-use pl_render::template_draw::builtin_template;
-use pl_render::vector::{FontFace, FontSet, TextLine};
+use pl_render::vector::FontSet;
 use pl_testkit::pdf;
 use zeroize::Zeroizing;
 
@@ -45,147 +44,7 @@ struct Fixture {
     links: bool,
 }
 
-fn base(geometry: PageGeometry, background: Background, rm: Option<Vec<u8>>) -> ExportPage {
-    ExportPage {
-        desc: PageDescriptor {
-            doc: DocKey(1),
-            page: PageId(uuid::Uuid::nil()),
-            number: 1,
-            geometry,
-            rm: None,
-            template: None,
-            background,
-        },
-        rm_bytes: rm.map(Arc::from),
-        template: None,
-        text: Vec::new(),
-        hide_template: false,
-        anchors: Vec::new(),
-        images: Vec::new(),
-    }
-}
-
-fn note(rm: Option<Vec<u8>>) -> ExportPage {
-    base(PageGeometry::note(NOTE_W, NOTE_H), Background::None, rm)
-}
-
-/// The `.rm` of page 0 of A9's annotated PDF shell: a highlighter stroke, a glyph highlight and
-/// a ballpoint stroke.
-fn annotated_rm() -> Vec<u8> {
-    fixtures::pdf_shell(3, b"%PDF placeholder".to_vec(), 1, &[0])
-        .files
-        .into_iter()
-        .find(|(n, _)| n.ends_with(".rm"))
-        .expect("render-demo: the annotated PDF shell has a .rm")
-        .1
-}
-
-/// Page `n` of a PDF whose box is `b`, with the annotated `.rm` on it.
-fn pdf_page(n: u32, b: PdfPageBox) -> ExportPage {
-    base(
-        PageGeometry::pdf_backed(n, &b),
-        Background::Pdf {
-            source: Hash::EMPTY_SHA256,
-            page: n,
-        },
-        Some(annotated_rm()),
-    )
-}
-
-fn letter(n: u32) -> ExportPage {
-    pdf_page(
-        n,
-        PdfPageBox {
-            crop_w_pt: 612.0,
-            crop_h_pt: 792.0,
-            rotate: 0,
-        },
-    )
-}
-
-fn typed_lines() -> Vec<TextLine> {
-    let line = |x, baseline_y, size_px, font, text: &str, strike| TextLine {
-        x,
-        baseline_y,
-        size_px,
-        font,
-        text: text.to_owned(),
-        strike,
-    };
-    vec![
-        line(
-            -600.0,
-            200.0,
-            64.0,
-            FontFace::SerifRegular,
-            "Placeholder title",
-            false,
-        ),
-        line(
-            -600.0,
-            300.0,
-            46.0,
-            FontFace::SerifBold,
-            "Placeholder heading",
-            false,
-        ),
-        line(
-            -600.0,
-            380.0,
-            32.0,
-            FontFace::PlexRegular,
-            "Body text in the sans face.",
-            false,
-        ),
-        line(
-            -552.0,
-            450.0,
-            32.0,
-            FontFace::PlexItalic,
-            "A checked item",
-            true,
-        ),
-    ]
-}
-
-/// A 64 × 64 blue-and-white checkerboard PNG (8-pixel squares): the synthetic image asset.
-fn checkerboard_png() -> Vec<u8> {
-    let mut png_bytes = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png_bytes, 64, 64);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let data: Vec<u8> = (0..64 * 64)
-            .flat_map(|i| {
-                if (i % 64 / 8 + i / 64 / 8) % 2 == 0 {
-                    [40, 90, 200, 255]
-                } else {
-                    [255, 255, 255, 255]
-                }
-            })
-            .collect();
-        enc.write_header()
-            .and_then(|mut w| w.write_image_data(&data))
-            .expect("render-demo: encode the checkerboard");
-    }
-    png_bytes
-}
-
-fn image_page() -> ExportPage {
-    let rm = fixtures::image_page(5);
-    let file = pl_format::rm::file::RmFile::parse(&rm).expect("render-demo: image page parses");
-    let scene = file.scene().expect("render-demo: image page scene");
-    let ink = pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0);
-    let asset = ink
-        .images
-        .first()
-        .expect("render-demo: the image page places an image")
-        .asset;
-    let mut page = note(Some(rm.clone()));
-    page.images = vec![(asset, Arc::from(checkerboard_png()))];
-    page
-}
-
+/// Every fixture, its pages built by `golden_pages` as the golden cases build them.
 fn fixtures() -> Vec<Fixture> {
     let notes = |name, pages| Fixture {
         name,
@@ -194,81 +53,43 @@ fn fixtures() -> Vec<Fixture> {
         pages,
         links: false,
     };
-    let templates = ["P Lines medium", "P Grid margin med", "P Dots M"]
-        .into_iter()
-        .map(|name| {
-            let mut page = note(None);
-            page.template = Some(builtin_template(name, NOTE_W, NOTE_H));
-            page
-        })
-        .collect();
-    let mut typed = note(None);
-    typed.text = typed_lines();
-    let rotated = [0_u16, 90, 180, 270]
-        .into_iter()
-        .enumerate()
-        .map(|(i, rotate)| {
-            pdf_page(
-                i as u32,
-                PdfPageBox {
-                    crop_w_pt: 540.0,
-                    crop_h_pt: 696.0,
-                    rotate,
-                },
-            )
-        })
-        .collect();
+    let on_pdf = |name, (source, pages): (Vec<u8>, Vec<ExportPage>)| Fixture {
+        name,
+        source: Some(source),
+        password: None,
+        pages,
+        links: false,
+    };
+    let letters = |n: u32| (0..n).map(|i| golden_pages::pdf_page(i, golden_pages::LETTER));
     vec![
-        notes("pen_matrix", vec![note(Some(fixtures::pen_matrix_page(1)))]),
+        notes("pen_matrix", vec![golden_pages::pen_matrix()]),
+        notes("dense_20000", vec![golden_pages::dense_20000()]),
+        notes("typed_lines", vec![golden_pages::typed_lines()]),
         notes(
-            "dense_20000",
-            vec![note(Some(fixtures::dense_page(1, 20_000)))],
+            "templates",
+            golden_pages::TEMPLATES
+                .iter()
+                .map(|(_, name)| golden_pages::template(name))
+                .collect(),
         ),
-        notes("typed_lines", vec![typed]),
-        notes("templates", templates),
-        Fixture {
-            name: "pdf_text_annotated",
-            source: Some(pdf::text_pdf(1, 612.0, 792.0, 1)),
-            password: None,
-            pages: vec![letter(0)],
-            links: false,
-        },
-        Fixture {
-            name: "pdf_rotated_cropped",
-            source: Some(pdf::rotated_cropped_pdf(1)),
-            password: None,
-            pages: rotated,
-            links: false,
-        },
-        Fixture {
-            name: "epub_style_annotated",
-            source: Some(pdf::epub_style_pdf(1, 1)),
-            password: None,
-            pages: vec![pdf_page(
-                0,
-                PdfPageBox {
-                    crop_w_pt: 445.0,
-                    crop_h_pt: 594.0,
-                    rotate: 0,
-                },
-            )],
-            links: false,
-        },
+        on_pdf("pdf_text_annotated", golden_pages::pdf_text_annotated()),
+        on_pdf("pdf_rotated_cropped", golden_pages::pdf_rotated_cropped()),
+        on_pdf("epub_style_annotated", golden_pages::epub_style_annotated()),
         Fixture {
             name: "linked",
             source: Some(pdf::linked_pdf(1)),
             password: None,
-            pages: (0..3).map(letter).collect(),
+            pages: letters(3).collect(),
             links: true,
         },
         Fixture {
             name: "encrypted",
             source: Some(pdf::encrypted_pdf(PASSWORD, 1)),
             password: Some(PASSWORD),
-            pages: (0..2).map(letter).collect(),
+            pages: letters(2).collect(),
             links: false,
         },
-        notes("image_page", vec![image_page()]),
+        notes("image_page", vec![golden_pages::image_page()]),
     ]
 }
 
@@ -381,15 +202,22 @@ fn verify(path: &Path, expect: &Expect) -> Result<(), String> {
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err("no PNG signature".to_owned());
             }
-            let info = png::Decoder::new(std::io::Cursor::new(&bytes))
+            let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes))
                 .read_info()
-                .map_err(|e| format!("does not decode: {e}"))?
-                .info()
-                .size();
-            if info != (*width, *height) {
+                .map_err(|e| format!("does not decode: {e}"))?;
+            let mut frame = vec![
+                0;
+                reader
+                    .output_buffer_size()
+                    .ok_or("its frame does not fit in memory")?
+            ];
+            let info = reader
+                .next_frame(&mut frame)
+                .map_err(|e| format!("its pixels do not decode: {e}"))?;
+            if (info.width, info.height) != (*width, *height) {
                 return Err(format!(
                     "{}x{} pixels, expected {width}x{height}",
-                    info.0, info.1
+                    info.width, info.height
                 ));
             }
             Ok(())
