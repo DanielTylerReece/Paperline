@@ -46,20 +46,22 @@ impl Engine {
         let marker = account::unpair_marker(&self.paths, &self.token_key.scope);
         let recorded = match blocking(move || account::read_unpair_marker(&marker)).await {
             Ok(recorded) => recorded,
+            // Pending, in the safe direction (R6-m1): its token delete runs, and the data stays.
             Err(error) => {
-                tracing::warn!(%error, "the recorded unpair could not be read");
-                None
+                tracing::warn!(%error, "the recorded unpair could not be read; it is finished as one that keeps the data");
+                Some(false)
             }
         };
         // Deletions an earlier run recorded and did not finish: each goes before its account is opened again, except
-        // the account file's when a recorded unpair asked for it. That one belongs to the unpair, and goes only once
-        // the keyring has deleted the token (a refusal keeps the data).
+        // the account file's while an unpair is recorded. That one belongs to the unpair (whatever its record says or
+        // whether it can be read, R6-m1), and goes only once the keyring has deleted the token (a refusal keeps the
+        // data).
         let paths = self.paths.clone();
         match blocking(move || account::pending_wipes(&paths)).await {
             Ok(keys) => {
                 self.wipes_found_at_start = !keys.is_empty();
                 for key in keys {
-                    if recorded == Some(true)
+                    if recorded.is_some()
                         && stored
                             .as_ref()
                             .is_ok_and(|stored| stored.as_ref() == Some(&key))
@@ -92,7 +94,8 @@ impl Engine {
             }
         }
         if let Some(delete) = recorded {
-            self.unpairing = Some(delete);
+            // The account's own recorded deletion goes with the unpair, after the token.
+            self.unpairing = Some(delete || self.unpair_wipe.is_some());
             self.unpair_at_start = true;
         }
         // With `unpair_pending` when a recorded unpair is finished first.

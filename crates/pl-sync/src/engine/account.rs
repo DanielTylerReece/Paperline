@@ -147,13 +147,14 @@ pub(super) fn write_unpair_marker(path: &Path, delete: bool) -> Result<(), SyncE
 }
 
 /// `Some(delete)` while an unpair is recorded. Only the exact word `delete` asks for the data to go; `cancelled` (see
-/// [`cancel_unpair_marker`]) reads as no record; anything else (an oversized or unreadable file among it) still
-/// unpairs and keeps the data.
+/// [`cancel_unpair_marker`]) reads as no record; anything else still unpairs and keeps the data. That includes a
+/// record that exists but cannot be opened or read (B6 re-review R6-m1): it counts as pending, in the safe direction,
+/// since a wipe it asked for has its own `.wipe` marker.
 pub(super) fn read_unpair_marker(path: &Path) -> Result<Option<bool>, SyncError> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io(error)),
+        Err(_) => return Ok(Some(false)),
     };
     let mut bytes = Vec::new();
     let read =
@@ -260,6 +261,10 @@ mod tests {
         assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
         std::fs::write(&marker, b"delete please").unwrap();
         assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
+        // One that cannot be opened is still a pending unpair (keeping the data).
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
         remove(&marker).unwrap();
         assert_eq!(read_unpair_marker(&marker).unwrap(), None);
         assert!(

@@ -3064,3 +3064,33 @@ fn the_status_says_an_unpair_is_pending_until_the_keyring_answers() {
     });
     assert!(!restarted.status().unpair_pending);
 }
+
+// --- B6 fix round 7 ---
+
+#[test]
+fn an_unreadable_unpair_record_is_finished_as_an_unpair_that_keeps_the_data() {
+    // B6 re-review R6-m1 (controller decision): a record that exists but cannot be read is a pending unpair, in the
+    // safe direction. The token goes through the keyring job; the data stays (a requested wipe has its own marker).
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    let paths = rig.handle.account_paths().unwrap();
+    stop(&rig);
+    let record = servers_dir(&rig).join(format!("{}.unpair", scope(&server)));
+    std::fs::write(&record, b"delete\n").unwrap();
+    set_mode(&record, 0o000);
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    assert!(!keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
+    assert!(!handle.status().paired);
+    assert!(
+        paths.catalogue.exists() && paths.blobs.exists(),
+        "the data is untouched"
+    );
+    wait_until(Duration::from_secs(5), "the record removed", || {
+        markers(rig.dir.path(), "unpair") == 0
+    });
+    assert_eq!(handle.status().notice, None);
+}
