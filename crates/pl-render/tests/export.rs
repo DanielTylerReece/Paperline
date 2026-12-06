@@ -774,6 +774,131 @@ fn hidden_optional_content_stays_hidden() {
     );
 }
 
+/// A three-page source with two layers: page 0 draws a blue square in layer A (hidden by default,
+/// reached through a form XObject's /OC), page 1 one in layer B, page 2 a red square in no layer.
+fn two_layer_source() -> Vec<u8> {
+    let mut doc = PdfDocument::new();
+    let ocg = |doc: &mut PdfDocument, name: &str| {
+        let o = doc
+            .new_object_from_str(&format!("<< /Type /OCG /Name ({name}) >>"))
+            .unwrap();
+        doc.add_object(&o).unwrap()
+    };
+    let (a, b) = (
+        ocg(&mut doc, "Synthetic layer A"),
+        ocg(&mut doc, "Synthetic layer B"),
+    );
+    let (na, nb) = (a.as_indirect().unwrap(), b.as_indirect().unwrap());
+    // Page 0: layer A through a form whose dictionary carries /OC.
+    let form_dict = doc
+        .new_object_from_str(&format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /OC {na} 0 R >>"
+        ))
+        .unwrap();
+    let form = doc
+        .add_stream(
+            &mupdf::Buffer::from_copied_bytes(b"0 0 1 rg 100 100 200 200 re f").unwrap(),
+            Some(&form_dict),
+            false,
+        )
+        .unwrap();
+    let pages: [(&[u8], String); 3] = [
+        (
+            b"/Fm0 Do\n",
+            format!(
+                "<< /XObject << /Fm0 {} 0 R >> >>",
+                form.as_indirect().unwrap()
+            ),
+        ),
+        (
+            b"/OC /ocb BDC 0 0 1 rg 100 100 200 200 re f EMC\n",
+            format!("<< /Properties << /ocb {nb} 0 R >> >>"),
+        ),
+        (b"1 0 0 rg 400 600 50 50 re f\n", "<< >>".to_owned()),
+    ];
+    for (content, resources) in pages {
+        let mut page = doc.new_page((612.0, 792.0)).unwrap();
+        page.insert_contents(&mut doc, content, true).unwrap();
+        let res = doc.new_object_from_str(&resources).unwrap();
+        page.object().dict_put("Resources", res).unwrap();
+    }
+    let props = doc
+        .new_object_from_str(&format!(
+            "<< /OCGs [{na} 0 R {nb} 0 R] /D << /Name (Default) /OFF [{na} 0 R] /ON [{nb} 0 R] \
+             /Locked [{nb} 0 R] /Order [{na} 0 R [(Group) {nb} 0 R]] >> >>"
+        ))
+        .unwrap();
+    doc.catalog()
+        .unwrap()
+        .dict_put("OCProperties", props)
+        .unwrap();
+    let mut out = Vec::new();
+    doc.write_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn only_the_layers_of_exported_pages_are_carried_and_still_hide() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(two_layer_source()),
+        vec![pdf_page(0, 612.0, 792.0, 0)],
+        None,
+        false,
+    );
+    let bytes = std::fs::read(&out).unwrap();
+    let has = |s: &[u8]| bytes.windows(s.len()).any(|w| w == s);
+    assert!(has(b"Synthetic layer A"), "layer A carried");
+    assert!(
+        !has(b"Synthetic layer B"),
+        "layer B not carried, not even as a name"
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    let props = doc
+        .catalog()
+        .unwrap()
+        .get_dict("OCProperties")
+        .unwrap()
+        .unwrap();
+    let len = |key: &str| {
+        let d = props.get_dict("D").unwrap().unwrap();
+        d.get_dict(key).unwrap().map_or(0, |a| a.len().unwrap())
+    };
+    assert_eq!(props.get_dict("OCGs").unwrap().unwrap().len().unwrap(), 1);
+    assert_eq!(
+        (len("OFF"), len("ON"), len("Locked"), len("Order")),
+        (1, 0, 0, 1)
+    );
+    // Layer A is still hidden: the square under it is not drawn.
+    let pix = raster(&out, 0, 612.0);
+    let i = (792 - 200) * pix.stride() as usize + 200 * usize::from(pix.n());
+    assert_eq!(&pix.samples()[i..i + 3], [255, 255, 255], "layer A hidden");
+    // A page with no layer carries no /OCProperties at all.
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        &dir,
+        Some(two_layer_source()),
+        vec![pdf_page(2, 612.0, 792.0, 0)],
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    assert!(
+        doc.catalog()
+            .unwrap()
+            .get_dict("OCProperties")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !std::fs::read(&out)
+            .unwrap()
+            .windows(15)
+            .any(|w| w == b"Synthetic layer")
+    );
+}
+
 #[test]
 fn a_pdf_export_of_no_pages_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();

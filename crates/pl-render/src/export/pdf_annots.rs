@@ -11,8 +11,10 @@
 //!   back-references (`/P`, `/Popup`, `/IRT`, `/Parent`: a form widget keeps its appearance, not
 //!   its field), and left out (debug log) when it still reaches a page, which would drag the
 //!   source's page tree along;
-//! - the document's `/OCProperties`, so content in layers the source hides by default stays hidden
-//!   (the pages' optional-content groups came through the same map, so they are the same objects).
+//! - the document's `/OCProperties`, pruned to the layers the exported pages use (their resources
+//!   and kept annotations), so content in layers the source hides by default stays hidden and the
+//!   names of other pages' layers do not ride along (the pages' optional-content groups came
+//!   through the same map, so they are the same objects).
 //!
 //! Whether an object reaches a page is decided by [`Reach`]: one budget and one set of objects
 //! already proven page-free for the whole export, so annotations that share a large object graph
@@ -53,6 +55,12 @@ pub(crate) struct Reach {
     left: u64,
     /// Indirect objects (source object numbers) whose whole graph is known to reach no page.
     proven: HashSet<i32>,
+    /// The optional-content groups (source object numbers) the exported pages use.
+    layers: HashSet<i32>,
+    /// Indirect objects already searched for groups.
+    searched: HashSet<i32>,
+    /// False once the budget ran out while searching: `layers` may then miss some.
+    layers_complete: bool,
 }
 
 impl Reach {
@@ -61,33 +69,45 @@ impl Reach {
         Reach {
             left: budget,
             proven: HashSet::new(),
+            layers: HashSet::new(),
+            searched: HashSet::new(),
+            layers_complete: true,
         }
     }
 
     /// True when `root` reaches a page or page-tree object through its values, or when that cannot
     /// be ruled out within what is left of the budget (checked before each object is queued).
     /// Only a walk that ends without finding one adds the objects it saw to the proven set: a walk
-    /// that stops early has not explored everything it queued.
+    /// that stops early has not explored everything it queued. Such a walk also adds the
+    /// optional-content groups it met to the export's layers (an annotation that is kept uses
+    /// them), so a kept annotation's graph is not walked a second time for its layers.
     pub(crate) fn reaches_page(&mut self, root: &PdfObject) -> Result<bool, RenderError> {
         let mut stack = vec![root.clone()];
         let mut seen: HashSet<i32> = HashSet::new();
+        // Groups met on the way: the root's layers once the walk proves it page-free.
+        let mut groups: Vec<i32> = Vec::new();
         while let Some(obj) = stack.pop() {
-            let obj = if obj.is_indirect()? {
+            let (obj, num) = if obj.is_indirect()? {
                 let num = obj.as_indirect()?;
                 if self.proven.contains(&num) || !seen.insert(num) {
                     continue;
                 }
                 match obj.resolve()? {
-                    Some(r) => r,
+                    Some(r) => (r, Some(num)),
                     None => continue,
                 }
             } else {
-                obj
+                (obj, None)
             };
             let dict = obj.is_dict()?;
             let children = if dict {
                 if is_page(&obj)? {
                     return Ok(true);
+                }
+                if let Some(num) = num
+                    && is_group(&obj)?
+                {
+                    groups.push(num);
                 }
                 obj.dict_len()?
             } else if obj.is_array()? {
@@ -113,8 +133,70 @@ impl Reach {
                 stack.push(child);
             }
         }
-        self.proven.extend(seen);
+        self.proven.extend(seen.iter().copied());
+        self.searched.extend(seen);
+        self.layers.extend(groups);
         Ok(false)
+    }
+
+    /// Adds every optional-content group (`/Type /OCG`) that `root` reaches to the layers the
+    /// export uses: directly, through `/Properties`, through a form's or image's `/OC`, or
+    /// through an `/OCMD`. A group's own dictionary is not searched further, nor is a page (a
+    /// malformed graph that reaches the page tree must not pull in every page's layers). Objects
+    /// are searched once per export, within the shared budget; when it runs out, the layers are
+    /// marked incomplete (and none are copied).
+    pub(crate) fn collect_layers(&mut self, root: &PdfObject) -> Result<(), RenderError> {
+        let mut stack = vec![root.clone()];
+        while let Some(obj) = stack.pop() {
+            let (obj, num) = if obj.is_indirect()? {
+                let num = obj.as_indirect()?;
+                if !self.searched.insert(num) {
+                    continue;
+                }
+                match obj.resolve()? {
+                    Some(r) => (r, Some(num)),
+                    None => continue,
+                }
+            } else {
+                (obj, None)
+            };
+            let dict = obj.is_dict()?;
+            let children = if dict {
+                if is_group(&obj)? {
+                    if let Some(num) = num {
+                        self.layers.insert(num);
+                    }
+                    continue;
+                }
+                if is_page(&obj)? {
+                    continue;
+                }
+                obj.dict_len()?
+            } else if obj.is_array()? {
+                obj.len()?
+            } else {
+                0
+            };
+            for i in 0..children {
+                let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("object".into()))?;
+                let child = if dict {
+                    obj.get_dict_val(i)?
+                } else {
+                    obj.get_array(i)?
+                };
+                let Some(child) = child else { continue };
+                if !(child.is_indirect()? || child.is_dict()? || child.is_array()?) {
+                    continue;
+                }
+                if self.left == 0 {
+                    self.layers_complete = false;
+                    return Ok(());
+                }
+                self.left -= 1;
+                stack.push(child);
+            }
+        }
+        Ok(())
     }
 
     /// Visits left (tests).
@@ -122,6 +204,14 @@ impl Reach {
     fn left(&self) -> u64 {
         self.left
     }
+}
+
+/// True when `obj` (a dictionary) is an optional-content group (`/Type /OCG`).
+fn is_group(obj: &PdfObject) -> Result<bool, RenderError> {
+    Ok(match obj.get_dict("Type")? {
+        Some(t) if t.is_name()? => t.as_name()? == b"OCG",
+        _ => false,
+    })
 }
 
 /// True when `obj` (a dictionary) is a page or a page-tree node: `/Type /Page` or `/Pages`, a
@@ -172,6 +262,10 @@ pub(crate) fn carry(
             i32::try_from(s).map_err(|_| RenderError::MuPdf("page index".into()))?,
         );
         let spage = src.load_pdf_page(s)?;
+        // The layers this page uses: its resources (/Properties, forms and images with /OC).
+        if let Some(resources) = spage.object().get_dict_inheritable("Resources")? {
+            reach.collect_layers(&resources)?;
+        }
         let mut dpage = out.load_pdf_page(o)?;
         let mut links = Vec::new();
         for link in spage.links_from_annotations_lossy()? {
@@ -195,7 +289,17 @@ pub(crate) fn carry(
     Ok(())
 }
 
-/// Copies the source's `/OCProperties` to `out`'s catalog when it has one and it reaches no page.
+/// Copies the source's `/OCProperties` to `out`'s catalog, pruned to the layers the exported
+/// pages use (collected by `carry`), so layer names of pages left out do not ride along:
+/// - `/OCGs` keeps the used groups, in the source's order;
+/// - the default configuration `/D` keeps its other entries, with `/ON`, `/OFF`, `/Locked` and
+///   `/RBGroups` filtered to the used groups, `/Order` filtered recursively (a nested list left
+///   with no group, its label included, is dropped) and `/AS` usage entries filtered the same way;
+/// - alternate configurations (`/Configs`) are left out: they would carry every layer's state and
+///   name again, and the default configuration decides what a viewer shows.
+///
+/// Nothing is written when no exported page uses a layer of the list, when the search ran out of
+/// budget, or when the pruned properties reach a page.
 ///
 /// # Errors
 ///
@@ -212,13 +316,161 @@ pub(crate) fn copy_optional_content(
     if !properties.is_dict()? {
         return Ok(());
     }
-    if reach.reaches_page(&properties)? {
+    if !reach.layers_complete {
+        tracing::debug!("layer search over its budget; optional-content properties left out");
+        return Ok(());
+    }
+    let used = &reach.layers;
+    let Some(groups) = properties.get_dict("OCGs")?.filter(|_| !used.is_empty()) else {
+        return Ok(());
+    };
+    let groups = prune_list(src, &groups, used, 0)?;
+    if groups.as_ref().is_none_or(|g| g.len().unwrap_or(0) == 0) {
+        return Ok(());
+    }
+    let mut pruned = src.new_dict()?;
+    if let Some(groups) = groups {
+        pruned.dict_put("OCGs", groups)?;
+    }
+    if let Some(config) = properties.get_dict("D")?
+        && config.is_dict()?
+    {
+        pruned.dict_put("D", prune_config(src, &config, used)?)?;
+    }
+    if reach.reaches_page(&pruned)? {
         tracing::debug!("optional-content properties reaching a page left out");
         return Ok(());
     }
-    let copied = map.graft_object(&properties)?;
+    let copied = map.graft_object(&pruned)?;
     out.catalog()?.dict_put("OCProperties", copied)?;
     Ok(())
+}
+
+/// Nested `/Order` lists deeper than this are dropped (a hostile file could nest without end).
+const MAX_ORDER_DEPTH: u32 = 32;
+
+/// A copy of configuration `config` (a dictionary) with its group lists pruned to `used`.
+fn prune_config(
+    src: &PdfDocument,
+    config: &PdfObject,
+    used: &HashSet<i32>,
+) -> Result<PdfObject, RenderError> {
+    let mut pruned = config.copy_dict()?;
+    for key in ["ON", "OFF", "Locked", "Order"] {
+        if let Some(list) = config.get_dict(key)? {
+            match prune_list(src, &list, used, 0)? {
+                Some(list) => pruned.dict_put(key, list)?,
+                None => pruned.dict_delete(key)?,
+            }
+        }
+    }
+    if let Some(groups) = config.get_dict("RBGroups")? {
+        let mut kept = src.new_array()?;
+        if groups.is_array()? {
+            for i in 0..groups.len()? {
+                let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("RBGroups".into()))?;
+                if let Some(group) = groups.get_array(i)?
+                    && let Some(group) = prune_list(src, &group, used, MAX_ORDER_DEPTH)?
+                    && group.len()? > 0
+                {
+                    kept.array_push(group)?;
+                }
+            }
+        }
+        pruned.dict_put("RBGroups", kept)?;
+    }
+    if let Some(usage) = config.get_dict("AS")? {
+        let mut kept = src.new_array()?;
+        if usage.is_array()? {
+            for i in 0..usage.len()? {
+                let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("AS".into()))?;
+                let Some(entry) = usage
+                    .get_array(i)?
+                    .map(|e| e.resolve())
+                    .transpose()?
+                    .flatten()
+                else {
+                    continue;
+                };
+                if !entry.is_dict()? {
+                    continue;
+                }
+                let Some(groups) = entry.get_dict("OCGs")? else {
+                    continue;
+                };
+                if let Some(groups) = prune_list(src, &groups, used, MAX_ORDER_DEPTH)?
+                    && groups.len()? > 0
+                {
+                    let mut entry = entry.copy_dict()?;
+                    entry.dict_put("OCGs", groups)?;
+                    kept.array_push(entry)?;
+                }
+            }
+        }
+        pruned.dict_put("AS", kept)?;
+    }
+    Ok(pruned)
+}
+
+/// `list` (an array of groups, possibly with labels and nested lists, as `/Order`) pruned to the
+/// groups in `used`: a group reference is kept when used; a nested list is pruned the same way and
+/// kept only when it still holds a group (a label alone is dropped with its list); a label is kept
+/// beside what remains. `None` for something that is not an array; at `depth` past
+/// [`MAX_ORDER_DEPTH`] nested lists are dropped.
+fn prune_list(
+    src: &PdfDocument,
+    list: &PdfObject,
+    used: &HashSet<i32>,
+    depth: u32,
+) -> Result<Option<PdfObject>, RenderError> {
+    let list = if list.is_indirect()? {
+        match list.resolve()? {
+            Some(l) => l,
+            None => return Ok(None),
+        }
+    } else {
+        list.clone()
+    };
+    if !list.is_array()? {
+        return Ok(None);
+    }
+    let mut kept = src.new_array()?;
+    let mut groups = 0_usize;
+    for i in 0..list.len()? {
+        let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("layer list".into()))?;
+        let Some(item) = list.get_array(i)? else {
+            continue;
+        };
+        if item.is_indirect()? {
+            let resolved = item.resolve()?;
+            if resolved.as_ref().map(|r| r.is_array()).transpose()? == Some(true) {
+                if depth < MAX_ORDER_DEPTH
+                    && let Some(nested) = prune_list(src, &item, used, depth + 1)?
+                    && nested.len()? > 0
+                {
+                    kept.array_push(nested)?;
+                    groups += 1;
+                }
+            } else if used.contains(&item.as_indirect()?) {
+                kept.array_push(item)?;
+                groups += 1;
+            }
+        } else if item.is_array()? {
+            if depth < MAX_ORDER_DEPTH
+                && let Some(nested) = prune_list(src, &item, used, depth + 1)?
+                && nested.len()? > 0
+            {
+                kept.array_push(nested)?;
+                groups += 1;
+            }
+        } else if item.is_string()? {
+            kept.array_push(item)?;
+        }
+    }
+    if groups == 0 {
+        return Ok(Some(src.new_array()?));
+    }
+    Ok(Some(kept))
 }
 
 /// `link` with an internal destination moved to the output page grafted first from its target;
@@ -471,6 +723,72 @@ mod tests {
                 .get_dict("Annots")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn layer_lists_are_pruned_to_the_used_groups_and_labels_go_with_their_lists() {
+        let mut doc = PdfDocument::new();
+        let mut group = |name: &str| {
+            let g = doc
+                .new_object_from_str(&format!("<< /Type /OCG /Name ({name}) >>"))
+                .unwrap();
+            doc.add_object(&g).unwrap().as_indirect().unwrap()
+        };
+        let (a, b, c) = (group("a"), group("b"), group("c"));
+        let config = doc
+            .new_object_from_str(&format!(
+                "<< /Name (Default) /ON [{a} 0 R {b} 0 R] /OFF [{c} 0 R] \
+                 /Order [{a} 0 R [(Label B) {b} 0 R] [(Label C) {c} 0 R] [(Empty)]] \
+                 /RBGroups [[{a} 0 R {c} 0 R] [{c} 0 R]] \
+                 /AS [<< /Event /View /OCGs [{c} 0 R] /Category [/View] >> \
+                      << /Event /Print /OCGs [{a} 0 R {c} 0 R] /Category [/Print] >>] >>"
+            ))
+            .unwrap();
+        let used: HashSet<i32> = [a].into_iter().collect();
+        let pruned = prune_config(&doc, &config, &used).unwrap();
+        let refs = |key: &str| -> Vec<i32> {
+            let list = pruned.get_dict(key).unwrap().unwrap();
+            (0..list.len().unwrap() as i32)
+                .filter_map(|i| list.get_array(i).unwrap())
+                .filter(|o| o.is_indirect().unwrap())
+                .map(|o| o.as_indirect().unwrap())
+                .collect()
+        };
+        assert_eq!(refs("ON"), [a]);
+        assert!(refs("OFF").is_empty());
+        let order = pruned.get_dict("Order").unwrap().unwrap();
+        assert_eq!(
+            order.len().unwrap(),
+            1,
+            "B's and C's lists and the empty one dropped"
+        );
+        let groups = pruned.get_dict("RBGroups").unwrap().unwrap();
+        assert_eq!(groups.len().unwrap(), 1, "[a c] keeps a; [c] goes");
+        let usage = pruned.get_dict("AS").unwrap().unwrap();
+        assert_eq!(usage.len().unwrap(), 1, "only the entry naming a");
+        assert_eq!(
+            pruned
+                .get_dict("Name")
+                .unwrap()
+                .unwrap()
+                .as_string()
+                .unwrap(),
+            "Default"
+        );
+        // Used b: its labelled list stays, label included.
+        let used: HashSet<i32> = [b].into_iter().collect();
+        let order = prune_config(&doc, &config, &used)
+            .unwrap()
+            .get_dict("Order")
+            .unwrap()
+            .unwrap();
+        assert_eq!(order.len().unwrap(), 1);
+        let nested = order.get_array(0).unwrap().unwrap();
+        assert_eq!(nested.len().unwrap(), 2);
+        assert_eq!(
+            nested.get_array(0).unwrap().unwrap().as_string().unwrap(),
+            "Label B"
         );
     }
 
