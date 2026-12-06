@@ -21,7 +21,7 @@
 pub(crate) mod builder;
 pub mod cache;
 pub(crate) mod outline;
-mod page;
+pub(crate) mod page;
 
 // `MeshBuilder` lives in `builder.rs` and is public API (contract C5; `PenModel::emit` takes it):
 // published here, at its contract path. A module-level re-export, not a crate-root one (CA1).
