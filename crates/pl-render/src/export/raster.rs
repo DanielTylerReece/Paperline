@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixmap, Rect};
 
 use crate::error::RenderError;
-use crate::export::{ExportJob, RgbaImage};
+use crate::export::{ExportJob, ExportedFile, RgbaImage};
 use crate::pens::PenRegistry;
 use crate::vector::device::ReplayStats;
 use crate::vector::layers::MAX_MASKS;
@@ -135,6 +135,7 @@ pub(crate) fn rgba(
         width: w,
         height: h,
         data,
+        approximated: false,
     })
 }
 
@@ -170,7 +171,7 @@ pub(crate) fn export_pages(
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
     format: PageFormat,
-) -> Result<Vec<PathBuf>, RenderError> {
+) -> Result<Vec<ExportedFile>, RenderError> {
     if format == PageFormat::Png(0) {
         return Err(RenderError::MuPdf("dpi 0".into()));
     }
@@ -183,8 +184,10 @@ pub(crate) fn export_pages(
     let dir = job.dest.parent().unwrap_or_else(|| Path::new(""));
     let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
     let digits = total.to_string().len().max(3);
-    // (name, its .part), in page order.
-    let mut parts: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // (name, its .part, approximated), in page order.
+    let mut parts: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    // The .part being written.
+    let mut pending: Option<PathBuf> = None;
     let result = (|| {
         let mut fonts = Fonts::new(&job.fonts);
         let mut doc: Option<Document> = None;
@@ -206,19 +209,27 @@ pub(crate) fn export_pages(
             let mut tmp = name.clone().into_os_string();
             tmp.push(".part");
             let tmp = PathBuf::from(tmp);
-            parts.push((name, tmp.clone()));
-            write_page(&vp, &mut fonts, doc.as_ref(), format, &tmp)?;
+            pending = Some(tmp.clone());
+            let approximated = write_page(&vp, &mut fonts, doc.as_ref(), format, &tmp)?;
+            pending = None;
+            parts.push((name, tmp, approximated));
             progress(u32::try_from(n).unwrap_or(u32::MAX), total);
         }
-        for (name, tmp) in &parts {
+        for (name, tmp, _) in &parts {
             std::fs::rename(tmp, name)?;
         }
         Ok(())
     })();
     match result {
-        Ok(()) => Ok(parts.into_iter().map(|(name, _)| name).collect()),
+        Ok(()) => Ok(parts
+            .into_iter()
+            .map(|(path, _, approximated)| ExportedFile { path, approximated })
+            .collect()),
         Err(e) => {
-            for (_, tmp) in &parts {
+            for (_, tmp, _) in &parts {
+                let _ = std::fs::remove_file(tmp);
+            }
+            if let Some(tmp) = &pending {
                 let _ = std::fs::remove_file(tmp);
             }
             Err(e)
@@ -227,33 +238,36 @@ pub(crate) fn export_pages(
 }
 
 /// One page recorded and written to `path`: PNG at its dpi (eraser masks as deep as its raster
-/// allows), SVG with masks [`MAX_MASKS`] deep.
+/// allows), SVG with masks [`MAX_MASKS`] deep. True when the drawing is approximated
+/// (`RgbaImage::approximated`).
 fn write_page(
     vp: &VectorPage,
     fonts: &mut Fonts<'_>,
     doc: Option<&Document>,
     format: PageFormat,
     path: &Path,
-) -> Result<(), RenderError> {
-    match format {
+) -> Result<bool, RenderError> {
+    let stats = match format {
         PageFormat::Png(dpi) => {
             let scale = dpi as f32 / 72.0;
             let (w, h) = (edge(vp.size_pt.0, scale)?, edge(vp.size_pt.1, scale)?);
-            let (list, _) = record(vp, fonts, doc, mask_depth(u64::from(w) * u64::from(h)))?;
+            let (list, stats) = record(vp, fonts, doc, mask_depth(u64::from(w) * u64::from(h)))?;
             let mut pix = raster(&list, w, h, scale)?;
             let res = i32::try_from(dpi).unwrap_or(i32::MAX);
             pix.set_resolution(res, res);
             let mut file = std::fs::File::create(path)?;
             pix.write_to(&mut file, ImageFormat::PNG)?;
             file.flush()?;
+            stats
         }
         PageFormat::Svg => {
-            let (list, _) = record(vp, fonts, doc, MAX_MASKS)?;
+            let (list, stats) = record(vp, fonts, doc, MAX_MASKS)?;
             let svg = list.to_svg(&Matrix::IDENTITY)?;
             std::fs::write(path, svg)?;
+            stats
         }
-    }
-    Ok(())
+    };
+    Ok(vp.truncated || stats.merged_layers > 0)
 }
 
 #[cfg(test)]

@@ -295,12 +295,12 @@ fn png_and_svg_export_write_one_file_per_page_and_report_progress() {
     .unwrap();
     assert_eq!(
         out.iter()
-            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .map(|f| f.path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect::<Vec<_>>(),
         vec!["notes-001.png", "notes-002.png"]
     );
     assert_eq!(*calls.borrow(), vec![(1, 2), (2, 2)]);
-    assert!(std::fs::read(&out[0]).unwrap().starts_with(b"\x89PNG"));
+    assert!(std::fs::read(&out[0].path).unwrap().starts_with(b"\x89PNG"));
     let mut svg = job(dir.path(), ExportFormat::Svg, pages);
     svg.dest = dir.path().join("notes.svg");
     let out = export(
@@ -310,7 +310,11 @@ fn png_and_svg_export_write_one_file_per_page_and_report_progress() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    assert!(std::fs::read_to_string(&out[1]).unwrap().contains("<svg"));
+    assert!(
+        std::fs::read_to_string(&out[1].path)
+            .unwrap()
+            .contains("<svg")
+    );
 }
 
 #[test]
@@ -647,4 +651,80 @@ fn a_failed_or_cancelled_export_keeps_the_files_a_previous_export_wrote() {
     assert!(matches!(err, pl_render::error::RenderError::Cancelled));
     assert_eq!(std::fs::read(&previous).unwrap(), b"previous export");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// `pairs` × (a dot, then an eraser through it) on layer 1: block `j` lies below every later
+/// eraser, so at mask depth 1 an exact plan fills about pairs² / 2 eraser segments.
+fn alternating_page(pairs: usize) -> ExportPage {
+    let mut lines = Vec::new();
+    for k in 0..pairs {
+        let x = -650.0 + (k % 100) as f32 * 13.0;
+        let y = 100.0 + (k / 100) as f32 * 150.0;
+        lines.push(line(17, 2.0, &[(x, y)]));
+        lines.push(line(6, 2.0, &[(x, y - 20.0), (x, y + 20.0)]));
+    }
+    note_page(
+        Some(synthetic_rm(lines, Vec::new(), false)),
+        Background::None,
+    )
+}
+
+#[test]
+fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
+    // 600 pairs at 600 dpi (mask depth 1): an exact plan needs 180,300 fills, over the ~121,000
+    // budget, so masks are merged and the result says so; 20 pairs (210 fills) stay exact.
+    let pens = PenRegistry::builtin();
+    let over = render_page_cpu(
+        &alternating_page(600),
+        &pens,
+        &FontSet::default(),
+        None,
+        W600,
+    )
+    .unwrap();
+    assert!(over.approximated, "{over:?}");
+    let normal = render_page_cpu(
+        &alternating_page(20),
+        &pens,
+        &FontSet::default(),
+        None,
+        W600,
+    )
+    .unwrap();
+    assert!(!normal.approximated, "{normal:?}");
+    // Export: the PNG at 600 dpi is approximated; the SVG nests 64 deep (about 2,800 fills) and is
+    // exact.
+    let dir = tempfile::tempdir().unwrap();
+    let png = export(
+        &job(
+            dir.path(),
+            ExportFormat::Png { dpi: 600 },
+            vec![alternating_page(600), alternating_page(20)],
+        ),
+        &pens,
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        png.iter().map(|f| f.approximated).collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    let mut svg = job(dir.path(), ExportFormat::Svg, vec![alternating_page(600)]);
+    svg.dest = dir.path().join("notes.svg");
+    let out = export(&svg, &pens, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert!(!out[0].approximated);
+}
+
+#[test]
+fn a_page_over_its_ink_budget_says_it_is_approximated() {
+    // 1,250 ballpoint strokes of 100 points: more than the page budget holds (about 121,000
+    // segments), so only what fits is drawn and the result says so.
+    let pens = PenRegistry::builtin();
+    let big = note_page(
+        Some(fixtures::pen_page(10, 15, 1250, 100)),
+        Background::None,
+    );
+    let img = render_page_cpu(&big, &pens, &FontSet::default(), None, 240).unwrap();
+    assert!(img.approximated, "{img:?}");
 }

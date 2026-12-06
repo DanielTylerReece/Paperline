@@ -106,12 +106,31 @@ pub struct RgbaImage {
     pub height: u32,
     /// `width × height × 4` bytes, row-major.
     pub data: Vec<u8>,
+    /// The drawing is not exact, and a warning with counts was logged: an eraser plan was over
+    /// its work budget and merged masks, so later ink may be over-erased, or the page's ink was
+    /// over its memory budget and only what fitted was drawn (as `PageInk::over_budget`). Only
+    /// hostile or pathological pages set it; always `false` for an image from elsewhere.
+    pub approximated: bool,
 }
 
 impl std::fmt::Debug for RgbaImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RgbaImage({}x{})", self.width, self.height)
+        let note = if self.approximated {
+            ", approximated"
+        } else {
+            ""
+        };
+        write!(f, "RgbaImage({}x{}{note})", self.width, self.height)
     }
+}
+
+/// One file an export wrote: for PNG and SVG one per page, in page order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedFile {
+    /// Where.
+    pub path: PathBuf,
+    /// Its drawing is not exact, as [`RgbaImage::approximated`].
+    pub approximated: bool,
 }
 
 /// Renders one page to an opaque RGBA raster `width_px` wide (its height follows the page's
@@ -152,8 +171,10 @@ pub fn render_page_cpu(
     }
     let depth = raster::mask_depth(pixels);
     let mut fonts = Fonts::new(fonts);
-    let (list, _) = raster::record(&vp, &mut fonts, doc.as_ref(), depth)?;
-    raster::rgba(&list, width_px, height, scale)
+    let (list, stats) = raster::record(&vp, &mut fonts, doc.as_ref(), depth)?;
+    let mut image = raster::rgba(&list, width_px, height, scale)?;
+    image.approximated = vp.truncated || stats.merged_layers > 0;
+    Ok(image)
 }
 
 /// Exports `job` (spec §8.10, EXP-02, EXP-04). PNG and SVG write one file per page beside
@@ -177,7 +198,7 @@ pub fn export(
     pens: &PenRegistry,
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
-) -> Result<Vec<PathBuf>, RenderError> {
+) -> Result<Vec<ExportedFile>, RenderError> {
     match job.format {
         ExportFormat::Pdf => Err(RenderError::MuPdf(
             "PDF export arrives with Task C10b".into(),

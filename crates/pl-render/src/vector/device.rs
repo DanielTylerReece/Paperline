@@ -110,12 +110,6 @@ pub(crate) fn replay(
             VItem::Layer(layer) => r.layer(layer)?,
         }
     }
-    if r.stats.merged_layers > 0 {
-        tracing::warn!(
-            layers = r.stats.merged_layers,
-            "eraser masks over their work budget; merged (later ink may be over-erased)"
-        );
-    }
     Ok(r.stats)
 }
 
@@ -342,10 +336,17 @@ impl Replay<'_> {
     /// only that area.
     fn layer(&mut self, layer: &LayerItems) -> Result<(), RenderError> {
         let plan = layer.plan(self.mask_depth, self.mask_work_left);
-        self.mask_work_left = self.mask_work_left.saturating_sub(plan.cost);
         if !plan.exact {
             self.stats.merged_layers += 1;
+            tracing::warn!(
+                layer = layer.index,
+                blocks = plan.blocks,
+                fills = plan.exact_cost,
+                budget = self.mask_work_left,
+                "eraser masks over their work budget; merged (later ink may be over-erased)"
+            );
         }
+        self.mask_work_left = self.mask_work_left.saturating_sub(plan.cost);
         let areas = mask_areas(layer, &plan.ops);
         let mut depth = 0_usize;
         for (op, area) in plan.ops.iter().zip(&areas) {
@@ -624,8 +625,9 @@ mod tests {
                     stroke: None,
                     fill: Some(0x0000_FFFF),
                 }]),
-                VItem::Layer(LayerItems { items }),
+                VItem::Layer(LayerItems { index: 0, items }),
             ],
+            truncated: false,
         };
         let set = crate::vector::FontSet::default();
         let (list, stats) =
@@ -911,7 +913,7 @@ mod tests {
             },
         ];
         let plan = layers::plan(&[false, true, false, true]);
-        let areas = mask_areas(&LayerItems { items }, &plan);
+        let areas = mask_areas(&LayerItems { index: 0, items }, &plan);
         // BeginMask(3) holds strokes 0 and 2; BeginMask(1) holds stroke 0.
         let outer = areas[0].unwrap();
         let inner = areas[1].unwrap();

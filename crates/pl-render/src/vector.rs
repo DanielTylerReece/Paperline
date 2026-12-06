@@ -109,6 +109,8 @@ pub(crate) struct VectorPage {
     pub(crate) to_pt: [f32; 6],
     /// Bottom first.
     pub(crate) items: Vec<VItem>,
+    /// The page's ink was over its memory budget: only what fitted, in z-order, is here.
+    pub(crate) truncated: bool,
 }
 
 /// One layer of the composition (spec §8.1).
@@ -134,6 +136,8 @@ pub(crate) enum VItem {
 /// target (a raster limits how deep masks nest, review I1), so each backend plans it
 /// ([`LayerItems::plan`]).
 pub(crate) struct LayerItems {
+    /// The layer's index in tree order (as `HighlightRect::layer`).
+    pub(crate) index: u8,
     /// Strokes, erasers and images, bottom first.
     pub(crate) items: Vec<LayerItem>,
 }

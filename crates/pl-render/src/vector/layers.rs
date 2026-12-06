@@ -39,6 +39,10 @@ pub(crate) struct Plan {
     pub(crate) cost: u64,
     /// False when the exact plan was over its budget and masks were merged instead.
     pub(crate) exact: bool,
+    /// Blocks of the layer (`block_0` and one per eraser run).
+    pub(crate) blocks: usize,
+    /// What the exact plan costs (equal to `cost` when `exact`).
+    pub(crate) exact_cost: u64,
 }
 
 /// [`plan_within`] at most [`MAX_MASKS`] deep, every eraser weighing 1, without a budget (the
@@ -84,27 +88,60 @@ pub(crate) fn plan_within(is_eraser: &[bool], weights: &[u64], depth: usize, bud
         let last = prefix.last().copied().unwrap_or(0);
         prefix.push(last.saturating_add(w));
     }
-    let mut b = Builder {
-        blocks: &blocks,
-        masks: &masks,
-        prefix: &prefix,
-        ops: Vec::new(),
-        cost: 0,
-        budget,
-    };
-    if b.exact(0, masks.len(), depth).is_some() {
-        return Plan {
-            ops: b.ops,
-            cost: b.cost,
-            exact: true,
+    let exact_cost = exact_cost(&prefix, masks.len(), depth);
+    if exact_cost <= budget {
+        let mut b = Builder {
+            blocks: &blocks,
+            masks: &masks,
+            prefix: &prefix,
+            ops: Vec::new(),
+            cost: 0,
+            budget,
         };
+        if b.exact(0, masks.len(), depth).is_some() {
+            return Plan {
+                ops: b.ops,
+                cost: b.cost,
+                exact: true,
+                blocks: blocks.len(),
+                exact_cost,
+            };
+        }
     }
-    merged(
+    let mut plan = merged(
         first.clone(),
         masked.clone(),
         depth,
         prefix.last().copied().unwrap_or(0),
-    )
+    );
+    plan.blocks = blocks.len();
+    plan.exact_cost = exact_cost;
+    plan
+}
+
+/// What `Builder::exact` fills for `n` masks at `depth` (held to 1..), from the prefix sums of
+/// the mask weights, without building the plan: the same chunks, summed in O(n / depth).
+fn exact_cost(prefix: &[u64], n: usize, depth: usize) -> u64 {
+    let depth = depth.max(1);
+    let weight = |from: usize, to: usize| {
+        if from > to {
+            return 0;
+        }
+        let hi = prefix.get(to).copied().unwrap_or(0);
+        let lo = prefix.get(from.saturating_sub(1)).copied().unwrap_or(0);
+        hi.saturating_sub(lo)
+    };
+    let mut cost = 0_u64;
+    let mut lo = 0;
+    while n - lo > depth {
+        let inner = depth - 1;
+        // The union of the masks after the chunk, then the chunk's masks nested once each.
+        cost = cost
+            .saturating_add(weight(lo + inner + 1, n))
+            .saturating_add(weight(lo + 1, lo + inner));
+        lo += inner + 1;
+    }
+    cost.saturating_add(weight(lo + 1, n))
 }
 
 /// `block_0` and `(mask_j, block_j)` for j = 1..=n.
@@ -237,6 +274,8 @@ fn merged(
         ops,
         cost,
         exact: false,
+        blocks: 0,
+        exact_cost: 0,
     }
 }
 
@@ -354,6 +393,13 @@ mod tests {
         let p = plan_within(&is_eraser, &weights, 1, 5_050);
         assert!(p.exact);
         assert_eq!(p.cost, 5_050);
+        assert_eq!((p.blocks, p.exact_cost), (101, 5_050));
+        let over = plan_within(&is_eraser, &weights, 1, 500);
+        assert_eq!(
+            (over.blocks, over.exact_cost),
+            (101, 5_050),
+            "what the exact plan needed"
+        );
         assert_exact(&is_eraser, &p.ops, 1);
     }
 
@@ -368,6 +414,7 @@ mod tests {
             for d in [depth, MAX_MASKS] {
                 let p = plan_within(&is_eraser, &weights, d, u64::MAX);
                 proptest::prop_assert!(p.exact);
+                proptest::prop_assert_eq!(p.cost, p.exact_cost, "the up-front cost is the plan's");
                 assert_exact(&is_eraser, &p.ops, d);
             }
         }

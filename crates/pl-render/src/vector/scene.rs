@@ -122,7 +122,10 @@ fn build_budgeted(
         let index = u8::try_from(index).unwrap_or(u8::MAX);
         let layer_items = walk.layer(layer, index, &mut highlights);
         if !layer_items.is_empty() {
-            layers.push(VItem::Layer(LayerItems { items: layer_items }));
+            layers.push(VItem::Layer(LayerItems {
+                index,
+                items: layer_items,
+            }));
         }
     }
     if !highlights.is_empty() {
@@ -149,6 +152,7 @@ fn build_budgeted(
         size_units: (g.width, g.height),
         to_pt: g.to_pdf,
         items,
+        truncated: walk.truncated,
     })
 }
 
