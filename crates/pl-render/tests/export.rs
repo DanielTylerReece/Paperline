@@ -1331,63 +1331,196 @@ fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
     }
 }
 
-#[test]
-fn a_hostile_wide_shared_resources_object_fails_the_export_within_its_copy_budget() {
-    // Each inked page copies its resources' direct containers, so a huge direct array in one
-    // shared /Resources costs its size once per page. The export's copy budget is 1,000,000
-    // element visits: two pages of a 350,000-element array fit, three do not, and the export then
-    // fails with a clear error and leaves no file behind.
-    let src = PdfDocument::from_copied_bytes(&pdf::text_pdf(3, 612.0, 792.0, 6)).unwrap();
-    let mut resources = src
+/// A source of `pages` text pages whose one shared /Resources object is `resources` (PDF syntax;
+/// `{F1}` stands for the fixture font's reference).
+fn shared_resources_source(pages: u32, resources: &str) -> Vec<u8> {
+    let mut src = PdfDocument::from_copied_bytes(&pdf::text_pdf(pages, 612.0, 792.0, 6)).unwrap();
+    let f1 = src
         .find_page(0)
         .unwrap()
         .get_dict("Resources")
         .unwrap()
+        .unwrap()
+        .get_dict("Font")
+        .unwrap()
+        .unwrap()
+        .get_dict("F1")
+        .unwrap()
+        .unwrap()
+        .as_indirect()
         .unwrap();
-    assert!(
-        resources.is_indirect().unwrap(),
-        "one shared resources object"
-    );
-    let wide = src
-        .new_object_from_str(&format!("[{}]", "0 ".repeat(350_000)))
+    let dict = src
+        .new_object_from_str(&resources.replace("{F1}", &format!("{f1} 0 R")))
         .unwrap();
-    resources.dict_put("Wide", wide).unwrap();
+    let shared = src.add_object(&dict).unwrap();
+    for n in 0..pages {
+        src.find_page(n as i32)
+            .unwrap()
+            .dict_put("Resources", shared.clone())
+            .unwrap();
+    }
     let mut bytes = Vec::new();
     src.write_to(&mut bytes).unwrap();
-    let inked = |n: u32| {
-        let mut p = pdf_page(n, 612.0, 792.0, 0);
-        p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
-        p
-    };
+    bytes
+}
+
+/// Page `n` of a letter PDF with the annotated `.rm` of A9's PDF shell on it (a highlighter
+/// stroke, which Paperline draws through a form, so the page's /XObject gets an entry).
+fn annotated_letter(n: u32) -> ExportPage {
+    let rm = fixtures::pdf_shell(3, b"%PDF placeholder".to_vec(), 1, &[0])
+        .files
+        .into_iter()
+        .find(|(name, _)| name.ends_with(".rm"))
+        .unwrap()
+        .1;
+    let mut p = pdf_page(n, 612.0, 792.0, 0);
+    p.rm_bytes = Some(Arc::from(rm));
+    p
+}
+
+#[test]
+fn many_inked_pages_sharing_resources_with_many_images_export_quickly() {
+    // A legitimate shape: 500 inked pages sharing one /Resources that lists 2,000 images. Each
+    // page copies only what it adds to (its /XObject: 2,000 entries plus its own form), the rest
+    // is shared by reference, so the work grows with the pages plus the resources, not their
+    // product.
+    let base = shared_resources_source(500, "<< /Font << /F1 {F1} >> >>");
+    let mut src = PdfDocument::from_copied_bytes(&base).unwrap();
+    let mut names = String::new();
+    for i in 0..2_000_u32 {
+        let dict = src
+            .new_object_from_str(
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 >>",
+            )
+            .unwrap();
+        let pixel = [u8::try_from(i % 256).unwrap()];
+        let image = src
+            .add_stream(
+                &mupdf::Buffer::from_copied_bytes(&pixel).unwrap(),
+                Some(&dict),
+                false,
+            )
+            .unwrap();
+        names.push_str(&format!("/Im{i} {} 0 R ", image.as_indirect().unwrap()));
+    }
+    let xobjects = src.new_object_from_str(&format!("<< {names}>>")).unwrap();
+    src.find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap()
+        .dict_put("XObject", xobjects)
+        .unwrap();
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let two = run(
+    let started = std::time::Instant::now();
+    let out = run(
         &dir,
-        Some(bytes.clone()),
-        vec![inked(0), inked(1)],
+        Some(bytes),
+        (0..500).map(annotated_letter).collect(),
         None,
         false,
     );
-    let doc = PdfDocument::open(two.to_str().unwrap()).unwrap();
-    assert_eq!(doc.page_count().unwrap(), 2, "two pages fit the budget");
+    eprintln!("500 pages x 2,000 shared images: {:?}", started.elapsed());
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 500);
+    for n in [0, 499] {
+        let res = doc
+            .find_page(n)
+            .unwrap()
+            .get_dict_inheritable("Resources")
+            .unwrap()
+            .unwrap();
+        let xobjects = res.get_dict("XObject").unwrap().unwrap();
+        assert!(
+            xobjects.dict_len().unwrap() > 2_000,
+            "page {n}: the 2,000 images and Paperline's form"
+        );
+        for name in ["Im0", "Im1999"] {
+            assert!(
+                xobjects
+                    .get_dict(name)
+                    .unwrap()
+                    .unwrap()
+                    .is_stream()
+                    .unwrap(),
+                "page {n}: /{name}"
+            );
+        }
+        assert_f1_is_helvetica(&res, &format!("page {n}"));
+    }
+}
 
+#[test]
+fn a_huge_direct_array_in_shared_resources_is_shared_not_copied_per_page() {
+    // A 350,000-element direct array in a shared /Resources becomes one indirect object that
+    // every inked page refers to; the pages copy only their resources' entries.
+    let bytes = shared_resources_source(
+        3,
+        &format!(
+            "<< /Font << /F1 {{F1}} >> /Wide [{}] >>",
+            "0 ".repeat(350_000)
+        ),
+    );
     let dir = tempfile::tempdir().unwrap();
-    let three = job(
+    let out = run(
         &dir,
         Some(bytes),
-        vec![inked(0), inked(1), inked(2)],
+        (0..3).map(annotated_letter).collect(),
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(out.to_str().unwrap()).unwrap();
+    let wide: Vec<i32> = (0..3)
+        .map(|n| {
+            let res = doc
+                .find_page(n)
+                .unwrap()
+                .get_dict_inheritable("Resources")
+                .unwrap()
+                .unwrap();
+            let wide = res.get_dict("Wide").unwrap().unwrap();
+            assert_eq!(wide.len().unwrap(), 350_000, "page {n}");
+            wide.as_indirect().unwrap()
+        })
+        .collect();
+    assert!(
+        wide[0] > 0 && wide.iter().all(|w| *w == wide[0]),
+        "{wide:?}"
+    );
+}
+
+#[test]
+fn hostile_shared_resources_fail_the_export_within_the_copy_budget() {
+    // Each inked page copies its resources' entries. A shared /Resources with 400,000 entries over
+    // 50 inked pages needs about 20,000,000 entry copies, past the export's budget of
+    // 16,000,000: the export fails with a clear error and leaves no file behind.
+    let junk: String = (0..400_000).map(|i| format!("/K{i} 0 ")).collect();
+    let bytes = shared_resources_source(50, &format!("<< /Font << /F1 {{F1}} >> {junk}>>"));
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(
+        &dir,
+        Some(bytes),
+        (0..50).map(annotated_letter).collect(),
         None,
         false,
     );
     let err = export(
-        &three,
+        &job,
         &PenRegistry::builtin(),
         &|_, _| {},
         &AtomicBool::new(false),
     )
     .unwrap_err();
     match err {
-        RenderError::MuPdf(m) => assert!(m.contains("too large to copy"), "{m}"),
+        RenderError::MuPdf(m) => assert_eq!(
+            m,
+            "the source's page resources are too large to copy: over 16,000,000 dictionary \
+             entries in one export"
+        ),
         other => panic!("{other}"),
     }
     let left: Vec<_> = std::fs::read_dir(dir.path())
