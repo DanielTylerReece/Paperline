@@ -125,7 +125,7 @@ impl std::fmt::Debug for RgbaImage {
 /// # Errors
 ///
 /// [`RenderError::Password`] for an encrypted source; `Format` for a `.rm` that does not parse;
-/// `Io` for an unreadable source; `MuPdf` for a width of 0, a raster over 256 Mi pixels, a PDF
+/// `Io` for an unreadable source; `MuPdf` for a width of 0, a raster over 32 Mi pixels, a PDF
 /// page without `source_pdf`, or a MuPDF failure (whose text may contain the source's path: log
 /// errors by kind only).
 pub fn render_page_cpu(
@@ -144,19 +144,25 @@ pub fn render_page_cpu(
         (true, Some(path)) => Some(crate::vector::docs::open(path, None)?),
         (true, None) => return Err(RenderError::MuPdf("source PDF missing".into())),
     };
-    let mut fonts = Fonts::new(fonts);
-    let list = raster::record(&vp, &mut fonts, doc.as_ref())?;
     let scale = width_px as f32 / vp.size_pt.0;
     let height = raster::edge(vp.size_pt.1, scale)?;
+    let pixels = u64::from(width_px) * u64::from(height);
+    if pixels > raster::MAX_CPU_PIXELS {
+        return Err(RenderError::MuPdf("raster too large".into()));
+    }
+    let depth = raster::mask_depth(pixels);
+    let mut fonts = Fonts::new(fonts);
+    let (list, _) = raster::record(&vp, &mut fonts, doc.as_ref(), depth)?;
     raster::rgba(&list, width_px, height, scale)
 }
 
 /// Exports `job` (spec §8.10, EXP-02, EXP-04). PNG and SVG write one file per page beside
 /// `job.dest`, named `<stem>-<NNN>.<png|svg>` (`NNN` the 1-based page number, at least three
 /// digits), and return their paths in page order; PNG renders at `dpi` (`set_resolution` records
-/// it), SVG keeps points with text as paths. Each file appears only when complete
-/// (`<name>.part`, then renamed). `progress(done, total)` follows each page; `cancel` is checked
-/// before each page. A source PDF is opened once with `job.password` (VIEW-11: an encrypted
+/// it), SVG keeps points with text as paths. Pages are written as `<name>.part` and renamed only
+/// once all are written, so a failed or cancelled export leaves no new file and the files of a
+/// previous export unchanged. `progress(done, total)` follows each page; `cancel` is checked
+/// before each page. Eraser masks nest as deep as a PNG's raster allows (128 MiB of masks). A source PDF is opened once with `job.password` (VIEW-11: an encrypted
 /// source exports once the session has its password). PDF export arrives with Task C10b.
 ///
 /// Runs on the caller's thread with MuPDF's shared context: never call it on the GUI thread.
@@ -164,8 +170,8 @@ pub fn render_page_cpu(
 /// # Errors
 ///
 /// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
-/// [`render_page_cpu`] (also a dpi of 0 and a destination without a file name). Every file the
-/// call wrote is removed before it returns an error.
+/// [`render_page_cpu`] (also a dpi of 0, a PNG over 256 Mi pixels and a destination without a
+/// file name). The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,
     pens: &PenRegistry,

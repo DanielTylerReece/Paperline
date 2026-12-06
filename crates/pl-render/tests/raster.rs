@@ -516,11 +516,15 @@ fn an_eraser_line_reveals_the_template_below_its_layer_and_a_hidden_layer_draws_
         [0, 0, 255],
         "the eraser alone draws nothing"
     );
+    // 0x123456 at 0.3 over blue: multiplied, red and green vanish and blue is 255 − 77 +
+    // 77 × 0x56 / 255 ≈ 204; Normal would leave about 5 red and 16 green (review I4).
     let highlight = rgb(&img, 702 - 100, 1220);
-    assert!(
-        highlight != [0, 0, 255] && highlight[2] < 255,
+    assert_eq!(
+        &highlight[..2],
+        &[0, 0],
         "the highlight multiplies over the template: {highlight:?}"
     );
+    assert!((201..=207).contains(&highlight[2]), "{highlight:?}");
     page.rm_bytes = Some(Arc::from(rm(true)));
     let hidden = render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap();
     assert!(
@@ -532,4 +536,115 @@ fn an_eraser_line_reveals_the_template_below_its_layer_and_a_hidden_layer_draws_
             .all(|p| *p == [0, 0, 255, 255]),
         "a hidden layer hides its strokes and highlights"
     );
+}
+
+/// The dimensions of a 600 dpi raster of a note page: 1404 units at 600 / 226 pixels per unit.
+const W600: u32 = 3727;
+
+/// This process's resident set size and its peak so far, in bytes (Linux `/proc/self/status`).
+#[cfg(target_os = "linux")]
+fn rss_and_peak() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|kb| kb.parse::<u64>().ok())
+            .unwrap()
+            * 1024
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hostile_eraser_page_at_600_dpi_stays_within_the_mask_budget() {
+    // Review I1: two dots in opposite corners, then 64 × (eraser, dot). Every outer mask holds
+    // the corner dots, so each would cover the whole page: 64 nested masks of 18.5 M pixels were
+    // about 4.7 GB. Nested no deeper than the 128 MiB budget allows, the render's growth stays
+    // within the masks' budget plus the RGB raster and the RGBA copy (7 B per pixel) and slack.
+    let mut lines = vec![
+        line(17, 2.0, &[(-690.0, 10.0)]),
+        line(17, 2.0, &[(690.0, 1860.0)]),
+    ];
+    for k in 0..64 {
+        let x = -600.0 + k as f32 * 18.0;
+        lines.push(line(6, 4.0, &[(x, 900.0), (x, 960.0)]));
+        lines.push(line(17, 2.0, &[(x, 1000.0)]));
+    }
+    let page = note_page(
+        Some(synthetic_rm(lines, Vec::new(), false)),
+        Background::None,
+    );
+    let pens = PenRegistry::builtin();
+    let (before, _) = rss_and_peak();
+    let img = render_page_cpu(&page, &pens, &FontSet::default(), None, W600).unwrap();
+    let (_, peak) = rss_and_peak();
+    let pixels = u64::from(img.width) * u64::from(img.height);
+    assert!(pixels > 18_000_000, "{pixels}");
+    let bound = (128 << 20) + 7 * pixels + (64 << 20);
+    let grew = peak.saturating_sub(before);
+    eprintln!("render grew {} MiB, bound {} MiB", grew >> 20, bound >> 20);
+    assert!(
+        grew <= bound,
+        "grew {} MiB, bound {} MiB",
+        grew >> 20,
+        bound >> 20
+    );
+}
+
+#[test]
+fn a_cpu_render_beyond_32_mi_pixels_is_an_error() {
+    // Thumbnails and goldens never need more; 6000 px across a note page is 48 M pixels.
+    let err = render_page_cpu(
+        &note_page(None, Background::None),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        6000,
+    )
+    .unwrap_err();
+    assert!(matches!(err, pl_render::error::RenderError::MuPdf(_)));
+}
+
+#[test]
+fn a_failed_or_cancelled_export_keeps_the_files_a_previous_export_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = dir.path().join("notes-001.png");
+    std::fs::write(&previous, b"previous export").unwrap();
+    // Page 2 fails (a `.rm` that does not parse), after page 1 rendered.
+    let mut bad = note_page(None, Background::None);
+    bad.rm_bytes = Some(Arc::from(&b"not an rm file"[..]));
+    let pages = vec![note_page(None, Background::None), bad];
+    let err = export(
+        &job(dir.path(), ExportFormat::Png { dpi: 72 }, pages),
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, pl_render::error::RenderError::Format(_)));
+    assert_eq!(std::fs::read(&previous).unwrap(), b"previous export");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "no other file left"
+    );
+    // Cancelled after page 1 (the progress callback sets the flag): the same.
+    let cancel = AtomicBool::new(false);
+    let err = export(
+        &job(
+            dir.path(),
+            ExportFormat::Png { dpi: 72 },
+            vec![note_page(None, Background::None); 3],
+        ),
+        &PenRegistry::builtin(),
+        &|_, _| cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, pl_render::error::RenderError::Cancelled));
+    assert_eq!(std::fs::read(&previous).unwrap(), b"previous export");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

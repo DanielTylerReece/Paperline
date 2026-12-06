@@ -6,9 +6,10 @@
 //!
 //! Everything is kept in page units (template primitives in template space) and reaches points
 //! through the page's `to_pdf` transform at replay. The shapes every backend fills are built here
-//! ([`Outline`], [`stroke_runs`], [`eraser_outline`], [`prim_shape`]), clipped to a box a few
-//! thousand units around the page ([`ClipBox`]), so a backend never sees a coordinate far from
-//! the page however large the stored one is.
+//! into a [`PathSink`] (a backend's own path, or an [`Outline`]): [`run_ranges`] and [`emit_run`]
+//! for strokes, [`emit_eraser`], [`prim_shape`]. They are clipped to a box a few thousand units
+//! around the page ([`ClipBox`]), so a backend never sees a coordinate far from the page however
+//! large the stored one is.
 //!
 //! Everything that touches MuPDF runs on the caller's thread with MuPDF's shared default context:
 //! never on the GUI thread.
@@ -38,13 +39,14 @@ pub(crate) mod text;
 pub(crate) use scene::build;
 
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use pl_format::template::TemplatePrim;
 
 use crate::ink::HighlightRect;
-use crate::pens::models::{Cap, StrokeGeom};
+use crate::pens::models::{Cap, Seg, StrokeGeom};
 
 /// One laid-out line of typed text (the Qt text layout decided its breaks, Task E12), in page
 /// units in the page frame: `x` from the page's horizontal centre, `baseline_y` from its top. No
@@ -128,12 +130,35 @@ pub(crate) enum VItem {
     Layer(LayerItems),
 }
 
-/// One visible layer: its drawable items in z-order and the plan that applies its erasers.
+/// One visible layer: its drawable items in z-order. How its erasers are applied depends on the
+/// target (a raster limits how deep masks nest, review I1), so each backend plans it
+/// ([`LayerItems::plan`]).
 pub(crate) struct LayerItems {
     /// Strokes, erasers and images, bottom first.
     pub(crate) items: Vec<LayerItem>,
-    /// How to draw them (`layers::plan` of which items erase).
-    pub(crate) plan: Vec<layers::Op>,
+}
+
+impl LayerItems {
+    /// The layer's plan with eraser masks at most `depth` deep and at most `budget` eraser
+    /// segments filled into its masks (`layers::plan_within`; an eraser weighs its segments).
+    pub(crate) fn plan(&self, depth: usize, budget: u64) -> layers::Plan {
+        let erases: Vec<bool> = self
+            .items
+            .iter()
+            .map(|i| matches!(i, LayerItem::Eraser { .. }))
+            .collect();
+        let weights: Vec<u64> = self
+            .items
+            .iter()
+            .map(|i| match i {
+                LayerItem::Eraser { geom, .. } => {
+                    u64::try_from(geom.segs.len()).unwrap_or(u64::MAX).max(1)
+                }
+                _ => 0,
+            })
+            .collect();
+        layers::plan_within(&erases, &weights, depth, budget)
+    }
 }
 
 /// One item of a layer.
@@ -195,9 +220,16 @@ impl ClipBox {
         ClipBox::around(self.x0, self.y0, self.x1, self.y1, by)
     }
 
-    /// The part of segment `a`–`b` inside the box (Liang–Barsky), or `None` when it is wholly
-    /// outside. Ends inside the box are returned unchanged.
+    /// The part of segment `a`–`b` inside the box, or `None` when it is wholly outside (see
+    /// [`ClipBox::clip_segment`]).
     pub(crate) fn segment(&self, a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
+        self.clip_segment(a, b).map(|c| (c.start, c.end))
+    }
+
+    /// The part of segment `a`–`b` inside the box (Liang–Barsky) with the parameters of its ends
+    /// along `a`–`b` (0 at `a`, 1 at `b`), or `None` when it is wholly outside. Ends inside the
+    /// box are returned unchanged.
+    pub(crate) fn clip_segment(&self, a: [f64; 2], b: [f64; 2]) -> Option<Clipped> {
         let d = [b[0] - a[0], b[1] - a[1]];
         // Each edge: (p, q, axis, its value); t0/t1 remember the edge that set them, so a clipped
         // end lies exactly on that edge (with ends near ±3e38, `a + d·t` alone loses everything
@@ -233,7 +265,12 @@ impl ClipBox {
             Some((0, x)) => [x, (a[1] + d[1] * t).clamp(self.y0, self.y1)],
             Some((_, y)) => [(a[0] + d[0] * t).clamp(self.x0, self.x1), y],
         };
-        Some((at(t0, a), at(t1, b)))
+        Some(Clipped {
+            start: at(t0, a),
+            t0: t0.0,
+            end: at(t1, b),
+            t1: t1.0,
+        })
     }
 
     /// A closed polygon clipped to the box (Sutherland–Hodgman). Inside the box every point keeps
@@ -284,6 +321,15 @@ impl ClipBox {
     }
 }
 
+/// A segment clipped to a box: its ends and their parameters along the original.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Clipped {
+    pub(crate) start: [f64; 2],
+    pub(crate) t0: f64,
+    pub(crate) end: [f64; 2],
+    pub(crate) t1: f64,
+}
+
 /// Where segment `a`–`b` crosses the line `axis = at` (the two ends are on either side of it).
 fn cross(a: [f64; 2], b: [f64; 2], axis: usize, at: f64) -> [f64; 2] {
     let (da, db) = if axis == 0 {
@@ -309,36 +355,29 @@ pub(crate) enum Cmd {
     Close,
 }
 
-/// A path under construction. Every closed shape the builders add turns the same way (clockwise
-/// in the x–y sense: a negative shoelace area), so shapes filled together under the nonzero rule
-/// add up to exactly their union (spec §8.4: a stroke never darkens over itself). Erase-area
-/// polygons are the exception: they keep the stored point order and are always filled alone.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(crate) struct Outline {
-    pub(crate) cmds: Vec<Cmd>,
-}
+/// Where shapes are built: an [`Outline`] (small shapes, tests, C10b), or a backend's own path,
+/// so a long stroke streams its capsules into the backend without an intermediate list (review
+/// Minor 3). Every closed shape the provided builders add turns the same way (clockwise in the
+/// x–y sense: a negative shoelace area), so shapes filled together under the nonzero rule add up
+/// to exactly their union (spec §8.4: a stroke never darkens over itself). Erase-area polygons
+/// are the exception: they keep the stored point order and are always filled alone.
+pub(crate) trait PathSink {
+    /// Receives one command.
+    fn push(&mut self, cmd: Cmd);
 
-/// `p` as `f32`.
-fn f32p(p: [f64; 2]) -> [f32; 2] {
-    [p[0] as f32, p[1] as f32]
-}
-
-impl Outline {
-    /// True when nothing was added.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
-    }
-
+    /// Starts a subpath at `p`.
     fn move_to(&mut self, p: [f64; 2]) {
-        self.cmds.push(Cmd::Move(f32p(p)));
+        self.push(Cmd::Move(f32p(p)));
     }
 
+    /// A straight edge to `p`.
     fn line_to(&mut self, p: [f64; 2]) {
-        self.cmds.push(Cmd::Line(f32p(p)));
+        self.push(Cmd::Line(f32p(p)));
     }
 
+    /// Closes the subpath.
     fn close(&mut self) {
-        self.cmds.push(Cmd::Close);
+        self.push(Cmd::Close);
     }
 
     /// An arc of `sweep` radians around `c` (radius `r`) from angle `a0`, as cubic Béziers of at
@@ -358,13 +397,13 @@ impl Outline {
             let p3 = [c[0] + r * cb, c[1] + r * sb];
             let c1 = [p0[0] - k * sa, p0[1] + k * ca];
             let c2 = [p3[0] + k * sb, p3[1] - k * cb];
-            self.cmds.push(Cmd::Curve(f32p(c1), f32p(c2), f32p(p3)));
+            self.push(Cmd::Curve(f32p(c1), f32p(c2), f32p(p3)));
             a = b;
         }
     }
 
     /// A full circle (clockwise).
-    pub(crate) fn circle(&mut self, c: [f64; 2], r: f64) {
+    fn circle(&mut self, c: [f64; 2], r: f64) {
         self.move_to([c[0] + r, c[1]]);
         self.arc(c, r, 0.0, -TAU);
         self.close();
@@ -373,7 +412,7 @@ impl Outline {
     /// The capsule from `p0` (radius `r0`) to `p1` (radius `r1`): the convex hull of the two
     /// discs, exactly (its two arcs joined by the outer tangents). A disc inside the other gives
     /// the larger disc; zero radii give nothing.
-    pub(crate) fn capsule(&mut self, p0: [f64; 2], r0: f64, p1: [f64; 2], r1: f64) {
+    fn capsule(&mut self, p0: [f64; 2], r0: f64, p1: [f64; 2], r1: f64) {
         let (r0, r1) = (r0.max(0.0), r1.max(0.0));
         if r0 <= 0.0 && r1 <= 0.0 {
             return;
@@ -402,7 +441,7 @@ impl Outline {
     }
 
     /// A closed polygon through `pts`, turned clockwise.
-    pub(crate) fn polygon_cw(&mut self, pts: &[[f64; 2]]) {
+    fn polygon_cw(&mut self, pts: &[[f64; 2]]) {
         if signed_area(pts) > 0.0 {
             let rev: Vec<[f64; 2]> = pts.iter().rev().copied().collect();
             self.polygon(&rev);
@@ -412,7 +451,7 @@ impl Outline {
     }
 
     /// A closed polygon through `pts` in their order (fewer than three points add nothing).
-    pub(crate) fn polygon(&mut self, pts: &[[f64; 2]]) {
+    fn polygon(&mut self, pts: &[[f64; 2]]) {
         let [first, rest @ ..] = pts else {
             return;
         };
@@ -427,10 +466,34 @@ impl Outline {
     }
 
     /// The rectangle `[x0, y0, x1, y1]` (clockwise).
-    pub(crate) fn rect(&mut self, r: [f64; 4]) {
+    fn rect(&mut self, r: [f64; 4]) {
         let [x0, y0, x1, y1] = r;
         self.polygon_cw(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     }
+}
+
+/// A path as a list of commands.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Outline {
+    pub(crate) cmds: Vec<Cmd>,
+}
+
+impl Outline {
+    /// True when nothing was added.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+}
+
+impl PathSink for Outline {
+    fn push(&mut self, cmd: Cmd) {
+        self.cmds.push(cmd);
+    }
+}
+
+/// `p` as `f32`.
+fn f32p(p: [f64; 2]) -> [f32; 2] {
+    [p[0] as f32, p[1] as f32]
 }
 
 /// Twice the shoelace area of a closed polygon (positive: counter-clockwise in the x–y sense).
@@ -443,7 +506,7 @@ fn signed_area(pts: &[[f64; 2]]) -> f64 {
 }
 
 /// A stroke's segment ends translated by `offset`, in `f64` (finite for every finite input).
-fn ends(seg: &crate::pens::models::Seg, offset: [f32; 2]) -> ([f64; 2], [f64; 2]) {
+fn ends(seg: &Seg, offset: [f32; 2]) -> ([f64; 2], [f64; 2]) {
     let o = [f64::from(offset[0]), f64::from(offset[1])];
     (
         [f64::from(seg.p0[0]) + o[0], f64::from(seg.p0[1]) + o[1]],
@@ -451,13 +514,20 @@ fn ends(seg: &crate::pens::models::Seg, offset: [f32; 2]) -> ([f64; 2], [f64; 2]
     )
 }
 
-/// The bounds `[x0, y0, x1, y1]` (page units, radius and `offset` included) of a stroke, or
-/// `None` without segments. `f64`, so finite whatever the stored coordinates.
+/// The bounds `[x0, y0, x1, y1]` (page units, `offset` included) of everything a stroke draws,
+/// or `None` without segments: each segment padded by its radius, or by `r·√2` for a square cap,
+/// whose rectangle's corners lie that far from the end point whatever its direction (review I3).
+/// `f64`, so finite whatever the stored coordinates.
 pub(crate) fn stroke_bounds(g: &StrokeGeom, offset: [f32; 2]) -> Option<[f64; 4]> {
+    let pad = if g.cap == Cap::Square {
+        std::f64::consts::SQRT_2
+    } else {
+        1.0
+    };
     let mut out: Option<[f64; 4]> = None;
     for seg in &g.segs {
         let (p0, p1) = ends(seg, offset);
-        let r = f64::from(seg.r0.max(seg.r1).max(0.0));
+        let r = f64::from(seg.r0.max(seg.r1).max(0.0)) * pad;
         let b = [
             p0[0].min(p1[0]) - r,
             p0[1].min(p1[1]) - r,
@@ -482,42 +552,67 @@ pub(crate) fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-/// One stroke as fills (spec §8.4): one [`Outline`] per run of consecutive segments of one colour
-/// (`0xRRGGBBAA`, the colour of each segment's start point), each the union of its capsules, with
-/// a square cap's rectangle extension at the stroke's ends (`Cap::Square`). Segments are clipped
-/// to `clip` first; runs with nothing inside are left out.
-pub(crate) fn stroke_runs(g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox) -> Vec<(u32, Outline)> {
-    let mut runs: Vec<(u32, Outline)> = Vec::new();
-    let last = g.segs.len().saturating_sub(1);
+/// A stroke's runs (spec §8.4): consecutive segments of one colour (`0xRRGGBBAA`, the colour of
+/// each segment's start point), as index ranges into `g.segs`. Each run is one fill.
+pub(crate) fn run_ranges(g: &StrokeGeom) -> Vec<(u32, Range<usize>)> {
+    let mut runs: Vec<(u32, Range<usize>)> = Vec::new();
     for (i, seg) in g.segs.iter().enumerate() {
-        if runs.last().is_none_or(|(rgba, _)| *rgba != seg.rgba) {
-            runs.push((seg.rgba, Outline::default()));
+        match runs.last_mut() {
+            Some((rgba, range)) if *rgba == seg.rgba => range.end = i + 1,
+            _ => runs.push((seg.rgba, i..i + 1)),
         }
-        let Some((_, target)) = runs.last_mut() else {
+    }
+    runs
+}
+
+/// One run's shape into `s`: the union of its capsules, each segment clipped to `clip` first
+/// (a clipped end keeps the radius interpolated at its clip point, review Minor), with a square
+/// cap's rectangle at the stroke's start or end when the run holds it (`Cap::Square`).
+pub(crate) fn emit_run(
+    s: &mut impl PathSink,
+    g: &StrokeGeom,
+    offset: [f32; 2],
+    clip: &ClipBox,
+    range: Range<usize>,
+) {
+    let last = g.segs.len().saturating_sub(1);
+    for i in range {
+        let Some(seg) = g.segs.get(i) else {
             continue;
         };
-        let (p0, p1) = ends(seg, offset);
-        if let Some((a, b)) = clip.segment(p0, p1) {
-            target.capsule(a, f64::from(seg.r0), b, f64::from(seg.r1));
-        }
+        capsule_clipped(s, seg, offset, clip);
         if g.cap == Cap::Square {
             if i == 0 {
-                square_end(target, g, offset, clip, true);
+                square_end(s, g, offset, clip, true);
             }
             if i == last {
-                square_end(target, g, offset, clip, false);
+                square_end(s, g, offset, clip, false);
             }
         }
     }
-    runs.retain(|(_, o)| !o.is_empty());
-    runs
+}
+
+/// One segment's capsule clipped to `clip`, its radius interpolated at a clipped end.
+fn capsule_clipped(s: &mut impl PathSink, seg: &Seg, offset: [f32; 2], clip: &ClipBox) {
+    let (p0, p1) = ends(seg, offset);
+    if let Some(c) = clip.clip_segment(p0, p1) {
+        let (r0, r1) = (f64::from(seg.r0), f64::from(seg.r1));
+        let radius = |t: f64| r0 + (r1 - r0) * t;
+        s.capsule(c.start, radius(c.t0), c.end, radius(c.t1));
+    }
 }
 
 /// A square cap at the stroke's start (`start`) or end: the rectangle reaching one radius past
 /// the end point along the stroke's direction there (the first or last segment with a length),
 /// or, for a stroke whose points all coincide, the axis-aligned square of its largest radius (as
 /// the mesh path draws it). Left out when the end point is outside `clip`.
-fn square_end(o: &mut Outline, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox, start: bool) {
+fn square_end(
+    s: &mut impl PathSink,
+    g: &StrokeGeom,
+    offset: [f32; 2],
+    clip: &ClipBox,
+    start: bool,
+) {
     let (Some(first), Some(last)) = (g.segs.first(), g.segs.last()) else {
         return;
     };
@@ -529,7 +624,7 @@ fn square_end(o: &mut Outline, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox,
     if !(p[0] >= clip.x0 && p[0] <= clip.x1 && p[1] >= clip.y0 && p[1] <= clip.y1) || r <= 0.0 {
         return;
     }
-    let direction = |seg: &crate::pens::models::Seg| {
+    let direction = |seg: &Seg| {
         let (a, b) = ends(seg, offset);
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let d = dx.hypot(dy);
@@ -547,7 +642,7 @@ fn square_end(o: &mut Outline, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox,
                 .iter()
                 .map(|s| f64::from(s.r0.max(s.r1)))
                 .fold(r, f64::max);
-            o.rect([p[0] - rmax, p[1] - rmax, p[0] + rmax, p[1] + rmax]);
+            s.rect([p[0] - rmax, p[1] - rmax, p[0] + rmax, p[1] + rmax]);
         }
         return;
     };
@@ -560,7 +655,7 @@ fn square_end(o: &mut Outline, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox,
             p[1] + n[1] * r * k + u[1] * r * along,
         ]
     };
-    o.polygon_cw(&[
+    s.polygon_cw(&[
         side(1.0, 0.0),
         side(1.0, 1.0),
         side(-1.0, 1.0),
@@ -568,26 +663,43 @@ fn square_end(o: &mut Outline, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox,
     ]);
 }
 
-/// An eraser's shape: the union of its capsules, or an erase area's polygon through its points
-/// (nonzero, in the stored order, never thinned: unlike lyon, MuPDF has no point limit), clipped
-/// to `clip`.
-pub(crate) fn eraser_outline(g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox) -> Outline {
-    let mut o = Outline::default();
+/// An eraser's shape into `s`: the union of its capsules, or an erase area's polygon through its
+/// points (nonzero, in the stored order, never thinned: unlike lyon, MuPDF has no point limit),
+/// clipped to `clip`.
+pub(crate) fn emit_eraser(s: &mut impl PathSink, g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox) {
     if g.area {
         let mut pts: Vec<[f64; 2]> = Vec::with_capacity(g.segs.len() + 1);
         if let Some(first) = g.segs.first() {
             pts.push(ends(first, offset).0);
         }
         pts.extend(g.segs.iter().map(|seg| ends(seg, offset).1));
-        o.polygon(&clip.polygon(&pts));
+        s.polygon(&clip.polygon(&pts));
     } else {
         for seg in &g.segs {
-            let (p0, p1) = ends(seg, offset);
-            if let Some((a, b)) = clip.segment(p0, p1) {
-                o.capsule(a, f64::from(seg.r0), b, f64::from(seg.r1));
-            }
+            capsule_clipped(s, seg, offset, clip);
         }
     }
+}
+
+/// A stroke's runs as outlines (tests).
+#[cfg(test)]
+pub(crate) fn stroke_runs(g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox) -> Vec<(u32, Outline)> {
+    run_ranges(g)
+        .into_iter()
+        .map(|(rgba, range)| {
+            let mut o = Outline::default();
+            emit_run(&mut o, g, offset, clip, range);
+            (rgba, o)
+        })
+        .filter(|(_, o)| !o.is_empty())
+        .collect()
+}
+
+/// An eraser's shape as an outline (tests).
+#[cfg(test)]
+pub(crate) fn eraser_outline(g: &StrokeGeom, offset: [f32; 2], clip: &ClipBox) -> Outline {
+    let mut o = Outline::default();
+    emit_eraser(&mut o, g, offset, clip);
     o
 }
 
@@ -711,7 +823,6 @@ mod tests {
     use super::*;
     use crate::ink::Blend;
     use crate::pens::InkClass;
-    use crate::pens::models::Seg;
 
     /// The polygon through a path's on-curve points (control points skipped).
     fn on_curve(o: &Outline) -> Vec<Vec<[f64; 2]>> {
@@ -891,6 +1002,26 @@ mod tests {
         }
         let b = stroke_bounds(&g, [0.0, 0.0]).unwrap();
         assert!(b.iter().all(|v| v.is_finite()), "f64 bounds stay finite");
+    }
+
+    #[test]
+    fn a_clipped_segment_keeps_its_taper() {
+        // r from 10 at x = 0 to 0 at x = 20,000; at the clip edge x = 4,798 it is 10 × (1 − t).
+        let clip = ClipBox::around(-702.0, 0.0, 702.0, 1872.0, CLIP_MARGIN);
+        let g = geom(
+            vec![seg([0.0, 100.0], [20000.0, 100.0], 10.0, 0.0, 0xFF)],
+            Cap::Round,
+            false,
+        );
+        let runs = stroke_runs(&g, [0.0, 0.0], &clip);
+        let edge = 702.0 + CLIP_MARGIN;
+        let want = 10.0 * (1.0 - edge / 20000.0);
+        let half_width = on_curve(&runs[0].1)[0]
+            .iter()
+            .filter(|p| (p[0] - edge).abs() < 1.0)
+            .map(|p| (p[1] - 100.0).abs())
+            .fold(0.0, f64::max);
+        assert!((half_width - want).abs() < 0.05, "{half_width} vs {want}");
     }
 
     #[test]

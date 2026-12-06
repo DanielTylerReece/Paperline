@@ -186,32 +186,54 @@ mod tests {
         assert_eq!(fonts.loaded.len(), 4, "loaded once per call");
     }
 
+    /// The font file MuPDF embeds for base-14 font `name` (its built-in data, written into a
+    /// throwaway PDF and read back): a real font file for tests that does not depend on the host.
+    fn embedded_font_file(name: &str) -> Vec<u8> {
+        let mut doc = mupdf::pdf::PdfDocument::new();
+        let font = doc.add_font(&Font::new(name).unwrap()).unwrap();
+        let descriptor = font
+            .get_dict("DescendantFonts")
+            .unwrap()
+            .unwrap()
+            .get_array(0)
+            .unwrap()
+            .unwrap()
+            .get_dict("FontDescriptor")
+            .unwrap()
+            .unwrap();
+        ["FontFile3", "FontFile2", "FontFile"]
+            .iter()
+            .find_map(|key| descriptor.get_dict(*key).unwrap())
+            .unwrap()
+            .read_stream()
+            .unwrap()
+    }
+
     #[test]
     fn a_font_file_that_loads_is_used() {
-        // A real font file stands in for a bundled one: any TrueType or OpenType file on the build
-        // host. Skipped (with a note) where none is installed.
-        let candidates = [
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        ];
-        let Some(path) = candidates
-            .iter()
-            .map(std::path::PathBuf::from)
-            .find(|p| p.exists())
-        else {
-            eprintln!("no system font file found; skipped");
-            return;
-        };
+        // Courier's file standing in for a bundled face: its fixed 0.6 em advances, not
+        // Helvetica's (review Minor: no longer depends on a system font).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("face.cff");
+        std::fs::write(&path, embedded_font_file("Courier")).unwrap();
         let set = FontSet {
             files: vec![(FontFace::PlexRegular, path)],
         };
         let mut fonts = Fonts::new(&set);
-        let gid = |f: &Font| f.encode_character('W' as i32).unwrap();
-        let file_font = fonts.get(FontFace::PlexRegular).unwrap();
-        let from_file = file_font.advance_glyph(gid(file_font)).unwrap();
+        let font = fonts.get(FontFace::PlexRegular).unwrap();
+        let w = font.encode_character('W' as i32).unwrap();
+        let i = font.encode_character('i' as i32).unwrap();
+        assert!((font.advance_glyph(w).unwrap() - 0.6).abs() < 1e-3);
+        assert_eq!(
+            font.advance_glyph(w).unwrap(),
+            font.advance_glyph(i).unwrap(),
+            "monospaced"
+        );
         let helvetica = Font::new("Helvetica").unwrap();
-        let base = helvetica.advance_glyph(gid(&helvetica)).unwrap();
-        assert_ne!(from_file, base, "the file's advances, not Helvetica's");
+        let hw = helvetica.encode_character('W' as i32).unwrap();
+        assert!(
+            helvetica.advance_glyph(hw).unwrap() > 0.9,
+            "Helvetica's W is wide"
+        );
     }
 }

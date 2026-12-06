@@ -12,13 +12,17 @@
 //! noise(u, v)    = bilinear interpolation of h over the integer lattice:
 //!                  i = ⌊u⌋, j = ⌊v⌋, fx = u − i, fy = v − j,
 //!                  lerp(lerp(h(i, j), h(i+1, j), fx), lerp(h(i, j+1), h(i+1, j+1), fx), fy)
-//! h(i, j)        = (((i · 73856093) XOR (j · 19349663)) & 0xFFFF) / 65535
+//! h(i, j)        = (fmix32((i · 73856093) XOR (j · 19349663) XOR 0x9E3779B9) & 0xFFFF) / 65535
+//! fmix32(h)      = h ^= h >> 16; h ·= 0x85EBCA6B; h ^= h >> 13; h ·= 0xC2B2AE35; h ^= h >> 16
 //! ```
 //!
 //! `x`, `y` are page units (one lattice cell is 2 × 2 units); `s` is the pen's grain strength
 //! 0..=1 (`StrokeGeom::grain`, `InkVertex.corner` bits 8..16 / 255). The products in `h` are
 //! wrapping 32-bit signed multiplies whose result is read as unsigned (GLSL: `int` multiply, then
-//! `uint(..)`); `i + 1` wraps the same way. A coordinate that is not finite has no grain (factor 1).
+//! `uint(..)`); every operation of `fmix32` (MurmurHash3's 32-bit finaliser: logical right
+//! shifts and wrapping `uint` multiplies) wraps the same way, and so does `i + 1`. The finaliser
+//! makes neighbouring cells independent: without it the low bits of the products fall by a
+//! constant step from cell to cell and the grain is a plaid (contract amendment CA41). A coordinate that is not finite has no grain (factor 1).
 //! The result lies in `1 − s ..= 1` and multiplies the stroke's alpha.
 #![deny(
     clippy::unwrap_used,
@@ -36,10 +40,23 @@
     )
 )]
 
-/// The lattice value `h(i, j)` in `0..=1`.
+/// The seed mixed into every lattice hash.
+const SEED: u32 = 0x9E37_79B9;
+
+/// The lattice value `h(i, j)` in `0..=1` (the module documentation gives the function).
 pub(crate) fn lattice(i: i32, j: i32) -> f32 {
-    let h = (i.wrapping_mul(73_856_093) ^ j.wrapping_mul(19_349_663)) as u32;
-    (h & 0xFFFF) as f32 / 65_535.0
+    let combined = (i.wrapping_mul(73_856_093) ^ j.wrapping_mul(19_349_663)) as u32 ^ SEED;
+    (fmix32(combined) & 0xFFFF) as f32 / 65_535.0
+}
+
+/// MurmurHash3's 32-bit finaliser: every input bit reaches every output bit.
+fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h
 }
 
 /// Bilinear value noise at lattice coordinates `(u, v)`, in `0..=1`; 0 when either is not finite.
@@ -125,6 +142,59 @@ mod tests {
             .fold((f32::MAX, f32::MIN), |(lo, hi), &g| (lo.min(g), hi.max(g)));
         assert!(hi - lo > 0.3, "{lo}..{hi}: grain must vary");
         assert_ne!(lattice(0, 0), lattice(1, 0));
+    }
+
+    /// Pearson correlation of the lattice with itself shifted by `(dx, dy)`, over 64 × 64 cells.
+    fn correlation(dx: i32, dy: i32) -> f64 {
+        let pairs: Vec<(f64, f64)> = (-32..32)
+            .flat_map(|i| (-32..32).map(move |j| (i, j)))
+            .map(|(i, j)| (f64::from(lattice(i, j)), f64::from(lattice(i + dx, j + dy))))
+            .collect();
+        let n = pairs.len() as f64;
+        let (ma, mb) = (
+            pairs.iter().map(|p| p.0).sum::<f64>() / n,
+            pairs.iter().map(|p| p.1).sum::<f64>() / n,
+        );
+        let cov: f64 = pairs.iter().map(|p| (p.0 - ma) * (p.1 - mb)).sum();
+        let va: f64 = pairs.iter().map(|p| (p.0 - ma).powi(2)).sum();
+        let vb: f64 = pairs.iter().map(|p| (p.1 - mb).powi(2)).sum();
+        cov / (va * vb).sqrt()
+    }
+
+    #[test]
+    fn the_lattice_is_noise_not_a_ramp() {
+        // The first hash's low 16 bits fell by a constant step from cell to cell (a plaid of two
+        // ramps, review I2): neighbouring cells must be uncorrelated and the steps must vary.
+        for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1), (2, 0), (0, 2)] {
+            let r = correlation(dx, dy);
+            assert!(r.abs() < 0.1, "correlation at ({dx}, {dy}): {r}");
+        }
+        let steps: std::collections::BTreeSet<i32> = (0..256)
+            .map(|i| ((lattice(i + 1, 0) - lattice(i, 0)) * 1.0e4).round() as i32)
+            .collect();
+        assert!(steps.len() > 200, "{} distinct steps", steps.len());
+        let mean: f32 = (0..4096).map(|k| lattice(k % 64, k / 64)).sum::<f32>() / 4096.0;
+        assert!((0.45..0.55).contains(&mean), "{mean}");
+    }
+
+    #[test]
+    fn the_lattice_is_pinned_for_the_shader_port() {
+        // E11 ports `lattice` to GLSL (contract amendment CA41): these exact values, as 16-bit
+        // integers, are its check.
+        let cells = [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (-1, -1),
+            (2, 3),
+            (1000, -1000),
+            (i32::MAX, i32::MIN),
+        ];
+        let got: Vec<u32> = cells
+            .iter()
+            .map(|&(i, j)| (lattice(i, j) * 65_535.0).round() as u32)
+            .collect();
+        assert_eq!(got, vec![12046, 27954, 17697, 60858, 9663, 1273, 13102]);
     }
 
     #[test]

@@ -27,26 +27,91 @@ pub(crate) enum Op {
     Pop,
 }
 
-/// Most masks open at once.
+/// Most masks open at once: the depth of vector targets and the cap of every raster plan.
 pub(crate) const MAX_MASKS: usize = 64;
 
-/// `is_eraser[i]` says whether item `i` (z-order) erases. Returns the plan.
-///
-/// An eraser removes only what lies below it in its own layer, so item `i` is drawn under one
-/// mask per run of erasers that follows it. The items are grouped as `block_0, mask_1, block_1,
-/// …, mask_n, block_n` (a mask is a maximal run of erasers; a run with no item below it erases
-/// nothing and is dropped), the masks open from the last to the first, and each block is drawn
-/// after the masks above it have closed:
-/// `BeginMask(m_n) … BeginMask(m_1) Draw(block_0) Pop Draw(block_1) Pop … Draw(block_n)`.
-///
-/// At most [`MAX_MASKS`] masks are open at once: while there are more, the two earliest are
-/// merged into one, which moves the block between them under the merged mask. [I] That block is
-/// then also erased by the earlier eraser run, which lay below it: an accepted approximation for
-/// layers with more than 64 runs of erasers between strokes (spec §8.4 leaves the device's own
-/// eraser semantics unverified), traded for a bounded mask depth (each open mask costs a raster
-/// layer when the page is rasterised).
+/// A layer's plan and what its masks cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The operations.
+    pub(crate) ops: Vec<Op>,
+    /// The total weight of the eraser fills its masks hold (an eraser in two masks counts twice).
+    pub(crate) cost: u64,
+    /// False when the exact plan was over its budget and masks were merged instead.
+    pub(crate) exact: bool,
+}
+
+/// [`plan_within`] at most [`MAX_MASKS`] deep, every eraser weighing 1, without a budget (the
+/// brief's tests; backends plan through `LayerItems::plan`).
+#[cfg(test)]
 pub(crate) fn plan(is_eraser: &[bool]) -> Vec<Op> {
-    // block_0, then (mask_j, block_j) for j = 1..=n.
+    plan_within(is_eraser, &vec![1; is_eraser.len()], MAX_MASKS, u64::MAX).ops
+}
+
+/// The plan of a layer whose item `i` (z-order) erases when `is_eraser[i]`, with eraser masks at
+/// most `depth` deep (held to `1..=MAX_MASKS`). `weights[i]` is the cost of filling eraser `i`
+/// into a mask once (its segments; missing weights count 1).
+///
+/// An eraser removes only what lies below it in its own layer, so item `i` must be drawn under
+/// exactly the erasers that follow it. The items are grouped as `block_0, mask_1, block_1, …,
+/// mask_n, block_n` (a mask is a maximal run of erasers; a run with no item below it erases
+/// nothing and is dropped); block `j` needs masks `j+1..=n`.
+/// - When the `n` masks fit the depth, they nest: `BeginMask(m_n) … BeginMask(m_1) Draw(block_0)
+///   Pop Draw(block_1) Pop … Draw(block_n)`, each eraser filled once.
+/// - Deeper layers are planned in chunks, still exactly: one mask holding the union of every
+///   mask after the chunk opens first, the chunk's `depth - 1` masks nest inside it, its blocks
+///   are drawn, the union closes, and the rest is planned the same way. At depth 1 a chunk is one
+///   block: block `j` is drawn alone under one mask holding every later eraser, so an eraser
+///   is filled once for each block below it (O(n²) fills for n alternating runs).
+///
+/// When the exact plan's cost would pass `budget`, the earliest masks are merged instead until
+/// at most `depth` remain (each eraser filled once, `exact` false): [I] a block moved under a
+/// merged mask is then also erased by the eraser run that lay below it. Only hostile layers
+/// (thousands of alternating write and erase runs at high resolution) reach that.
+pub(crate) fn plan_within(is_eraser: &[bool], weights: &[u64], depth: usize, budget: u64) -> Plan {
+    let depth = depth.clamp(1, MAX_MASKS);
+    let (first, masked) = runs(is_eraser);
+    let mut blocks: Vec<&[usize]> = vec![&first];
+    blocks.extend(masked.iter().map(|(_, block)| block.as_slice()));
+    let masks: Vec<&[usize]> = masked.iter().map(|(mask, _)| mask.as_slice()).collect();
+    // prefix[j] = total weight of masks 1..=j.
+    let mut prefix = vec![0_u64];
+    for mask in &masks {
+        let w = mask
+            .iter()
+            .map(|&i| weights.get(i).copied().unwrap_or(1))
+            .fold(0_u64, u64::saturating_add);
+        let last = prefix.last().copied().unwrap_or(0);
+        prefix.push(last.saturating_add(w));
+    }
+    let mut b = Builder {
+        blocks: &blocks,
+        masks: &masks,
+        prefix: &prefix,
+        ops: Vec::new(),
+        cost: 0,
+        budget,
+    };
+    if b.exact(0, masks.len(), depth).is_some() {
+        return Plan {
+            ops: b.ops,
+            cost: b.cost,
+            exact: true,
+        };
+    }
+    merged(
+        first.clone(),
+        masked.clone(),
+        depth,
+        prefix.last().copied().unwrap_or(0),
+    )
+}
+
+/// `block_0` and `(mask_j, block_j)` for j = 1..=n.
+type Runs = (Vec<usize>, Vec<(Vec<usize>, Vec<usize>)>);
+
+/// Groups a layer into runs; erasers before every other item erase nothing and are dropped.
+fn runs(is_eraser: &[bool]) -> Runs {
     let mut first: Vec<usize> = Vec::new();
     let mut masked: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     for (i, &erases) in is_eraser.iter().enumerate() {
@@ -63,12 +128,85 @@ pub(crate) fn plan(is_eraser: &[bool]) -> Vec<Op> {
         } else if !(first.is_empty() && masked.is_empty()) {
             masked.push((vec![i], Vec::new()));
         }
-        // Otherwise the eraser has nothing below it to erase.
     }
-    // Merge the two earliest masks until at most MAX_MASKS remain: block_1 moves under the
-    // merged mask, which now precedes block_2.
-    if masked.len() > MAX_MASKS {
-        let excess = masked.len() - MAX_MASKS;
+    (first, masked)
+}
+
+/// Builds an exact plan.
+struct Builder<'a> {
+    /// Block `j` (0..=n).
+    blocks: &'a [&'a [usize]],
+    /// Mask `j` is `masks[j - 1]` (1..=n).
+    masks: &'a [&'a [usize]],
+    prefix: &'a [u64],
+    ops: Vec<Op>,
+    cost: u64,
+    budget: u64,
+}
+
+impl Builder<'_> {
+    /// Blocks `lo..=hi` under masks `lo+1..=hi` (later masks are open outside), at most `depth`
+    /// deep; `None` once the cost passes the budget. Recursion is at most two calls deep (the
+    /// chunk inside a union nests directly); the chunks follow one another in a loop.
+    fn exact(&mut self, lo: usize, hi: usize, depth: usize) -> Option<()> {
+        let mut lo = lo;
+        loop {
+            let n = hi - lo;
+            if n <= depth {
+                for j in (lo + 1..=hi).rev() {
+                    self.open(j, j)?;
+                }
+                self.draw(lo);
+                for j in lo + 1..=hi {
+                    self.ops.push(Op::Pop);
+                    self.draw(j);
+                }
+                return Some(());
+            }
+            // `inner` masks nest inside one union of all the masks after them.
+            let inner = depth - 1;
+            self.open(lo + inner + 1, hi)?;
+            self.exact(lo, lo + inner, inner)?;
+            self.ops.push(Op::Pop);
+            lo += inner + 1;
+        }
+    }
+
+    /// Opens one mask holding masks `from..=to`.
+    fn open(&mut self, from: usize, to: usize) -> Option<()> {
+        let w = self
+            .prefix
+            .get(to)?
+            .saturating_sub(*self.prefix.get(from - 1)?);
+        self.cost = self.cost.saturating_add(w);
+        if self.cost > self.budget {
+            return None;
+        }
+        let ids = (from..=to)
+            .filter_map(|j| self.masks.get(j - 1))
+            .flat_map(|m| m.iter().copied())
+            .collect();
+        self.ops.push(Op::BeginMask(ids));
+        Some(())
+    }
+
+    fn draw(&mut self, block: usize) {
+        if let Some(items) = self.blocks.get(block) {
+            self.ops.extend(items.iter().copied().map(Op::Draw));
+        }
+    }
+}
+
+/// The over-budget fallback: the earliest masks merged until at most `depth` remain, so each
+/// eraser is filled once (`cost` = the weight of every mask).
+fn merged(
+    mut first: Vec<usize>,
+    mut masked: Vec<(Vec<usize>, Vec<usize>)>,
+    depth: usize,
+    cost: u64,
+) -> Plan {
+    if masked.len() > depth {
+        let excess = masked.len() - depth;
         let mut rest = masked.split_off(excess + 1);
         let mut merged_mask = Vec::new();
         let mut last_block = Vec::new();
@@ -83,7 +221,7 @@ pub(crate) fn plan(is_eraser: &[bool]) -> Vec<Op> {
         rest.insert(0, (merged_mask, last_block));
         masked = rest;
     }
-    let mut ops = Vec::with_capacity(is_eraser.len() + 2 * masked.len());
+    let mut ops = Vec::new();
     ops.extend(
         masked
             .iter()
@@ -95,12 +233,145 @@ pub(crate) fn plan(is_eraser: &[bool]) -> Vec<Op> {
         ops.push(Op::Pop);
         ops.extend(block.into_iter().map(Op::Draw));
     }
-    ops
+    Plan {
+        ops,
+        cost,
+        exact: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replays `ops`: each drawn item with the sorted erasers of its open masks (duplicates kept),
+    /// and the deepest nesting. Panics on an unbalanced plan.
+    fn simulate(ops: &[Op]) -> (Vec<(usize, Vec<usize>)>, usize) {
+        let mut open: Vec<&Vec<usize>> = Vec::new();
+        let (mut drawn, mut max) = (Vec::new(), 0);
+        for op in ops {
+            match op {
+                Op::BeginMask(ids) => {
+                    open.push(ids);
+                    max = max.max(open.len());
+                }
+                Op::Pop => {
+                    open.pop().expect("a Pop without a mask");
+                }
+                Op::Draw(i) => {
+                    let mut set: Vec<usize> = open.iter().flat_map(|m| m.iter().copied()).collect();
+                    set.sort_unstable();
+                    drawn.push((*i, set));
+                }
+            }
+        }
+        assert!(open.is_empty(), "every mask closed");
+        (drawn, max)
+    }
+
+    /// Every item that is not an eraser is drawn once, in order, under exactly the erasers that
+    /// follow it (each once), never more than `depth` masks deep.
+    fn assert_exact(is_eraser: &[bool], ops: &[Op], depth: usize) {
+        let (drawn, max) = simulate(ops);
+        assert!(max <= depth, "{max} masks deep, cap {depth}: {is_eraser:?}");
+        let items: Vec<usize> = (0..is_eraser.len()).filter(|&i| !is_eraser[i]).collect();
+        assert_eq!(
+            drawn.iter().map(|d| d.0).collect::<Vec<_>>(),
+            items,
+            "{is_eraser:?}"
+        );
+        for (i, set) in drawn {
+            let want: Vec<usize> = (i + 1..is_eraser.len()).filter(|&e| is_eraser[e]).collect();
+            assert_eq!(set, want, "item {i} of {is_eraser:?} at depth {depth}");
+        }
+    }
+
+    #[test]
+    fn a_depth_limited_plan_is_exact_for_every_short_layer() {
+        for len in 0..=10_usize {
+            for bits in 0..1_u32 << len {
+                let is_eraser: Vec<bool> = (0..len).map(|i| bits >> i & 1 == 1).collect();
+                for depth in [1, 2, 3, MAX_MASKS] {
+                    let p = plan_within(&is_eraser, &vec![1; len], depth, u64::MAX);
+                    assert!(p.exact);
+                    assert_exact(&is_eraser, &p.ops, depth);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_depth_one_each_block_has_one_mask_of_every_later_eraser() {
+        let p = plan_within(
+            &[false, true, false, true, false],
+            &[0, 5, 0, 7, 0],
+            1,
+            u64::MAX,
+        );
+        assert_eq!(
+            p.ops,
+            vec![
+                Op::BeginMask(vec![1, 3]),
+                Op::Draw(0),
+                Op::Pop,
+                Op::BeginMask(vec![3]),
+                Op::Draw(2),
+                Op::Pop,
+                Op::Draw(4)
+            ]
+        );
+        assert_eq!(p.cost, 5 + 7 + 7, "eraser 3 is filled into both masks");
+        let nested = plan_within(
+            &[false, true, false, true, false],
+            &[0, 5, 0, 7, 0],
+            2,
+            u64::MAX,
+        );
+        assert_eq!(nested.cost, 12, "nested, each eraser once");
+    }
+
+    #[test]
+    fn an_exact_plan_over_its_budget_merges_masks_and_only_over_erases() {
+        // s0 (e s)×100 at depth 1 needs 5,050 eraser fills exactly; allow 500.
+        let mut is_eraser = vec![false];
+        for _ in 0..100 {
+            is_eraser.extend([true, false]);
+        }
+        let weights = vec![1; is_eraser.len()];
+        let p = plan_within(&is_eraser, &weights, 1, 500);
+        assert!(!p.exact);
+        assert!(p.cost <= 100, "each eraser filled at most once: {}", p.cost);
+        let (drawn, max) = simulate(&p.ops);
+        assert!(max <= 1);
+        let items: Vec<usize> = (0..is_eraser.len()).filter(|&i| !is_eraser[i]).collect();
+        assert_eq!(drawn.iter().map(|d| d.0).collect::<Vec<_>>(), items);
+        for (i, set) in drawn {
+            for e in (i + 1..is_eraser.len()).filter(|&e| is_eraser[e]) {
+                assert!(set.contains(&e), "item {i} keeps eraser {e}");
+            }
+        }
+        // Within budget the same layer is exact.
+        let p = plan_within(&is_eraser, &weights, 1, 5_050);
+        assert!(p.exact);
+        assert_eq!(p.cost, 5_050);
+        assert_exact(&is_eraser, &p.ops, 1);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(200))]
+        #[test]
+        fn depth_limited_plans_of_long_layers_are_exact(
+            is_eraser in proptest::collection::vec(proptest::bool::weighted(0.4), 0..400),
+            depth in 1_usize..=7,
+        ) {
+            let weights = vec![1; is_eraser.len()];
+            for d in [depth, MAX_MASKS] {
+                let p = plan_within(&is_eraser, &weights, d, u64::MAX);
+                proptest::prop_assert!(p.exact);
+                assert_exact(&is_eraser, &p.ops, d);
+            }
+        }
+    }
 
     #[test]
     fn a_layer_without_erasers_is_drawn_in_order() {
@@ -137,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn nesting_is_capped_by_merging_the_earliest_masks() {
+    fn nesting_is_capped_at_max_masks_without_merging() {
         let mut items = Vec::new();
         for _ in 0..100 {
             items.push(false);

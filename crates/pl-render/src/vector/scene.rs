@@ -30,13 +30,20 @@ use crate::ink::PAGE_INK_BUDGET;
 use crate::ink::page::{anchor_key, glyph_highlights, image_quad};
 use crate::pens::InkClass;
 use crate::pens::PenRegistry;
-use crate::pens::models::Seg;
-use crate::vector::{LayerItem, LayerItems, VItem, VectorPage, layers};
+use crate::vector::{LayerItem, LayerItems, VItem, VectorPage};
 
-/// Most segments one page's strokes may hold (the mesh path's [`PAGE_INK_BUDGET`] spent on
-/// segments, about 900,000; P10's whole page is 100,000). Past it the strokes that fit, in z-order,
-/// are drawn and a warning is logged, so a hostile page cannot allocate without bound.
-const MAX_SEGMENTS: usize = PAGE_INK_BUDGET as usize / size_of::<Seg>();
+/// What one segment costs once replayed (review Minor 3): its capsule path packed into the MuPDF
+/// display list (about 120-180 B: a move, two lines, four to six cubic Béziers and a close in
+/// floats, plus the node) and its 28 B `Seg`. A page holds [`PAGE_INK_BUDGET`] of these, the mesh
+/// path's budget, so about 120,000 segments (P10's whole page is 100,000); past it the ink that
+/// fits, in z-order, is drawn and a warning is logged, so a hostile page cannot allocate without
+/// bound.
+pub(crate) const BYTES_PER_SEGMENT: u64 = 208;
+/// What a highlight costs: its `HighlightRect` and its rectangle path in the list.
+const BYTES_PER_HIGHLIGHT: u64 = 96;
+/// What an image placement costs: its `LayerItem` and its list node (the asset's bytes are the
+/// caller's, shared through an `Arc`).
+const BYTES_PER_IMAGE: u64 = 160;
 
 /// What one page draws, in composition order (spec §8.1):
 /// 1. white paper;
@@ -60,6 +67,15 @@ const MAX_SEGMENTS: usize = PAGE_INK_BUDGET as usize / size_of::<Seg>();
 /// `RenderError::Format` for a `.rm` that does not parse; `RenderError::MuPdf` for a page size
 /// that is not finite and positive.
 pub(crate) fn build(page: &ExportPage, pens: &PenRegistry) -> Result<VectorPage, RenderError> {
+    build_budgeted(page, pens, PAGE_INK_BUDGET)
+}
+
+/// [`build`] with a page budget of `budget` bytes.
+fn build_budgeted(
+    page: &ExportPage,
+    pens: &PenRegistry,
+    budget: u64,
+) -> Result<VectorPage, RenderError> {
     let g = &page.desc.geometry;
     let positive = |v: f32| v.is_finite() && v > 0.0;
     if ![g.width_pt, g.height_pt, g.width, g.height]
@@ -92,7 +108,7 @@ pub(crate) fn build(page: &ExportPage, pens: &PenRegistry) -> Result<VectorPage,
         pens,
         anchors: &page.anchors,
         images: &page.images,
-        budget: MAX_SEGMENTS,
+        budget,
         truncated: false,
         skipped: 0,
         last_anchor: None,
@@ -106,14 +122,7 @@ pub(crate) fn build(page: &ExportPage, pens: &PenRegistry) -> Result<VectorPage,
         let index = u8::try_from(index).unwrap_or(u8::MAX);
         let layer_items = walk.layer(layer, index, &mut highlights);
         if !layer_items.is_empty() {
-            let erases: Vec<bool> = layer_items
-                .iter()
-                .map(|i| matches!(i, LayerItem::Eraser { .. }))
-                .collect();
-            layers.push(VItem::Layer(LayerItems {
-                plan: layers::plan(&erases),
-                items: layer_items,
-            }));
+            layers.push(VItem::Layer(LayerItems { items: layer_items }));
         }
     }
     if !highlights.is_empty() {
@@ -131,8 +140,8 @@ pub(crate) fn build(page: &ExportPage, pens: &PenRegistry) -> Result<VectorPage,
     }
     if walk.truncated {
         tracing::warn!(
-            segments = MAX_SEGMENTS,
-            "page ink over its segment budget; drawing what fits"
+            budget = budget,
+            "page ink over its memory budget; drawing what fits"
         );
     }
     Ok(VectorPage {
@@ -151,9 +160,9 @@ struct Walk<'p> {
     pens: &'p PenRegistry,
     anchors: &'p [AnchorOffset],
     images: &'p [([u8; 16], Arc<[u8]>)],
-    /// Segments still allowed.
-    budget: usize,
-    /// A stroke did not fit the budget: no later stroke or image is drawn.
+    /// Bytes still allowed.
+    budget: u64,
+    /// Something did not fit the budget: nothing later is drawn.
     truncated: bool,
     skipped: u64,
     /// The last anchor looked up and its offset (lines of one group come together).
@@ -181,7 +190,8 @@ impl Walk<'_> {
                 ItemView::Glyph(glyph) => {
                     for rect in glyph_highlights(glyph, index, self.pens) {
                         match rect {
-                            Some(rect) => highlights.push(rect),
+                            Some(rect) if self.charge(BYTES_PER_HIGHLIGHT) => highlights.push(rect),
+                            Some(_) => {}
                             None => self.skipped += 1,
                         }
                     }
@@ -190,9 +200,9 @@ impl Walk<'_> {
                     if self.truncated {
                         continue;
                     }
-                    let points = line.line.points.len();
-                    if points > self.budget {
-                        self.truncated = true;
+                    // Charged per point (at most one segment each) before the segments are built.
+                    let points = u64::try_from(line.line.points.len()).unwrap_or(u64::MAX);
+                    if !self.charge(points.saturating_mul(BYTES_PER_SEGMENT)) {
                         continue;
                     }
                     let Some(offset) = self.offset(line.anchor) else {
@@ -203,7 +213,6 @@ impl Walk<'_> {
                         self.skipped += 1;
                         continue;
                     };
-                    self.budget -= geom.segs.len();
                     out.push(if geom.class == InkClass::Eraser {
                         LayerItem::Eraser { geom, offset }
                     } else {
@@ -223,13 +232,26 @@ impl Walk<'_> {
                         .find(|(asset, _)| *asset == image.asset)
                         .map(|(_, bytes)| Arc::clone(bytes));
                     match (image_quad(image), png) {
-                        (Some(quad), Some(png)) => out.push(LayerItem::Image { quad, png }),
+                        (Some(quad), Some(png)) if self.charge(BYTES_PER_IMAGE) => {
+                            out.push(LayerItem::Image { quad, png })
+                        }
+                        (Some(_), Some(_)) => {}
                         _ => self.skipped += 1,
                     }
                 }
             }
         }
         out
+    }
+
+    /// Takes `bytes` from the budget; false (and nothing later drawn) when they do not fit.
+    fn charge(&mut self, bytes: u64) -> bool {
+        if self.truncated || bytes > self.budget {
+            self.truncated = true;
+            return false;
+        }
+        self.budget -= bytes;
+        true
     }
 
     /// Where a line with `anchor` is drawn from: `[0, 0]` without an anchor, else the anchor's
@@ -419,6 +441,87 @@ mod tests {
             y: f32::NAN,
         }];
         assert!(anchored_offsets(&build(&p, &pens).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn highlights_and_images_count_against_the_page_budget() {
+        let pens = PenRegistry::builtin();
+        let summary = |vp: &VectorPage| {
+            let mut strokes = 0;
+            let mut images = 0;
+            let mut highlights = 0;
+            for item in &vp.items {
+                match item {
+                    VItem::Highlights(h) => highlights += h.len(),
+                    VItem::Layer(l) => {
+                        for i in &l.items {
+                            match i {
+                                LayerItem::Stroke { .. } => strokes += 1,
+                                LayerItem::Image { .. } => images += 1,
+                                LayerItem::Eraser { .. } => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (strokes, highlights, images)
+        };
+        // An annotated PDF page: a 40-point highlighter stroke, one glyph rectangle, then two
+        // ballpoint strokes. A budget for the first stroke and less than a highlight keeps only it.
+        let doc = fixtures::pdf_shell(4, b"%PDF placeholder".to_vec(), 1, &[0]);
+        let rm = doc
+            .files
+            .iter()
+            .find(|(n, _)| n.ends_with(".rm"))
+            .unwrap()
+            .1
+            .clone();
+        let p = page(Some(rm), Background::None);
+        assert_eq!(summary(&build(&p, &pens).unwrap()), (3, 1, 0));
+        let tight =
+            build_budgeted(&p, &pens, 40 * BYTES_PER_SEGMENT + BYTES_PER_HIGHLIGHT - 1).unwrap();
+        assert_eq!(
+            summary(&tight),
+            (1, 0, 0),
+            "the highlight does not fit, nor what follows"
+        );
+        // The image page: a 24-point stroke, an image, a 24-point stroke.
+        let rm = fixtures::image_page(5);
+        let file = RmFile::parse(&rm).unwrap();
+        let asset =
+            crate::ink::tessellate_page(&file.scene().unwrap(), &pens, 0.25, 0).images[0].asset;
+        let mut p = page(Some(rm), Background::None);
+        p.images = vec![(asset, Arc::from(&b"bytes"[..]))];
+        assert_eq!(summary(&build(&p, &pens).unwrap()), (2, 0, 1));
+        let tight =
+            build_budgeted(&p, &pens, 24 * BYTES_PER_SEGMENT + BYTES_PER_IMAGE - 1).unwrap();
+        assert_eq!(
+            summary(&tight),
+            (1, 0, 0),
+            "the image does not fit, nor what follows"
+        );
+    }
+
+    #[test]
+    fn the_largest_page_of_the_budgets_fits_whole() {
+        // Spec P10's page: 1,000 ballpoint strokes of 100 points (100,000 segments' worth).
+        let pens = PenRegistry::builtin();
+        let p = page(
+            Some(fixtures::pen_page(10, 15, 1000, 100)),
+            Background::None,
+        );
+        let vp = build(&p, &pens).unwrap();
+        let strokes: usize = vp
+            .items
+            .iter()
+            .map(|i| match i {
+                VItem::Layer(l) => l.items.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(strokes, 1000);
+        const { assert!(100_000 * BYTES_PER_SEGMENT <= PAGE_INK_BUDGET) };
     }
 
     #[test]

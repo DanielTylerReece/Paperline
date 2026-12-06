@@ -6,10 +6,13 @@
 //!   no part of a stroke darkens another part of it (spec §8.4), composited with its pen's blend
 //!   (multiply for the highlighter and shader). A stroke whose runs are all opaque, normal and
 //!   grainless is filled without a group: knockout and source-over give the same pixels there.
-//! - A grained pen is drawn under a luminosity mask holding the [`grain`](super::grain) image of
-//!   its box, one pixel per page unit.
-//! - Erasers follow `layers::plan`: each mask is white with the eraser shapes black (luminosity 0
-//!   removes), so what an eraser removes shows the layers, template or PDF below, never white.
+//!   Capsules stream straight into MuPDF paths ([`PathSink`]).
+//! - A grained pen is drawn under a luminosity mask holding the page's [`grain`](super::grain)
+//!   image for its strength, created once per replay and clipped to the stroke's area.
+//! - Erasers follow each layer's plan (`LayerItems::plan`): each mask is white with the eraser
+//!   shapes black (luminosity 0 removes), so what an eraser removes shows the layers, template
+//!   or PDF below, never white. Masks nest at most `mask_depth` deep (review I1: each open mask
+//!   costs MuPDF's draw device a raster layer).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,27 +35,32 @@ use mupdf::{
 };
 
 use crate::error::RenderError;
-use crate::ink::{Blend, HighlightRect};
+use crate::ink::{Blend, HighlightRect, PAGE_INK_BUDGET};
 use crate::pens::models::StrokeGeom;
+use crate::vector::scene::BYTES_PER_SEGMENT;
 use crate::vector::text::{Fonts, draw_lines};
 use crate::vector::{
-    CLIP_MARGIN, COORD_LIMIT, ClipBox, Cmd, LayerItem, LayerItems, Outline, VItem, VectorPage,
-    eraser_outline, grain, highlight_outline, layers::Op, prim_shape, rgb_alpha, stroke_bounds,
-    stroke_runs, union,
+    CLIP_MARGIN, COORD_LIMIT, ClipBox, Cmd, LayerItem, LayerItems, Outline, PathSink, VItem,
+    VectorPage, emit_eraser, emit_run, grain, highlight_outline, layers::Op, prim_shape, rgb_alpha,
+    run_ranges, stroke_bounds, union,
 };
 
-/// Most grain-mask pixels one replay creates (16 Mi, one byte each). Past it, grained strokes are
-/// drawn without grain (debug log): a hostile page of huge pencil strokes cannot allocate without
-/// bound. A full note page of grain is 2.6 Mi pixels.
-const GRAIN_BUDGET_PX: u64 = 1 << 24;
+/// Most pixels of one grain image (16 Mi, one byte each): a page whose area in page units is
+/// larger gets a coarser image (`units_per_px` above 1), interpolated when drawn.
+const GRAIN_IMAGE_PX: f64 = 16_777_216.0;
 
 /// Most pixels an image asset may declare (64 Mi): MuPDF decodes a PNG whole whatever its drawn
 /// size, so a larger one is left out (debug log).
 const MAX_IMAGE_PX: u64 = 1 << 26;
 
+/// Most eraser segments one replay fills into masks (the page budget measured as segments, as
+/// strokes are): an exact plan that would pass it merges masks instead (`layers::plan_within`).
+const MASK_WORK_BUDGET: u64 = PAGE_INK_BUDGET / BYTES_PER_SEGMENT;
+
 /// Replays `vp` into `dev`: `ctm` maps points to the device (identity for a display list), `src`
-/// is the source document when `vp.needs_source()`, `fonts` the call's typed-text faces. Runs on
-/// the caller's thread; never on the GUI thread.
+/// is the source document when `vp.needs_source()`, `fonts` the call's typed-text faces, and
+/// eraser masks nest at most `mask_depth` deep (`MAX_MASKS` for vector targets; a raster passes
+/// what its size allows). Runs on the caller's thread; never on the GUI thread.
 ///
 /// # Errors
 ///
@@ -64,7 +72,8 @@ pub(crate) fn replay(
     ctm: &Matrix,
     src: Option<&Document>,
     fonts: &mut Fonts<'_>,
-) -> Result<(), RenderError> {
+    mask_depth: usize,
+) -> Result<ReplayStats, RenderError> {
     let [a, b, c, d, e, f] = vp.to_pt;
     let mut units = Matrix::new(a, b, c, d, e, f);
     units.concat(ctm.clone());
@@ -81,9 +90,11 @@ pub(crate) fn replay(
         page_units: vp.clip_units().grown(-CLIP_MARGIN),
         rgb: Colorspace::device_rgb(),
         cp: ColorParams::default(),
-        grain_left: GRAIN_BUDGET_PX,
-        grain_dropped: false,
         to_pt: vp.to_pt,
+        grain_images: Vec::new(),
+        mask_depth,
+        mask_work_left: MASK_WORK_BUDGET,
+        stats: ReplayStats::default(),
     };
     for item in &vp.items {
         match item {
@@ -99,13 +110,24 @@ pub(crate) fn replay(
             VItem::Layer(layer) => r.layer(layer)?,
         }
     }
-    if r.grain_dropped {
-        tracing::debug!(
-            budget = GRAIN_BUDGET_PX,
-            "grain masks over budget; later grained strokes drawn without grain"
+    if r.stats.merged_layers > 0 {
+        tracing::warn!(
+            layers = r.stats.merged_layers,
+            "eraser masks over their work budget; merged (later ink may be over-erased)"
         );
     }
-    Ok(())
+    Ok(r.stats)
+}
+
+/// What a replay did, for its callers' checks and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplayStats {
+    /// Grain images created (one per grain strength drawn).
+    pub(crate) grain_images: usize,
+    /// The deepest nesting of eraser masks opened.
+    pub(crate) max_masks: usize,
+    /// Layers whose exact eraser plan was over the work budget and merged its masks.
+    pub(crate) merged_layers: usize,
 }
 
 /// One replay's state.
@@ -125,24 +147,67 @@ struct Replay<'d> {
     page_units: ClipBox,
     rgb: Colorspace,
     cp: ColorParams,
-    /// Grain pixels still allowed.
-    grain_left: u64,
-    grain_dropped: bool,
     to_pt: [f32; 6],
+    /// The page's grain image for each strength drawn so far (strength bits, image, units per
+    /// pixel).
+    grain_images: Vec<(u32, Image, f32)>,
+    /// How deep eraser masks may nest.
+    mask_depth: usize,
+    /// Eraser segments still allowed in masks.
+    mask_work_left: u64,
+    stats: ReplayStats,
+}
+
+/// A MuPDF path built through [`PathSink`]; the first MuPDF error is kept for [`MuPath::finish`].
+struct MuPath {
+    path: Path,
+    empty: bool,
+    error: Option<mupdf::Error>,
+}
+
+impl MuPath {
+    fn new() -> Result<MuPath, RenderError> {
+        Ok(MuPath {
+            path: Path::new()?,
+            empty: true,
+            error: None,
+        })
+    }
+
+    /// The path, `None` when nothing was added, or the first error.
+    fn finish(self) -> Result<Option<Path>, RenderError> {
+        match self.error {
+            Some(e) => Err(e.into()),
+            None => Ok((!self.empty).then_some(self.path)),
+        }
+    }
+}
+
+impl PathSink for MuPath {
+    fn push(&mut self, cmd: Cmd) {
+        if self.error.is_some() {
+            return;
+        }
+        self.empty = false;
+        let done = match cmd {
+            Cmd::Move([x, y]) => self.path.move_to(x, y),
+            Cmd::Line([x, y]) => self.path.line_to(x, y),
+            Cmd::Curve([ax, ay], [bx, by], [x, y]) => self.path.curve_to(ax, ay, bx, by, x, y),
+            Cmd::Close => self.path.close(),
+        };
+        if let Err(e) = done {
+            self.error = Some(e);
+        }
+    }
 }
 
 /// `outline` as a MuPDF path.
 fn path(outline: &Outline) -> Result<Path, RenderError> {
-    let mut p = Path::new()?;
-    for c in &outline.cmds {
-        match *c {
-            Cmd::Move([x, y]) => p.move_to(x, y)?,
-            Cmd::Line([x, y]) => p.line_to(x, y)?,
-            Cmd::Curve([ax, ay], [bx, by], [x, y]) => p.curve_to(ax, ay, bx, by, x, y)?,
-            Cmd::Close => p.close()?,
-        }
+    let mut p = MuPath::new()?;
+    for &c in &outline.cmds {
+        p.push(c);
     }
-    Ok(p)
+    p.finish()?.map_or_else(|| Ok(Path::new()?), Ok)
 }
 
 impl Replay<'_> {
@@ -151,9 +216,14 @@ impl Replay<'_> {
         if outline.is_empty() {
             return Ok(());
         }
+        self.fill_path(&path(outline)?, m, rgba)
+    }
+
+    /// Fills `path` (nonzero) through `m` with `rgba`.
+    fn fill_path(&self, path: &Path, m: &Matrix, rgba: u32) -> Result<(), RenderError> {
         let (rgb, alpha) = rgb_alpha(rgba);
         self.dev
-            .fill_path(&path(outline)?, false, m, &self.rgb, &rgb, alpha, self.cp)?;
+            .fill_path(path, false, m, &self.rgb, &rgb, alpha, self.cp)?;
         Ok(())
     }
 
@@ -267,13 +337,22 @@ impl Replay<'_> {
         Ok(())
     }
 
-    /// One layer by its plan. Each mask covers what is drawn under it (the union of those items'
-    /// bounds, clipped to the page), so a rasterised mask costs only that area.
+    /// One layer by its plan at this replay's mask depth. Each mask covers what is drawn under
+    /// it (the union of those items' bounds, clipped to the page), so a rasterised mask costs
+    /// only that area.
     fn layer(&mut self, layer: &LayerItems) -> Result<(), RenderError> {
-        let areas = mask_areas(layer);
-        for (op, area) in layer.plan.iter().zip(&areas) {
+        let plan = layer.plan(self.mask_depth, self.mask_work_left);
+        self.mask_work_left = self.mask_work_left.saturating_sub(plan.cost);
+        if !plan.exact {
+            self.stats.merged_layers += 1;
+        }
+        let areas = mask_areas(layer, &plan.ops);
+        let mut depth = 0_usize;
+        for (op, area) in plan.ops.iter().zip(&areas) {
             match op {
                 Op::BeginMask(ids) => {
+                    depth += 1;
+                    self.stats.max_masks = self.stats.max_masks.max(depth);
                     let area = area
                         .and_then(|b| self.units_rect(b))
                         .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0).transform(&self.ctm));
@@ -281,8 +360,11 @@ impl Replay<'_> {
                         .begin_mask(area, true, &self.rgb, &[1.0, 1.0, 1.0], self.cp)?;
                     for item in ids.iter().filter_map(|&i| layer.items.get(i)) {
                         if let LayerItem::Eraser { geom, offset } = item {
-                            let o = eraser_outline(geom, *offset, &self.clip);
-                            self.fill(&o, &self.units, 0x0000_00FF)?;
+                            let mut p = MuPath::new()?;
+                            emit_eraser(&mut p, geom, *offset, &self.clip);
+                            if let Some(p) = p.finish()? {
+                                self.fill_path(&p, &self.units, 0x0000_00FF)?;
+                            }
                         }
                     }
                     self.dev.end_mask(None)?;
@@ -292,7 +374,10 @@ impl Replay<'_> {
                     Some(LayerItem::Image { quad, png }) => self.image(quad, png)?,
                     Some(LayerItem::Eraser { .. }) | None => {}
                 },
-                Op::Pop => self.dev.pop_clip()?,
+                Op::Pop => {
+                    depth = depth.saturating_sub(1);
+                    self.dev.pop_clip()?;
+                }
             }
         }
         Ok(())
@@ -306,7 +391,14 @@ impl Replay<'_> {
         let Some(area) = self.units_rect(bounds) else {
             return Ok(()); // wholly off the page
         };
-        let runs = stroke_runs(g, offset, &self.clip);
+        let mut runs: Vec<(u32, Path)> = Vec::new();
+        for (rgba, range) in run_ranges(g) {
+            let mut p = MuPath::new()?;
+            emit_run(&mut p, g, offset, &self.clip, range);
+            if let Some(p) = p.finish()? {
+                runs.push((rgba, p));
+            }
+        }
         if runs.is_empty() {
             return Ok(());
         }
@@ -321,47 +413,64 @@ impl Replay<'_> {
             && !grained
             && runs.iter().all(|(rgba, _)| rgba & 0xFF == 0xFF);
         if plain {
-            for (rgba, o) in &runs {
-                self.fill(o, &self.units, *rgba)?;
+            for (rgba, p) in &runs {
+                self.fill_path(p, &self.units, *rgba)?;
             }
             return Ok(());
         }
         self.dev
             .begin_group(area, &self.rgb, true, true, blend, 1.0)?;
-        let masked = grained && self.grain_mask(g.grain, bounds, area)?;
-        for (rgba, o) in &runs {
-            self.fill(o, &self.units, *rgba)?;
+        if grained {
+            self.grain_mask(g.grain, area)?;
         }
-        if masked {
+        for (rgba, p) in &runs {
+            self.fill_path(p, &self.units, *rgba)?;
+        }
+        if grained {
             self.dev.pop_clip()?;
         }
         self.dev.end_group()?;
         Ok(())
     }
 
-    /// Opens a luminosity mask holding the grain of strength `strength` over `bounds` (page units,
-    /// clipped to the page), one pixel per unit; false (no mask) when the grain budget is spent.
-    fn grain_mask(
-        &mut self,
-        strength: f32,
-        bounds: [f64; 4],
-        area: Rect,
-    ) -> Result<bool, RenderError> {
-        let Some(b) = self.page_units.intersect(bounds) else {
-            return Ok(false);
+    /// Opens a luminosity mask over `area` holding the page's grain image for `strength`.
+    fn grain_mask(&mut self, strength: f32, area: Rect) -> Result<(), RenderError> {
+        let key = strength.to_bits();
+        let at = match self.grain_images.iter().position(|(k, ..)| *k == key) {
+            Some(at) => at,
+            None => {
+                let (image, upp) = self.grain_image(strength)?;
+                self.grain_images.push((key, image, upp));
+                self.stats.grain_images += 1;
+                self.grain_images.len() - 1
+            }
         };
-        let (x0, y0) = (b[0].floor(), b[1].floor());
-        let (pw, ph) = ((b[2].ceil() - x0).max(1.0), (b[3].ceil() - y0).max(1.0));
-        let pixels = (pw * ph) as u64;
-        if pixels > self.grain_left || pw > f64::from(i32::MAX) || ph > f64::from(i32::MAX) {
-            self.grain_dropped = true;
-            return Ok(false);
-        }
-        self.grain_left -= pixels;
+        let Some((_, image, upp)) = self.grain_images.get(at) else {
+            return Ok(());
+        };
+        let p = &self.page_units;
+        let (w, h) = (image.width() as f32 * upp, image.height() as f32 * upp);
+        let mut m = Matrix::new(w, 0.0, 0.0, h, p.x0 as f32, p.y0 as f32);
+        m.concat(self.units.clone());
+        self.dev
+            .begin_mask(area, true, &self.rgb, &[1.0, 1.0, 1.0], self.cp)?;
+        self.dev.fill_image(image, &m, 1.0, self.cp)?;
+        self.dev.end_mask(None)?;
+        Ok(())
+    }
+
+    /// The grain of `strength` over the whole page: one pixel per page unit, or coarser for a
+    /// page larger than [`GRAIN_IMAGE_PX`] in units (interpolated when drawn).
+    fn grain_image(&self, strength: f32) -> Result<(Image, f32), RenderError> {
+        let p = &self.page_units;
+        let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
+        let upp = (w * h / GRAIN_IMAGE_PX).sqrt().max(1.0);
+        let (pw, ph) = ((w / upp).ceil().max(1.0), (h / upp).ceil().max(1.0));
         let (pw, ph) = (pw as u32, ph as u32);
-        let grey = grain::mask_pixels(x0 as f32, y0 as f32, pw, ph, 1.0, strength);
+        let grey = grain::mask_pixels(p.x0 as f32, p.y0 as f32, pw, ph, upp as f32, strength);
+        let size = |v: u32| i32::try_from(v).map_err(|_| RenderError::MuPdf("grain".into()));
         let mut pix =
-            Pixmap::new_with_w_h(&Colorspace::device_gray(), pw as i32, ph as i32, false)?;
+            Pixmap::new_with_w_h(&Colorspace::device_gray(), size(pw)?, size(ph)?, false)?;
         let stride =
             usize::try_from(pix.stride()).map_err(|_| RenderError::MuPdf("pixmap".into()))?;
         let row = pw as usize;
@@ -373,14 +482,9 @@ impl Replay<'_> {
                 .ok_or_else(|| RenderError::MuPdf("pixmap".into()))?;
             dst.copy_from_slice(src);
         }
-        let image = Image::from_pixmap(&pix)?;
-        let mut m = Matrix::new(pw as f32, 0.0, 0.0, ph as f32, x0 as f32, y0 as f32);
-        m.concat(self.units.clone());
-        self.dev
-            .begin_mask(area, true, &self.rgb, &[1.0, 1.0, 1.0], self.cp)?;
-        self.dev.fill_image(&image, &m, 1.0, self.cp)?;
-        self.dev.end_mask(None)?;
-        Ok(true)
+        let mut image = Image::from_pixmap(&pix)?;
+        image.set_interpolate(true);
+        Ok((image, upp as f32))
     }
 
     /// An image placed on the parallelogram of its quad's first three corners. One that does not
@@ -422,14 +526,14 @@ impl Replay<'_> {
 
 /// For each op of a layer's plan, the union of the bounds (page units) of everything drawn under
 /// it while it is open (`BeginMask` only; `None` elsewhere, and for a mask over nothing).
-fn mask_areas(layer: &LayerItems) -> Vec<Option<[f64; 4]>> {
-    let mut areas = vec![None; layer.plan.len()];
+fn mask_areas(layer: &LayerItems, plan: &[Op]) -> Vec<Option<[f64; 4]>> {
+    let mut areas = vec![None; plan.len()];
     let mut open: Vec<(usize, Option<[f64; 4]>)> = Vec::new();
     let join = |a: Option<[f64; 4]>, b: Option<[f64; 4]>| match (a, b) {
         (Some(a), Some(b)) => Some(union(a, b)),
         (a, b) => a.or(b),
     };
-    for (k, op) in layer.plan.iter().enumerate() {
+    for (k, op) in plan.iter().enumerate() {
         match op {
             Op::BeginMask(_) => open.push((k, None)),
             Op::Draw(i) => {
@@ -471,6 +575,7 @@ fn quad_bounds(quad: &[[f32; 2]; 4]) -> Option<[f64; 4]> {
 mod tests {
     use super::*;
     use crate::pens::PenRegistry;
+    use crate::vector::layers::MAX_MASKS;
     use crate::vector::{LayerItem, VItem, layers};
     use pl_format::rm::blocks::{Line, Point};
     use pl_format::template::TemplatePrim;
@@ -499,13 +604,12 @@ mod tests {
 
     /// A 200 × 200 unit page (centre-origin x) at 1 pixel per unit: blue paper, then `layer`.
     fn render(items: Vec<LayerItem>) -> Vec<u8> {
+        render_at(items, MAX_MASKS).0
+    }
+
+    /// [`render`] with eraser masks at most `depth` deep, and what the replay reported.
+    fn render_at(items: Vec<LayerItem>, depth: usize) -> (Vec<u8>, ReplayStats) {
         let k = 72.0 / 226.0;
-        let plan = layers::plan(
-            &items
-                .iter()
-                .map(|i| matches!(i, LayerItem::Eraser { .. }))
-                .collect::<Vec<_>>(),
-        );
         let vp = VectorPage {
             size_pt: (200.0 * k, 200.0 * k),
             size_units: (200.0, 200.0),
@@ -520,14 +624,16 @@ mod tests {
                     stroke: None,
                     fill: Some(0x0000_FFFF),
                 }]),
-                VItem::Layer(LayerItems { items, plan }),
+                VItem::Layer(LayerItems { items }),
             ],
         };
         let set = crate::vector::FontSet::default();
-        let list = crate::export::raster::record(&vp, &mut Fonts::new(&set), None).unwrap();
-        crate::export::raster::rgba(&list, 200, 200, 1.0 / k)
+        let (list, stats) =
+            crate::export::raster::record(&vp, &mut Fonts::new(&set), None, depth).unwrap();
+        let data = crate::export::raster::rgba(&list, 200, 200, 1.0 / k)
             .unwrap()
-            .data
+            .data;
+        (data, stats)
     }
 
     fn px(data: &[u8], x: usize, y: usize) -> [u8; 3] {
@@ -582,15 +688,17 @@ mod tests {
     #[test]
     fn a_translucent_stroke_never_darkens_over_itself_and_highlighters_multiply() {
         let pens = PenRegistry::builtin();
-        // A shader stroke (opacity 0.1) crossing itself: one fill, one alpha everywhere.
-        let shader = pens
-            .geometry(&line(
-                23,
-                0,
-                2.0,
-                &[(-60.0, 60.0), (60.0, 140.0), (60.0, 60.0), (-60.0, 140.0)],
-            ))
-            .unwrap();
+        // A yellow shader stroke (opacity 0.1) crossing itself over blue: one fill, one alpha
+        // everywhere, and multiplied: yellow × blue has no red or green, where Normal would give
+        // about 26 of each (review I4).
+        let mut yellow = line(
+            23,
+            9,
+            2.0,
+            &[(-60.0, 60.0), (60.0, 140.0), (60.0, 60.0), (-60.0, 140.0)],
+        );
+        yellow.argb = Some(0xFFFF_FF00);
+        let shader = pens.geometry(&yellow).unwrap();
         let data = render(vec![LayerItem::Stroke {
             geom: shader,
             offset: [0.0, 0.0],
@@ -598,15 +706,95 @@ mod tests {
         let crossing = px(&data, 100, 100);
         let single = px(&data, 160, 100);
         assert_eq!(crossing, single, "the crossing is no darker than one pass");
-        assert_ne!(single, [0, 0, 255], "the stroke shows");
         assert_eq!(
-            single[2], 230,
-            "black at 0.1 multiplied over blue: 255 × 0.9"
+            &single[..2],
+            &[0, 0],
+            "multiplied: no red or green: {single:?}"
+        );
+        assert!(
+            (228..=231).contains(&single[2]),
+            "blue × (1 − 0.1): {single:?}"
         );
     }
 
     #[test]
-    fn grained_pens_vary_and_the_grain_budget_is_bounded() {
+    fn an_off_axis_highlighter_keeps_its_square_cap_corners() {
+        // A 45° highlighter (radius 7.5) ending at (50, 50): its square cap reaches r·√2 past the
+        // end along x, beyond a box padded by r (review I3).
+        let pens = PenRegistry::builtin();
+        let marker = pens
+            .geometry(&line(18, 9, 2.0, &[(-50.0, 150.0), (50.0, 50.0)]))
+            .unwrap();
+        let data = render(vec![LayerItem::Stroke {
+            geom: marker,
+            offset: [0.0, 0.0],
+        }]);
+        // Unit (58.5, 49.5): 6.4 along the stroke past its end and 5.7 to the side, inside the
+        // cap; pixel column 158 (x from the centre at 100).
+        let corner = px(&data, 158, 49);
+        assert_eq!(&corner[..2], &[0, 0], "{corner:?}");
+        assert!(corner[2] < 200, "the cap corner is drawn: {corner:?}");
+        assert_eq!(px(&data, 165, 40), [0, 0, 255], "outside the cap");
+    }
+
+    #[test]
+    fn grained_strokes_share_one_grain_image_per_strength() {
+        let pens = PenRegistry::builtin();
+        let items: Vec<LayerItem> = (0..40)
+            .map(|k| LayerItem::Stroke {
+                geom: pens
+                    .geometry(&line(
+                        14,
+                        0,
+                        2.0,
+                        &[(-90.0, 5.0 + k as f32 * 4.5), (90.0, 5.0 + k as f32 * 4.5)],
+                    ))
+                    .unwrap(),
+                offset: [0.0, 0.0],
+            })
+            .collect();
+        let (_, stats) = render_at(items, MAX_MASKS);
+        assert_eq!(
+            stats.grain_images, 1,
+            "one page-sized image for the pencil's strength"
+        );
+    }
+
+    #[test]
+    fn eraser_masks_never_nest_deeper_than_asked_and_stay_exact() {
+        // A at y = 100, eraser at x = −50, B at y = 60, eraser at x = 50: A loses both crossings,
+        // B only the second (an eraser removes only earlier ink of its layer).
+        let pens = PenRegistry::builtin();
+        let stroke = |y: f32| LayerItem::Stroke {
+            geom: pens
+                .geometry(&line(17, 0, 10.0, &[(-90.0, y), (90.0, y)]))
+                .unwrap(),
+            offset: [0.0, 0.0],
+        };
+        let eraser = |x: f32| LayerItem::Eraser {
+            geom: pens
+                .geometry(&line(6, 0, 10.0, &[(x, 20.0), (x, 180.0)]))
+                .unwrap(),
+            offset: [0.0, 0.0],
+        };
+        let items = || vec![stroke(100.0), eraser(-50.0), stroke(60.0), eraser(50.0)];
+        let (nested, deep) = render_at(items(), MAX_MASKS);
+        let (flat, shallow) = render_at(items(), 1);
+        assert_eq!(deep.max_masks, 2);
+        assert_eq!(shallow.max_masks, 1, "never deeper than asked");
+        assert!(nested == flat, "the same pixels at either depth");
+        assert_eq!(
+            px(&flat, 50, 100),
+            [0, 0, 255],
+            "A erased by the first eraser"
+        );
+        assert_eq!(px(&flat, 150, 100), [0, 0, 255], "and by the second");
+        assert_eq!(px(&flat, 50, 60), [0, 0, 0], "B is above the first eraser");
+        assert_eq!(px(&flat, 150, 60), [0, 0, 255], "B erased by the second");
+    }
+
+    #[test]
+    fn grained_pens_vary_with_the_grain() {
         let pens = PenRegistry::builtin();
         // A wide pencil stroke on white paper: its pixels vary with the grain.
         let pencil = pens
@@ -626,8 +814,8 @@ mod tests {
         );
         const {
             assert!(
-                GRAIN_BUDGET_PX >= 2 * 1404 * 1872,
-                "two full note pages of grain fit"
+                GRAIN_IMAGE_PX >= 1404.0 * 1872.0,
+                "a note page of grain at 1 px per unit"
             )
         };
     }
@@ -723,7 +911,7 @@ mod tests {
             },
         ];
         let plan = layers::plan(&[false, true, false, true]);
-        let areas = mask_areas(&LayerItems { items, plan });
+        let areas = mask_areas(&LayerItems { items }, &plan);
         // BeginMask(3) holds strokes 0 and 2; BeginMask(1) holds stroke 0.
         let outer = areas[0].unwrap();
         let inner = areas[1].unwrap();

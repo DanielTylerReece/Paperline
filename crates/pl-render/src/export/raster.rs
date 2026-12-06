@@ -26,6 +26,8 @@ use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixm
 use crate::error::RenderError;
 use crate::export::{ExportJob, RgbaImage};
 use crate::pens::PenRegistry;
+use crate::vector::device::ReplayStats;
+use crate::vector::layers::MAX_MASKS;
 use crate::vector::text::Fonts;
 use crate::vector::{VectorPage, build, device, docs};
 
@@ -33,20 +35,42 @@ use crate::vector::{VectorPage, build, device, docs};
 /// requested size is an error, not an allocation failure. A note page at 600 dpi is 15 Mi.
 pub(crate) const MAX_RASTER_PIXELS: u64 = 1 << 28;
 
+/// Most memory the eraser masks of one render may hold: MuPDF's draw device keeps at least 4 B per
+/// pixel of the raster for each open mask (a 1 B mask plus a copy of the destination, review I1).
+pub(crate) const MASK_BUDGET: u64 = 128 << 20;
+
+/// Bytes MuPDF's draw device holds per raster pixel for each open mask.
+const MASK_BYTES_PER_PX: u64 = 4;
+
+/// Most pixels a CPU render (`render_page_cpu`: thumbnails, goldens) may have: 32 Mi, its RGB
+/// raster and RGBA copy then stay under 224 MiB. A note page at 600 dpi is 18.5 Mi.
+pub(crate) const MAX_CPU_PIXELS: u64 = 1 << 25;
+
+/// How deep eraser masks may nest on a raster of `raster_px` pixels: as many as
+/// [`MASK_BUDGET`] holds at 4 B per pixel each, at least 1 (erasers still work, the one mask
+/// alone may pass the budget on the largest rasters) and at most `MAX_MASKS` (review I1). A
+/// 240 px thumbnail nests 64 deep, a note page at 226 dpi 12, at 600 dpi 1.
+pub(crate) fn mask_depth(raster_px: u64) -> usize {
+    let per_mask = raster_px.saturating_mul(MASK_BYTES_PER_PX).max(1);
+    usize::try_from(MASK_BUDGET / per_mask)
+        .unwrap_or(MAX_MASKS)
+        .clamp(1, MAX_MASKS)
+}
+
 /// `vp` recorded into a display list whose media box is the page in points (identity matrix).
 /// `src` is the source document when `vp.needs_source()`.
 pub(crate) fn record(
     vp: &VectorPage,
     fonts: &mut Fonts<'_>,
     src: Option<&Document>,
-) -> Result<DisplayList, RenderError> {
+    mask_depth: usize,
+) -> Result<(DisplayList, ReplayStats), RenderError> {
     let mut list = DisplayList::new(Rect::new(0.0, 0.0, vp.size_pt.0, vp.size_pt.1))?;
-    {
-        // The recording device borrows the list until it is dropped (which closes it).
-        let dev = Device::from_display_list(&mut list)?;
-        device::replay(vp, &dev, &Matrix::IDENTITY, src, fonts)?;
-    }
-    Ok(list)
+    // The recording device borrows the list until it is dropped (which closes it).
+    let dev = Device::from_display_list(&mut list)?;
+    let stats = device::replay(vp, &dev, &Matrix::IDENTITY, src, fonts, mask_depth)?;
+    drop(dev);
+    Ok((list, stats))
 }
 
 /// Pixels along a page edge of `extent_pt` points at `scale` pixels per point: rounded, at least
@@ -134,10 +158,12 @@ impl PageFormat {
 
 /// Writes every page of `job` as its own file beside `job.dest`: `<stem>-<NNN>.<ext>`, `NNN` the
 /// 1-based page number zero-padded to at least three digits (more when there are more pages).
-/// Each file is written as `<name>.part` and renamed once complete, then `progress(done, total)`
-/// is called. `cancel` is checked before each page; cancelling or any failure removes every file
-/// this call wrote and returns the error ([`RenderError::Cancelled`] when cancelled). The source
-/// PDF is opened once, on the first page that draws it, with `job.password`.
+/// Each page is written as `<name>.part`, then `progress(done, total)` is called; `cancel` is
+/// checked before each page. Only once every page is written are the `.part` files renamed to
+/// their names, so cancelling or any failure leaves no new file and every file of a previous
+/// export as it was (its `.part` files are removed and the error returned,
+/// [`RenderError::Cancelled`] when cancelled). The source PDF is opened once, on the first page
+/// that draws it, with `job.password`.
 pub(crate) fn export_pages(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -157,8 +183,8 @@ pub(crate) fn export_pages(
     let dir = job.dest.parent().unwrap_or_else(|| Path::new(""));
     let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
     let digits = total.to_string().len().max(3);
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut part: Option<PathBuf> = None;
+    // (name, its .part), in page order.
+    let mut parts: Vec<(PathBuf, PathBuf)> = Vec::new();
     let result = (|| {
         let mut fonts = Fonts::new(&job.fonts);
         let mut doc: Option<Document> = None;
@@ -175,36 +201,37 @@ pub(crate) fn export_pages(
                 let password = job.password.as_ref().map(|p| p.as_str());
                 doc = Some(docs::open(src, password)?);
             }
-            let list = record(&vp, &mut fonts, doc.as_ref())?;
             let n = i + 1;
             let name = dir.join(format!("{stem}-{n:0digits$}.{}", format.extension()));
             let mut tmp = name.clone().into_os_string();
             tmp.push(".part");
             let tmp = PathBuf::from(tmp);
-            part = Some(tmp.clone());
-            write_page(&list, &vp, format, &tmp)?;
-            std::fs::rename(&tmp, &name)?;
-            part = None;
-            written.push(name);
+            parts.push((name, tmp.clone()));
+            write_page(&vp, &mut fonts, doc.as_ref(), format, &tmp)?;
             progress(u32::try_from(n).unwrap_or(u32::MAX), total);
+        }
+        for (name, tmp) in &parts {
+            std::fs::rename(tmp, name)?;
         }
         Ok(())
     })();
     match result {
-        Ok(()) => Ok(written),
+        Ok(()) => Ok(parts.into_iter().map(|(name, _)| name).collect()),
         Err(e) => {
-            for f in part.iter().chain(&written) {
-                let _ = std::fs::remove_file(f);
+            for (_, tmp) in &parts {
+                let _ = std::fs::remove_file(tmp);
             }
             Err(e)
         }
     }
 }
 
-/// One page's file at `path`.
+/// One page recorded and written to `path`: PNG at its dpi (eraser masks as deep as its raster
+/// allows), SVG with masks [`MAX_MASKS`] deep.
 fn write_page(
-    list: &DisplayList,
     vp: &VectorPage,
+    fonts: &mut Fonts<'_>,
+    doc: Option<&Document>,
     format: PageFormat,
     path: &Path,
 ) -> Result<(), RenderError> {
@@ -212,7 +239,8 @@ fn write_page(
         PageFormat::Png(dpi) => {
             let scale = dpi as f32 / 72.0;
             let (w, h) = (edge(vp.size_pt.0, scale)?, edge(vp.size_pt.1, scale)?);
-            let mut pix = raster(list, w, h, scale)?;
+            let (list, _) = record(vp, fonts, doc, mask_depth(u64::from(w) * u64::from(h)))?;
+            let mut pix = raster(&list, w, h, scale)?;
             let res = i32::try_from(dpi).unwrap_or(i32::MAX);
             pix.set_resolution(res, res);
             let mut file = std::fs::File::create(path)?;
@@ -220,6 +248,7 @@ fn write_page(
             file.flush()?;
         }
         PageFormat::Svg => {
+            let (list, _) = record(vp, fonts, doc, MAX_MASKS)?;
             let svg = list.to_svg(&Matrix::IDENTITY)?;
             std::fs::write(path, svg)?;
         }
@@ -237,5 +266,69 @@ mod tests {
         assert_eq!(edge(0.001, 1.0).unwrap(), 1, "at least one pixel");
         assert!(edge(f32::MAX, 1000.0).is_err());
         assert!(edge(f32::NAN, 1.0).is_err());
+    }
+
+    #[test]
+    fn mask_depth_follows_the_raster_size_within_the_budget() {
+        let note = |dpi: f64| {
+            let (w, h) = (
+                (1404.0 * dpi / 226.0).round(),
+                (1872.0 * dpi / 226.0).round(),
+            );
+            (w * h) as u64
+        };
+        assert_eq!(mask_depth(240 * 320), MAX_MASKS, "thumbnails nest fully");
+        assert_eq!(
+            mask_depth(note(226.0)),
+            12,
+            "2.6 M pixels: 12 masks of 10.5 MB"
+        );
+        assert_eq!(
+            mask_depth(note(600.0)),
+            1,
+            "18.5 M pixels: one mask of 74 MB"
+        );
+        assert_eq!(
+            mask_depth(MAX_RASTER_PIXELS),
+            1,
+            "at least one, so erasers still work"
+        );
+        assert_eq!(mask_depth(0), MAX_MASKS);
+        for px in [240 * 320, note(226.0), note(600.0)] {
+            assert!(mask_depth(px) as u64 * 4 * px <= MASK_BUDGET, "{px}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_layer_plans_within_the_budget_at_600_dpi_and_at_the_raster_cap() {
+        // Two dots, then 64 × (eraser, dot) (review I1).
+        let mut is_eraser = vec![false, false];
+        for _ in 0..64 {
+            is_eraser.extend([true, false]);
+        }
+        let px600 = 3727 * 4970;
+        for px in [px600, MAX_RASTER_PIXELS] {
+            let depth = mask_depth(px);
+            let plan = crate::vector::layers::plan_within(
+                &is_eraser,
+                &vec![1; is_eraser.len()],
+                depth,
+                u64::MAX,
+            );
+            let mut open = 0_usize;
+            let mut deepest = 0;
+            for op in &plan.ops {
+                match op {
+                    crate::vector::layers::Op::BeginMask(_) => {
+                        open += 1;
+                        deepest = deepest.max(open);
+                    }
+                    crate::vector::layers::Op::Pop => open -= 1,
+                    crate::vector::layers::Op::Draw(_) => {}
+                }
+            }
+            assert_eq!(deepest, 1, "{px} pixels");
+            assert!(px != px600 || deepest as u64 * 4 * px <= MASK_BUDGET);
+        }
     }
 }
