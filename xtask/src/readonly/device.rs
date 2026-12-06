@@ -25,10 +25,16 @@
 //!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
 //!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
 //!   device paths and the boot environment are found anywhere. A template file or build script
-//!   that exists must have its region. In the build script, which composes the backup command
-//!   lines, every string literal outside the region may hold only format placeholders, spaces
-//!   and colons, and no macro may make text (`stringify!`, `concat!`, `include*!`, `env!`), so
-//!   command text can only live in the scanned region.
+//!   that exists must have its region. The build script composes the backup command lines from
+//!   two sources only: its region, scanned like the template file, and the data file's roots,
+//!   which it checks against its own character rules. Outside the region every string literal
+//!   may hold only format placeholders, spaces and colons, and the script may not declare a
+//!   module (inline, from a file or with `#[path]`), use a macro that makes text (`stringify!`,
+//!   `concat!`, `include!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`), hold a
+//!   byte or C string, hold a char literal other than `/ . _ -`, or read any input but the data
+//!   file (`read_to_string(DATA)`) and `var(OUT_DIR)`. So no text written in the script or read
+//!   by it reaches a command line unscanned; characters computed at run time (a `char` made from
+//!   a number) are deliberate obfuscation, outside the threat model.
 //! - The rest is textual on purpose: obvious, and a false positive is fixed by rewording a
 //!   comment.
 
@@ -1534,10 +1540,12 @@ fn string_literals(text: &str) -> Vec<String> {
     literals
 }
 
-/// R5 for the build script: everything that can reach a generated command line must sit in
-/// the scanned region. Outside it, every string literal may hold only format placeholders,
-/// spaces and colons (`placeholder_only`), and no macro may make text from tokens, files or the
-/// environment. One phrase per problem.
+/// R5 for the build script: every text that can reach a generated command line must sit in the
+/// scanned region. Outside it, every string literal may hold only format placeholders, spaces
+/// and colons (`placeholder_only`); anywhere in the script, `build_token_problems` refuses
+/// modules, `#[path]`, text-making macros, byte and C strings, char literals other than the
+/// path characters, and reads of any input but the data file and `OUT_DIR`. One phrase per
+/// problem.
 fn build_script_problems(text: &str) -> Vec<String> {
     let outside = outside_regions(text);
     let mut problems = BTreeSet::new();
@@ -1550,16 +1558,108 @@ fn build_script_problems(text: &str) -> Vec<String> {
         }
     }
     match text.parse::<TokenStream>() {
-        Ok(stream) => {
-            for name in text_macros(stream) {
-                problems.insert(format!("makes text with a macro: {name}!"));
-            }
-        }
+        Ok(stream) => build_token_problems(stream, &mut problems),
         Err(_) => {
             problems.insert("cannot be read as Rust tokens".to_owned());
         }
     }
     problems.into_iter().collect()
+}
+
+/// The char literals the build script may hold: path characters for its root checks. None of
+/// them can redirect, chain, quote or substitute.
+const BUILD_CHARS: [&str; 8] = ["'/'", "'.'", "'_'", "'-'", "b'/'", "b'.'", "b'_'", "b'-'"];
+
+/// Names that read input (a file, a folder, the environment, the arguments, stdin, another
+/// program, the network). The build script may call only `read_to_string(DATA)` and
+/// `var(OUT_DIR)`.
+const INPUT_READS: [&str; 14] = [
+    "read",
+    "read_dir",
+    "read_link",
+    "File",
+    "OpenOptions",
+    "var_os",
+    "vars",
+    "vars_os",
+    "args",
+    "args_os",
+    "stdin",
+    "Command",
+    "TcpStream",
+    "UnixStream",
+];
+
+/// The token rules of `build_script_problems`, over `stream` and every group in it.
+fn build_token_problems(stream: TokenStream, problems: &mut BTreeSet<String>) {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let name = ident_name(ident);
+                let next = trees.get(at + 1);
+                let bang = matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                if bang && TEXT_MACROS.contains(&name.as_str()) {
+                    problems.insert(format!("makes text with a macro: {name}!"));
+                }
+                if name == "mod" {
+                    problems.insert(
+                        "declares a module: its text would escape the scan (mod)".to_owned(),
+                    );
+                }
+                let only = |argument: &str| {
+                    matches!(next, Some(TokenTree::Group(group))
+                        if group.delimiter() == Delimiter::Parenthesis
+                            && group.stream().to_string() == argument)
+                };
+                let unexpected_read = (name == "read_to_string" && !only("DATA"))
+                    || (name == "var" && !only("OUT_DIR"))
+                    || INPUT_READS.contains(&name.as_str());
+                if unexpected_read {
+                    problems.insert(format!(
+                        "reads input other than the data file and OUT_DIR: {name}"
+                    ));
+                }
+            }
+            TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                // `#[path = …]` or `#![path = …]`.
+                let group = match (trees.get(at + 1), trees.get(at + 2)) {
+                    (Some(TokenTree::Group(group)), _) => Some(group),
+                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(group)))
+                        if bang.as_char() == '!' =>
+                    {
+                        Some(group)
+                    }
+                    _ => None,
+                };
+                let path = group.is_some_and(|group| {
+                    group.delimiter() == Delimiter::Bracket
+                        && matches!(group.stream().into_iter().next(),
+                            Some(TokenTree::Ident(ident)) if ident_name(&ident) == "path")
+                });
+                if path {
+                    problems.insert("uses #[path]: a module file would escape the scan".to_owned());
+                }
+            }
+            TokenTree::Literal(literal) => {
+                let repr = literal.to_string();
+                let byte_or_c = ["b\"", "br\"", "br#", "c\"", "cr\"", "cr#"]
+                    .iter()
+                    .any(|prefix| repr.starts_with(prefix));
+                if byte_or_c {
+                    problems.insert(format!("holds a byte or C string: {repr}"));
+                }
+                let char_literal = repr.starts_with('\'') || repr.starts_with("b'");
+                if char_literal && !BUILD_CHARS.contains(&repr.as_str()) {
+                    problems.insert(format!(
+                        "holds the char literal {repr} (only / . _ - are allowed)"
+                    ));
+                }
+            }
+            TokenTree::Group(group) => build_token_problems(group.stream(), problems),
+            TokenTree::Punct(_) => {}
+        }
+    }
 }
 
 /// Macros that turn tokens, files or the environment into text, which no literal check sees.
@@ -1572,27 +1672,6 @@ const TEXT_MACROS: [&str; 7] = [
     "option_env",
     "stringify",
 ];
-
-/// The `TEXT_MACROS` invoked anywhere in `stream`.
-fn text_macros(stream: TokenStream) -> Vec<String> {
-    let mut found = Vec::new();
-    let trees: Vec<TokenTree> = stream.into_iter().collect();
-    for (at, tree) in trees.iter().enumerate() {
-        match tree {
-            TokenTree::Ident(ident) => {
-                let name = ident_name(ident);
-                let bang =
-                    matches!(trees.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                if bang && TEXT_MACROS.contains(&name.as_str()) {
-                    found.push(name);
-                }
-            }
-            TokenTree::Group(group) => found.extend(text_macros(group.stream())),
-            _ => {}
-        }
-    }
-    found
-}
 
 /// The lines of `text` outside every command-line region, markers excluded.
 fn outside_regions(text: &str) -> String {
@@ -2541,6 +2620,106 @@ fn main() -> Result<(), String> {
             );
             assert!(build_findings(&text).contains("holds text"), "{literal}");
         }
+    }
+
+    /// The D4 re-review's route (Important 1): a module of the build script lives in a file the
+    /// gate never reads, so its text would reach a command line through a placeholder-only
+    /// format. Inline modules and `#[path]` are found too.
+    #[test]
+    fn modules_of_the_build_script_are_found() {
+        let text = GOOD_BUILD
+            .replace("fn main()", "mod d4rr_extra;\nfn main()")
+            .replace(
+                "{HEAD}{joined}{TAIL}\"",
+                "{HEAD}{joined}{TAIL}{}\", d4rr_extra::T",
+            );
+        assert_ne!(text, GOOD_BUILD);
+        let dir = repo(&[
+            (BUILD, &text),
+            (
+                "crates/pl-device/d4rr_extra.rs",
+                "pub const T: &str = \" > x\";\n",
+            ),
+        ]);
+        let found = rules(&findings(dir.path()));
+        assert!(found.contains("declares a module"), "{found}");
+        for shape in [
+            "mod inline {\n    pub const T: &str = \"\";\n}",
+            "#[path = \"x.rs\"]\nmod other;",
+        ] {
+            let found =
+                build_findings(&GOOD_BUILD.replace("fn main()", &format!("{shape}\nfn main()")));
+            assert!(found.contains("declares a module"), "{shape}: {found}");
+        }
+        let found =
+            build_findings(&GOOD_BUILD.replace("fn main()", "#[path = \"x.rs\"]\nfn main()"));
+        assert!(found.contains("#[path]"), "{found}");
+    }
+
+    #[test]
+    fn byte_and_c_strings_in_the_build_script_are_found() {
+        for literal in ["b\"{a}\"", "br\"{a}\"", "c\"{a}\""] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({literal}, shown);"),
+            );
+            let found = build_findings(&text);
+            assert!(found.contains("byte or C string"), "{literal}: {found}");
+        }
+    }
+
+    /// A char literal other than the path characters `/ . _ -` is found: a `'>'` handed to a
+    /// placeholder-only format would add a redirection (the re-review's M5).
+    #[test]
+    fn char_literals_outside_the_path_characters_are_found() {
+        let text = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL}{}\", '>'");
+        let found = build_findings(&text);
+        assert!(found.contains("char literal '>'"), "{found}");
+        for bad in ["'>'", "b'>'", "'|'", "' '", "'\\n'", "'\\x3e'"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({bad}, shown);"),
+            );
+            assert!(build_findings(&text).contains("char literal"), "{bad}");
+        }
+        for good in ["'/'", "'.'", "'_'", "'-'", "b'/'", "b'.'", "b'_'", "b'-'"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({good}, shown);"),
+            );
+            assert_eq!(build_findings(&text), "", "{good}");
+        }
+    }
+
+    /// The build script reads only the data file and OUT_DIR: text from another file, the
+    /// environment, the arguments, stdin or another program would reach a command line unscanned.
+    #[test]
+    fn inputs_other_than_the_data_file_and_out_dir_are_found() {
+        for call in [
+            "std::fs::read_to_string(OTHER)",
+            "std::fs::read(DATA)",
+            "std::fs::File::open(DATA)",
+            "std::fs::OpenOptions::new()",
+            "std::fs::read_dir(DATA)",
+            "std::fs::read_link(DATA)",
+            "std::env::var(DATA)",
+            "std::env::var_os(DATA)",
+            "std::env::vars()",
+            "std::env::args()",
+            "std::io::stdin()",
+            "std::process::Command::new(DATA)",
+        ] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({call}, shown);"),
+            );
+            assert!(build_findings(&text).contains("reads input"), "{call}");
+        }
+        let out_dir = GOOD_BUILD.replace(
+            "let _ = (shown, \" \");",
+            "let _ = (std::env::var(OUT_DIR), shown);",
+        );
+        assert_eq!(build_findings(&out_dir), "");
     }
 
     /// Macros that make text from tokens, files or the environment would bypass the literal
