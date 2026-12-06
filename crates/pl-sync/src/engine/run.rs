@@ -17,7 +17,9 @@
 //! from the account file (unpair removes it); the keyring is read next, as a job, and corrects `paired`.
 //! Both are jobs, so the loop serves Shutdown and every other command while a wallet's unlock prompt
 //! waits or a catalogue another holder still has open is awaited. The startup poll (or, for a device token
-//! without an account file, the adoption of its account) follows once both are done.
+//! without an account file, the adoption of its account) follows once both are done. A read that fails keeps
+//! `paired` false and raises `SyncNotice::KeyringUnreadable` (the cached library stays open); Sync now reads again,
+//! and a read that answers, a pairing or a completed unpair lowers it.
 //!
 //! **Accounts.** A pairing whose first user token fails after the device token was stored is "paired, user
 //! token pending" (B3): the engine adopts the account (one `Auth::account` call) on the next trigger,
@@ -94,7 +96,7 @@ const WIPE_RETRY_CAP: Duration = Duration::from_secs(5);
 /// What a job was started for; kept per running job, so its end (or its panic) releases what it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
-    /// The startup keyring read (it can wait on a wallet's unlock prompt).
+    /// The keyring read: at startup, and on Sync now after a read failed (it can wait on a wallet's unlock prompt).
     Keyring,
     /// Opening an account's catalogue (it can wait for another holder to let go).
     Open,
@@ -255,7 +257,8 @@ pub(crate) struct Engine {
     opening: Option<AccountKey>,
     /// What runs once `opening` is open.
     after_open: Option<AfterOpen>,
-    /// The startup keyring read or the account file's catalogue is still pending: polls wait.
+    /// The keyring read (at startup, or Sync now's after a failed one) or the account file's catalogue is still
+    /// pending: polls wait.
     starting: bool,
     /// Requested deletions that have not completed, and when the next attempt runs.
     wipes: HashMap<AccountKey, Wiping>,
@@ -309,21 +312,23 @@ pub(crate) struct Engine {
     next_progress: Option<Instant>,
 }
 
-/// Which notice the one slot shows: what stops syncing first, so the reason nothing syncs stays visible while `halted`
-/// is set; then what the user has to act on; then what only informs. A notice hidden by another shows again once that
-/// one clears (B6 re-review m3).
+/// Which notice the one slot shows: first a keyring that could not be read, because without it the GUI cannot tell a
+/// paired computer from one that is not (B6f); then what stops syncing, so the reason nothing syncs stays visible while
+/// `halted` is set; then what the user has to act on; then what only informs. A notice hidden by another shows again
+/// once that one clears (B6 re-review m3).
 fn precedence(notice: &SyncNotice) -> u8 {
     match notice {
-        SyncNotice::LocalDataNewer { .. } => 0,
-        SyncNotice::TlsUntrusted { .. } => 1,
-        SyncNotice::Sync10 => 2,
-        SyncNotice::RePairNeeded => 3,
-        SyncNotice::UnpairFailed => 4,
-        SyncNotice::UnpairRecordStuck => 5,
-        SyncNotice::CacheNotDeleted => 6,
-        SyncNotice::LocalDataUnavailable => 7,
-        SyncNotice::ServerBusy => 8,
-        SyncNotice::EmptyAccount => 9,
+        SyncNotice::KeyringUnreadable => 0,
+        SyncNotice::LocalDataNewer { .. } => 1,
+        SyncNotice::TlsUntrusted { .. } => 2,
+        SyncNotice::Sync10 => 3,
+        SyncNotice::RePairNeeded => 4,
+        SyncNotice::UnpairFailed => 5,
+        SyncNotice::UnpairRecordStuck => 6,
+        SyncNotice::CacheNotDeleted => 7,
+        SyncNotice::LocalDataUnavailable => 8,
+        SyncNotice::ServerBusy => 9,
+        SyncNotice::EmptyAccount => 10,
     }
 }
 
@@ -903,6 +908,18 @@ impl Engine {
                     // Newer local data stays refused until a restart with a newer build.
                     self.halted = true;
                 }
+                if self.has_notice(|n| *n == SyncNotice::KeyringUnreadable)
+                    && self.unpairing.is_none()
+                    && !self.is_running(|job| matches!(job, Job::Keyring | Job::Pair))
+                {
+                    // The keyring could not be read: Sync now, an explicit request, reads it again (a locked wallet may
+                    // show its unlock prompt; focus and the interval never read it). The startup goes on from the answer,
+                    // with this request as its follow-up poll.
+                    self.starting = true;
+                    self.poll_again = Some(Trigger::Strong);
+                    self.start_keyring();
+                    return;
+                }
                 self.start_poll(Trigger::Strong);
             }
             Command::Focus => {
@@ -1028,13 +1045,19 @@ impl Engine {
     async fn finished(&mut self, done: Done) {
         match done {
             Done::Keyring(result) => {
-                self.status.paired = match result {
-                    Ok(paired) => paired,
-                    Err(error) => {
-                        tracing::warn!(%error, "the keyring could not be read: not paired");
-                        false
+                match result {
+                    Ok(paired) => {
+                        self.status.paired = paired;
+                        // Whether a device token is held is known again (a read that finds none answers too).
+                        self.lower(|n| *n == SyncNotice::KeyringUnreadable);
                     }
-                };
+                    Err(error) => {
+                        // `%error` is fixed text (a D-Bus error by name only): no token, item or host.
+                        tracing::warn!(%error, "the keyring could not be read: pairing unknown until it is read");
+                        self.status.paired = false;
+                        self.raise(SyncNotice::KeyringUnreadable);
+                    }
+                }
                 self.publish();
                 self.startup_done();
             }
@@ -1046,6 +1069,8 @@ impl Engine {
             } => self.unpair_answered(deleted, generation).await,
             Done::Pair(Ok(info)) => {
                 self.status.paired = true;
+                // The device token is stored: whether one is held is known (`adopt` publishes on its way to `Paired`).
+                self.lower(|n| *n == SyncNotice::KeyringUnreadable);
                 self.adopt(&info, AfterOpen::Paired(info.clone())).await;
             }
             Done::Pair(Err(PairFailure::Refused(error))) => {
@@ -1057,7 +1082,9 @@ impl Engine {
                 // not the open one.
                 tracing::warn!(%error, "paired, but the first user token failed: the account is adopted later");
                 self.status.paired = true;
-                self.lower(|n| *n == SyncNotice::RePairNeeded);
+                self.lower(|n| {
+                    matches!(n, SyncNotice::RePairNeeded | SyncNotice::KeyringUnreadable)
+                });
                 // The new token is tried with the retry, not after the old one's hour.
                 self.repair_at = None;
                 self.publish();
@@ -1134,8 +1161,10 @@ impl Engine {
             tracing::error!(job = ?job, "a sync job panicked");
         }
         match job {
+            // The read ended without an answer (a panic: `cancel_jobs` and Shutdown never come here): a failed read.
             Some(Job::Keyring) => {
                 self.status.paired = false;
+                self.raise(SyncNotice::KeyringUnreadable);
                 self.publish();
                 self.startup_done();
             }
@@ -1351,6 +1380,7 @@ mod tests {
 
     use arc_swap::{ArcSwap, ArcSwapOption};
     use pl_secrets::memory::MemoryStore;
+    use pl_secrets::store::SecretError;
 
     use crate::http::HttpConfig;
     use crate::notify::PollSchedule;
@@ -1710,5 +1740,197 @@ mod tests {
         );
         assert_eq!(pair_error(SyncError::Unauthorized), PairError::Other(401));
         assert_eq!(pair_error(SyncError::HashMismatch), PairError::Other(0));
+    }
+
+    // --- B6f: SyncNotice::KeyringUnreadable ---
+
+    /// One notice of each kind.
+    fn every_notice() -> Vec<SyncNotice> {
+        vec![
+            SyncNotice::ServerBusy,
+            SyncNotice::RePairNeeded,
+            SyncNotice::Sync10,
+            SyncNotice::EmptyAccount,
+            SyncNotice::TlsUntrusted {
+                fingerprint_sha256: "ab".into(),
+            },
+            SyncNotice::CacheNotDeleted,
+            SyncNotice::UnpairFailed,
+            SyncNotice::UnpairRecordStuck,
+            SyncNotice::LocalDataUnavailable,
+            SyncNotice::LocalDataNewer {
+                found: 3,
+                supported: 2,
+            },
+            SyncNotice::KeyringUnreadable,
+        ]
+    }
+
+    #[test]
+    fn keyring_unreadable_outranks_every_other_notice() {
+        // B6f: without it the GUI cannot tell a paired computer from one that is not, and E4 keeps the library only
+        // while it is the notice shown, so no other notice may hide it.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        let all = every_notice();
+        for notice in &all {
+            // No wildcard arm: a new notice does not compile here until it is listed here and in `every_notice`.
+            match notice {
+                SyncNotice::ServerBusy
+                | SyncNotice::RePairNeeded
+                | SyncNotice::Sync10
+                | SyncNotice::EmptyAccount
+                | SyncNotice::TlsUntrusted { .. }
+                | SyncNotice::CacheNotDeleted
+                | SyncNotice::UnpairFailed
+                | SyncNotice::UnpairRecordStuck
+                | SyncNotice::LocalDataUnavailable
+                | SyncNotice::LocalDataNewer { .. }
+                | SyncNotice::KeyringUnreadable => {}
+            }
+        }
+        let kinds: HashSet<_> = all.iter().map(std::mem::discriminant).collect();
+        assert_eq!(kinds.len(), 11, "one notice of each kind");
+        let ranks: HashSet<u8> = all.iter().map(precedence).collect();
+        assert_eq!(ranks.len(), 11, "no two kinds share a rank");
+        let others: Vec<SyncNotice> = all
+            .into_iter()
+            .filter(|n| *n != SyncNotice::KeyringUnreadable)
+            .collect();
+        for notice in &others {
+            assert!(
+                precedence(&SyncNotice::KeyringUnreadable) < precedence(notice),
+                "{notice:?} must rank below KeyringUnreadable"
+            );
+        }
+        for notice in others {
+            engine.raise(notice);
+        }
+        assert_eq!(
+            engine.status.notice,
+            Some(SyncNotice::LocalDataNewer {
+                found: 3,
+                supported: 2
+            })
+        );
+        engine.raise(SyncNotice::KeyringUnreadable);
+        assert_eq!(engine.status.notice, Some(SyncNotice::KeyringUnreadable));
+        assert_eq!(engine.notices.len(), 11);
+        engine.lower(|n| *n == SyncNotice::KeyringUnreadable);
+        assert_eq!(
+            engine.status.notice,
+            Some(SyncNotice::LocalDataNewer {
+                found: 3,
+                supported: 2
+            }),
+            "the notice it hid shows again"
+        );
+    }
+
+    #[test]
+    fn a_failed_keyring_read_raises_keyring_unreadable_and_an_answer_lowers_it() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        // Paired as the account file says, until the keyring answers.
+        engine.status.paired = true;
+        let locked = || Done::Keyring(Err(SyncError::Secret(SecretError::Locked)));
+        rt.block_on(engine.finished(locked()));
+        let published = engine.shared.status.load_full();
+        assert_eq!(published.notice, Some(SyncNotice::KeyringUnreadable));
+        assert!(
+            !published.paired,
+            "pairing is not known: `paired` stays false"
+        );
+        rt.block_on(engine.finished(Done::Keyring(Err(SyncError::Secret(
+            SecretError::Unavailable,
+        )))));
+        assert_eq!(
+            engine.notices.len(),
+            1,
+            "raised once however often a read fails"
+        );
+        rt.block_on(engine.finished(Done::Keyring(Ok(true))));
+        let published = engine.shared.status.load_full();
+        assert_eq!(published.notice, None, "a read that answers lowers it");
+        assert!(published.paired);
+        rt.block_on(engine.finished(locked()));
+        rt.block_on(engine.finished(Done::Keyring(Ok(false))));
+        let published = engine.shared.status.load_full();
+        assert_eq!(
+            published.notice, None,
+            "a read that finds no device token also answers"
+        );
+        assert!(!published.paired);
+    }
+
+    #[test]
+    fn a_lost_keyring_read_raises_keyring_unreadable() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        engine.status.paired = true;
+        engine.job_lost(Some(Job::Keyring), true);
+        let published = engine.shared.status.load_full();
+        assert_eq!(
+            published.notice,
+            Some(SyncNotice::KeyringUnreadable),
+            "a read that ended without an answer is a failed read"
+        );
+        assert!(!published.paired);
+    }
+
+    #[test]
+    fn sync_now_reads_the_keyring_again_only_after_a_failed_read() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        let reading = |engine: &Engine| engine.is_running(|job| job == Job::Keyring);
+        rt.block_on(engine.command(Command::SyncNow));
+        assert!(
+            !reading(&engine),
+            "no keyring notice: Sync now does not read the keyring"
+        );
+        engine.raise(SyncNotice::KeyringUnreadable);
+        engine.unpairing = Some(false);
+        rt.block_on(engine.command(Command::SyncNow));
+        assert!(
+            !reading(&engine),
+            "an unpair waits for the keyring: its answer decides"
+        );
+        engine.unpairing = None;
+        engine.spawn(Job::Pair, std::future::pending());
+        rt.block_on(engine.command(Command::SyncNow));
+        assert!(!reading(&engine), "a pairing runs: its outcome decides");
+        rt.block_on(engine.cancel_jobs(|job| job == Job::Pair));
+        rt.block_on(engine.command(Command::SyncNow));
+        assert!(reading(&engine), "the keyring is read again");
+        assert!(engine.starting, "the startup goes on from its answer");
+        assert_eq!(
+            engine.poll_again,
+            Some(Trigger::Strong),
+            "with this request as its follow-up poll"
+        );
+        let jobs = engine.running.len();
+        rt.block_on(engine.command(Command::SyncNow));
+        assert_eq!(engine.running.len(), jobs, "one read at a time");
+    }
+
+    #[test]
+    fn a_pairing_that_stored_its_token_lowers_keyring_unreadable() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, _events, _dir) = engine(&rt, MANUAL);
+        engine.raise(SyncNotice::KeyringUnreadable);
+        rt.block_on(engine.finished(Done::Pair(Err(PairFailure::Pending(SyncError::Network)))));
+        assert!(
+            engine.status.paired,
+            "the device token was stored: paired, its user token pending"
+        );
+        assert!(
+            !engine.has_notice(|n| *n == SyncNotice::KeyringUnreadable),
+            "whether a device token is held is known again"
+        );
     }
 }

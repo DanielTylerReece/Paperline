@@ -141,7 +141,8 @@ pub enum PairError {
 pub struct SyncStatusSnapshot {
     /// The last poll reached the server.
     pub connected: bool,
-    /// A device token is held for this server.
+    /// A device token is held for this server. False while `notice` is `KeyringUnreadable`: the keyring could not be
+    /// read, so pairing is not known (the cached library stays open).
     pub paired: bool,
     /// Host and port, or "reMarkable cloud".
     pub server_label: String,
@@ -173,9 +174,11 @@ impl std::fmt::Debug for SyncStatusSnapshot {
     }
 }
 
-/// A persistent notice. Several can apply at once; `SyncStatusSnapshot::notice` shows one, in this order: what stops
-/// syncing (`LocalDataNewer`, `TlsUntrusted`, `Sync10`), then `RePairNeeded`, `UnpairFailed`, `UnpairRecordStuck`,
-/// `CacheNotDeleted`, `LocalDataUnavailable`, `ServerBusy`, `EmptyAccount`. A notice another hides shows again once that one clears.
+/// A persistent notice. Several can apply at once; `SyncStatusSnapshot::notice` shows one, in this order:
+/// `KeyringUnreadable` (without it the GUI cannot tell a paired computer from one that is not), then what stops syncing
+/// (`LocalDataNewer`, `TlsUntrusted`, `Sync10`), then `RePairNeeded`, `UnpairFailed`, `UnpairRecordStuck`,
+/// `CacheNotDeleted`, `LocalDataUnavailable`, `ServerBusy`, `EmptyAccount`. A notice another hides shows again once that
+/// one clears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncNotice {
     /// Three 403/429/5xx in a row: "Server busy, retrying".
@@ -213,6 +216,12 @@ pub enum SyncNotice {
         /// Highest schema this build reads.
         supported: u32,
     },
+    /// "Keyring locked": the keyring could not be read (an unlock prompt dismissed or not answered, no Secret Service
+    /// answering, a D-Bus error), so whether this computer is paired is not known. `SyncStatusSnapshot::paired` stays
+    /// false and nothing is polled, but the cached library stays open: the GUI keeps showing it, with this notice,
+    /// instead of first run. Sync now reads the keyring again. The notice goes once a read answers, a pairing stores a
+    /// device token or an unpair completes. It outranks every other notice.
+    KeyringUnreadable,
 }
 
 pub(crate) enum Command {

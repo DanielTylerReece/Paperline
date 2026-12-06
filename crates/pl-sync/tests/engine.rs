@@ -1725,6 +1725,169 @@ fn an_unusable_ca_file_still_shows_the_cached_library() {
     assert_eq!(rig.requests(), requests, "nothing is synced");
 }
 
+// --- B6f: SyncNotice::KeyringUnreadable ---
+
+/// The warning one failed keyring read logs.
+const MSG: &str = "the keyring could not be read: pairing unknown until it is read";
+
+/// Shuts the rig's engine down and starts another on its data directory whose keyring refuses every read (a dismissed
+/// unlock prompt), then waits until it shows the keyring notice.
+fn restarted_with_an_unreadable_keyring(
+    rig: &Rig,
+    schedule: PollSchedule,
+) -> (Arc<TestKeyring>, SyncHandle, Receiver<SyncEvent>) {
+    stop(rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    keyring.refuse_reads(true);
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            schedule,
+        ),
+    );
+    let events = handle.events();
+    wait_until(Duration::from_secs(5), "the keyring notice", || {
+        handle.status().notice == Some(SyncNotice::KeyringUnreadable)
+    });
+    (keyring, handle, events)
+}
+
+#[test]
+fn an_unreadable_keyring_keeps_the_cached_library_says_so_and_sync_now_reads_it_again() {
+    // B6f: a keyring read error is not "not paired". The cached library stays open with the notice, nothing is polled,
+    // only Sync now reads the keyring again, and a read that answers lets the startup go on.
+    let logs = Logs::default();
+    let rig = Rig::on(logs.runtime(), MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let before = rig.hits("/sync/v4/root");
+    let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, AT_STARTUP);
+    let status = handle.status();
+    assert!(!status.paired, "pairing is not known");
+    assert!(!status.unpair_pending);
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    assert_eq!(
+        handle.store().unwrap().snapshot().docs.len(),
+        8,
+        "the cached library stays open"
+    );
+    handle.window_focused();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(keyring.reads(), 1, "focus never reads the keyring again");
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        before,
+        "nothing is polled while pairing is not known"
+    );
+
+    handle.sync_now();
+    wait_until(Duration::from_secs(5), "a second failed read", || {
+        logs.named(MSG).len() == 2
+    });
+    assert_eq!(handle.status().notice, Some(SyncNotice::KeyringUnreadable));
+
+    keyring.refuse_reads(false);
+    handle.sync_now();
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    let status = handle.status();
+    assert_eq!(status.notice, None, "the read answered");
+    assert!(status.paired);
+    assert_eq!(
+        keyring.reads(),
+        3,
+        "the startup read and the two Sync now reads, nothing else"
+    );
+
+    let warnings = logs.named(MSG);
+    assert_eq!(warnings.len(), 2);
+    for line in &warnings {
+        assert!(line.starts_with("WARN "), "{line}");
+        assert!(line.contains(" error=keyring: keyring locked"), "{line}");
+        assert_eq!(
+            line.matches('=').count(),
+            2,
+            "only the error and the message: {line}"
+        );
+    }
+    let server_scope = scope(&rig_server(&rig.cloud));
+    for line in logs.all() {
+        for secret in [
+            "127.0.0.1",
+            "http",
+            DEVICE_TOKEN,
+            ACCOUNT,
+            CODE,
+            server_scope.as_str(),
+        ] {
+            assert!(!line.contains(secret), "{secret:?} in {line}");
+        }
+    }
+}
+
+#[test]
+fn a_pairing_ends_keyring_unreadable() {
+    let rig = Rig::paired(MANUAL);
+    let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);
+    handle.pair(CODE.to_owned());
+    wait(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    let status = handle.status();
+    assert!(status.paired);
+    assert_eq!(
+        status.notice, None,
+        "the pairing stored a device token: pairing is known again"
+    );
+    assert_eq!(
+        keyring.reads(),
+        1,
+        "the pairing read nothing from the keyring"
+    );
+}
+
+#[test]
+fn an_unpair_ends_keyring_unreadable_and_both_show_while_it_waits() {
+    let rig = Rig::paired(MANUAL);
+    let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);
+    keyring.hold_deletes();
+    handle.unpair(false);
+    wait_until(Duration::from_secs(5), "the unpair pending", || {
+        handle.status().unpair_pending
+    });
+    assert_eq!(
+        handle.status().notice,
+        Some(SyncNotice::KeyringUnreadable),
+        "both show while the keyring has not answered (E4)"
+    );
+    handle.sync_now();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(keyring.reads(), 1, "no second read while an unpair waits");
+    keyring.release_deletes();
+    wait(&events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    });
+    let status = handle.status();
+    assert_eq!(status.notice, None, "a completed unpair ends it");
+    assert!(!status.paired);
+    assert!(!status.unpair_pending);
+    assert!(!keyring_has_a_device_token(
+        &rig.secrets,
+        &rig.rt,
+        &rig_server(&rig.cloud)
+    ));
+}
+
 /// The document ids of a fixture library.
 fn ids(docs: &[pl_format::fixtures::FixtureDoc]) -> std::collections::BTreeSet<DocId> {
     docs.iter().map(|doc| doc.id).collect()

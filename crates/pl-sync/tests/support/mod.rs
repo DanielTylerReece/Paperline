@@ -450,14 +450,15 @@ fn library_from(seed: u64) -> Vec<FixtureDoc> {
 
 // --- Keyring ---
 
-/// A memory keyring whose reads can be held (a wallet waiting on its unlock prompt) and whose deletes can be
-/// refused (a keyring that says no).
+/// A memory keyring whose reads can be held (a wallet waiting on its unlock prompt) or refused (a dismissed unlock
+/// prompt), and whose deletes can be held or refused (a keyring that says no).
 pub struct TestKeyring {
     inner: Arc<pl_secrets::memory::MemoryStore>,
     /// Closed when reads may go on: a read waits on it while it is open.
     gate: tokio::sync::Semaphore,
     held: bool,
     reads: AtomicUsize,
+    refuse_reads: std::sync::atomic::AtomicBool,
     refuse_deletes: std::sync::atomic::AtomicBool,
     /// Open while deletes wait (a wallet waiting on its unlock prompt); closed lets them through.
     delete_gate: tokio::sync::Semaphore,
@@ -473,6 +474,7 @@ impl TestKeyring {
             gate: tokio::sync::Semaphore::new(0),
             held: false,
             reads: AtomicUsize::new(0),
+            refuse_reads: std::sync::atomic::AtomicBool::new(false),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
             delete_gate: tokio::sync::Semaphore::new(0),
             hold_deletes: std::sync::atomic::AtomicBool::new(false),
@@ -496,6 +498,12 @@ impl TestKeyring {
     /// Reads started so far.
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Reads fail with `Locked` from now on, as when the unlock prompt is dismissed (or answer again). Still counted, and
+    /// still held while the keyring is [`TestKeyring::locked`].
+    pub fn refuse_reads(&self, refuse: bool) {
+        self.refuse_reads.store(refuse, Ordering::SeqCst);
     }
 
     /// Deletes fail with `Locked` from now on (or work again).
@@ -532,6 +540,9 @@ impl pl_secrets::store::SecretStore for TestKeyring {
             if self.held {
                 // No permit is ever added: this returns once the gate is closed.
                 let _ = self.gate.acquire().await;
+            }
+            if self.refuse_reads.load(Ordering::SeqCst) {
+                return Err(pl_secrets::store::SecretError::Locked);
             }
             self.inner.get(key).await
         })
