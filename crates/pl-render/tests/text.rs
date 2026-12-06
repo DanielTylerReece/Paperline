@@ -43,19 +43,33 @@ fn text_of(
     }
 }
 
+/// The quads of a search and whether hits were left out.
+fn search_hits(
+    pool: &RenderPool,
+    rx: &crossbeam_channel::Receiver<RenderEvent>,
+    needle: &str,
+) -> (Vec<Quad>, bool) {
+    pool.request_search(DOC, 0, needle.to_owned(), 1);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+            RenderEvent::SearchHits {
+                quads, truncated, ..
+            } => return (quads, truncated),
+            RenderEvent::PageError { reason, .. } => panic!("{reason}"),
+            _ => {}
+        }
+    }
+}
+
+/// The quads of a search that must not have been cut short.
 fn search(
     pool: &RenderPool,
     rx: &crossbeam_channel::Receiver<RenderEvent>,
     needle: &str,
 ) -> Vec<Quad> {
-    pool.request_search(DOC, 0, needle.to_owned(), 1);
-    loop {
-        match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
-            RenderEvent::SearchHits { quads, .. } => return quads,
-            RenderEvent::PageError { reason, .. } => panic!("{reason}"),
-            _ => {}
-        }
-    }
+    let (quads, truncated) = search_hits(pool, rx, needle);
+    assert!(!truncated, "an ordinary search is not truncated");
+    quads
 }
 
 fn links_of(pool: &RenderPool, rx: &crossbeam_channel::Receiver<RenderEvent>) -> Vec<PageLink> {
@@ -295,4 +309,50 @@ fn text_outside_the_crop_box_or_clipped_away_is_neither_text_nor_a_search_hit() 
     assert!(search(&pool, &rx, "offpage").is_empty());
     assert!(search(&pool, &rx, "clipped").is_empty());
     assert_eq!(search(&pool, &rx, "VISIBLE").len(), 1);
+}
+
+#[test]
+fn a_search_past_512_quads_keeps_whole_hits_and_says_it_was_truncated() {
+    use mupdf::pdf::PdfDocument;
+    // 2 pt Helvetica on a 2.5 pt leading: "a b", then 300 lines of "b a". Searching "a b" finds
+    // one hit inside the first line (one quad) and one across every later line break (two quads,
+    // one per line): 1 + 2 × 299 = 599 quads, more than the 512 a search keeps.
+    let mut content = String::from("BT /F1 2 Tf 2.5 TL 20 780 Td (a b) Tj");
+    for _ in 0..300 {
+        content.push_str(" T* (b a) Tj");
+    }
+    content.push_str(" ET");
+    let mut doc = PdfDocument::new();
+    let mut page = doc.new_page((612.0, 792.0)).unwrap();
+    let resources = doc
+        .new_object_from_str(
+            "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+        )
+        .unwrap();
+    page.object().dict_put("Resources", resources).unwrap();
+    page.insert_contents(&mut doc, content.as_bytes(), true)
+        .unwrap();
+    let mut bytes = Vec::new();
+    doc.write_to(&mut bytes).unwrap();
+
+    let (_d, pool, rx) = open(bytes);
+    let (quads, truncated) = search_hits(&pool, &rx, "a b");
+    assert!(truncated);
+    // Whole hits only: the one-quad hit and 255 two-quad hits (511 quads); the 256th two-quad hit
+    // would pass 512 and is left out with every later one, never cut in half.
+    assert_eq!(quads.len(), 511);
+    let top = |q: &Quad| q.p[1];
+    for pair in quads[1..].chunks(2) {
+        assert!(
+            top(&pair[1]) > top(&pair[0]),
+            "each kept pair spans a line break"
+        );
+    }
+    // A search with fewer quads than the cap on the same page is complete.
+    let (few, cut) = search_hits(&pool, &rx, "b a");
+    assert!(
+        !cut && few.len() <= 512 && !few.is_empty(),
+        "{} {cut}",
+        few.len()
+    );
 }

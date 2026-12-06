@@ -64,11 +64,12 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
         }
         JobKind::Search(needle) => {
             let entry = page_entry(open, job.page, shared)?;
-            let quads = jobs_text::search(&entry.list, entry.bounds, needle)?;
+            let (quads, truncated) = jobs_text::search(&entry.list, entry.bounds, needle)?;
             shared.send(RenderEvent::SearchHits {
                 doc: job.doc,
                 page: job.page,
                 quads,
+                truncated,
                 epoch: job.epoch.unwrap_or(0),
             });
             Ok(())

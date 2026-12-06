@@ -36,7 +36,8 @@ const MAX_PAGE_LINKS: usize = 4096;
 /// The longest URI a link keeps, in bytes. Longer ones are dropped: a browser would refuse most
 /// of them, and the page's links stay in memory while it shows.
 const MAX_URI_BYTES: usize = 16 * 1024;
-/// The most quads one search keeps per page (MuPDF's own cap; a hit across a line break has two).
+/// The most quads one search keeps per page (MuPDF's own cap; a hit across a line break has one
+/// per line). Whole hits only: see [`Hits`].
 const MAX_SEARCH_QUADS: usize = 512;
 /// Structured-text options of text and search: MuPDF's only flag here is `CLIP`, which leaves out
 /// characters entirely outside the current clip (and so outside the page box), as MuPDF's own
@@ -177,8 +178,9 @@ where
     )
 }
 
-/// Every hit of `needle` (case-insensitive, MuPDF's matcher) as page-unit quads, at most
-/// [`MAX_SEARCH_QUADS`], over the same structured text as [`text`] (`DisplayList::search` builds
+/// Every hit of `needle` (case-insensitive, MuPDF's matcher) as page-unit quads, whole hits in
+/// reading order up to [`MAX_SEARCH_QUADS`] quads, and whether hits were left out (logged at debug,
+/// counts only); over the same structured text as [`text`] (`DisplayList::search` builds
 /// its own without [`STEXT_FLAGS`], so it would find text the page does not show). An empty
 /// needle, or one with a NUL character (MuPDF takes a C string, so it can match nothing), finds
 /// nothing.
@@ -186,23 +188,64 @@ pub(crate) fn search(
     list: &mupdf::DisplayList,
     bounds: mupdf::Rect,
     needle: &str,
-) -> Result<Vec<Quad>, RenderError> {
+) -> Result<(Vec<Quad>, bool), RenderError> {
     if needle.is_empty() || needle.contains('\0') {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let units = Units::new(bounds);
     let page = list.to_text_page(STEXT_FLAGS)?;
-    let mut quads = Vec::new();
-    page.search_cb(needle, &mut quads, |quads: &mut Vec<Quad>, hit| {
-        quads.extend(hit.iter().filter_map(|q| units.quad(q)));
-        if quads.len() >= MAX_SEARCH_QUADS {
-            SearchHitResponse::AbortSearch
-        } else {
-            SearchHitResponse::ContinueSearch
-        }
+    let mut hits = Hits::new(MAX_SEARCH_QUADS);
+    page.search_cb(needle, &mut hits, |hits: &mut Hits, hit| {
+        hits.add(hit.iter().filter_map(|q| units.quad(q)));
+        // MuPDF 1.27.2 does not read this answer (`fz_match_stext_page_cb` in stext-search.c), so
+        // the whole page is always searched; `Hits` only counts what does not fit.
+        SearchHitResponse::ContinueSearch
     })?;
-    quads.truncate(MAX_SEARCH_QUADS);
-    Ok(quads)
+    if hits.left_out > 0 {
+        tracing::debug!(
+            kept_quads = hits.quads.len(),
+            left_out = hits.left_out,
+            "search hits past the per-page cap left out"
+        );
+    }
+    Ok((hits.quads, hits.left_out > 0))
+}
+
+/// The hits of one search: whole hits in MuPDF's reading order until the next one would pass
+/// `cap` quads. That hit and every later one are only counted, so the kept hits stay a prefix
+/// and no multi-quad hit is ever cut in half.
+struct Hits {
+    quads: Vec<Quad>,
+    /// Hits left out.
+    left_out: u32,
+    /// A hit did not fit; every later one is left out too.
+    full: bool,
+    cap: usize,
+}
+
+impl Hits {
+    fn new(cap: usize) -> Hits {
+        Hits {
+            quads: Vec::new(),
+            left_out: 0,
+            full: false,
+            cap,
+        }
+    }
+
+    /// Adds one hit's quads (those with finite coordinates), or counts the hit as left out.
+    fn add(&mut self, hit: impl Iterator<Item = Quad>) {
+        if !self.full {
+            let start = self.quads.len();
+            self.quads.extend(hit);
+            if self.quads.len() <= self.cap {
+                return;
+            }
+            self.quads.truncate(start);
+            self.full = true;
+        }
+        self.left_out = self.left_out.saturating_add(1);
+    }
 }
 
 /// The links of page `page` of `doc`, rectangles in page units (spec §12.1, untrusted input): a
@@ -506,6 +549,35 @@ mod tests {
         let longest = format!("https://example.invalid/{}", "a".repeat(MAX_URI_BYTES - 24));
         assert_eq!(longest.len(), MAX_URI_BYTES);
         assert!(ok(None, &longest).is_ok());
+    }
+
+    #[test]
+    fn search_keeps_whole_hits_up_to_the_cap_and_counts_the_rest() {
+        let hit = |n: usize| (0..n).map(|i| q(i as f32).unwrap());
+        let mut hits = Hits::new(5);
+        for n in [1, 2, 2, 2, 1, 1] {
+            hits.add(hit(n));
+        }
+        assert_eq!(
+            hits.quads.len(),
+            5,
+            "1 + 2 + 2; the next two-quad hit would pass 5"
+        );
+        assert_eq!(
+            hits.left_out, 3,
+            "that hit and every later one, so the kept hits stay a prefix in reading order"
+        );
+        let mut exact = Hits::new(4);
+        exact.add(hit(2));
+        exact.add(hit(2));
+        assert_eq!(
+            (exact.quads.len(), exact.left_out),
+            (4, 0),
+            "exactly at the cap"
+        );
+        let mut none = Hits::new(4);
+        none.add(hit(0)); // a hit none of whose quads was finite
+        assert_eq!((none.quads.len(), none.left_out), (0, 0));
     }
 
     #[test]

@@ -29,6 +29,9 @@ use crate::text::{CharBox, LineSpan, PageText, Quad};
 /// How far along the text a character may start from the end of the quad before it, in
 /// character heights, and still extend it (MuPDF's `hfuzz`).
 const ALONG_FUZZ: f32 = 0.5;
+/// Two lines run in the same direction when their unit directions' dot product is at least this
+/// (within about 8 degrees); only then are their extents along the text compared.
+const SAME_DIRECTION: f32 = 0.99;
 /// How far across the text it may sit (MuPDF's `vfuzz`): a raised or lowered character starts a
 /// new quad.
 const ACROSS_FUZZ: f32 = 0.1;
@@ -156,16 +159,18 @@ impl PageText {
     }
 
     /// The character under `(x, y)` (page units), for a press or a release. Each line is measured
-    /// in its own direction (stored when the page was built, so a hit costs one step per line plus
-    /// the chosen line's characters). The nearest line wins: the distance from the point to the
-    /// line's box in the line's own frame, 0 inside it, counting only lines within half their
-    /// height of the point across. Ties go to a line whose height holds the point, then to the
-    /// earlier line. So in two columns the line under the point wins over one level with it in
-    /// the other column; one consequence is that a point past the end of a short line, in its
-    /// lower half, can be nearer the next line (within half a line height) and hit that. In the
-    /// line: the character under the point, else the one whose centre is nearest (left of a line
-    /// is its first character, right of it its last). `None` when no line is near, the page has
-    /// no text or a coordinate is not finite.
+    /// in its own direction (stored when the page was built, so a hit costs a step or two per line
+    /// plus the chosen line's characters). Only lines within half their height of the point
+    /// (across) count. A line level with the point (its height holds the point) is preferred, as
+    /// MuPDF's own closest-line rule does (`find_closest_in_page`, stext-search.c): the nearest
+    /// line, by the distance from the point to its box in its own frame (0 inside), is taken only
+    /// when no level line runs along the same stretch of the text in the same direction, which
+    /// means it lies in another column. So past the end of a short line or in a paragraph indent
+    /// the point stays on its own line, while in the gap of a column whose baselines do not line
+    /// up with the next column's it goes to the line under it. Ties go to a level line, then to the
+    /// earlier line. In the line: the character under the point, else the one whose centre is
+    /// nearest (left of a line is its first character, right of it its last). `None` when no line
+    /// is near, the page has no text or a coordinate is not finite.
     pub fn hit(&self, x: f32, y: f32) -> Option<u32> {
         if !(x.is_finite() && y.is_finite()) {
             return None;
@@ -189,7 +194,12 @@ impl PageText {
                 best = Some((d, outside, line));
             }
         }
-        let (_, _, line) = best?;
+        let (_, outside, nearest) = best?;
+        let line = if outside {
+            self.level_in_same_column(p, nearest).unwrap_or(nearest)
+        } else {
+            nearest
+        };
         let s = dot(p, line.u);
         let mut best: Option<(f32, u32)> = None;
         for (k, c) in self.line_chars(line)?.iter().enumerate() {
@@ -265,6 +275,28 @@ impl PageText {
             out.push(c.ch);
         }
         out
+    }
+
+    /// The line level with `p` (its height holds `p`) that runs in `nearest`'s direction and
+    /// overlaps it along the text, so lies in the same column; the one nearest `p` along the text
+    /// if several do, the earlier on a tie.
+    fn level_in_same_column(&self, p: Pt, nearest: &LineSpan) -> Option<&LineSpan> {
+        let mut best: Option<(f32, &LineSpan)> = None;
+        for line in &self.lines {
+            let t = dot(p, across(line.u));
+            let level = line.band.0 <= t && t < line.band.1;
+            let same_column = dot(line.u, nearest.u) >= SAME_DIRECTION
+                && line.extent.0 < nearest.extent.1
+                && nearest.extent.0 < line.extent.1;
+            if !(level && same_column) || self.line_chars(line).is_none() {
+                continue;
+            }
+            let along = far_if_nan(distance(dot(p, line.u), line.extent.0, line.extent.1));
+            if best.is_none_or(|(d, _)| along < d) {
+                best = Some((along, line));
+            }
+        }
+        best.map(|(_, line)| line)
     }
 
     /// Characters `min(a, b)..=max(a, b)`, both clamped to the last character; `None` when the
@@ -492,8 +524,47 @@ mod tests {
         // units away along; the right column's first line holds the point along its length.
         assert_eq!(t.hit(120.0, 18.0), Some(12));
         // Inside the left column's second line's height but 70 units past its end; the right
-        // column's second line is 4 units away across, under the point: the nearer line wins.
+        // column's second line is 4 units away across, under the point, and does not overlap the
+        // left line along the text (another column): the nearer line wins.
         assert_eq!(t.hit(120.0, 21.0), Some(17));
+    }
+
+    /// Lines of 10-unit characters, 10 units high, from `x0` to `x1` at top `y`.
+    fn line_of(x0: f32, x1: f32, y: f32) -> Vec<Quad> {
+        let n = ((x1 - x0) / 10.0) as usize;
+        (0..n)
+            .map(|i| {
+                let x = x0 + i as f32 * 10.0;
+                rect_quad(x, y, x + 10.0, y + 10.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn in_one_column_the_line_level_with_the_point_wins_over_a_nearer_one() {
+        // MuPDF's quads leave only a small gap between lines (2 units here), so the lower half
+        // of a line lies within half a height of the next one.
+        // A short line: dragging past its end, in its lower half, stays on it.
+        let short = page(&[line_of(0.0, 50.0, 0.0), line_of(0.0, 140.0, 12.0)]);
+        assert_eq!(
+            short.hit(100.0, 8.0),
+            Some(4),
+            "the short line's last character"
+        );
+        assert_eq!(
+            short.hit(100.0, 11.0),
+            Some(4 + 1 + 10),
+            "in the gap: the nearer line"
+        );
+        // A paragraph indent: a press in it, in the upper half of the indented line, lands on that
+        // line's first character, not on the line above.
+        let indent = page(&[line_of(0.0, 140.0, 0.0), line_of(20.0, 140.0, 12.0)]);
+        assert_eq!(
+            indent.hit(10.0, 14.0),
+            Some(14),
+            "the indented line's first character"
+        );
+        assert_eq!(indent.hit(10.0, 8.0), Some(1), "level with the first line");
     }
 
     #[test]
