@@ -103,11 +103,81 @@ fn base14(face: FontFace) -> &'static str {
     }
 }
 
-/// Draws `lines` (page units) in black through `ctm` (page units → the device): per character its
-/// glyph (`encode_character`) outlined at `size_px` from the line's start along the baseline,
-/// advancing by the glyph's advance × size; a struck line gets a 0.05 × size bar centred
-/// 0.3 × size above the baseline, as long as the line. A line whose start, baseline or size is not
-/// finite, or is beyond [`COORD_LIMIT`] (size: beyond 4,096 units or not positive), is left out.
+/// Where a strike bar's centre sits above the baseline, in units of the font size.
+const STRIKE_CENTRE: f32 = 0.3;
+/// Half a strike bar's thickness, in units of the font size.
+const STRIKE_HALF: f32 = 0.025;
+
+/// One glyph of a laid-out line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Glyph {
+    /// The font's glyph id (`encode_character`).
+    pub(crate) gid: i32,
+    /// The pen position along the baseline, page units.
+    pub(crate) x: f32,
+    /// The glyph's advance in ems; `None` when the font reports one that is not finite (the pen
+    /// does not move on).
+    pub(crate) advance: Option<f32>,
+}
+
+/// One line of typed text laid out as every backend draws it (the device path's glyph outlines,
+/// the PDF writer's real text), so the two cannot drift apart.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LineLayout {
+    /// The glyphs, one per character.
+    pub(crate) glyphs: Vec<Glyph>,
+    /// Where the pen ends, page units.
+    pub(crate) end_x: f32,
+    /// The strike bar `[x0, y0, x1, y1]` (page units) of a struck line: 0.05 × size thick,
+    /// centred 0.3 × size above the baseline, as long as the line; `None` otherwise.
+    pub(crate) strike: Option<[f32; 4]>,
+}
+
+/// True when `line` is drawn: its start and baseline are finite and within [`COORD_LIMIT`], its
+/// size positive and at most [`MAX_SIZE`].
+pub(crate) fn drawable(line: &TextLine) -> bool {
+    let near = |v: f32| v.is_finite() && f64::from(v.abs()) <= COORD_LIMIT;
+    near(line.x) && near(line.baseline_y) && line.size_px > 0.0 && line.size_px <= MAX_SIZE
+}
+
+/// `line` laid out in `font`: per character its glyph from the line's start along the baseline,
+/// the pen advancing by the glyph's advance × size.
+///
+/// # Errors
+///
+/// `MuPdf` when MuPDF fails to encode a character or read an advance.
+pub(crate) fn layout(font: &Font, line: &TextLine) -> Result<LineLayout, RenderError> {
+    let size = line.size_px;
+    let mut pen_x = line.x;
+    let mut glyphs = Vec::with_capacity(line.text.len());
+    for c in line.text.chars() {
+        let gid = font.encode_character(c as i32)?;
+        let em = font.advance_glyph(gid)?;
+        let step = em * size;
+        let advance = step.is_finite().then_some(em);
+        glyphs.push(Glyph {
+            gid,
+            x: pen_x,
+            advance,
+        });
+        if advance.is_some() {
+            pen_x += step;
+        }
+    }
+    let strike = (line.strike && pen_x > line.x).then(|| {
+        let (mid, half) = (line.baseline_y - STRIKE_CENTRE * size, STRIKE_HALF * size);
+        [line.x, mid - half, pen_x, mid + half]
+    });
+    Ok(LineLayout {
+        glyphs,
+        end_x: pen_x,
+        strike,
+    })
+}
+
+/// Draws `lines` (page units) in black through `ctm` (page units → the device): each glyph of its
+/// [`layout`] outlined at `size_px`, and its strike bar. A line that is not [`drawable`] is left
+/// out.
 pub(crate) fn draw_lines(
     dev: &Device,
     lines: &[TextLine],
@@ -119,29 +189,22 @@ pub(crate) fn draw_lines(
     let cp = ColorParams::default();
     let mut skipped = 0_u32;
     for line in lines {
-        let near = |v: f32| v.is_finite() && f64::from(v.abs()) <= COORD_LIMIT;
-        let size = line.size_px;
-        if !(near(line.x) && near(line.baseline_y) && size > 0.0 && size <= MAX_SIZE) {
+        if !drawable(line) {
             skipped += 1;
             continue;
         }
+        let size = line.size_px;
         let font = fonts.get(line.font)?;
-        let mut pen_x = line.x;
-        for c in line.text.chars() {
-            let gid = font.encode_character(c as i32)?;
-            let glyph = Matrix::new(size, 0.0, 0.0, -size, pen_x, line.baseline_y);
-            if let Some(path) = font.outline_glyph_with_ctm(gid, &glyph)? {
+        let laid = layout(font, line)?;
+        for g in &laid.glyphs {
+            let glyph = Matrix::new(size, 0.0, 0.0, -size, g.x, line.baseline_y);
+            if let Some(path) = font.outline_glyph_with_ctm(g.gid, &glyph)? {
                 dev.fill_path(&path, false, ctm, &rgb, &black, 1.0, cp)?;
             }
-            let advance = font.advance_glyph(gid)? * size;
-            if advance.is_finite() {
-                pen_x += advance;
-            }
         }
-        if line.strike && pen_x > line.x {
+        if let Some([x0, y0, x1, y1]) = laid.strike {
             let mut bar = Path::new()?;
-            let (mid, half) = (line.baseline_y - 0.3 * size, 0.025 * size);
-            bar.rect(line.x, mid - half, pen_x, mid + half)?;
+            bar.rect(x0, y0, x1, y1)?;
             dev.fill_path(&bar, false, ctm, &rgb, &black, 1.0, cp)?;
         }
     }
@@ -207,6 +270,56 @@ mod tests {
             .unwrap()
             .read_stream()
             .unwrap()
+    }
+
+    fn line(text: &str, size: f32, strike: bool) -> TextLine {
+        TextLine {
+            x: -100.0,
+            baseline_y: 500.0,
+            size_px: size,
+            font: FontFace::PlexRegular,
+            text: text.to_owned(),
+            strike,
+        }
+    }
+
+    #[test]
+    fn a_line_is_laid_out_glyph_by_glyph_with_its_strike_bar() {
+        let font = Font::new("Courier").unwrap();
+        let laid = layout(&font, &line("Abc", 50.0, true)).unwrap();
+        // Courier advances 0.6 em per glyph: 30 units at size 50.
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-2;
+        for (g, x) in laid.glyphs.iter().zip([-100.0, -70.0, -40.0]) {
+            assert!(near(g.x, x), "{g:?}");
+            assert!(near(g.advance.unwrap(), 0.6), "{g:?}");
+        }
+        assert_eq!(laid.glyphs.len(), 3);
+        assert_eq!(
+            laid.glyphs[0].gid,
+            font.encode_character('A' as i32).unwrap()
+        );
+        assert!(near(laid.end_x, -10.0));
+        // 0.05 × size thick, centred 0.3 × size above the baseline, as long as the line.
+        let bar = laid.strike.unwrap();
+        for (v, want) in bar.iter().zip([-100.0, 483.75, laid.end_x, 486.25]) {
+            assert!(near(*v, want), "{bar:?}");
+        }
+        assert_eq!(
+            layout(&font, &line("Abc", 50.0, false)).unwrap().strike,
+            None
+        );
+        assert_eq!(
+            layout(&font, &line("", 50.0, true)).unwrap().strike,
+            None,
+            "an empty line"
+        );
+        assert!(drawable(&line("x", 4096.0, false)));
+        for bad in [0.0, -1.0, 4096.5, f32::NAN] {
+            assert!(!drawable(&line("x", bad, false)), "size {bad}");
+        }
+        let mut far = line("x", 10.0, false);
+        far.x = 2.0e6;
+        assert!(!drawable(&far));
     }
 
     #[test]

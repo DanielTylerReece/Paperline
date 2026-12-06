@@ -92,6 +92,19 @@ pub(crate) fn grain(x: f32, y: f32, strength: f32) -> f32 {
     1.0 - s * noise(x / 2.0, y / 2.0)
 }
 
+/// Most pixels of one grain image (16 Mi, one byte each): a box whose area in page units is larger
+/// gets a coarser image (more than one unit per pixel), interpolated when drawn.
+pub(crate) const IMAGE_PX: f64 = 16_777_216.0;
+
+/// The grain image grid over a `w × h` box (page units), shared by every backend so the device
+/// path and the PDF writer sample [`mask_pixels`] at the same points: units per pixel (1, or the
+/// coarser step that keeps the box within [`IMAGE_PX`]), then columns and rows (each the box's
+/// extent in pixels rounded up, at least 1).
+pub(crate) fn grid(w: f64, h: f64) -> (f64, f64, f64) {
+    let upp = (w * h / IMAGE_PX).sqrt().max(1.0);
+    (upp, (w / upp).ceil().max(1.0), (h / upp).ceil().max(1.0))
+}
+
 /// A grey mask image of the grain over a box: `w × h` pixels, row-major, one byte per pixel
 /// (`round(grain × 255)`), pixel `(i, j)` sampled at its centre, `(x0 + (i + 0.5) ×
 /// units_per_px, y0 + (j + 0.5) × units_per_px)` in page units. The caller bounds `w × h`.
