@@ -45,10 +45,6 @@ use crate::vector::{
     run_ranges, stroke_bounds, union,
 };
 
-/// Most pixels of one grain image (16 Mi, one byte each): a page whose area in page units is
-/// larger gets a coarser image (`units_per_px` above 1), interpolated when drawn.
-pub(crate) const GRAIN_IMAGE_PX: f64 = 16_777_216.0;
-
 /// Most pixels an image asset may declare (64 Mi): MuPDF decodes a PNG whole whatever its drawn
 /// size, so a larger one is left out (debug log).
 pub(crate) const MAX_IMAGE_PX: u64 = 1 << 26;
@@ -472,12 +468,11 @@ impl Replay<'_> {
     }
 
     /// The grain of `strength` over the whole page: one pixel per page unit, or coarser for a
-    /// page larger than [`GRAIN_IMAGE_PX`] in units (interpolated when drawn).
+    /// page larger than `grain::IMAGE_PX` in units (interpolated when drawn): `grain::grid`.
     fn grain_image(&self, strength: f32) -> Result<(Image, f32), RenderError> {
         let p = &self.page_units;
         let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
-        let upp = (w * h / GRAIN_IMAGE_PX).sqrt().max(1.0);
-        let (pw, ph) = ((w / upp).ceil().max(1.0), (h / upp).ceil().max(1.0));
+        let (upp, pw, ph) = grain::grid(w, h);
         let (pw, ph) = (pw as u32, ph as u32);
         let grey = grain::mask_pixels(p.x0 as f32, p.y0 as f32, pw, ph, upp as f32, strength);
         let size = |v: u32| i32::try_from(v).map_err(|_| RenderError::MuPdf("grain".into()));
@@ -835,7 +830,7 @@ mod tests {
         );
         const {
             assert!(
-                GRAIN_IMAGE_PX >= 1404.0 * 1872.0,
+                grain::IMAGE_PX >= 1404.0 * 1872.0,
                 "a note page of grain at 1 px per unit"
             )
         };

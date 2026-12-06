@@ -130,12 +130,19 @@ impl Ops {
         self.out().extend_from_slice(s.as_bytes());
     }
 
-    /// `a b c d e f cm` with up to 6 decimals per coefficient (a page transform needs more than
-    /// the 3 of coordinates).
+    /// `a b c d e f cm`: each coefficient with at least six significant digits (6 decimals, more
+    /// below 1, up to 12: a page with a large `/UserUnit` has inverse coefficients of 1e-3 to
+    /// 1e-5), where coordinates get 3 decimals.
     pub(crate) fn concat(&mut self, m: [f32; 6]) {
         let out = self.out();
         for v in m {
-            number(out, f64::from(v), 6);
+            let v = f64::from(v);
+            let decimals = if v != 0.0 && v.abs() < 1.0 {
+                (5.0 - v.abs().log10().floor()).clamp(6.0, 12.0) as usize
+            } else {
+                6
+            };
+            number(out, v, decimals);
             out.push(b' ');
         }
         out.extend_from_slice(b"cm\n");
@@ -154,8 +161,7 @@ impl Ops {
     fn colour(&mut self, rgba: u32, operator: &str) {
         let out = self.out();
         for shift in [24, 16, 8] {
-            // Four decimals: every byte value reads back as itself.
-            number(out, f64::from((rgba >> shift) & 0xFF) / 255.0, 4);
+            number(out, byte_fraction(((rgba >> shift) & 0xFF) as u8), 6);
             out.push(b' ');
         }
         out.extend_from_slice(operator.as_bytes());
@@ -298,20 +304,32 @@ impl PathSink for Ops {
     }
 }
 
-/// Appends `v` with at most `decimals` (0..=6) decimals, no exponent, trailing zeros dropped;
+/// The colour or alpha component of straight byte `b` as a fraction in 0..=1, written so that a
+/// renderer converting it back by truncation (MuPDF's draw device: `colorfv × 255`, cast) or by
+/// rounding gets `b` exactly: `(b + 0.25) / 255`, at most 1. Plain `b / 255` at 4 decimals came
+/// back one level low (the template blue 0xC0 drew as 191).
+pub(crate) fn byte_fraction(b: u8) -> f64 {
+    ((f64::from(b) + 0.25) / 255.0).min(1.0)
+}
+
+/// Appends `v` with at most `decimals` (0..=12) decimals, no exponent, trailing zeros dropped;
 /// `-0` is `0` and a non-finite value is `0`. Integer arithmetic on `|v| × 10^decimals` rounded
 /// half away from zero: a page of ink writes hundreds of thousands of numbers, and the standard
 /// float formatting cost about 30 % of a dense page's export (callgrind). Values too large for
 /// that (beyond 9 × 10^15 after scaling; no coordinate Paperline writes comes near) fall back to
 /// the standard formatting.
 fn number(out: &mut Vec<u8>, v: f64, decimals: usize) {
-    const POW10: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
     let v = if v.is_finite() { v } else { 0.0 };
-    let decimals = decimals.min(6);
-    let pow = POW10.get(decimals).copied().unwrap_or(1);
+    let decimals = decimals.min(12);
+    let pow = 10_u64.pow(decimals as u32);
     let scaled = (v.abs() * pow as f64).round();
     if scaled >= 9.0e15 {
-        let s = format!("{v:.0}");
+        let s = format!("{v:.decimals$}");
+        let s = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            s.as_str()
+        };
         out.extend_from_slice(s.as_bytes());
         return;
     }
@@ -375,7 +393,7 @@ mod tests {
         ops.fill_rgb(0x1234_56FF);
         assert_eq!(
             text(ops),
-            "0.318584 0 0 -1 0 792 cm\n0.0706 0.2039 0.3373 rg\n"
+            "0.318584 0 0 -1 0 792 cm\n0.071569 0.204902 0.338235 rg\n"
         );
         // Every value reads back within half a unit of its last decimal, with no exponent, and
         // the integer formatter agrees with the standard one wherever the value is not a tie.
@@ -407,6 +425,33 @@ mod tests {
         let mut huge = Vec::new();
         number(&mut huge, 1.0e17, 3);
         assert_eq!(huge, b"100000000000000000");
+    }
+
+    #[test]
+    fn matrices_keep_six_significant_digits_and_colour_bytes_read_back_exactly() {
+        // The inverse transform of a page with /UserUnit 10,000.
+        let mut ops = Ops::new();
+        ops.concat([1.0e-4, 0.0, 0.0, -1.234_567e-4, 0.0, 0.079_2]);
+        assert_eq!(text(ops), "0.0001 0 0 -0.000123457 0 0.0792 cm\n");
+        for v in [3.141_592e-3_f32, 2.718_281e-5, -6.022_14e-2] {
+            let mut ops = Ops::new();
+            ops.concat([v, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            let s = text(ops);
+            let back: f64 = s.split(' ').next().unwrap().parse().unwrap();
+            assert!(
+                ((back - f64::from(v)) / f64::from(v)).abs() < 1e-5,
+                "{v}: {s}"
+            );
+        }
+        // Every byte comes back by truncation (MuPDF) and by rounding (other renderers), read as
+        // the f32 a renderer parses.
+        for b in 0..=255_u8 {
+            let mut out = Vec::new();
+            number(&mut out, byte_fraction(b), 6);
+            let v: f32 = String::from_utf8(out).unwrap().parse().unwrap();
+            assert_eq!((v * 255.0) as u8, b, "truncated");
+            assert_eq!((v * 255.0 + 0.5) as u8, b, "rounded");
+        }
     }
 
     #[test]

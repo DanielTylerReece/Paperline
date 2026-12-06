@@ -303,8 +303,9 @@ fn a_note_page_exports_vector_ink_that_rasterises_like_the_cpu_path() {
     let out = run(&dir, None, vec![p], None, false);
     let pix = raster(&out, 0, 468.0);
     let mean = mean_diff(&pix, &cpu);
+    // Measured 0.20 (fix round 1): a margin, not the brief's 2.0, so a missing pen shows.
     assert!(
-        mean < 2.0,
+        mean < 0.6,
         "PDF raster and CPU raster agree: mean |Δ| = {mean:.3}"
     );
 }
@@ -557,6 +558,225 @@ fn a_pdf_page_whose_document_background_is_hidden_is_blank_at_its_displayed_size
     );
 }
 
+/// A one-page 612 × 792 pt PDF whose page draws `content` (and gets `resources` when given).
+fn custom_pdf(content: &[u8], resources: Option<&str>, catalog: Option<&str>) -> Vec<u8> {
+    let mut doc = PdfDocument::new();
+    let mut page = doc.new_page((612.0, 792.0)).unwrap();
+    page.insert_contents(&mut doc, content, true).unwrap();
+    if let Some(r) = resources {
+        let r = doc.new_object_from_str(r).unwrap();
+        page.object().dict_put("Resources", r).unwrap();
+    }
+    if let Some(c) = catalog {
+        let (key, value) = c.split_once(' ').unwrap();
+        let value = doc.new_object_from_str(value).unwrap();
+        let value = doc.add_object(&value).unwrap();
+        doc.catalog().unwrap().dict_put(key, value).unwrap();
+    }
+    let mut out = Vec::new();
+    doc.write_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn unbalanced_original_content_leaves_the_overlay_and_the_original_as_drawn() {
+    // A fineliner across the middle (y = 1000 units, 318.6 pt from the top) and a typed line, over
+    // originals that leave two `q` open (a transform, then a tiny clip and a red fill) or pop two
+    // `q` too many before changing the transform and colour; strings, comments and inline image
+    // data holding `q`/`Q` must not count. `wrap_contents`' single `q … Q` isolates neither. The
+    // overlay must draw untransformed, unclipped and black, and the original as the CPU path draws
+    // the source (MuPDF keeps one saved level below a page's content, so the first extra `Q`
+    // restores the default state and the square after it is black there too).
+    let originals: [&[u8]; 2] = [
+        b"q 1 0 0 1 50 50 cm q 0 0 10 10 re W n 1 0 0 rg 0 0 10 10 re f\n",
+        b"0 0 1 rg Q Q 0 0 60 60 re f 1 0 0 1 40 40 cm 1 0 0 rg BT (Q q) Tj ET % q\n\
+          BI /W 1 /H 1 /CS /G /BPC 8 ID q EI\n",
+    ];
+    for (k, original) in originals.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pdf_page(0, 612.0, 792.0, 0);
+        p.rm_bytes = Some(Arc::from(synthetic_rm(
+            vec![line(17, 10.0, &[(-500.0, 1000.0), (500.0, 1000.0)])],
+            Vec::new(),
+            false,
+        )));
+        p.text = vec![TextLine {
+            x: -600.0,
+            baseline_y: 1500.0,
+            size_px: 64.0,
+            font: FontFace::PlexRegular,
+            text: "Overlay".to_owned(),
+            strike: false,
+        }];
+        let src = dir.path().join("src.pdf");
+        std::fs::write(&src, custom_pdf(original, None, None)).unwrap();
+        let cpu = render_page_cpu(
+            &p,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            Some(&src),
+            612,
+        )
+        .unwrap();
+        let out = run(
+            &dir,
+            Some(std::fs::read(&src).unwrap()),
+            vec![p],
+            None,
+            false,
+        );
+        let pix = raster(&out, 0, 612.0);
+        let (stride, n) = (pix.stride() as usize, usize::from(pix.n()));
+        let px = |x: usize, y: usize| {
+            let i = y * stride + x * n;
+            [pix.samples()[i], pix.samples()[i + 1], pix.samples()[i + 2]]
+        };
+        let ink = px(306, 319);
+        assert!(
+            ink.iter().all(|&v| v < 80),
+            "original {k}: overlay ink {ink:?}"
+        );
+        let mean = mean_diff(&pix, &cpu);
+        assert!(mean < 0.5, "original {k}: mean |Δ| = {mean:.3}");
+        let cpu_square = &cpu.data[(762 * 612 + 30) * 4..][..3];
+        assert_eq!(
+            px(30, 762),
+            cpu_square,
+            "original {k} drawn as on the CPU path"
+        );
+    }
+}
+
+#[test]
+fn hidden_optional_content_stays_hidden() {
+    // A blue square marked with an optional-content group that the document's default
+    // configuration turns off: hidden on the CPU path (MuPDF reads the source's /OCProperties),
+    // so hidden in the export too.
+    let ocg = "<< /Type /OCG /Name (Synthetic layer) >>";
+    let mut doc = PdfDocument::new();
+    let ocg = doc
+        .add_object(&doc.new_object_from_str(ocg).unwrap())
+        .unwrap();
+    let n = ocg.as_indirect().unwrap();
+    let bytes = {
+        let mut page = doc.new_page((612.0, 792.0)).unwrap();
+        page.insert_contents(
+            &mut doc,
+            b"/OC /oc1 BDC 0 0 1 rg 100 100 200 200 re f EMC 1 0 0 rg 400 600 50 50 re f\n",
+            true,
+        )
+        .unwrap();
+        let res = doc
+            .new_object_from_str(&format!("<< /Properties << /oc1 {n} 0 R >> >>"))
+            .unwrap();
+        page.object().dict_put("Resources", res).unwrap();
+        let props = doc
+            .new_object_from_str(&format!(
+                "<< /OCGs [{n} 0 R] /D << /OFF [{n} 0 R] /Order [{n} 0 R] >> >>"
+            ))
+            .unwrap();
+        doc.catalog()
+            .unwrap()
+            .dict_put("OCProperties", props)
+            .unwrap();
+        let mut out = Vec::new();
+        doc.write_to(&mut out).unwrap();
+        out
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.pdf");
+    std::fs::write(&src, &bytes).unwrap();
+    let p = pdf_page(0, 612.0, 792.0, 0);
+    let cpu = render_page_cpu(
+        &p,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        Some(&src),
+        612,
+    )
+    .unwrap();
+    let hidden = &cpu.data[((792 - 200) * 612 + 200) * 4..][..3];
+    assert_eq!(hidden, [255, 255, 255], "the CPU path hides it");
+    let out = run(&dir, Some(bytes), vec![p], None, false);
+    let pix = raster(&out, 0, 612.0);
+    let i = (792 - 200) * pix.stride() as usize + 200 * usize::from(pix.n());
+    assert_eq!(
+        &pix.samples()[i..i + 3],
+        [255, 255, 255],
+        "hidden in the export"
+    );
+    let shown = (792 - 625) * pix.stride() as usize + 425 * usize::from(pix.n());
+    assert_eq!(
+        &pix.samples()[shown..shown + 3],
+        [255, 0, 0],
+        "unmarked content drawn"
+    );
+}
+
+#[test]
+fn a_pdf_export_of_no_pages_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(&dir, None, Vec::new(), None, false);
+    let out = export(
+        &job,
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(out.is_empty(), "as PNG and SVG");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn typed_text_lands_in_page_units_on_every_rotation() {
+    // rotated_cropped_pdf: pages 0 to 3 turn 0, 90, 180 and 270 degrees.
+    let dir = tempfile::tempdir().unwrap();
+    let pages: Vec<ExportPage> = [0, 90, 180, 270]
+        .into_iter()
+        .enumerate()
+        .map(|(n, rotate)| {
+            let mut p = pdf_page(n as u32, 540.0, 696.0, rotate);
+            p.text = vec![TextLine {
+                x: -100.0,
+                baseline_y: 1000.0,
+                size_px: 64.0,
+                font: FontFace::PlexRegular,
+                text: "Turned".to_owned(),
+                strike: false,
+            }];
+            p
+        })
+        .collect();
+    let out = run(&dir, Some(pdf::rotated_cropped_pdf(1)), pages, None, false);
+    let doc = Document::open(out.to_str().unwrap()).unwrap();
+    for n in 0..4 {
+        let pg = doc.load_page(n).unwrap();
+        let b = pg.bounds().unwrap();
+        let (w, h) = if n % 2 == 0 {
+            (540.0, 696.0)
+        } else {
+            (696.0, 540.0)
+        };
+        assert!(((b.x1 - b.x0) - w).abs() < 0.01 && ((b.y1 - b.y0) - h).abs() < 0.01);
+        let tp = pg.to_text_page(TextPageFlags::empty()).unwrap();
+        let origin = tp
+            .blocks()
+            .flat_map(|bl| bl.lines())
+            .flat_map(|l| l.chars())
+            .find(|c| c.char() == Some('T'))
+            .unwrap()
+            .origin();
+        let x = (origin.x - b.x0) * UNITS_PER_PT - w * UNITS_PER_PT / 2.0;
+        let y = (origin.y - b.y0) * UNITS_PER_PT;
+        assert!(
+            (x + 100.0).abs() < 2.0 && (y - 1000.0).abs() < 2.0,
+            "page {n}: ({x}, {y})"
+        );
+        assert!(text(&doc, n).contains(&format!("{} {}", pdf::PLACEHOLDER, n + 1)));
+    }
+}
+
 #[test]
 fn a_rich_note_page_rasterises_like_the_cpu_path() {
     // A blue template, translucent and grained pens, an eraser across them, a glyph highlight,
@@ -626,8 +846,67 @@ fn a_rich_note_page_rasterises_like_the_cpu_path() {
     assert!(!cpu.approximated);
     let dir = tempfile::tempdir().unwrap();
     let out = run(&dir, None, vec![p], None, false);
-    let mean = mean_diff(&raster(&out, 0, 702.0), &cpu);
-    assert!(mean < 2.0, "mean |Δ| = {mean:.3}");
+    let pix = raster(&out, 0, 702.0);
+    let mean = mean_diff(&pix, &cpu);
+    // Measured 0.26 (fix round 1: 0.59 before exact colour bytes and padded group boxes); the
+    // whole-page mean alone would miss a dropped item.
+    assert!(mean < 0.6, "mean |Δ| = {mean:.3}");
+    // Each item in its own region (702 px: one pixel per two page units): the PDF matches the CPU
+    // raster there (at most `diff`), and the CPU raster really has the item there: it differs from
+    // the blue template under it by `contrast` (the erased gap shows the template: none).
+    // Measured diffs: 0, 0.86, 0, 0, 2.47, 0, 2.70 and 0.28 (text and grain edges anti-alias
+    // differently as text and as interpolated mask images).
+    let blue = [0xC0, 0xD8, 0xFF];
+    for (name, region, diff, contrast) in [
+        ("glyph highlight", [201, 851, 401, 869], 0.5, 30.0..255.0),
+        ("image", [203, 202, 499, 398], 1.5, 80.0..255.0),
+        ("template circle", [343, 882, 359, 898], 0.5, 80.0..255.0),
+        ("template line", [60, 69, 640, 71], 0.5, 50.0..255.0),
+        ("struck text", [51, 430, 190, 452], 4.0, 30.0..255.0),
+        ("eraser gap", [348, 140, 354, 160], 0.5, 0.0..5.0),
+        ("pencil", [60, 495, 340, 520], 4.0, 20.0..255.0),
+        (
+            "fineliner beside the gap",
+            [250, 147, 300, 153],
+            1.0,
+            50.0..255.0,
+        ),
+    ] {
+        let d = region_diff(&pix, &cpu, region);
+        let c = region_contrast(&cpu, region, blue);
+        assert!(d < diff, "{name}: PDF differs by {d:.3}");
+        assert!(contrast.contains(&c), "{name}: contrast {c:.3}");
+    }
+}
+
+/// The mean absolute difference per RGB channel inside `[x0, y0, x1, y1)` (pixels).
+fn region_diff(pix: &mupdf::Pixmap, cpu: &RgbaImage, r: [usize; 4]) -> f64 {
+    let (stride, n) = (pix.stride() as usize, usize::from(pix.n()));
+    let mut diff = 0_u64;
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            for c in 0..3 {
+                diff += u64::from(
+                    pix.samples()[y * stride + x * n + c]
+                        .abs_diff(cpu.data[(y * cpu.width as usize + x) * 4 + c]),
+                );
+            }
+        }
+    }
+    diff as f64 / ((r[2] - r[0]) * (r[3] - r[1]) * 3) as f64
+}
+
+/// How far the CPU raster is from `rgb` on average inside `[x0, y0, x1, y1)`.
+fn region_contrast(cpu: &RgbaImage, r: [usize; 4], rgb: [u8; 3]) -> f64 {
+    let mut diff = 0_u64;
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            for (c, v) in rgb.iter().enumerate() {
+                diff += u64::from(cpu.data[(y * cpu.width as usize + x) * 4 + c].abs_diff(*v));
+            }
+        }
+    }
+    diff as f64 / ((r[2] - r[0]) * (r[3] - r[1]) * 3) as f64
 }
 
 /// A note page of `pairs` (a short `tool` stroke, an eraser line across it) pairs, 100 to a row.

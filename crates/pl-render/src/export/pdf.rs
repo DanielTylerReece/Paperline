@@ -3,30 +3,25 @@
 //! pages as new pages, and on each page Paperline's overlay written as a content stream with real
 //! text, transparency groups and soft masks. Task C10b.
 //!
-//! - **Pages.** A page whose vector page draws its PDF page is grafted from the source
-//!   (`PdfDocument::insert_pdf`, one page per call in `job.pages` order), so its content, fonts and
-//!   resources stay vector and byte-faithful; its old content is wrapped in `q … Q`. Any other page
-//!   (a note page, or a PDF page whose scene hides the document background) is a new page of the
-//!   vector page's displayed size.
-//! - **Links and annotations.** MuPDF's graft copies only the page's content, resources and boxes
-//!   (`pdf_graft_mapped_page` has no `/Annots` in its copy list, whatever the mupdf-rs options
-//!   say), so they are carried over after all pages exist: links through mupdf-rs's link API, an
-//!   internal link pointing at the first output page grafted from its target (named destinations
-//!   resolved), dropped when its target is not exported (as are links whose action that API does
-//!   not read, such as JavaScript); every other annotation except popups is grafted without its
-//!   back-references (`/P`, `/Popup`, `/IRT`, `/Parent`: a form widget keeps its appearance, not
-//!   its field), and left out (debug log) when it still reaches a page object, which would drag
-//!   the source's page tree along.
+//! - **Pages.** A page whose vector page draws its PDF page is grafted from the source in
+//!   `job.pages` order through one graft map per export (`pdf_content::graft_page`), so its
+//!   content, fonts and resources stay vector and byte-faithful, and its original content is
+//!   padded so that it starts and ends at the page's default graphics state however unbalanced its
+//!   `q`/`Q` are (`pdf_content::isolate_original`). Any other page (a note page, or a PDF page
+//!   whose scene hides the document background) is a new page of the vector page's displayed
+//!   size.
+//! - **Links, annotations and optional content** are carried over after all pages exist
+//!   (`pdf_annots`).
 //! - **Overlay.** The page's vector page minus `Paper` and `PdfPage` (see [`Overlay`]), in page
 //!   units: `q <inverse page transform> cm <page units → points> cm … Q`, appended after the
-//!   (wrapped) original content. Resource names start with a prefix the page does not use yet
-//!   (`Pl` normally), and they are added to a copy of the page's resources, so a grafted page's
-//!   own resources are never changed in place.
-//! - **Saving.** Garbage collection level 3 (deduplicates what each graft copied), compressed
-//!   streams and fonts; with `keep_password` and a session password for an encrypted source,
-//!   AES-256 with the session password as user and owner password and the source's permissions.
-//!   Written to `<dest>.part`, renamed when complete; on any error or cancel the `.part` file is
-//!   removed and an earlier file at `dest` stays as it was.
+//!   original content. Resource names start with a prefix the page does not use yet (`Pl`
+//!   normally), and they are added to a copy of the page's resources, so a grafted page's own
+//!   resources are never changed in place.
+//! - **Saving.** Garbage collection level 3, compressed streams and fonts; with `keep_password`
+//!   and a session password for an encrypted source, AES-256 with the session password as user and
+//!   owner password and the source's permissions. Written to `<dest>.part`, renamed when complete;
+//!   on any error or cancel the `.part` file is removed and an earlier file at `dest` stays as it
+//!   was. An export of no pages writes nothing, as PNG and SVG.
 //!
 //! Everything here runs on the caller's thread with MuPDF's shared context: never on the GUI
 //! thread.
@@ -52,21 +47,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mupdf::pdf::{
-    Encryption, InsertPdfOptions, InsertPosition, LinkAction, PageSelection, PdfAction,
-    PdfDestination, PdfDocument, PdfGraftMap, PdfLink, PdfObject, PdfPage, PdfWriteOptions,
-    Permission,
+    Encryption, PdfDocument, PdfGraftMap, PdfObject, PdfPage, PdfWriteOptions, Permission,
 };
 use mupdf::{Buffer, Image, Matrix};
 
 use crate::error::RenderError;
-use crate::export::pdf_ops::{Group, Gs, Ops};
+use crate::export::pdf_annots::{self, REACH_BUDGET, Reach};
+use crate::export::pdf_content;
+use crate::export::pdf_ops::{Group, Gs, Ops, byte_fraction};
 use crate::export::{ExportJob, ExportedFile};
 use crate::ink::{Blend, HighlightRect};
 use crate::pens::PenRegistry;
 use crate::pens::models::StrokeGeom;
-use crate::vector::device::{GRAIN_IMAGE_PX, MASK_WORK_BUDGET, MAX_IMAGE_PX, mask_areas};
+use crate::vector::device::{MASK_WORK_BUDGET, MAX_IMAGE_PX, ReplayStats, mask_areas};
 use crate::vector::layers::{MAX_MASKS, Op};
-use crate::vector::text::{Fonts, MAX_SIZE};
+use crate::vector::text::{self, Fonts};
 use crate::vector::{
     CLIP_MARGIN, COORD_LIMIT, ClipBox, FontFace, LayerItem, LayerItems, PathSink, TextLine, VItem,
     VectorPage, build, docs, emit_eraser, emit_run, grain, highlight_outline, prim_shape,
@@ -77,6 +72,10 @@ use crate::vector::{
 /// NUL-terminated buffers.
 const MAX_PASSWORD_BYTES: usize = 127;
 
+/// The start of the error message for a session password that cannot be kept (the UI tells it
+/// from other `RenderError::MuPdf` errors by this text).
+const UNKEEPABLE_PASSWORD: &str = "this password cannot be kept on export";
+
 /// How deep eraser masks nest in a PDF: half of [`MAX_MASKS`], the depth SVG uses. Each level is a
 /// soft-masked transparency group, and MuPDF's PDF interpreter runs out of its 256-entry exception
 /// stack near 64 of them: measured on a 1,000-run layer, 60 levels render with plain fineliner
@@ -85,35 +84,40 @@ const MAX_PASSWORD_BYTES: usize = 127;
 /// own nesting too; deeper layers are planned in chunks, still exactly, up to the work budget.
 const PDF_MASK_DEPTH: usize = MAX_MASKS / 2;
 
-/// Objects visited, at most, when checking whether an annotation reaches a page object; one that
-/// needs more is treated as reaching one (left out).
-const REACH_BUDGET: u32 = 20_000;
+/// Page units added around a group's or soft mask's `/BBox`. A form's bounding box clips, with
+/// anti-aliasing, so a box touching what it holds (a stroke's bounds touch the stroke) thinned
+/// that edge by a fraction of a pixel; this keeps the clip a pixel or more away at 57 dpi and up.
+const BBOX_PAD: f64 = 4.0;
 
-/// Writes `job` as one PDF at `job.dest` (see the module documentation). `progress(done, total)`
-/// follows each page; `cancel` is checked before each page and once more before saving.
+/// Writes `job` as one PDF at `job.dest` (see the module documentation) and returns it; `None`,
+/// writing nothing, for a job with no pages. `progress(done, total)` follows each page; `cancel`
+/// is checked before each page, through the annotation phase and once more before saving.
 ///
 /// # Errors
 ///
 /// [`RenderError::Cancelled`] when cancelled; `Password` for an encrypted source without its
 /// password (also when only note pages are exported but `keep_password` asks to keep its
 /// protection); `MuPdf` for a destination without a file name, a password MuPDF cannot store
-/// (over 127 bytes), a source page that does not exist or is not a PDF page, a missing source,
-/// or a MuPDF failure (whose text may contain the source's path: log errors by kind only); `Io`
-/// and `Format` as `build`.
+/// (over 127 bytes: the message starts with [`UNKEEPABLE_PASSWORD`]), a source page that does not
+/// exist or is not a PDF page, a missing source, or a MuPDF failure (whose text may contain the
+/// source's path: log errors by kind only); `Io` and `Format` as `build`.
 pub(crate) fn write(
     job: &ExportJob,
     pens: &PenRegistry,
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
-) -> Result<ExportedFile, RenderError> {
+) -> Result<Option<ExportedFile>, RenderError> {
+    if job.pages.is_empty() {
+        return Ok(None);
+    }
     let part = part_path(&job.dest)?;
     let written = write_part(job, pens, progress, cancel, &part)
         .and_then(|approximated| Ok((std::fs::rename(&part, &job.dest)?, approximated)));
     match written {
-        Ok(((), approximated)) => Ok(ExportedFile {
+        Ok(((), approximated)) => Ok(Some(ExportedFile {
             path: job.dest.clone(),
             approximated,
-        }),
+        })),
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             Err(e)
@@ -141,7 +145,7 @@ fn kept_password(job: &ExportJob) -> Result<Option<&str>, RenderError> {
     };
     if password.len() > MAX_PASSWORD_BYTES || password.contains('\0') {
         return Err(RenderError::MuPdf(format!(
-            "this password cannot be kept on export: MuPDF stores at most {MAX_PASSWORD_BYTES} bytes"
+            "{UNKEEPABLE_PASSWORD}: MuPDF stores at most {MAX_PASSWORD_BYTES} bytes"
         )));
     }
     Ok(Some(password.as_str()))
@@ -188,6 +192,8 @@ fn write_part(
         source = Some(Source::open(job)?);
     }
     let mut out = PdfDocument::new();
+    // One graft map for the whole export (declared after `out`, so dropped before it).
+    let mut map: Option<PdfGraftMap> = None;
     let mut fonts = Fonts::new(&job.fonts);
     let mut font_objs: HashMap<FontFace, PdfObject> = HashMap::new();
     let mut approximated = false;
@@ -210,12 +216,15 @@ fn write_part(
                 if source.is_none() {
                     source = Some(Source::open(job)?);
                 }
-                let src = source
-                    .as_ref()
-                    .ok_or_else(|| RenderError::MuPdf("source PDF missing".into()))?;
-                graft(&mut out, &src.doc, n)?;
+                if map.is_none() {
+                    map = Some(out.new_graft_map()?);
+                }
+                let (Some(src), Some(map)) = (source.as_ref(), map.as_mut()) else {
+                    return Err(RenderError::MuPdf("source PDF missing".into()));
+                };
+                pdf_content::graft_page(&mut out, map, &src.doc, n)?;
                 let mut pg = out.load_pdf_page(at)?;
-                pg.wrap_contents(&mut out)?;
+                pdf_content::isolate_original(&mut out, &mut pg)?;
                 grafted.push((index, n));
                 pg
             }
@@ -223,14 +232,14 @@ fn write_part(
         };
         let mut overlay = Overlay::new(&vp, &pg)?;
         overlay.draw(&mut out, &mut fonts, &vp)?;
-        approximated |= vp.truncated || overlay.approximated();
+        approximated |= vp.truncated || overlay.stats.approximated();
         overlay.attach(&mut out, &mut pg, &mut fonts, &mut font_objs)?;
         progress(index + 1, total);
     }
-    if let Some(src) = &source
-        && !grafted.is_empty()
-    {
-        carry_annotations(&mut out, &src.doc, &grafted)?;
+    if let (Some(src), Some(map)) = (source.as_ref(), map.as_mut()) {
+        let mut reach = Reach::new(REACH_BUDGET);
+        pdf_annots::carry(&mut out, map, &src.doc, &grafted, &mut reach, cancel)?;
+        pdf_annots::copy_optional_content(&mut out, map, &src.doc, &mut reach)?;
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(RenderError::Cancelled);
@@ -240,22 +249,16 @@ fn write_part(
         .set_garbage_level(3)
         .set_compress(true)
         .set_compress_fonts(true);
-    let encrypt = match (&source, kept) {
-        (Some(src), Some(password)) if src.encrypted()? => Some((password, src.doc.permissions())),
-        _ => None,
-    };
-    if let Some((password, permissions)) = &encrypt {
-        encrypt_with(&mut options, password, permissions);
+    // The options keep a copy of the password (and MuPDF more while writing), freed but not
+    // cleared: a documented residual. `PdfWriteOptions` is `Copy`, so blanking it afterwards
+    // would reach none of the copies.
+    if let (Some(src), Some(password)) = (&source, kept)
+        && src.encrypted()?
+    {
+        encrypt_with(&mut options, password, &src.doc.permissions());
     }
     let mut file = std::fs::File::create(part)?;
-    let result = out.write_to_with_options(&mut file, options);
-    if let Some((password, _)) = &encrypt {
-        // Best effort: overwrite this copy of the password (MuPDF's own copies are freed, not
-        // cleared; a documented residual).
-        let blank = " ".repeat(password.len());
-        options.set_user_password(&blank).set_owner_password(&blank);
-    }
-    result?;
+    out.write_to_with_options(&mut file, options)?;
     file.flush()?;
     file.sync_all()?;
     Ok(approximated)
@@ -269,23 +272,6 @@ fn encrypt_with(options: &mut PdfWriteOptions, password: &str, permissions: &Per
         .set_user_password(password)
         .set_owner_password(password)
         .set_permissions(Permission::from_bits_truncate(permissions.bits()));
-}
-
-/// Appends source page `n` to `out` as vector (`insert_pdf`).
-fn graft(out: &mut PdfDocument, src: &PdfDocument, n: u32) -> Result<(), RenderError> {
-    let page = usize::try_from(n).map_err(|_| RenderError::MuPdf("page index".into()))?;
-    out.insert_pdf(
-        src,
-        InsertPdfOptions {
-            source_pages: PageSelection::Pages(vec![page]),
-            target: InsertPosition::Append,
-            rotate: None,
-            copy_links: true,
-            copy_annotations: true,
-            copy_widgets: true,
-        },
-    )?;
-    Ok(())
 }
 
 /// One page's overlay: its operators and resources, written in page units.
@@ -308,8 +294,8 @@ struct Overlay {
     /// For each grain strength drawn, the union of its strokes' areas on the page.
     grain_areas: HashMap<u32, [f64; 4]>,
     mask_work_left: u64,
-    merged_layers: usize,
-    oversized_images: usize,
+    /// What was merged or left out to stay within a budget, kept as the device path keeps it.
+    stats: ReplayStats,
 }
 
 impl Overlay {
@@ -354,13 +340,18 @@ impl Overlay {
             grain: HashMap::new(),
             grain_areas,
             mask_work_left: MASK_WORK_BUDGET,
-            merged_layers: 0,
-            oversized_images: 0,
+            stats: ReplayStats::default(),
         })
     }
 
-    fn approximated(&self) -> bool {
-        self.merged_layers > 0 || self.oversized_images > 0
+    /// The `/BBox` of a group or soft mask holding what lies in `area` (page units, on the page):
+    /// `area` grown by [`BBOX_PAD`], within the page grown by as much.
+    fn group_box(&self, area: [f64; 4]) -> [f32; 4] {
+        let padded = ClipBox::around(area[0], area[1], area[2], area[3], BBOX_PAD);
+        self.page_units
+            .grown(BBOX_PAD)
+            .intersect([padded.x0, padded.y0, padded.x1, padded.y1])
+            .map_or([0.0; 4], bbox)
     }
 
     /// Writes every item of `vp` but `Paper` and `PdfPage`, in composition order, inside
@@ -470,7 +461,7 @@ impl Overlay {
             self.ops.fill();
         }
         let form = self.ops.end_form(
-            bbox(area),
+            self.group_box(area),
             Group {
                 isolated: false,
                 knockout: false,
@@ -494,39 +485,33 @@ impl Overlay {
         self.ops.raw("Q\n");
     }
 
-    /// Typed text as real text: each line one `TJ` in its face (embedded when attached), every
-    /// glyph advancing by the font's own advance × size exactly as the device path lays it out
-    /// (a `TJ` adjustment makes up the difference to the PDF's widths, which MuPDF truncates to
-    /// thousandths of an em); a struck line gets the device path's bar. Lines whose start,
-    /// baseline or size is out of range are left out, as there.
+    /// Typed text as real text: each line laid out by `text::layout` (the device path's own
+    /// layout) and written as one `TJ` in its face (embedded when attached), every glyph
+    /// advancing by the font's own advance × size: a `TJ` adjustment gives back what the PDF's
+    /// widths drop (MuPDF writes `/W` as `(int)(advance × 1000)`, truncated, in
+    /// `pdf_add_cid_font_widths`); a glyph whose advance is not finite gets none (the pen does
+    /// not move on). The strike bar is the layout's. Lines that are not `text::drawable` are left
+    /// out, as there.
     fn text(&mut self, lines: &[TextLine], fonts: &mut Fonts<'_>) -> Result<(), RenderError> {
         self.ops.raw("q\n");
         self.ops.fill_rgb(0x0000_00FF);
         let mut skipped = 0_u32;
         for line in lines {
-            let near = |v: f32| v.is_finite() && f64::from(v.abs()) <= COORD_LIMIT;
-            let size = line.size_px;
-            if !(near(line.x) && near(line.baseline_y) && size > 0.0 && size <= MAX_SIZE) {
+            if !text::drawable(line) {
                 skipped += 1;
                 continue;
             }
-            let font = fonts.get(line.font)?;
-            let mut run: Vec<(u16, f32)> = Vec::with_capacity(line.text.len());
-            let mut pen_x = line.x;
-            for c in line.text.chars() {
-                let gid = font.encode_character(c as i32)?;
-                let advance = font.advance_glyph(gid)?;
-                // MuPDF writes the glyph's `/W` as `(int)(advance × 1000)` (truncated, in
-                // pdf_add_cid_font_widths); the adjustment gives back what that dropped. A font
-                // reporting a non-finite advance gets none (the device path does not move on).
-                let adjust = if advance.is_finite() {
-                    pen_x += advance * size;
-                    (advance * 1000.0) as i32 as f32 - advance * 1000.0
-                } else {
-                    0.0
-                };
-                run.push((u16::try_from(gid).unwrap_or(0), adjust));
-            }
+            let laid = text::layout(fonts.get(line.font)?, line)?;
+            let run: Vec<(u16, f32)> = laid
+                .glyphs
+                .iter()
+                .map(|g| {
+                    let adjust = g
+                        .advance
+                        .map_or(0.0, |em| (em * 1000.0) as i32 as f32 - em * 1000.0);
+                    (u16::try_from(g.gid).unwrap_or(0), adjust)
+                })
+                .collect();
             if !run.is_empty() {
                 let n = match self.faces.iter().position(|f| *f == line.font) {
                     Some(n) => n,
@@ -536,16 +521,11 @@ impl Overlay {
                     }
                 };
                 let n = u32::try_from(n).unwrap_or(u32::MAX);
-                self.ops.glyphs(n, size, line.x, line.baseline_y, &run);
+                self.ops
+                    .glyphs(n, line.size_px, line.x, line.baseline_y, &run);
             }
-            if line.strike && pen_x > line.x {
-                let (mid, half) = (line.baseline_y - 0.3 * size, 0.025 * size);
-                self.ops.rect([
-                    f64::from(line.x),
-                    f64::from(mid - half),
-                    f64::from(pen_x),
-                    f64::from(mid + half),
-                ]);
+            if let Some(bar) = laid.strike {
+                self.ops.rect(bar.map(f64::from));
                 self.ops.fill();
             }
         }
@@ -569,7 +549,7 @@ impl Overlay {
     fn layer(&mut self, out: &mut PdfDocument, layer: &LayerItems) -> Result<(), RenderError> {
         let plan = layer.plan(PDF_MASK_DEPTH, self.mask_work_left);
         if !plan.exact {
-            self.merged_layers += 1;
+            self.stats.merged_layers += 1;
             tracing::warn!(
                 layer = layer.index,
                 blocks = plan.blocks,
@@ -587,7 +567,7 @@ impl Overlay {
                 Op::BeginMask(ids) => {
                     let area = area
                         .and_then(|b| self.page_units.intersect(b))
-                        .map_or([0.0; 4], bbox);
+                        .map_or([0.0; 4], |b| self.group_box(b));
                     self.ops.begin_form();
                     self.ops.fill_rgb(0xFFFF_FFFF);
                     self.ops.rect(area.map(f64::from));
@@ -711,7 +691,7 @@ impl Overlay {
             return Ok(());
         }
         let form = self.ops.end_form(
-            bbox(area),
+            self.group_box(area),
             Group {
                 isolated: true,
                 knockout: true,
@@ -742,7 +722,7 @@ impl Overlay {
         area: [f64; 4],
     ) -> Result<u32, RenderError> {
         let (image, placed) = self.grain_image(out, strength, area)?;
-        let area = bbox(area);
+        let area = self.group_box(area);
         self.ops.begin_form();
         self.ops.fill_rgb(0xFFFF_FFFF);
         self.ops.rect(area.map(f64::from));
@@ -763,10 +743,10 @@ impl Overlay {
     }
 
     /// The page's grain image for `strength` (made on first use) and its box in page units: the
-    /// pixels of the device path's whole-page grain image (one pixel per page unit, coarser past
-    /// [`GRAIN_IMAGE_PX`]) that cover every stroke of that strength on the page, plus one pixel
-    /// all round so interpolation inside the strokes sees the same neighbours. A DeviceGray
-    /// image XObject with `/Interpolate true`, as the device path draws it.
+    /// pixels of the device path's whole-page grain image (`grain::grid`: one pixel per page unit,
+    /// coarser past `grain::IMAGE_PX`) that cover every stroke of that strength on the page, plus
+    /// one pixel all round so interpolation inside the strokes sees the same neighbours. A
+    /// DeviceGray image XObject with `/Interpolate true`, as the device path draws it.
     fn grain_image(
         &mut self,
         out: &mut PdfDocument,
@@ -779,8 +759,7 @@ impl Overlay {
         }
         let p = &self.page_units;
         let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
-        let upp = (w * h / GRAIN_IMAGE_PX).sqrt().max(1.0);
-        let (pw, ph) = ((w / upp).ceil().max(1.0), (h / upp).ceil().max(1.0));
+        let (upp, pw, ph) = grain::grid(w, h);
         let cover = self.grain_areas.get(&key).copied().unwrap_or(area);
         let cell = |v: f64, origin: f64, max: f64, down: bool| {
             let c = (v - origin) / upp;
@@ -837,7 +816,7 @@ impl Overlay {
             return Ok(());
         };
         if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PX {
-            self.oversized_images += 1;
+            self.stats.oversized_images += 1;
             tracing::warn!(
                 width = image.width(),
                 height = image.height(),
@@ -913,7 +892,7 @@ impl Overlay {
         }
         let mut entries: Vec<(&str, String, PdfObject)> = Vec::new();
         for (n, gs) in gss.iter().enumerate() {
-            let a = f64::from(gs.alpha) / 255.0;
+            let a = byte_fraction(gs.alpha);
             let mut dict = out.new_object_from_str(&format!(
                 "<< /Type /ExtGState /ca {a:.6} /CA {a:.6} /BM /{} >>",
                 if gs.multiply { "Multiply" } else { "Normal" }
@@ -966,7 +945,7 @@ impl Overlay {
     }
 }
 
-/// The first of `Pl`, `Pl1`, `Pl2`, … that no name in the page's `/ExtGState`, `/XObject` or
+/// The first of `Pl`, `Pl1x`, `Pl2x`, … that no name in the page's `/ExtGState`, `/XObject` or
 /// `/Font` resources starts with, so no name Paperline adds can replace one of the page's own.
 fn free_prefix(resources: Option<&PdfObject>) -> Result<String, RenderError> {
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -991,17 +970,35 @@ fn free_prefix(resources: Option<&PdfObject>) -> Result<String, RenderError> {
     Ok(prefix_avoiding(&names))
 }
 
-/// The first of `Pl`, `Pl1`, `Pl2`, … that none of `names` starts with.
+/// The first of `Pl`, `Pl1x`, `Pl2x`, … that none of `names` starts with, in one pass: `Pl` when
+/// no name starts with it, else the smallest `k` no name starts `Pl<k>x` with. Each candidate is a
+/// prefix of a name only when that name spells it exactly (candidates end in `x`), so parsing
+/// each name's digits finds every taken `k` (a hostile `Pl`, `Pl1x` … `PlNx` costs N, not N²).
 fn prefix_avoiding(names: &[Vec<u8>]) -> String {
-    let free = |p: &str| !names.iter().any(|n| n.starts_with(p.as_bytes()));
-    if free("Pl") {
+    let mut taken: HashSet<u64> = HashSet::new();
+    let mut any = false;
+    for name in names {
+        let Some(rest) = name.strip_prefix(b"Pl") else {
+            continue;
+        };
+        any = true;
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || rest.first() == Some(&b'0') || rest.get(digits) != Some(&b'x') {
+            continue;
+        }
+        if let Some(k) = rest
+            .get(..digits)
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| d.parse::<u64>().ok())
+        {
+            taken.insert(k);
+        }
+    }
+    if !any {
         return "Pl".to_owned();
     }
-    // Each name rules out at most one candidate, so one of the first `names.len() + 1` is free.
-    (1..=names.len() + 1)
-        .map(|k| format!("Pl{k}x"))
-        .find(|p| free(p))
-        .unwrap_or_else(|| "Plx".to_owned())
+    let k = (1_u64..).find(|k| !taken.contains(k)).unwrap_or(1);
+    format!("Pl{k}x")
 }
 
 /// Space-separated numbers (3 decimals) for a PDF array.
@@ -1022,207 +1019,6 @@ fn alpha(rgba: u32) -> u8 {
     (rgba & 0xFF) as u8
 }
 
-/// Carries the links and other annotations of each grafted source page to its output page
-/// (module documentation).
-fn carry_annotations(
-    out: &mut PdfDocument,
-    src: &PdfDocument,
-    grafted: &[(u32, u32)],
-) -> Result<(), RenderError> {
-    let mut first: HashMap<u32, u32> = HashMap::new();
-    for &(o, s) in grafted {
-        first.entry(s).or_insert(o);
-    }
-    let mut map = out.new_graft_map()?;
-    let (mut dropped_links, mut skipped) = (0_u32, 0_u32);
-    for &(o, s) in grafted {
-        let (o, s) = (
-            i32::try_from(o).map_err(|_| RenderError::MuPdf("page index".into()))?,
-            i32::try_from(s).map_err(|_| RenderError::MuPdf("page index".into()))?,
-        );
-        let spage = src.load_pdf_page(s)?;
-        let mut dpage = out.load_pdf_page(o)?;
-        let mut links = Vec::new();
-        for link in spage.links_from_annotations_lossy()? {
-            match remap(link, src, &first) {
-                Some(link) => links.push(link),
-                None => dropped_links += 1,
-            }
-        }
-        if !links.is_empty() {
-            dpage.add_links(out, &links)?;
-        }
-        skipped += copy_annotations(out, &mut map, &spage, &dpage)?;
-    }
-    if dropped_links + skipped > 0 {
-        tracing::debug!(
-            dropped_links,
-            skipped,
-            "links to pages not exported and annotations reaching other pages left out"
-        );
-    }
-    Ok(())
-}
-
-/// `link` with an internal destination moved to the output page grafted first from its target;
-/// `None` when that page is not exported (or a named destination does not resolve).
-fn remap(link: PdfLink, src: &PdfDocument, first: &HashMap<u32, u32>) -> Option<PdfLink> {
-    let action = match link.action {
-        LinkAction::Dest(d) => LinkAction::Dest(remap_dest(d, src, first)?),
-        LinkAction::Action(PdfAction::GoTo(d)) => {
-            LinkAction::Action(PdfAction::GoTo(remap_dest(d, src, first)?))
-        }
-        other => other,
-    };
-    Some(PdfLink {
-        bounds: link.bounds,
-        action,
-    })
-}
-
-fn remap_dest(
-    d: PdfDestination,
-    src: &PdfDocument,
-    first: &HashMap<u32, u32>,
-) -> Option<PdfDestination> {
-    match d {
-        PdfDestination::Page { page, kind } => Some(PdfDestination::Page {
-            page: *first.get(&page)?,
-            kind,
-        }),
-        named @ PdfDestination::Named(_) => {
-            let dest = src.resolve_link(&LinkAction::Dest(named).to_uri()).ok()??;
-            Some(PdfDestination::Page {
-                page: *first.get(&dest.loc.page_number)?,
-                kind: dest.kind,
-            })
-        }
-    }
-}
-
-/// Grafts the annotations of `spage` other than links and popups onto `dpage`, each without its
-/// back-references; returns how many were left out because they still reach a page object.
-fn copy_annotations(
-    out: &mut PdfDocument,
-    map: &mut PdfGraftMap,
-    spage: &PdfPage,
-    dpage: &PdfPage,
-) -> Result<u32, RenderError> {
-    let Some(annots) = spage.object().get_dict("Annots")? else {
-        return Ok(0);
-    };
-    if !annots.is_array()? {
-        return Ok(0);
-    }
-    let mut dpage_obj = dpage.object();
-    let mut copies: Vec<PdfObject> = Vec::new();
-    let mut skipped = 0_u32;
-    for i in 0..annots.len()? {
-        let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("annotations".into()))?;
-        let Some(annot) = annots
-            .get_array(i)?
-            .map(|a| a.resolve())
-            .transpose()?
-            .flatten()
-        else {
-            continue;
-        };
-        if !annot.is_dict()? {
-            continue;
-        }
-        let subtype = match annot.get_dict("Subtype")? {
-            Some(s) if s.is_name()? => s.as_name()?,
-            _ => Vec::new(),
-        };
-        if matches!(subtype.as_slice(), b"Link" | b"Popup") {
-            continue;
-        }
-        let mut copy = annot.copy_dict()?;
-        for key in ["P", "Popup", "IRT", "Parent"] {
-            copy.dict_delete(key)?;
-        }
-        if reaches_page(&copy)? {
-            skipped += 1;
-            continue;
-        }
-        let mut grafted = map.graft_object(&copy)?;
-        grafted.dict_put("P", dpage_obj.clone())?;
-        copies.push(out.add_object(&grafted)?);
-    }
-    if copies.is_empty() {
-        return Ok(skipped);
-    }
-    let mut list = match dpage_obj.get_dict("Annots")? {
-        Some(a) if a.is_array()? => {
-            if a.is_indirect()? {
-                a.copy_array()?
-            } else {
-                a
-            }
-        }
-        _ => out.new_array()?,
-    };
-    for c in copies {
-        list.array_push(c)?;
-    }
-    dpage_obj.dict_put("Annots", list)?;
-    Ok(skipped)
-}
-
-/// True when `root` reaches a page or page-tree object (`/Type /Page` or `/Pages`, or a `/Kids`
-/// array) through its values, or when that cannot be ruled out within [`REACH_BUDGET`] objects.
-fn reaches_page(root: &PdfObject) -> Result<bool, RenderError> {
-    let mut stack = vec![root.clone()];
-    let mut seen: HashSet<i32> = HashSet::new();
-    let mut budget = REACH_BUDGET;
-    while let Some(obj) = stack.pop() {
-        if budget == 0 {
-            return Ok(true);
-        }
-        budget -= 1;
-        let obj = if obj.is_indirect()? {
-            if !seen.insert(obj.as_indirect()?) {
-                continue;
-            }
-            match obj.resolve()? {
-                Some(r) => r,
-                None => continue,
-            }
-        } else {
-            obj
-        };
-        if obj.is_dict()? {
-            if obj.get_dict("Kids")?.is_some() {
-                return Ok(true);
-            }
-            if let Some(t) = obj.get_dict("Type")?
-                && t.is_name()?
-                && matches!(t.as_name()?.as_slice(), b"Page" | b"Pages")
-            {
-                return Ok(true);
-            }
-            for i in 0..obj.dict_len()? {
-                let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("object".into()))?;
-                if let Some(v) = obj.get_dict_val(i)?
-                    && (v.is_indirect()? || v.is_dict()? || v.is_array()?)
-                {
-                    stack.push(v);
-                }
-            }
-        } else if obj.is_array()? {
-            for i in 0..obj.len()? {
-                let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("object".into()))?;
-                if let Some(v) = obj.get_array(i)?
-                    && (v.is_indirect()? || v.is_dict()? || v.is_array()?)
-                {
-                    stack.push(v);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1031,47 @@ mod tests {
         assert_eq!(
             prefix_avoiding(&[b"Plum".to_vec(), b"Pl1xGS0".to_vec()]),
             "Pl2x"
+        );
+        assert_eq!(
+            prefix_avoiding(&[b"Pl".to_vec(), b"Pl01xA".to_vec(), b"Pl2x".to_vec()]),
+            "Pl1x",
+            "Pl01x does not take Pl1x"
+        );
+        // A hostile page naming every candidate up to 20,000: still one pass.
+        let mut many: Vec<Vec<u8>> = (1..=20_000)
+            .map(|k| format!("Pl{k}xF").into_bytes())
+            .collect();
+        many.push(b"Pl".to_vec());
+        let start = std::time::Instant::now();
+        assert_eq!(prefix_avoiding(&many), "Pl20001x");
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        // Whatever it returns, no name starts with it.
+        for names in [vec![b"Pl3x".to_vec(), b"Pl".to_vec()], many] {
+            let p = prefix_avoiding(&names);
+            assert!(names.iter().all(|n| !n.starts_with(p.as_bytes())), "{p}");
+        }
+    }
+
+    #[test]
+    fn group_boxes_keep_a_margin_around_what_they_hold_within_the_page() {
+        let vp = VectorPage {
+            size_pt: (200.0, 200.0),
+            size_units: (200.0, 200.0),
+            to_pt: [1.0, 0.0, 0.0, 1.0, 100.0, 0.0],
+            items: Vec::new(),
+            truncated: false,
+        };
+        let mut out = PdfDocument::new();
+        let pg = out.new_page((200.0, 200.0)).unwrap();
+        let overlay = Overlay::new(&vp, &pg).unwrap();
+        assert_eq!(
+            overlay.group_box([-10.0, 20.0, 10.0, 30.0]),
+            [-14.0, 16.0, 14.0, 34.0]
+        );
+        assert_eq!(
+            overlay.group_box([-100.0, 0.0, 100.0, 200.0]),
+            [-104.0, -4.0, 104.0, 204.0],
+            "at most the page grown by the margin"
         );
     }
 
@@ -1322,32 +1159,6 @@ mod tests {
         let err = kept_password(&job(&longer, true)).unwrap_err();
         assert!(!err.to_string().contains(&longer), "never in the message");
         assert!(kept_password(&job("bad\0pass", true)).is_err());
-    }
-
-    #[test]
-    fn a_dict_reaching_a_page_is_detected_and_a_self_contained_one_is_not() {
-        let mut doc = PdfDocument::new();
-        let page = doc.new_page((100.0, 100.0)).unwrap();
-        let mut annot = doc
-            .new_object_from_str("<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] >>")
-            .unwrap();
-        let ap = doc
-            .new_object_from_str("<< /N << /Type /XObject /Subtype /Form /BBox [0 0 10 10] >> >>")
-            .unwrap();
-        annot.dict_put("AP", ap).unwrap();
-        assert!(!reaches_page(&annot).unwrap());
-        let mut action = doc.new_object_from_str("<< /S /GoTo >>").unwrap();
-        let mut dest = doc.new_array().unwrap();
-        dest.array_push(page.object()).unwrap();
-        action.dict_put("D", dest).unwrap();
-        annot.dict_put("A", action).unwrap();
-        assert!(reaches_page(&annot).unwrap(), "through /A /D [page …]");
-        // A cycle that never reaches a page terminates.
-        let mut a = doc.add_object(&doc.new_dict().unwrap()).unwrap();
-        let b = doc.add_object(&doc.new_dict().unwrap()).unwrap();
-        a.dict_put("Next", b.clone()).unwrap();
-        b.clone().dict_put("Next", a.clone()).unwrap();
-        assert!(!reaches_page(&a).unwrap());
     }
 
     #[test]

@@ -19,6 +19,8 @@
 )]
 
 mod pdf;
+mod pdf_annots;
+mod pdf_content;
 mod pdf_ops;
 pub(crate) mod raster;
 mod rmdoc;
@@ -181,12 +183,15 @@ pub fn render_page_cpu(
 /// Exports `job` (spec §8.10, EXP-01 to EXP-04).
 ///
 /// - **PDF** writes one file at `job.dest` and returns it as the one [`ExportedFile`]: original
-///   PDF pages grafted as vector with their links and annotations, note pages as new pages, and
-///   Paperline's ink, highlights, template and typed text (real, selectable text in embedded
-///   fonts) on top as vector. With `keep_password` and the session's password for an encrypted
-///   source, the output is AES-256 encrypted with that password and the source's permissions
-///   (EXP-03); otherwise it is open. Eraser masks nest at most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is
-///   `approximated` when any of its pages is (as `RgbaImage::approximated`).
+///   PDF pages grafted as vector with their links, annotations and optional-content layers,
+///   their original content kept apart from the overlay however unbalanced its `q`/`Q`; note
+///   pages as new pages; and Paperline's ink, highlights, template and typed text (real,
+///   selectable text in embedded fonts) on top as vector. With `keep_password` and the
+///   session's password for an encrypted source, the output is AES-256 encrypted with that
+///   password and the source's permissions (EXP-03); otherwise it is open. Eraser masks nest at
+///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated`
+///   when any of its pages is (as `RgbaImage::approximated`). A job with no pages writes nothing
+///   and returns no file, as PNG and SVG do.
 /// - **PNG and SVG** write one file per page beside `job.dest`, named `<stem>-<NNN>.<png|svg>`
 ///   (`NNN` the 1-based page number, at least three digits), and return their paths in page
 ///   order; PNG renders at `dpi` (`set_resolution` records it), SVG keeps points with text as
@@ -194,9 +199,10 @@ pub fn render_page_cpu(
 ///
 /// Files are written as `<name>.part` and renamed only once all are written, so a failed or
 /// cancelled export leaves no new file and the files of a previous export unchanged.
-/// `progress(done, total)` follows each page; `cancel` is checked before each page (and, for PDF,
-/// once more before the file is written). A source PDF is opened once with `job.password`
-/// (VIEW-11: an encrypted source exports once the session has its password).
+/// `progress(done, total)` follows each page; `cancel` is checked before each page (for PDF also
+/// while links and annotations are carried over, and once more before the file is written). A
+/// source PDF is opened once with `job.password` (VIEW-11: an encrypted source exports once the
+/// session has its password).
 ///
 /// Runs on the caller's thread with MuPDF's shared context: never call it on the GUI thread.
 ///
@@ -204,8 +210,9 @@ pub fn render_page_cpu(
 ///
 /// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
 /// [`render_page_cpu`] (also a dpi of 0, a PNG over 36 Mi pixels, a destination without a file
-/// name, and for PDF a session password over 127 bytes that `keep_password` asks to keep). The
-/// call's `.part` files are removed before it returns an error.
+/// name, and for PDF a session password over 127 bytes that `keep_password` asks to keep: a
+/// `MuPdf` error whose message starts with "this password cannot be kept on export", the text
+/// the UI matches). The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -213,7 +220,9 @@ pub fn export(
     cancel: &AtomicBool,
 ) -> Result<Vec<ExportedFile>, RenderError> {
     match job.format {
-        ExportFormat::Pdf => Ok(vec![pdf::write(job, pens, progress, cancel)?]),
+        ExportFormat::Pdf => Ok(pdf::write(job, pens, progress, cancel)?
+            .into_iter()
+            .collect()),
         ExportFormat::Png { dpi } => {
             raster::export_pages(job, pens, progress, cancel, PageFormat::Png(dpi))
         }
