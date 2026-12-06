@@ -24,10 +24,11 @@ use mupdf::pdf::{PdfDocument, PdfObject};
 use mupdf::{Colorspace, Cookie, Device, DisplayList, Document, IRect, Matrix, Pixmap, Rect};
 
 use crate::error::RenderError;
-use crate::geom::{PdfInfo, PdfPageBox, page_size, raster, snap_rotation, tile_scale};
+use crate::geom::{DocKey, PdfInfo, PdfPageBox, page_size, raster, snap_rotation, tile_scale};
 use crate::pool::queue::{Job, JobKind};
 use crate::pool::worker::{OpenDoc, PageEntry, Shared};
 use crate::pool::{PooledBuffer, RenderEvent, TILE_PX, TileKey, jobs_text};
+use crate::profiling::{SPAN_DISPLAY_LIST, SPAN_TEXT, SPAN_TILE};
 
 /// A job for this page panics (test builds only), so the tests can prove per-job isolation.
 #[cfg(test)]
@@ -51,9 +52,13 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
             });
             Ok(())
         }
+        // Tracy zones (C13b): ids and counts only, never text or paths; each closes before the
+        // send, so a full channel's wait is not counted as work.
         JobKind::Text => {
-            let entry = page_entry(open, job.page, shared)?;
+            let zone = tracing::trace_span!(SPAN_TEXT, doc = job.doc.0, page = job.page).entered();
+            let entry = page_entry(open, job.doc, job.page, shared)?;
             let text = jobs_text::text(&entry.list, entry.bounds)?;
+            drop(zone);
             shared.send(RenderEvent::Text {
                 doc: job.doc,
                 page: job.page,
@@ -63,8 +68,10 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
             Ok(())
         }
         JobKind::Search(needle) => {
-            let entry = page_entry(open, job.page, shared)?;
+            let zone = tracing::trace_span!(SPAN_TEXT, doc = job.doc.0, page = job.page).entered();
+            let entry = page_entry(open, job.doc, job.page, shared)?;
             let (quads, truncated) = jobs_text::search(&entry.list, entry.bounds, needle)?;
+            drop(zone);
             shared.send(RenderEvent::SearchHits {
                 doc: job.doc,
                 page: job.page,
@@ -75,9 +82,11 @@ pub(crate) fn run(job: &Job, open: &mut OpenDoc, shared: &Shared) -> Result<(), 
             Ok(())
         }
         JobKind::Links => {
+            let zone = tracing::trace_span!(SPAN_TEXT, doc = job.doc.0, page = job.page).entered();
             let page = open.doc.load_page(page_index(job.page)?)?;
             let bounds = page.bounds()?;
             let links = jobs_text::links(&open.doc, &page, bounds)?;
+            drop(zone);
             shared.send(RenderEvent::Links {
                 doc: job.doc,
                 page: job.page,
@@ -94,15 +103,17 @@ fn page_index(page: u32) -> Result<i32, RenderError> {
 }
 
 /// The page's display list (annotations included, as every viewer shows them) and bounds, from
-/// the document's LRU or freshly recorded into it.
+/// the document's LRU or freshly recorded into it. `doc` only names the zone of a recording.
 fn page_entry(
     open: &mut OpenDoc,
+    doc: DocKey,
     page: u32,
     shared: &Shared,
 ) -> Result<Rc<PageEntry>, RenderError> {
     if let Some(entry) = open.lists.get(&page) {
         return Ok(Rc::clone(entry));
     }
+    let _zone = tracing::trace_span!(SPAN_DISPLAY_LIST, doc = doc.0, page).entered();
     let p = open.doc.load_page(page_index(page)?)?;
     let bounds = p.bounds()?;
     let list = p.to_display_list(true)?;
@@ -124,7 +135,7 @@ fn tiles_job(
         // A request that only replaced an older one in the queue (latest wins).
         return Ok(());
     }
-    let entry = page_entry(open, job.page, shared)?;
+    let entry = page_entry(open, job.doc, job.page, shared)?;
     let b = entry.bounds;
     let s = tile_scale(level);
     let (w_px, h_px) = raster(b, s)?;
@@ -139,9 +150,12 @@ fn tiles_job(
         if x0 >= w_px || y0 >= h_px {
             continue; // outside the page
         }
+        let zone =
+            tracing::trace_span!(SPAN_TILE, doc = job.doc.0, page = job.page, level).entered();
         let (w, h) = ((w_px - x0).min(edge), (h_px - y0).min(edge));
         let pix = render_tile(&entry.list, &ctm, IRect::new(x0, y0, x0 + w, y0 + h))?;
         let buf = copy_out(&pix, shared)?;
+        drop(zone);
         shared.send(RenderEvent::Tile {
             key: TileKey {
                 doc: job.doc,
