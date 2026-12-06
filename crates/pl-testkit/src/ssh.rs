@@ -43,6 +43,8 @@ struct State {
     refuse_exec: AtomicBool,
     /// Set by `stall_authentication`: a password attempt is counted and never answered.
     stall_auth: AtomicBool,
+    /// Commands of the exec channels the client closed, in order.
+    closed: Mutex<Vec<String>>,
 }
 
 /// The fake tablet. Dropping it stops the server.
@@ -86,6 +88,7 @@ impl SshFixture {
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
             stall_auth: AtomicBool::new(false),
+            closed: Mutex::new(Vec::new()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -107,7 +110,7 @@ impl SshFixture {
                     state: Arc::clone(&shared),
                     channels: HashMap::new(),
                     sftp: HashSet::new(),
-                    execs: HashSet::new(),
+                    execs: HashMap::new(),
                 };
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
@@ -150,6 +153,11 @@ impl SshFixture {
         self.state.execs.lock().unwrap().clone()
     }
 
+    /// The commands whose exec channels the client has closed, in the order it closed them.
+    pub fn closed_exec_log(&self) -> Vec<String> {
+        self.state.closed.lock().unwrap().clone()
+    }
+
     /// From now on, answers every exec request with a channel failure and runs nothing, as an
     /// SSH server that does not allow commands would. Not counted as a write attempt: it tests
     /// the client's handling of a refused command.
@@ -184,9 +192,10 @@ struct Conn {
     /// Channels running the SFTP subsystem. russh hands every channel data packet to `data`, the
     /// SFTP requests included; those are checked request by request by `Sftp` instead.
     sftp: HashSet<ChannelId>,
-    /// Channels that have run their one exec. Everything the client sends on them afterwards is
-    /// counted (`data`, `extended_data`, `signal`, `agent_request`, and the refused requests).
-    execs: HashSet<ChannelId>,
+    /// Channels that have run their one exec, with that command. Everything the client sends on
+    /// them afterwards is counted (`data`, `extended_data`, `signal`, `agent_request`,
+    /// `window_change_request`, and the refused requests); closing one is recorded.
+    execs: HashMap<ChannelId, String>,
 }
 
 impl Conn {
@@ -235,10 +244,11 @@ impl server::Handler for Conn {
         let command = String::from_utf8_lossy(data).into_owned();
         // A second exec on one channel, or an exec on the SFTP channel: no read-only client
         // sends either.
-        if self.sftp.contains(&id) || !self.execs.insert(id) {
+        if self.sftp.contains(&id) || self.execs.contains_key(&id) {
             self.state.execs.lock().unwrap().push(command);
             return self.refuse(id, session);
         }
+        self.execs.insert(id, command.clone());
         // An exec channel needs no reader on this side. Dropping its object also means a later
         // subsystem request on it finds no channel and is refused (and counted).
         self.channels.remove(&id);
@@ -417,6 +427,61 @@ impl server::Handler for Conn {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// A terminal size change: no read-only client has a terminal.
+    async fn window_change_request(
+        &mut self,
+        _id: ChannelId,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// An X11 channel opened by the client: refused (dropping `_reply` rejects it) and counted.
+    async fn channel_open_x11(
+        &mut self,
+        _channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        _reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// A `forwarded-tcpip` channel opened by the client: refused and counted. The pinned russh
+    /// client has no way to send one (it only receives them), so no test can reach this.
+    async fn channel_open_forwarded_tcpip(
+        &mut self,
+        _channel: Channel<Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// The client closed a channel; an exec channel is recorded with its command.
+    async fn channel_close(
+        &mut self,
+        id: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(command) = self.execs.get(&id) {
+            self.state.closed.lock().unwrap().push(command.clone());
+        }
         Ok(())
     }
 }
@@ -814,6 +879,7 @@ mod tests {
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
             stall_auth: AtomicBool::new(false),
+            closed: Mutex::new(Vec::new()),
         };
         assert_eq!(
             run_command(&state, "cat /sys/devices/soc0/machine"),
@@ -846,6 +912,7 @@ mod tests {
             pumps: Mutex::new(Vec::new()),
             refuse_exec: AtomicBool::new(false),
             stall_auth: AtomicBool::new(false),
+            closed: Mutex::new(Vec::new()),
         };
         let command =
             format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");
@@ -988,6 +1055,50 @@ mod tests {
             5,
             "shell, pty, env, extended data, a subsystem other than sftp"
         );
+    }
+
+    /// Window-change requests (on an exec'd channel and on a fresh one) and an X11 channel open
+    /// are counted (re-review minor 13). None writes, but the fixture's claim is "everything".
+    #[tokio::test]
+    async fn window_change_and_x11_channel_opens_are_counted() {
+        let (_dir, fixture, handle) = client().await;
+        let mut exec = handle.channel_open_session().await.unwrap();
+        exec.exec(true, "cat /etc/hosts").await.unwrap();
+        assert_eq!(drain(&mut exec).await, Some(0));
+        let _ = exec.window_change(80, 24, 0, 0).await;
+        let fresh = handle.channel_open_session().await.unwrap();
+        let _ = fresh.window_change(80, 24, 0, 0).await;
+        assert!(handle.channel_open_x11("127.0.0.1", 6000).await.is_err());
+        probe(&handle).await;
+        assert_eq!(
+            fixture.write_attempts(),
+            3,
+            "two window changes and an X11 channel open"
+        );
+    }
+
+    /// The client closing an exec channel is recorded with the command it ran.
+    #[tokio::test]
+    async fn closed_exec_channels_are_recorded_with_their_command() {
+        let (_dir, fixture, handle) = client().await;
+        let mut open = handle.channel_open_session().await.unwrap();
+        open.exec(true, "cat /etc/version").await.unwrap();
+        assert_eq!(drain(&mut open).await, Some(0));
+        let mut closed = handle.channel_open_session().await.unwrap();
+        closed.exec(true, "cat /etc/hosts").await.unwrap();
+        assert_eq!(drain(&mut closed).await, Some(0));
+        closed.close().await.unwrap();
+        probe(&handle).await;
+        let log = fixture.closed_exec_log();
+        assert!(
+            log.first().is_some_and(|c| c == "cat /etc/hosts"),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|c| c == "cat /etc/version"),
+            "an exec channel the client left open is not recorded: {log:?}"
+        );
+        assert_eq!(fixture.write_attempts(), 0);
     }
 
     #[tokio::test]

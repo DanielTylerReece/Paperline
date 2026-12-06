@@ -333,6 +333,20 @@ const SHELL_COMMANDS: &[&str] = &[
     "python",
     "python3",
     "lua",
+    // hardware writers without a /dev/ path, in-place editors and converters, decoders that
+    // write a file, device managers (re-review minor 11)
+    "devmem",
+    "i2cset",
+    "vi",
+    "ed",
+    "ex",
+    "dos2unix",
+    "unix2dos",
+    "unlzma",
+    "lzop",
+    "uudecode",
+    "openssl",
+    "udevadm",
 ];
 
 /// R5: program-name prefixes that are never allowed (filesystem makers and checkers).
@@ -1700,6 +1714,23 @@ mod tests {
         assert_eq!(shell_problems(templates), Vec::<String>::new());
         let backup = "/// BusyBox-safe (research note R6): find -exec sha256sum {} + and du -sk; nothing written.\nconst LOOP_HEAD: &str = \"cd / && s=0 && for r in \";\nconst MANIFEST_TAIL: &str =\n    \"; do if [ -e \\\"$r\\\" ]; then find \\\"$r\\\" -type f -exec sha256sum {} + || s=1; fi; done; exit $s\";\nconst LINKS_TAIL: &str = \"; do if [ -e \\\"$r\\\" ]; then find \\\"$r\\\" -type l || s=1; fi; done; exit $s\";\nconst SIZE_TAIL: &str = \"; do if [ -e \\\"$r\\\" ]; then du -sk \\\"$r\\\" || s=1; fi; done; exit $s\";";
         assert_eq!(shell_problems(backup), Vec::<String>::new());
+    }
+
+    /// The re-review's additions (minor 11): BusyBox hardware writers that need no `/dev/` path,
+    /// in-place editors and converters, decoders that write with `-o`, `openssl -out`, `udevadm`.
+    #[test]
+    fn hardware_writers_and_in_place_editors_are_found() {
+        for program in [
+            "devmem", "i2cset", "vi", "ed", "ex", "dos2unix", "unix2dos", "unlzma", "lzop",
+            "uudecode", "openssl", "udevadm",
+        ] {
+            for line in [
+                format!("{program} /etc/x"),
+                format!("cat /etc/version; {program} /etc/x"),
+            ] {
+                assert!(!template_problems(&line).is_empty(), "not found: {line:?}");
+            }
+        }
     }
 
     #[test]

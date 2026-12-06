@@ -96,7 +96,8 @@ impl SshSession {
     }
 
     /// Runs one template and streams its stdout into `file`, at most `cap` bytes. Returns the
-    /// number of bytes written.
+    /// number of bytes written, once they have all reached the file: a local write error is
+    /// reported, and it closes the command's channel so the tablet stops sending.
     #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn run_to_file(
         &self,
@@ -112,8 +113,14 @@ impl SshSession {
                 exec.close().await;
                 return Err(DeviceError::invalid("command output larger than its limit"));
             }
-            file.write_all(&chunk).await?;
+            if let Err(error) = file.write_all(&chunk).await {
+                exec.close().await;
+                return Err(error.into());
+            }
         }
+        // tokio's File finishes a write in the background and reports a failure on the next
+        // operation; flushing waits for it, so a failure after the last chunk is not lost.
+        file.flush().await?;
         finish(template, &exec)?;
         Ok(written)
     }
@@ -249,6 +256,64 @@ mod tests {
         file.sync_all().await.unwrap();
         assert_eq!(written, 15);
         assert_eq!(std::fs::read(&path).unwrap(), b"reMarkable 2.0\n");
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// A file opened for reading only: every write to it fails. tokio's `File` finishes a write
+    /// in the background and reports the failure on the next write or flush.
+    async fn read_only_file(dir: &tempfile::TempDir) -> tokio::fs::File {
+        let path = dir.path().join("out");
+        std::fs::write(&path, b"").unwrap();
+        tokio::fs::File::open(&path).await.unwrap()
+    }
+
+    /// A local write error is reported even when it surfaces only after the last chunk.
+    #[tokio::test]
+    async fn a_local_write_error_after_the_last_chunk_is_reported() {
+        let (_tree, fixture, session) = connected().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = read_only_file(&dir).await;
+        let result = session
+            .run_to_file(Template::ReadModel, &mut file, 1024)
+            .await;
+        match result {
+            Err(DeviceError::Io(_)) => {}
+            Err(other) => panic!("expected an I/O error, got {other}"),
+            Ok(written) => panic!("a failed write was reported as {written} bytes written"),
+        }
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// A local write error during the output ends `run_to_file` and closes the command's
+    /// channel, so the tablet stops sending (re-review minor 14).
+    #[tokio::test]
+    async fn a_local_write_error_closes_the_channel() {
+        let (tree, fixture, session) = connected().await;
+        // Output of many SSH packets, so the error surfaces at a later write, mid-command.
+        std::fs::write(
+            tree.path().join("sys/devices/soc0/machine"),
+            vec![b'x'; 256 * 1024],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = read_only_file(&dir).await;
+        let err = session
+            .run_to_file(Template::ReadModel, &mut file, 1024 * 1024)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, DeviceError::Io(_)), "got {err}");
+        // The tablet handles one connection's messages in order: once this next command has
+        // been answered, a close sent before it has been handled.
+        session.run(Template::ReadVersion, 1024).await.unwrap();
+        assert!(
+            fixture
+                .closed_exec_log()
+                .iter()
+                .any(|command| command == "cat /sys/devices/soc0/machine"),
+            "the failed command's channel was not closed: {:?}",
+            fixture.closed_exec_log()
+        );
         assert_eq!(fixture.write_attempts(), 0);
     }
 
