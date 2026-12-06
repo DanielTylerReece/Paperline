@@ -103,21 +103,18 @@ fn far_if_nan(d: f32) -> f32 {
     if d.is_nan() { f32::INFINITY } else { d }
 }
 
-/// A line measured in its own direction: `u` along the text, `v` across it (top to bottom).
-struct Frame {
-    u: Pt,
-    v: Pt,
-    /// The line's extent across (`v`), over every corner of its characters.
-    band: (f32, f32),
-    /// Its extent along (`u`).
-    extent: (f32, f32),
-}
-
-impl Frame {
-    /// The frame of a line from its characters: `u` is their mean baseline direction (the left to
-    /// right edge of each quad), `(1, 0)` when they have none.
-    fn of(chars: &[CharBox]) -> Frame {
-        let sum = chars.iter().fold([0.0_f32; 2], |s, c| {
+impl LineSpan {
+    /// Line `first..end` of `chars`, measured once in its own direction: `u` is its characters'
+    /// mean baseline direction (the left-to-right edge of each quad), `(1, 0)` when they have
+    /// none; `band` and `extent` are its extent across and along over every corner. A range that
+    /// does not fit `chars`, or holds no character, gets an empty band, so `hit` never picks it.
+    pub(crate) fn measure(first: u32, end: u32, chars: &[CharBox]) -> LineSpan {
+        let line = usize::try_from(first)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(a, b)| chars.get(a..b))
+            .unwrap_or_default();
+        let sum = line.iter().fold([0.0_f32; 2], |s, c| {
             let k = Corners::of(&c.quad);
             let d = sub(k.ur, k.ul);
             [s[0] + d[0], s[1] + d[1]]
@@ -126,24 +123,30 @@ impl Frame {
         let v = across(u);
         let mut band = (f32::INFINITY, f32::NEG_INFINITY);
         let mut extent = (f32::INFINITY, f32::NEG_INFINITY);
-        for p in chars.iter().flat_map(|c| Corners::of(&c.quad).all()) {
+        for p in line.iter().flat_map(|c| Corners::of(&c.quad).all()) {
             let (s, t) = (dot(p, u), dot(p, v));
             band = (band.0.min(t), band.1.max(t));
             extent = (extent.0.min(s), extent.1.max(s));
         }
-        Frame { u, v, band, extent }
+        LineSpan {
+            first,
+            end,
+            u,
+            band,
+            extent,
+        }
     }
+}
 
-    /// The span of a character along the line.
-    fn span(&self, c: &CharBox) -> (f32, f32) {
-        Corners::of(&c.quad).all().iter().fold(
-            (f32::INFINITY, f32::NEG_INFINITY),
-            |(lo, hi), &p| {
-                let s = dot(p, self.u);
-                (lo.min(s), hi.max(s))
-            },
-        )
-    }
+/// The span of character `c` along direction `u`.
+fn span(c: &CharBox, u: Pt) -> (f32, f32) {
+    Corners::of(&c.quad)
+        .all()
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &p| {
+            let s = dot(p, u);
+            (lo.min(s), hi.max(s))
+        })
 }
 
 impl PageText {
@@ -153,40 +156,41 @@ impl PageText {
     }
 
     /// The character under `(x, y)` (page units), for a press or a release. Each line is measured
-    /// in its own direction. A line whose height holds the point wins (the one nearest along it
-    /// when several do, as in two columns); otherwise the nearest line within half its height of
-    /// the point. In that line: the character under the point, else the one whose centre is
-    /// nearest (so left of a line is its first character, right of it its last). `None` when no
-    /// line is near, the page has no text or a coordinate is not finite.
+    /// in its own direction (stored when the page was built, so a hit costs one step per line plus
+    /// the chosen line's characters). The nearest line wins: the distance from the point to the
+    /// line's box in the line's own frame, 0 inside it, counting only lines within half their
+    /// height of the point across. Ties go to a line whose height holds the point, then to the
+    /// earlier line. So in two columns the line under the point wins over one level with it in
+    /// the other column; one consequence is that a point past the end of a short line, in its
+    /// lower half, can be nearer the next line (within half a line height) and hit that. In the
+    /// line: the character under the point, else the one whose centre is nearest (left of a line
+    /// is its first character, right of it its last). `None` when no line is near, the page has
+    /// no text or a coordinate is not finite.
     pub fn hit(&self, x: f32, y: f32) -> Option<u32> {
         if !(x.is_finite() && y.is_finite()) {
             return None;
         }
         let p = [x, y];
-        // (distance, line, frame): the best line holding the point across, and the best near one.
-        let mut inside: Option<(f32, &LineSpan, Frame)> = None;
-        let mut near: Option<(f32, &LineSpan, Frame)> = None;
+        // (distance, outside the line's height, line), smallest first.
+        let mut best: Option<(f32, bool, &LineSpan)> = None;
         for line in &self.lines {
-            let Some(chars) = self.line_chars(line) else {
+            let (s, t) = (dot(p, line.u), dot(p, across(line.u)));
+            let (lo, hi) = line.band;
+            let outside = !(lo <= t && t < hi);
+            let off = distance(t, lo, hi);
+            // Within half the line's height; false for every empty band and for NaN.
+            let near = off <= (hi - lo) / 2.0;
+            if !near {
                 continue;
-            };
-            let f = Frame::of(chars);
-            let (s, t) = (dot(p, f.u), dot(p, f.v));
-            let along = far_if_nan(distance(s, f.extent.0, f.extent.1));
-            if f.band.0 <= t && t < f.band.1 {
-                if inside.as_ref().is_none_or(|b| along < b.0) {
-                    inside = Some((along, line, f));
-                }
-            } else if inside.is_none() {
-                let off = distance(t, f.band.0, f.band.1);
-                let d = far_if_nan(off.hypot(along));
-                if off <= (f.band.1 - f.band.0) / 2.0 && near.as_ref().is_none_or(|b| d < b.0) {
-                    near = Some((d, line, f));
-                }
+            }
+            let d = far_if_nan(off.hypot(distance(s, line.extent.0, line.extent.1)));
+            let better = best.is_none_or(|(bd, bout, _)| d < bd || (d == bd && bout && !outside));
+            if better && self.line_chars(line).is_some() {
+                best = Some((d, outside, line));
             }
         }
-        let (_, line, f) = inside.or(near)?;
-        let s = dot(p, f.u);
+        let (_, _, line) = best?;
+        let s = dot(p, line.u);
         let mut best: Option<(f32, u32)> = None;
         for (k, c) in self.line_chars(line)?.iter().enumerate() {
             // `line_chars` checked `first..end` against the characters, so this always fits.
@@ -196,7 +200,7 @@ impl PageText {
             else {
                 break;
             };
-            let (lo, hi) = f.span(c);
+            let (lo, hi) = span(c, line.u);
             if lo <= s && s < hi {
                 return Some(i);
             }
@@ -328,10 +332,7 @@ mod tests {
                     line: line as u32,
                 });
             }
-            spans.push(LineSpan {
-                first,
-                end: chars.len() as u32,
-            });
+            spans.push(LineSpan::measure(first, chars.len() as u32, &chars));
         }
         PageText {
             chars,
@@ -358,10 +359,7 @@ mod tests {
                     line: line as u32,
                 });
             }
-            lines.push(LineSpan {
-                first,
-                end: chars.len() as u32,
-            });
+            lines.push(LineSpan::measure(first, chars.len() as u32, &chars));
         }
         PageText { chars, lines }
     }
@@ -493,6 +491,9 @@ mod tests {
         // Between lines: the left column's second line is nearer across (2 vs 3 units) but 70
         // units away along; the right column's first line holds the point along its length.
         assert_eq!(t.hit(120.0, 18.0), Some(12));
+        // Inside the left column's second line's height but 70 units past its end; the right
+        // column's second line is 4 units away across, under the point: the nearer line wins.
+        assert_eq!(t.hit(120.0, 21.0), Some(17));
     }
 
     #[test]
@@ -542,21 +543,29 @@ mod tests {
         assert_eq!(t.hit(5.0, f32::INFINITY), None);
         assert_eq!(t.hit(f32::NEG_INFINITY, 5.0), None);
         // Line ranges that point outside the characters and quads that are not numbers.
-        let bad = PageText {
-            chars: vec![CharBox {
-                quad: Quad { p: [f32::NAN; 8] },
-                ch: 'x',
-                line: 0,
-            }],
-            lines: vec![
-                LineSpan { first: 1, end: 0 },
-                LineSpan { first: 0, end: 7 },
-                LineSpan { first: 0, end: 1 },
-            ],
-        };
-        let _ = bad.hit(0.0, 0.0);
+        let chars = vec![CharBox {
+            quad: Quad { p: [f32::NAN; 8] },
+            ch: 'x',
+            line: 0,
+        }];
+        let lines = vec![
+            LineSpan::measure(1, 0, &chars),
+            LineSpan::measure(0, 7, &chars),
+            LineSpan::measure(0, 1, &chars),
+        ];
+        let bad = PageText { chars, lines };
+        assert_eq!(bad.hit(0.0, 0.0), None);
         let _ = bad.selection_quads(0, 3);
         assert_eq!(bad.copy(0, 3), "x");
         assert_eq!(bad.char_count(), 1);
+        // A line measured over real characters whose range then stops fitting them is skipped.
+        let mut t = two_lines();
+        t.lines[1].end = 99;
+        assert_eq!(
+            t.hit(15.0, 25.0),
+            None,
+            "line 2 no longer fits; line 1 is too far"
+        );
+        assert_eq!(t.hit(15.0, 5.0), Some(1));
     }
 }

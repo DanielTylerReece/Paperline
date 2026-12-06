@@ -41,11 +41,17 @@ pub(crate) struct CharBox {
 }
 
 /// Characters `first..end` of [`PageText::chars`] form one line (a run of characters MuPDF puts
-/// on one baseline). A line has no stored box: hit testing measures each line in its own
-/// direction from its characters' quads, so vertical and rotated text work like horizontal text.
+/// on one baseline), measured in its own direction so vertical and rotated text work like
+/// horizontal text. Built by `LineSpan::measure` (`text/select.rs`), which fills the frame.
 pub(crate) struct LineSpan {
     pub(crate) first: u32,
     pub(crate) end: u32,
+    /// Unit vector along the text: the characters' mean baseline direction, `(1, 0)` if none.
+    pub(crate) u: [f32; 2],
+    /// Extent across the text (along `u` turned a quarter, top to bottom), over every corner.
+    pub(crate) band: (f32, f32),
+    /// Extent along `u`, over every corner.
+    pub(crate) extent: (f32, f32),
 }
 
 impl PageText {

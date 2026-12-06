@@ -158,15 +158,24 @@ fn pdf_with_annotations(annots: &[String]) -> Vec<u8> {
 #[test]
 fn only_web_and_mail_links_and_pages_inside_the_document_survive() {
     // Each link gets its own 30 pt band, so the survivors can be told apart by position too.
+    // A /URI written as a UTF-16BE text string reaches the filter decoded, any code point
+    // included: MuPDF decodes it (pdf-link.c), mupdf-rs passes it on.
+    let utf16 = |uri: &str| {
+        let hex: String = uri.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        format!("/A << /S /URI /URI <FEFF{hex}> >>")
+    };
     let actions = [
-        "/A << /S /URI /URI (javascript:void 0) >>",
-        "/A << /S /URI /URI (file:///etc/hostname) >>",
-        "/A << /S /URI /URI (paperline-made-up-scheme:x) >>",
-        "/A << /S /URI /URI (https://example.invalid/a\\nb) >>", // a newline inside
-        "/A << /S /URI /URI (HTTPS://example.invalid/upper) >>",
-        "/A << /S /URI /URI (mailto:someone@example.invalid) >>",
-        "/A << /S /URI /URI (no-scheme-here) >>",
-        "/Dest [99 /Fit]", // page 100 of a one-page document
+        "/A << /S /URI /URI (javascript:void 0) >>".to_owned(),
+        "/A << /S /URI /URI (file:///etc/hostname) >>".to_owned(),
+        "/A << /S /URI /URI (paperline-made-up-scheme:x) >>".to_owned(),
+        "/A << /S /URI /URI (https://example.invalid/a\\nb) >>".to_owned(), // a newline inside
+        "/A << /S /URI /URI (HTTPS://example.invalid/upper) >>".to_owned(),
+        "/A << /S /URI /URI (mailto:someone@example.invalid) >>".to_owned(),
+        "/A << /S /URI /URI (no-scheme-here) >>".to_owned(),
+        "/Dest [99 /Fit]".to_owned(), // page 100 of a one-page document
+        utf16("https://example.invalid/\u{202e}gpj.exe"), // a right-to-left override
+        utf16("https://example.invalid/\u{85}x"), // a C1 control (NEL)
+        utf16("https://example.invalid/utf16"),
     ];
     let annots: Vec<String> = actions
         .iter()
@@ -187,6 +196,7 @@ fn only_web_and_mail_links_and_pages_inside_the_document_survive() {
         vec![
             &LinkTarget::Uri("HTTPS://example.invalid/upper".to_owned()),
             &LinkTarget::Uri("mailto:someone@example.invalid".to_owned()),
+            &LinkTarget::Uri("https://example.invalid/utf16".to_owned()),
         ]
     );
     // The HTTPS link is the fifth annotation: user y 540..570 = fz y 222..252 pt.
@@ -256,4 +266,33 @@ fn hit_and_selection_follow_text_that_runs_down_a_rotated_page() {
         "{hit} not in {second}..={}",
         second + 2
     );
+}
+
+#[test]
+fn text_outside_the_crop_box_or_clipped_away_is_neither_text_nor_a_search_hit() {
+    use mupdf::pdf::PdfDocument;
+    let mut doc = PdfDocument::new();
+    let mut page = doc.new_page((612.0, 792.0)).unwrap();
+    let resources = doc
+        .new_object_from_str(
+            "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+        )
+        .unwrap();
+    page.object().dict_put("Resources", resources).unwrap();
+    let crop = doc.new_object_from_str("[0 0 300 300]").unwrap();
+    page.object().dict_put("CropBox", crop).unwrap();
+    // One word inside the crop box, one outside it, one inside it but under a 1 pt clip.
+    let content = b"BT /F1 12 Tf 72 100 Td (Visible) Tj ET \
+        BT /F1 12 Tf 72 700 Td (Offpage) Tj ET \
+        q 0 0 1 1 re W n BT /F1 12 Tf 72 200 Td (Clipped) Tj ET Q";
+    page.insert_contents(&mut doc, content, true).unwrap();
+    let mut bytes = Vec::new();
+    doc.write_to(&mut bytes).unwrap();
+
+    let (_d, pool, rx) = open(bytes);
+    let t = text_of(&pool, &rx, 0);
+    assert_eq!(t.copy(0, t.char_count() - 1), "Visible");
+    assert!(search(&pool, &rx, "offpage").is_empty());
+    assert!(search(&pool, &rx, "clipped").is_empty());
+    assert_eq!(search(&pool, &rx, "VISIBLE").len(), 1);
 }

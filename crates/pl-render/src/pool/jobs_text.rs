@@ -17,6 +17,7 @@
     )
 )]
 
+use mupdf::text_page::SearchHitResponse;
 use mupdf::{TextBlockType, TextPageFlags};
 
 use crate::error::RenderError;
@@ -25,15 +26,23 @@ use crate::text::{CharBox, LineSpan, LinkTarget, PageLink, PageText, Quad};
 
 /// The most characters one page's text keeps: 262,144 (10 MiB of `CharBox`es), some 25 times a
 /// dense real page. A hostile page past it keeps its first characters in reading order; the rest
-/// cannot be selected or copied (a warning logs the counts).
+/// cannot be selected or copied (a warning logs the counts). This bounds what is kept, not the
+/// extraction: MuPDF has built the whole text page by then, and the rest is only counted.
 const MAX_PAGE_CHARS: usize = 1 << 18;
-/// The most links one page keeps; later ones are left out (a warning logs the count).
+/// The most links one page keeps; later ones are left out (a warning logs the count). Like
+/// [`MAX_PAGE_CHARS`] it bounds what is kept: MuPDF has loaded (and mupdf-rs resolves, one by
+/// one) every link of the page, and the rest are only counted.
 const MAX_PAGE_LINKS: usize = 4096;
 /// The longest URI a link keeps, in bytes. Longer ones are dropped: a browser would refuse most
 /// of them, and the page's links stay in memory while it shows.
 const MAX_URI_BYTES: usize = 16 * 1024;
-/// MuPDF's hit cap per page for one search (quads, so a hit across a line break counts twice).
-const MAX_SEARCH_QUADS: u32 = 512;
+/// The most quads one search keeps per page (MuPDF's own cap; a hit across a line break has two).
+const MAX_SEARCH_QUADS: usize = 512;
+/// Structured-text options of text and search: MuPDF's only flag here is `CLIP`, which leaves out
+/// characters entirely outside the current clip (and so outside the page box), as MuPDF's own
+/// option parser does by default. Without it, text outside the crop box or under a clip path
+/// could be hit, copied and found though the page never shows it.
+const STEXT_FLAGS: TextPageFlags = TextPageFlags::CLIP;
 /// A dropped link's scheme is logged at most this many characters long.
 const SCHEME_LOG_CHARS: usize = 16;
 /// Distinct dropped schemes logged per page; the rest are only counted.
@@ -92,14 +101,14 @@ impl Units {
 }
 
 /// Structured text of a page's display list. `bounds` is the page's fz page-space rectangle.
-/// Characters without a finite position are left out (debug log, counts only); a page past
-/// [`MAX_PAGE_CHARS`] keeps its first characters.
+/// Characters the page does not show ([`STEXT_FLAGS`]) or without a finite position are left out
+/// (debug log, counts only); a page past [`MAX_PAGE_CHARS`] keeps its first characters.
 pub(crate) fn text(
     list: &mupdf::DisplayList,
     bounds: mupdf::Rect,
 ) -> Result<PageText, RenderError> {
     let units = Units::new(bounds);
-    let page = list.to_text_page(TextPageFlags::empty())?;
+    let page = list.to_text_page(STEXT_FLAGS)?;
     let lines = page
         .blocks()
         .filter(|b| b.r#type() == TextBlockType::Text)
@@ -127,7 +136,7 @@ pub(crate) fn text(
 
 /// Builds a `PageText` from lines of `(character, quad)`. A character without a quad is left out
 /// (counted first), and so is every character past `limit` (counted second); a line left with no
-/// characters is dropped, so line numbers stay dense.
+/// characters is dropped, so line numbers stay dense. Each line is measured once here.
 fn collect_text<L, C>(lines: L, limit: usize) -> (PageText, usize, usize)
 where
     L: IntoIterator<Item = C>,
@@ -153,7 +162,7 @@ where
             }
         }
         match u32::try_from(chars.len()) {
-            Ok(end) if end > first => spans.push(LineSpan { first, end }),
+            Ok(end) if end > first => spans.push(LineSpan::measure(first, end, &chars)),
             Ok(_) => {}
             Err(_) => break,
         }
@@ -169,8 +178,10 @@ where
 }
 
 /// Every hit of `needle` (case-insensitive, MuPDF's matcher) as page-unit quads, at most
-/// [`MAX_SEARCH_QUADS`]. An empty needle, or one with a NUL character (MuPDF takes a C string, so
-/// it can match nothing), finds nothing.
+/// [`MAX_SEARCH_QUADS`], over the same structured text as [`text`] (`DisplayList::search` builds
+/// its own without [`STEXT_FLAGS`], so it would find text the page does not show). An empty
+/// needle, or one with a NUL character (MuPDF takes a C string, so it can match nothing), finds
+/// nothing.
 pub(crate) fn search(
     list: &mupdf::DisplayList,
     bounds: mupdf::Rect,
@@ -180,14 +191,27 @@ pub(crate) fn search(
         return Ok(Vec::new());
     }
     let units = Units::new(bounds);
-    let hits = list.search(needle, MAX_SEARCH_QUADS)?;
-    Ok(hits.iter().filter_map(|q| units.quad(q)).collect())
+    let page = list.to_text_page(STEXT_FLAGS)?;
+    let mut quads = Vec::new();
+    page.search_cb(needle, &mut quads, |quads: &mut Vec<Quad>, hit| {
+        quads.extend(hit.iter().filter_map(|q| units.quad(q)));
+        if quads.len() >= MAX_SEARCH_QUADS {
+            SearchHitResponse::AbortSearch
+        } else {
+            SearchHitResponse::ContinueSearch
+        }
+    })?;
+    quads.truncate(MAX_SEARCH_QUADS);
+    Ok(quads)
 }
 
 /// The links of page `page` of `doc`, rectangles in page units (spec §12.1, untrusted input): a
 /// link to a page keeps that page if the document has it; a URI link only if its scheme is
-/// `http`, `https` or `mailto` (any letter case) and the URI holds no control character and is
-/// at most [`MAX_URI_BYTES`] long. Every other link is dropped and logged by its scheme alone.
+/// `http`, `https` or `mailto` (any letter case) and every byte of the URI is printable ASCII
+/// (0x21-0x7E, RFC 3986: anything else must be percent-encoded) and it is at most
+/// [`MAX_URI_BYTES`] long. That rules out spaces, C0 and C1 controls, line and paragraph
+/// separators and bidi embeddings, overrides and isolates, which could reshape or spoof a hover
+/// preview of the target. Every other link is dropped and logged by its scheme alone.
 pub(crate) fn links(
     doc: &mupdf::Document,
     page: &mupdf::Page,
@@ -218,7 +242,7 @@ enum Dropped {
     /// A URI scheme other than `http`, `https` and `mailto` (lowercased, at most
     /// [`SCHEME_LOG_CHARS`] characters).
     Scheme(String),
-    /// An allowed scheme, but the URI holds a control character or is too long.
+    /// An allowed scheme, but the URI holds a byte outside printable ASCII or is too long.
     BadUri,
     /// Neither a page nor a URI with a scheme (an internal link MuPDF could not resolve).
     NoTarget,
@@ -233,7 +257,8 @@ struct DropLog {
     schemes: Vec<(String, u32)>,
     /// Dropped links whose scheme was not among those.
     other_schemes: u32,
-    /// Links with an allowed scheme but a URI with control characters or past the length limit.
+    /// Links with an allowed scheme but a URI with bytes outside printable ASCII or past the
+    /// length limit.
     bad_uris: u32,
     /// Links with no target, to a page outside the document, or with a rectangle that is not
     /// finite.
@@ -275,7 +300,7 @@ impl DropLog {
         if self.bad_uris > 0 {
             tracing::info!(
                 count = self.bad_uris,
-                "pdf web or mail links with control characters or over the length limit dropped"
+                "pdf web or mail links with characters outside printable ASCII or over the length limit dropped"
             );
         }
         if self.no_target > 0 {
@@ -334,7 +359,7 @@ fn target(page: Option<u32>, uri: String, pages: u32) -> Result<LinkTarget, Drop
             lower.chars().take(SCHEME_LOG_CHARS).collect(),
         ));
     }
-    if uri.len() > MAX_URI_BYTES || uri.chars().any(|c| c.is_ascii_control()) {
+    if uri.len() > MAX_URI_BYTES || !uri.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Dropped::BadUri);
     }
     Ok(LinkTarget::Uri(uri))
@@ -481,6 +506,47 @@ mod tests {
         let longest = format!("https://example.invalid/{}", "a".repeat(MAX_URI_BYTES - 24));
         assert_eq!(longest.len(), MAX_URI_BYTES);
         assert!(ok(None, &longest).is_ok());
+    }
+
+    #[test]
+    fn a_kept_uri_is_printable_ascii_only() {
+        let ok = |uri: &str| target(None, uri.to_owned(), 1);
+        // Every printable ASCII character a URI may carry, percent-encoding included.
+        for keep in [
+            "http://example.invalid/a?b=c&d=%20#e",
+            "https://user@example.invalid:8443/~!$'()*+,;=:@-._[]",
+            "mailto:someone@example.invalid?subject=a%20b",
+        ] {
+            assert_eq!(ok(keep), Ok(LinkTarget::Uri(keep.to_owned())), "{keep}");
+        }
+        let classes: [(&str, &[char]); 6] = [
+            ("C0 control", &['\n', '\t', '\0']),
+            ("DEL", &['\u{7f}']),
+            ("C1 control", &['\u{80}', '\u{85}', '\u{9b}', '\u{9f}']),
+            ("line or paragraph separator", &['\u{2028}', '\u{2029}']),
+            (
+                "bidi embedding, override or isolate",
+                &[
+                    '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
+                    '\u{2067}', '\u{2068}', '\u{2069}',
+                ],
+            ),
+            (
+                "space or other non-ASCII",
+                &[' ', '\u{a0}', 'é', '\u{feff}'],
+            ),
+        ];
+        for (class, chars) in classes {
+            for &c in chars {
+                let uri = format!("https://example.invalid/{c}gpj.exe");
+                assert_eq!(
+                    ok(&uri),
+                    Err(Dropped::BadUri),
+                    "{class}: U+{:04X}",
+                    c as u32
+                );
+            }
+        }
     }
 
     #[test]
