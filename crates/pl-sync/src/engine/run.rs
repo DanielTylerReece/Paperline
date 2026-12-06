@@ -19,7 +19,9 @@
 //! waits or a catalogue another holder still has open is awaited. The startup poll (or, for a device token
 //! without an account file, the adoption of its account) follows once both are done. A read that fails keeps
 //! `paired` false and raises `SyncNotice::KeyringUnreadable` (the cached library stays open); Sync now reads again,
-//! and a read that answers, a pairing or a completed unpair lowers it.
+//! and a read that answers, a pairing or a completed unpair lowers it. Until the keyring has answered, downloads and
+//! a verify wait for the engine's read instead of reading it themselves (after a failed read they ask for the next
+//! one), so one read answers them all and its answer is handled in one place ([`Engine::keyring_read`]).
 //!
 //! **Accounts.** A pairing whose first user token fails after the device token was stored is "paired, user
 //! token pending" (B3): the engine adopts the account (one `Auth::account` call) on the next trigger,
@@ -96,7 +98,8 @@ const WIPE_RETRY_CAP: Duration = Duration::from_secs(5);
 /// What a job was started for; kept per running job, so its end (or its panic) releases what it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
-    /// The keyring read: at startup, and on Sync now after a read failed (it can wait on a wallet's unlock prompt).
+    /// The keyring read: at startup, and after a read failed on Sync now or for a download or a verify that waits for
+    /// it (it can wait on a wallet's unlock prompt).
     Keyring,
     /// Opening an account's catalogue (it can wait for another holder to let go).
     Open,
@@ -257,7 +260,7 @@ pub(crate) struct Engine {
     opening: Option<AccountKey>,
     /// What runs once `opening` is open.
     after_open: Option<AfterOpen>,
-    /// The keyring read (at startup, or Sync now's after a failed one) or the account file's catalogue is still
+    /// The keyring read (at startup, or the one after a failed read) or the account file's catalogue is still
     /// pending: polls wait.
     starting: bool,
     /// Requested deletions that have not completed, and when the next attempt runs.
@@ -274,6 +277,8 @@ pub(crate) struct Engine {
     unpair_wipe: Option<(AccountKey, bool)>,
     /// The pending unpair was recorded by an earlier run: its keyring delete stands in for the startup keyring read.
     unpair_at_start: bool,
+    /// A verify asked for before the keyring answered: it runs, or fails, once it has (B6f fix round 1).
+    verify_waiting: bool,
     /// Every notice that applies; `status.notice` shows the one [`precedence`] puts first (B6 re-review m3).
     notices: Vec<SyncNotice>,
     /// The last unpair was asked to delete the account's data but nothing named the account (B6 re-review m4).
@@ -314,8 +319,8 @@ pub(crate) struct Engine {
 
 /// Which notice the one slot shows: first a keyring that could not be read, because without it the GUI cannot tell a
 /// paired computer from one that is not (B6f); then what stops syncing, so the reason nothing syncs stays visible while
-/// `halted` is set; then what the user has to act on; then what only informs. A notice hidden by another shows again
-/// once that one clears (B6 re-review m3).
+/// `halted` is set, behind only the keyring notice (which hides it until the keyring answers); then what the user has
+/// to act on; then what only informs. A notice hidden by another shows again once that one clears (B6 re-review m3).
 fn precedence(notice: &SyncNotice) -> u8 {
     match notice {
         SyncNotice::KeyringUnreadable => 0,
@@ -474,6 +479,7 @@ impl Engine {
             pair_waiting: None,
             unpair_wipe: None,
             unpair_at_start: false,
+            verify_waiting: false,
             notices: Vec::new(),
             unnamed_wipe: false,
             wipes_found_at_start: false,
@@ -792,7 +798,102 @@ impl Engine {
         {
             self.start_poll(trigger);
         }
+        if self.keyring_unknown() {
+            // Requests wait for the keyring's answer. After a failed read they ask for the next one once nothing else
+            // decides first (an unpair waiting for the keyring, a pairing); a failed read fails them, so this never
+            // loops.
+            if !self.fetch_again.is_empty() || self.verify_waiting {
+                self.read_keyring_again();
+            }
+            return;
+        }
         self.resume_downloads();
+        self.resume_verify();
+    }
+
+    /// Whether a device token is held is not known: a keyring read runs, or the last one failed (`KeyringUnreadable`).
+    /// Requests that need the device token (downloads, a verify) wait for the engine's read meanwhile instead of reading
+    /// the keyring themselves, so the status never says the keyring could not be read while one goes on with a token,
+    /// and one read at a time answers them all (B6f fix round 1).
+    fn keyring_unknown(&self) -> bool {
+        self.has_notice(|n| *n == SyncNotice::KeyringUnreadable)
+            || self.is_running(|job| job == Job::Keyring)
+    }
+
+    /// A request that needs the device token waits for the keyring's answer: it is not known yet, and an account that
+    /// can sync is open. Without one the request fails at once, as it always has, and asks for no read.
+    fn waits_for_keyring(&self) -> bool {
+        self.keyring_unknown()
+            && self.auth.is_some()
+            && self
+                .account
+                .as_ref()
+                .is_some_and(|account| account.mirror.is_some())
+    }
+
+    /// Reads the keyring again while `KeyringUnreadable` shows (Sync now, or a request that waits for it), one read at a
+    /// time; not while an unpair waits for the keyring (its answer decides) or a pairing runs (its outcome decides). The
+    /// startup goes on from the answer ([`Engine::keyring_read`]).
+    fn read_keyring_again(&mut self) {
+        if self.has_notice(|n| *n == SyncNotice::KeyringUnreadable)
+            && self.unpairing.is_none()
+            && !self.is_running(|job| matches!(job, Job::Keyring | Job::Pair))
+        {
+            self.starting = true;
+            self.start_keyring();
+        }
+    }
+
+    /// A keyring read ended (at startup, on Sync now, or for a request that waited for it): the one place where whether
+    /// a device token is held becomes known (B6f). `Some` is the answer: `paired` follows it and `KeyringUnreadable` goes
+    /// (a read that finds no device token answers too). `None` is a read that failed or ended without an answer:
+    /// `paired` stays false and `KeyringUnreadable` shows. Published first; then, without a device token, the requests
+    /// that waited fail (unless a pairing, which decides, runs; a failed read is not tried again for them, the next
+    /// request or Sync now reads again), and with one `resume` starts them. The startup goes on from it.
+    fn keyring_read(&mut self, answer: Option<bool>) {
+        match answer {
+            Some(paired) => {
+                self.status.paired = paired;
+                self.lower(|n| *n == SyncNotice::KeyringUnreadable);
+            }
+            None => {
+                self.status.paired = false;
+                self.raise(SyncNotice::KeyringUnreadable);
+            }
+        }
+        self.publish();
+        if !self.status.paired && !self.is_running(|job| job == Job::Pair) {
+            self.drop_held_downloads();
+            if std::mem::take(&mut self.verify_waiting) {
+                self.emit(SyncEvent::VerifyFailed);
+            }
+        }
+        self.startup_done();
+    }
+
+    /// A verify that waited for the keyring runs once it has answered (and no pairing runs).
+    fn resume_verify(&mut self) {
+        if self.verify_waiting && !self.is_running(|job| job == Job::Pair) {
+            self.verify_waiting = false;
+            self.start_verify();
+        }
+    }
+
+    /// Verifies the open account's library, or reports that it cannot: none while a pairing may change the device
+    /// token, and none without an account that can sync (the GUI's "Verify library" learns it ended either way, B6
+    /// review M1).
+    fn start_verify(&mut self) {
+        let account = self.account_job();
+        let Some((auth, mirror, key)) =
+            account.filter(|_| !self.is_running(|job| job == Job::Pair))
+        else {
+            self.emit(SyncEvent::VerifyFailed);
+            return;
+        };
+        let origin = self.server.origin();
+        self.spawn(Job::Verify, async move {
+            Done::Verify(checked(&auth, &origin, &key, mirror.verify_library()).await)
+        });
     }
 
     /// Publishes `fetching` and `downloads` when they changed (the tick calls it at most every 100 ms).
@@ -910,14 +1011,14 @@ impl Engine {
                 }
                 if self.has_notice(|n| *n == SyncNotice::KeyringUnreadable)
                     && self.unpairing.is_none()
-                    && !self.is_running(|job| matches!(job, Job::Keyring | Job::Pair))
+                    && !self.is_running(|job| job == Job::Pair)
                 {
                     // The keyring could not be read: Sync now, an explicit request, reads it again (a locked wallet may
                     // show its unlock prompt; focus and the interval never read it). The startup goes on from the answer,
-                    // with this request as its follow-up poll.
-                    self.starting = true;
+                    // with this request as its follow-up poll; a read that runs already (one at a time, for a download
+                    // or a verify) answers it.
                     self.poll_again = Some(Trigger::Strong);
-                    self.start_keyring();
+                    self.read_keyring_again();
                     return;
                 }
                 self.start_poll(Trigger::Strong);
@@ -930,9 +1031,15 @@ impl Engine {
             }
             Command::Fetch { doc, pages } => {
                 self.requested.insert(doc);
-                // One priority download per document at a time, and none while a pairing may change the token.
-                if self.downloading(doc) || self.is_running(|job| job == Job::Pair) {
+                // One priority download per document at a time, none while a pairing may change the token, and none
+                // until the keyring has answered: it waits for the engine's read (asking for one after a failed read)
+                // instead of reading the keyring itself (B6f fix round 1).
+                if self.downloading(doc)
+                    || self.is_running(|job| job == Job::Pair)
+                    || self.waits_for_keyring()
+                {
                     self.hold(doc, Again::Fetch(pages));
+                    self.read_keyring_again();
                     return;
                 }
                 self.preempt_background(doc).await;
@@ -943,31 +1050,26 @@ impl Engine {
                     // A download of it runs: its outcome answers the retry.
                     return;
                 }
-                if self.is_running(|job| job == Job::Pair) {
+                if self.is_running(|job| job == Job::Pair) || self.waits_for_keyring() {
                     self.hold(doc, Again::Retry);
+                    self.read_keyring_again();
                     return;
                 }
                 self.preempt_background(doc).await;
                 self.start_retry(doc);
             }
             Command::Verify => {
-                // One at a time: the running one's outcome answers this request too.
-                if self.is_running(|job| job == Job::Verify) {
+                // One at a time: the running (or waiting) one's outcome answers this request too.
+                if self.is_running(|job| job == Job::Verify) || self.verify_waiting {
                     return;
                 }
-                // None while a pairing may change the device token, and none without an account that can sync: the
-                // GUI's "Verify library" learns it ended either way (B6 review M1).
-                let account = self.account_job();
-                let Some((auth, mirror, key)) =
-                    account.filter(|_| !self.is_running(|job| job == Job::Pair))
-                else {
-                    self.emit(SyncEvent::VerifyFailed);
+                if self.waits_for_keyring() {
+                    // It waits for the keyring's answer, as a download does (B6f fix round 1).
+                    self.verify_waiting = true;
+                    self.read_keyring_again();
                     return;
-                };
-                let origin = self.server.origin();
-                self.spawn(Job::Verify, async move {
-                    Done::Verify(checked(&auth, &origin, &key, mirror.verify_library()).await)
-                });
+                }
+                self.start_verify();
             }
             Command::Schedule(schedule) => self.timer.set(schedule),
             Command::Shutdown => {}
@@ -1044,22 +1146,11 @@ impl Engine {
 
     async fn finished(&mut self, done: Done) {
         match done {
-            Done::Keyring(result) => {
-                match result {
-                    Ok(paired) => {
-                        self.status.paired = paired;
-                        // Whether a device token is held is known again (a read that finds none answers too).
-                        self.lower(|n| *n == SyncNotice::KeyringUnreadable);
-                    }
-                    Err(error) => {
-                        // `%error` is fixed text (a D-Bus error by name only): no token, item or host.
-                        tracing::warn!(%error, "the keyring could not be read: pairing unknown until it is read");
-                        self.status.paired = false;
-                        self.raise(SyncNotice::KeyringUnreadable);
-                    }
-                }
-                self.publish();
-                self.startup_done();
+            Done::Keyring(Ok(paired)) => self.keyring_read(Some(paired)),
+            Done::Keyring(Err(error)) => {
+                // `%error` is fixed text (a D-Bus error by name only): no token, item or host.
+                tracing::warn!(%error, "the keyring could not be read: pairing unknown until it is read");
+                self.keyring_read(None);
             }
             Done::Open { key, wiped, result } => self.opened(key, wiped, result).await,
             Done::Wipe(results) => self.wiped(results),
@@ -1162,12 +1253,7 @@ impl Engine {
         }
         match job {
             // The read ended without an answer (a panic: `cancel_jobs` and Shutdown never come here): a failed read.
-            Some(Job::Keyring) => {
-                self.status.paired = false;
-                self.raise(SyncNotice::KeyringUnreadable);
-                self.publish();
-                self.startup_done();
-            }
+            Some(Job::Keyring) => self.keyring_read(None),
             Some(Job::Open) => {
                 self.opening = None;
                 self.open_failed();
@@ -1932,5 +2018,104 @@ mod tests {
             !engine.has_notice(|n| *n == SyncNotice::KeyringUnreadable),
             "whether a device token is held is known again"
         );
+    }
+
+    #[test]
+    fn requests_wait_for_the_keyrings_answer_and_a_read_without_a_token_fails_them() {
+        // B6f fix round 1: until the keyring has answered, a download, a retry and a verify wait for the engine's one
+        // read instead of reading the keyring themselves. A read that fails, or finds no device token, fails them and
+        // is not tried again for them.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        let (doc, other) = (DocId(Uuid::from_u128(1)), DocId(Uuid::from_u128(2)));
+        let reads = |engine: &Engine| {
+            engine
+                .running
+                .values()
+                .filter(|(job, _)| *job == Job::Keyring)
+                .count()
+        };
+        let ended = |events: &crossbeam_channel::Receiver<SyncEvent>| {
+            let ended: Vec<SyncEvent> = events.try_iter().collect();
+            assert_eq!(ended.len(), 3, "{ended:?}");
+            for event in [
+                SyncEvent::PayloadFailed(doc),
+                SyncEvent::PayloadFailed(other),
+                SyncEvent::VerifyFailed,
+            ] {
+                assert!(ended.contains(&event), "{event:?} in {ended:?}");
+            }
+        };
+        // Without an account that can sync, a request fails at once, as it always has, and asks for no read.
+        engine.raise(SyncNotice::KeyringUnreadable);
+        rt.block_on(engine.command(Command::Fetch {
+            doc,
+            pages: Vec::new(),
+        }));
+        rt.block_on(engine.command(Command::Verify));
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [SyncEvent::PayloadFailed(doc), SyncEvent::VerifyFailed]
+        );
+        assert!(engine.running.is_empty() && engine.fetch_again.is_empty());
+        engine.lower(|_| true);
+        // The account file's catalogue is open and the startup read runs (paired as the account file says): the
+        // requests wait for it.
+        let key = AccountKey::derive(&engine.server.origin(), "someone");
+        let account = engine.paths.account_dir(&key);
+        let store = StoreHandle::open(&account).unwrap();
+        let blobs = BlobCache::open(&account.blobs).unwrap();
+        engine.install(key, store, blobs);
+        engine.status.paired = true;
+        engine.starting = true;
+        engine.spawn(Job::Keyring, std::future::pending());
+        rt.block_on(engine.command(Command::Fetch {
+            doc,
+            pages: Vec::new(),
+        }));
+        rt.block_on(engine.command(Command::Retry(other)));
+        rt.block_on(engine.command(Command::Verify));
+        assert!(
+            events.try_recv().is_err(),
+            "nothing is answered before the keyring is"
+        );
+        assert_eq!(engine.running.len(), 1, "only the keyring read runs");
+        assert_eq!(engine.fetch_again.len(), 2, "both downloads wait");
+        // It fails: they fail with it, and no read starts for them.
+        rt.block_on(engine.cancel_jobs(|job| job == Job::Keyring));
+        rt.block_on(engine.finished(Done::Keyring(Err(SyncError::Secret(SecretError::Locked)))));
+        engine.after_jobs_changed();
+        ended(&events);
+        assert_eq!(engine.status.notice, Some(SyncNotice::KeyringUnreadable));
+        assert!(engine.fetch_again.is_empty());
+        assert!(
+            engine.running.is_empty(),
+            "a failed read is not tried again for them"
+        );
+        // While the notice shows, a request asks for the next read; the others, and Sync now, wait for that one.
+        rt.block_on(engine.command(Command::Fetch {
+            doc,
+            pages: Vec::new(),
+        }));
+        rt.block_on(engine.command(Command::Verify));
+        rt.block_on(engine.command(Command::Retry(other)));
+        rt.block_on(engine.command(Command::SyncNow));
+        assert_eq!(reads(&engine), 1, "one read answers them all");
+        assert_eq!(engine.running.len(), 1);
+        assert_eq!(
+            engine.poll_again,
+            Some(Trigger::Strong),
+            "Sync now is answered by that read"
+        );
+        assert!(events.try_recv().is_err());
+        // It finds no device token: answered (the notice goes, not paired), and they fail.
+        rt.block_on(engine.cancel_jobs(|job| job == Job::Keyring));
+        rt.block_on(engine.finished(Done::Keyring(Ok(false))));
+        engine.after_jobs_changed();
+        ended(&events);
+        assert_eq!(engine.status.notice, None);
+        assert!(!engine.status.paired);
+        assert!(engine.running.is_empty() && engine.poll_again.is_none());
     }
 }

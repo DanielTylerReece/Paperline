@@ -219,8 +219,10 @@ pub enum SyncNotice {
     /// "Keyring locked": the keyring could not be read (an unlock prompt dismissed or not answered, no Secret Service
     /// answering, a D-Bus error), so whether this computer is paired is not known. `SyncStatusSnapshot::paired` stays
     /// false and nothing is polled, but the cached library stays open: the GUI keeps showing it, with this notice,
-    /// instead of first run. Sync now reads the keyring again. The notice goes once a read answers, a pairing stores a
-    /// device token or an unpair completes. It outranks every other notice.
+    /// instead of first run. Sync now reads the keyring again, and so does a request that needs the device token
+    /// (downloading a payload, a retry, a verify), which waits for that read's answer instead of reading the keyring
+    /// itself. The notice goes once a read answers, a pairing stores a device token or an unpair completes. It
+    /// outranks every other notice.
     KeyringUnreadable,
 }
 

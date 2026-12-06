@@ -3,7 +3,8 @@
 
 use super::*;
 
-/// A download held back (while another download of the document or a pairing runs), to start when that ends.
+/// A download held back (while another download of the document or a pairing runs, or until the keyring has answered),
+/// to start when that ends.
 pub(super) enum Again {
     /// A request, with the newest request's pages first.
     Fetch(Vec<PageId>),
@@ -113,8 +114,8 @@ impl Engine {
         });
     }
 
-    /// Holds a request for `doc` back (another download of it, or a pairing, runs): a retry is kept over a request,
-    /// otherwise the newest request's pages win.
+    /// Holds a request for `doc` back (another download of it, or a pairing, runs, or the keyring has not answered): a
+    /// retry is kept over a request, otherwise the newest request's pages win.
     pub(super) fn hold(&mut self, doc: DocId, again: Again) {
         if !matches!(self.fetch_again.get(&doc), Some(Again::Retry))
             || matches!(again, Again::Retry)

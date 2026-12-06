@@ -1794,6 +1794,12 @@ fn an_unreadable_keyring_keeps_the_cached_library_says_so_and_sync_now_reads_it_
         logs.named(MSG).len() == 2
     });
     assert_eq!(handle.status().notice, Some(SyncNotice::KeyringUnreadable));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        rig.hits("/sync/v4/root"),
+        before,
+        "a failed read leaves no follow-up poll behind"
+    );
 
     keyring.refuse_reads(false);
     handle.sync_now();
@@ -1886,6 +1892,125 @@ fn an_unpair_ends_keyring_unreadable_and_both_show_while_it_waits() {
         &rig.rt,
         &rig_server(&rig.cloud)
     ));
+}
+
+#[test]
+fn a_halting_notice_hidden_by_keyring_unreadable_shows_again_once_the_keyring_answers() {
+    // B6f review m2: a catalogue from a newer Paperline halts syncing. While the keyring cannot be read, its notice hides
+    // that one; once Sync now's read answers, the halting notice shows again and still nothing is synced.
+    let rig = Rig::paired(MANUAL);
+    let paths = rig.handle.account_paths().unwrap();
+    rig.handle.shutdown();
+    wait_until(Duration::from_secs(5), "the catalogue closed", || {
+        StoreHandle::open(&paths).is_ok()
+    });
+    // `user_version` (bytes 60..64 of the SQLite header), as `a_newer_catalogue_shows_local_data_newer_and_syncs_nothing`
+    // writes it.
+    let mut bytes = std::fs::read(&paths.catalogue).unwrap();
+    bytes[60..64].copy_from_slice(&99u32.to_be_bytes());
+    std::fs::write(&paths.catalogue, bytes).unwrap();
+    let (root, tokens) = (rig.hits("/sync/"), rig.hits("/token/"));
+    let (keyring, handle, _events) = restarted_with_an_unreadable_keyring(&rig, AT_STARTUP);
+    assert!(!handle.status().paired);
+
+    keyring.refuse_reads(false);
+    handle.sync_now();
+    wait_until(Duration::from_secs(5), "the halting notice again", || {
+        handle.status().notice
+            == Some(SyncNotice::LocalDataNewer {
+                found: 99,
+                supported: 1,
+            })
+    });
+    assert!(handle.status().paired, "the keyring answered");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(handle.store().is_none());
+    assert_eq!(
+        (rig.hits("/sync/"), rig.hits("/token/")),
+        (root, tokens),
+        "halted: nothing is synced, not even after the read answered"
+    );
+    assert_eq!(keyring.reads(), 2);
+}
+
+#[test]
+fn a_download_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_ends_the_notice() {
+    // B6f fix round 1 (controller): a download needs the device token, so it asks for the engine's keyring read instead
+    // of reading the keyring itself. That read's answer is handled as Sync now's is, so the status never says the keyring
+    // could not be read while a download goes on with a token.
+    let rig = Rig::paired(MANUAL);
+    let doc = pdf_doc(&library()).id;
+    let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    let requests = rig.requests();
+    let outcome = |events: &Receiver<SyncEvent>| {
+        wait(events, Duration::from_secs(10), |e| {
+            matches!(e, SyncEvent::PayloadReady(_) | SyncEvent::PayloadFailed(_))
+        })
+    };
+
+    handle.fetch_payload(doc, Vec::new());
+    assert_eq!(outcome(&events), SyncEvent::PayloadFailed(doc));
+    let status = handle.status();
+    assert_eq!(
+        status.notice,
+        Some(SyncNotice::KeyringUnreadable),
+        "a failed read keeps the notice"
+    );
+    assert!(!status.paired);
+    assert_eq!(keyring.reads(), 2, "the download asked for one read");
+    assert_eq!(rig.requests(), requests, "nothing was asked of the server");
+
+    keyring.refuse_reads(false);
+    handle.fetch_payload(doc, Vec::new());
+    assert_eq!(outcome(&events), SyncEvent::PayloadReady(doc));
+    let status = handle.status();
+    assert_eq!(status.notice, None, "the read answered");
+    assert!(status.paired);
+    assert_eq!(
+        keyring.reads(),
+        3,
+        "one read answered the download, which used the device token it found"
+    );
+    assert_eq!(state_of(&handle, doc), DocState::Ready);
+}
+
+#[test]
+fn a_verify_while_the_keyring_is_unreadable_waits_for_its_read_and_an_answer_ends_the_notice() {
+    let rig = Rig::paired(MANUAL);
+    let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);
+    wait_until(Duration::from_secs(5), "the cached library", || {
+        handle.store().is_some()
+    });
+    let outcome = |events: &Receiver<SyncEvent>| {
+        wait(events, Duration::from_secs(10), |e| {
+            matches!(e, SyncEvent::Verified(_) | SyncEvent::VerifyFailed)
+        })
+    };
+
+    handle.verify_library();
+    assert_eq!(outcome(&events), SyncEvent::VerifyFailed);
+    assert_eq!(
+        handle.status().notice,
+        Some(SyncNotice::KeyringUnreadable),
+        "a failed read keeps the notice"
+    );
+    assert_eq!(keyring.reads(), 2, "the verify asked for one read");
+
+    keyring.refuse_reads(false);
+    handle.verify_library();
+    let event = outcome(&events);
+    assert!(matches!(event, SyncEvent::Verified(_)), "{event:?}");
+    let SyncEvent::Verified(report) = event else {
+        unreachable!()
+    };
+    assert_eq!(report.docs, 8);
+    let status = handle.status();
+    assert_eq!(status.notice, None, "the read answered");
+    assert!(status.paired);
+    assert_eq!(keyring.reads(), 3);
 }
 
 /// The document ids of a fixture library.
