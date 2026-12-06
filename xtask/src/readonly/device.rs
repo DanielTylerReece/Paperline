@@ -24,7 +24,21 @@
 //! - R5 reads every command line as the shell would: a forbidden program is found as the first
 //!   word of a command, at the start and after every separator (newline, `;`, `&`, `&&`, `|`,
 //!   `||`, `(`, `$(`, backtick, `{`) and after `-exec`; redirections, a lone `|`, `-delete`,
-//!   device paths and the boot environment are found anywhere.
+//!   device paths and the boot environment are found anywhere. A template file or build script
+//!   that exists must have its region. The build script composes the backup command lines from
+//!   two sources only: its region, scanned like the template file, and the data file's roots,
+//!   which it checks against its own character rules. Outside the region every string literal
+//!   may hold only format placeholders, spaces and colons, and the script may not declare a
+//!   module (inline, from a file or with `#[path]`), use a macro that makes text (`stringify!`,
+//!   `concat!`, `include!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`), hold a
+//!   byte or C string, hold a char literal other than `/ . _ -`, or read any input but the data
+//!   file (`read_to_string(DATA)`) and `var(OUT_DIR)`. The gate also reads that data file,
+//!   `tablet-backup-set.toml`, and checks every root itself (the build script's rules: the
+//!   character set, the components, the never-read roots, no overlap; plus R5's fragments), so
+//!   text read from the data file reaches a command line as roots the gate has checked. The
+//!   gate does not read the build script's code: any other use of the data file's text, and
+//!   characters computed at run time (a `char` made from a number), are left to review and to
+//!   the template tests.
 //! - The rest is textual on purpose: obvious, and a false positive is fixed by rewording a
 //!   comment.
 
@@ -35,6 +49,8 @@ use std::path::{Path, PathBuf};
 const WIRE: &str = "crates/pl-device/src/ssh/wire.rs";
 const TEMPLATES: &str = "crates/pl-device/src/ssh/templates.rs";
 const BUILD: &str = "crates/pl-device/build.rs";
+/// The backup set the build script turns into the backup command lines; the gate checks its roots.
+const BACKUP_SET: &str = "crates/pl-device/tablet-backup-set.toml";
 const DEVICE_CRATE: &str = "crates/pl-device";
 const DEVICE_SRC: &str = "crates/pl-device/src";
 /// Test-only crates: they hold the fixture server, which needs the SSH crates.
@@ -529,12 +545,31 @@ fn findings(repo_root: &Path) -> Vec<String> {
             Err(_) => continue,
         };
         let regions = command_regions(&text);
-        if regions.is_empty() && required && device_crate {
+        // A file that exists must have its region: without one it would pass unscanned. Only a
+        // missing build script is optional (the crate may have none).
+        if regions.is_empty() {
             findings.push(format!("{rel}: no `{BEGIN}` … `{END}` region (R5)"));
         }
         let region = regions.join("\n");
         for problem in shell_problems(&region) {
             findings.push(format!("{rel}: command line {problem} (R5)"));
+        }
+        if rel == BUILD {
+            for problem in build_script_problems(&text) {
+                findings.push(format!("{rel}: {problem} (R5)"));
+            }
+            // The roots the build script splices into the lines: checked here, not by trusting
+            // the build script's own checks.
+            match std::fs::read_to_string(repo_root.join(BACKUP_SET)) {
+                Ok(set) => {
+                    for problem in backup_set_problems(&set) {
+                        findings.push(format!("{BACKUP_SET}: {problem} (R5)"));
+                    }
+                }
+                Err(_) => findings.push(format!(
+                    "{BACKUP_SET}: the backup set is missing or unreadable (R5)"
+                )),
+            }
         }
     }
     findings
@@ -1523,6 +1558,276 @@ fn string_literals(text: &str) -> Vec<String> {
     literals
 }
 
+/// R5 for the build script: every text that can reach a generated command line must sit in the
+/// scanned region. Outside it, every string literal may hold only format placeholders, spaces
+/// and colons (`placeholder_only`); anywhere in the script, `build_token_problems` refuses
+/// modules, `#[path]`, text-making macros, byte and C strings, char literals other than the
+/// path characters, and reads of any input but the data file and `OUT_DIR`. One phrase per
+/// problem.
+fn build_script_problems(text: &str) -> Vec<String> {
+    let outside = outside_regions(text);
+    let mut problems = BTreeSet::new();
+    for literal in string_literals(&outside) {
+        if !placeholder_only(&literal) {
+            let shown: String = literal.chars().take(40).collect();
+            problems.insert(format!(
+                "a string literal outside the command-line region holds text: {shown:?}"
+            ));
+        }
+    }
+    match text.parse::<TokenStream>() {
+        Ok(stream) => build_token_problems(stream, &mut problems),
+        Err(_) => {
+            problems.insert("cannot be read as Rust tokens".to_owned());
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// R5 for the backup set: the gate checks every root itself, with the build script's rules (the
+/// character set `[A-Za-z0-9._/-]`, 1-64 bytes, relative, no empty component, none made only
+/// of dots, none starting with `-`; never `var` or `boot` or anything on, above or below them;
+/// never in `dev`, `proc` or `sys`; no root inside another) and R5's fragments. So a root that
+/// reaches a command line has been checked here, whatever the build script's own code accepts.
+/// One phrase per problem.
+fn backup_set_problems(text: &str) -> Vec<String> {
+    let table: toml::Table = match text.parse() {
+        Ok(table) => table,
+        Err(_) => return vec!["is not TOML".to_owned()],
+    };
+    let mut problems = Vec::new();
+    if table.keys().any(|key| key != "roots") {
+        problems.push("holds a key other than roots (only the key roots is allowed)".to_owned());
+    }
+    let Some(list) = table.get("roots").and_then(toml::Value::as_array) else {
+        problems.push("roots must be an array of strings".to_owned());
+        return problems;
+    };
+    if list.is_empty() {
+        problems.push("lists no root".to_owned());
+    }
+    let mut roots = Vec::new();
+    for value in list {
+        let Some(root) = value.as_str() else {
+            problems.push("holds a root that is not a string".to_owned());
+            continue;
+        };
+        problems.extend(
+            root_problems(root)
+                .into_iter()
+                .map(|why| format!("root {root:?} {why}")),
+        );
+        roots.push(root);
+    }
+    for (i, a) in roots.iter().enumerate() {
+        for b in roots.iter().skip(i + 1) {
+            if a == b || below(a, b) || below(b, a) {
+                problems.push(format!("roots {a:?} and {b:?} overlap"));
+            }
+        }
+    }
+    problems
+}
+
+/// What is wrong with one backup root, by the build script's rules and R5's fragments.
+fn root_problems(root: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let plain = root
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    let parts = root
+        .split('/')
+        .all(|part| !part.is_empty() && !part.bytes().all(|b| b == b'.') && !part.starts_with('-'));
+    if root.is_empty() || root.len() > 64 || !plain || !parts {
+        problems.push("is not a plain relative path".to_owned());
+    }
+    let near = |never: &&str| root == *never || below(root, never) || below(never, root);
+    if ["var", "boot"].iter().any(near) {
+        problems.push("is var or boot or below them, where the boot partition lives".to_owned());
+    }
+    let inside = |fs: &&str| root == *fs || below(fs, root);
+    if ["dev", "proc", "sys"].iter().any(inside) {
+        problems.push("is in a kernel or device filesystem (dev, proc, sys)".to_owned());
+    }
+    // Spliced between slashes and spaces in a command line, as R5 reads it.
+    let spliced = format!("/{root}/");
+    for fragment in SHELL_FRAGMENTS {
+        if spliced.contains(fragment) {
+            problems.push(format!("contains {fragment:?}"));
+        }
+    }
+    problems
+}
+
+/// True when `child` is below `parent`.
+fn below(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The char literals the build script may hold: path characters for its root checks. None of
+/// them can redirect, chain, quote or substitute.
+const BUILD_CHARS: [&str; 8] = ["'/'", "'.'", "'_'", "'-'", "b'/'", "b'.'", "b'_'", "b'-'"];
+
+/// Names that read input (a file, a folder, the environment, the arguments, stdin, another
+/// program, the network). The build script may call only `read_to_string(DATA)` and
+/// `var(OUT_DIR)`.
+const INPUT_READS: [&str; 14] = [
+    "read",
+    "read_dir",
+    "read_link",
+    "File",
+    "OpenOptions",
+    "var_os",
+    "vars",
+    "vars_os",
+    "args",
+    "args_os",
+    "stdin",
+    "Command",
+    "TcpStream",
+    "UnixStream",
+];
+
+/// The token rules of `build_script_problems`, over `stream` and every group in it.
+fn build_token_problems(stream: TokenStream, problems: &mut BTreeSet<String>) {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let name = ident_name(ident);
+                let next = trees.get(at + 1);
+                let bang = matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                if bang && TEXT_MACROS.contains(&name.as_str()) {
+                    problems.insert(format!("makes text with a macro: {name}!"));
+                }
+                if name == "mod" {
+                    problems.insert(
+                        "declares a module: its text would escape the scan (mod)".to_owned(),
+                    );
+                }
+                let only = |argument: &str| {
+                    matches!(next, Some(TokenTree::Group(group))
+                        if group.delimiter() == Delimiter::Parenthesis
+                            && group.stream().to_string() == argument)
+                };
+                let unexpected_read = (name == "read_to_string" && !only("DATA"))
+                    || (name == "var" && !only("OUT_DIR"))
+                    || INPUT_READS.contains(&name.as_str());
+                if unexpected_read {
+                    problems.insert(format!(
+                        "reads input other than the data file and OUT_DIR: {name}"
+                    ));
+                }
+            }
+            TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                // `#[path = …]` or `#![path = …]`.
+                let group = match (trees.get(at + 1), trees.get(at + 2)) {
+                    (Some(TokenTree::Group(group)), _) => Some(group),
+                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(group)))
+                        if bang.as_char() == '!' =>
+                    {
+                        Some(group)
+                    }
+                    _ => None,
+                };
+                let path = group.is_some_and(|group| {
+                    group.delimiter() == Delimiter::Bracket
+                        && matches!(group.stream().into_iter().next(),
+                            Some(TokenTree::Ident(ident)) if ident_name(&ident) == "path")
+                });
+                if path {
+                    problems.insert("uses #[path]: a module file would escape the scan".to_owned());
+                }
+            }
+            TokenTree::Literal(literal) => {
+                let repr = literal.to_string();
+                let byte_or_c = ["b\"", "br\"", "br#", "c\"", "cr\"", "cr#"]
+                    .iter()
+                    .any(|prefix| repr.starts_with(prefix));
+                if byte_or_c {
+                    problems.insert(format!("holds a byte or C string: {repr}"));
+                }
+                let char_literal = repr.starts_with('\'') || repr.starts_with("b'");
+                if char_literal && !BUILD_CHARS.contains(&repr.as_str()) {
+                    problems.insert(format!(
+                        "holds the char literal {repr} (only / . _ - are allowed)"
+                    ));
+                }
+            }
+            TokenTree::Group(group) => build_token_problems(group.stream(), problems),
+            TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+/// Macros that turn tokens, files or the environment into text, which no literal check sees.
+const TEXT_MACROS: [&str; 7] = [
+    "concat",
+    "env",
+    "include",
+    "include_bytes",
+    "include_str",
+    "option_env",
+    "stringify",
+];
+
+/// The lines of `text` outside every command-line region, markers excluded.
+fn outside_regions(text: &str) -> String {
+    let mut inside = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        match line.trim() {
+            BEGIN => inside = true,
+            END => inside = false,
+            _ if inside => {}
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Whether `literal` is made only of format placeholders (`{}`, `{name}` or `{0}`, each with an
+/// optional `:?` or `:#?`), spaces and colons. Colons separate a file name from an error in the
+/// build script's messages; a colon cannot redirect, chain or start a program. Newlines, tabs
+/// and every other character are refused: a separator between two scanned texts could start a
+/// new command.
+fn placeholder_only(literal: &str) -> bool {
+    let mut rest = literal;
+    loop {
+        let Some(c) = rest.chars().next() else {
+            return true;
+        };
+        if c == ' ' || c == ':' {
+            rest = rest.get(1..).unwrap_or_default();
+            continue;
+        }
+        let Some(open) = rest.strip_prefix('{') else {
+            return false;
+        };
+        let Some((inner, after)) = open.split_once('}') else {
+            return false;
+        };
+        let (argument, spec) = inner.split_once(':').unwrap_or((inner, ""));
+        let named = argument
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && argument
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let numbered = argument.chars().all(|c| c.is_ascii_digit());
+        if !(named || numbered) || !matches!(spec, "" | "?" | "#?") {
+            return false;
+        }
+        rest = after;
+    }
+}
+
 /// Lines between the command-line markers.
 fn command_regions(text: &str) -> Vec<&str> {
     let mut inside = false;
@@ -2310,5 +2615,332 @@ mod tests {
             ),
             ["x\ny\t\"z\"AB", "cd"]
         );
+    }
+
+    /// A build script shaped like `crates/pl-device/build.rs`: all text in the command-line
+    /// region; outside it, literals hold only placeholders, spaces and colons.
+    const GOOD_BUILD: &str = r#"// BEGIN COMMAND LINES
+const HEAD: &str = "cd / && s=0 && for r in ";
+const TAIL: &str = "; do if [ -e \"$r\" ]; then du -sk \"$r\" || s=1; fi; done; exit $s";
+const DATA: &str = "tablet-backup-set.toml";
+const SEP: &str = " ";
+// END COMMAND LINES
+fn main() -> Result<(), String> {
+    // A comment outside the region may say anything: "rm -rf" > x.
+    let joined = [DATA].join(SEP);
+    let line = format!("{HEAD}{joined}{TAIL}");
+    let text = std::fs::read_to_string(DATA).map_err(|e| format!("{DATA}: {e}"))?;
+    let shown = format!("{}: {line:?} {text:#?} {0}", DATA);
+    let _ = (shown, " ");
+    Ok(())
+}
+"#;
+
+    /// A backup set like the real one.
+    const GOOD_SET: &str = "roots = [\"home/root\", \"etc\", \"usr/local\"]\n";
+
+    /// The device findings for a repository whose build script is `text` (with `GOOD_SET`).
+    fn build_findings(text: &str) -> String {
+        rules(&findings(
+            repo(&[(BUILD, text), (BACKUP_SET, GOOD_SET)]).path(),
+        ))
+    }
+
+    /// The device findings for a repository with `GOOD_BUILD` and the backup set `set`.
+    fn set_findings(set: &str) -> String {
+        rules(&findings(
+            repo(&[(BUILD, GOOD_BUILD), (BACKUP_SET, set)]).path(),
+        ))
+    }
+
+    #[test]
+    fn a_build_script_with_all_its_text_in_the_region_passes() {
+        assert_eq!(build_findings(GOOD_BUILD), "");
+    }
+
+    /// The D4 review's three mutations of the build script (Important 1): each fails the gate.
+    #[test]
+    fn the_reviewed_build_script_mutations_are_found() {
+        // 1. A deleting find action inside the region.
+        let delete = GOOD_BUILD.replace("du -sk", "find . -delete -o du -sk");
+        assert!(
+            build_findings(&delete).contains("command line contains \"-delete\" (R5)"),
+            "{}",
+            build_findings(&delete)
+        );
+        // 2. A redirection appended to the composition in main, outside the region.
+        let redirect = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL} > x\"");
+        assert_ne!(redirect, GOOD_BUILD);
+        assert!(
+            build_findings(&redirect).contains("outside the command-line region holds text"),
+            "{}",
+            build_findings(&redirect)
+        );
+        // 3. The markers renamed (no region any more) and rm in the tail.
+        let renamed = GOOD_BUILD
+            .replace("// BEGIN COMMAND LINES", "// BEGIN LINES")
+            .replace("// END COMMAND LINES", "// END LINES")
+            .replace("du -sk", "rm -rf");
+        let found = build_findings(&renamed);
+        assert!(found.contains("no `// BEGIN COMMAND LINES`"), "{found}");
+        assert!(
+            found.contains("outside the command-line region holds text"),
+            "{found}"
+        );
+    }
+
+    /// An existing build script must have its region; only a missing build script is optional.
+    #[test]
+    fn a_build_script_without_its_region_fails() {
+        let found = build_findings("fn main() {}\n");
+        assert!(
+            found.contains("build.rs: no `// BEGIN COMMAND LINES`"),
+            "{found}"
+        );
+        assert!(!rules(&findings(repo(&[]).path())).contains("build.rs"));
+    }
+
+    #[test]
+    fn literals_outside_the_region_may_hold_only_placeholders_spaces_and_colons() {
+        for good in [
+            "",
+            " ",
+            "{}",
+            "{e}",
+            "{0}{1}",
+            "{DATA}: {e}",
+            "{root:?} {b:#?}",
+            "{HEAD}{joined}{TAIL}",
+            "{_x:}",
+        ] {
+            assert!(placeholder_only(good), "{good:?}");
+        }
+        for bad in [
+            "x", "{a} b", "{{", "}}", "{a:>8}", "{a", "a}", "{a.b}", "{-}", "{a}>{b}", "{a};{b}",
+            "{a}|{b}", "{a}\n{b}", "{a}\t{b}", "{a}&{b}",
+        ] {
+            assert!(!placeholder_only(bad), "{bad:?}");
+        }
+        // Escapes are read: "\x3e" is a `>`.
+        let escaped = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL}\\x3ex\"");
+        assert!(build_findings(&escaped).contains("holds text"));
+        // Byte strings and raw strings are literals too.
+        for literal in ["b\"etc > x\"", "r\"> x\"", "r#\"> x\"#"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({literal}, shown);"),
+            );
+            assert!(build_findings(&text).contains("holds text"), "{literal}");
+        }
+    }
+
+    /// The D4 re-review's route (Important 1): a module of the build script lives in a file the
+    /// gate never reads, so its text would reach a command line through a placeholder-only
+    /// format. Inline modules and `#[path]` are found too.
+    #[test]
+    fn modules_of_the_build_script_are_found() {
+        let text = GOOD_BUILD
+            .replace("fn main()", "mod d4rr_extra;\nfn main()")
+            .replace(
+                "{HEAD}{joined}{TAIL}\"",
+                "{HEAD}{joined}{TAIL}{}\", d4rr_extra::T",
+            );
+        assert_ne!(text, GOOD_BUILD);
+        let dir = repo(&[
+            (BUILD, &text),
+            (
+                "crates/pl-device/d4rr_extra.rs",
+                "pub const T: &str = \" > x\";\n",
+            ),
+        ]);
+        let found = rules(&findings(dir.path()));
+        assert!(found.contains("declares a module"), "{found}");
+        for shape in [
+            "mod inline {\n    pub const T: &str = \"\";\n}",
+            "#[path = \"x.rs\"]\nmod other;",
+        ] {
+            let found =
+                build_findings(&GOOD_BUILD.replace("fn main()", &format!("{shape}\nfn main()")));
+            assert!(found.contains("declares a module"), "{shape}: {found}");
+        }
+        let found =
+            build_findings(&GOOD_BUILD.replace("fn main()", "#[path = \"x.rs\"]\nfn main()"));
+        assert!(found.contains("#[path]"), "{found}");
+    }
+
+    #[test]
+    fn byte_and_c_strings_in_the_build_script_are_found() {
+        for literal in ["b\"{a}\"", "br\"{a}\"", "c\"{a}\""] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({literal}, shown);"),
+            );
+            let found = build_findings(&text);
+            assert!(found.contains("byte or C string"), "{literal}: {found}");
+        }
+    }
+
+    /// A char literal other than the path characters `/ . _ -` is found: a `'>'` handed to a
+    /// placeholder-only format would add a redirection (the re-review's M5).
+    #[test]
+    fn char_literals_outside_the_path_characters_are_found() {
+        let text = GOOD_BUILD.replace("{HEAD}{joined}{TAIL}\"", "{HEAD}{joined}{TAIL}{}\", '>'");
+        let found = build_findings(&text);
+        assert!(found.contains("char literal '>'"), "{found}");
+        for bad in ["'>'", "b'>'", "'|'", "' '", "'\\n'", "'\\x3e'"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({bad}, shown);"),
+            );
+            assert!(build_findings(&text).contains("char literal"), "{bad}");
+        }
+        for good in ["'/'", "'.'", "'_'", "'-'", "b'/'", "b'.'", "b'_'", "b'-'"] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({good}, shown);"),
+            );
+            assert_eq!(build_findings(&text), "", "{good}");
+        }
+    }
+
+    /// The build script reads only the data file and OUT_DIR: text from another file, the
+    /// environment, the arguments, stdin or another program would reach a command line unscanned.
+    #[test]
+    fn inputs_other_than_the_data_file_and_out_dir_are_found() {
+        for call in [
+            "std::fs::read_to_string(OTHER)",
+            "std::fs::read(DATA)",
+            "std::fs::File::open(DATA)",
+            "std::fs::OpenOptions::new()",
+            "std::fs::read_dir(DATA)",
+            "std::fs::read_link(DATA)",
+            "std::env::var(DATA)",
+            "std::env::var_os(DATA)",
+            "std::env::vars()",
+            "std::env::args()",
+            "std::io::stdin()",
+            "std::process::Command::new(DATA)",
+        ] {
+            let text = GOOD_BUILD.replace(
+                "let _ = (shown, \" \");",
+                &format!("let _ = ({call}, shown);"),
+            );
+            assert!(build_findings(&text).contains("reads input"), "{call}");
+        }
+        let out_dir = GOOD_BUILD.replace(
+            "let _ = (shown, \" \");",
+            "let _ = (std::env::var(OUT_DIR), shown);",
+        );
+        assert_eq!(build_findings(&out_dir), "");
+    }
+
+    /// The gate checks the backup set's roots itself (the D4 re-review 2's Minor 1): a root
+    /// holding `>` fails, whatever the build script would accept.
+    #[test]
+    fn a_root_holding_shell_text_fails_the_gate() {
+        let found = set_findings("roots = [\"etc\", \"usr/local>x\"]\n");
+        assert!(
+            found.contains("tablet-backup-set.toml: root \"usr/local>x\""),
+            "{found}"
+        );
+        assert!(found.contains("(R5)"), "{found}");
+    }
+
+    /// The re-review's M7: the real build script with its character check relaxed accepts a
+    /// root holding `>`; the gate refuses the root from the data file all the same.
+    #[test]
+    fn a_relaxed_build_script_and_a_shell_root_fail_the_gate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let real = std::fs::read_to_string(root.join(BUILD)).unwrap();
+        let strict = "b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')";
+        assert!(
+            real.contains(strict),
+            "the build script's character check moved"
+        );
+        let relaxed = real.replace(strict, "b.is_ascii_graphic()");
+        let set = "roots = [\"home/root\", \"etc\", \"usr/local>x\"]\n";
+        let found = rules(&findings(
+            repo(&[(BUILD, &relaxed), (BACKUP_SET, set)]).path(),
+        ));
+        assert!(
+            found.contains("root \"usr/local>x\" is not a plain relative path"),
+            "{found}"
+        );
+        assert_eq!(
+            rules(&findings(
+                repo(&[(BUILD, &relaxed), (BACKUP_SET, GOOD_SET)]).path()
+            )),
+            "",
+            "the relaxed script alone passes: the gate reads no build-script logic"
+        );
+    }
+
+    #[test]
+    fn every_root_the_build_script_refuses_fails_the_gate() {
+        for (set, why) in [
+            ("roots = [\"../etc\"]", "not a plain relative path"),
+            ("roots = [\"/etc\"]", "not a plain relative path"),
+            ("roots = [\"-rf\"]", "not a plain relative path"),
+            ("roots = [\".\"]", "not a plain relative path"),
+            ("roots = [\"etc/...\"]", "not a plain relative path"),
+            ("roots = [\"etc//x\"]", "not a plain relative path"),
+            ("roots = [\"etc; rm\"]", "not a plain relative path"),
+            ("roots = [\"etc $(x)\"]", "not a plain relative path"),
+            ("roots = [\"\"]", "not a plain relative path"),
+            ("roots = [\"var\"]", "boot partition"),
+            ("roots = [\"var/lib/uboot\"]", "boot partition"),
+            ("roots = [\"var/log\"]", "boot partition"),
+            ("roots = [\"boot/efi\"]", "boot partition"),
+            ("roots = [\"proc\"]", "kernel or device filesystem"),
+            ("roots = [\"sys/kernel\"]", "kernel or device filesystem"),
+            ("roots = [\"dev\"]", "kernel or device filesystem"),
+            ("roots = [\"etc/uboot\"]", "contains \"uboot\""),
+            ("roots = [\"usr/dev/x\"]", "contains \"/dev/\""),
+            ("roots = [\"etc\", \"etc/hosts\"]", "overlap"),
+            ("roots = [\"etc\", \"etc\"]", "overlap"),
+            ("roots = []", "no root"),
+            ("roots = [\"etc\", 1]", "not a string"),
+            ("other = 1", "only the key roots"),
+            ("roots = \"etc\"", "array of strings"),
+            ("roots = [", "not TOML"),
+        ] {
+            let found = set_findings(&format!("{set}\n"));
+            assert!(
+                found.contains(why) && found.contains("(R5)"),
+                "{set}: {found}"
+            );
+        }
+        // The spec's strict list (option a) passes, so switching to it needs no gate change.
+        let strict = "roots = [\"home/root/.local/share/remarkable/xochitl\", \"home/root/.config/remarkable\", \"home/root/rmfakecloud\", \"usr/local/share/ca-certificates\", \"etc/ssl/certs\", \"etc/systemd/system\", \"etc/hosts\"]\n";
+        assert_eq!(set_findings(strict), "");
+    }
+
+    /// A build script without its data file fails: the roots would go unchecked.
+    #[test]
+    fn a_build_script_without_its_backup_set_fails() {
+        let found = rules(&findings(repo(&[(BUILD, GOOD_BUILD)]).path()));
+        assert!(
+            found.contains("tablet-backup-set.toml: the backup set is missing"),
+            "{found}"
+        );
+    }
+
+    /// Macros that make text from tokens, files or the environment would bypass the literal
+    /// check, so the build script may not use them.
+    #[test]
+    fn text_making_macros_in_the_build_script_are_found() {
+        for call in [
+            "stringify!(rm)",
+            "concat!(1, 2)",
+            "include_str!(DATA)",
+            "include_bytes!(DATA)",
+            "include!(DATA)",
+            "env!(DATA)",
+            "option_env!(DATA)",
+        ] {
+            let text = GOOD_BUILD.replace("Ok(())", &format!("let _ = {call};\n    Ok(())"));
+            let found = build_findings(&text);
+            assert!(found.contains("makes text with a macro"), "{call}: {found}");
+        }
     }
 }

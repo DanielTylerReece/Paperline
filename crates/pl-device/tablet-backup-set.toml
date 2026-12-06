@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# What a tablet backup copies (spec §11.4). Paths are relative to the tablet's `/`.
+# build.rs reads this file at BUILD time and turns it into fixed command lines, so changing it
+# changes the commands Paperline can run on the tablet: review it like code.
+#
+# Default: the superset the tablet-switch runbook backs up (open decision #6, option b):
+# all of /home/root, /etc and /usr/local. It covers the document store, the app configuration
+# and whatever the rmfakecloud proxy installer changes. A root that does not exist on the tablet
+# is skipped (/usr/local exists only after the proxy installer ran). Confirmed on the tablet in F6.
+# This default (b) is pending the maintainer's confirmation (open decision D-1); option (a) below
+# is a one-line change.
+#
+# With these roots the local backup holds /etc/shadow (the tablet's root password hash) and the
+# tablet's SSH host private keys, in 0600 files inside 0700 folders: keep the backup folder private.
+#
+# Never add var or boot or anything below them: the tablet's boot partition is left alone (it is
+# mounted at /var/lib/uboot on a reMarkable 2), and build.rs refuses those roots. It also refuses
+# dev, proc and sys and anything below them: reading some kernel files changes the tablet's state.
+#
+# Alternative, the strict list of spec §11.4 (option a); replace the line below with:
+# roots = ["home/root/.local/share/remarkable/xochitl", "home/root/.config/remarkable",
+#          "home/root/rmfakecloud", "usr/local/share/ca-certificates", "etc/ssl/certs",
+#          "etc/systemd/system", "etc/hosts"]
+roots = ["home/root", "etc", "usr/local"]
