@@ -17,7 +17,13 @@ if(PAPERLINE_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Qml Quick QuickTest Test)
+option(PAPERLINE_TEST_SEAMS "Build pl_bridge with the C++/QML test seams (feature test-seams)" ON)
+set(PAPERLINE_PROFILING OFF CACHE STRING "Tracy profiling: OFF, tsc or fallback")
+set_property(CACHE PAPERLINE_PROFILING PROPERTY STRINGS OFF tsc fallback)
+
+# No Network module: the app holds no network class (readonly-gate rule app-network); the
+# single-instance guard (app/src/singleinstance.cpp) uses a plain AF_UNIX socket.
+find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickTest ShaderTools Svg Test)
 qt_standard_project_setup(REQUIRES 6.12)
 # QML modules land in <build dir>/qml/<URI path>, which qmllint and the QML engine expect.
 set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml)
@@ -34,13 +40,34 @@ FetchContent_Declare(CxxQt
 )
 FetchContent_MakeAvailable(Corrosion CxxQt)
 
-cxx_qt_import_crate(MANIFEST_PATH Cargo.toml CRATES pl_bridge LOCKED QT_MODULES Qt::Core Qt::Qml)
+# The bridge's cargo features: the test seams (development builds; packaging turns them off) and Tracy.
+set(PAPERLINE_BRIDGE_FEATURES "")
+if(PAPERLINE_TEST_SEAMS)
+  list(APPEND PAPERLINE_BRIDGE_FEATURES test-seams)
+endif()
+if(PAPERLINE_PROFILING STREQUAL "tsc")
+  list(APPEND PAPERLINE_BRIDGE_FEATURES profiling)
+elseif(PAPERLINE_PROFILING STREQUAL "fallback")
+  list(APPEND PAPERLINE_BRIDGE_FEATURES profiling profiling-vm)
+elseif(NOT PAPERLINE_PROFILING STREQUAL "OFF")
+  message(FATAL_ERROR "PAPERLINE_PROFILING must be OFF, tsc or fallback, not '${PAPERLINE_PROFILING}'")
+endif()
+# CRATE_TYPES and FEATURES are Corrosion options; cxx_qt_import_crate forwards every argument it does not parse.
+cxx_qt_import_crate(MANIFEST_PATH Cargo.toml CRATES pl_bridge LOCKED CRATE_TYPES staticlib
+  FEATURES ${PAPERLINE_BRIDGE_FEATURES} QT_MODULES Qt::Core Qt::Qml)
+# The commit shown in About (SET-05): a configure-time value, so reconfigure to refresh it.
+execute_process(COMMAND git -C ${CMAKE_SOURCE_DIR} rev-parse --short=12 HEAD
+  OUTPUT_VARIABLE PAPERLINE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT PAPERLINE_COMMIT)
+  set(PAPERLINE_COMMIT unknown)
+endif()
+corrosion_set_env_vars(pl_bridge "PAPERLINE_COMMIT=${PAPERLINE_COMMIT}")
 # The bridge staticlib carries MuPDF and the C libraries MuPDF vendors (FreeType, zlib, libjpeg, jbig2dec). Without
 # this option the linker exports every one of their symbols that a system library references, and at run time
 # libQt6Gui, libfontconfig, libharfbuzz, libfreetype itself, libpng and libQt6Core bind to MuPDF's copies instead of
 # /usr/lib. --exclude-libs keeps all of that archive's symbols out of the dynamic symbol table; MuPDF still calls its
 # own copies, and the system libraries call theirs. An interface option of pl_bridge, so every executable that links
-# the archive (directly or through paperline_ui) gets it; the exports_<target> tests at the end of this file check it.
+# the archive (directly or through paperline_ui) gets it; the exports_all test at the end of this file checks it.
 target_link_options(pl_bridge INTERFACE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:pl_bridge-static>")
 if(PAPERLINE_SANITIZE)
   # The bridge C++ (cxx-qt glue, moc output, cxx and cxx-qt-lib, the QML plugin) and the C of every -sys crate
@@ -110,6 +137,8 @@ if(NOT PAPERLINE_VERSION STREQUAL PROJECT_VERSION)
     "'${PAPERLINE_VERSION}' ([workspace.package] in Cargo.toml); keep the two equal")
 endif()
 
+# The bundled fonts next to the build (app/CMakeLists.txt copies them; main.cpp and the tests load them).
+set(PAPERLINE_FONT_BUILD_DIR ${CMAKE_BINARY_DIR}/share/paperline/fonts)
 add_subdirectory(app)
 
 include(CTest)
@@ -144,9 +173,12 @@ if(BUILD_TESTING)
   if(NOT PAPERLINE_BRIDGE_EXECUTABLES OR NOT CMAKE_NM)
     message(FATAL_ERROR "exports checks: no executable registered by paperline_link_ui, or CMAKE_NM is not set")
   endif()
+  # One test for every executable: the bridge archive is read once (it is large; tests/check-exports.sh).
+  set(PAPERLINE_EXECUTABLE_FILES "")
   foreach(target IN LISTS PAPERLINE_EXECUTABLES)
-    add_test(NAME exports_${target}
-      COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check-exports.sh ${CMAKE_NM} $<TARGET_FILE:${target}>
-              $<TARGET_FILE:pl_bridge-static>)
+    list(APPEND PAPERLINE_EXECUTABLE_FILES $<TARGET_FILE:${target}>)
   endforeach()
+  add_test(NAME exports_all
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check-exports.sh ${CMAKE_NM} $<TARGET_FILE:pl_bridge-static>
+            ${PAPERLINE_EXECUTABLE_FILES})
 endif()

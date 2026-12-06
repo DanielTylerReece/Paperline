@@ -7,7 +7,7 @@ set -euo pipefail
 
 is_source() {
   case "$1" in
-    *.rs | *.cpp | *.h | *.qml | *.sh | *.cmake | *.toml | *.yml | *.yaml | CMakeLists.txt | */CMakeLists.txt | .githooks/*) return 0 ;;
+    *.rs | *.cpp | *.h | *.qml | *.vert | *.frag | *.sh | *.cmake | *.toml | *.yml | *.yaml | CMakeLists.txt | */CMakeLists.txt | .githooks/*) return 0 ;;
     *) return 1 ;;
   esac
 }

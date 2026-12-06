@@ -51,6 +51,7 @@ enum PumpCmd {
     /// The engine was replaced (or removed): follow its events and probe for its store.
     Engine,
     /// The seam store was installed.
+    #[cfg(any(test, feature = "test-seams"))]
     Store,
     /// Stop the pump.
     Stop,
@@ -263,10 +264,7 @@ impl SyncHub {
     }
 
     /// Installs a synthetic store (test seams): it wins over the engine's.
-    #[allow(
-        dead_code,
-        reason = "called by the seams' install_library (test-seams builds; ffi_core::seam_library, Task E1b, Step 15)"
-    )]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn install_seam_store(
         &self,
         store: StoreHandle,
@@ -484,6 +482,7 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
                     // Forced: a new engine can bring another account's store (the ticks follow it).
                     refresh(shared, &mut state, true);
                 }
+                #[cfg(any(test, feature = "test-seams"))]
                 Ok(PumpCmd::Store) => refresh(shared, &mut state, true),
                 Ok(PumpCmd::Stop) | Err(_) => return,
             },

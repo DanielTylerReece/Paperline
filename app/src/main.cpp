@@ -2,18 +2,33 @@
 #include <QtCore/QCommandLineOption>
 #include <QtCore/QCommandLineParser>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDir>
+#include <QtCore/QFileInfo>
 #include <QtCore/QMetaObject>
 #include <QtCore/QObject>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
+#include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtCore/QtLogging>
+#include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QWindow>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/qqmlextensionplugin.h>
 #include <QtQuick/QQuickWindow>
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
+
+#include "bridgeinstances.h"
+#include "pl_bridge/src/ffi_core.cxxqt.h"
+#include "pl_bridge/src/library.cxxqt.h"
+#include "singleinstance.h"
+#include "thumbprovider.h"
+#include "windows.h"
 
 Q_IMPORT_QML_PLUGIN(PaperlinePlugin)
 Q_IMPORT_QML_PLUGIN(Paperline_StylePlugin)
@@ -74,13 +89,72 @@ void armSmoke(QQmlApplicationEngine &engine)
                     qPrintable(QCoreApplication::applicationVersion()), qPrintable(rustVersion));
                 smokeFailed = true;
             }
-            // The first frame also runs PageCanvas::updatePaintNode.
             QObject::connect(
                 window, &QQuickWindow::frameSwapped, &engine,
                 [] { queueExit(smokeFailed ? EXIT_FAILURE : EXIT_SUCCESS); },
                 Qt::SingleShotConnection);
         });
 }
+
+// The bundled fonts (spec §8.9): $PAPERLINE_FONT_DIR, else an installed tree's
+// ../share/paperline/fonts, else the copy next to the build.
+QString fontDir()
+{
+    const QString fromEnv = qEnvironmentVariable("PAPERLINE_FONT_DIR");
+    if (!fromEnv.isEmpty()) {
+        return fromEnv;
+    }
+    const QFileInfo installed(
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../share/paperline/fonts"));
+    if (installed.isDir()) {
+        return installed.canonicalFilePath();
+    }
+    return QStringLiteral(PAPERLINE_DEV_FONT_DIR);
+}
+
+// Registers every font file of `dir` with Qt; returns how many loaded.
+int loadFonts(const QString &dir)
+{
+    int loaded = 0;
+    const QFileInfoList files = QDir(dir).entryInfoList(
+        {QStringLiteral("*.ttf"), QStringLiteral("*.otf")}, QDir::Files, QDir::Name);
+    for (const QFileInfo &file : files) {
+        if (QFontDatabase::addApplicationFont(file.filePath()) >= 0) {
+            ++loaded;
+        }
+    }
+    if (loaded == 0) {
+        qWarning("paperline: no bundled font could be loaded");
+    }
+    return loaded;
+}
+
+// Shown when another Paperline holds this user's (and data root's) socket but does not answer.
+const char kAlreadyRunningQml[] = R"(
+import QtQuick
+import QtQuick.Controls
+
+Window {
+    width: 360
+    height: 140
+    visible: true
+    title: qsTr("Paperline")
+
+    Column {
+        anchors.centerIn: parent
+        spacing: 16
+
+        Text {
+            text: qsTr("Paperline is already running")
+            textFormat: Text.PlainText
+        }
+        Button {
+            text: qsTr("Close")
+            onClicked: Qt.quit()
+        }
+    }
+}
+)";
 } // namespace
 
 int main(int argc, char *argv[])
@@ -99,16 +173,70 @@ int main(int argc, char *argv[])
             "Exit after the main window has rendered its first frame; exit non-zero if it "
             "cannot be created or anything logs a warning, also during teardown (ctest "
             "app_smoke)."));
+    const QCommandLineOption dataRootOption(QStringLiteral("data-root"),
+        QStringLiteral("Keep settings, caches and logs under <dir> instead of the XDG directories "
+                       "(tests, smoke runs; tokens are kept in memory only)."),
+        QStringLiteral("dir"));
+    // Reserved for the scenario driver (index CA34, Task F2c).
+    const QCommandLineOption scenarioOption(QStringLiteral("scenario"),
+        QStringLiteral("Run the scenario in <file> (test builds only)."), QStringLiteral("file"));
+    const QCommandLineOption scenarioOutOption(QStringLiteral("scenario-out"),
+        QStringLiteral("Write the scenario's results to <dir> (test builds only)."),
+        QStringLiteral("dir"));
     parser.addOption(smokeOption);
+    parser.addOption(dataRootOption);
+    parser.addOption(scenarioOption);
+    parser.addOption(scenarioOutOption);
     parser.process(app);
     const bool smoke = parser.isSet(smokeOption);
     if (smoke) {
         previousMessageHandler = qInstallMessageHandler(smokeMessageHandler);
     }
+    if (parser.isSet(scenarioOption) || parser.isSet(scenarioOutOption)) {
+        std::fputs("paperline: no scenario driver in this build\n", stderr);
+        return 2;
+    }
+    const QString dataRoot = parser.value(dataRootOption);
+
+    // One Paperline per user and data root.
+    paperline::SingleInstance guard(paperline::SingleInstance::socketPath(dataRoot));
+    if (!guard.listen()) {
+        if (guard.notifyRunning(2000)) {
+            return EXIT_SUCCESS; // the first instance raises its window
+        }
+        qCritical("paperline: Paperline is already running");
+        if (!smoke) {
+            QQmlApplicationEngine notice;
+            notice.loadData(QByteArray(kAlreadyRunningQml));
+            QGuiApplication::exec();
+        }
+        return EXIT_FAILURE;
+    }
+
+    paperline::bridge::CoreStartConfig cfg;
+    cfg.root = rust::String(dataRoot.toStdString());
+    cfg.font_dir = rust::String(fontDir().toStdString());
+    const paperline::bridge::CoreStartResult started = paperline::bridge::core_start(cfg);
+    if (!started.ok) {
+        qCritical("paperline: the core did not start: %s", std::string(started.message).c_str());
+        return EXIT_FAILURE;
+    }
+    loadFonts(QString::fromStdString(std::string(cfg.font_dir)));
+    QStringList reopenIds;
+    for (const rust::String &id : started.reopen) {
+        reopenIds.append(QString::fromUtf8(id.data(), static_cast<qsizetype>(id.size())));
+    }
 
     int result = EXIT_FAILURE;
     {
+        // Declaration order is destruction order in reverse: windows, then the engine, then the
+        // singletons, so no QObject outlives its engine's use and QML deletes none of them.
+        BridgeInstances instances;
         QQmlApplicationEngine engine;
+        engine.addImageProvider(QStringLiteral("thumb"), new ThumbnailProvider);
+        WindowManager windows(&engine, &instances);
+        QObject::connect(instances.library(), &paperline::bridge::LibraryModel::openDocument,
+            &windows, &WindowManager::openDocument);
         QObject::connect(
             &engine, &QQmlApplicationEngine::objectCreationFailed, &app,
             [] { QCoreApplication::exit(EXIT_FAILURE); }, Qt::QueuedConnection);
@@ -116,8 +244,22 @@ int main(int argc, char *argv[])
             armSmoke(engine);
         }
         engine.loadFromModule("Paperline", "Main");
+        QObject::connect(&guard, &paperline::SingleInstance::raiseRequested, &engine, [&engine] {
+            if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().value(0))) {
+                window->show();
+                window->raise();
+                window->requestActivate();
+            }
+        });
+        if (!smoke) {
+            // After the first frame is queued (P1): spec §13.2 step 3.
+            QTimer::singleShot(0, &windows, [&windows, reopenIds] { windows.reopen(reopenIds); });
+        }
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, &windows, &WindowManager::saveAll);
         result = QGuiApplication::exec();
-    } // the engine and the window are destroyed here, still under the smoke message handler
+    } // windows, engine and singletons are destroyed here, still under the smoke message handler
+
+    paperline::bridge::core_shutdown(); // P23
 
     if (smoke && smokeFailed) {
         qCritical("paperline --smoke: failed, see the messages above");

@@ -49,10 +49,6 @@ pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
 }
 
 /// Sets an override from JSON text; `false` when seams are off or the text is not a JSON object.
-#[allow(
-    dead_code,
-    reason = "called by ffi_core's seam_sync_status, seam_device, seam_settings and seam_canvas (Task E1b, Step 15)"
-)]
 pub(crate) fn set_override(which: Which, json: &str) -> bool {
     if !cfg!(feature = "test-seams") {
         return false;
@@ -77,10 +73,6 @@ pub(crate) fn set_override(which: Which, json: &str) -> bool {
 
 /// Which override.
 #[derive(Clone, Copy)]
-#[allow(
-    dead_code,
-    reason = "named by ffi_core's seam_* functions (Task E1b, Step 15)"
-)]
 pub(crate) enum Which {
     Sync,
     Device,
@@ -91,10 +83,7 @@ pub(crate) enum Which {
 /// A small synthetic PDF: `pages` pages of `width_pt` × `height_pt`, a grey bar near the bottom,
 /// optional Helvetica text "Paperline seam page <n>" (base-14, not embedded) and, on page 1,
 /// optional links (an `https://example.org/paperline` URI and a jump to the last page).
-#[allow(
-    dead_code,
-    reason = "the payload of install_library (test-seams builds; called from ffi_core::seam_library, Task E1b, Step 15)"
-)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) fn synthetic_pdf(
     pages: u32,
     width_pt: f32,
@@ -189,10 +178,6 @@ mod tests {
 }
 
 #[cfg(feature = "test-seams")]
-#[expect(
-    unused_imports,
-    reason = "ffi_core's seam_library and seam_session call them (Task E1b)"
-)]
 pub(crate) use synthetic::{install_library, install_session};
 
 /// The synthetic library and canvas-only sessions (test seams only).
@@ -237,10 +222,6 @@ mod synthetic {
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
     /// as the account's store, as if a mirror had finished.
-    #[allow(
-        dead_code,
-        reason = "called by ffi_core::seam_library (Task E1b, Step 15)"
-    )]
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -372,10 +353,6 @@ mod synthetic {
     /// A canvas-only session for `doc_id` of the installed library, so canvas tests (E11-E13) can
     /// draw a document without a `DocumentSession`. No wake closure is installed: tests call
     /// `update()` on the canvas themselves. Returns the session id.
-    #[allow(
-        dead_code,
-        reason = "called by ffi_core::seam_session (Task E1b, Step 15) for the canvas tests of Tasks E11-E13"
-    )]
     pub(crate) fn install_session(core: &Core, doc_id: &str) -> Result<u64, String> {
         let doc =
             DocId(uuid::Uuid::parse_str(doc_id).map_err(|_| "parse the document id".to_owned())?);

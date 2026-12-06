@@ -28,7 +28,9 @@ Module {
         }
     }
     Component { isTypeOpaque: true; name: "QString"; accessSemantics: "value" }
-    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "SyncStatusBase" }
+    Component { isTypeOpaque: true; name: "bool"; accessSemantics: "value" }
+    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "paperline::bridge::SyncStatusBase" }
+    Component { file: "instance_singleton.h"; name: "paperline::bridge::SyncStatusBase"; accessSemantics: "reference"; prototype: "InstanceSingleton<SyncStatus>" }
     Component {
         file: "cxx-qt-lib/qlist.h"
         name: "QList<QVariant>"
@@ -39,7 +41,7 @@ Module {
         lineNumber: 30
         name: "paperline::bridge::LibraryModel"
         accessSemantics: "reference"
-        prototype: "LibraryModelBase"
+        prototype: "paperline::bridge::LibraryModelBase"
         exports: ["Paperline.Bridge/LibraryModel 1.0"]
         isSingleton: true
         exportMetaObjectRevisions: [256]
@@ -51,6 +53,30 @@ Module {
             index: 0
             isReadonly: true
         }
+        Property {
+            name: "allTags"
+            type: "QList_QVariant"
+            read: "getAllTags"
+            notify: "allTagsChanged"
+            index: 1
+            isReadonly: true
+        }
         Signal { name: "breadcrumbChanged" }
+        Method {
+            name: "detailsOf"
+            type: "QMap_QString_QVariant"
+            Parameter { name: "doc_id"; type: "QString" }
+        }
+        Method {
+            name: "select"
+            Parameter { name: "rows"; type: "QList_QVariant" }
+        }
+    }
+    Component {
+        file: "instance_singleton.h"
+        lineNumber: 120
+        name: "paperline::bridge::LibraryModelBase"
+        accessSemantics: "reference"
+        prototype: "InstanceSingleton<LibraryModel,QAbstractListModel>"
     }
 }

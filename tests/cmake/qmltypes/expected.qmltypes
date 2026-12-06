@@ -27,13 +27,14 @@ Module {
             isPropertyConstant: true
         }
     }
-    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "QObject" }
+    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "paperline::bridge::SyncStatusBase" }
+    Component { file: "instance_singleton.h"; name: "paperline::bridge::SyncStatusBase"; accessSemantics: "reference"; prototype: "QObject" }
     Component {
         file: "library.cxxqt.h"
         lineNumber: 30
         name: "paperline::bridge::LibraryModel"
         accessSemantics: "reference"
-        prototype: "QAbstractListModel"
+        prototype: "paperline::bridge::LibraryModelBase"
         exports: ["Paperline.Bridge/LibraryModel 1.0"]
         isSingleton: true
         exportMetaObjectRevisions: [256]
@@ -45,6 +46,30 @@ Module {
             index: 0
             isReadonly: true
         }
+        Property {
+            name: "allTags"
+            type: "QVariantList"
+            read: "getAllTags"
+            notify: "allTagsChanged"
+            index: 1
+            isReadonly: true
+        }
         Signal { name: "breadcrumbChanged" }
+        Method {
+            name: "detailsOf"
+            type: "QVariantMap"
+            Parameter { name: "doc_id"; type: "QString" }
+        }
+        Method {
+            name: "select"
+            Parameter { name: "rows"; type: "QVariantList" }
+        }
+    }
+    Component {
+        file: "instance_singleton.h"
+        lineNumber: 120
+        name: "paperline::bridge::LibraryModelBase"
+        accessSemantics: "reference"
+        prototype: "QAbstractListModel"
     }
 }

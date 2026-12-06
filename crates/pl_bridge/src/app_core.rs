@@ -3,9 +3,9 @@
 //! library show before any network (P1, P2). One core is installed per process (`install`); QObjects
 //! reach it with [`current`]. Tests build their own with [`Core::start`].
 //!
-//! Items that only later tasks call carry an item-level `allow(dead_code)` naming their user (E1b's
-//! `ffi_core` and the QObjects of E3-E13). It is `allow`, not `expect`: those tasks may not edit this
-//! file, so an expectation that becomes unfulfilled there could not be removed.
+//! Items that only later tasks call carry an item-level `allow(dead_code)` naming their user (the
+//! QObjects of E3-E15). It is `allow`, not `expect`: those tasks may not edit this file, so an
+//! expectation that becomes unfulfilled there could not be removed.
 pub(crate) mod fonts;
 pub(crate) mod logging;
 pub(crate) mod pools;
@@ -34,10 +34,6 @@ use self::sync_hub::SyncHub;
 use crate::logic::SettingsAccess;
 
 /// What `core_start` was given.
-#[allow(
-    dead_code,
-    reason = "built by ffi_core::core_start (Task E1b, Step 15)"
-)]
 pub(crate) struct CoreConfig {
     /// `Some(dir)`: XDG directories under `dir` (tests, `--smoke`); `None`: the real XDG directories.
     pub root: Option<PathBuf>,
@@ -52,13 +48,25 @@ pub(crate) struct CoreConfig {
 
 /// Why the core could not start.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "read through Debug by ffi_core::core_start's message (Task E1b, Step 15)"
-)]
 pub(crate) enum CoreError {
     Paths(pl_store::error::StoreError),
     Io(std::io::Error),
+}
+
+impl CoreError {
+    /// The kind of failure, for `core_start`'s message: variant and error-kind names only, never a
+    /// path or text from outside the app (spec §13.3).
+    pub(crate) fn kind(&self) -> String {
+        use pl_store::error::StoreError;
+        match self {
+            CoreError::Paths(StoreError::Io(e)) | CoreError::Io(e) => format!("io: {:?}", e.kind()),
+            CoreError::Paths(StoreError::Sqlite(_)) => "store: sqlite".to_owned(),
+            CoreError::Paths(StoreError::Corrupt(_)) => "store: corrupt".to_owned(),
+            CoreError::Paths(StoreError::NewerSchema { .. }) => "store: newer schema".to_owned(),
+            CoreError::Paths(StoreError::HashMismatch) => "store: hash mismatch".to_owned(),
+            CoreError::Paths(StoreError::Format(_)) => "store: format".to_owned(),
+        }
+    }
 }
 
 /// Work waiting for the keyring (`SecretsSlot::on_ready`).
@@ -133,10 +141,6 @@ impl SessionRegistry {
 }
 
 /// Everything that lives for the whole process.
-#[allow(
-    dead_code,
-    reason = "started by ffi_core::core_start (Task E1b, Step 15); its fields are read by the QObjects of Tasks E3-E13"
-)]
 pub(crate) struct Core {
     pub paths: Paths,
     pub settings: SettingsHandle,
@@ -146,10 +150,19 @@ pub(crate) struct Core {
     pub render: RenderPoolHandle,
     pub sync: SyncHub,
     pub secrets: SecretsSlot,
+    #[allow(
+        dead_code,
+        reason = "read by the thumbnailer (Task E5), the canvas ink job (Task E11) and the export (Task E15)"
+    )]
     pub pens: Arc<PenRegistry>,
+    #[allow(dead_code, reason = "read by the export (Task E15)")]
     pub fonts: Arc<FontSet>,
     pub font_dir: PathBuf,
     pub device_id: uuid::Uuid,
+    #[allow(
+        dead_code,
+        reason = "DocumentSession registers (Task E10), canvas_backend_for looks up (Task E11); the seams' install_session uses it in test-seams builds"
+    )]
     pub sessions: SessionRegistry,
     pub thumbs: ArcSwapOption<Thumbnailer>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
@@ -159,33 +172,20 @@ pub(crate) struct Core {
 static INSTALLED: ArcSwapOption<Core> = ArcSwapOption::const_empty();
 
 /// The installed core (O(1)); `None` before `core_start` or after `core_shutdown`.
-#[allow(
-    dead_code,
-    reason = "used by ffi_core (Task E1b, Step 15) and every bridge QObject (Tasks E3-E15)"
-)]
 pub(crate) fn current() -> Option<Arc<Core>> {
     INSTALLED.load_full()
 }
 
 /// Installs `core` as the process core.
-#[allow(dead_code, reason = "used by ffi_core::core_start (Task E1b, Step 15)")]
 pub(crate) fn install(core: Arc<Core>) {
     INSTALLED.store(Some(core));
 }
 
 /// Uninstalls and returns the process core.
-#[allow(
-    dead_code,
-    reason = "used by ffi_core::core_shutdown (Task E1b, Step 15)"
-)]
 pub(crate) fn take() -> Option<Arc<Core>> {
     INSTALLED.swap(None)
 }
 
-#[allow(
-    dead_code,
-    reason = "started and stopped by ffi_core::{core_start, core_shutdown} (Task E1b, Step 15)"
-)]
 impl Core {
     /// Starts the core. Order: paths, logging, settings, device id, pools, render pool, fonts and
     /// pens, the sync hub; then, on the runtime, the keyring and (if a server is configured) the
@@ -297,6 +297,22 @@ impl Core {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_start_error_names_its_kind_and_nothing_else() {
+        let io = CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/srv/example/private",
+        ));
+        assert_eq!(io.kind(), "io: PermissionDenied");
+        let paths = CoreError::Paths(pl_store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "/srv/example/private",
+        )));
+        assert_eq!(paths.kind(), "io: NotFound");
+        let corrupt = CoreError::Paths(pl_store::error::StoreError::Corrupt("a check"));
+        assert_eq!(corrupt.kind(), "store: corrupt");
+    }
 
     #[test]
     fn an_unconfigured_core_starts_offline_persists_its_device_id_and_stops_quickly() {
