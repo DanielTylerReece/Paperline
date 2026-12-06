@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tablet backup against the in-process fixture: a verified backup, a file that changes during
-//! the copy, a lost connection, a cancel, a hostile manifest, a tablet that cannot hash every
-//! file, a foreign backup set, retention and log content. Every test ends by checking that the
-//! fixture saw no write attempt.
+//! the copy, lost connections and cancels in every phase, a hostile manifest, a tablet that
+//! cannot hash or list every file, backslash names in both sha256sum flavours, local name
+//! conflicts and refusals, the two space checks, a foreign backup set, retention and log
+//! content. Every test ends by checking that the fixture saw no write attempt.
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,13 +122,19 @@ fn everything_under(dir: &Path) -> Vec<PathBuf> {
 async fn estimate_sums_the_tablet_size_report_and_refuses_a_foreign_set() {
     let rig = rig().await;
     let files = tree_files(rig.tree.path());
+    // The fixture's du counts allocated blocks, as BusyBox does, rounded up to KiB per root.
     let expected: u64 = ROOTS
         .iter()
         .map(|root| {
             let bytes: u64 = files
                 .iter()
                 .filter(|(path, _)| path.starts_with(&format!("{root}/")))
-                .map(|(_, bytes)| bytes.len() as u64)
+                .map(|(path, _)| {
+                    std::fs::metadata(rig.tree.path().join(path))
+                        .unwrap()
+                        .blocks()
+                        * 512
+                })
                 .sum();
             bytes.div_ceil(1024) * 1024
         })
@@ -351,7 +358,7 @@ async fn hostile_manifest_paths_are_refused_and_nothing_lands_outside_the_backup
         format!("{hash}  home/root/../../escape-b\n"),
         format!("{hash}  opt/outside.txt\n"),
         format!("{hash}  home/root/./dot\n"),
-        format!("{hash}  home/root/back\\slash\n"),
+        format!("\\{hash}  home/root/new\\nline\n"),
         format!("{hash}  home/root/bell\u{7}\n"),
         "not a manifest line\n".to_owned(),
     ];
@@ -499,10 +506,9 @@ async fn backup_logs_name_no_tablet_file_and_no_secret() {
 #[tokio::test]
 async fn a_backup_that_does_not_fit_is_refused_before_anything_is_created() {
     let rig = rig().await;
-    // A sparse 8 TiB file: the tablet's size report counts it, no test disk has 1.2 times that
-    // free, and nothing ever reads it (the refusal comes before the tablet hashes anything).
-    let huge = std::fs::File::create(rig.tree.path().join("home/root/huge.img")).unwrap();
-    huge.set_len(8 << 40).unwrap();
+    // The tablet reports about 8.4 TiB more under home/root: no test disk has 1.2 times that
+    // free.
+    rig.fixture.tamper_size(b"9000000000\thome/root\n", 0);
     let plan = BackupPlan {
         dest_root: rig.dest.path().join("new/deeper"),
         set: BackupSet::bundled(),
@@ -600,4 +606,311 @@ async fn a_link_gone_before_it_is_read_is_a_mismatch_and_not_recorded() {
     let receipt_text = std::fs::read_to_string(dir.join("receipt.toml")).unwrap();
     assert!(receipt_text.contains("links = 0"), "{receipt_text}");
     assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// How a test interrupts a backup.
+#[derive(Clone, Copy)]
+enum Cut {
+    Cancel,
+    Connection,
+}
+
+/// Runs a backup that `cut` interrupts at the first progress report `when` accepts. Checks that
+/// it ends `Interrupted`, keeps `INCOMPLETE`, writes no receipt and lists as unverified, and
+/// returns the backup folder.
+async fn interrupted(
+    rig: &Rig,
+    cut: Cut,
+    when: &(dyn Fn(&BackupProgress) -> bool + Send + Sync),
+) -> PathBuf {
+    let cancel = CancellationToken::new();
+    let fired = AtomicBool::new(false);
+    let on_progress = |p: BackupProgress| {
+        if when(&p) && !fired.swap(true, Ordering::SeqCst) {
+            match cut {
+                Cut::Cancel => cancel.cancel(),
+                Cut::Connection => rig.fixture.drop_connections(),
+            }
+        }
+    };
+    let err = backup(&rig.session, &rig.plan(), &on_progress, cancel.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(fired.load(Ordering::SeqCst), "the trigger never fired");
+    assert!(matches!(err, DeviceError::Interrupted), "got {err}");
+    let dir = only_backup(rig.dest.path());
+    assert!(dir.join("INCOMPLETE").exists());
+    assert!(!dir.join("receipt.toml").exists());
+    let listed = list_backups(rig.dest.path());
+    assert_eq!((listed.len(), listed[0].verified), (1, false));
+    assert_eq!(rig.fixture.write_attempts(), 0);
+    dir
+}
+
+fn hashing(p: &BackupProgress) -> bool {
+    p.phase == BackupPhase::Hashing
+}
+
+fn mid_verify(p: &BackupProgress) -> bool {
+    p.phase == BackupPhase::Verifying && p.done_bytes > 0 && p.done_bytes < p.total_bytes
+}
+
+/// The last report of the verify phase; the symlink targets are read right after it.
+fn verified_all(p: &BackupProgress) -> bool {
+    p.phase == BackupPhase::Verifying && p.total_bytes > 0 && p.done_bytes == p.total_bytes
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_tablet_hashes_leaves_the_backup_incomplete() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Cancel, &hashing).await;
+    assert!(!dir.join("files").exists(), "nothing was copied");
+}
+
+#[tokio::test]
+async fn a_lost_connection_while_the_tablet_hashes_leaves_the_backup_incomplete() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Connection, &hashing).await;
+    assert!(!dir.join("files").exists(), "nothing was copied");
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_copies_are_verified_leaves_the_backup_incomplete() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Cancel, &mid_verify).await;
+    assert!(dir.join("files").is_dir(), "the copy phase had finished");
+    assert!(
+        !dir.join("manifest.tsv").exists(),
+        "the manifest is written after verifying"
+    );
+}
+
+/// Verifying reads only local copies, so a connection lost then shows when the link targets are
+/// read from the tablet.
+#[tokio::test]
+async fn a_connection_lost_while_verifying_shows_when_the_links_are_read() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Connection, &mid_verify).await;
+    assert!(
+        dir.join("manifest.tsv").exists(),
+        "the link reading had started"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_links_are_read_leaves_the_backup_incomplete() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Cancel, &verified_all).await;
+    assert!(
+        dir.join("manifest.tsv").exists(),
+        "the link reading had started"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_connection_before_the_links_are_read_leaves_the_backup_incomplete() {
+    let rig = rig().await;
+    let dir = interrupted(&rig, Cut::Connection, &verified_all).await;
+    assert!(
+        dir.join("manifest.tsv").exists(),
+        "the link reading had started"
+    );
+}
+
+#[tokio::test]
+async fn a_tablet_that_cannot_list_every_link_gives_an_unverified_backup() {
+    let rig = rig().await;
+    rig.fixture.tamper_links(b"", 1);
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!receipt.verified);
+    assert_eq!(
+        receipt.mismatches,
+        vec!["the tablet could not list every link (exit 1)".to_owned()]
+    );
+    assert_eq!(receipt.files, FILES as u64, "every file is still copied");
+    let dir = only_backup(rig.dest.path());
+    let receipt_text = std::fs::read_to_string(dir.join("receipt.toml")).unwrap();
+    assert!(receipt_text.contains("links = 0"), "{receipt_text}");
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A tablet path that cannot be created locally because the tablet changed under the copy (a
+/// file became a folder) is a mismatch for that path; the backup goes on.
+#[tokio::test]
+async fn a_local_name_conflict_is_a_mismatch_and_the_backup_goes_on() {
+    let rig = rig().await;
+    let hash = "0".repeat(64);
+    // etc/hosts is the first file in path order; once it is copied, the tablet turns it into a
+    // folder holding x, which the (tampered) manifest also lists.
+    rig.fixture
+        .tamper_manifest(format!("{hash}  etc/hosts/x\n").as_bytes(), 0);
+    let swapped = AtomicBool::new(false);
+    let hosts = rig.tree.path().join("etc/hosts");
+    let on_progress = |p: BackupProgress| {
+        if p.phase == BackupPhase::Copying
+            && p.done_bytes > 0
+            && !swapped.swap(true, Ordering::SeqCst)
+        {
+            std::fs::remove_file(&hosts).unwrap();
+            std::fs::create_dir(&hosts).unwrap();
+            std::fs::write(hosts.join("x"), b"now a folder\n").unwrap();
+        }
+    };
+    let receipt = backup(
+        &rig.session,
+        &rig.plan(),
+        &on_progress,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(swapped.load(Ordering::SeqCst));
+    assert!(!receipt.verified);
+    assert_eq!(receipt.mismatches, vec!["etc/hosts/x".to_owned()]);
+    assert_eq!(
+        receipt.files, FILES as u64,
+        "etc/hosts itself was copied before the swap"
+    );
+    assert!(
+        only_backup(rig.dest.path())
+            .join("files/etc/hosts")
+            .is_file()
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A name the destination's filesystem refuses stops the backup, and the error says which name
+/// and why. Here the full local path passes the system's 4096-byte limit, while the tablet's own
+/// path does not.
+#[tokio::test]
+async fn a_name_the_destination_refuses_stops_the_backup_and_says_which() {
+    let rig = rig().await;
+    let long = format!("home/root/{}", vec!["a".repeat(200); 14].join("/"));
+    let file = rig.tree.path().join(&long);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"deep\n").unwrap();
+    let deep_dest = rig.dest.path().join(vec!["b".repeat(200); 9].join("/"));
+    let plan = BackupPlan {
+        dest_root: deep_dest.clone(),
+        set: BackupSet::bundled(),
+    };
+    let err = backup(&rig.session, &plan, &ignore, CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    match &err {
+        DeviceError::Io(e) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidFilename, "{e}");
+            let text = e.to_string();
+            assert!(text.contains(&format!("\"{long}\"")), "{text}");
+            assert!(text.to_lowercase().contains("name too long"), "{text}");
+        }
+        other => panic!("expected an I/O error, got {other:?}"),
+    }
+    assert!(
+        !err.to_string().contains("home/root"),
+        "the error's own text names no path"
+    );
+    let dir = only_backup(&deep_dest);
+    assert!(dir.join("INCOMPLETE").exists());
+    assert!(!dir.join("receipt.toml").exists());
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// BusyBox `du` counts allocated blocks, so a sparse file adds almost nothing to the estimate,
+/// yet SFTP copies every byte of it. The second check, against the sizes the tablet reports for
+/// the listed files, stops the backup before any file is copied. (The sparse file appears after
+/// the tablet hashed, so the fixture never reads its 8 TiB; the manifest lists it.)
+#[tokio::test]
+async fn files_larger_than_the_free_space_stop_the_backup_before_any_copy() {
+    let rig = rig().await;
+    let hash = "0".repeat(64);
+    rig.fixture
+        .tamper_manifest(format!("{hash}  home/root/huge.img\n").as_bytes(), 0);
+    let made = AtomicBool::new(false);
+    let huge = rig.tree.path().join("home/root/huge.img");
+    // Safety net: should the check ever be missing, the copy stops at 64 MiB instead of filling
+    // the test machine's disk (the test then fails: Interrupted, not NoSpace).
+    let stop = CancellationToken::new();
+    let dest = rig.dest.path();
+    let on_progress = |p: BackupProgress| {
+        if p.phase == BackupPhase::Copying {
+            // Progress is capped at the (tiny) estimate, so the net looks at the copy itself.
+            let copied = std::fs::read_dir(dest)
+                .ok()
+                .and_then(|mut dirs| dirs.next())
+                .and_then(Result::ok)
+                .and_then(|dir| std::fs::metadata(dir.path().join("files/home/root/huge.img")).ok())
+                .map_or(0, |meta| meta.len());
+            if copied > 64 << 20 {
+                stop.cancel();
+            }
+        }
+        let hashed =
+            p.phase == BackupPhase::Hashing && p.done_bytes == p.total_bytes && p.total_bytes > 0;
+        if hashed && !made.swap(true, Ordering::SeqCst) {
+            let file = std::fs::File::create(&huge).unwrap();
+            file.set_len(8 << 40).unwrap();
+            assert!(file.metadata().unwrap().blocks() < 64, "the file is sparse");
+        }
+    };
+    match backup(&rig.session, &rig.plan(), &on_progress, stop.clone()).await {
+        Err(DeviceError::NoSpace { need, have }) => {
+            assert!(need >= 8 << 40 && have < need, "need {need}, have {have}")
+        }
+        other => panic!("expected NoSpace, got {other:?}"),
+    }
+    assert!(made.load(Ordering::SeqCst));
+    let dir = only_backup(rig.dest.path());
+    assert!(!dir.join("files").exists(), "nothing was copied");
+    assert!(dir.join("INCOMPLETE").exists());
+    assert!(!dir.join("receipt.toml").exists());
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A unit file and a link with a systemd-escaped name (`\x2d`) under the roots, backed up from
+/// the manifest as BusyBox (raw) or GNU coreutils (escaped) prints it.
+async fn backslash_names_are_backed_up(gnu: bool) {
+    const UNIT: &str = "etc/systemd/system/dev-x\\x2dy.service";
+    const UNIT_LINK: &str = "etc/systemd/system/multi-user.target.wants/dev-x\\x2dy.service";
+    let rig = rig().await;
+    std::fs::write(
+        rig.tree.path().join(UNIT),
+        b"[Unit]\nDescription=synthetic\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../dev-x\\x2dy.service", rig.tree.path().join(UNIT_LINK)).unwrap();
+    if gnu {
+        rig.fixture.escape_names_like_gnu();
+    }
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert_eq!(receipt.files, FILES as u64 + 1);
+    let dir = only_backup(rig.dest.path());
+    assert_eq!(
+        std::fs::read(dir.join("files").join(UNIT)).unwrap(),
+        std::fs::read(rig.tree.path().join(UNIT)).unwrap()
+    );
+    let tsv = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+    assert!(tsv.contains(&format!("\t{UNIT}\n")), "{tsv}");
+    assert!(
+        tsv.contains(&format!("\t{UNIT_LINK}\t../dev-x\\x2dy.service\n")),
+        "{tsv}"
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+#[tokio::test]
+async fn backslash_names_are_backed_up_from_busybox_output() {
+    backslash_names_are_backed_up(false).await;
+}
+
+#[tokio::test]
+async fn backslash_names_are_backed_up_from_gnu_output() {
+    backslash_names_are_backed_up(true).await;
 }

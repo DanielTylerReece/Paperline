@@ -7,7 +7,14 @@
 //!
 //! With the bundled roots a backup holds `/etc/shadow` (the tablet's root password hash) and the
 //! tablet's SSH host private keys: every file is created 0600 and every folder 0700, and the
-//! user's backup folder should stay private.
+//! user's backup folder should stay private. Those owner-only modes need a POSIX filesystem: on
+//! a FAT or exFAT drive the mount options decide who can read the copy.
+//!
+//! A name the destination's filesystem refuses (FAT and exFAT refuse `:`, `?` or `*`, every
+//! filesystem an over-long name) stops the backup with an error that names the file and the
+//! reason. Free space is checked twice: before anything is created, against the tablet's size
+//! report (`du`, which counts allocated blocks), and before the first file is copied, against
+//! the sizes of the listed files, because a sparse file is copied in full.
 
 mod manifest;
 mod set;
@@ -120,7 +127,9 @@ pub async fn backup(
     let info = guard(&cancel, session.info()).await?;
     let estimate = guard(&cancel, estimate(session, &plan.set)).await?;
     // Space is checked where the folder would go before anything is created (spec §11.4).
-    manifest::check_space(estimate, free_bytes(nearest_existing(&plan.dest_root))?)?;
+    let probe = plan.dest_root.clone();
+    let have = blocking(move || free_bytes(nearest_existing(&probe))).await?;
+    manifest::check_space(estimate, have)?;
     make_private_dir(&plan.dest_root, true).await?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let (stamp, taken) =
@@ -218,7 +227,6 @@ impl Job<'_> {
         let mut mismatches = Vec::new();
         let (mut entries, links) = self.hash_on_tablet(&mut mismatches).await?;
         let files_dir = self.dir.join(FILES);
-        make_private_dir(&files_dir, false).await?;
         let mut buf = vec![0u8; BUF];
         self.copy_files(&files_dir, &mut entries, &mut buf, &mut mismatches)
             .await?;
@@ -305,13 +313,21 @@ impl Job<'_> {
             }
             Err(error) => return Err(error),
         };
-        let entries = parse_manifest_file(&path, mismatches)?;
+        let (entries, refused) = blocking(move || {
+            let mut refused = Vec::new();
+            let entries = parse_manifest_file(&path, &mut refused)?;
+            Ok((entries, refused))
+        })
+        .await?;
+        mismatches.extend(refused);
         let links = manifest::parse_link_list(&links_raw, BUNDLED_ROOTS, mismatches);
         self.report(BackupPhase::Hashing, self.estimate, self.estimate);
         Ok((entries, links))
     }
 
-    /// Phase Copying: every listed file over SFTP read, straight to `files/<path>` (0600).
+    /// Phase Copying: first the second space check (the sizes of the listed files against the
+    /// free space, before anything is copied), then every listed file over SFTP read, straight
+    /// to `files/<path>` (0600).
     async fn copy_files(
         &self,
         files_dir: &Path,
@@ -323,6 +339,11 @@ impl Job<'_> {
         let mut done = 0u64;
         let mut reported = 0u64;
         self.report(BackupPhase::Copying, 0, self.estimate);
+        let listed = self.listed_bytes(sftp, entries).await?;
+        let dir = self.dir.to_path_buf();
+        let have = blocking(move || free_bytes(&dir)).await?;
+        manifest::check_space(listed, have)?;
+        make_private_dir(files_dir, false).await?;
         for entry in entries.iter_mut() {
             let remote = format!("/{}", entry.path);
             let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await? else {
@@ -343,7 +364,7 @@ impl Job<'_> {
                     mismatches.push(entry.path.clone());
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(not_created(&entry.path, &error)),
             };
             let mut written = 0u64;
             let mut grew = false;
@@ -388,6 +409,26 @@ impl Job<'_> {
             reported = done;
         }
         Ok(())
+    }
+
+    /// The bytes the listed regular files hold on the tablet now (`lstat` sizes; a file that is
+    /// gone or not regular counts nothing). Unlike `du`, which counts allocated blocks, this is
+    /// what SFTP writes locally: a sparse file is copied in full.
+    async fn listed_bytes(
+        &self,
+        sftp: &crate::ssh::wire::SftpRead,
+        entries: &[FileEntry],
+    ) -> Result<u64, DeviceError> {
+        let mut total = 0u64;
+        for entry in entries {
+            let remote = format!("/{}", entry.path);
+            if let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await?
+                && stat.regular
+            {
+                total = total.saturating_add(stat.size);
+            }
+        }
+        Ok(total)
     }
 
     /// Writes `manifest.tsv`: the header, one row per listed file, then one row per symlink with
@@ -572,6 +613,28 @@ async fn create_local(files_dir: &Path, rel: &str) -> std::io::Result<tokio::fs:
         make_private_dir(parent, true).await?;
     }
     create_private(&path).await
+}
+
+/// Runs blocking file-system work (a `statvfs` probe, the manifest parse) on the blocking pool,
+/// like every other local file operation of a backup, so the async executor never waits on the
+/// disk.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, DeviceError> + Send + 'static,
+) -> Result<T, DeviceError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| DeviceError::invalid("a blocking file task stopped"))?
+}
+
+/// The error that stops a backup when `files/<rel>` cannot be created for a reason other than a
+/// name clash: its text names the relative path and the system's reason (a FAT folder refuses
+/// `:`, every filesystem an over-long name), for the backup dialog. `DeviceError`'s own text
+/// stays the error kind alone, so logs never show the path.
+fn not_created(rel: &str, error: &std::io::Error) -> DeviceError {
+    DeviceError::Io(std::io::Error::new(
+        error.kind(),
+        format!("the backup folder cannot hold \"{rel}\": {error}"),
+    ))
 }
 
 /// A local name clash caused by the tablet's listing (a file where a folder is needed, or the
@@ -786,6 +849,60 @@ mod tests {
                 "rm2-20231114-221320",
                 "rm2-20231114-221319-99",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_folders_take_the_next_free_number_up_to_99() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dest = tempfile::tempdir().unwrap();
+        let (slug, stamp) = ("rm2", "20231114-221320");
+        let first = create_backup_dir(dest.path(), slug, stamp).await.unwrap();
+        assert_eq!(first, dest.path().join("rm2-20231114-221320"));
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // A file where the next name would go is skipped, never reused or removed.
+        std::fs::write(dest.path().join("rm2-20231114-221320-2"), b"in the way").unwrap();
+        let third = create_backup_dir(dest.path(), slug, stamp).await.unwrap();
+        assert_eq!(third, dest.path().join("rm2-20231114-221320-3"));
+        for n in 4..=99 {
+            std::fs::create_dir(dest.path().join(format!("rm2-20231114-221320-{n}"))).unwrap();
+        }
+        match create_backup_dir(dest.path(), slug, stamp).await {
+            Err(DeviceError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        assert!(dest.path().join("rm2-20231114-221320-2").is_file());
+    }
+
+    #[tokio::test]
+    async fn name_clashes_are_conflicts_and_other_refusals_name_the_file() {
+        let files = tempfile::tempdir().unwrap();
+        drop(create_local(files.path(), "etc/hosts").await.unwrap());
+        for clash in ["etc/hosts", "etc/hosts/x", "etc/hosts/x/y"] {
+            let error = create_local(files.path(), clash).await.err().unwrap();
+            assert!(is_path_conflict(&error), "{clash}: {error}");
+        }
+        // A 300-byte name passes every Linux filesystem's 255-byte limit.
+        let long = format!("etc/{}", "n".repeat(300));
+        let error = create_local(files.path(), &long).await.err().unwrap();
+        assert!(!is_path_conflict(&error), "{error}");
+        match not_created(&long, &error) {
+            DeviceError::Io(named) => {
+                assert_eq!(named.kind(), error.kind());
+                assert!(
+                    named.to_string().contains(&format!("\"{long}\"")),
+                    "{named}"
+                );
+                assert!(named.to_string().ends_with(&error.to_string()), "{named}");
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert!(
+            !not_created(&long, &error).to_string().contains("etc/"),
+            "Display names no path"
         );
     }
 

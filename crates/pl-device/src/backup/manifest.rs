@@ -109,14 +109,15 @@ impl Refusals {
 }
 
 /// `raw` as a tablet path, when it is UTF-8, at most 4096 bytes, relative, made only of normal
-/// components (no empty, `.` or `..`), free of control characters and backslashes, and equal to
-/// or below one of `roots`. Everything else is `None`.
+/// components (no empty, `.` or `..`), free of control characters (a newline or CR included),
+/// and equal to or below one of `roots`. Everything else is `None`. A backslash is an ordinary
+/// byte of a Linux name (systemd escapes unit names with it, `\x2d`), so it is accepted.
 pub(crate) fn checked_path<'a>(raw: &'a [u8], roots: &[&str]) -> Option<&'a str> {
     let path = std::str::from_utf8(raw).ok()?;
     let plain = !path.is_empty()
         && path.len() <= PATH_MAX
         && !path.starts_with('/')
-        && path.chars().all(|c| !c.is_control() && c != '\\')
+        && path.chars().all(|c| !c.is_control())
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..");
@@ -141,28 +142,37 @@ pub(crate) fn parse_manifest(
             continue;
         }
         match manifest_line(line, roots) {
-            Some((tablet, path)) => entries.push(FileEntry::new(path.to_owned(), tablet)),
+            Some((tablet, path)) => entries.push(FileEntry::new(path, tablet)),
             None => refusals.add(index + 1, mismatches),
         }
     }
     refusals.finish(mismatches);
     // Stable sort: among equal paths the first line stays first, and dedup keeps it.
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut duplicates = Vec::new();
+    // Equal paths are next to each other, so each duplicated path is recorded once, and only
+    // its first repeat costs a clone (a hostile manifest repeating one path millions of times
+    // adds one string, not millions).
+    let mut duplicates: Vec<String> = Vec::new();
     entries.dedup_by(|later, earlier| {
         let same = later.path == earlier.path;
-        if same {
+        if same && duplicates.last() != Some(&earlier.path) {
             duplicates.push(earlier.path.clone());
         }
         same
     });
-    duplicates.dedup();
     mismatches.extend(duplicates);
     entries
 }
 
-/// One `sha256sum` line: 64 lowercase hex digits, two spaces, an accepted path.
-fn manifest_line<'a>(line: &'a [u8], roots: &[&str]) -> Option<([u8; 32], &'a str)> {
+/// One `sha256sum` line: 64 lowercase hex digits, two spaces, an accepted path. A line that
+/// starts with a backslash is GNU coreutils' escaped form, whose name is unescaped
+/// (`gnu_unescape`) before it is checked; BusyBox prints names raw, and a raw line starts with
+/// the hash, so the two cannot be confused. A newline or CR in a name is refused either way.
+fn manifest_line(line: &[u8], roots: &[&str]) -> Option<([u8; 32], String)> {
+    let (escaped, line) = match line.strip_prefix(b"\\") {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
     let digits = line.get(..64)?;
     if line.get(64..66)? != b"  ".as_slice()
         || !digits
@@ -171,10 +181,35 @@ fn manifest_line<'a>(line: &'a [u8], roots: &[&str]) -> Option<([u8; 32], &'a st
     {
         return None;
     }
-    let path = checked_path(line.get(66..)?, roots)?;
+    let name = line.get(66..)?;
+    let path = if escaped {
+        checked_path(&gnu_unescape(name)?, roots)?.to_owned()
+    } else {
+        checked_path(name, roots)?.to_owned()
+    };
     let mut hash = [0u8; 32];
     hex::decode_to_slice(digits, &mut hash).ok()?;
     Some((hash, path))
+}
+
+/// A name as GNU coreutils escapes it: `\\` is a backslash, `\n` a newline, `\r` a carriage
+/// return. Any other escape, or a backslash at the end, is not GNU output: `None`.
+fn gnu_unescape(name: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut bytes = name.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        out.push(match bytes.next()? {
+            b'\\' => b'\\',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            _ => return None,
+        });
+    }
+    Some(out)
 }
 
 /// Parses the symlink list (one path per line) into sorted, distinct, checked paths.
@@ -353,6 +388,8 @@ mod tests {
             "usr/local/share/ca-certificates/ca.crt",
             "home/root/Ünïcode name.pdf",
             "etc/a b/c",
+            "home/root/a\\b",
+            "etc/systemd/system/multi-user.target.wants/dev-x\\x2dy.service",
         ] {
             assert_eq!(checked_path(path.as_bytes(), ROOTS), Some(path), "{path}");
         }
@@ -371,8 +408,9 @@ mod tests {
             "etcetera/x",
             "home/rooted",
             "opt/x",
-            "home/root/a\\b",
             "home/root/a\tb",
+            "home/root/a\nb",
+            "home/root/a\rb",
             "home/root/bell\u{7}",
             "home/root/\u{9b}x",
         ] {
@@ -404,6 +442,57 @@ mod tests {
                 "manifest line 5: refused",
             ]
         );
+    }
+
+    /// sha256sum output comes in two flavours. BusyBox prints every name raw. GNU coreutils
+    /// escapes a name holding a backslash, newline or CR (`\\`, `\n`, `\r`) and starts that line
+    /// with a backslash. A hash never starts with a backslash, so the flavour is per line and
+    /// unambiguous; a name with a newline or CR stays refused either way.
+    #[test]
+    fn both_sha256sum_flavours_parse_backslash_names() {
+        let text = format!(
+            "{HASH}  etc/raw\\x2dname\n\\{HASH}  etc/gnu\\\\x2dname\n\\{HASH}  etc/plain-gnu\n{HASH}  etc/raw-slash\\\n"
+        );
+        let mut mismatches = Vec::new();
+        let entries = parse_manifest(text.as_bytes(), ROOTS, &mut mismatches);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "etc/gnu\\x2dname",
+                "etc/plain-gnu",
+                "etc/raw-slash\\",
+                "etc/raw\\x2dname"
+            ]
+        );
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        assert!(entries.iter().all(|e| hex::encode(e.tablet) == HASH));
+    }
+
+    #[test]
+    fn gnu_escapes_that_are_not_a_plain_name_are_refused() {
+        for line in [
+            format!("\\{HASH}  etc/new\\nline"),
+            format!("\\{HASH}  etc/carriage\\rreturn"),
+            format!("\\{HASH}  etc/tab\\tescape"),
+            format!("\\{HASH}  etc/trailing\\"),
+            format!("\\{}  etc/upper", HASH.to_uppercase()),
+            format!("\\\\{HASH}  etc/two-backslashes"),
+            format!("{HASH}  etc/raw\rcr"),
+        ] {
+            let mut mismatches = Vec::new();
+            let entries = parse_manifest(line.as_bytes(), ROOTS, &mut mismatches);
+            assert!(entries.is_empty(), "{line:?} gave {entries:?}");
+            assert_eq!(mismatches, ["manifest line 1: refused"], "{line:?}");
+        }
+        // The same file in both flavours is one path, so the second line is a duplicate.
+        let both = format!("{HASH}  etc/a\\b\n\\{HASH}  etc/a\\\\b\n");
+        let mut mismatches = Vec::new();
+        assert_eq!(
+            parse_manifest(both.as_bytes(), ROOTS, &mut mismatches).len(),
+            1
+        );
+        assert_eq!(mismatches, ["etc/a\\b"]);
     }
 
     #[test]

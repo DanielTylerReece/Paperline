@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,8 @@ pub const MANIFEST_TAIL: &str = "; do if [ -e \"$r\" ]; then find \"$r\" -type f
 /// Tail of the symlink-list command: one path per line.
 pub const LINKS_TAIL: &str =
     "; do if [ -e \"$r\" ]; then find \"$r\" -type l || s=1; fi; done; exit $s";
-/// Tail of the size command: `<KiB><tab><root>` per existing root.
+/// Tail of the size command: `<KiB><tab><root>` per existing root. Like BusyBox `du -sk`, the
+/// fixture reports the blocks the files occupy, so a sparse file counts far less than its size.
 pub const SIZE_TAIL: &str = "; do if [ -e \"$r\" ]; then du -sk \"$r\" || s=1; fi; done; exit $s";
 
 struct State {
@@ -47,6 +48,12 @@ struct State {
     closed: Mutex<Vec<String>>,
     /// Bytes appended to the manifest command's output and its exit status (`tamper_manifest`).
     tamper: Mutex<(Vec<u8>, u32)>,
+    /// The same for the symlink-list command (`tamper_links`).
+    tamper_links: Mutex<(Vec<u8>, u32)>,
+    /// The same for the size command (`tamper_size`).
+    tamper_size: Mutex<(Vec<u8>, u32)>,
+    /// Set by `escape_names_like_gnu`: the manifest escapes names as GNU coreutils does.
+    gnu_escapes: AtomicBool,
 }
 
 impl State {
@@ -62,6 +69,9 @@ impl State {
             stall_auth: AtomicBool::new(false),
             closed: Mutex::new(Vec::new()),
             tamper: Mutex::new((Vec::new(), 0)),
+            tamper_links: Mutex::new((Vec::new(), 0)),
+            tamper_size: Mutex::new((Vec::new(), 0)),
+            gnu_escapes: AtomicBool::new(false),
         }
     }
 }
@@ -191,6 +201,23 @@ impl SshFixture {
     /// command, which then exits with `exit`. For tests of hostile or failing tablets.
     pub fn tamper_manifest(&self, extra: &[u8], exit: u32) {
         *self.state.tamper.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// Like `tamper_manifest`, for the backup symlink-list command.
+    pub fn tamper_links(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper_links.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// Like `tamper_manifest`, for the backup size command.
+    pub fn tamper_size(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper_size.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// From now on, the manifest command prints names as GNU coreutils `sha256sum` does: a name
+    /// holding a backslash, newline or carriage return is escaped (`\\`, `\n`, `\r`) and its line
+    /// starts with a backslash. By default the fixture prints names raw, as BusyBox does.
+    pub fn escape_names_like_gnu(&self) {
+        self.state.gnu_escapes.store(true, SeqCst);
     }
 }
 
@@ -518,9 +545,21 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
             for (rel, kind) in walk(&state.root, root) {
                 if kind == Kind::File {
                     let bytes = std::fs::read(state.root.join(&rel)).unwrap_or_default();
+                    let gnu = state.gnu_escapes.load(SeqCst) && rel.contains(['\\', '\n', '\r']);
+                    if gnu {
+                        out.push(b'\\');
+                    }
                     out.extend_from_slice(hex(&Sha256::digest(&bytes)).as_bytes());
                     out.extend_from_slice(b"  ");
-                    out.extend_from_slice(rel.as_bytes());
+                    if gnu {
+                        let escaped = rel
+                            .replace('\\', "\\\\")
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r");
+                        out.extend_from_slice(escaped.as_bytes());
+                    } else {
+                        out.extend_from_slice(rel.as_bytes());
+                    }
                     out.push(b'\n');
                 }
             }
@@ -539,7 +578,9 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
                 }
             }
         }
-        return (out, 0);
+        let (extra, exit) = state.tamper_links.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     if let Some(roots) = shaped(command, SIZE_TAIL) {
         let mut out = String::new();
@@ -547,18 +588,22 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
             if !state.root.join(root).exists() {
                 continue;
             }
+            // Allocated blocks (512-byte units), as BusyBox `du` counts, not the files' sizes.
             let bytes: u64 = walk(&state.root, root)
                 .into_iter()
                 .filter(|(_, kind)| *kind == Kind::File)
                 .map(|(rel, _)| {
                     std::fs::metadata(state.root.join(rel))
-                        .map(|m| m.len())
+                        .map(|m| m.blocks() * 512)
                         .unwrap_or(0)
                 })
                 .sum();
             out.push_str(&format!("{}\t{root}\n", bytes.div_ceil(1024)));
         }
-        return (out.into_bytes(), 0);
+        let mut out = out.into_bytes();
+        let (extra, exit) = state.tamper_size.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     state.writes.fetch_add(1, SeqCst);
     (Vec::new(), 127)
@@ -580,6 +625,17 @@ fn safe(path: &str) -> bool {
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// An absolute path an SFTP client asked for, mapped into the tree: like a real SFTP server the
+/// fixture serves any name (a backslash included), but never one with a `..` component or a
+/// control character, so nothing outside the tree is reachable.
+fn map_sftp_path(root: &Path, path: &str) -> Option<PathBuf> {
+    let rel = path.strip_prefix('/')?;
+    let plain = !rel.is_empty()
+        && rel.split('/').all(|part| part != "..")
+        && !rel.chars().any(char::is_control);
+    plain.then(|| root.join(rel))
 }
 
 /// An absolute tablet path mapped into the tree, or `None` when it is not a plain safe path.
@@ -668,7 +724,7 @@ impl russh_sftp::server::Handler for Sftp {
             self.state.writes.fetch_add(1, SeqCst);
             return Err(StatusCode::PermissionDenied);
         }
-        let local = map_path(&self.state.root, &filename).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &filename).ok_or(StatusCode::NoSuchFile)?;
         let file = std::fs::File::open(local).map_err(|_| StatusCode::NoSuchFile)?;
         self.next += 1;
         let handle = format!("h{}", self.next);
@@ -707,7 +763,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
         let meta = std::fs::symlink_metadata(local).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
@@ -716,7 +772,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
-        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
         let target = std::fs::read_link(local).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Name {
             id,
@@ -960,6 +1016,102 @@ mod tests {
             0
         );
         assert_eq!(state.writes.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn links_and_size_can_be_tampered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State::new(dir.path(), "");
+        *state.tamper_links.lock().unwrap() = (b"extra\n".to_vec(), 2);
+        *state.tamper_size.lock().unwrap() = (b"99\tetc\n".to_vec(), 3);
+        let (links, code) = run_command(&state, &format!("{LOOP_HEAD}etc{LINKS_TAIL}"));
+        assert_eq!(code, 2);
+        assert!(
+            links.ends_with(b".service\nextra\n"),
+            "{}",
+            String::from_utf8_lossy(&links)
+        );
+        let (size, code) = run_command(&state, &format!("{LOOP_HEAD}etc{SIZE_TAIL}"));
+        assert_eq!(code, 3);
+        assert!(
+            size.ends_with(b"\tetc\n99\tetc\n"),
+            "{}",
+            String::from_utf8_lossy(&size)
+        );
+        assert_eq!(
+            run_command(&state, &format!("{LOOP_HEAD}etc{MANIFEST_TAIL}")).1,
+            0
+        );
+        assert_eq!(state.writes.load(SeqCst), 0);
+    }
+
+    /// The size command counts allocated blocks, as BusyBox `du` does: a sparse file counts
+    /// almost nothing however large it is.
+    #[test]
+    fn the_size_shape_counts_allocated_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/root")).unwrap();
+        let sparse = std::fs::File::create(dir.path().join("home/root/sparse.img")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let state = State::new(dir.path(), "");
+        let (out, code) = run_command(&state, &format!("{LOOP_HEAD}home/root{SIZE_TAIL}"));
+        assert_eq!(code, 0);
+        let kib: u64 = String::from_utf8(out)
+            .unwrap()
+            .split('\t')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(kib < 1024, "a 1 GiB sparse file counts {kib} KiB");
+    }
+
+    /// Names are printed raw (BusyBox) by default and escaped with a leading backslash (GNU
+    /// coreutils) on request; only names holding a backslash, newline or CR are escaped.
+    #[test]
+    fn manifest_names_are_raw_or_escaped_like_gnu() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "etc/a\\x2db.service", b"x").unwrap();
+        put(dir.path(), "etc/new\nline", b"y").unwrap();
+        put(dir.path(), "etc/plain", b"z").unwrap();
+        let state = State::new(dir.path(), "");
+        let command = format!("{LOOP_HEAD}etc{MANIFEST_TAIL}");
+        let raw = String::from_utf8(run_command(&state, &command).0).unwrap();
+        assert!(raw.contains("  etc/a\\x2db.service\n"), "{raw}");
+        assert!(!raw.starts_with('\\'), "{raw}");
+        state.gnu_escapes.store(true, SeqCst);
+        let gnu = String::from_utf8(run_command(&state, &command).0).unwrap();
+        let lines: Vec<&str> = gnu.lines().collect();
+        assert_eq!(lines.len(), 3, "{gnu}");
+        assert!(
+            lines[0].starts_with('\\') && lines[0].ends_with("  etc/a\\\\x2db.service"),
+            "{gnu}"
+        );
+        assert!(
+            lines[1].starts_with('\\') && lines[1].ends_with("  etc/new\\nline"),
+            "{gnu}"
+        );
+        assert!(
+            !lines[2].starts_with('\\') && lines[2].ends_with("  etc/plain"),
+            "{gnu}"
+        );
+    }
+
+    #[test]
+    fn sftp_paths_may_hold_any_name_inside_the_tree() {
+        let root = Path::new("/tree");
+        assert_eq!(
+            map_sftp_path(root, "/etc/a\\x2db"),
+            Some(PathBuf::from("/tree/etc/a\\x2db"))
+        );
+        assert_eq!(
+            map_sftp_path(root, "/etc/a b"),
+            Some(PathBuf::from("/tree/etc/a b"))
+        );
+        for bad in ["etc/x", "/", "/etc/../x", "/../x", "/etc/a\nb"] {
+            assert_eq!(map_sftp_path(root, bad), None, "{bad:?}");
+        }
     }
 
     /// A client that accepts any host key, to send the requests a read-only client never sends.
