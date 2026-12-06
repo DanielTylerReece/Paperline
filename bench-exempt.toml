@@ -178,6 +178,10 @@ reason = "returns a private u32 field: one field read, nothing to measure; a Poo
 path = "pl_render::profiling::tracy_layer"
 reason = "exists only with the opt-in profiling feature, which bench builds never enable; it constructs a tracing layer once at start-up and measures nothing in the product's hot paths"
 
+[[exempt]]
+path = "pl_render::pool::tiles::test_buffer"
+reason = "test helper that wraps a zeroed Vec; it exists so integration tests can size cache entries without a render"
+
 # --- pl-device ---
 
 # --- pl-testkit ---
