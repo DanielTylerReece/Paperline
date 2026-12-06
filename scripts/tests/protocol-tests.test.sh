@@ -5,10 +5,10 @@
 # without the account file, a named engine that is missing or does not answer, no engine found by detection; a full
 # run pulls exactly pl-testkit's pinned image and runs both suites one test at a time with PAPERLINE_PROTOCOL=1 and
 # the engine exported, showing passing tests' output (the P17 line); --no-pull; --dev runs only the dev subset and
-# never touches an engine; a failing first suite still runs the second and its exit code wins; a pull that keeps
-# failing is tried three times and exits 2; an unreadable pinned image exits 2.
+# never touches an engine; a failing first suite still runs the second, and when both fail the first code wins; a
+# pull that keeps failing is tried three times and exits 2; an unreadable pinned image exits 2.
 # Run: scripts/tests/protocol-tests.test.sh
-# shellcheck disable=SC2016,SC2034,SC2329 # expect evals its single-quoted condition later (which reads $image), and check calls stubbed through "$@"
+# shellcheck disable=SC2016 # expect evals its single-quoted condition later, so its expansions are single-quoted on purpose
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -55,6 +55,7 @@ cat > "$stubs/sleep" <<'EOF'
 echo "sleep $*" >> "$STUB_LOG"
 EOF
 chmod +x "$stubs/pl-stub-engine" "$stubs/cargo" "$stubs/sleep"
+# shellcheck disable=SC2329 # invoked through check's "$@"
 stubbed() { env PATH="$stubs:$PATH" STUB_LOG="$log" PAPERLINE_CONTAINER_ENGINE=pl-stub-engine "$@"; }
 # Detection with neither engine answering, whatever the host has installed (CI runners carry both).
 dead="$work/dead"
@@ -63,6 +64,7 @@ for name in podman docker; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "$STUB_LOG"\nexit 1\n' "$name" > "$dead/$name"
   chmod +x "$dead/$name"
 done
+# shellcheck disable=SC2034 # read by expect's eval (full-run-pulls-the-pinned-image)
 image="$(grep -o 'docker\.io/ddvk/rmfakecloud:[^"]*' "$root/crates/pl-testkit/src/cloud.rs")"
 
 check help 0 "" "$script" --help
@@ -97,6 +99,9 @@ check first-suite-fails 100 "" stubbed STUB_CARGO_SYNC=100 "$script" --no-pull
 expect first-suite-fails-still-runs-the-second '[ "$(grep -c "^cargo" "$log")" = 2 ]'
 : > "$log"
 check second-suite-fails 4 "" stubbed STUB_CARGO_KIT=4 "$script" --no-pull
+: > "$log"
+check both-suites-fail 100 "" stubbed STUB_CARGO_SYNC=100 STUB_CARGO_KIT=4 "$script" --no-pull
+expect both-suites-fail-ran-both '[ "$(grep -c "^cargo" "$log")" = 2 ]'
 
 : > "$log"
 check pull-keeps-failing 2 "could not pull the pinned image" stubbed STUB_ENGINE_PULL=1 "$script"

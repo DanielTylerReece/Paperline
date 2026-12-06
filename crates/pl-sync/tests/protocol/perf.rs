@@ -11,7 +11,10 @@ use pl_sync::mirror::MirrorOutcome;
 use pl_testkit::cloud::{FakeCloud, require_protocol_env};
 use pl_testkit::seed::SeedClient;
 
-use crate::common::{DEVICE, SEED_DEVICE, assert_read_only, placeholder, reader};
+use crate::common::{
+    DEVICE, SEED_DEVICE, assert_server_saw_only_reads, log_mark, placeholder, reader,
+    requests_between,
+};
 
 const CI_BOUND: Duration = Duration::from_secs(45);
 
@@ -37,6 +40,7 @@ async fn p17_metadata_mirror_of_1000_documents() {
         .upload_library(&docs, Schema::V3)
         .await
         .unwrap();
+    let start = log_mark(&cloud).await;
     let r = reader(
         &cloud.base,
         &cloud.mint_code(&user).await.unwrap(),
@@ -63,6 +67,26 @@ async fn p17_metadata_mirror_of_1000_documents() {
         took <= CI_BOUND,
         "P17 took {took:?}, above the CI bound {CI_BOUND:?}"
     );
-    assert_read_only(&r.http, &r.server, 2);
+    // The read-only rule. The client's transport log keeps only the last 4,096 requests and this run sends about
+    // 3,000 (one root, one root index, then an index, a `.metadata` and a `.content` per document), so the
+    // per-request path rule runs on the server's own log, which keeps every request: a mirror that one day reads
+    // more per document cannot turn P17 red by overflowing the client's log. The client's counts are still checked,
+    // and the server must have logged exactly the GETs the client counted. (`assert_read_only` still refuses a
+    // partial log in the cases that use it.)
+    let counts = r.http.log().counts();
+    assert_eq!(
+        (counts.other, counts.post_token, counts.ws_upgrade),
+        (0, 2, 0),
+        "(other, token POSTs, websockets) the client sent"
+    );
+    let end = log_mark(&cloud).await;
+    let seen = assert_server_saw_only_reads(
+        &requests_between(&cloud.server_log().await.unwrap(), &start, &end),
+        2,
+    );
+    assert_eq!(
+        seen.sync_gets, counts.get,
+        "the server logged exactly the GETs the client counted"
+    );
     cloud.stop().await;
 }

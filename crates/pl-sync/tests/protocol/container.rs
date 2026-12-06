@@ -16,7 +16,7 @@ use pl_testkit::cloud::{FakeCloud, require_protocol_env};
 use pl_testkit::fault::{Fault, FaultProxy};
 use pl_testkit::seed::SeedClient;
 
-use crate::common::{self, DEVICE, SEED_DEVICE, reader, small_library};
+use crate::common::{self, DEVICE, SEED_DEVICE, assert_read_only, reader, small_library};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a container engine: scripts/protocol-tests.sh"]
@@ -344,12 +344,12 @@ async fn a_sync_1_0_user_is_refused_without_a_sync_request() {
     .await;
     assert!(!r.info.sync15, "the server granted sync:default");
     assert!(matches!(r.auth.user_token().await, Err(SyncError::Sync10)));
-    assert!(
-        r.http
-            .log()
-            .entries()
-            .iter()
-            .all(|e| !e.path.starts_with("/sync/"))
+    // The log must hold exactly the two token POSTs (so an empty log cannot pass) and no GET at all.
+    assert_read_only(&r.http, &r.server, 2);
+    assert_eq!(
+        r.http.log().counts().get,
+        0,
+        "nothing under /sync was requested"
     );
     cloud.stop().await;
 }
