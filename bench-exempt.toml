@@ -182,6 +182,10 @@ reason = "exists only with the opt-in profiling feature, which bench builds neve
 path = "pl_render::pool::tiles::test_buffer"
 reason = "test helper that wraps a zeroed Vec; it exists so integration tests can size cache entries without a render"
 
+[[exempt]]
+path = "pl_render::golden::calib::fit_pen"
+reason = "developer tool (calibration fit, run by hand with examples/calib_fit.rs); each evaluation is one render_page_cpu of the page, which has its own cases (render_page_cpu_dense, render_page_cpu_pdf), and its grid search alone renders a full page 81 times, far beyond the pl-render gungraun suite budget"
+
 # --- pl-device ---
 
 [[exempt]]

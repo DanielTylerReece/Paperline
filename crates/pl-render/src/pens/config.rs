@@ -16,10 +16,18 @@
     )
 )]
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The bundled file.
 pub(crate) const BUILTIN: &str = include_str!("../../pen-models.toml");
+
+/// The SPDX line and standard comment every written pen file starts with (the bundled file's
+/// first four lines; a test keeps them equal).
+const HEADER: &str = "# SPDX-License-Identifier: AGPL-3.0-or-later
+# Paperline pen models (spec §8.5), loaded by PenRegistry. Starting values are rmc's per-tool model
+# (MIT; research note R4 §2.2); the calibration fit (Task C11b) rewrites them. `version` rises with
+# every change so thumbnails and meshes cached with older values are rebuilt.
+";
 
 /// Every tool id the tablet draws with a pen (spec §8.5 table; 9, 10, 11, 19, 20 and 22 are not
 /// pens). A pen file must give each one a model, or the strokes of that tool would vanish.
@@ -28,7 +36,7 @@ pub(crate) const PEN_TOOLS: [u32; 18] = [
 ];
 
 /// Every pen's parameters; field names are the file's table and key names.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PenConfig {
     pub(crate) version: u32,
@@ -47,7 +55,7 @@ pub(crate) struct PenConfig {
 }
 
 /// Ballpoint: width from pressure, width and speed; grey from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ballpoint {
     pub(crate) tools: Vec<u32>,
@@ -62,7 +70,7 @@ pub(crate) struct Ballpoint {
 }
 
 /// Fineliner and eraser: a constant `k × thickness_scale`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fineliner {
     pub(crate) tools: Vec<u32>,
@@ -70,7 +78,7 @@ pub(crate) struct Fineliner {
 }
 
 /// Marker and calligraphy: `a·(… − tilt·t) + smooth·last`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Smoothed {
     pub(crate) tools: Vec<u32>,
@@ -80,7 +88,7 @@ pub(crate) struct Smoothed {
 }
 
 /// Pencil: width from pressure, width, tilt and speed, capped; opacity from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pencil {
     pub(crate) tools: Vec<u32>,
@@ -98,7 +106,7 @@ pub(crate) struct Pencil {
 }
 
 /// Mechanical pencil: width `thickness_scale²`, fixed opacity and grain.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mechanical {
     pub(crate) tools: Vec<u32>,
@@ -107,7 +115,7 @@ pub(crate) struct Mechanical {
 }
 
 /// Paintbrush: width from pressure, width, tilt and speed; lightness from pressure and speed.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Paintbrush {
     pub(crate) tools: Vec<u32>,
@@ -122,7 +130,7 @@ pub(crate) struct Paintbrush {
 }
 
 /// Highlighter and shader: fixed width and opacity.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Flat {
     pub(crate) tools: Vec<u32>,
@@ -131,7 +139,7 @@ pub(crate) struct Flat {
 }
 
 /// Erase area: only its tool ids.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tools {
     pub(crate) tools: Vec<u32>,
@@ -148,6 +156,22 @@ impl PenConfig {
         let cfg: PenConfig = toml::from_str(s).map_err(|e| describe(s, &e))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// The file's text: [`HEADER`] (the SPDX line and the file's standard comment), then every
+    /// value in the struct's order, each pen as its own table (Task C11b writes calibrated files
+    /// with it). For the bundled values it reproduces the bundled file byte for byte, so a
+    /// calibration's diff shows only the values it changed. `f32` values are written in their
+    /// shortest exact form and read back to the same `f32`. Serialising these plain structs
+    /// cannot fail; if it ever did, the result is empty, which [`PenConfig::parse`] refuses.
+    pub(crate) fn to_toml(&self) -> String {
+        match toml::to_string(self) {
+            Ok(body) => format!("{HEADER}{body}"),
+            Err(e) => {
+                tracing::error!(error = %e, "pen parameters could not be written as TOML");
+                String::new()
+            }
+        }
     }
 
     /// `(tool, pen name)` for every tool id, in file order, for validation.
@@ -428,6 +452,35 @@ mod tests {
     #[test]
     fn the_fallback_literal_equals_the_bundled_file() {
         assert_eq!(PenConfig::parse(BUILTIN), Ok(PenConfig::fallback()));
+    }
+
+    #[test]
+    fn to_toml_writes_the_bundled_file_back_byte_for_byte() {
+        assert!(BUILTIN.starts_with(HEADER));
+        assert_eq!(PenConfig::fallback().to_toml(), BUILTIN);
+    }
+
+    #[test]
+    fn to_toml_round_trips_every_value_exactly() {
+        let mut c = PenConfig::fallback();
+        c.version = 7;
+        // Values with no short decimal form, a negative zero, tiny and huge magnitudes.
+        c.ballpoint.w0 = 0.1 + 0.2;
+        c.ballpoint.w_speed = -0.0;
+        c.ballpoint.i_speed = 1.0e-7;
+        c.ballpoint.grey_cap = 3.0e7;
+        c.highlighter.opacity = 1.0 / 3.0;
+        c.pencil.o_offset = -0.123_456_79;
+        c.calligraphy.tools = vec![21, 99];
+        let text = c.to_toml();
+        assert!(
+            text.starts_with(HEADER) && text.contains("\nversion = 7\n"),
+            "{text}"
+        );
+        let back = PenConfig::parse(&text).unwrap();
+        assert_eq!(back, c);
+        assert!(back.ballpoint.w_speed.is_sign_negative());
+        assert_eq!(back.to_toml(), text, "stable");
     }
 
     #[test]

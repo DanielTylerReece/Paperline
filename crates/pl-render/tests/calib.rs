@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Task C11b: the calibration harness, proven on synthetic "device" rasters made with perturbed
+//! pen parameters (spec §8.5; settles the harness side of R4 §7 spike #6).
+//!
+//! Everything is synthetic: pages from `pl_format::fixtures`, "device" rasters rendered by
+//! Paperline itself with known parameters, made-up author ids and layer names.
+
+#[path = "support/calib_tools.rs"]
+mod calib_tools;
+
+use std::path::Path;
+
+use pl_format::fixtures;
+use pl_format::ids::FormatError;
+use pl_format::rm::blocks::{BlockView, Line, encode_block};
+use pl_format::rm::file::RmFile;
+use pl_render::error::RenderError;
+use pl_render::export::{RgbaImage, render_page_cpu};
+use pl_render::geom::Rect;
+use pl_render::golden::calib::{
+    CALIB_PASS, CalibPage, Crop, GuideBox, Pass, crop_image, crops, fit_pen, guide_layout,
+    guide_pages, note_page, scrub_rm,
+};
+use pl_render::golden::ssim;
+use pl_render::pens::PenRegistry;
+use pl_render::vector::FontSet;
+
+const DEFAULT_TOML: &str = include_str!("../pen-models.toml");
+
+fn device(rm: &[u8], toml: &str) -> RgbaImage {
+    let pens = PenRegistry::from_toml(toml).unwrap();
+    let page = note_page(rm);
+    render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap()
+}
+
+#[test]
+fn the_guide_has_a_page_per_pen_and_boxes_inside_the_page() {
+    let boxes = guide_layout();
+    let pages: std::collections::BTreeSet<u32> = boxes.iter().map(|b| b.page).collect();
+    assert_eq!(pages.len(), 10, "nine pens and the eraser page");
+    assert!(boxes.iter().all(|b| b.rect.x >= -702.0 + 60.0 - 1e-3
+        && b.rect.x + b.rect.w <= 702.0 - 60.0 + 1e-3
+        && b.rect.y >= 60.0
+        && b.rect.y + b.rect.h <= 1872.0 - 60.0));
+    assert!(
+        boxes
+            .iter()
+            .any(|b| b.tool == 18 && b.pass == Pass::Overlap)
+    );
+    assert!(
+        !boxes
+            .iter()
+            .any(|b| b.tool == 15 && b.pass == Pass::TiltSweep),
+        "no tilt sweep for ballpoint"
+    );
+    assert_eq!(guide_pages().len(), 10);
+}
+
+#[test]
+fn the_guide_rows_are_presets_and_its_columns_the_passes_of_each_pen() {
+    use Pass::{Circles, Erase, FastLines, Overlap, PressureRamp, SlowLines, TiltSweep};
+    let boxes = guide_layout();
+    let pens: [(u32, &[Pass]); 9] = [
+        (15, &[SlowLines, FastLines, PressureRamp, Circles]),
+        (17, &[SlowLines, FastLines, PressureRamp, Circles]),
+        (
+            16,
+            &[SlowLines, FastLines, PressureRamp, TiltSweep, Circles],
+        ),
+        (
+            14,
+            &[SlowLines, FastLines, PressureRamp, TiltSweep, Circles],
+        ),
+        (13, &[SlowLines, FastLines, PressureRamp, Circles]),
+        (
+            12,
+            &[SlowLines, FastLines, PressureRamp, TiltSweep, Circles],
+        ),
+        (
+            21,
+            &[SlowLines, FastLines, PressureRamp, TiltSweep, Circles],
+        ),
+        (18, &[SlowLines, FastLines, PressureRamp, Circles, Overlap]),
+        (23, &[SlowLines, FastLines, PressureRamp, Circles, Overlap]),
+    ];
+    let mut expected: Vec<(u32, u32, u8, Pass)> = Vec::new();
+    for (page, (tool, passes)) in (0_u32..).zip(pens) {
+        for preset in 1..=3 {
+            for pass in passes {
+                expected.push((page, tool, preset, *pass));
+            }
+        }
+    }
+    for tool in [6, 8] {
+        for preset in 1..=3 {
+            expected.push((9, tool, preset, Erase));
+        }
+    }
+    let mut got: Vec<(u32, u32, u8, Pass)> = boxes
+        .iter()
+        .map(|b| (b.page, b.tool, b.preset, b.pass))
+        .collect();
+    let key = |t: &(u32, u32, u8, Pass)| (t.0, t.2, t.1, t.3 as u8);
+    got.sort_by_key(key);
+    expected.sort_by_key(key);
+    assert_eq!(got, expected);
+    // 200 × 450 boxes, 10-unit gutters: row = preset, column = the pass's place on its page.
+    for b in &boxes {
+        assert_eq!((b.rect.w, b.rect.h), (200.0, 450.0), "{b:?}");
+        let row = boxes
+            .iter()
+            .filter(|o| o.page == b.page && o.preset == b.preset)
+            .filter(|o| o.rect.x < b.rect.x)
+            .count();
+        assert!(
+            (b.rect.x - (-642.0 + 210.0 * row as f32)).abs() < 1e-3,
+            "{b:?}"
+        );
+        let first = boxes
+            .iter()
+            .find(|o| o.page == b.page && o.preset == 1)
+            .unwrap();
+        let below = b.rect.y - first.rect.y;
+        assert!(
+            (below - f32::from(b.preset - 1) * (450.0 + 10.0 + LABEL_BAND)).abs() < 1e-3,
+            "{b:?}"
+        );
+    }
+}
+
+/// Room above each box for its three label lines (see `guide_layout`).
+const LABEL_BAND: f32 = 96.0;
+
+#[test]
+fn guide_pages_draw_every_box_in_grey_with_its_label_above_it() {
+    let boxes = guide_layout();
+    let pages = guide_pages();
+    let names = [
+        "Ballpoint",
+        "Fineliner",
+        "Marker",
+        "Pencil",
+        "Mechanical pencil",
+        "Paintbrush",
+        "Calligraphy",
+        "Highlighter",
+        "Shader",
+        "Eraser",
+    ];
+    for (p, page) in pages.iter().enumerate() {
+        assert_eq!(page.desc.number as usize, p + 1);
+        assert_eq!(
+            (page.desc.geometry.width_pt, page.desc.geometry.height_pt),
+            (
+                note_page(&[]).desc.geometry.width_pt,
+                note_page(&[]).desc.geometry.height_pt
+            ),
+            "a note page"
+        );
+        assert!(page.rm_bytes.is_none(), "the guide has no ink");
+        let title = &page.text[0];
+        assert_eq!(
+            title.text,
+            format!("Paperline pen calibration · {}", names[p])
+        );
+        let mine: Vec<&GuideBox> = boxes.iter().filter(|b| b.page as usize == p).collect();
+        let prims = page.template.as_ref().unwrap();
+        assert_eq!(prims.len(), mine.len(), "one rectangle per box");
+        for b in &mine {
+            assert!(
+                prims.iter().any(|prim| *prim
+                    == pl_format::template::TemplatePrim::Rect {
+                        x: f64::from(b.rect.x + 702.0),
+                        y: f64::from(b.rect.y),
+                        w: 200.0,
+                        h: 450.0,
+                        stroke: Some((1.5, 0x9A9A_9AFF)),
+                        fill: None,
+                    }),
+                "{b:?}"
+            );
+            // Three 24 px lines above the box, inside its column: pen, preset, pass.
+            let label: Vec<&str> = page
+                .text
+                .iter()
+                .filter(|t| {
+                    t.x == b.rect.x
+                        && t.baseline_y < b.rect.y
+                        && t.baseline_y > b.rect.y - LABEL_BAND
+                })
+                .map(|t| {
+                    assert_eq!(t.size_px, 24.0);
+                    assert_eq!(t.font, pl_render::vector::FontFace::PlexRegular);
+                    t.text.as_str()
+                })
+                .collect();
+            let pen = if b.tool == 8 { "Erase area" } else { names[p] };
+            let preset = if b.tool == 8 {
+                "no preset".to_owned()
+            } else {
+                format!("preset {}", b.preset)
+            };
+            assert_eq!(label, [pen, preset.as_str(), &b.pass.to_string()], "{b:?}");
+        }
+        assert_eq!(page.text.len(), 1 + 3 * mine.len());
+    }
+    assert_eq!(Pass::PressureRamp.to_string(), "pressure ramp");
+    assert_eq!(Pass::TiltSweep.to_string(), "tilt sweep");
+    // The first page renders exactly, with grey box outlines.
+    let img = render_page_cpu(
+        &pages[0],
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        1404,
+    )
+    .unwrap();
+    assert!(!img.approximated);
+    let b = boxes[0].rect;
+    let px = |x: f32, y: f32| {
+        let i = ((y as usize) * 1404 + (x + 702.0) as usize) * 4;
+        [img.data[i], img.data[i + 1], img.data[i + 2]]
+    };
+    let left_edge = px(b.x, b.y + 200.0);
+    assert!(
+        left_edge[0] < 230 && left_edge[0] == left_edge[2],
+        "{left_edge:?}"
+    );
+    assert_eq!(
+        px(b.x + 100.0, b.y + 200.0),
+        [255, 255, 255],
+        "inside is paper"
+    );
+}
+
+#[test]
+fn crops_without_a_guide_group_by_tool_and_thickness() {
+    let rm = fixtures::pen_matrix_page(2);
+    let c = crops(&rm, None).unwrap();
+    assert!(
+        c.len() >= 9,
+        "at least one crop per pen in the matrix: {}",
+        c.len()
+    );
+    assert!(c.iter().all(|c| c.rect.w > 16.0 && c.rect.h > 16.0));
+}
+
+/// The page's live lines, in file order.
+fn lines(rm: &[u8]) -> Vec<Line> {
+    let file = RmFile::parse(rm).unwrap();
+    file.blocks()
+        .iter()
+        .filter_map(|b| match b.view() {
+            Some(BlockView::Line(item)) => item.line.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `rm` with each block's view passed through `edit` and re-encoded when `edit` changes it; other
+/// blocks copied byte for byte.
+fn rewrite(rm: &[u8], mut edit: impl FnMut(&mut BlockView) -> bool) -> Vec<u8> {
+    let file = RmFile::parse(rm).unwrap();
+    let mut out = rm[..43].to_vec();
+    for b in file.blocks() {
+        let h = b.header();
+        let mut view = match b.view() {
+            Some(BlockView::AuthorIds(a)) => Some(BlockView::AuthorIds(a.clone())),
+            Some(BlockView::Line(l)) => Some(BlockView::Line(l.clone())),
+            Some(BlockView::TreeNode(t)) => Some(BlockView::TreeNode(t.clone())),
+            _ => None,
+        };
+        if let Some(v) = view.as_mut()
+            && edit(v)
+        {
+            out.extend(encode_block(v, h.kind, h.min_version, h.cur_version).unwrap());
+        } else {
+            out.extend(h.len.to_le_bytes());
+            out.extend([0, h.min_version, h.cur_version, h.kind]);
+            out.extend(b.raw());
+        }
+    }
+    out
+}
+
+/// `rm` with stroke `k` (in file order) moved by `shift(k, line)`.
+fn move_lines(rm: &[u8], mut shift: impl FnMut(usize, &Line) -> (f32, f32)) -> Vec<u8> {
+    let mut k = 0;
+    rewrite(rm, |v| match v {
+        BlockView::Line(item) => match item.line.as_mut() {
+            Some(line) => {
+                let (dx, dy) = shift(k, line);
+                k += 1;
+                for p in &mut line.points {
+                    p.x += dx;
+                    p.y += dy;
+                }
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    })
+}
+
+/// The centre of `line`'s points' box.
+fn centre(line: &Line) -> (f32, f32) {
+    let xs = line.points.iter().map(|p| p.x);
+    let ys = line.points.iter().map(|p| p.y);
+    let (x0, x1) = (
+        xs.clone().fold(f32::MAX, f32::min),
+        xs.fold(f32::MIN, f32::max),
+    );
+    let (y0, y1) = (
+        ys.clone().fold(f32::MAX, f32::min),
+        ys.fold(f32::MIN, f32::max),
+    );
+    ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x + 1e-3
+        && outer.y <= inner.y + 1e-3
+        && outer.x + outer.w + 1e-3 >= inner.x + inner.w
+        && outer.y + outer.h + 1e-3 >= inner.y + inner.h
+}
+
+#[test]
+fn crops_with_a_guide_hold_the_strokes_of_each_box() {
+    let page0: Vec<GuideBox> = guide_layout().into_iter().filter(|b| b.page == 0).collect();
+    assert_eq!(page0.len(), 12, "ballpoint: four passes × three presets");
+    // Thirteen 30-point ballpoint strokes: stroke k is centred in box k, the last one in no box.
+    let rm = fixtures::pen_page(7, 15, 13, 30);
+    let moved = move_lines(&rm, |k, line| {
+        let (cx, cy) = centre(line);
+        let target = page0.get(k).map_or((660.0, 1840.0), |b| {
+            (b.rect.x + b.rect.w / 2.0, b.rect.y + b.rect.h / 2.0)
+        });
+        (target.0 - cx, target.1 - cy)
+    });
+    let strokes = lines(&moved);
+    let c = crops(&moved, Some(&page0)).unwrap();
+    assert_eq!(
+        c.len(),
+        12,
+        "one crop per box with strokes; the stray stroke has none"
+    );
+    for (b, line) in page0.iter().zip(&strokes) {
+        let crop = c
+            .iter()
+            .find(|c| {
+                contains(
+                    Rect {
+                        x: b.rect.x - 30.0,
+                        y: b.rect.y - 30.0,
+                        w: 260.0,
+                        h: 510.0,
+                    },
+                    c.rect,
+                )
+            })
+            .unwrap_or_else(|| panic!("a crop for {b:?}"));
+        assert_eq!(crop.tool, 15);
+        let (x0, x1) = line
+            .points
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, z), p| (a.min(p.x), z.max(p.x)));
+        let (y0, y1) = line
+            .points
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, z), p| (a.min(p.y), z.max(p.y)));
+        let points = Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+        assert!(contains(crop.rect, points), "the crop holds its stroke");
+        // Padded by 8 plus half the stroke's widest point (a ballpoint is under 20 units wide).
+        assert!(
+            crop.rect.x <= x0 - 8.0 && crop.rect.x >= x0 - 18.0,
+            "{crop:?} {points:?}"
+        );
+        assert!(
+            crop.rect.y <= y0 - 8.0 && crop.rect.y >= y0 - 18.0,
+            "{crop:?} {points:?}"
+        );
+    }
+    // Crops come in reading order: by top, then left.
+    assert!(
+        c.windows(2)
+            .all(|w| (w[0].rect.y, w[0].rect.x) <= (w[1].rect.y, w[1].rect.x))
+    );
+    // Without the guide the thirteen strokes are one group: one tool, one thickness.
+    let all = crops(&moved, None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(c.iter().all(|c| contains(all[0].rect, c.rect)));
+}
+
+#[test]
+fn crops_are_clamped_to_the_page_and_a_crop_off_the_page_is_dropped() {
+    let rm = fixtures::pen_page(8, 17, 1, 10);
+    let corner = move_lines(&rm, |_, line| {
+        let (x0, y0) = line
+            .points
+            .iter()
+            .fold((f32::MAX, f32::MAX), |(a, b), p| (a.min(p.x), b.min(p.y)));
+        (-702.0 - x0, -y0)
+    });
+    let c = crops(&corner, None).unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].rect.x, c[0].rect.y), (-702.0, 0.0), "{:?}", c[0]);
+    assert!(c[0].rect.w > 8.0 && c[0].rect.h > 8.0);
+    let off = move_lines(&rm, |_, _| (-5000.0, 0.0));
+    assert_eq!(crops(&off, None).unwrap(), Vec::<Crop>::new());
+    // A page without strokes has no crops; bytes that are not a page are an error.
+    assert!(
+        crops(&fixtures::pen_page(8, 17, 0, 10), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        crops(b"not an rm file", None),
+        Err(RenderError::Format(_))
+    ));
+    // Strokes of other widths or pens are separate crops: the same stroke at thickness 3 and
+    // with the marker makes three groups.
+    let mut k = 0;
+    let three = rewrite(&fixtures::pen_page(8, 17, 3, 10), |v| match v {
+        BlockView::Line(item) => {
+            let line = item.line.as_mut().unwrap();
+            match k {
+                1 => line.thickness_scale = 3.0,
+                2 => line.tool = 16,
+                _ => {}
+            }
+            k += 1;
+            true
+        }
+        _ => false,
+    });
+    let tools: Vec<u32> = crops(&three, None)
+        .unwrap()
+        .iter()
+        .map(|c| c.tool)
+        .collect();
+    assert_eq!(tools.len(), 3, "{tools:?}");
+    assert_eq!(tools.iter().filter(|&&t| t == 17).count(), 2);
+}
+
+fn white(width: u32, height: u32) -> RgbaImage {
+    RgbaImage {
+        width,
+        height,
+        data: vec![255; (width * height * 4) as usize],
+        approximated: false,
+    }
+}
+
+#[test]
+fn crop_image_cuts_page_units_at_one_pixel_per_unit() {
+    let mut img = white(1404, 1872);
+    let at = |x: u32, y: u32| ((y * 1404 + x) * 4) as usize;
+    img.data[at(712, 20)..at(712, 20) + 4].copy_from_slice(&[200, 10, 20, 255]);
+    let c = crop_image(
+        &img,
+        Rect {
+            x: 0.0,
+            y: 10.0,
+            w: 20.0,
+            h: 20.0,
+        },
+        1404.0,
+    );
+    assert_eq!((c.width, c.height, c.approximated), (20, 20, false));
+    let i = ((10 * 20 + 10) * 4) as usize;
+    assert_eq!(
+        &c.data[i..i + 4],
+        &[200, 10, 20, 255],
+        "page unit (10, 20) is pixel (712, 20)"
+    );
+    // Fractional edges widen to whole pixels.
+    let c = crop_image(
+        &img,
+        Rect {
+            x: -0.5,
+            y: 9.5,
+            w: 20.0,
+            h: 20.0,
+        },
+        1404.0,
+    );
+    assert_eq!((c.width, c.height), (21, 21));
+    // Clamped to the raster; nothing left gives an empty image.
+    let c = crop_image(
+        &img,
+        Rect {
+            x: -800.0,
+            y: -50.0,
+            w: 200.0,
+            h: 100.0,
+        },
+        1404.0,
+    );
+    assert_eq!((c.width, c.height), (102, 50));
+    let c = crop_image(
+        &img,
+        Rect {
+            x: 900.0,
+            y: 0.0,
+            w: 50.0,
+            h: 50.0,
+        },
+        1404.0,
+    );
+    assert_eq!((c.width, c.height, c.data.len()), (0, 0, 0));
+    // A malformed raster gives an empty image, never a panic.
+    let mut bad = white(10, 10);
+    bad.data.truncate(7);
+    let c = crop_image(
+        &bad,
+        Rect {
+            x: -5.0,
+            y: 0.0,
+            w: 5.0,
+            h: 5.0,
+        },
+        10.0,
+    );
+    assert_eq!((c.width, c.height, c.data.len()), (0, 0, 0));
+    // A crop of an inexact render stays inexact.
+    let mut approx = white(10, 10);
+    approx.approximated = true;
+    assert!(
+        crop_image(
+            &approx,
+            Rect {
+                x: -5.0,
+                y: 0.0,
+                w: 5.0,
+                h: 5.0
+            },
+            10.0
+        )
+        .approximated
+    );
+}
+
+/// The same page with author 1 replaced by `who` (a stand-in for a real device author).
+fn with_author(rm: &[u8], who: uuid::Uuid) -> Vec<u8> {
+    with_authors(rm, &[(1, who), (2, fixed(0xb))])
+}
+
+/// The same page with the author table `authors`.
+fn with_authors(rm: &[u8], authors: &[(u16, uuid::Uuid)]) -> Vec<u8> {
+    rewrite(rm, |v| match v {
+        BlockView::AuthorIds(a) => {
+            a.authors = authors.to_vec();
+            true
+        }
+        _ => false,
+    })
+}
+
+/// `5a5a5a5a-0000-4000-8000-<n as 12 hex digits>`, the synthetic identities.
+fn fixed(n: u64) -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_000000000000 | u128::from(n))
+}
+
+fn authors_of(rm: &[u8]) -> Vec<(u16, uuid::Uuid)> {
+    RmFile::parse(rm)
+        .unwrap()
+        .blocks()
+        .iter()
+        .filter_map(|b| match b.view() {
+            Some(BlockView::AuthorIds(a)) => Some(a.authors.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn scrubbing_replaces_authors_and_refuses_typed_text() {
+    let rm = with_author(
+        &fixtures::pen_matrix_page(3),
+        uuid::Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd),
+    );
+    assert!(
+        !rm.windows(16).any(|w| w
+            == uuid::Uuid::parse_str("5a5a5a5a-0000-4000-8000-00000000000a")
+                .unwrap()
+                .as_bytes()),
+        "author 1 is foreign before scrubbing"
+    );
+    let clean = scrub_rm(&rm).unwrap();
+    let file = RmFile::parse(&clean).unwrap();
+    let authors: Vec<uuid::Uuid> = authors_of(&clean).into_iter().map(|(_, u)| u).collect();
+    assert_eq!(
+        authors.first().map(|u| u.to_string()),
+        Some("5a5a5a5a-0000-4000-8000-00000000000a".to_owned())
+    );
+    assert_eq!(
+        file.scene().unwrap().layers().len(),
+        RmFile::parse(&rm).unwrap().scene().unwrap().layers().len(),
+        "strokes untouched"
+    );
+    assert!(
+        scrub_rm(&fixtures::typed_text_page(1)).is_err(),
+        "typed text is not a calibration stroke"
+    );
+}
+
+#[test]
+fn scrubbing_keeps_every_other_block_byte_for_byte_and_is_idempotent() {
+    let foreign = uuid::Uuid::from_u128(0x0f0f_0f0f_1111_4222_8333_4444_5555_6666);
+    let rm = with_author(&fixtures::pen_page(4, 15, 6, 20), foreign);
+    let clean = scrub_rm(&rm).unwrap();
+    assert!(
+        !clean.windows(16).any(|w| w == foreign.as_bytes()),
+        "no foreign id survives"
+    );
+    let (before, after) = (RmFile::parse(&rm).unwrap(), RmFile::parse(&clean).unwrap());
+    assert_eq!(before.blocks().len(), after.blocks().len());
+    for (a, b) in before.blocks().iter().zip(after.blocks()) {
+        assert_eq!(a.header().kind, b.header().kind);
+        if !matches!(a.view(), Some(BlockView::AuthorIds(_))) {
+            assert_eq!(a.raw(), b.raw(), "block {:#x} unchanged", a.header().kind);
+        }
+    }
+    assert_eq!(lines(&clean), lines(&rm), "every stroke kept");
+    assert_eq!(
+        scrub_rm(&clean).unwrap(),
+        clean,
+        "scrubbing twice changes nothing"
+    );
+    let synthetic = fixtures::pen_page(4, 15, 6, 20);
+    assert_eq!(
+        scrub_rm(&synthetic).unwrap(),
+        synthetic,
+        "fixtures already carry C0's ids"
+    );
+}
+
+#[test]
+fn scrubbing_maps_every_author_index_and_refuses_a_table_it_would_collide() {
+    let foreign = |n: u128| uuid::Uuid::from_u128(0x7777_0000_0000_4000_8000_0000_0000_0000 | n);
+    let rm = with_authors(
+        &fixtures::pen_page(5, 17, 2, 10),
+        &[
+            (1, foreign(1)),
+            (2, foreign(2)),
+            (3, foreign(3)),
+            (0x1234, foreign(4)),
+            (0, foreign(5)),
+        ],
+    );
+    let clean = scrub_rm(&rm).unwrap();
+    assert_eq!(
+        authors_of(&clean),
+        vec![
+            (1, fixed(0xa)),
+            (2, fixed(0xb)),
+            (3, fixed(0x3)),
+            (0x1234, fixed(0x1234)),
+            (0, fixed(0))
+        ]
+    );
+    // Index 10 would become AUTHOR_A, which index 1 already is: refused, never two authors in one.
+    let colliding = with_authors(
+        &fixtures::pen_page(5, 17, 2, 10),
+        &[(1, foreign(1)), (10, foreign(2))],
+    );
+    assert!(matches!(
+        scrub_rm(&colliding),
+        Err(RenderError::Format(FormatError::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn scrubbing_refuses_images_highlights_unreadable_blocks_and_renamed_layers() {
+    let unsupported = |rm: &[u8]| {
+        matches!(
+            scrub_rm(rm),
+            Err(RenderError::Format(FormatError::Unsupported(_)))
+        )
+    };
+    assert!(unsupported(&fixtures::image_page(5)), "images");
+    let annotated = fixtures::pdf_shell(3, b"%PDF placeholder".to_vec(), 1, &[0])
+        .files
+        .into_iter()
+        .find(|(n, _)| n.ends_with(".rm"))
+        .unwrap()
+        .1;
+    assert!(
+        unsupported(&annotated),
+        "a glyph highlight holds document text"
+    );
+    let mut unknown = fixtures::pen_page(6, 15, 2, 10);
+    unknown.extend([1, 0, 0, 0, 0, 1, 1, 0x30, 0]);
+    assert!(unknown.len() > 9 && RmFile::parse(&unknown).is_ok());
+    assert!(unsupported(&unknown), "a block this build cannot read");
+    let label = |name: &str| {
+        rewrite(&fixtures::pen_page(6, 15, 2, 10), |v| match v {
+            BlockView::TreeNode(t) => match t.label.as_mut() {
+                Some(l) if l.value == "Layer 1" => {
+                    l.value = name.to_owned();
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    };
+    assert!(
+        unsupported(&label("Synthetic private name")),
+        "a layer name is user text"
+    );
+    assert!(
+        scrub_rm(&label("Layer 2")).is_ok(),
+        "the tablet's own layer names are kept"
+    );
+    assert!(matches!(
+        scrub_rm(b"not an rm"),
+        Err(RenderError::Format(_))
+    ));
+}
+
+#[test]
+fn fit_pen_refuses_what_it_cannot_fit() {
+    let page = |seed: u64, tool: u32| CalibPage {
+        rm: fixtures::pen_page(seed, tool, 2, 10),
+        device: white(1404, 1872),
+    };
+    let two = [page(1, 17), page(2, 17)];
+    assert!(matches!(
+        fit_pen("not toml [", 17, &two, 10),
+        Err(RenderError::BadPenFile(_))
+    ));
+    match fit_pen(DEFAULT_TOML, 9, &two, 10) {
+        Err(RenderError::BadPenFile(m)) => assert!(m.contains("tool 9"), "{m}"),
+        other => panic!("tool 9 is not a pen: {:?}", other.map(|r| r.1)),
+    }
+    let too_few = |pages: &[CalibPage]| {
+        matches!(
+            fit_pen(DEFAULT_TOML, 17, pages, 10),
+            Err(RenderError::Format(FormatError::Unsupported(_)))
+        )
+    };
+    assert!(too_few(&[]), "no pages");
+    assert!(
+        too_few(&[page(1, 17)]),
+        "one crop leaves nothing to hold out"
+    );
+    assert!(too_few(&[page(1, 15), page(2, 15)]), "no fineliner strokes");
+    let mut small = two.clone();
+    small[1].device = white(702, 936);
+    assert!(
+        too_few(&small),
+        "a device raster must be the note page at 1 px per unit"
+    );
+}
+
+#[test]
+fn a_fitted_file_always_has_a_new_version() {
+    // Thumbnails are keyed on `PenRegistry::version` (CA49): a calibrated file must never keep the
+    // version of the file it came from. Erase area has no parameters, so this fit renders only
+    // its measurements (cheap in a debug build) and must still raise the version.
+    let pages: Vec<CalibPage> = (0..2)
+        .map(|i| {
+            let rm = fixtures::pen_page(20 + i, 8, 2, 12);
+            CalibPage {
+                device: device(&rm, DEFAULT_TOML),
+                rm,
+            }
+        })
+        .collect();
+    let (fitted, report) = fit_pen(DEFAULT_TOML, 8, &pages, 50).unwrap();
+    assert_eq!(report.evaluations, 0, "nothing to search");
+    assert_eq!(
+        (report.before, report.after, report.held_out),
+        (1.0, 1.0, 1.0)
+    );
+    assert!(report.passed);
+    let registry = PenRegistry::from_toml(&fitted).unwrap();
+    assert_eq!(registry.version(), PenRegistry::builtin().version() + 1);
+    assert_eq!(
+        fitted.replacen("version = 2\n", "version = 1\n", 1),
+        DEFAULT_TOML,
+        "only the version changed, and the file keeps its layout"
+    );
+}
+
+#[test]
+// 120 evaluations × 2 pages of full-page renders: minutes in release, far longer in a debug build, so the
+// workspace's debug test runs (phase gate, CI) skip it; step 5 runs it in release.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
+    // "Device" = Paperline itself with known, perturbed parameters; the fit starts from the defaults.
+    let truth = DEFAULT_TOML
+        .replace("w_width = 1.0", "w_width = 1.15")
+        .replace("w0 = 0.5", "w0 = 0.8")
+        .replace("width = 15.0", "width = 17.0")
+        .replace("opacity = 0.3", "opacity = 0.36");
+    for (tool, seed) in [(15_u32, 11_u64), (18, 12)] {
+        let started = std::time::Instant::now();
+        let pages: Vec<CalibPage> = (0..2)
+            .map(|i| {
+                let rm = fixtures::pen_page(seed + i, tool, 24, 60);
+                CalibPage {
+                    device: device(&rm, &truth),
+                    rm,
+                }
+            })
+            .collect();
+        let (fitted, report) = fit_pen(DEFAULT_TOML, tool, &pages, 120).unwrap();
+        // For the spike record: what the held-out crop scores against blank paper, i.e. how much
+        // of the score the paper between the strokes gives for free.
+        let held = crops(&pages[1].rm, None).unwrap();
+        let blank = white(1404, 1872);
+        let paper = ssim(
+            &crop_image(&pages[1].device, held[0].rect, 1404.0),
+            &crop_image(&blank, held[0].rect, 1404.0),
+        );
+        println!(
+            "tool {tool}: before {:.5}, after {:.5}, held-out {:.5}, {} evaluations, passed {}, \
+             {:.1} s; held-out crop {}x{} scores {paper:.5} against blank paper",
+            report.before,
+            report.after,
+            report.held_out,
+            report.evaluations,
+            report.passed,
+            started.elapsed().as_secs_f64(),
+            held[0].rect.w,
+            held[0].rect.h,
+        );
+        // The fitted values of the pen's table (truth: ballpoint w_width 1.15, w0 0.8;
+        // highlighter width 17, opacity 0.36).
+        let table = if tool == 15 {
+            "[ballpoint]"
+        } else {
+            "[highlighter]"
+        };
+        let section: Vec<&str> = fitted
+            .split(table)
+            .nth(1)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        println!("tool {tool}: fitted {}", section.join(", "));
+        assert!(
+            report.after > report.before,
+            "tool {tool}: the fit improved the match ({} → {})",
+            report.before,
+            report.after
+        );
+        assert!(
+            report.held_out >= CALIB_PASS && report.passed,
+            "tool {tool}: held-out SSIM {}",
+            report.held_out
+        );
+        assert!(
+            PenRegistry::from_toml(&fitted).is_ok(),
+            "the written file is valid"
+        );
+        assert_eq!(
+            PenRegistry::from_toml(&fitted).unwrap().version(),
+            2,
+            "CA49"
+        );
+    }
+}
+
+/// The chunk types of a PNG, in order.
+fn chunk_types(png: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 8;
+    while at + 8 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        out.push(String::from_utf8_lossy(&png[at + 4..at + 8]).into_owned());
+        at += 12 + len;
+    }
+    out
+}
+
+/// A 4 × 2 RGB PNG carrying every ancillary chunk the scrubber must drop.
+fn png_with_metadata() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, 4, 2);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: 8898,
+            yppu: 8898,
+            unit: png::Unit::Meter,
+        }));
+        enc.add_text_chunk("Author".to_owned(), "synthetic name".to_owned())
+            .unwrap();
+        enc.add_ztxt_chunk("Comment".to_owned(), "synthetic comment".to_owned())
+            .unwrap();
+        enc.add_itxt_chunk("Title".to_owned(), "synthetic title".to_owned())
+            .unwrap();
+        let mut w = enc.write_header().unwrap();
+        w.write_chunk(png::chunk::ChunkType(*b"tIME"), &[7, 234, 12, 6, 1, 2, 3])
+            .unwrap();
+        w.write_chunk(png::chunk::ChunkType(*b"eXIf"), b"MM\0*\0\0\0\x08\0\0")
+            .unwrap();
+        w.write_image_data(&[
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, //
+            130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240,
+        ])
+        .unwrap();
+    }
+    bytes
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(dir.join(name), bytes).unwrap();
+}
+
+#[test]
+fn the_scrubber_rewrites_pairs_and_nothing_else() {
+    let foreign = uuid::Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
+    let rm = with_author(&fixtures::pen_page(9, 15, 3, 10), foreign);
+    let png = png_with_metadata();
+    for chunk in ["tEXt", "zTXt", "iTXt", "tIME", "eXIf", "pHYs"] {
+        assert!(
+            chunk_types(&png).iter().any(|c| c == chunk),
+            "the input has {chunk}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "ballpoint-1.rm", &rm);
+    write(dir.path(), "ballpoint-1.png", &png);
+    assert_eq!(calib_tools::scrub_dir(dir.path()), Ok(1));
+    let clean_rm = std::fs::read(dir.path().join("ballpoint-1.rm")).unwrap();
+    assert_eq!(clean_rm, scrub_rm(&rm).unwrap());
+    let clean_png = std::fs::read(dir.path().join("ballpoint-1.png")).unwrap();
+    assert_eq!(chunk_types(&clean_png), ["IHDR", "IDAT", "IEND"]);
+    assert_eq!(
+        calib_tools::decode_rgba(&clean_png).unwrap(),
+        calib_tools::decode_rgba(&png).unwrap(),
+        "the pixels are kept"
+    );
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "no temporary file left: {names:?}");
+    // Scrubbing again changes nothing.
+    assert_eq!(calib_tools::scrub_dir(dir.path()), Ok(1));
+    assert_eq!(
+        std::fs::read(dir.path().join("ballpoint-1.png")).unwrap(),
+        clean_png
+    );
+}
+
+#[test]
+fn the_scrubber_refuses_a_directory_with_anything_but_pairs_and_changes_nothing() {
+    let rm = with_author(
+        &fixtures::pen_page(9, 15, 3, 10),
+        uuid::Uuid::from_u128(0x99),
+    );
+    let png = png_with_metadata();
+    let refused = |extra: &dyn Fn(&Path), expect: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.rm", &rm);
+        write(dir.path(), "a.png", &png);
+        extra(dir.path());
+        let err = calib_tools::scrub_dir(dir.path()).unwrap_err();
+        assert!(err.contains(expect), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("a.rm")).unwrap(),
+            rm,
+            "{expect}: unchanged"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("a.png")).unwrap(),
+            png,
+            "{expect}: unchanged"
+        );
+    };
+    refused(
+        &|d| write(d, "notes.txt", b"x"),
+        "notes.txt: not a calibration pair",
+    );
+    refused(&|d| write(d, "b.rm", &rm), "b.rm: not a calibration pair");
+    refused(
+        &|d| write(d, "c.png", &png),
+        "c.png: not a calibration pair",
+    );
+    refused(
+        &|d| write(d, ".directory", b"x"),
+        ".directory: not a calibration pair",
+    );
+    refused(
+        &|d| std::fs::create_dir(d.join("sub.rm")).unwrap(),
+        "sub.rm: not a calibration pair",
+    );
+    refused(
+        &|d| {
+            write(d, "t.png", &png);
+            std::os::unix::fs::symlink(d.join("a.rm"), d.join("t.rm")).unwrap();
+        },
+        "t.rm: not a calibration pair",
+    );
+    refused(
+        &|d| {
+            write(d, "typed.rm", &fixtures::typed_text_page(1));
+            write(d, "typed.png", &png);
+        },
+        "typed.rm: ",
+    );
+    refused(
+        &|d| {
+            write(d, "broken.rm", &rm);
+            write(d, "broken.png", b"not a png");
+        },
+        "broken.png: ",
+    );
+    let missing = calib_tools::scrub_dir(Path::new("/nonexistent-c11b-calib-dir")).unwrap_err();
+    assert!(missing.contains("/nonexistent-c11b-calib-dir"), "{missing}");
+}
+
+#[test]
+fn device_pngs_load_as_opaque_rasters_over_white_paper() {
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, 2, 1);
+        enc.set_color(png::ColorType::GrayscaleAlpha);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[0, 255, 0, 0])
+            .unwrap();
+    }
+    let img = calib_tools::decode_rgba(&bytes).unwrap();
+    assert_eq!(
+        img.data,
+        [0, 0, 0, 255, 255, 255, 255, 255],
+        "transparent is paper"
+    );
+    assert!(!img.approximated);
+    // A header that declares 40,000 × 40,000 pixels is refused before anything is allocated.
+    let mut huge = bytes.clone();
+    huge[16..24].copy_from_slice(&[0, 0, 0x9c, 0x40, 0, 0, 0x9c, 0x40]);
+    let crc = crc32(&huge[12..29]);
+    huge[29..33].copy_from_slice(&crc.to_be_bytes());
+    let err = calib_tools::decode_rgba(&huge).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+/// The CRC-32 of a PNG chunk (ISO 3309, as the PNG specification defines it).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn a_directory_fit_writes_one_new_version_only_when_every_pen_passes() {
+    let truth = DEFAULT_TOML.replace("k = 1.8", "k = 2.1");
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..2_u64 {
+        let rm = fixtures::pen_page(30 + i, 17, 4, 30);
+        let img = device(&rm, &truth);
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, img.width, img.height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&img.data)
+                .unwrap();
+        }
+        write(dir.path(), &format!("fineliner-{i}.rm"), &rm);
+        write(dir.path(), &format!("fineliner-{i}.png"), &png_bytes);
+    }
+    let pages = calib_tools::load_pages(dir.path()).unwrap();
+    assert_eq!(pages.len(), 2);
+    let fit = calib_tools::fit_dir(&pages, DEFAULT_TOML, 20).unwrap();
+    assert_eq!(fit.rows.len(), 1, "one pen present");
+    let row = fit.rows[0].1.as_ref().unwrap();
+    assert_eq!(fit.rows[0].0, 17);
+    assert!(row.passed && row.after > row.before, "{row:?}");
+    let toml = fit.toml.expect("every pen passed");
+    assert_eq!(
+        PenRegistry::from_toml(&toml).unwrap().version(),
+        2,
+        "version + 1, once"
+    );
+    assert_ne!(
+        toml,
+        DEFAULT_TOML.replace("version = 1", "version = 2"),
+        "k moved"
+    );
+    // A device raster that matches nothing fails, and no file is offered.
+    let black = |p: &CalibPage| CalibPage {
+        rm: p.rm.clone(),
+        device: RgbaImage {
+            data: [0, 0, 0, 255].repeat((1404 * 1872) as usize),
+            ..p.device.clone()
+        },
+    };
+    let failing: Vec<CalibPage> = pages.iter().map(black).collect();
+    let fit = calib_tools::fit_dir(&failing, DEFAULT_TOML, 2).unwrap();
+    assert!(!fit.rows[0].1.as_ref().unwrap().passed);
+    assert!(fit.toml.is_none());
+}
+
+#[test]
+fn the_checklist_has_a_line_per_box_in_the_guides_order() {
+    let lines = calib_tools::checklist();
+    let boxes = guide_layout();
+    let per_box: Vec<&String> = lines.iter().filter(|l| l.contains(", row ")).collect();
+    assert_eq!(per_box.len(), boxes.len(), "one line per box");
+    assert_eq!(
+        per_box[0],
+        "Page 1, row 1 (preset 1), column 1: slow lines: slow straight lines, left to right"
+    );
+    for expected in [
+        "Page 1: Ballpoint (tool 15)",
+        "Page 1, row 1 (preset 1), column 2: fast lines: fast straight lines",
+        "Page 1, row 2 (preset 2), column 3: pressure ramp: a pressure ramp, light to heavy",
+        "Page 4: Pencil (tool 14)",
+        "Page 4, row 3 (preset 3), column 4: tilt sweep: a tilt sweep, upright to flat",
+        "Page 4, row 3 (preset 3), column 5: circles: three circles",
+        "Page 8, row 2 (preset 2), column 5: overlap: two overlapping passes",
+        "Page 10, row 1 (preset 1), column 1: erase: erase across the strokes",
+        "Page 10, row 3 (no preset), column 2: erase: erase across the strokes",
+    ] {
+        assert!(
+            lines.iter().any(|l| l == expected),
+            "missing: {expected}\n{lines:#?}"
+        );
+    }
+    let eraser = lines.iter().find(|l| l.starts_with("Page 10: ")).unwrap();
+    assert!(
+        eraser.contains("eraser (tool 6)")
+            && eraser.contains("erase area (tool 8)")
+            && eraser.contains("ballpoint"),
+        "{eraser}"
+    );
+    // Box lines come in the guide's order.
+    for (line, b) in per_box.iter().zip(&boxes) {
+        assert!(
+            line.starts_with(&format!("Page {}, row {} ", b.page + 1, b.preset)),
+            "{line} {b:?}"
+        );
+    }
+}
+
+#[test]
+fn the_fit_table_has_a_row_per_tool() {
+    let report = |tool, held_out: f64| pl_render::golden::calib::FitReport {
+        tool,
+        before: 0.91234,
+        after: 0.98765,
+        held_out,
+        evaluations: 201,
+        passed: held_out >= CALIB_PASS,
+    };
+    let rows = vec![
+        (15, Ok(report(15, 0.97))),
+        (18, Ok(report(18, 0.9))),
+        (9, Err("pen-models file: tool 9 has no pen".to_owned())),
+    ];
+    assert_eq!(
+        calib_tools::table(&rows),
+        [
+            "| tool | before | after | held-out | evaluations | pass |",
+            "|---|---|---|---|---|---|",
+            "| 15 | 0.9123 | 0.9877 | 0.9700 | 201 | yes |",
+            "| 18 | 0.9123 | 0.9877 | 0.9000 | 201 | no |",
+            "| 9 | error: pen-models file: tool 9 has no pen | | | | no |",
+        ]
+    );
+}
