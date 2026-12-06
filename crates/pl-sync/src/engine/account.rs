@@ -261,15 +261,55 @@ mod tests {
         assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
         std::fs::write(&marker, b"delete please").unwrap();
         assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
-        // One that cannot be opened is still a pending unpair (keeping the data).
-        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
-        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
         remove(&marker).unwrap();
         assert_eq!(read_unpair_marker(&marker).unwrap(), None);
         assert!(
             pending_wipes(&paths).unwrap().is_empty(),
             "not a wipe marker"
+        );
+    }
+
+    /// Whether the restrictive modes a test just set apply to this process: not for root (CI's `test` job runs in a
+    /// container as root). `probe` tries the operation they are there to deny; if it succeeds anyway, `undo` puts the
+    /// modes back, `SKIPPED <test>: running as root, file permissions do not apply` goes to the process's stderr
+    /// directly (the pattern of `pl-store/src/catalogue/tests.rs`), and the caller returns.
+    fn permissions_apply(
+        test: &str,
+        probe: impl FnOnce() -> std::io::Result<()>,
+        undo: impl FnOnce(),
+    ) -> bool {
+        if probe().is_err() {
+            return true;
+        }
+        undo();
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {test}: running as root, file permissions do not apply"
+        );
+        false
+    }
+
+    #[test]
+    fn an_unpair_record_that_cannot_be_read_counts_as_pending_and_keeps_the_data() {
+        // B6 re-review R6-m1: it says `delete`, but cannot be opened, so it is a pending unpair that keeps the data.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(dir.path());
+        let marker = unpair_marker(&paths, "0123456789abcdef0123456789abcdef");
+        write_unpair_marker(&marker, true).unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if !permissions_apply(
+            "engine::account::tests::an_unpair_record_that_cannot_be_read_counts_as_pending_and_keeps_the_data",
+            || std::fs::File::open(&marker).map(drop),
+            || std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap(),
+        ) {
+            return;
+        }
+        assert_eq!(read_unpair_marker(&marker).unwrap(), Some(false));
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_unpair_marker(&marker).unwrap(),
+            Some(true),
+            "readable again"
         );
     }
 
@@ -281,6 +321,18 @@ mod tests {
         write_unpair_marker(&marker, true).unwrap();
         let servers = marker.parent().unwrap().to_owned();
         std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let unlink = || {
+            let probe = servers.join(".permission-probe");
+            std::fs::write(&probe, b"")?;
+            std::fs::remove_file(probe)
+        };
+        if !permissions_apply(
+            "engine::account::tests::a_record_whose_directory_refuses_the_unlink_is_cancelled_in_place",
+            unlink,
+            || std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o700)).unwrap(),
+        ) {
+            return;
+        }
         let cancelled = cancel_unpair_marker(&marker);
         std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o700)).unwrap();
         cancelled.unwrap();

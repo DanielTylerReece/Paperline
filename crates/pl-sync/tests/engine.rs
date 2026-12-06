@@ -113,6 +113,35 @@ fn quiet(events: &Receiver<SyncEvent>, limit: Duration, unwanted: impl Fn(&SyncE
     }
 }
 
+/// Whether the restrictive modes a test just set apply to this process. They do not for root (CI's `test` job runs in a
+/// container as root), and a test that relies on a permission denial would then fail or pass vacuously. `probe` tries
+/// the operation the modes are there to deny. If it succeeds anyway, `undo` puts the modes back, `SKIPPED <test>:
+/// running as root, file permissions do not apply` goes to the process's stderr directly (the pattern of
+/// `pl-store/src/catalogue/tests.rs`), and the caller returns.
+fn permissions_apply(
+    test: &str,
+    probe: impl FnOnce() -> std::io::Result<()>,
+    undo: impl FnOnce(),
+) -> bool {
+    if probe().is_err() {
+        return true;
+    }
+    undo();
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED {test}: running as root, file permissions do not apply"
+    );
+    false
+}
+
+/// Creating (and removing) a file in `dir`: what a read-only directory denies (unlinks included).
+fn create_in(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(".permission-probe");
+    std::fs::write(&probe, b"")?;
+    std::fs::remove_file(probe)
+}
+
 /// Waits (polling every 20 ms) until `done` holds; panics with `what` after `limit`.
 fn wait_until(limit: Duration, what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + limit;
@@ -1813,6 +1842,13 @@ fn an_account_file_that_names_another_account_than_the_token_is_corrected_before
     rig.cloud.set(|s| s.account = OTHER_ACCOUNT.to_owned());
     rig.cloud.install(&other_library(), Schema::V3);
     std::fs::set_permissions(&servers, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !permissions_apply(
+        "engine::an_account_file_that_names_another_account_than_the_token_is_corrected_before_anything_is_mirrored",
+        || create_in(&servers),
+        || set_mode(&servers, 0o700),
+    ) {
+        return;
+    }
     rig.handle.pair(CODE.to_owned());
     wait(
         &rig.events,
@@ -1946,6 +1982,13 @@ fn a_deletion_that_fails_is_shown_and_tried_again() {
     let paths = rig.handle.account_paths().unwrap();
     let cache = paths.blobs.parent().unwrap().to_owned();
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !permissions_apply(
+        "engine::a_deletion_that_fails_is_shown_and_tried_again",
+        || create_in(&cache),
+        || set_mode(&cache, 0o700),
+    ) {
+        return;
+    }
     rig.handle.unpair(true);
     wait(&rig.events, Duration::from_secs(5), |e| {
         matches!(e, SyncEvent::Unpaired)
@@ -2918,6 +2961,16 @@ fn an_unpair_record_that_cannot_be_unlinked_never_deletes_a_later_pairings_token
         keyring.deletes() >= 1
     });
     set_mode(&servers, 0o500);
+    if !permissions_apply(
+        "engine::an_unpair_record_that_cannot_be_unlinked_never_deletes_a_later_pairings_token",
+        || create_in(&servers),
+        || {
+            set_mode(&servers, 0o700);
+            keyring.release_deletes();
+        },
+    ) {
+        return;
+    }
     keyring.release_deletes();
     wait(&events, Duration::from_secs(5), |e| {
         matches!(e, SyncEvent::Unpaired)
@@ -2959,6 +3012,25 @@ fn a_pairing_is_refused_while_an_unpair_record_cannot_be_cleared() {
     let record = servers.join(format!("{}.unpair", scope(&server)));
     set_mode(&record, 0o400);
     set_mode(&servers, 0o500);
+    // Both have to be denied: the unlink and the rewrite in place.
+    let either = || match (
+        create_in(&servers),
+        std::fs::OpenOptions::new().write(true).open(&record),
+    ) {
+        (Err(error), Err(_)) => Err(error),
+        _ => Ok(()),
+    };
+    if !permissions_apply(
+        "engine::a_pairing_is_refused_while_an_unpair_record_cannot_be_cleared",
+        either,
+        || {
+            set_mode(&servers, 0o700);
+            set_mode(&record, 0o600);
+            keyring.release_deletes();
+        },
+    ) {
+        return;
+    }
     keyring.release_deletes();
     wait(&events, Duration::from_secs(5), |e| {
         matches!(e, SyncEvent::Unpaired)
@@ -3078,6 +3150,13 @@ fn an_unreadable_unpair_record_is_finished_as_an_unpair_that_keeps_the_data() {
     let record = servers_dir(&rig).join(format!("{}.unpair", scope(&server)));
     std::fs::write(&record, b"delete\n").unwrap();
     set_mode(&record, 0o000);
+    if !permissions_apply(
+        "engine::an_unreadable_unpair_record_is_finished_as_an_unpair_that_keeps_the_data",
+        || std::fs::File::open(&record).map(drop),
+        || set_mode(&record, 0o600),
+    ) {
+        return;
+    }
     let handle = rig.restart(MANUAL);
     let events = handle.events();
     wait(&events, Duration::from_secs(10), |e| {
@@ -3093,4 +3172,48 @@ fn an_unreadable_unpair_record_is_finished_as_an_unpair_that_keeps_the_data() {
         markers(rig.dir.path(), "unpair") == 0
     });
     assert_eq!(handle.status().notice, None);
+}
+
+// --- B6 fix round 8 ---
+
+#[test]
+fn the_permission_probe_skips_only_when_the_denied_operation_succeeds() {
+    // CI runs these tests as root: the skip path of `permissions_apply`, shown without root by a probe that
+    // succeeds (the SKIPPED line this prints is expected).
+    let mut undone = false;
+    assert!(permissions_apply(
+        "engine::the_permission_probe_skips_only_when_the_denied_operation_succeeds (denied)",
+        || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        || undone = true,
+    ));
+    assert!(!undone, "applies: nothing to put back");
+    assert!(!permissions_apply(
+        "engine::the_permission_probe_skips_only_when_the_denied_operation_succeeds (forced skip, expected)",
+        || Ok(()),
+        || undone = true,
+    ));
+    assert!(undone, "skipped: the modes are put back");
+    // And on a real read-only directory: denied for this user, or (as root) skipped.
+    let dir = tempfile::tempdir().unwrap();
+    set_mode(dir.path(), 0o500);
+    let applies = permissions_apply(
+        "engine::the_permission_probe_skips_only_when_the_denied_operation_succeeds (read-only dir)",
+        || create_in(dir.path()),
+        || {},
+    );
+    set_mode(dir.path(), 0o700);
+    assert_eq!(applies, create_in(dir.path()).is_ok() && !running_as_root());
+}
+
+/// The effective user is root (`/proc/self/status`'s `Uid:` line, its second field).
+fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(2).map(|euid| euid == "0"))
+        })
+        .unwrap_or(false)
 }
