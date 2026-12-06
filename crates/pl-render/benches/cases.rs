@@ -681,6 +681,24 @@ macro_rules! cases {
             }
             // --- end c10 ---
             // --- c11: goldens and calibration ---
+            // Two 256 × 256 synthetic grey images (a checker pattern, and the same with light
+            // noise) built in setup and borrowed: one windowed SSIM over 246 × 246 positions.
+            ssim => pl_render::golden::ssim {
+                setup: {
+                    let img = |noise: u32| pl_render::export::RgbaImage {
+                        width: 256,
+                        height: 256,
+                        data: (0..256 * 256_u32).flat_map(|i| {
+                            let (x, y) = (i % 256, i / 256);
+                            let v = (((x / 8 + y / 8) % 2) * 200 + (x * 7 + y * 3) % 40 + (x * 31 + y * 17) % (noise + 1)) as u8;
+                            [v, v, v, 255]
+                        }).collect(),
+                        approximated: false,
+                    };
+                    (img(0), img(6))
+                },
+                run: |p: &(pl_render::export::RgbaImage, pl_render::export::RgbaImage)| pl_render::golden::ssim(&p.0, &p.1),
+            }
             // --- end c11 ---
             // --- c12: spike 2 ---
             // --- end c12 ---
