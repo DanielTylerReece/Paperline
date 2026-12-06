@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Task C10a: the shared CPU render path and PNG/SVG export (spec §8.1, §8.10; EXP-02, EXP-04).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use pl_format::fixtures;
+use pl_format::ids::{Hash, PageId};
+use pl_render::export::{ExportFormat, ExportJob, ExportPage, RgbaImage, export, render_page_cpu};
+use pl_render::geom::{
+    Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, PdfPageBox,
+};
+use pl_render::pens::PenRegistry;
+use pl_render::vector::{FontFace, FontSet, TextLine};
+use pl_testkit::pdf;
+
+fn note_page(rm: Option<Vec<u8>>, background: Background) -> ExportPage {
+    ExportPage {
+        desc: PageDescriptor {
+            doc: DocKey(1),
+            page: PageId(uuid::Uuid::nil()),
+            number: 1,
+            geometry: PageGeometry::note(NOTE_W, NOTE_H),
+            rm: None,
+            template: None,
+            background,
+        },
+        rm_bytes: rm.map(Arc::from),
+        template: None,
+        text: Vec::new(),
+        hide_template: false,
+        anchors: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+fn pdf_page(n: u32, b: PdfPageBox) -> ExportPage {
+    let mut p = note_page(
+        None,
+        Background::Pdf {
+            source: Hash::EMPTY_SHA256,
+            page: n,
+        },
+    );
+    p.desc.geometry = PageGeometry::pdf_backed(n, &b);
+    p
+}
+
+fn dark(img: &RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+    let mut n = 0;
+    for y in y0..y1.min(img.height) {
+        for x in x0..x1.min(img.width) {
+            if img.data[((y * img.width + x) * 4) as usize] < 128 {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn write_pdf(dir: &tempfile::TempDir, bytes: Vec<u8>) -> std::path::PathBuf {
+    let p = dir.path().join("src.pdf");
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+#[test]
+fn a_blank_note_page_is_opaque_white_at_the_requested_width() {
+    let img = render_page_cpu(
+        &note_page(None, Background::None),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        702,
+    )
+    .unwrap();
+    assert_eq!((img.width, img.height), (702, 936));
+    assert!(
+        img.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 255, 255, 255])
+    );
+}
+
+#[test]
+fn the_pen_matrix_draws_ink_and_the_template_draws_lines() {
+    let ink = render_page_cpu(
+        &note_page(Some(fixtures::pen_matrix_page(1)), Background::None),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        702,
+    )
+    .unwrap();
+    assert!(dark(&ink, 0, 0, 702, 936) > 2000);
+    let mut lined = note_page(None, Background::None);
+    lined.template = Some(pl_render::template_draw::builtin_template(
+        "P Lines medium",
+        NOTE_W,
+        NOTE_H,
+    ));
+    let img = render_page_cpu(
+        &lined,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        1404,
+    )
+    .unwrap();
+    let row = |y: u32| {
+        (0..1404)
+            .filter(|&x| img.data[((y * 1404 + x) * 4) as usize] < 250)
+            .count()
+    };
+    assert!(
+        row(140) > 1000 && row(175) == 0,
+        "a template line at y = 140, none between lines"
+    );
+    lined.hide_template = true;
+    let hidden = render_page_cpu(
+        &lined,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        1404,
+    )
+    .unwrap();
+    assert!(
+        hidden
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 255, 255, 255]),
+        "VIEW-08 hides it"
+    );
+}
+
+#[test]
+fn a_pdf_page_renders_its_placeholder_text_where_the_pdf_put_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_pdf(&dir, pdf::text_pdf(1, 612.0, 792.0, 1));
+    let page = pdf_page(
+        0,
+        PdfPageBox {
+            crop_w_pt: 612.0,
+            crop_h_pt: 792.0,
+            rotate: 0,
+        },
+    );
+    let img = render_page_cpu(
+        &page,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        Some(&src),
+        612,
+    )
+    .unwrap();
+    assert_eq!(
+        (img.width, img.height),
+        (612, 792),
+        "1 px per point at this width"
+    );
+    assert!(
+        dark(&img, 72, 56, 300, 74) > 100,
+        "placeholder line 72 pt in, baseline 72 pt down"
+    );
+    assert_eq!(dark(&img, 0, 0, 612, 50), 0);
+}
+
+#[test]
+fn typed_text_lands_in_page_units_on_a_rotated_cropped_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_pdf(&dir, pdf::rotated_cropped_pdf(1));
+    let mut page = pdf_page(
+        1,
+        PdfPageBox {
+            crop_w_pt: 540.0,
+            crop_h_pt: 696.0,
+            rotate: 90,
+        },
+    );
+    let width = page.desc.geometry.width.round() as u32; // 1 px per page unit
+    let pens = PenRegistry::builtin();
+    let without = render_page_cpu(&page, &pens, &FontSet::default(), Some(&src), width).unwrap();
+    page.text = vec![TextLine {
+        x: -100.0,
+        baseline_y: 1000.0,
+        size_px: 64.0,
+        font: FontFace::SerifBold,
+        text: "MMMM".to_owned(),
+        strike: false,
+    }];
+    let with = render_page_cpu(&page, &pens, &FontSet::default(), Some(&src), width).unwrap();
+    let cx = (width as f32 / 2.0 - 100.0) as u32;
+    let added = dark(&with, cx, 950, cx + 200, 1000).saturating_sub(dark(
+        &without,
+        cx,
+        950,
+        cx + 200,
+        1000,
+    ));
+    assert!(
+        added > 1500,
+        "the line starts at x = −100 from the centre, baseline 1000: {added}"
+    );
+    assert_eq!(
+        dark(&with, 0, 0, cx.saturating_sub(5), 2000),
+        dark(&without, 0, 0, cx.saturating_sub(5), 2000),
+        "nothing new left of it"
+    );
+}
+
+#[test]
+fn an_encrypted_source_without_a_password_is_a_password_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_pdf(&dir, pdf::encrypted_pdf("synthetic-pass", 1));
+    let page = pdf_page(
+        0,
+        PdfPageBox {
+            crop_w_pt: 612.0,
+            crop_h_pt: 792.0,
+            rotate: 0,
+        },
+    );
+    let err = render_page_cpu(
+        &page,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        Some(&src),
+        100,
+    )
+    .unwrap_err();
+    assert!(matches!(err, pl_render::error::RenderError::Password));
+}
+
+#[test]
+fn the_last_page_of_a_2400_page_pdf_renders_without_touching_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_pdf(&dir, pdf::text_pdf(2400, 612.0, 792.0, 4));
+    let page = pdf_page(
+        2399,
+        PdfPageBox {
+            crop_w_pt: 612.0,
+            crop_h_pt: 792.0,
+            rotate: 0,
+        },
+    );
+    let start = std::time::Instant::now();
+    let img = render_page_cpu(
+        &page,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        Some(&src),
+        240,
+    )
+    .unwrap();
+    assert!(dark(&img, 0, 0, 240, 311) > 10);
+    assert!(
+        start.elapsed().as_secs() < 10,
+        "debug build: {:?}",
+        start.elapsed()
+    );
+}
+
+fn job(dir: &Path, format: ExportFormat, pages: Vec<ExportPage>) -> ExportJob {
+    ExportJob {
+        source_pdf: None,
+        password: None,
+        keep_password: false,
+        pages,
+        fonts: FontSet::default(),
+        format,
+        dest: dir.join("notes.png"),
+    }
+}
+
+#[test]
+fn png_and_svg_export_write_one_file_per_page_and_report_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = vec![
+        note_page(Some(fixtures::dense_page(1, 2000)), Background::None),
+        note_page(None, Background::None),
+    ];
+    let calls = std::cell::RefCell::new(Vec::new());
+    let out = export(
+        &job(dir.path(), ExportFormat::Png { dpi: 113 }, pages.clone()),
+        &PenRegistry::builtin(),
+        &|d, t| calls.borrow_mut().push((d, t)),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        out.iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["notes-001.png", "notes-002.png"]
+    );
+    assert_eq!(*calls.borrow(), vec![(1, 2), (2, 2)]);
+    assert!(std::fs::read(&out[0]).unwrap().starts_with(b"\x89PNG"));
+    let mut svg = job(dir.path(), ExportFormat::Svg, pages);
+    svg.dest = dir.path().join("notes.svg");
+    let out = export(
+        &svg,
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(std::fs::read_to_string(&out[1]).unwrap().contains("<svg"));
+}
+
+#[test]
+fn a_cancelled_export_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = vec![note_page(None, Background::None); 3];
+    let err = export(
+        &job(dir.path(), ExportFormat::Png { dpi: 72 }, pages),
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(matches!(err, pl_render::error::RenderError::Cancelled));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_image_asset_that_does_not_decode_is_skipped_not_an_error() {
+    // Fixture image assets are placeholder bytes, not PNGs (A9); a damaged asset must not fail the page.
+    let rm = fixtures::image_page(5);
+    let file = pl_format::rm::file::RmFile::parse(&rm).unwrap();
+    let scene = file.scene().unwrap();
+    let asset =
+        pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0).images[0].asset;
+    let mut page = note_page(Some(rm.clone()), Background::None);
+    page.images = vec![(asset, Arc::from(&b"synthetic image placeholder"[..]))];
+    let with = render_page_cpu(
+        &page,
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        702,
+    )
+    .unwrap();
+    let without = render_page_cpu(
+        &note_page(Some(rm), Background::None),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        702,
+    )
+    .unwrap();
+    assert_eq!(
+        with, without,
+        "the undecodable image is left out and the strokes still draw"
+    );
+}
+
+/// One synthetic `.rm` built on an empty fixture page (`pen_page` with no strokes, layer `0:11`):
+/// `lines` then `glyphs` appended to layer 1 in that z-order, layer 1 hidden when `hide`.
+fn synthetic_rm(
+    lines: Vec<pl_format::rm::blocks::Line>,
+    glyphs: Vec<pl_format::rm::blocks::Glyph>,
+    hide: bool,
+) -> Vec<u8> {
+    use pl_format::crdt::{CrdtId, Lww};
+    use pl_format::rm::blocks::{BlockView, GlyphItem, ItemEnvelope, LineItem, encode_block};
+    let base = fixtures::pen_page(7, 15, 0, 0);
+    let file = pl_format::rm::file::RmFile::parse(&base).unwrap();
+    let layer = CrdtId {
+        author: 0,
+        counter: 11,
+    };
+    let mut out = base[..43].to_vec();
+    for block in file.blocks() {
+        let h = block.header();
+        match block.view() {
+            Some(BlockView::TreeNode(node)) if hide && node.node_id == layer => {
+                let mut node = node.clone();
+                node.visible = Some(Lww {
+                    ts: CrdtId {
+                        author: 1,
+                        counter: 900,
+                    },
+                    value: false,
+                });
+                out.extend(
+                    encode_block(
+                        &BlockView::TreeNode(node),
+                        h.kind,
+                        h.min_version,
+                        h.cur_version,
+                    )
+                    .unwrap(),
+                );
+            }
+            _ => {
+                out.extend(h.len.to_le_bytes());
+                out.extend([0, h.min_version, h.cur_version, h.kind]);
+                out.extend(block.raw());
+            }
+        }
+    }
+    let mut left = CrdtId::NULL;
+    let mut next = 100;
+    let mut envelope = |left: &mut CrdtId| {
+        let id = CrdtId {
+            author: 1,
+            counter: next,
+        };
+        next += 1;
+        let e = ItemEnvelope {
+            parent: layer,
+            id,
+            left: *left,
+            right: CrdtId::NULL,
+            deleted_length: 0,
+        };
+        *left = id;
+        e
+    };
+    for line in lines {
+        let view = BlockView::Line(LineItem {
+            envelope: envelope(&mut left),
+            line: Some(line),
+        });
+        out.extend(encode_block(&view, 0x05, 2, 2).unwrap());
+    }
+    for glyph in glyphs {
+        let view = BlockView::Glyph(GlyphItem {
+            envelope: envelope(&mut left),
+            glyph: Some(glyph),
+        });
+        out.extend(encode_block(&view, 0x03, 1, 1).unwrap());
+    }
+    out
+}
+
+fn line(tool: u32, thickness: f64, pts: &[(f32, f32)]) -> pl_format::rm::blocks::Line {
+    pl_format::rm::blocks::Line {
+        tool,
+        color: 0,
+        thickness_scale: thickness,
+        starting_length: 0.0,
+        points: pts
+            .iter()
+            .map(|&(x, y)| pl_format::rm::blocks::Point {
+                x,
+                y,
+                speed: 10,
+                width: 24,
+                direction: 0,
+                pressure: 200,
+            })
+            .collect(),
+        argb: None,
+        move_id: None,
+    }
+}
+
+fn rgb(img: &RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * img.width + x) * 4) as usize;
+    [img.data[i], img.data[i + 1], img.data[i + 2]]
+}
+
+#[test]
+fn an_eraser_line_reveals_the_template_below_its_layer_and_a_hidden_layer_draws_nothing() {
+    // Fineliner (tool 17) across the page at y = 600, an eraser (tool 6) down the middle after
+    // it, and a highlight; over a blue template. 1404 px: one pixel per page unit, x from the
+    // centre at 702.
+    let rm = |hide: bool| {
+        synthetic_rm(
+            vec![
+                line(17, 10.0, &[(-500.0, 600.0), (500.0, 600.0)]),
+                line(6, 10.0, &[(0.0, 300.0), (0.0, 900.0)]),
+            ],
+            vec![pl_format::rm::blocks::Glyph {
+                start: Some(0),
+                length: Some(11),
+                color: 9,
+                text: "placeholder".to_owned(),
+                rects: vec![[-300.0, 1200.0, 400.0, 40.0]],
+                argb: Some(0xFF12_3456),
+            }],
+            hide,
+        )
+    };
+    let mut page = note_page(Some(rm(false)), Background::None);
+    page.template = Some(vec![pl_format::template::TemplatePrim::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1404.0,
+        h: 1872.0,
+        stroke: None,
+        fill: Some(0x0000_FFFF),
+    }]);
+    let pens = PenRegistry::builtin();
+    let img = render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap();
+    assert_eq!((img.width, img.height), (1404, 1872));
+    assert_eq!(
+        rgb(&img, 702 - 300, 600),
+        [0, 0, 0],
+        "ink away from the eraser"
+    );
+    assert_eq!(
+        rgb(&img, 702, 600),
+        [0, 0, 255],
+        "erased: the template shows, not white"
+    );
+    assert_eq!(
+        rgb(&img, 702, 450),
+        [0, 0, 255],
+        "the eraser alone draws nothing"
+    );
+    let highlight = rgb(&img, 702 - 100, 1220);
+    assert!(
+        highlight != [0, 0, 255] && highlight[2] < 255,
+        "the highlight multiplies over the template: {highlight:?}"
+    );
+    page.rm_bytes = Some(Arc::from(rm(true)));
+    let hidden = render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap();
+    assert!(
+        hidden
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 255, 255]),
+        "a hidden layer hides its strokes and highlights"
+    );
+}

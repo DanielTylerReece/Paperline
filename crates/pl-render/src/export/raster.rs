@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The shared CPU render path and the PNG/SVG writers (spec §8.10): a vector page is recorded
+//! into a MuPDF display list in points, then rasterised or written as SVG. Task C10a.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixmap, Rect};
+
+use crate::error::RenderError;
+use crate::export::{ExportJob, RgbaImage};
+use crate::pens::PenRegistry;
+use crate::vector::text::Fonts;
+use crate::vector::{VectorPage, build, device, docs};
+
+/// Most pixels one raster may have (256 Mi, 768 MiB of RGB): a page that would need more at the
+/// requested size is an error, not an allocation failure. A note page at 600 dpi is 15 Mi.
+pub(crate) const MAX_RASTER_PIXELS: u64 = 1 << 28;
+
+/// `vp` recorded into a display list whose media box is the page in points (identity matrix).
+/// `src` is the source document when `vp.needs_source()`.
+pub(crate) fn record(
+    vp: &VectorPage,
+    fonts: &mut Fonts<'_>,
+    src: Option<&Document>,
+) -> Result<DisplayList, RenderError> {
+    let mut list = DisplayList::new(Rect::new(0.0, 0.0, vp.size_pt.0, vp.size_pt.1))?;
+    {
+        // The recording device borrows the list until it is dropped (which closes it).
+        let dev = Device::from_display_list(&mut list)?;
+        device::replay(vp, &dev, &Matrix::IDENTITY, src, fonts)?;
+    }
+    Ok(list)
+}
+
+/// Pixels along a page edge of `extent_pt` points at `scale` pixels per point: rounded, at least
+/// 1; an error when it is not finite or beyond `i32`.
+pub(crate) fn edge(extent_pt: f32, scale: f32) -> Result<u32, RenderError> {
+    let px = f64::from(extent_pt) * f64::from(scale);
+    if !px.is_finite() || px.round() > f64::from(i32::MAX) {
+        return Err(RenderError::MuPdf("raster too large".into()));
+    }
+    Ok(px.round().max(1.0) as u32)
+}
+
+/// The list rasterised to exactly `w × h` RGB pixels at `scale` pixels per point, white under the
+/// page.
+fn raster(list: &DisplayList, w: u32, h: u32, scale: f32) -> Result<Pixmap, RenderError> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_RASTER_PIXELS {
+        return Err(RenderError::MuPdf("raster too large".into()));
+    }
+    let too_large = |_| RenderError::MuPdf("raster too large".into());
+    let (wi, hi) = (
+        i32::try_from(w).map_err(too_large)?,
+        i32::try_from(h).map_err(too_large)?,
+    );
+    let mut pix = Pixmap::new_with_w_h(&Colorspace::device_rgb(), wi, hi, false)?;
+    pix.clear_with(255)?;
+    {
+        let dev = Device::from_pixmap(&pix)?;
+        list.run(
+            &dev,
+            &Matrix::new_scale(scale, scale),
+            Rect::new(0.0, 0.0, w as f32, h as f32),
+        )?;
+    }
+    Ok(pix)
+}
+
+/// The list rasterised to `w × h` at `scale`, as opaque RGBA.
+pub(crate) fn rgba(
+    list: &DisplayList,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> Result<RgbaImage, RenderError> {
+    let pix = raster(list, w, h, scale)?;
+    let bad = || RenderError::MuPdf("unexpected pixmap format".into());
+    if pix.n() != 3 || pix.width() != w || pix.height() != h {
+        return Err(bad());
+    }
+    let stride = usize::try_from(pix.stride()).map_err(|_| bad())?;
+    let row = w as usize * 3;
+    let samples = pix.samples();
+    let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h as usize {
+        let start = y * stride;
+        let src = samples.get(start..start + row).ok_or_else(bad)?;
+        for rgb in src.as_chunks::<3>().0 {
+            data.extend_from_slice(rgb);
+            data.push(255);
+        }
+    }
+    Ok(RgbaImage {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// A per-page file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageFormat {
+    /// PNG at this many pixels per inch.
+    Png(u32),
+    /// SVG in points, text as paths.
+    Svg,
+}
+
+impl PageFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            PageFormat::Png(_) => "png",
+            PageFormat::Svg => "svg",
+        }
+    }
+}
+
+/// Writes every page of `job` as its own file beside `job.dest`: `<stem>-<NNN>.<ext>`, `NNN` the
+/// 1-based page number zero-padded to at least three digits (more when there are more pages).
+/// Each file is written as `<name>.part` and renamed once complete, then `progress(done, total)`
+/// is called. `cancel` is checked before each page; cancelling or any failure removes every file
+/// this call wrote and returns the error ([`RenderError::Cancelled`] when cancelled). The source
+/// PDF is opened once, on the first page that draws it, with `job.password`.
+pub(crate) fn export_pages(
+    job: &ExportJob,
+    pens: &PenRegistry,
+    progress: &dyn Fn(u32, u32),
+    cancel: &AtomicBool,
+    format: PageFormat,
+) -> Result<Vec<PathBuf>, RenderError> {
+    if format == PageFormat::Png(0) {
+        return Err(RenderError::MuPdf("dpi 0".into()));
+    }
+    let stem = job
+        .dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RenderError::MuPdf("the export destination has no file name".into()))?;
+    let dir = job.dest.parent().unwrap_or_else(|| Path::new(""));
+    let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
+    let digits = total.to_string().len().max(3);
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut part: Option<PathBuf> = None;
+    let result = (|| {
+        let mut fonts = Fonts::new(&job.fonts);
+        let mut doc: Option<Document> = None;
+        for (i, page) in job.pages.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(RenderError::Cancelled);
+            }
+            let vp = build(page, pens)?;
+            if vp.needs_source() && doc.is_none() {
+                let src = job
+                    .source_pdf
+                    .as_deref()
+                    .ok_or_else(|| RenderError::MuPdf("source PDF missing".into()))?;
+                let password = job.password.as_ref().map(|p| p.as_str());
+                doc = Some(docs::open(src, password)?);
+            }
+            let list = record(&vp, &mut fonts, doc.as_ref())?;
+            let n = i + 1;
+            let name = dir.join(format!("{stem}-{n:0digits$}.{}", format.extension()));
+            let mut tmp = name.clone().into_os_string();
+            tmp.push(".part");
+            let tmp = PathBuf::from(tmp);
+            part = Some(tmp.clone());
+            write_page(&list, &vp, format, &tmp)?;
+            std::fs::rename(&tmp, &name)?;
+            part = None;
+            written.push(name);
+            progress(u32::try_from(n).unwrap_or(u32::MAX), total);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(written),
+        Err(e) => {
+            for f in part.iter().chain(&written) {
+                let _ = std::fs::remove_file(f);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// One page's file at `path`.
+fn write_page(
+    list: &DisplayList,
+    vp: &VectorPage,
+    format: PageFormat,
+    path: &Path,
+) -> Result<(), RenderError> {
+    match format {
+        PageFormat::Png(dpi) => {
+            let scale = dpi as f32 / 72.0;
+            let (w, h) = (edge(vp.size_pt.0, scale)?, edge(vp.size_pt.1, scale)?);
+            let mut pix = raster(list, w, h, scale)?;
+            let res = i32::try_from(dpi).unwrap_or(i32::MAX);
+            pix.set_resolution(res, res);
+            let mut file = std::fs::File::create(path)?;
+            pix.write_to(&mut file, ImageFormat::PNG)?;
+            file.flush()?;
+        }
+        PageFormat::Svg => {
+            let svg = list.to_svg(&Matrix::IDENTITY)?;
+            std::fs::write(path, svg)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_round_and_absurd_sizes_are_errors() {
+        assert_eq!(edge(447.29, 702.0 / 447.29).unwrap(), 702);
+        assert_eq!(edge(0.001, 1.0).unwrap(), 1, "at least one pixel");
+        assert!(edge(f32::MAX, 1000.0).is_err());
+        assert!(edge(f32::NAN, 1.0).is_err());
+    }
+}
