@@ -184,5 +184,57 @@ reason = "test helper that wraps a zeroed Vec; it exists so integration tests ca
 
 # --- pl-device ---
 
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::new"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_iface"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_host"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_silent_delay"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one field"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_name"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one entry"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_resolve_delay"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one field"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::connects"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that copies a list"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::start_times"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that copies a list"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::peak_in_flight"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::lookups"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::interfaces"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::resolve"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::banner"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
 # --- pl-testkit ---
 # (none: pl-testkit is test support and skipped by crate, index CA13)

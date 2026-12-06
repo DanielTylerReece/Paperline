@@ -5,6 +5,63 @@ macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
             // --- d1: discovery ---
+            // A scripted /30 (RFC 5737 addresses) whose one other host is a dropbear server that
+            // `remarkable` also resolves to: two lookups, the name check, one probe (the sweep
+            // finds the address already claimed), one candidate. One probe because every start
+            // after the first waits for its rate slot on a timer, and the number of timer wake-ups
+            // varies from run to run (13 probes measured 3 % to 10 % apart under Callgrind). The
+            // interface listing runs on a blocking-pool thread and is counted there (`worker:`).
+            discovery_scan => pl_device::discover::scan {
+                setup: (
+                    pl_bench::rt(),
+                    std::sync::Arc::new(
+                        pl_device::discover::FakeNetwork::new()
+                            .with_iface(pl_device::discover::Iface {
+                                name: "eth0".to_owned(),
+                                addr: std::net::Ipv4Addr::new(192, 0, 2, 2),
+                                prefix: 30,
+                                loopback: false,
+                                tunnel: false,
+                            })
+                            .with_name("remarkable", std::net::Ipv4Addr::new(192, 0, 2, 1))
+                            .with_host(
+                                std::net::Ipv4Addr::new(192, 0, 2, 1),
+                                "SSH-2.0-dropbear_2099.1",
+                                std::time::Duration::ZERO,
+                            ),
+                    ) as std::sync::Arc<dyn pl_device::discover::Network>,
+                    pl_device::discover::DiscoveryConfig::default(),
+                    tokio_util::sync::CancellationToken::new(),
+                ),
+                run: |input: &(
+                    tokio::runtime::Runtime,
+                    std::sync::Arc<dyn pl_device::discover::Network>,
+                    pl_device::discover::DiscoveryConfig,
+                    tokio_util::sync::CancellationToken,
+                )| {
+                    pl_bench::block_on(
+                        &input.0,
+                        pl_device::discover::scan(std::sync::Arc::clone(&input.1), &input.2, input.3.clone()),
+                    )
+                },
+                worker: "*::discover::list_interfaces",
+            }
+            discover => pl_device::discover::discover {
+                // Already cancelled: measures the entry path only and opens no socket. The scan
+                // itself is measured by the case above.
+                setup: {
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    cancel.cancel();
+                    (pl_bench::rt(), pl_device::discover::DiscoveryConfig::default(), cancel)
+                },
+                run: |input: &(
+                    tokio::runtime::Runtime,
+                    pl_device::discover::DiscoveryConfig,
+                    tokio_util::sync::CancellationToken,
+                )| {
+                    pl_bench::block_on(&input.0, pl_device::discover::discover(&input.1, input.2.clone()))
+                },
+            }
             // --- end d1 ---
             // --- d2: ssh ---
             tablet_model_slug => pl_device::ssh::TabletModel::slug {

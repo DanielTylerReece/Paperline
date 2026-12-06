@@ -717,6 +717,61 @@ macro_rules! cases {
                 },
                 run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
             }
+            // A 1,000-point dense note page (ballpoint-heavy, as real notebooks are) exported as one
+            // PDF into a temp dir that travels in the borrowed input; the file is returned. Not the
+            // pen matrix the plan names: at 9,072 points it measured 1.0 G instructions (most of it
+            // deflate in MuPDF's writer), five times the per-case budget; tests/export.rs covers
+            // every pen.
+            export_pdf_note => pl_render::export::export {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::note(pl_render::geom::NOTE_W, pl_render::geom::NOTE_H), rm: None, template: None, background: pl_render::geom::Background::None },
+                        rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::dense_page(1, 1000))),
+                        template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("notes.pdf") };
+                    (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
+                },
+                run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
+            }
+            // Page 0 of a two-page text PDF, written to the temp dir in setup, grafted with one
+            // typed-text line on it. Setup exports once, so the source is already open in this
+            // thread's cache (as for every export after the first) and `run` parses nothing new.
+            export_pdf_grafted => pl_render::export::export {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let src = dir.path().join("a.pdf");
+                    std::fs::write(&src, pl_testkit::pdf::text_pdf(2, 612.0, 792.0, 1)).unwrap();
+                    let page = pl_render::export::ExportPage {
+                        desc: pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::nil()), number: 1, geometry: pl_render::geom::PageGeometry::pdf_backed(0, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: None, template: None, background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::EMPTY_SHA256, page: 0 } },
+                        rm_bytes: None, template: None,
+                        text: vec![pl_render::vector::TextLine { x: -400.0, baseline_y: 1200.0, size_px: 48.0, font: pl_render::vector::FontFace::PlexRegular, text: "Synthetic typed line".to_owned(), strike: false }],
+                        hide_template: false, anchors: Vec::new(), images: Vec::new(),
+                    };
+                    let job = pl_render::export::ExportJob { source_pdf: Some(src), password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("out.pdf") };
+                    let (pens, cancel) = (pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false));
+                    pl_render::export::export(&job, &pens, &|_, _| {}, &cancel).unwrap();
+                    (dir, job, pens, cancel)
+                },
+                run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
+            }
+            // A two-page notebook's files written to a temp dir in setup, bundled into a .rmdoc
+            // beside them; the paths are borrowed.
+            export_rmdoc => pl_render::export::export_rmdoc {
+                setup: {
+                    let dir = tempfile::tempdir().unwrap();
+                    let doc = pl_format::fixtures::notebook(7, 2, &pl_format::fixtures::PageSpec { strokes: 3, points_per_stroke: 5, layers: 1, text: false, template: "Blank" });
+                    let files: Vec<(String, std::path::PathBuf)> = doc.files.iter().enumerate().map(|(i, (name, bytes))| {
+                        let p = dir.path().join(format!("blob{i}"));
+                        std::fs::write(&p, bytes).unwrap();
+                        (name.clone(), p)
+                    }).collect();
+                    let dest = dir.path().join("Notebook.rmdoc");
+                    (dir, files, dest)
+                },
+                run: |s: &(tempfile::TempDir, Vec<(String, std::path::PathBuf)>, std::path::PathBuf)| pl_render::export::export_rmdoc(&s.1, &s.2),
+            }
             // --- end c10 ---
             // --- c11: goldens and calibration ---
             // --- end c11 ---
