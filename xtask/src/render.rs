@@ -47,18 +47,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
-/// The warning `run` prints when `render-demo` has no directory and `CARGO_TARGET_DIR`
+/// The error `run` stops with when `render-demo` has no directory and `CARGO_TARGET_DIR`
 /// (`target_dir`) is set but not valid Unicode: [`cargo_line`] passes arguments as `String`s
-/// (the plan's signature), so it falls back to `target/render-demo` rather than a lossy copy
-/// naming some other directory. `None` in every other case.
-fn fallback_warning(cmd: &Command, target_dir: Option<&OsStr>) -> Option<String> {
+/// (the plan's signature), a lossy copy would name another directory, and falling back to
+/// `target/render-demo` would write build output into the repository, which the maintainer's
+/// machines keep out of it. `None` in every other case.
+fn default_dir_error(cmd: &Command, target_dir: Option<&OsStr>) -> Option<String> {
     match (cmd, target_dir) {
         (Command::RenderDemo { out: None }, Some(dir))
             if !dir.is_empty() && dir.to_str().is_none() =>
         {
             Some(format!(
-                "render-demo: warning: CARGO_TARGET_DIR ({}) is not valid Unicode; writing to \
-                 target/render-demo in the workspace instead\n",
+                "render-demo: CARGO_TARGET_DIR ({}) is not valid Unicode; give the output \
+                 directory: cargo xtask render-demo <dir>\n",
                 Path::new(dir).display()
             ))
         }
@@ -67,7 +68,9 @@ fn fallback_warning(cmd: &Command, target_dir: Option<&OsStr>) -> Option<String>
 }
 
 /// The error `run` stops with when the command's directory, made absolute, is not valid Unicode:
-/// [`cargo_line`] passes it as a `String`, and a lossy copy would name another directory.
+/// [`cargo_line`] passes it as a `String`, and a lossy copy would name another directory. The
+/// arguments themselves are Unicode (`main` reads them with `std::env::args`, which panics on
+/// other argv), so in practice this catches a relative directory under a non-Unicode `cwd`.
 fn non_unicode_dir(cmd: &Command) -> Option<String> {
     let (name, dir) = match cmd {
         Command::RenderDemo { out: Some(dir) } => ("render-demo", dir),
@@ -84,7 +87,7 @@ fn non_unicode_dir(cmd: &Command) -> Option<String> {
 
 /// The default `render-demo` directory: `$CARGO_TARGET_DIR/render-demo` when the variable is
 /// set (and Unicode), else `target/render-demo`, which `run` resolves against the workspace root
-/// (with [`fallback_warning`] when the variable is set but not Unicode).
+/// (`run` refuses with [`default_dir_error`] when the variable is set but not Unicode).
 fn default_demo_dir() -> String {
     match std::env::var("CARGO_TARGET_DIR") {
         Ok(dir) if !dir.is_empty() => Path::new(&dir).join("render-demo").display().to_string(),
@@ -185,9 +188,8 @@ pub fn run(args: &[String], cwd: &Path) -> (u8, String, String) {
     if let Some(e) = non_unicode_dir(&cmd) {
         return (2, String::new(), e);
     }
-    if let Some(w) = fallback_warning(&cmd, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
-        // Printed before cargo starts, not with the returned stderr after it ends.
-        eprint!("{w}");
+    if let Some(e) = default_dir_error(&cmd, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
+        return (2, String::new(), e);
     }
     let (line, env) = cargo_line(&cmd);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -379,33 +381,33 @@ mod tests {
     }
 
     #[test]
-    fn a_non_unicode_target_dir_warns_and_a_non_unicode_directory_is_refused() {
+    fn a_non_unicode_target_dir_or_directory_is_refused() {
         use std::os::unix::ffi::OsStrExt;
         let bad = OsStr::from_bytes(b"/tmp/c11a-\xff");
-        let warning = fallback_warning(&Command::RenderDemo { out: None }, Some(bad)).unwrap();
+        let error = default_dir_error(&Command::RenderDemo { out: None }, Some(bad)).unwrap();
         assert!(
-            warning.starts_with("render-demo: warning: CARGO_TARGET_DIR (")
-                && warning.contains("writing to target/render-demo"),
-            "{warning}"
+            error.starts_with("render-demo: CARGO_TARGET_DIR (")
+                && error.ends_with("is not valid Unicode; give the output directory: cargo xtask render-demo <dir>\n"),
+            "{error}"
         );
         let unicode = OsStr::new("/tmp/c11a-ok");
         assert_eq!(
-            fallback_warning(&Command::RenderDemo { out: None }, Some(unicode)),
+            default_dir_error(&Command::RenderDemo { out: None }, Some(unicode)),
             None
         );
         assert_eq!(
-            fallback_warning(&Command::RenderDemo { out: None }, None),
+            default_dir_error(&Command::RenderDemo { out: None }, None),
             None
         );
         assert_eq!(
-            fallback_warning(&Command::RenderDemo { out: None }, Some(OsStr::new(""))),
+            default_dir_error(&Command::RenderDemo { out: None }, Some(OsStr::new(""))),
             None
         );
         let given = Command::RenderDemo {
             out: Some(PathBuf::from("demo")),
         };
         assert_eq!(
-            fallback_warning(&given, Some(bad)),
+            default_dir_error(&given, Some(bad)),
             None,
             "a directory was given"
         );
