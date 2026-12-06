@@ -531,42 +531,60 @@ fn a_disk_file_of_the_wrong_height_is_rejected_and_rendered_again() {
 }
 
 #[test]
-fn incomplete_inputs_are_kept_in_memory_and_never_written() {
+fn incomplete_inputs_are_returned_but_never_cached() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
     let page = note(fixtures::dense_page(18, 200));
+    let ink_less = render_page_cpu(
+        &blank(),
+        &PenRegistry::builtin(),
+        &FontSet::default(),
+        None,
+        128,
+    )
+    .unwrap();
 
-    // The descriptor names a .rm whose bytes did not arrive.
+    // The descriptor names a .rm whose bytes have not arrived (payloads are fetched lazily): the
+    // key is the complete page's.
     let mut no_bytes = page.clone();
     no_bytes.rm_bytes = None;
     let k = key_for(1, &no_bytes, 128);
+    assert_eq!(k, key_for(1, &page, 128));
     let made = make(&t, k, &no_bytes);
-    assert!(Arc::ptr_eq(&t.get(&k).unwrap(), &made), "kept in memory");
+    assert_eq!(made.data, ink_less.data, "drawn without ink");
+    assert!(t.get(&k).is_none(), "and kept nowhere");
     // Bytes that are not the blob the descriptor names.
     let mut wrong = page.clone();
     wrong.rm_bytes = Some(Arc::from(fixtures::dense_page(19, 200)));
     make(&t, key_for(2, &wrong, 128), &wrong);
+    assert!(t.get(&key_for(2, &wrong, 128)).is_none());
     // A key that does not describe the page (another pen-model version).
     let mut stale = key_for(3, &page, 128);
     stale.content_hash = thumb_content_hash(&page.desc, &[], false, version() + 1);
     make(&t, stale, &page);
+    assert!(t.get(&stale).is_none());
     // A page whose .rm places an image asset it does not carry.
     let rm = fixtures::image_page(3);
     let no_asset = note(rm.clone());
     make(&t, key_for(4, &no_asset, 128), &no_asset);
+    assert!(t.get(&key_for(4, &no_asset, 128)).is_none());
     assert_eq!(files_in(dir.path()), 0, "none of them is on disk");
-    assert!(
-        Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
-            .get(&k)
-            .is_none()
-    );
 
-    // The same pages complete are written.
-    make(&t, key_for(1, &page, 128), &page);
+    // Once the bytes are there, the same key is made with its ink, kept and written.
+    let inked = make(&t, k, &page);
+    assert_ne!(inked.data, ink_less.data, "drawn with ink");
+    assert!(Arc::ptr_eq(&t.get(&k).unwrap(), &inked));
     let mut with_asset = no_asset;
     with_asset.images = vec![(placed_asset(&rm), Arc::from(small_png()))];
     make(&t, key_for(4, &with_asset, 128), &with_asset);
     assert_eq!(files_in(dir.path()), 2);
+    assert_eq!(
+        Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET)
+            .get(&k)
+            .unwrap()
+            .data,
+        inked.data
+    );
 }
 
 #[test]
@@ -752,6 +770,11 @@ fn a_disk_hit_records_the_access_at_most_once_a_day() {
 
 /// A 4 × 4 RGB PNG in four colours (an image asset for the compositing case).
 fn small_png() -> Vec<u8> {
+    small_png_with(0, 0)
+}
+
+/// [`small_png`] with pixel `at` (0-15) `green_up` levels greener.
+fn small_png_with(at: u8, green_up: u8) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 4, 4);
     enc.set_color(png::ColorType::Rgb);
@@ -764,6 +787,8 @@ fn small_png() -> Vec<u8> {
             (false, false) => [230, 200, 30],
         })
         .collect();
+    let mut data = data;
+    data[usize::from(at) * 3 + 1] += green_up;
     enc.write_header().unwrap().write_image_data(&data).unwrap();
     out
 }
@@ -884,13 +909,27 @@ fn write_golden(path: &Path, img: &RgbaImage) {
     std::fs::write(path, out).unwrap();
 }
 
-/// How far `img` is from a golden: the largest difference of any channel of any pixel, and the
-/// mean difference over every channel of every pixel; `None` when the sizes differ.
-fn distance(img: &RgbaImage, golden: &(u32, u32, Vec<u8>)) -> Option<(u8, f64)> {
+/// How far an image is from a golden.
+#[derive(Debug, Clone, Copy)]
+struct Distance {
+    /// The largest difference of any channel of any pixel.
+    max: u8,
+    /// The mean difference over every channel of every pixel.
+    mean: f64,
+    /// Pixels with a channel more than [`PIXEL_LEVELS`] off.
+    pixels: usize,
+}
+
+/// How far `img` is from a golden; `None` when the sizes differ.
+fn distance(img: &RgbaImage, golden: &(u32, u32, Vec<u8>)) -> Option<Distance> {
     if (img.width, img.height) != (golden.0, golden.1) {
         return None;
     }
-    let mut max = 0_u8;
+    let mut out = Distance {
+        max: 0,
+        mean: 0.0,
+        pixels: 0,
+    };
     let mut sum = 0_u64;
     for (p, g) in img
         .data
@@ -899,25 +938,40 @@ fn distance(img: &RgbaImage, golden: &(u32, u32, Vec<u8>)) -> Option<(u8, f64)> 
         .iter()
         .zip(golden.2.as_chunks::<3>().0)
     {
+        let mut worst = 0;
         for c in 0..3 {
             let d = p[c].abs_diff(g[c]);
-            max = max.max(d);
+            worst = worst.max(d);
             sum += u64::from(d);
         }
+        out.max = out.max.max(worst);
+        if worst > PIXEL_LEVELS {
+            out.pixels += 1;
+        }
     }
-    Some((max, sum as f64 / golden.2.len() as f64))
+    out.mean = sum as f64 / golden.2.len() as f64;
+    Some(out)
 }
 
-/// The tolerance of the golden comparison: the largest difference of any channel, and the mean
-/// difference over every channel. Chosen from measured noise (`measure_golden_noise`, report fix
-/// round 1): shifting every case's page transform by 1e-7 to 1e-6 relative (the scale of libm or
-/// compiler differences) moved at most 8 levels and 0.006 on average, by 1e-5 at most 8 and
-/// 0.036; a real change (the `P Dots S` template against `P Dots M`) moved 95 and 0.886.
+/// The tolerance of the golden comparison, chosen from measured noise (`measure_golden_noise`,
+/// report fix rounds 1 and 2). Shifting every case's page transform by 1e-7 to 1e-6 relative (the
+/// scale of libm or compiler differences) moved any channel at most 8 levels, 0.006 on average,
+/// and no pixel by more than 8; by 1e-5 at most 8, 0.036 and no pixel. Real changes fail: the
+/// `P Dots S` template against `P Dots M` moved 95 levels and 0.886 on average; one source pixel
+/// of the composite's image made 12, 16 or 22 levels greener (a change confined to a few hundred
+/// pixels) moved 32, 99 or 182 pixels by more than 8.
+///
+/// The largest difference of any channel.
 const MAX_CHANNEL: u8 = 24;
+/// The mean difference over every channel.
 const MAX_MEAN: f64 = 0.05;
+/// A pixel counts as changed when a channel is more than this many levels off.
+const PIXEL_LEVELS: u8 = 8;
+/// At most this many pixels may change.
+const MAX_PIXELS: usize = 16;
 
-fn within(d: Option<(u8, f64)>) -> bool {
-    d.is_some_and(|(max, mean)| max <= MAX_CHANNEL && mean <= MAX_MEAN)
+fn within(d: Option<Distance>) -> bool {
+    d.is_some_and(|d| d.max <= MAX_CHANNEL && d.mean <= MAX_MEAN && d.pixels <= MAX_PIXELS)
 }
 
 fn render_cases(dir: &Path) -> Vec<(&'static str, Arc<RgbaImage>)> {
@@ -946,10 +1000,38 @@ fn render_cases(dir: &Path) -> Vec<(&'static str, Arc<RgbaImage>)> {
 fn measure_golden_noise() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().join("thumbs"), 0);
-    for (i, (name, width, page, pdf)) in golden_cases(dir.path()).into_iter().enumerate() {
+    let rgb = |img: &RgbaImage| {
+        (
+            img.width,
+            img.height,
+            img.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect::<Vec<u8>>(),
+        )
+    };
+    // Pixels whose largest channel difference exceeds each threshold.
+    let over = |img: &RgbaImage, g: &(u32, u32, Vec<u8>)| -> Vec<usize> {
+        [4_u8, 8, 12, 16]
+            .iter()
+            .map(|&th| {
+                img.data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(g.2.as_chunks::<3>().0)
+                    .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > th))
+                    .count()
+            })
+            .collect()
+    };
+    let cases = golden_cases(dir.path());
+    for (i, (name, width, page, pdf)) in cases.iter().enumerate() {
         let render = |p: &ExportPage, n: u128| {
             t.make(
-                key_for(n, p, width),
+                key_for(n, p, *width),
                 p,
                 &PenRegistry::builtin(),
                 &FontSet::default(),
@@ -957,20 +1039,7 @@ fn measure_golden_noise() {
             )
             .unwrap()
         };
-        let base = render(&page, i as u128);
-        let rgb = |img: &RgbaImage| {
-            (
-                img.width,
-                img.height,
-                img.data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| [p[0], p[1], p[2]])
-                    .collect::<Vec<u8>>(),
-            )
-        };
-        let g = rgb(&base);
+        let g = rgb(&render(page, i as u128));
         for eps in [1e-7_f32, 1e-6, 1e-5, 1e-4] {
             let mut p = page.clone();
             for v in [0, 1, 2, 3] {
@@ -979,45 +1048,42 @@ fn measure_golden_noise() {
             p.desc.geometry.to_pdf[4] += eps * 10.0;
             p.desc.geometry.to_pdf[5] += eps * 10.0;
             let img = render(&p, 1000 + i as u128);
-            eprintln!("{name}: scale/offset eps {eps:e}: {:?}", distance(&img, &g));
+            eprintln!(
+                "{name}: eps {eps:e}: {:?}, pixels over 4/8/12/16: {:?}",
+                distance(&img, &g),
+                over(&img, &g)
+            );
         }
     }
-    let cases = golden_cases(dir.path());
-    let dots_s = {
-        let mut p = blank();
-        p.desc.background = Background::Template(TemplateRef::Builtin("P Dots S".to_owned()));
-        p
-    };
-    let img = t
+    // Localized changes: one of the image's 16 source pixels moved by `d` in green.
+    let (_, width, page, _) = &cases[6];
+    let g = rgb(&t
         .make(
-            key_for(2000, &dots_s, 512),
-            &dots_s,
+            key_for(3000, page, *width),
+            page,
             &PenRegistry::builtin(),
             &FontSet::default(),
             None,
         )
-        .unwrap();
-    let dots_m = t
-        .make(
-            key_for(2001, &cases[4].2, 512),
-            &cases[4].2,
-            &PenRegistry::builtin(),
-            &FontSet::default(),
-            None,
-        )
-        .unwrap();
-    let g = (
-        dots_m.width,
-        dots_m.height,
-        dots_m
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect::<Vec<u8>>(),
-    );
-    eprintln!("P Dots S vs M: {:?}", distance(&img, &g));
+        .unwrap());
+    for d in [12_u8, 16, 22] {
+        let mut p = page.clone();
+        p.images = vec![(p.images[0].0, Arc::from(small_png_with(5, d)))];
+        let img = t
+            .make(
+                key_for(3001 + u128::from(d), &p, *width),
+                &p,
+                &PenRegistry::builtin(),
+                &FontSet::default(),
+                None,
+            )
+            .unwrap();
+        eprintln!(
+            "image pixel 5 green +{d}: {:?}, pixels over 4/8/12/16: {:?}",
+            distance(&img, &g),
+            over(&img, &g)
+        );
+    }
 }
 
 #[test]
@@ -1106,4 +1172,32 @@ fn a_real_drawing_change_fails_the_golden_comparison() {
     page.images.clear();
     let d = distance(&draw(2, &page, width), &read_golden(&golden_file(name)));
     assert!(!within(d), "the image is part of the golden: {d:?}");
+}
+
+#[test]
+fn a_change_confined_to_a_few_hundred_pixels_fails_the_golden_comparison() {
+    // One of the composite's 16 image pixels 16 levels greener: within the largest-channel and
+    // mean limits, caught by the count of changed pixels.
+    let dir = tempfile::tempdir().unwrap();
+    let t = Thumbnailer::new(dir.path().join("thumbs"), 0);
+    let mut cases = golden_cases(dir.path());
+    let (name, width, mut page, _) = cases.swap_remove(6);
+    assert_eq!(name, "ink, image, template");
+    page.images = vec![(page.images[0].0, Arc::from(small_png_with(5, 16)))];
+    let img = t
+        .make(
+            key_for(1, &page, width),
+            &page,
+            &PenRegistry::builtin(),
+            &FontSet::default(),
+            None,
+        )
+        .unwrap();
+    let d = distance(&img, &read_golden(&golden_file(name))).unwrap();
+    assert!(
+        d.max <= MAX_CHANNEL && d.mean <= MAX_MEAN,
+        "passes the other two limits: {d:?}"
+    );
+    assert!(d.pixels > MAX_PIXELS && d.pixels < 1000, "{d:?}");
+    assert!(!within(Some(d)));
 }

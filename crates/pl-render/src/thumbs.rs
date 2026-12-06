@@ -20,10 +20,12 @@
 //! memory. Directories are created mode 0700 and files 0600 (spec §8.2). Each file is written as a
 //! uniquely named `.part` and renamed into place, and carries its key and size in a private PNG
 //! chunk, so a file that is not exactly the thumbnail its name says (corrupt, truncated, another
-//! key's or size's) is deleted and is a miss. Only complete, exact drawings are written: a render
-//! that is `approximated`, or whose inputs are not those its key describes (a missing `.rm` or image
-//! asset), stays in memory. The directory holds at most [`THUMB_DISK_BUDGET`], least recently used
-//! thumbnails deleted first, by passes on a background thread (`disk`).
+//! key's or size's) is deleted and is a miss. Only complete, exact drawings are written: an
+//! `approximated` render, or one larger than a shard's share of the disk budget, stays in memory;
+//! a render whose inputs are not those its key describes (a `.rm` or image asset not yet fetched)
+//! is returned and cached nowhere, so it never stands in for the complete picture. The directory
+//! holds at most [`THUMB_DISK_BUDGET`], least recently used thumbnails deleted first, by passes on
+//! a background thread (`disk`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -71,8 +73,9 @@ use crate::vector::FontSet;
 pub const THUMB_BUDGET: usize = 32 << 20;
 
 /// The disk budget of one thumbnail cache directory (controller decision): 256 MiB. Each of the
-/// 256 hash shards holds at most a 256th of it; past that, its least recently used thumbnails are
-/// deleted down to 90 % of its share.
+/// 256 hash shards holds at most a 256th of it (1 MiB): a thumbnail larger than that is never
+/// written, and past it a shard's least recently used thumbnails are deleted down to 90 % of its
+/// share.
 pub const THUMB_DISK_BUDGET: u64 = 256 << 20;
 
 /// The version of the key layout, hashed first by [`thumb_content_hash`] (the `2` in
@@ -235,7 +238,7 @@ impl Thumbnailer {
     }
 
     /// Renders the thumbnail `key` of `page`, `key.width_px` wide (its height follows the page's
-    /// aspect), keeps it in memory, writes it to disk when it may, and returns it. `pdf` is the
+    /// aspect), caches it as its inputs allow (below), and returns it. `pdf` is the
     /// document's PDF, needed for PDF-backed pages. Always renders: call [`Thumbnailer::get`]
     /// first.
     ///
@@ -244,17 +247,20 @@ impl Thumbnailer {
     /// used); never its typed text, the text anchors' layout, or a Methods template. The image keeps
     /// the render's `approximated` flag.
     ///
-    /// The thumbnail is written to disk only when it is exact (not `approximated`) and complete:
-    /// `page.rm_bytes` are the blob `page.desc.rm` names, every image asset the `.rm` places is in
-    /// `page.images`, and `key.content_hash` is [`thumb_content_hash`] of `page.desc`, the assets in
-    /// `page.images` (by the SHA-256 of their bytes), `page.hide_template` and `pens`' version.
-    /// Otherwise it is kept in memory only (logged at debug level), so no thumbnail on disk ever
-    /// shows less than its key describes. A thumbnail that cannot be written (disk full,
-    /// unwritable directory, a directory that is not Paperline's) is still kept in memory and
-    /// returned, so the library keeps working (spec §13.1); a failure is logged by kind only, as a
-    /// warning the first time and at debug level after that. A write that takes its shard over its
-    /// share of [`THUMB_DISK_BUDGET`] starts an eviction pass on a background thread (never
-    /// deleting the file just written); `make` does not wait for it.
+    /// Caching. A render is complete when `page.rm_bytes` are the blob `page.desc.rm` names, every
+    /// image asset the `.rm` places is in `page.images`, and `key.content_hash` is
+    /// [`thumb_content_hash`] of `page.desc`, the assets in `page.images` (by the SHA-256 of their
+    /// bytes), `page.hide_template` and `pens`' version. An incomplete render (payloads are fetched
+    /// lazily, so a page's `.rm` often has not arrived) is returned and cached nowhere, neither in
+    /// memory nor on disk (logged at debug level), so the next request draws the page again, with
+    /// its ink once it is there. A complete render is kept in memory, and also written to disk
+    /// unless it is `approximated` or its PNG is larger than a shard's share of
+    /// [`THUMB_DISK_BUDGET`]. A thumbnail that cannot be written (disk full, unwritable directory,
+    /// a directory that is not Paperline's) is still kept in memory and returned, so the library
+    /// keeps working (spec §13.1); a failure is logged by kind only, as a warning the first time
+    /// and at debug level after that. A write that takes its shard over its share starts an
+    /// eviction pass on a background thread (never deleting the file just written); `make` does not
+    /// wait for it.
     ///
     /// Renders on the caller's thread with MuPDF's shared context and writes a file: call it on a
     /// background thread, never on the GUI thread.
@@ -294,13 +300,17 @@ impl Thumbnailer {
         }
     }
 
-    /// Writes `image` to disk unless it is approximated or `gap` names a missing input, then keeps
-    /// it in memory as `key`.
+    /// Caches `image` as `key`: nowhere when `gap` names a missing input; in memory only when it is
+    /// approximated; else on disk too.
     fn keep(&self, key: ThumbKey, image: &Arc<RgbaImage>, gap: Option<&'static str>) {
+        if let Some(gap) = gap {
+            // Its key is the complete page's: kept anywhere, it would stand in for the complete
+            // picture once the missing input arrives.
+            tracing::debug!(gap, "incomplete thumbnail returned, not cached");
+            return;
+        }
         if image.approximated {
             tracing::debug!("approximated thumbnail kept in memory only");
-        } else if let Some(gap) = gap {
-            tracing::debug!(gap, "incomplete thumbnail kept in memory only");
         } else if let Err(e) = self.write(&key, image) {
             self.log_write_failure(&e);
         }
@@ -329,11 +339,17 @@ impl Thumbnailer {
     /// file written as a new 0600 `.part` and renamed over the name, then counted against the disk
     /// budget. A failed write removes its `.part`.
     fn write(&self, key: &ThumbKey, image: &RgbaImage) -> Result<(), RenderError> {
+        let id = key_hash(key);
+        let png = encode_png(image, &id)?;
+        if png.len() as u64 > self.disk.share() {
+            tracing::debug!(
+                "thumbnail larger than a shard's share of the disk budget kept in memory only"
+            );
+            return Ok(());
+        }
         if !self.claim()? {
             return Ok(());
         }
-        let id = key_hash(key);
-        let png = encode_png(image, &id)?;
         let path = self.path_of(&id);
         let shard = path
             .parent()
@@ -941,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn approximated_or_incomplete_thumbnails_are_kept_in_memory_and_never_written() {
+    fn approximated_thumbnails_stay_in_memory_and_incomplete_ones_are_not_cached() {
         let dir = tempfile::tempdir().unwrap();
         let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
         let mut rough = image(32, 40, 1);
@@ -954,7 +970,10 @@ mod tests {
         let partial = Arc::new(image(32, 40, 4));
         t.keep(key(4, 32), &partial, Some("rm"));
         assert!(!t.file_of(&key(4, 32)).exists());
-        assert!(Arc::ptr_eq(&t.get(&key(4, 32)).unwrap(), &partial));
+        assert!(
+            t.get(&key(4, 32)).is_none(),
+            "an incomplete render is cached nowhere"
+        );
 
         let exact = Arc::new(image(32, 40, 2));
         t.keep(key(2, 32), &exact, None);
@@ -1257,6 +1276,39 @@ mod tests {
         assert!(
             thumbnail_view(&page).template.is_none(),
             "never a Methods template"
+        );
+    }
+
+    #[test]
+    fn a_thumbnail_larger_than_a_shards_share_stays_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Arc::new(image(64, 64, 7));
+        let png = encode_png(&big, &key_hash(&key(1, 64))).unwrap().len() as u64;
+        // A share one byte too small for it.
+        let t = Thumbnailer::with_limits(
+            dir.path().to_owned(),
+            THUMB_BUDGET,
+            (png - 1) * disk::SHARDS as u64,
+            1000,
+        );
+        t.keep(key(1, 64), &big, None);
+        t.disk.wait_idle();
+        assert!(!t.file_of(&key(1, 64)).exists(), "never written");
+        assert!(
+            Arc::ptr_eq(&t.get(&key(1, 64)).unwrap(), &big),
+            "kept in memory"
+        );
+        let fits = Thumbnailer::with_limits(
+            dir.path().to_owned(),
+            THUMB_BUDGET,
+            png * disk::SHARDS as u64,
+            1000,
+        );
+        fits.keep(key(1, 64), &big, None);
+        fits.disk.wait_idle();
+        assert!(
+            fits.file_of(&key(1, 64)).exists(),
+            "a share as large as it holds it"
         );
     }
 }

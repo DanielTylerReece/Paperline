@@ -7,13 +7,19 @@
 //! `CACHEDIR.TAG`, and Paperline writes that tag only into a directory it creates or finds empty
 //! ([`claim`]). A directory that has other contents and no tag (a home directory, a blob store, a
 //! cache root given by mistake) is never tagged, written to, swept or evicted: its files are never
-//! touched. Symbolic links are never followed, and directories are never deleted.
+//! touched. The tag is synced to disk, and its directory after it, before the directory is used. A
+//! damaged tag (empty, cut short, unreadable: a crash while it was first written) is written again
+//! only when the directory holds nothing but Paperline's own layout, so a foreign directory is
+//! never adopted and an interrupted first write does not disable the cache. Symbolic links are
+//! never followed, and directories are never deleted.
 //!
 //! **Budget.** Thumbnail names are SHA-256 hex, so the 256 two-hex shards share them evenly. Each
-//! shard holds at most `budget / 256` bytes: when a write takes a shard over its share, a pass
-//! deletes that shard's least recently used thumbnails (oldest modification time first, never the
-//! file just written) down to 90 % of the share. So the directory holds at most the budget
-//! whatever the sizes of its files, and a pass reads one shard, never the whole directory. A
+//! shard holds at most `budget / 256` bytes: a thumbnail larger than that share is never written
+//! (it stays in memory), and when a write takes a shard over its share, a pass deletes that
+//! shard's least recently used thumbnails (oldest modification time first, never the file just
+//! written) down to 90 % of the share, or down to the file just written alone. So the directory
+//! holds at most the budget whatever the sizes of its files; the only excess is files that cannot
+//! be deleted and writes made while a pass runs. A pass reads one shard, never the whole directory. A
 //! shard's bytes are counted exactly by a pass that read all of it; a pass stopped by the entry cap
 //! leaves the count unknown (never a partial figure) and deletes the oldest half of what it saw,
 //! so repeated writes bring even an overfull shard under its share. A pass that cannot get a shard
@@ -42,7 +48,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -149,6 +155,9 @@ pub(crate) enum Owner {
     Paperline,
     /// Its `CACHEDIR.TAG` is another program's.
     Other,
+    /// Its `CACHEDIR.TAG` is empty, a strict beginning of Paperline's, or cannot be read: a first
+    /// write interrupted by a crash, or another program's file.
+    Damaged,
 }
 
 /// Who owns `dir`, by its tag.
@@ -162,15 +171,90 @@ pub(crate) fn owner(dir: &Path) -> io::Result<Owner> {
                 Err(e) => Err(e),
             };
         }
-        Err(e) => return Err(e),
+        Err(_) => return Ok(Owner::Damaged),
     };
     let mut bytes = Vec::new();
-    file.take(TAG.len() as u64 + 1).read_to_end(&mut bytes)?;
+    if file
+        .take(TAG.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(Owner::Damaged);
+    }
     Ok(if bytes == TAG {
         Owner::Paperline
+    } else if TAG.starts_with(&bytes) {
+        Owner::Damaged
     } else {
         Owner::Other
     })
+}
+
+/// Whether `dir` holds nothing but Paperline's own layout: its tag (and leftovers of a tag write),
+/// and two-hex shard directories holding only thumbnails and their `.part` files. A directory
+/// with more than `cap` entries is not taken to be (it was not read whole).
+fn only_our_layout(dir: &Path, cap: usize) -> io::Result<bool> {
+    let mut left = cap;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        left = match left.checked_sub(1) {
+            Some(l) => l,
+            None => return Ok(false),
+        };
+        let name = entry.file_name();
+        let file_type = entry.file_type()?;
+        let tag_file = name == TAG_NAME
+            || name
+                .to_str()
+                .is_some_and(|n| is_part_of(n, "CACHEDIR.TAG."));
+        if tag_file && !file_type.is_dir() {
+            continue;
+        }
+        let Some(shard) = shard_name(&name).filter(|_| file_type.is_dir()) else {
+            return Ok(false);
+        };
+        for inner in fs::read_dir(entry.path())? {
+            let inner = inner?;
+            left = match left.checked_sub(1) {
+                Some(l) => l,
+                None => return Ok(false),
+            };
+            if !inner.file_type()?.is_file() || classify(&inner.file_name(), shard) == Kind::Foreign
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Writes Paperline's tag into `dir` through a synced `.part`, then syncs `dir`. With `replace`
+/// the tag takes the place of a damaged one; without, an existing name is kept (a hard link never
+/// replaces it), so a tag written meanwhile stays.
+fn write_tag(dir: &Path, replace: bool) -> io::Result<()> {
+    let tag = dir.join(TAG_NAME);
+    let tmp = super::part_path(&tag);
+    let placed = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, TAG)?;
+        file.sync_all()?;
+        drop(file);
+        if replace {
+            fs::rename(&tmp, &tag)
+        } else {
+            match fs::hard_link(&tmp, &tag) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+                other => other,
+            }
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    placed?;
+    File::open(dir)?.sync_all()
 }
 
 /// Whether `dir` holds nothing but leftovers of an interrupted tag write.
@@ -188,25 +272,22 @@ fn is_empty(dir: &Path) -> io::Result<bool> {
 }
 
 /// Makes `dir` Paperline's thumbnail cache if it may: true when it carries Paperline's tag, or did
-/// not exist (created, mode 0700) or was empty, and now carries the tag; false for a directory
-/// with other contents and no tag, or another program's tag, which is left exactly as it was.
+/// not exist (created, mode 0700) or was empty, or holds only Paperline's layout under a damaged
+/// tag, and now carries the tag (synced); false for a directory with other contents and no tag,
+/// another program's tag, or a damaged tag beside anything else, which is left exactly as it was.
 pub(crate) fn claim(dir: &Path) -> io::Result<bool> {
     match owner(dir)? {
         Owner::Paperline => return Ok(true),
         Owner::Other => return Ok(false),
+        Owner::Damaged if !only_our_layout(dir, MAX_SCAN_ENTRIES)? => return Ok(false),
+        Owner::Damaged => write_tag(dir, true)?,
         Owner::Untagged if !is_empty(dir)? => return Ok(false),
-        Owner::Untagged => {}
-        Owner::Missing => DirBuilder::new().recursive(true).mode(0o700).create(dir)?,
+        Owner::Untagged => write_tag(dir, false)?,
+        Owner::Missing => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            write_tag(dir, false)?;
+        }
     }
-    let tag = dir.join(TAG_NAME);
-    let tmp = super::part_path(&tag);
-    // A hard link never replaces an existing name, so a tag written meanwhile is kept.
-    let linked = super::write_new(&tmp, TAG).and_then(|()| match fs::hard_link(&tmp, &tag) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        other => other,
-    });
-    let _ = fs::remove_file(&tmp);
-    linked?;
     Ok(owner(dir)? == Owner::Paperline)
 }
 
@@ -735,6 +816,11 @@ impl Disk {
         }
     }
 
+    /// One shard's share of the budget: the largest thumbnail file written.
+    pub(crate) fn share(&self) -> u64 {
+        share(self.budget)
+    }
+
     /// Waits until no pass thread is running.
     #[cfg(test)]
     pub(crate) fn wait_idle(&self) {
@@ -1214,5 +1300,61 @@ mod tests {
         disk.wait_idle();
         assert_eq!(disk.usage(0xab), None);
         assert_eq!(disk.usage(0x12), None, "unread: unknown, not zero");
+    }
+
+    #[test]
+    fn a_damaged_tag_in_a_directory_of_paperlines_own_layout_is_written_again() {
+        let (dir, thumbs) = cache(3, 10);
+        let tag = dir.path().join(TAG_NAME);
+        let part = dir.path().join("ab").join(format!("{H}.png.1.2.part"));
+        fs::write(&part, b"half").unwrap();
+        for damaged in [&b""[..], &TAG[..20]] {
+            fs::write(&tag, damaged).unwrap();
+            assert_eq!(owner(dir.path()).unwrap(), Owner::Damaged);
+            assert!(
+                startup_pass(dir.path(), 0, SystemTime::now(), MAX_SCAN_ENTRIES)
+                    .unwrap()
+                    .is_none(),
+                "no pass until it is repaired"
+            );
+            assert!(claim(dir.path()).unwrap(), "{damaged:?}: repaired");
+            assert_eq!(fs::read(&tag).unwrap(), TAG);
+        }
+        // Unreadable (a non-root user cannot open it): written again in its place.
+        fs::set_permissions(&tag, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(claim(dir.path()).unwrap());
+        fs::set_permissions(&tag, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&tag).unwrap(), TAG);
+        assert!(
+            thumbs.iter().all(|p| p.exists()) && part.exists(),
+            "nothing else touched"
+        );
+        assert_eq!(files(dir.path()), 5, "no .part of the tag left");
+    }
+
+    #[test]
+    fn a_damaged_tag_beside_anything_else_leaves_the_directory_alone() {
+        let root = tempfile::tempdir().unwrap();
+        for (i, other) in ["notes.txt", "ab/blob", "cd/inner/x"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = root.path().join(format!("d{i}"));
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(dir.join("ab")).unwrap();
+            fs::write(dir.join("ab").join(format!("{H}.png")), b"x").unwrap();
+            let path = dir.join(other);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"theirs").unwrap();
+            fs::write(dir.join(TAG_NAME), b"").unwrap();
+            assert!(!claim(&dir).unwrap(), "{other}: not Paperline's");
+            assert_eq!(fs::read(dir.join(TAG_NAME)).unwrap(), b"", "{other}");
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        }
+        // More entries than the cap: not read whole, so not taken.
+        let (big, _) = cache(5, 1);
+        fs::write(big.path().join(TAG_NAME), b"").unwrap();
+        assert!(!only_our_layout(big.path(), 4).unwrap());
+        assert!(only_our_layout(big.path(), MAX_SCAN_ENTRIES).unwrap());
     }
 }
