@@ -85,6 +85,22 @@ expect timeout-no-jobs 1 ': timeout: no job ' '/^jobs:$/,$s/^/  /; s/^  jobs:$/j
 expect arch-date-missing 1 '/w.yml:11: arch-date: ' '/^env:$/d; /ARCH_ARCHIVE_DATE/d'
 expect runner 1 ': runner: ' 's/runs-on: ubuntu-24.04$/runs-on: ubuntu-latest/'
 
+# Fix round 1 (review of F1a): container and service images, the job token, gh downloads, quoted job ids, and no
+# false positive on a pl-secrets path.
+digest=0000000000000000000000000000000000000000000000000000000000000000
+expect image-container 1 '/w.yml:22: image-pin: ' 's/^    timeout-minutes: 5$/&\n    container: ubuntu:24.04/'
+expect image-service 1 '/w.yml:24: image-pin: ' 's/^    timeout-minutes: 5$/&\n    services:\n      db:\n        image: postgres:16/'
+expect image-short-digest 1 ': image-pin: ' "s/^    timeout-minutes: 5\$/&\n    container: ubuntu@sha256:${digest:0:63}/"
+expect image-pinned-ok 0 'ci-policy ok: 1 workflow files' "s/^    timeout-minutes: 5\$/&\n    services:\n      db:\n        image: \"postgres:16@sha256:$digest\"/"
+# shellcheck disable=SC2016 # the ${{ }} text is literal workflow syntax
+expect github-token 1 ': secrets: ' 's/echo two/echo ${{ GitHub.Token }}/'
+# shellcheck disable=SC2016 # the ${{ }} text is literal workflow syntax
+expect secrets-uppercase 1 ': secrets: ' 's/echo two/echo ${{ SECRETS.TOKEN }}/'
+expect pl-secrets-ok 0 'ci-policy ok: 1 workflow files' "s#echo two#echo \${{ hashFiles('crates/pl-secrets/**') }} crates/pl-secrets.txt#"
+expect download-gh 1 '/w.yml:24: download-checksum: ' 's/echo two/gh release download v1 -R example\/tool -p t.tar.gz/'
+expect timeout-quoted-job 1 ': timeout: job two has' "s/^  two:\$/  'two':/; /timeout-minutes: 5/d"
+expect timeout-double-quoted-job 1 ': timeout: job two has' 's/^  two:$/  "two": # second job/; /timeout-minutes: 5/d'
+
 # Several files: every file is checked (a finding in one does not stop the next), .yaml counts, the total is reported.
 mkdir -p "$work/multi"
 good | sed '1s/.*/# no licence line/' > "$work/multi/a.yml"

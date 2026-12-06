@@ -6,14 +6,18 @@
 #                     such as write-all is refused); no job sets permissions
 #   trigger           no pull_request_target or workflow_run (they run with secrets on fork code)
 #   uses-pin          every `uses:` is a local action (./...) or owner/repo[/path]@<40 hex> # v<version>
+#   image-pin         every inline `container:` value and every `image:` value (job containers and services) ends in
+#                     @sha256:<64 hex>
 #   arch-image        every archlinux image is the date-frozen digest the M0 jobs use
 #   arch-date         ARCH_ARCHIVE_DATE is 2026/11/27 wherever it is set, and a file that uses the archlinux image
 #                     sets it
-#   secrets           no `secrets.` reference, no `secrets` inside a ${{ }} expression, no `secrets: inherit`
-#                     (phase F needs none, so fork pull requests lose nothing)
-#   download-checksum every `curl` or `wget` download is followed within two lines by `sha256sum --check --strict`
-#   timeout           every job sets timeout-minutes; a jobs block whose jobs are not at two-space indentation is a
-#                     finding, so a differently indented file cannot skip the check
+#   secrets           no `secrets.` reference, no `secrets` inside a ${{ }} expression, no `secrets: inherit`, no
+#                     `github.token`, in any letter case (phase F needs none, so fork pull requests lose nothing);
+#                     `secrets` inside a longer name (crates/pl-secrets) is not a reference
+#   download-checksum every `curl`, `wget` or `gh release|run download` is followed within two lines by
+#                     `sha256sum --check --strict`
+#   timeout           every job sets timeout-minutes (job ids may be quoted); a jobs block whose jobs are not at
+#                     two-space indentation is a finding, so a differently indented file cannot skip the check
 #   runner            every runs-on is ubuntu-24.04 (Qt jobs add the pinned archlinux container on top)
 #   tabs              no tab characters (YAML forbids them for indentation)
 # The rules read the text line by line in the two-space layout every workflow here uses; they catch accidental
@@ -46,10 +50,16 @@ for f in "${files[@]}"; do
     NR == 1 && $0 != "# SPDX-License-Identifier: AGPL-3.0-or-later" { finding(NR, "spdx", "line 1 must be the SPDX line") }
     /\t/ { finding(NR, "tabs", "tab character") }
     /pull_request_target|workflow_run/ { finding(NR, "trigger", "forbidden trigger") }
-    /secrets\./ || /[$][{][{][^}]*secrets/ || /secrets:[[:space:]]*inherit/ { finding(NR, "secrets", "secrets reference") }
-    # Downloads: a queue of curl/wget lines still waiting for their checksum line, oldest first.
+    # Expressions are case-insensitive (${{ SECRETS.X }} works), so these match the lower-cased line; a name character
+    # before `secrets` (pl-secrets) means it is part of another name.
+    {
+      l = tolower($0)
+      if (l ~ /(^|[^a-z0-9_-])secrets\./ || l ~ /[$][{][{]([^}]*[^a-z0-9_-])?secrets([^a-z0-9_-]|$)/ || l ~ /(^|[^a-z0-9_-])secrets:[[:space:]]*inherit/) finding(NR, "secrets", "secrets reference")
+      if (l ~ /github\.token/) finding(NR, "secrets", "github.token reference")
+    }
+    # Downloads: a queue of download lines still waiting for their checksum line, oldest first.
     { while (dhead < dtail && dl[dhead] + 2 < NR) { finding(dl[dhead], "download-checksum", "download without a checksum check in the next two lines"); dhead++ } }
-    /(^|[^A-Za-z0-9_.-])(curl|wget)([[:space:]]|$)/ { dl[dtail++] = NR }
+    /(^|[^A-Za-z0-9_.-])(curl|wget)([[:space:]]|$)/ || /(^|[^A-Za-z0-9_.-])gh[[:space:]]+(release|run)[[:space:]]+download([[:space:]]|$)/ { dl[dtail++] = NR }
     /sha256sum --check --strict/ { dhead = dtail }
     inperm && /^[^ ]/ { inperm = 0; if (permlines != 1 || !permok) finding(permstart, "permissions", "top-level permissions must be exactly contents: read") }
     /^permissions:/ {
@@ -65,6 +75,11 @@ for f in "${files[@]}"; do
       if (u !~ /^\.\// && u !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]+@[0-9a-f]+ # v[0-9][0-9A-Za-z.-]*[[:space:]]*$/) finding(NR, "uses-pin", u)
       else if (u !~ /^\.\//) { sha = u; sub(/^[^@]*@/, "", sha); sub(/ .*/, "", sha); if (length(sha) != 40) finding(NR, "uses-pin", u) }
     }
+    /^[[:space:]]+(container|image):[[:space:]]*[^[:space:]#]/ {
+      v = $0; sub(/^[[:space:]]+(container|image):[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v); gsub(/^["\047]|["\047]$/, "", v)
+      h = v; sub(/^.*@sha256:/, "", h)
+      if (index(v, "@sha256:") == 0 || length(h) != 64 || h ~ /[^0-9a-f]/) finding(NR, "image-pin", "image not pinned by @sha256 digest: " v)
+    }
     /archlinux:/ { if (!archline) archline = NR; if (index($0, image) == 0) finding(NR, "arch-image", "not the pinned archlinux image") }
     /ARCH_ARCHIVE_DATE:/ { sawdate = 1; if (index($0, "\"" date "\"") == 0) finding(NR, "arch-date", "ARCH_ARCHIVE_DATE must be \"" date "\"") }
     /^[[:space:]]+runs-on:/ {
@@ -73,7 +88,7 @@ for f in "${files[@]}"; do
     }
     /^jobs:[[:space:]]*(#.*)?$/ { injobs = 1; sawjobs = 1; jobsline = NR; next }
     injobs && /^[^ #]/ { injobs = 0 }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { endjob(); job = $1; sub(/:.*/, "", job); jobline = NR; timeout = 0; njobs++ }
+    injobs && /^  (["\047]?)[A-Za-z0-9_-]+(["\047]?):[[:space:]]*(#.*)?$/ { endjob(); job = $1; sub(/:.*/, "", job); gsub(/["\047]/, "", job); jobline = NR; timeout = 0; njobs++ }
     injobs && /^    timeout-minutes:/ { timeout = 1 }
     END {
       if (inperm && (permlines != 1 || !permok)) finding(permstart, "permissions", "top-level permissions must be exactly contents: read")

@@ -119,6 +119,8 @@ jobs:
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed or cut-short run still leaves its dependency builds for the next one
       - run: cargo nextest run --workspace --locked
       - name: Failpoint tests (compiled out of the default run, CA18)
         run: cargo nextest run --locked -p pl-store -p pl-sync --features pl-store/failpoints,pl-sync/failpoints
@@ -135,12 +137,18 @@ jobs:
         # The filterset keeps every no_tracy_client test and, from the lib, only the profiling:: unit tests.
         run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client --lib -E 'kind(test) | test(/^profiling::/)'
       - name: Every crate's divan harness runs each case once
+        # One cargo call for every crate with benches/divan.rs (the package name read from its [package] table), so
+        # features are resolved and dependencies built once rather than once per crate.
         run: |
+          pkgs=()
           for harness in crates/*/benches/divan.rs; do
-            dir=${harness%/benches/divan.rs}
-            pkg=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$dir/Cargo.toml")
-            cargo bench --locked -p "$pkg" --bench divan -- --test
+            manifest=${harness%/benches/divan.rs}/Cargo.toml
+            pkg=$(awk -F'"' '/^\[/ { inpkg = ($0 ~ /^\[package\][[:space:]]*$/) } inpkg && /^name[[:space:]]*=/ { print $2; exit }' "$manifest")
+            test -n "$pkg"
+            pkgs+=(-p "$pkg")
           done
+          echo "divan harnesses: ${pkgs[*]}"
+          cargo bench --locked "${pkgs[@]}" --bench divan -- --test
       - run: scripts/tests/check-identity.test.sh
       - run: scripts/tests/check-spdx.test.sh
       - run: scripts/tests/check-qmlformat.test.sh
@@ -152,13 +160,25 @@ jobs:
 
   coverage:
     # Spec §15.1: line coverage ≥ 90 % for pl-format, pl-sync and pl-store (pl-model arrives in M4). Pull requests
-    # only (spec §16.3). Each crate is measured with its own tests; every other directory under crates/ is excluded
-    # from its report, so one crate's tests cannot count as coverage of another's lines (the list is read from
-    # crates/ each run, so a new workspace dependency cannot slip into a report). The report is llvm-cov's per-file
-    # table with a TOTAL row.
+    # only (spec §16.3). One leg per crate, fail-fast off, so a crate under 90 % never hides another's result. Each
+    # crate is measured with its own tests; every other workspace member is excluded from its report, so one crate's
+    # tests cannot count as coverage of another's lines (the list comes from cargo metadata each run and is keyed on
+    # package names, so neither a new dependency nor a renamed directory changes what a report holds). The report is
+    # llvm-cov's per-file table with a TOTAL row.
+    name: coverage (${{ matrix.crate }})
     timeout-minutes: 45
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: pl-format
+            features: ""
+          - crate: pl-store
+            features: failpoints
+          - crate: pl-sync
+            features: fake,failpoints
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,18 +198,23 @@ jobs:
           test -x "$RUNNER_TEMP/bin/cargo-nextest" && test -x "$RUNNER_TEMP/bin/cargo-llvm-cov"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: pl-format ≥ 90 % lines
+        with:
+          key: ${{ matrix.crate }} # one cache per leg: the legs build different crates and features
+          cache-on-failure: true # a leg under 90 % still keeps its instrumented dependency builds (MuPDF)
+      - name: ${{ matrix.crate }} ≥ 90 % lines
+        env:
+          CRATE: ${{ matrix.crate }}
+          FEATURES: ${{ matrix.features }}
         run: |
-          others=$(printf '%s\n' crates/*/ | sed -e 's|^crates/||' -e 's|/$||' | grep -vx pl-format | paste -sd '|' -)
-          cargo llvm-cov nextest --locked -p pl-format --summary-only --ignore-filename-regex "/crates/($others)/" --fail-under-lines 90
-      - name: pl-store ≥ 90 % lines (with failpoints)
-        run: |
-          others=$(printf '%s\n' crates/*/ | sed -e 's|^crates/||' -e 's|/$||' | grep -vx pl-store | paste -sd '|' -)
-          cargo llvm-cov nextest --locked -p pl-store --features failpoints --summary-only --ignore-filename-regex "/crates/($others)/" --fail-under-lines 90
-      - name: pl-sync ≥ 90 % lines
-        run: |
-          others=$(printf '%s\n' crates/*/ | sed -e 's|^crates/||' -e 's|/$||' | grep -vx pl-sync | paste -sd '|' -)
-          cargo llvm-cov nextest --locked -p pl-sync --features fake,failpoints --summary-only --ignore-filename-regex "/crates/($others)/" --fail-under-lines 90
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          jq -e --arg p "$CRATE" 'any(.packages[]; .name == $p)' <<<"$meta" >/dev/null || { echo "coverage: no workspace package $CRATE" >&2; exit 1; }
+          others=$(jq -r --arg p "$CRATE" '.workspace_root as $r | [.packages[] | select(.name != $p) | .manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($r + "/")] | join("|")' <<<"$meta")
+          IFS='|' read -ra dirs <<<"$others"
+          for d in "${dirs[@]}"; do
+            [[ "$d" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || { echo "coverage: unexpected member directory '$d'" >&2; exit 1; }
+          done
+          echo "excluded from the $CRATE report: $others"
+          cargo llvm-cov nextest --locked -p "$CRATE" ${FEATURES:+--features "$FEATURES"} --summary-only --ignore-filename-regex "/($others)/" --fail-under-lines 90
 
   protocol:
     # Spec §15.5: the container tests against the pinned rmfakecloud image, on the bare runner with docker (FakeCloud

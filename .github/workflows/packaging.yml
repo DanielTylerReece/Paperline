@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Spec §16.3 `packaging` (stub until M5): lints the AUR PKGBUILD on changes under packaging/ and on tags.
+# Spec §16.3 `packaging` (stub until M5): lints the AUR PKGBUILD on changes under packaging/ and on tags, and on
+# changes to the root Cargo.toml, whose repository field the package url must match.
 name: Packaging
 
 on:
   pull_request:
-    paths: ["packaging/**", ".github/workflows/packaging.yml"]
+    paths: ["packaging/**", "Cargo.toml", ".github/workflows/packaging.yml"]
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -33,12 +34,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: .SRCINFO and namcap (the package tools refuse to run as root)
+      - name: .SRCINFO and namcap, both as an unprivileged user (the package tools refuse to run as root)
         run: |
           useradd -m builder
           install -o builder -m 0644 packaging/aur/PKGBUILD /home/builder/PKGBUILD
           su builder -c 'cd ~ && makepkg --printsrcinfo > .SRCINFO && grep -q "pkgname = paperline-git" .SRCINFO'
-          namcap /home/builder/PKGBUILD | tee "$RUNNER_TEMP/namcap.txt"
+          su builder -c 'cd ~ && namcap PKGBUILD' | tee "$RUNNER_TEMP/namcap.txt"
           if grep -q ' E: ' "$RUNNER_TEMP/namcap.txt"; then echo "packaging: namcap reported errors" >&2; exit 1; fi
       - name: The package url is the workspace repository (the About sheet's source link is built from it)
         run: |
