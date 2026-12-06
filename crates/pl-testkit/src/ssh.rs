@@ -1,2 +1,954 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An in-process SSH server over a temp directory tree (the tablet fixture). Filled by Task D2.
+//! An in-process SSH server over a temp directory tree, standing in for the tablet.
+//! Read-only by construction; everything that would be a write is refused and counted.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::keys::{HashAlg, PrivateKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+    StatusCode, Version,
+};
+use sha2::{Digest, Sha256};
+
+/// Shape of the three backup commands (pl-device generates the same text from its data file).
+/// BusyBox-safe (research note R6): `find … -exec sha256sum {} +` instead of `xargs`, no GNU-only option,
+/// nothing written on the tablet. `s` makes a failure in any root, not only the last, visible
+/// as the exit status.
+pub const LOOP_HEAD: &str = "cd / && s=0 && for r in ";
+/// Tail of the manifest command: `<sha256>  <path>` per regular file.
+pub const MANIFEST_TAIL: &str = "; do if [ -e \"$r\" ]; then find \"$r\" -type f -exec sha256sum {} + || s=1; fi; done; exit $s";
+/// Tail of the symlink-list command: one path per line.
+pub const LINKS_TAIL: &str =
+    "; do if [ -e \"$r\" ]; then find \"$r\" -type l || s=1; fi; done; exit $s";
+/// Tail of the size command: `<KiB><tab><root>` per existing root.
+pub const SIZE_TAIL: &str = "; do if [ -e \"$r\" ]; then du -sk \"$r\" || s=1; fi; done; exit $s";
+
+struct State {
+    root: PathBuf,
+    password: String,
+    writes: AtomicU32,
+    auths: AtomicU32,
+    execs: Mutex<Vec<String>>,
+    pumps: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+/// The fake tablet. Dropping it stops the server.
+pub struct SshFixture {
+    addr: SocketAddr,
+    fingerprint: String,
+    state: Arc<State>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl SshFixture {
+    /// Serves `tree` (a directory that mirrors the tablet's `/`) to user `root` with `password`.
+    /// Must be called inside a tokio runtime; the server lives on that runtime.
+    pub async fn start(tree: &Path, password: &str) -> SshFixture {
+        // A fresh ed25519 host key per fixture, so a restarted fixture presents a new key, as a
+        // tablet does after a software update. rand_core 0.10 has no `OsRng` and ssh-key's
+        // `getrandom` feature is off at the pin, so the seed comes from std's per-instance random
+        // hash keys: a test fixture needs distinct keys, not strong ones.
+        let mut seed = [0u8; 32];
+        for chunk in seed.chunks_mut(8) {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u8(0);
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+        let key = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+            &seed,
+        ));
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let state = Arc::new(State {
+            root: tree.to_path_buf(),
+            password: password.to_owned(),
+            writes: AtomicU32::new(0),
+            auths: AtomicU32::new(0),
+            execs: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::clone(&state);
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                // The SSH server talks to one end of an in-memory pipe; a pump task copies
+                // between the pipe and the socket. Aborting the pump closes the socket, which is
+                // how `drop_connections` simulates a lost connection whatever russh does inside.
+                let (mut near, far) = tokio::io::duplex(256 * 1024);
+                let pump = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut near).await;
+                });
+                shared.pumps.lock().unwrap().push(pump.abort_handle());
+                let handler = Conn {
+                    state: Arc::clone(&shared),
+                    channels: HashMap::new(),
+                    sftp: HashSet::new(),
+                };
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, far, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        SshFixture {
+            addr,
+            fingerprint,
+            state,
+            accept,
+        }
+    }
+
+    /// Address the server listens on (127.0.0.1, random port).
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// `SHA256:…` fingerprint of the server's host key.
+    pub fn fingerprint(&self) -> String {
+        self.fingerprint.clone()
+    }
+
+    /// How many times a client tried anything that is not one of the known reads.
+    pub fn write_attempts(&self) -> u32 {
+        self.state.writes.load(SeqCst)
+    }
+
+    /// How many password attempts the server saw.
+    pub fn auth_attempts(&self) -> u32 {
+        self.state.auths.load(SeqCst)
+    }
+
+    /// Every command a client asked to run, in order.
+    pub fn exec_log(&self) -> Vec<String> {
+        self.state.execs.lock().unwrap().clone()
+    }
+
+    /// Cuts every open connection, as if the tablet had left the network.
+    pub fn drop_connections(&self) {
+        for pump in self.state.pumps.lock().unwrap().drain(..) {
+            pump.abort();
+        }
+    }
+}
+
+impl Drop for SshFixture {
+    fn drop(&mut self) {
+        self.accept.abort();
+        self.drop_connections();
+    }
+}
+
+struct Conn {
+    state: Arc<State>,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    /// Channels running the SFTP subsystem. russh hands every channel data packet to `data`, the
+    /// SFTP requests included; those are checked request by request by `Sftp` instead.
+    sftp: HashSet<ChannelId>,
+}
+
+impl Conn {
+    fn refuse(&self, id: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        session.channel_failure(id)?;
+        Ok(())
+    }
+}
+
+impl server::Handler for Conn {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.state.auths.fetch_add(1, SeqCst);
+        if user == "root" && password == self.state.password {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        let (output, code) = run_command(&self.state, &command);
+        session.channel_success(id)?;
+        session.data(id, output)?;
+        session.exit_status_request(id, code)?;
+        session.eof(id)?;
+        session.close(id)?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match (name, self.channels.remove(&id)) {
+            ("sftp", Some(channel)) => {
+                self.sftp.insert(id);
+                session.channel_success(id)?;
+                let sftp = Sftp {
+                    state: Arc::clone(&self.state),
+                    open: HashMap::new(),
+                    next: 0,
+                };
+                tokio::spawn(async move {
+                    russh_sftp::server::run(channel.into_stream(), sftp).await;
+                });
+                Ok(())
+            }
+            _ => self.refuse(id, session),
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse(id, session)
+    }
+
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse(id, session)
+    }
+
+    async fn env_request(
+        &mut self,
+        id: ChannelId,
+        _name: &str,
+        _value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse(id, session)
+    }
+
+    /// Bytes sent to a command's stdin: nothing Paperline runs reads stdin. On an SFTP channel
+    /// the bytes are SFTP requests, which `Sftp` checks one by one (anything but a read is
+    /// counted there).
+    async fn data(
+        &mut self,
+        id: ChannelId,
+        _data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.sftp.contains(&id) {
+            self.state.writes.fetch_add(1, SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Extended data (stderr direction) from a client: never sent by Paperline.
+    async fn extended_data(
+        &mut self,
+        _id: ChannelId,
+        _code: u32,
+        _data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// A TCP connection from the tablet onwards: refused (dropping `_reply` rejects the channel)
+    /// and counted.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// A connection to a Unix socket on the tablet (for example a service manager's): refused
+    /// and counted.
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        _reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        _address: &str,
+        _port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(false)
+    }
+
+    async fn streamlocal_forward(
+        &mut self,
+        _socket_path: &str,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(false)
+    }
+
+    async fn x11_request(
+        &mut self,
+        id: ChannelId,
+        _single_connection: bool,
+        _x11_auth_protocol: &str,
+        _x11_auth_cookie: &str,
+        _x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse(id, session)
+    }
+
+    async fn agent_request(
+        &mut self,
+        _id: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(false)
+    }
+
+    async fn signal(
+        &mut self,
+        _id: ChannelId,
+        _signal: russh::Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.writes.fetch_add(1, SeqCst);
+        Ok(())
+    }
+}
+
+/// Answers one command from the tree. Unknown commands count as write attempts and exit 127.
+fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
+    state.execs.lock().unwrap().push(command.to_owned());
+    if let Some(path) = command.strip_prefix("cat ")
+        && let Some(local) = map_path(&state.root, path)
+    {
+        return match std::fs::read(local) {
+            Ok(bytes) => (bytes, 0),
+            Err(_) => (Vec::new(), 1),
+        };
+    }
+    if let Some(roots) = shaped(command, MANIFEST_TAIL) {
+        let mut out = Vec::new();
+        for root in &roots {
+            for (rel, kind) in walk(&state.root, root) {
+                if kind == Kind::File {
+                    let bytes = std::fs::read(state.root.join(&rel)).unwrap_or_default();
+                    out.extend_from_slice(hex(&Sha256::digest(&bytes)).as_bytes());
+                    out.extend_from_slice(b"  ");
+                    out.extend_from_slice(rel.as_bytes());
+                    out.push(b'\n');
+                }
+            }
+        }
+        return (out, 0);
+    }
+    if let Some(roots) = shaped(command, LINKS_TAIL) {
+        let mut out = Vec::new();
+        for root in &roots {
+            for (rel, kind) in walk(&state.root, root) {
+                if kind == Kind::Link {
+                    out.extend_from_slice(rel.as_bytes());
+                    out.push(b'\n');
+                }
+            }
+        }
+        return (out, 0);
+    }
+    if let Some(roots) = shaped(command, SIZE_TAIL) {
+        let mut out = String::new();
+        for root in &roots {
+            if !state.root.join(root).exists() {
+                continue;
+            }
+            let bytes: u64 = walk(&state.root, root)
+                .into_iter()
+                .filter(|(_, kind)| *kind == Kind::File)
+                .map(|(rel, _)| {
+                    std::fs::metadata(state.root.join(rel))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                })
+                .sum();
+            out.push_str(&format!("{}\t{root}\n", bytes.div_ceil(1024)));
+        }
+        return (out.into_bytes(), 0);
+    }
+    state.writes.fetch_add(1, SeqCst);
+    (Vec::new(), 127)
+}
+
+/// The roots of a backup-shaped command, or `None` when `command` is not exactly that shape.
+fn shaped(command: &str, tail: &str) -> Option<Vec<String>> {
+    let roots = command.strip_prefix(LOOP_HEAD)?.strip_suffix(tail)?;
+    let roots: Vec<String> = roots.split(' ').map(str::to_owned).collect();
+    roots
+        .iter()
+        .all(|root| safe(root) && !root.starts_with('/'))
+        .then_some(roots)
+}
+
+fn safe(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|part| part != "..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// An absolute tablet path mapped into the tree, or `None` when it is not a plain safe path.
+fn map_path(root: &Path, path: &str) -> Option<PathBuf> {
+    let rel = path.strip_prefix('/')?;
+    safe(rel).then(|| root.join(rel))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Link,
+}
+
+/// Regular files and symlinks under `rel` (relative to `root`), sorted, not following links.
+fn walk(root: &Path, rel: &str) -> Vec<(String, Kind)> {
+    let mut out = Vec::new();
+    let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) else {
+        return out;
+    };
+    if meta.file_type().is_symlink() {
+        out.push((rel.to_owned(), Kind::Link));
+    } else if meta.is_file() {
+        out.push((rel.to_owned(), Kind::File));
+    } else if meta.is_dir() {
+        let mut names: Vec<String> = std::fs::read_dir(root.join(rel))
+            .map(|dir| {
+                dir.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        for name in names {
+            out.extend(walk(root, &format!("{rel}/{name}")));
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct Sftp {
+    state: Arc<State>,
+    /// Open files, keyed by the handle's bytes.
+    open: HashMap<Vec<u8>, std::fs::File>,
+    next: u32,
+}
+
+fn ok(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".to_owned(),
+        language_tag: "en-US".to_owned(),
+    }
+}
+
+impl russh_sftp::server::Handler for Sftp {
+    type Error = StatusCode;
+
+    /// Every request this handler does not implement (write, remove, rename, mkdir, rmdir,
+    /// setstat, symlink, and also directory listing) lands here and is counted.
+    fn unimplemented(&self) -> Self::Error {
+        self.state.writes.fetch_add(1, SeqCst);
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        if pflags.bits() != OpenFlags::READ.bits() {
+            self.state.writes.fetch_add(1, SeqCst);
+            return Err(StatusCode::PermissionDenied);
+        }
+        let local = map_path(&self.state.root, &filename).ok_or(StatusCode::NoSuchFile)?;
+        let file = std::fs::File::open(local).map_err(|_| StatusCode::NoSuchFile)?;
+        self.next += 1;
+        let handle = format!("h{}", self.next);
+        self.open.insert(handle.clone().into_bytes(), file);
+        Ok(Handle {
+            id,
+            handle: SftpHandle::from(handle),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.open.remove(handle.as_bytes());
+        Ok(ok(id))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let file = self
+            .open
+            .get(handle.as_bytes())
+            .ok_or(StatusCode::Failure)?;
+        let mut data = vec![0u8; (len as usize).min(256 * 1024)];
+        let read = file
+            .read_at(&mut data, offset)
+            .map_err(|_| StatusCode::Failure)?;
+        if read == 0 {
+            return Err(StatusCode::Eof);
+        }
+        data.truncate(read);
+        Ok(Data { id, data })
+    }
+
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let meta = std::fs::symlink_metadata(local).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: FileAttributes::from(&meta),
+        })
+    }
+
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let target = std::fs::read_link(local).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(target.to_string_lossy().into_owned())],
+        })
+    }
+}
+
+/// Deterministic bytes for fixture files.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn put(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, bytes)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+}
+
+/// Builds a synthetic tablet file tree under `root` (which mirrors the tablet's `/`):
+/// the device files, the proxy file set, the app configuration and `docs` synthetic documents
+/// (three files each; the first document's page file is 300 KiB so a copy takes several chunks).
+/// Inside the bundled backup roots (`home/root`, `etc`, `usr/local`: the runbook superset,
+/// open decision #6) there are `9 + 3 × docs` regular files and one symlink.
+/// `sys/devices/soc0/machine` and `opt/outside.txt` are outside every backup root.
+/// The version strings are synthetic; a real tablet's are never copied here.
+pub fn tablet_tree(root: &Path, docs: u32, seed: u64) -> std::io::Result<()> {
+    put(root, "sys/devices/soc0/machine", b"reMarkable 2.0\n")?;
+    put(root, "etc/version", b"20261101120000\n")?;
+    put(
+        root,
+        "etc/os-release",
+        b"ID=codex\nIMG_VERSION=\"3.29.1.0\"\n",
+    )?;
+    put(
+        root,
+        "etc/hosts",
+        b"127.0.0.1 localhost\n# rmfake_start\n127.0.0.1 synthetic.invalid\n# rmfake_end\n",
+    )?;
+    put(
+        root,
+        "etc/systemd/system/rmfakecloud-proxy.service",
+        b"[Unit]\nDescription=synthetic\n",
+    )?;
+    std::fs::create_dir_all(root.join("etc/systemd/system/multi-user.target.wants"))?;
+    std::os::unix::fs::symlink(
+        "../rmfakecloud-proxy.service",
+        root.join("etc/systemd/system/multi-user.target.wants/rmfakecloud-proxy.service"),
+    )?;
+    put(
+        root,
+        "etc/ssl/certs/ca-certificates.crt",
+        &noise(seed ^ 1, 2048),
+    )?;
+    put(
+        root,
+        "usr/local/share/ca-certificates/ca.crt",
+        &noise(seed ^ 2, 1024),
+    )?;
+    put(
+        root,
+        "home/root/rmfakecloud/rmfakecloud-proxy",
+        &noise(seed ^ 3, 4096),
+    )?;
+    put(root, "home/root/rmfakecloud/ca.crt", &noise(seed ^ 2, 1024))?;
+    put(
+        root,
+        "home/root/.config/remarkable/xochitl.conf",
+        b"[General]\nSynthetic=true\n",
+    )?;
+    put(root, "opt/outside.txt", b"not part of any backup root\n")?;
+    let store = "home/root/.local/share/remarkable/xochitl";
+    for n in 0..docs {
+        let id = format!("{:08x}-0000-4000-8000-{:012x}", seed as u32, n);
+        put(
+            root,
+            &format!("{store}/{id}.metadata"),
+            b"{\"visibleName\":\"Synthetic\"}\n",
+        )?;
+        put(root, &format!("{store}/{id}.content"), b"{}\n")?;
+        let size = if n == 0 { 300 * 1024 } else { 8 * 1024 };
+        put(
+            root,
+            &format!("{store}/{id}/{id}.rm"),
+            &noise(seed.wrapping_add(u64::from(n)), size),
+        )?;
+    }
+    Ok(())
+}
+
+/// A fixture plus the runtime it lives on, for benchmarks (`setup:` builds one per iteration).
+pub struct BenchRig {
+    runtime: tokio::runtime::Runtime,
+    fixture: SshFixture,
+    _tree: tempfile::TempDir,
+    dest: tempfile::TempDir,
+}
+
+impl BenchRig {
+    /// Password of the fixture's `root` user.
+    pub const PASSWORD: &'static str = "fixture-password";
+
+    /// A current-thread runtime, a small tablet tree (2 documents) and a fixture serving it.
+    pub fn start() -> BenchRig {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        tablet_tree(tree.path(), 2, 7).unwrap();
+        let fixture = runtime.block_on(SshFixture::start(tree.path(), BenchRig::PASSWORD));
+        BenchRig {
+            runtime,
+            fixture,
+            _tree: tree,
+            dest: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// Runs a client future on the same runtime as the server (a different runtime would never
+    /// poll the server, and the client would hang).
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// `"127.0.0.1"`.
+    pub fn host(&self) -> String {
+        self.fixture.addr().ip().to_string()
+    }
+
+    /// The fixture's port.
+    pub fn port(&self) -> u16 {
+        self.fixture.addr().port()
+    }
+
+    /// The fixture's host-key fingerprint.
+    pub fn fingerprint(&self) -> String {
+        self.fixture.fingerprint()
+    }
+
+    /// An empty directory for backups.
+    pub fn dest(&self) -> &Path {
+        self.dest.path()
+    }
+
+    /// The fixture's write-attempt count.
+    pub fn write_attempts(&self) -> u32 {
+        self.fixture.write_attempts()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_outside_the_known_shapes_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State {
+            root: dir.path().to_path_buf(),
+            password: String::new(),
+            writes: AtomicU32::new(0),
+            auths: AtomicU32::new(0),
+            execs: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            run_command(&state, "cat /sys/devices/soc0/machine"),
+            (b"reMarkable 2.0\n".to_vec(), 0)
+        );
+        assert_eq!(run_command(&state, "cat /etc/none").1, 1);
+        assert_eq!(state.writes.load(SeqCst), 0);
+        for bad in [
+            "rm -rf /home/root",
+            "cat /etc/hosts > /etc/hosts2",
+            "cat /etc/../etc/hosts",
+            "cd / && for r in etc/hosts; do rm \"$r\"; done",
+            "systemctl restart xochitl",
+        ] {
+            assert_eq!(run_command(&state, bad).1, 127, "{bad}");
+        }
+        assert_eq!(state.writes.load(SeqCst), 5);
+    }
+
+    #[test]
+    fn the_manifest_shape_hashes_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State {
+            root: dir.path().to_path_buf(),
+            password: String::new(),
+            writes: AtomicU32::new(0),
+            auths: AtomicU32::new(0),
+            execs: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
+        };
+        let command =
+            format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");
+        let (out, code) = run_command(&state, &command);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            text.lines().count(),
+            2,
+            "the unit file and etc/hosts; the symlink is not hashed"
+        );
+        assert!(
+            text.lines()
+                .all(|l| l.len() > 66 && l.as_bytes()[64] == b' ' && l.as_bytes()[65] == b' ')
+        );
+        let (links, _) = run_command(
+            &state,
+            &format!("{LOOP_HEAD}etc/systemd/system{LINKS_TAIL}"),
+        );
+        assert_eq!(
+            links,
+            b"etc/systemd/system/multi-user.target.wants/rmfakecloud-proxy.service\n".to_vec()
+        );
+    }
+
+    /// A client that accepts any host key, to send the requests a read-only client never sends.
+    struct AnyKey;
+
+    impl russh::client::Handler for AnyKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_x11_agent_and_signal_requests_are_counted_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let fixture = SshFixture::start(dir.path(), "pw").await;
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect(config, fixture.addr(), AnyKey)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .authenticate_password("root", "pw")
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            handle
+                .channel_open_direct_tcpip("127.0.0.1", 22, "127.0.0.1", 40_000)
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .channel_open_direct_streamlocal("/run/synthetic.sock")
+                .await
+                .is_err()
+        );
+        assert!(handle.tcpip_forward("127.0.0.1", 0).await.is_err());
+        assert!(
+            handle
+                .streamlocal_forward("/run/synthetic-forward.sock")
+                .await
+                .is_err()
+        );
+        let channel = handle.channel_open_session().await.unwrap();
+        channel
+            .request_x11(true, false, "MIT-MAGIC-COOKIE-1", "00", 0)
+            .await
+            .unwrap();
+        channel.agent_forward(true).await.unwrap();
+        channel.signal(russh::Sig::TERM).await.unwrap();
+        // The server handles one connection's messages in order: once this read has finished,
+        // the three channel requests before it have been handled.
+        let mut probe = handle.channel_open_session().await.unwrap();
+        probe.exec(true, "cat /etc/hosts").await.unwrap();
+        while probe.wait().await.is_some() {}
+        assert_eq!(
+            fixture.write_attempts(),
+            7,
+            "4 forwarding kinds, X11, agent, signal"
+        );
+    }
+
+    /// SFTP requests travel as channel data, so the SSH-level `data` counter skips SFTP channels
+    /// and the SFTP handler checks each request instead: reads count nothing, every other request
+    /// counts once. Stdin bytes on any other channel still count.
+    #[tokio::test]
+    async fn sftp_writes_and_stdin_bytes_are_counted_and_sftp_reads_are_not() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let fixture = SshFixture::start(dir.path(), "pw").await;
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect(config, fixture.addr(), AnyKey)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .authenticate_password("root", "pw")
+                .await
+                .unwrap()
+                .success()
+        );
+
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .unwrap();
+        let mut file = sftp.open("/etc/hosts").await.unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, std::fs::read(dir.path().join("etc/hosts")).unwrap());
+        assert!(sftp.symlink_metadata("/etc/hosts").await.is_ok());
+        drop(file);
+        assert_eq!(fixture.write_attempts(), 0, "SFTP reads are not writes");
+
+        assert!(sftp.create("/etc/synthetic-new").await.is_err());
+        assert!(sftp.remove_file("/etc/hosts").await.is_err());
+        assert!(sftp.read_dir("/etc").await.is_err());
+        assert_eq!(
+            fixture.write_attempts(),
+            3,
+            "open for writing, remove, directory listing"
+        );
+        assert!(dir.path().join("etc/hosts").exists());
+        assert!(!dir.path().join("etc/synthetic-new").exists());
+
+        let stdin = handle.channel_open_session().await.unwrap();
+        stdin.data(&b"synthetic"[..]).await.unwrap();
+        // Messages on one connection are handled in order (see the test above).
+        let mut probe = handle.channel_open_session().await.unwrap();
+        probe.exec(true, "cat /etc/hosts").await.unwrap();
+        while probe.wait().await.is_some() {}
+        assert_eq!(
+            fixture.write_attempts(),
+            4,
+            "stdin bytes on a non-SFTP channel"
+        );
+    }
+}
