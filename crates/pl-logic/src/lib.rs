@@ -34,8 +34,14 @@ mod tests {
         assert!(qt.is_empty(), "pl-logic must not link Qt; mapped: {qt:?}");
     }
 
-    /// The same property by structure, whatever the linker keeps: no crate in pl-logic's normal or
-    /// build dependency tree is a cxx or Qt crate, or pl_bridge.
+    /// The same property by structure, whatever the linker keeps: no crate in pl-logic's normal,
+    /// build or dev dependency tree is a cxx or Qt crate, or pl_bridge. Dev-dependencies count
+    /// because the bench binaries (divan, gungraun) and the integration tests link them.
+    ///
+    /// The nested `cargo tree` runs offline and reads only sources that a build of pl-logic has
+    /// already fetched, but it takes cargo's package-cache lock: while another cargo holds that lock
+    /// (say, a concurrent download into the shared `~/.cargo`) it waits rather than fails. With
+    /// `CARGO` unset (the test binary run outside cargo) it needs `cargo` on PATH.
     #[test]
     fn the_dependency_tree_names_no_qt_crate() {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -47,7 +53,7 @@ mod tests {
                 "-p",
                 "pl-logic",
                 "-e",
-                "normal,build",
+                "normal,build,dev",
                 "--prefix",
                 "none",
                 "--format",
