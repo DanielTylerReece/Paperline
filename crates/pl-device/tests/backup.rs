@@ -1020,3 +1020,23 @@ async fn progress_moves_while_the_file_sizes_are_read() {
     );
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
+
+/// A file far larger than one SSH data message (32 KiB) and than the copy buffer (256 KiB): its
+/// SFTP read replies are reassembled from many messages, and the copy takes many buffers. It is
+/// copied byte for byte and verified.
+#[tokio::test]
+async fn a_file_of_many_ssh_messages_is_copied_and_verified() {
+    const BIG: &str = "home/root/.local/share/remarkable/xochitl/big.pdf";
+    const SIZE: usize = 3 << 20;
+    let rig = rig().await;
+    let bytes: Vec<u8> = (0..SIZE).map(|i| (i * 31 % 251) as u8).collect();
+    std::fs::write(rig.tree.path().join(BIG), &bytes).unwrap();
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert_eq!(receipt.files, FILES as u64 + 1);
+    let copy = only_backup(rig.dest.path()).join("files").join(BIG);
+    assert_eq!(std::fs::read(copy).unwrap(), bytes);
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
