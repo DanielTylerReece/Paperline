@@ -134,7 +134,9 @@ impl SshSession {
 fn finish(template: Template, exec: &wire::Exec) -> Result<(), DeviceError> {
     if exec.refused() {
         tracing::warn!(template = template.name(), "ssh step refused");
-        return Err(DeviceError::invalid("the tablet refused the command"));
+        return Err(DeviceError::Refused {
+            template: template.name(),
+        });
     }
     match exec.exit() {
         Some(0) => {
@@ -324,7 +326,8 @@ mod tests {
     }
 
     /// A tablet that answers the exec request with a failure leaves the channel open and sends
-    /// nothing else; `run` must report that at once instead of waiting for output.
+    /// nothing else; `run` must report that at once, as a refusal naming the template, instead
+    /// of waiting for output. `run_to_file` reports it the same way.
     #[tokio::test]
     async fn a_refused_command_fails_at_once() {
         let (_tree, fixture, session) = connected().await;
@@ -336,12 +339,39 @@ mod tests {
         .await
         .expect("a refused command must not wait for output");
         match result {
-            Err(DeviceError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
-            Err(other) => panic!("expected InvalidData, got {other}"),
+            Err(DeviceError::Refused { template }) => assert_eq!(template, "model"),
+            Err(other) => panic!("expected Refused, got {other}"),
             Ok(_) => panic!("a refused command produced output"),
         }
-        assert_eq!(fixture.exec_log(), ["cat /sys/devices/soc0/machine"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = tokio::fs::File::create(dir.path().join("out"))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.run_to_file(Template::ReadVersion, &mut file, 1024),
+        )
+        .await
+        .expect("a refused command must not wait for output");
+        match result {
+            Err(DeviceError::Refused { template }) => assert_eq!(template, "version"),
+            Err(other) => panic!("expected Refused, got {other}"),
+            Ok(written) => panic!("a refused command wrote {written} bytes"),
+        }
+        assert_eq!(
+            fixture.exec_log(),
+            ["cat /sys/devices/soc0/machine", "cat /etc/version"]
+        );
         assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// A refusal's text names the template and nothing else (spec §13.3).
+    #[test]
+    fn a_refusal_names_only_the_template() {
+        let err = DeviceError::Refused {
+            template: Template::ReadOsRelease.name(),
+        };
+        assert_eq!(err.to_string(), "the tablet refused the command os-release");
     }
 
     /// A host that takes the password and never answers must not hang the sign-in: the TCP

@@ -116,7 +116,13 @@ async fn hostile_device_files_are_cleaned_and_capped() {
     std::fs::write(&machine, b"reMarkable \x1b[2J\x07 2.0\0\n").unwrap();
     assert_eq!(
         read_info(&fixture).await.model,
-        TabletModel::Unknown("reMarkable [2J 2.0".to_owned())
+        TabletModel::Unknown("reMarkable 2J 2.0".to_owned())
+    );
+    // Markup and quotes never survive: only letters, digits, space and `._()+-` are kept.
+    std::fs::write(&machine, "<b>reMarkable</b> & \"9\" 'x' `y`\n").unwrap();
+    assert_eq!(
+        read_info(&fixture).await.model,
+        TabletModel::Unknown("breMarkableb  9 x y".to_owned())
     );
     std::fs::write(&machine, vec![b'A'; 300]).unwrap();
     assert_eq!(
@@ -149,7 +155,12 @@ async fn hostile_device_files_are_cleaned_and_capped() {
         "build stamp over the 256-byte cap"
     );
     std::fs::write(tree.path().join("etc/version"), "\x1b[31m2026\x07 11\r\n").unwrap();
-    assert_eq!(read_info(&fixture).await.software, "[31m2026 11");
+    assert_eq!(read_info(&fixture).await.software, "31m2026 11");
+    std::fs::write(&release, "IMG_VERSION=\"<img src=x onerror=y>3.29&amp;\"\n").unwrap();
+    assert_eq!(
+        read_info(&fixture).await.software,
+        "img srcx onerrory3.29amp"
+    );
     assert_eq!(fixture.write_attempts(), 0);
 }
 
@@ -165,20 +176,21 @@ async fn a_lost_connection_is_interrupted_not_unknown() {
     assert_eq!(fixture.write_attempts(), 0);
 }
 
-/// A tablet that refuses to run a command gives "not known" values (D2 reports a refusal as
-/// invalid tablet output), and each file is still asked for once only.
+/// A tablet that refuses to run a command is an error naming the template, not an unknown
+/// value: no later command would run either. Nothing more is asked once one is refused, and the
+/// error text carries nothing from the tablet.
 #[tokio::test]
-async fn refused_commands_are_unknown_values() {
+async fn a_refused_command_is_an_error_not_unknown() {
     let (_tree, fixture) = rig().await;
     let session = connect(&fixture).await;
     fixture.refuse_commands();
-    let info = session.info().await.unwrap();
-    assert_eq!(info.model, TabletModel::Unknown(String::new()));
-    assert_eq!(info.software, "");
-    assert_eq!(
-        fixture.exec_log(),
-        [READ_MODEL, READ_OS_RELEASE, READ_VERSION]
+    let err = session.info().await.err().unwrap();
+    assert!(
+        matches!(err, DeviceError::Refused { template: "model" }),
+        "got {err}"
     );
+    assert_eq!(err.to_string(), "the tablet refused the command model");
+    assert_eq!(fixture.exec_log(), [READ_MODEL]);
     session.close().await;
     assert_eq!(fixture.write_attempts(), 0);
 }

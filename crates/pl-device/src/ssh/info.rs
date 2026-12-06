@@ -44,7 +44,8 @@ pub enum TabletModel {
     PaperPro,
     /// reMarkable Paper Pro Move.
     PaperProMove,
-    /// A model string Paperline does not know (printable ASCII, at most 64 bytes).
+    /// A model string Paperline does not know (ASCII letters, digits, space and `._()+-` only, at
+    /// most 64 bytes).
     Unknown(String),
 }
 
@@ -87,8 +88,7 @@ pub fn default_page_size(model: &TabletModel) -> &'static str {
 }
 
 /// Stores `info` as the cached tablet information; the caller saves the file (spec §11.6). The
-/// strings are cleaned again on the way in, so the file never receives anything but printable
-/// ASCII, whoever built `info`.
+/// strings are cleaned again on the way in (`clean`'s character set), whoever built `info`.
 pub fn save_cached(settings: &mut Settings, info: &TabletInfo) {
     settings.set_str(KEY_MODEL, &model_token(&info.model));
     settings.set_str(KEY_SOFTWARE, &clean(info.software.as_bytes(), FIELD_MAX));
@@ -108,12 +108,17 @@ pub fn load_cached(settings: &Settings) -> Option<TabletInfo> {
     })
 }
 
-/// Printable ASCII of `raw`, trimmed, at most `max` bytes. A value cut at `max` is trimmed again,
-/// so it never ends in a space; only the kept bytes are collected.
+/// The bytes of `raw` that are ASCII letters, digits, space or one of `._()+-`, trimmed, at most
+/// `max` bytes; every other byte is dropped. No real model or version needs more, and so a string
+/// from the tablet (or a hand-edited settings file) can never carry markup, quotes or a control
+/// sequence. A value cut at `max` is trimmed again, so it never ends in a space; only the kept
+/// bytes are collected.
 pub(crate) fn clean(raw: &[u8], max: usize) -> String {
     let mut text: String = raw
         .iter()
-        .filter(|b| b.is_ascii_graphic() || **b == b' ')
+        .filter(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'(' | b')' | b'+' | b'-')
+        })
         .skip_while(|b| **b == b' ')
         .take(max)
         .map(|b| char::from(*b))
@@ -181,9 +186,9 @@ pub(crate) async fn read(session: &SshSession) -> Result<TabletInfo, DeviceError
     })
 }
 
-/// A missing or oversized device file, or a command the tablet refused (reported as invalid
-/// output), is "not known" (spec §7.3: an unknown version does not block); a lost connection is
-/// still an error. Nothing is retried.
+/// A missing or oversized device file is "not known" (spec §7.3: an unknown version does not
+/// block). A refused command (`DeviceError::Refused`: no later command would run either) and a
+/// lost connection stay errors. Nothing is retried.
 fn optional(result: Result<Vec<u8>, DeviceError>) -> Result<Option<Vec<u8>>, DeviceError> {
     match result {
         Ok(raw) => Ok(Some(raw)),
@@ -237,7 +242,11 @@ mod tests {
             ),
             (
                 "reMarkable\u{1b}[2J 2.0\u{7}",
-                TabletModel::Unknown("reMarkable[2J 2.0".to_owned()),
+                TabletModel::Unknown("reMarkable2J 2.0".to_owned()),
+            ),
+            (
+                "<img src=x onerror=y>",
+                TabletModel::Unknown("img srcx onerrory".to_owned()),
             ),
             ("", TabletModel::Unknown(String::new())),
         ] {
@@ -260,16 +269,44 @@ mod tests {
         assert_eq!(clean(b"abc", 0), "");
     }
 
+    /// Only ASCII letters, digits, space and `._()+-` are kept, so a tablet-reported (or
+    /// hand-edited) model or version can never carry markup, quotes or a control sequence.
+    #[test]
+    fn markup_and_quotes_never_survive_cleaning() {
+        for raw in [
+            "<", ">", "&", "\"", "'", "`", "\\", "/", ";", ":", "=", "#", "%", "[", "]", "{", "}",
+            "!", "?", "*", "$", "@", "^", "|", "~", ",", "\u{7f}", "\u{1b}", "\t", "\u{e9}",
+        ] {
+            assert_eq!(clean(raw.as_bytes(), 64), "", "{raw:?}");
+        }
+        assert_eq!(
+            clean(b"<b>reMarkable</b> &amp; \"2.0\" 'x'", 64),
+            "breMarkableb amp 2.0 x"
+        );
+        assert_eq!(
+            clean(b"AZaz09 ._()+-", 64),
+            "AZaz09 ._()+-",
+            "the whole kept set"
+        );
+        for byte in 0..=u8::MAX {
+            let kept = clean(&[b'a', byte, b'a'], 64);
+            let allowed = byte.is_ascii_alphanumeric() || b" ._()+-".contains(&byte);
+            assert_eq!(kept.len(), if allowed { 3 } else { 2 }, "byte {byte:#04x}");
+        }
+    }
+
     #[test]
     fn the_software_version_is_img_version() {
         for (raw, want) in [
             ("ID=codex\nIMG_VERSION=\"3.29.1.0\"\n", Some("3.29.1.0")),
             ("IMG_VERSION=3.29.1.0", Some("3.29.1.0")),
             ("IMG_VERSION='3.5.2.1807'\r\n", Some("3.5.2.1807")),
-            ("IMG_VERSION=\"3.\u{1b}[1m29\"\n", Some("3.[1m29")),
+            ("IMG_VERSION=\"3.\u{1b}[1m29\"\n", Some("3.1m29")),
+            ("IMG_VERSION=\"<i>3.29</i>&lt;\"\n", Some("i3.29ilt")),
             ("IMG_VERSION=\"1\"\nIMG_VERSION=\"2\"\n", Some("1")),
             ("IMG_VERSION=\"3.29.1.0\" \t\r\n", Some("3.29.1.0")),
-            ("IMG_VERSION=\"3.29.1.0'\n", Some("\"3.29.1.0'")),
+            // A mismatched pair is not unquoted; cleaning then drops both quote characters.
+            ("IMG_VERSION=\"3.29.1.0'\n", Some("3.29.1.0")),
             ("NAME=x\nVERSION_ID=3.29\n", None),
             ("IMG_VERSION=\"\"\n", None),
             ("IMG_VERSION=\" \u{7}\"\n", None),
@@ -371,12 +408,13 @@ mod tests {
         }
     }
 
-    /// The cache survives the settings file being saved and loaded again.
+    /// The cache survives the settings file being saved and loaded again (every kept character
+    /// in the model string).
     #[test]
     fn the_cache_survives_a_save_and_load_of_the_file() {
         let (dir, mut settings) = settings();
         let info = TabletInfo {
-            model: TabletModel::Unknown("reMarkable \"9\" \\ 0".to_owned()),
+            model: TabletModel::Unknown("reMarkable (9) 0+x_y-z.1".to_owned()),
             software: "3.29.1.0".to_owned(),
             read_ms: 1_700_000_000_000,
         };
@@ -384,6 +422,24 @@ mod tests {
         let path = dir.path().join("settings.toml");
         settings.save(&path).unwrap();
         assert_eq!(load_cached(&Settings::load(&path).unwrap()), Some(info));
+    }
+
+    /// A hand-edited settings file with markup, quotes and escapes in both strings loads with
+    /// them dropped.
+    #[test]
+    fn a_hand_edited_cache_with_markup_loads_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "[tablet]\nmodel = \"unknown:<b>x</b> \\\"q\\\" &amp; \\\\ \\u001b[1m\"\n\
+             software = '<img src=x>3.29'\ninfo_read_ms = 1700000000000\n",
+        )
+        .unwrap();
+        let info = load_cached(&Settings::load(&path).unwrap()).unwrap();
+        assert_eq!(info.model, TabletModel::Unknown("bxb q amp  1m".to_owned()));
+        assert_eq!(info.software, "img srcx3.29");
+        assert_eq!(info.read_ms, 1_700_000_000_000);
     }
 
     #[test]
@@ -420,7 +476,7 @@ mod tests {
         settings.set_str(KEY_SOFTWARE, "3.29\u{1b}[1m");
         assert_eq!(
             load_cached(&settings).map(|i| i.software),
-            Some("3.29[1m".to_owned())
+            Some("3.291m".to_owned())
         );
         settings.set_str(KEY_SOFTWARE, &"7".repeat(500));
         assert_eq!(
@@ -461,15 +517,15 @@ mod tests {
         save_cached(
             &mut settings,
             &TabletInfo {
-                model: TabletModel::Unknown("x\u{7}y\n".to_owned()),
+                model: TabletModel::Unknown("<b>x\u{7}y</b>\n".to_owned()),
                 software: format!("3.29\u{1b}[1m{}", "9".repeat(100)),
                 read_ms: 1_700_000_000_000,
             },
         );
-        assert_eq!(settings.get_str(KEY_MODEL).as_deref(), Some("unknown:xy"));
+        assert_eq!(settings.get_str(KEY_MODEL).as_deref(), Some("unknown:bxyb"));
         let software = settings.get_str(KEY_SOFTWARE).unwrap();
         assert_eq!(software.len(), 64);
-        assert!(software.starts_with("3.29[1m999"), "{software:?}");
+        assert!(software.starts_with("3.291m999"), "{software:?}");
         assert_eq!(settings.get_i64(KEY_READ_MS), Some(1_700_000_000_000));
     }
 }
