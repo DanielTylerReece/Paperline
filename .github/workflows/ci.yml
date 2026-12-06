@@ -37,7 +37,8 @@ jobs:
   # sanitizers 3m49s, bench-gate 2m13s, fmt 1m07s, the rest under a minute), so a hung step fails instead of
   # holding a runner for GitHub's six-hour default. M1 raised test to 45 minutes (MuPDF, dbus, the pixel tests) and
   # bench-gate and guardrails to 90 (MuPDF and Qt in every gungraun package, and the base revision's dependencies
-  # compiled cold on every run); protocol starts at 45.
+  # compiled cold on every run); protocol and coverage start at 45. scripts/ci-policy.sh (run by fmt) checks every
+  # workflow file against these conventions.
   fmt:
     timeout-minutes: 15
     if: github.event_name != 'schedule'
@@ -64,6 +65,8 @@ jobs:
       - run: scripts/check-qmlformat.sh
       - run: scripts/check-spdx.sh
       - run: scripts/tests/privacy-scan.test.sh
+      - run: scripts/tests/ci-policy.test.sh
+      - run: scripts/ci-policy.sh .github/workflows
       - name: pre-commit hook tests
         env:
           RUSTUP_TOOLCHAIN: "1.100.1" # its throwaway repositories lie outside the checkout and its rust-toolchain.toml
@@ -116,7 +119,11 @@ jobs:
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed or cut-short run still leaves its dependency builds for the next one
       - run: cargo nextest run --workspace --locked
+      - name: Failpoint tests (compiled out of the default run, CA18)
+        run: cargo nextest run --locked -p pl-store -p pl-sync --features pl-store/failpoints,pl-sync/failpoints
       - name: No workspace crate turns Tracy on in a default build (C13a)
         # The proof test branches on cfg!(feature), so it cannot see a crate that enables `profiling` by default or
         # through feature unification (pl_bridge, E1). The resolved workspace tree must not name Tracy at all.
@@ -129,14 +136,85 @@ jobs:
         # profiling-vm: GitHub runners may hide invariant TSC, which aborts the plain `profiling` client (spike #4).
         # The filterset keeps every no_tracy_client test and, from the lib, only the profiling:: unit tests.
         run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client --lib -E 'kind(test) | test(/^profiling::/)'
-      - run: cargo bench --locked -p pl-render --bench divan -- --test
+      - name: Every crate's divan harness runs each case once
+        # One cargo call for every crate with benches/divan.rs (the package name read from its [package] table), so
+        # features are resolved and dependencies built once rather than once per crate.
+        run: |
+          pkgs=()
+          for harness in crates/*/benches/divan.rs; do
+            manifest=${harness%/benches/divan.rs}/Cargo.toml
+            pkg=$(awk -F'"' '/^\[/ { inpkg = ($0 ~ /^\[package\][[:space:]]*$/) } inpkg && /^name[[:space:]]*=/ { print $2; exit }' "$manifest")
+            test -n "$pkg"
+            pkgs+=(-p "$pkg")
+          done
+          echo "divan harnesses: ${pkgs[*]}"
+          cargo bench --locked "${pkgs[@]}" --bench divan -- --test
       - run: scripts/tests/check-identity.test.sh
       - run: scripts/tests/check-spdx.test.sh
       - run: scripts/tests/check-qmlformat.test.sh
+      - run: scripts/tests/protocol-tests.test.sh
       - run: scripts/tests/wt.test.sh
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
+
+  coverage:
+    # Spec §15.1: line coverage ≥ 90 % for pl-format, pl-sync and pl-store (pl-model arrives in M4). Pull requests
+    # only (spec §16.3). One leg per crate, fail-fast off, so a crate under 90 % never hides another's result. Each
+    # crate is measured with its own tests; every other workspace member is excluded from its report, so one crate's
+    # tests cannot count as coverage of another's lines (the list comes from cargo metadata each run and is keyed on
+    # package names, so neither a new dependency nor a renamed directory changes what a report holds). The report is
+    # llvm-cov's per-file table with a TOTAL row.
+    name: coverage (${{ matrix.crate }})
+    timeout-minutes: 45
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: pl-format
+            features: ""
+          - crate: pl-store
+            features: failpoints
+          - crate: pl-sync
+            features: fake,failpoints
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libclang (pl-sync's dev-dependency pl-testkit builds MuPDF, whose -sys crate runs bindgen)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - run: rustup toolchain install && rustup component add llvm-tools
+      - name: cargo-nextest 0.9.151 and cargo-llvm-cov 0.9.2 (checksum-verified release binaries)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz
+          echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check --strict -
+          curl -sSfL -o "$RUNNER_TEMP/llvm-cov.tar.gz" https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          echo "1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$RUNNER_TEMP/bin"
+          test -x "$RUNNER_TEMP/bin/cargo-nextest" && test -x "$RUNNER_TEMP/bin/cargo-llvm-cov"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.crate }} # one cache per leg: the legs build different crates and features
+          cache-on-failure: true # a leg under 90 % still keeps its instrumented dependency builds (MuPDF)
+      - name: ${{ matrix.crate }} ≥ 90 % lines
+        env:
+          CRATE: ${{ matrix.crate }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          jq -e --arg p "$CRATE" 'any(.packages[]; .name == $p)' <<<"$meta" >/dev/null || { echo "coverage: no workspace package $CRATE" >&2; exit 1; }
+          others=$(jq -r --arg p "$CRATE" '.workspace_root as $r | [.packages[] | select(.name != $p) | .manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($r + "/")] | join("|")' <<<"$meta")
+          IFS='|' read -ra dirs <<<"$others"
+          for d in "${dirs[@]}"; do
+            [[ "$d" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || { echo "coverage: unexpected member directory '$d'" >&2; exit 1; }
+          done
+          echo "excluded from the $CRATE report: $others"
+          cargo llvm-cov nextest --locked -p "$CRATE" ${FEATURES:+--features "$FEATURES"} --summary-only --ignore-filename-regex "/($others)/" --fail-under-lines 90
 
   protocol:
     # Spec §15.5: the container tests against the pinned rmfakecloud image, on the bare runner with docker (FakeCloud
