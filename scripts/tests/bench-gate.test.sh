@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Tests for the parts of scripts/bench-gate.sh that read files: bench-removed.toml and gungraun's output, and for the
 # package selection, including the BENCH_GATE_ONLY_PACKAGE switch (whole-gate runs with a stand-in cargo), and for
-# keep_cases, which scripts/guardrail-selftest.sh uses to leave only pl-render's M0 cases in its clone. The logs below
-# are synthetic, in the format of gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real
-# benchmarks are in scripts/guardrail-selftest.sh. Run: scripts/tests/bench-gate.test.sh
+# keep_cases and the probe_* functions of scripts/guardrail-selftest.sh, which leave only pl-render's cases level_scale
+# and level_for in its clone and make its bench-gate probes there. The logs below are synthetic, in the format of
+# gungraun-runner 0.20.1 (src/runner/format.rs). The end-to-end runs with real benchmarks are in
+# scripts/guardrail-selftest.sh. Run: scripts/tests/bench-gate.test.sh
 set -euo pipefail
 gate_script="$(cd "$(dirname "$0")/.." && pwd)/bench-gate.sh"
 # shellcheck source=/dev/null # the script is linted on its own
@@ -535,8 +536,9 @@ expect 0 "only that package is built" "" cmp calls.log only-a.calls
 git -C gaterepo checkout -q -- crates/pl-b/Cargo.toml
 
 # --- the self-test's bench: keep_cases (scripts/guardrail-selftest.sh) ----------------------------------------------
-# The self-test runs its bench-gate probes on pl-render with only the M0 cases left in cases.rs. keep_cases makes that
-# file: the listed cases kept verbatim, in file order, and every other line of the case list dropped.
+# The self-test runs its bench-gate probes on pl-render with only the cases level_scale and level_for left in cases.rs;
+# its probe_* functions (next section) then edit those two cases and pool.rs. keep_cases makes that file: the listed
+# cases kept verbatim, in file order, and every other line of the case list dropped.
 selftest_script="$(dirname "$gate_script")/guardrail-selftest.sh"
 # shellcheck source=/dev/null # the script is linted on its own
 source "$selftest_script"
@@ -644,21 +646,124 @@ sed '/^        }$/d' keep/cases.rs >keep/unclosed.rs
 expect 1 "a case list that never closes: refused" \
   'keep_cases: keep/unclosed.rs: the case list (line 5) is never closed by a } line indented 8 spaces' \
   keep_cases keep/unclosed.rs alpha
-# The real file the self-test reduces: what is left is exactly its two M0 cases, as the file writes them, inside the
-# file's own scaffolding (read here with sed, not with keep_cases's awk).
+# The real file the self-test reduces: what is left is exactly its two probe cases, level_scale and level_for, as the
+# file writes them, inside the file's own scaffolding (read here with sed, not with keep_cases's awk).
 pl_render_cases="$(dirname "$gate_script")/../crates/pl-render/benches/cases.rs"
 {
   sed -n '1,/pl_bench::benches! {/p' "$pl_render_cases"
-  sed -n '/^            stroke_polyline => /,/^            }$/p' "$pl_render_cases"
-  sed -n '/^            test_mesh => /,/^            }$/p' "$pl_render_cases"
+  sed -n '/^            level_scale => /,/^            }$/p' "$pl_render_cases"
+  sed -n '/^            level_for => /,/^            }$/p' "$pl_render_cases"
   sed -n '/^        }$/,$p' "$pl_render_cases"
-} >keep/m0.want
+} >keep/probe.want
 case_lines='^            [A-Za-z_][A-Za-z0-9_]* => '
-expect 0 "pl-render's cases.rs: keep_cases keeps stroke_polyline and test_mesh" "" \
-  kept "$pl_render_cases" stroke_polyline test_mesh
-expect 0 "and the result is the M0 pair inside the file's scaffolding" "" cmp keep/got keep/m0.want
+expect 0 "pl-render's cases.rs: keep_cases keeps level_scale and level_for" "" \
+  kept "$pl_render_cases" level_scale level_for
+expect 0 "and the result is the probe pair inside the file's scaffolding" "" cmp keep/got keep/probe.want
 expect 0 "two cases left" "" test "$(grep -cE "$case_lines" keep/got)" -eq 2
 expect 0 "of more than two" "" test "$(grep -cE "$case_lines" "$pl_render_cases")" -gt 2
+cp keep/got keep/probe-base.rs # the self-test's clone commits this file; the probes below start from it
+
+# --- the self-test's probes (scripts/guardrail-selftest.sh) ---------------------------------------------------------
+# Each probe edits a copy of the real crates/pl-render/src/pool.rs or of keep/probe-base.rs, as the self-test edits its
+# clone, so an edit to a line a probe is anchored on fails here, not 30 to 50 minutes into the self-test. Each result is
+# checked without the probe's own sed: line numbers from grep -n, the added lines deleted with awk and the rest compared
+# with the original.
+pl_render_pool="$(dirname "$gate_script")/../crates/pl-render/src/pool.rs"
+mkdir -p probe
+line_of() { # <file> <grep pattern>: the number of the one line matching the pattern; nothing if not exactly one
+  local n
+  n=$(grep -n -- "$2" "$1" | cut -d: -f1) || return 0
+  if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; fi
+}
+line_at() { # <file> <n>: line n of the file
+  awk -v n="$2" 'NR == n' "$1"
+}
+drop_lines() { # <file> <a> <b>: the file without lines a to b
+  awk -v a="$2" -v b="$3" 'NR < a || NR > b' "$1"
+}
+untouched() { # <probe> <file>...: runs the probe on the files; its exit status, or 9 when it changed any of them
+  local probe=$1 f code=0
+  shift
+  for f in "$@"; do cp -- "$f" "$f.before"; done
+  "$probe" "$@" || code=$?
+  for f in "$@"; do
+    if ! cmp -s -- "$f" "$f.before"; then
+      echo "untouched: $probe changed $f"
+      code=9
+    fi
+  done
+  return "$code"
+}
+cp keep/cases.rs probe/no-anchor.rs # no level_scale or level_for anywhere, no level_scale signature
+
+# probe_regression: eight black_box rounds as the first line of level_scale, anchored on its contract signature.
+level_scale_sig='^pub fn level_scale(level: i8) -> f32 {$'
+expect 0 "pl-render's pool.rs: level_scale's signature line is there exactly once" "" \
+  test "$(grep -c -- "$level_scale_sig" "$pl_render_pool")" -eq 1
+cp "$pl_render_pool" probe/pool.rs
+expect 0 "probe_regression on a copy of pool.rs" "" probe_regression probe/pool.rs
+n=$(line_of probe/pool.rs "$level_scale_sig")
+expect 0 "the line after level_scale's signature is the eight-round fold" "" \
+  test "$(line_at probe/pool.rs $((${n:-0} + 1)))" = '    let level = (0..8).fold(level, |acc, _| std::hint::black_box(acc));'
+expect 0 "and deleting that one line gives pool.rs back" "" \
+  cmp <(drop_lines probe/pool.rs $((${n:-0} + 1)) $((${n:-0} + 1))) "$pl_render_pool"
+expect 1 "probe_regression on a file without the signature: refused, the file unchanged" "" \
+  untouched probe_regression probe/no-anchor.rs
+
+# probe_rename: the level_scale case renamed level_scale_renamed, and measuring 31 levels instead of 25.
+cp keep/probe-base.rs probe/rename.rs
+expect 0 "probe_rename on a copy of the probe pair" "" probe_rename probe/rename.rs
+n=$(line_of keep/probe-base.rs '^            level_scale => ')
+expect 0 "the level_scale case line is renamed" "" \
+  test "$(line_at probe/rename.rs "${n:-0}")" = '            level_scale_renamed => pl_render::pool::level_scale {'
+expect 0 "the line after it sets up 31 levels" "" \
+  test "$(line_at probe/rename.rs $((${n:-0} + 1)))" = '                setup: (-15_i8..=15).collect::<Vec<i8>>(),'
+expect 0 "every other line is unchanged" "" \
+  cmp <(drop_lines probe/rename.rs "${n:-0}" $((${n:-0} + 1))) <(drop_lines keep/probe-base.rs "${n:-0}" $((${n:-0} + 1)))
+expect 1 "probe_rename on a file without the level_scale case: refused, the file unchanged" "" \
+  untouched probe_rename probe/no-anchor.rs
+awk -v n="${n:-0}" 'NR == n + 1 { sub(/-12_i8/, "-11_i8") } { print }' keep/probe-base.rs >probe/other-setup.rs
+expect 1 "probe_rename on a level_scale case with another setup: refused, the file unchanged" "" \
+  untouched probe_rename probe/other-setup.rs
+
+# probe_remove: the level_for case deleted, and listed in bench-removed.toml as removed on purpose.
+printf '# SPDX-License-Identifier: AGPL-3.0-or-later\n# A synthetic bench-removed.toml.\n' >probe/removed.base.toml
+cp keep/probe-base.rs probe/remove.rs
+cp probe/removed.base.toml probe/removed.toml
+expect 0 "probe_remove on a copy of the probe pair" "" probe_remove probe/remove.rs probe/removed.toml
+first=$(line_of keep/probe-base.rs '^            level_for => ')
+last=$(grep -n '^            }$' keep/probe-base.rs | awk -F: -v f="${first:-0}" '$1 > f && !last { last = $1 } END { print last }' || true)
+expect 0 "the level_for case's lines, and only those, are gone" "" \
+  cmp probe/remove.rs <(drop_lines keep/probe-base.rs "${first:-0}" "${last:-0}")
+expect 0 "one case line is left" "" test "$(grep -cE "$case_lines" probe/remove.rs)" -eq 1
+{
+  cat probe/removed.base.toml
+  printf '\n[[removed]]\npackage = "pl-render"\nid = "gungraun::benches::level_for case"\nreason = "guardrail self-test probe"\n'
+} >probe/removed.want
+expect 0 "bench-removed.toml gains exactly the level_for entry" "" cmp probe/removed.toml probe/removed.want
+printf 'pl-render\tgungraun::benches::level_for case\tguardrail self-test probe\n' >probe/removed.tsv
+expect 0 "which the gate reads as that removal" "" cmp <(read_removed probe/removed.toml) probe/removed.tsv
+cp probe/removed.base.toml probe/removed.toml
+expect 1 "probe_remove on a file without the level_for case: refused, neither file changed" "" \
+  untouched probe_remove probe/no-anchor.rs probe/removed.toml
+
+# probe_add: a case new at HEAD, level_scale_wide (49 levels), inserted before the level_for case.
+cat >probe/wide.want <<'EOF'
+            level_scale_wide => pl_render::pool::level_scale {
+                setup: (-24_i8..=24).collect::<Vec<i8>>(),
+                run: |levels: &Vec<i8>| levels.iter().map(|&l| pl_render::pool::level_scale(l)).sum::<f32>(),
+            }
+EOF
+cp keep/probe-base.rs probe/add.rs
+expect 0 "probe_add on a copy of the probe pair" "" probe_add probe/add.rs
+expect 0 "three case lines" "" test "$(grep -cE "$case_lines" probe/add.rs)" -eq 3
+n=$(line_of probe/add.rs '^            level_for => ')
+expect 0 "the four lines before the level_for case are the new case" "" \
+  cmp <(awk -v n="${n:-0}" 'NR >= n - 4 && NR < n' probe/add.rs) probe/wide.want
+expect 0 "and deleting them gives the probe pair back" "" \
+  cmp <(drop_lines probe/add.rs $((${n:-0} - 4)) $((${n:-0} - 1))) keep/probe-base.rs
+expect 1 "probe_add on a file without the level_for case: refused, the file unchanged" "" \
+  untouched probe_add probe/no-anchor.rs
 
 if ((failures > 0)); then
   echo "$failures bench-gate test(s) failed"
