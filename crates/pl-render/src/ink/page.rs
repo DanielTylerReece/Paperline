@@ -66,7 +66,9 @@ pub(crate) fn run(
     epoch: u64,
     current: &AtomicU64,
 ) -> Option<PageInk> {
-    // Tracy zones (C13b): counts only, never text.
+    // Tracy zones (C13b): counts only, never text. On a rayon worker, a thread waiting in
+    // `par_chunks` may steal other work (another page's chunks) that then runs inside this zone:
+    // still nested, but the zone's time can include it; per-chunk zones are the exact measure.
     let _zone = tracing::trace_span!(SPAN_TESSELLATE_PAGE, layers = scene.layers().len()).entered();
     let (ink, parallel) = pass(scene, pens, tol, epoch, current, true)?;
     if !(ink.over_budget && parallel) {

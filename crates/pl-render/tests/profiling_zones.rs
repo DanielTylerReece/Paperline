@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Task C13b: the pool and tessellation open the documented spans (spec §16.4 zones). Each one is
-//! entered and exited on one thread in nested order, as a Tracy zone must be, and carries only ids
-//! and counts, never text or paths.
+//! entered and exited on one thread in nested order, as a Tracy zone must be, covers the work it
+//! names (not the wait for a full event channel), and carries only ids and counts, never text or
+//! paths. Tracy names each zone by its span name alone (`profiling::ZoneConfig`), so zones of one
+//! kind share a name whatever their field values.
 
 use std::cell::RefCell;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use pl_format::rm::file::RmFile;
@@ -33,13 +35,16 @@ enum Value {
 }
 use Value::{I64, U64};
 
-/// One span: its name, its fields in order, and how often it was entered and exited.
+/// One span: its id, name and fields in order, how often it was entered and exited, and the span
+/// that was innermost on the entering thread when it was first entered.
 #[derive(Clone, Debug)]
 struct Seen {
+    id: u64,
     name: &'static str,
     fields: Vec<(&'static str, Value)>,
     entered: u32,
     exited: u32,
+    parent: Option<u64>,
 }
 
 struct Fields(Vec<(&'static str, Value)>);
@@ -91,13 +96,16 @@ impl Subscriber for Recorder {
         let mut fields = Fields(Vec::new());
         attrs.record(&mut fields);
         let mut log = self.0.lock().unwrap();
+        let id = log.spans.len() as u64 + 1;
         log.spans.push(Seen {
+            id,
             name: attrs.metadata().name(),
             fields: fields.0,
             entered: 0,
             exited: 0,
+            parent: None,
         });
-        Id::from_u64(log.spans.len() as u64)
+        Id::from_u64(id)
     }
     fn record(&self, id: &Id, values: &Record<'_>) {
         let mut fields = Fields(Vec::new());
@@ -107,7 +115,13 @@ impl Subscriber for Recorder {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, _: &Event<'_>) {}
     fn enter(&self, id: &Id) {
-        self.with(id, |seen| seen.entered += 1);
+        let parent = ENTERED.with(|stack| stack.borrow().last().copied());
+        self.with(id, |seen| {
+            if seen.entered == 0 {
+                seen.parent = parent;
+            }
+            seen.entered += 1;
+        });
         ENTERED.with(|stack| stack.borrow_mut().push(id.into_u64()));
     }
     fn exit(&self, id: &Id) {
@@ -136,6 +150,51 @@ fn wait_for(rx: &Receiver<RenderEvent>, want: impl Fn(&RenderEvent) -> bool) {
             return;
         }
     }
+}
+
+/// One worker whose events go through a one-slot channel, and the spans it opens.
+struct Rig {
+    pool: RenderPool,
+    rx: Receiver<RenderEvent>,
+    log: Arc<Mutex<Log>>,
+}
+
+impl Rig {
+    /// Runs one job while the channel already holds another answer (`doc`'s page boxes), so the
+    /// job's own answer waits in its send. Its zone, the `nth` span named `name`, must have closed
+    /// by then: the zone covers the work, not the wait. Then takes both answers.
+    fn answered(
+        &self,
+        doc: DocKey,
+        (name, nth): (&str, usize),
+        request: impl FnOnce(&RenderPool),
+        want: impl Fn(&RenderEvent) -> bool,
+    ) {
+        self.pool.request_info(doc);
+        request(&self.pool);
+        let deadline = Instant::now() + WAIT;
+        while !self.closed(name, nth) {
+            assert!(
+                Instant::now() < deadline,
+                "{name} zone {nth} still open while its answer waits for the channel"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for(&self.rx, |e| matches!(e, RenderEvent::Info { .. }));
+        wait_for(&self.rx, want);
+    }
+
+    /// Whether the `nth` span named `name` has been exited.
+    fn closed(&self, name: &str, nth: usize) -> bool {
+        let log = self.log.lock().unwrap();
+        let mut named = log.spans.iter().filter(|s| s.name == name);
+        named.nth(nth).is_some_and(|s| s.exited > 0)
+    }
+}
+
+/// The spans named `name` among `spans`, in creation order.
+fn named<'s>(spans: &'s [Seen], name: &str) -> Vec<&'s Seen> {
+    spans.iter().filter(|s| s.name == name).collect()
 }
 
 /// Lines in `items`, groups included.
@@ -188,33 +247,55 @@ fn rendering_a_tile_and_tessellating_a_page_open_the_documented_spans() {
     let log = Arc::new(Mutex::new(Log::default()));
     tracing::subscriber::set_global_default(Recorder(log.clone())).unwrap();
 
-    // The pool: one tile, then the three text jobs (text, search, links) on the same page.
+    // The pool. Document 1: text first, so its display list is recorded inside the text zone, then a
+    // tile, then links. Document 2: a search first, so its display list is recorded inside the search
+    // zone. One worker, one channel slot (see `Rig::answered`).
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.pdf");
-    std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, 1)).unwrap();
-    let (tx, rx) = crossbeam_channel::bounded(8);
-    let pool = RenderPool::new(1, 16 << 20, tx);
-    let doc = DocKey(1);
-    pool.open(doc, path, None);
-    pool.request_tiles(TileRequest {
-        doc,
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let rig = Rig {
+        pool: RenderPool::new(1, 16 << 20, tx),
+        rx,
+        log: log.clone(),
+    };
+    let (one, two) = (DocKey(1), DocKey(2));
+    for (doc, name, seed) in [(one, "a.pdf", 1), (two, "b.pdf", 2)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pl_testkit::pdf::text_pdf(1, 612.0, 792.0, seed)).unwrap();
+        rig.pool.open(doc, path, None);
+    }
+    rig.answered(
+        one,
+        (SPAN_TEXT, 0),
+        |p| p.request_text(one, 0, 0),
+        |e| matches!(e, RenderEvent::Text { .. }),
+    );
+    let tile = TileRequest {
+        doc: one,
         page: 0,
         level: 0,
         tiles: vec![(0, 0)],
         priority: Priority::Visible,
         epoch: 0,
-    });
-    wait_for(&rx, |e| matches!(e, RenderEvent::Tile { .. }));
-    pool.request_text(doc, 0, 0);
-    wait_for(&rx, |e| matches!(e, RenderEvent::Text { .. }));
-    pool.request_search(doc, 0, "placeholder".to_owned(), 0);
-    wait_for(
-        &rx,
+    };
+    rig.answered(
+        one,
+        (SPAN_TILE, 0),
+        |p| p.request_tiles(tile),
+        |e| matches!(e, RenderEvent::Tile { .. }),
+    );
+    rig.answered(
+        two,
+        (SPAN_TEXT, 1),
+        |p| p.request_search(two, 0, "placeholder".to_owned(), 0),
         |e| matches!(e, RenderEvent::SearchHits { quads, .. } if !quads.is_empty()),
     );
-    pool.request_links(doc, 0);
-    wait_for(&rx, |e| matches!(e, RenderEvent::Links { .. }));
-    pool.shutdown(); // joins the worker: its spans are all closed
+    rig.answered(
+        one,
+        (SPAN_TEXT, 2),
+        |p| p.request_links(one, 0),
+        |e| matches!(e, RenderEvent::Links { .. }),
+    );
+    rig.pool.shutdown(); // joins the worker: its spans are all closed
     let pool_spans = log.lock().unwrap().spans.clone();
 
     // Tessellation: 10 lines in one chunk on this thread, then 300 lines in two chunks on rayon.
@@ -236,7 +317,7 @@ fn rendering_a_tile_and_tessellating_a_page_open_the_documented_spans() {
     }
 
     // Fields: ids and counts only, exactly the documented ones.
-    let ids = vec![("doc", U64(1)), ("page", U64(0))];
+    let ids = |doc| vec![("doc", U64(doc)), ("page", U64(0))];
     assert_eq!(
         fields_of(&pool_spans, SPAN_TILE),
         [vec![("doc", U64(1)), ("page", U64(0)), ("level", I64(0))]],
@@ -244,13 +325,40 @@ fn rendering_a_tile_and_tessellating_a_page_open_the_documented_spans() {
     );
     assert_eq!(
         fields_of(&pool_spans, SPAN_DISPLAY_LIST),
-        vec![ids.clone()],
-        "the page's display list is recorded once, on the first job's miss"
+        [ids(1), ids(2)],
+        "each page's display list is recorded once, on the first job's miss"
     );
     assert_eq!(
         fields_of(&pool_spans, SPAN_TEXT),
-        [ids.clone(), ids.clone(), ids],
+        [ids(1), ids(2), ids(1)],
         "one zone per text, search and links job"
+    );
+
+    // Extents: each display list is recorded inside the job that needed it (text on document 1,
+    // search on document 2); the zone name is the same for both documents.
+    let (texts, lists) = (
+        named(&pool_spans, SPAN_TEXT),
+        named(&pool_spans, SPAN_DISPLAY_LIST),
+    );
+    let parents: Vec<Option<u64>> = lists.iter().map(|s| s.parent).collect();
+    assert_eq!(
+        parents,
+        [Some(texts[0].id), Some(texts[1].id)],
+        "each display list nests in the text or search zone that recorded it"
+    );
+    assert!(
+        lists[0].name == lists[1].name && lists[0].fields != lists[1].fields,
+        "one zone name for different field values"
+    );
+    // A one-chunk batch runs on the calling thread, inside the page zone.
+    let (page, chunk) = (
+        named(&dense, SPAN_TESSELLATE_PAGE),
+        named(&dense, SPAN_TESSELLATE_CHUNK),
+    );
+    assert_eq!(
+        chunk[0].parent,
+        Some(page[0].id),
+        "the chunk nests in its page"
     );
     assert_eq!(
         (dense_layers, dense_lines, wide_layers, wide_lines),
