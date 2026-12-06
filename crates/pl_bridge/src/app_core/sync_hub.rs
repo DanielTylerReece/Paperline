@@ -22,13 +22,15 @@ use pl_sync::http::HttpConfig;
 use pl_sync::notify::PollSchedule;
 use pl_sync::server::ServerKind;
 
-use super::Core;
 use super::settings_actor::SettingsHandle;
+use super::{Core, SecretsSlot};
 
 /// How long the pump polls for the account's store after an engine starts.
 const PROBE_FOR: Duration = Duration::from_secs(10);
 /// The poll period while it does.
 const PROBE_EVERY: Duration = Duration::from_millis(50);
+/// How long a restart waits for the settings actor to apply the writes enqueued before it.
+const SETTINGS_BARRIER: Duration = Duration::from_secs(1);
 /// HTTP connect and read timeout of the engine.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest `server.ca_path` file read: a CA bundle is a few KiB; a bigger file is refused
@@ -73,9 +75,10 @@ impl HubShared {
     }
 }
 
-/// The settings an engine was started with: a restart with the same ones keeps the running engine,
-/// so the restart that follows the keyring's answer (`Core::start`) and one deferred until then
-/// (`restart` before the keyring answered) start one engine, not two.
+/// The settings an engine was started with. A restart with the same server and CA keeps the
+/// running engine (a different schedule is applied to it), so the restart that follows the
+/// keyring's answer (`Core::start`) and one deferred until then start one engine, not two, and a
+/// schedule change (E3) never drops and reopens the account's store.
 #[derive(PartialEq)]
 struct EngineKey {
     server: ServerKind,
@@ -93,6 +96,19 @@ struct EngineEnv {
     device_id: uuid::Uuid,
     cpu: Arc<rayon::ThreadPool>,
     background: Arc<rayon::ThreadPool>,
+}
+
+impl EngineEnv {
+    fn of(core: &Core) -> EngineEnv {
+        EngineEnv {
+            settings: core.settings.clone(),
+            rt: core.rt.clone(),
+            paths: core.paths.clone(),
+            device_id: core.device_id,
+            cpu: Arc::clone(&core.interactive),
+            background: Arc::clone(&core.background),
+        }
+    }
 }
 
 /// The shared half of the hub, cloned into a deferred restart.
@@ -149,16 +165,28 @@ impl SyncHub {
     }
 
     /// The running engine's handle (arc-swap load).
+    #[allow(
+        dead_code,
+        reason = "used by SyncStatus and PairingController (Task E4) and LibraryModel (Task E5)"
+    )]
     pub(crate) fn handle(&self) -> Option<SyncHandle> {
         self.inner.shared.handle.load_full().map(|h| (*h).clone())
     }
 
     /// The account's catalogue: the seam's if a test installed one, else the engine's.
+    #[allow(
+        dead_code,
+        reason = "used by LibraryModel (Task E5), DocumentSession (Task E10) and ExportController (Task E15)"
+    )]
     pub(crate) fn store(&self) -> Option<StoreHandle> {
         self.inner.shared.store()
     }
 
     /// The account's blob cache, in the same order as `store`.
+    #[allow(
+        dead_code,
+        reason = "used by LibraryModel's thumbnails (Task E5), DocumentSession (Task E10) and ExportController (Task E15)"
+    )]
     pub(crate) fn blobs(&self) -> Option<Arc<BlobCache>> {
         match self.inner.shared.seam.load_full() {
             Some(seam) => Some(Arc::clone(&seam.1)),
@@ -180,6 +208,10 @@ impl SyncHub {
     }
 
     /// Calls `f` with every `SyncEvent` (pump thread).
+    #[allow(
+        dead_code,
+        reason = "subscribed by SyncStatus and PairingController (Task E4)"
+    )]
     pub(crate) fn on_event(&self, f: EventSub) {
         lock(&self.inner.shared.events).push(f);
     }
@@ -196,36 +228,45 @@ impl SyncHub {
 
     /// Calls `f` once per published catalogue snapshot, and once whenever the store changes (pump
     /// thread).
+    #[allow(dead_code, reason = "subscribed by LibraryModel (Task E5)")]
     pub(crate) fn on_catalogue(&self, f: TickSub) {
         lock(&self.inner.shared.ticks).push(f);
     }
 
-    /// Re-reads the server settings and replaces the engine (none when no server is configured or
-    /// its URL is refused). Blocks briefly (reads the CA file, builds the HTTP client): call it
-    /// from a pool, never the GUI thread. Before the keyring has answered, the restart is deferred
-    /// to the moment it does.
+    /// Re-reads the server settings and starts, keeps, adjusts or stops the engine to match:
+    /// - It sees every settings write enqueued before the call: it waits on the settings actor (a
+    ///   save-free barrier, at most `SETTINGS_BARRIER`) before reading the settings, so a caller may
+    ///   write the server settings and restart at once (E4's `set_server` and `trust_ca` do).
+    /// - An unchanged server (kind, URLs, CA file) keeps the running engine; a change of only
+    ///   `sync.interval_min` or `sync.at_startup` is applied to it with `SyncHandle::set_schedule`.
+    ///   Any other change replaces the engine; no server configured (or a refused URL) stops it.
+    /// - It blocks briefly (the barrier, the CA file, the HTTP client): call it from a pool, never
+    ///   the GUI thread, and never from a settings listener (the barrier would wait for itself).
+    /// - Before the keyring has answered, the restart is deferred to the moment it does.
     pub(crate) fn restart(&self, core: &Core) {
-        let env = EngineEnv {
-            settings: core.settings.clone(),
-            rt: core.rt.clone(),
-            paths: core.paths.clone(),
-            device_id: core.device_id,
-            cpu: Arc::clone(&core.interactive),
-            background: Arc::clone(&core.background),
-        };
-        match core.secrets.get() {
-            Some(secrets) => self.inner.replace_engine(&env, secrets),
+        self.restart_with(EngineEnv::of(core), &core.secrets);
+    }
+
+    /// `restart` with the core's parts given separately (so a test can pass a keyring slot that has
+    /// not answered).
+    fn restart_with(&self, env: EngineEnv, secrets: &SecretsSlot) {
+        match secrets.get() {
+            Some(store) => self.inner.replace_engine(&env, store),
             None => {
                 let inner = Arc::clone(&self.inner);
-                core.secrets.on_ready(Box::new(move |secrets| {
+                secrets.on_ready(Box::new(move |store| {
                     let background = Arc::clone(&env.background);
-                    background.spawn(move || inner.replace_engine(&env, secrets));
+                    background.spawn(move || inner.replace_engine(&env, store));
                 }));
             }
         }
     }
 
     /// Installs a synthetic store (test seams): it wins over the engine's.
+    #[allow(
+        dead_code,
+        reason = "called by the seams' install_library (test-seams builds; ffi_core::seam_library, Task E1b, Step 15)"
+    )]
     pub(crate) fn install_seam_store(
         &self,
         store: StoreHandle,
@@ -257,19 +298,34 @@ impl SyncHub {
 }
 
 impl HubInner {
-    /// Starts the engine the settings describe in place of the running one (restart's body).
+    /// Starts, keeps, adjusts or stops the engine to match the settings (restart's body).
     fn replace_engine(&self, env: &EngineEnv, secrets: Arc<dyn SecretStore>) {
         let mut running = lock(&self.running);
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        if !env.settings.barrier(SETTINGS_BARRIER) {
+            tracing::warn!(
+                "sync restart: the settings actor did not answer; using the settings it has published"
+            );
+        }
         let settings = env.settings.snapshot();
         let wanted = engine_settings(&settings);
-        let current = self.shared.handle.load().is_some();
-        if current && wanted.is_some() && *running == wanted {
-            tracing::debug!("sync restart: the engine already runs with these settings");
+        let current = self.shared.handle.load_full();
+        if let (Some(handle), Some(want), Some(run)) = (&current, &wanted, running.as_mut())
+            && run.server == want.server
+            && run.extra_ca_pem == want.extra_ca_pem
+        {
+            if run.schedule == want.schedule {
+                tracing::debug!("sync restart: the engine already runs with these settings");
+            } else {
+                handle.set_schedule(want.schedule);
+                run.schedule = want.schedule;
+                tracing::info!("sync schedule changed");
+            }
             return;
         }
+        let current = current.is_some();
         if let Some(old) = self.shared.handle.swap(None) {
             old.shutdown();
         }
@@ -568,15 +624,15 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_keeps_an_engine_with_unchanged_settings_and_replaces_or_stops_it_otherwise() {
+    fn a_restart_keeps_adjusts_replaces_or_stops_the_engine_as_the_settings_say() {
         let root = tempfile::tempdir().unwrap();
         let core = core(root.path());
         wait_until(|| core.secrets.get().is_some());
         let running = || core.sync.inner.shared.handle.load_full();
+        let schedule = || lock(&core.sync.inner.running).as_ref().map(|k| k.schedule);
         // A closed loopback port; the engine is never paired, so it sends nothing.
         core.settings.set_str("server.kind", "rmfakecloud");
         core.settings.set_str("server.url", "http://127.0.0.1:9/");
-        wait_until(|| core.settings.get_str("server.url").is_some());
         core.sync.restart(&core);
         let first = running().expect("a configured server starts an engine");
         core.sync.restart(&core);
@@ -585,22 +641,54 @@ mod tests {
             "same settings: same engine"
         );
         core.settings.set_i64("sync.interval_min", 15);
-        wait_until(|| core.settings.get_i64("sync.interval_min") == Some(15));
+        core.settings.set_bool("sync.at_startup", false);
         core.sync.restart(&core);
-        let second = running().unwrap();
         assert!(
-            !Arc::ptr_eq(&first, &second),
-            "changed settings: a new engine"
+            Arc::ptr_eq(&first, &running().unwrap()),
+            "a schedule change keeps the engine"
+        );
+        assert_eq!(
+            schedule(),
+            Some(PollSchedule {
+                interval: Some(Duration::from_secs(900)),
+                at_startup: false
+            }),
+            "and applies the new schedule"
+        );
+        core.settings.set_str("server.url", "http://127.0.0.1:7/");
+        core.sync.restart(&core);
+        assert!(
+            !Arc::ptr_eq(&first, &running().unwrap()),
+            "a changed server: a new engine"
         );
         core.settings.set_str("server.kind", "");
-        wait_until(|| core.settings.get_str("server.kind").is_none());
         core.sync.restart(&core);
         assert!(running().is_none(), "no server: no engine");
         core.settings.set_str("server.kind", "rmfakecloud");
-        wait_until(|| core.settings.get_str("server.kind").as_deref() == Some("rmfakecloud"));
+        assert!(core.settings.barrier(Duration::from_secs(2)));
         core.sync.shutdown();
         core.sync.restart(&core);
         assert!(running().is_none(), "nothing starts after shutdown");
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_restart_sees_the_settings_written_just_before_it() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        wait_until(|| core.secrets.get().is_some());
+        let running = || core.sync.inner.shared.handle.load_full();
+        // No wait between the writes and the restart (E4's set_server and trust_ca do exactly this).
+        core.settings.set_str("server.kind", "rmfakecloud");
+        core.settings.set_str("server.url", "http://127.0.0.1:9/");
+        core.sync.restart(&core);
+        let first = running().expect("the restart saw the new server");
+        core.settings.set_str("server.url", "http://127.0.0.1:7/");
+        core.sync.restart(&core);
+        assert!(
+            !Arc::ptr_eq(&first, &running().unwrap()),
+            "the restart saw the changed URL"
+        );
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -611,23 +699,14 @@ mod tests {
         wait_until(|| core.secrets.get().is_some());
         core.settings.set_str("server.kind", "rmfakecloud");
         core.settings.set_str("server.url", "http://127.0.0.1:9/");
-        wait_until(|| core.settings.get_str("server.url").is_some());
-        // A slot that has not answered yet: the restart waits on it.
-        let slot = super::super::SecretsSlot::default();
-        let env = EngineEnv {
-            settings: core.settings.clone(),
-            rt: core.rt.clone(),
-            paths: core.paths.clone(),
-            device_id: core.device_id,
-            cpu: Arc::clone(&core.interactive),
-            background: Arc::clone(&core.background),
-        };
-        let inner = Arc::clone(&core.sync.inner);
-        slot.on_ready(Box::new(move |secrets| {
-            let background = Arc::clone(&env.background);
-            background.spawn(move || inner.replace_engine(&env, secrets));
-        }));
-        assert!(core.sync.handle().is_none());
+        // The restart path itself, with a keyring slot that has not answered yet.
+        let slot = SecretsSlot::default();
+        core.sync.restart_with(EngineEnv::of(&core), &slot);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            core.sync.handle().is_none(),
+            "nothing starts before the keyring answers"
+        );
         slot.set(Arc::new(pl_secrets::memory::MemoryStore::new()));
         wait_until(|| core.sync.handle().is_some());
         core.shutdown(Duration::from_millis(500));
@@ -659,9 +738,18 @@ mod tests {
         core.sync.install_seam_store(store.clone(), blobs, paths);
         wait_until(|| *lock(&seen) == vec![false, true]);
         wait_until(|| ticks.load(Ordering::SeqCst) >= 1);
+        let thumbs = core
+            .thumbs
+            .load_full()
+            .expect("the core opens the account's thumbnailer");
+        // A forced refresh with the same account (here: the same seam store again) keeps it.
+        let (again, again_blobs) = (store.clone(), core.sync.blobs().unwrap());
+        core.sync
+            .install_seam_store(again, again_blobs, core.sync.account_paths().unwrap());
+        wait_until(|| lock(&seen).len() == 3);
         assert!(
-            core.thumbs.load().is_some(),
-            "the core opens the account's thumbnailer"
+            Arc::ptr_eq(&thumbs, &core.thumbs.load_full().unwrap()),
+            "same account: same thumbnailer"
         );
         let before = ticks.load(Ordering::SeqCst);
         let root_row = RootRow {

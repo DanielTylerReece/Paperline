@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use pl_store::settings::Settings;
 
 use crate::logic::SettingsAccess;
@@ -24,6 +24,7 @@ pub(crate) const DEBOUNCE: Duration = Duration::from_millis(500);
 pub(crate) const LOAD_ERROR: &str = "settingsLoadError";
 /// Message id of the notice shown while the last save failed. E8 shows "Paperline could not save
 /// your settings: <reason>. Your changes apply until you quit." with the reason of `save_reason`.
+#[allow(dead_code, reason = "SettingsModel.saveError (Task E3)")]
 pub(crate) const SAVE_ERROR: &str = "settingsSaveError";
 
 /// Why a save failed, as a reason id E8 turns into translatable text: `tooLarge` (A14 refuses a
@@ -44,8 +45,15 @@ pub(crate) fn save_reason(error: &pl_store::error::StoreError) -> &'static str {
 type Update = Box<dyn FnOnce(&mut Settings) + Send>;
 
 enum Cmd {
+    /// A change: applied, saved after `DEBOUNCE`, and it arms saving over an unreadable file.
     Update(Update),
+    /// A value the app derives itself (the device id): applied and saved with the next save, but it
+    /// never arms saving, so an unreadable file is left alone until the user changes a setting.
+    Seed(Update),
+    /// Saves pending changes, then answers.
     Flush(Sender<()>),
+    /// Answers once every earlier command was applied; saves nothing.
+    Barrier(Sender<()>),
     Stop,
 }
 
@@ -104,12 +112,42 @@ impl SettingsHandle {
 
     /// Applies `f` on the actor (O(1) here). A full queue drops the update with a warning.
     pub(crate) fn update(&self, f: impl FnOnce(&mut Settings) + Send + 'static) {
-        if self.tx.try_send(Cmd::Update(Box::new(f))).is_err() {
-            tracing::warn!("settings update dropped: the settings queue is full");
+        self.send(Cmd::Update(Box::new(f)));
+    }
+
+    /// Applies a value the app derives itself (the device id) like `update`, but without arming a
+    /// save over a settings file that could not be read: it is written with the user's first change
+    /// (A14 rule). Over a readable (or missing) file it is saved like any update.
+    pub(crate) fn seed(&self, f: impl FnOnce(&mut Settings) + Send + 'static) {
+        self.send(Cmd::Seed(Box::new(f)));
+    }
+
+    /// Waits at most `timeout` until every update enqueued before this call is in `snapshot()`;
+    /// saves nothing. `false` on timeout or when the actor is gone. Never call it on the actor
+    /// thread (an `on_change` listener): it would wait for itself until `timeout`.
+    pub(crate) fn barrier(&self, timeout: Duration) -> bool {
+        let (reply, done) = crossbeam_channel::bounded(1);
+        self.tx.send_timeout(Cmd::Barrier(reply), timeout).is_ok()
+            && done.recv_timeout(timeout).is_ok()
+    }
+
+    fn send(&self, cmd: Cmd) {
+        match self.tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!("settings update dropped: the settings queue is full")
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                tracing::warn!("settings update dropped: the settings actor has stopped")
+            }
         }
     }
 
     /// Calls `f` (on the actor thread) after every applied update.
+    #[allow(
+        dead_code,
+        reason = "SettingsModel and SyncStatus listen (Tasks E3, E4)"
+    )]
     pub(crate) fn on_change(&self, f: Box<dyn Fn() + Send + Sync>) {
         lock(&self.shared.listeners).push(f);
     }
@@ -130,12 +168,14 @@ impl SettingsHandle {
     }
 
     /// The load notice, when `settings.toml` could not be read.
+    #[allow(dead_code, reason = "SettingsModel.loadError (Task E3)")]
     pub(crate) fn load_error(&self) -> Option<&'static str> {
         self.load_error
     }
 
     /// The `save_reason` id while the last save failed (listeners hear every change of it); the
     /// notice's message id is `SAVE_ERROR`.
+    #[allow(dead_code, reason = "SettingsModel.saveErrorReason (Task E3)")]
     pub(crate) fn save_error(&self) -> Option<&'static str> {
         *lock(&self.shared.save_failed)
     }
@@ -175,7 +215,8 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, path: &std::path::Path, mut may_save
         }
     };
     loop {
-        let cmd = if dirty {
+        // Waits with a timeout only while a save is due; otherwise it blocks (no idle wake-ups, P22).
+        let cmd = if dirty && may_save {
             match rx.recv_timeout(DEBOUNCE) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
@@ -191,14 +232,16 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, path: &std::path::Path, mut may_save
         };
         match cmd {
             Cmd::Update(f) => {
-                let mut next = Settings::clone(&shared.current.load());
-                f(&mut next);
-                shared.current.store(Arc::new(next));
+                apply(shared, f);
                 dirty = true;
                 may_save = true;
-                for listener in lock(&shared.listeners).iter() {
-                    listener();
-                }
+            }
+            Cmd::Seed(f) => {
+                apply(shared, f);
+                dirty = true;
+            }
+            Cmd::Barrier(reply) => {
+                let _ = reply.send(());
             }
             Cmd::Flush(reply) => {
                 if dirty && may_save {
@@ -213,6 +256,16 @@ fn run(rx: &Receiver<Cmd>, shared: &Shared, path: &std::path::Path, mut may_save
                 return;
             }
         }
+    }
+}
+
+/// Applies `f` to a copy of the current settings, publishes it and tells the listeners.
+fn apply(shared: &Shared, f: Update) {
+    let mut next = Settings::clone(&shared.current.load());
+    f(&mut next);
+    shared.current.store(Arc::new(next));
+    for listener in lock(&shared.listeners).iter() {
+        listener();
     }
 }
 
@@ -360,6 +413,75 @@ mod tests {
             "notWritable"
         );
         assert_eq!(save_reason(&StoreError::HashMismatch), "failed");
+    }
+
+    #[test]
+    fn a_seed_over_an_unreadable_file_waits_for_the_users_first_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, b"not [[[ toml").unwrap();
+        let h = SettingsHandle::start(path.clone());
+        h.seed(|s| s.set_str("device.id", "11111111-2222-4333-8444-555555555555"));
+        assert!(h.barrier(Duration::from_secs(2)));
+        assert!(
+            h.get_str("device.id").is_some(),
+            "a seed is visible at once"
+        );
+        assert!(h.flush(Duration::from_secs(2)));
+        std::thread::sleep(DEBOUNCE * 2);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"not [[[ toml",
+            "a seed never arms a save"
+        );
+        assert_eq!(h.saves(), 0);
+        h.set_str("ui.theme", "dark");
+        assert!(h.flush(Duration::from_secs(2)));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("theme = \"dark\"")
+                && saved.contains("11111111-2222-4333-8444-555555555555"),
+            "the seed is saved with the first change"
+        );
+        h.stop(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_seed_over_a_readable_file_is_saved_like_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let h = SettingsHandle::start(path.clone());
+        h.seed(|s| s.set_str("device.id", "11111111-2222-4333-8444-555555555555"));
+        assert!(h.flush(Duration::from_secs(2)));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("11111111-2222-4333-8444-555555555555")
+        );
+        h.stop(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_barrier_sees_every_earlier_write_and_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let h = SettingsHandle::start(path.clone());
+        for i in 0..200 {
+            h.set_i64("library.grid_zoom", 100 + i);
+            assert!(h.barrier(Duration::from_secs(2)));
+            assert_eq!(
+                h.get_i64("library.grid_zoom"),
+                Some(100 + i),
+                "no wait between the write and the read"
+            );
+        }
+        assert_eq!(h.saves(), 0, "a barrier does not save");
+        assert!(!path.exists());
+        h.stop(Duration::from_secs(2));
+        assert!(
+            !h.barrier(Duration::from_millis(100)),
+            "a stopped actor answers no barrier"
+        );
     }
 
     #[test]

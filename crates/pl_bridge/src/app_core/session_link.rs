@@ -17,14 +17,30 @@ use pl_render::text::find::TextHit;
 use pl_render::vector::TextLine;
 
 /// `SessionLink::hidden` bits (view-local toggles, VIEW-07, VIEW-08).
+#[allow(
+    dead_code,
+    reason = "set by DocumentSession (Task E10), read by CanvasBackend (Task E11)"
+)]
 pub(crate) const HIDE_TEMPLATE: u8 = 1;
+#[allow(
+    dead_code,
+    reason = "set by DocumentSession (Task E10), read by CanvasBackend and the text layout (Tasks E11, E12)"
+)]
 pub(crate) const HIDE_TEXT: u8 = 2;
+#[allow(
+    dead_code,
+    reason = "set by DocumentSession (Task E10), read by CanvasBackend (Task E11)"
+)]
 pub(crate) const HIDE_HIGHLIGHTS: u8 = 4;
 
 /// One page's laid-out typed-text lines and anchor positions (E12).
 pub(crate) type LaidOutText = (Arc<Vec<TextLine>>, Arc<Vec<AnchorOffset>>);
 
 /// The canvas of a session receives the render events the session does not consume itself.
+#[allow(
+    dead_code,
+    reason = "implemented by CanvasBackend (Task E11); called by the session's render sink (Task E10) and the seams' install_session (test-seams)"
+)]
 pub(crate) trait CanvasSink: Send + Sync {
     /// `Tile`, `Text`, `Links` and `PageError` events of this document (router thread; never blocks).
     fn on_render(&self, event: RenderEvent);
@@ -33,6 +49,10 @@ pub(crate) trait CanvasSink: Send + Sync {
 }
 
 /// Shared state of one open document window.
+#[allow(
+    dead_code,
+    reason = "filled by DocumentSession (Task E10), read and extended by CanvasBackend and the text layout (Tasks E11, E12); the seams' install_session builds one (test-seams)"
+)]
 pub(crate) struct SessionLink {
     pub session_id: u64,
     pub doc: DocId,
@@ -62,6 +82,10 @@ pub(crate) struct SessionLink {
     pub wake_canvas: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
+#[allow(
+    dead_code,
+    reason = "used by DocumentSession (Task E10), CanvasBackend (Task E11) and the seams' install_session (test-seams)"
+)]
 impl SessionLink {
     /// An empty link for a new session.
     pub(crate) fn new(session_id: u64, doc: DocId, key: DocKey) -> SessionLink {

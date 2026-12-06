@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL $1" >&2; exit 1; }
 "$root/scripts/fix-bridge-qmltypes.sh" "$root/tests/cmake/qmltypes/input.qmltypes" "$work/out.qmltypes" 2>"$work/log"
 diff -u "$root/tests/cmake/qmltypes/expected.qmltypes" "$work/out.qmltypes" || fail "output differs from expected.qmltypes"
-grep -qF 'dropped 2 value-type components, rewrote 1 prototypes' "$work/log" || fail "summary line: $(cat "$work/log")"
+grep -qF 'dropped 2 value-type components, rewrote 2 prototypes' "$work/log" || fail "summary line: $(cat "$work/log")"
 before=$(stat -c %Y "$work/out.qmltypes")
 sleep 1
 "$root/scripts/fix-bridge-qmltypes.sh" "$root/tests/cmake/qmltypes/input.qmltypes" "$work/out.qmltypes" 2>/dev/null

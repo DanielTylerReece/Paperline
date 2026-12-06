@@ -28,6 +28,7 @@ Module {
         }
     }
     Component { isTypeOpaque: true; name: "QString"; accessSemantics: "value" }
+    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "SyncStatusBase" }
     Component {
         file: "cxx-qt-lib/qlist.h"
         name: "QList<QVariant>"

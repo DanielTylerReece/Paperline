@@ -2,13 +2,10 @@
 //! The process core (spec §5.5): starts and owns every thread, in an order that lets the cached
 //! library show before any network (P1, P2). One core is installed per process (`install`); QObjects
 //! reach it with [`current`]. Tests build their own with [`Core::start`].
-// Task E1a: nothing outside this module's tests calls the core until `ffi_core` (E1b, Step 15)
-// starts it from `main.cpp` and the bridge QObjects (E3-E13) use the rest; E1b narrows or removes
-// this expectation (it fails the build once nothing is dead any more).
-#![expect(
-    dead_code,
-    reason = "the core is wired to C++ by ffi_core in Task E1b and used by E3-E13"
-)]
+//!
+//! Items that only later tasks call carry an item-level `allow(dead_code)` naming their user (E1b's
+//! `ffi_core` and the QObjects of E3-E13). It is `allow`, not `expect`: those tasks may not edit this
+//! file, so an expectation that becomes unfulfilled there could not be removed.
 pub(crate) mod fonts;
 pub(crate) mod logging;
 pub(crate) mod pools;
@@ -21,7 +18,7 @@ pub(crate) mod sync_hub;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
@@ -37,19 +34,28 @@ use self::sync_hub::SyncHub;
 use crate::logic::SettingsAccess;
 
 /// What `core_start` was given.
+#[allow(
+    dead_code,
+    reason = "built by ffi_core::core_start (Task E1b, Step 15)"
+)]
 pub(crate) struct CoreConfig {
     /// `Some(dir)`: XDG directories under `dir` (tests, `--smoke`); `None`: the real XDG directories.
     pub root: Option<PathBuf>,
     /// The bundled fonts directory (resolved by `main.cpp`).
     pub font_dir: PathBuf,
     /// Use `pl_secrets::memory::MemoryStore` instead of the host's Secret Service (`open_default`).
-    /// True whenever `root` is `Some` (tests, seams, `--smoke`), so no test core ever talks to the
-    /// host's keyring (a real KWallet on a developer machine): hermetic tests.
+    /// `Core::start` also uses it whenever `root` is `Some` (tests, seams, `--smoke`), whatever this
+    /// says, so no test core ever talks to the host's keyring (a real KWallet on a developer
+    /// machine): hermetic tests.
     pub memory_keyring: bool,
 }
 
 /// Why the core could not start.
 #[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "read through Debug by ffi_core::core_start's message (Task E1b, Step 15)"
+)]
 pub(crate) enum CoreError {
     Paths(pl_store::error::StoreError),
     Io(std::io::Error),
@@ -65,29 +71,31 @@ pub(crate) struct SecretsSlot {
     waiting: Mutex<Vec<SecretsWaiter>>,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl SecretsSlot {
     /// The keyring, if it has answered.
     pub(crate) fn get(&self) -> Option<Arc<dyn SecretStore>> {
         self.store.get().cloned()
     }
-    /// Runs `f` now, or once the keyring answers.
+    /// Runs `f` now, or once the keyring answers; exactly once either way. The check happens under
+    /// the waiting list's lock, and `set` stores the keyring before it takes that lock, so a
+    /// registration that races the keyring's answer is either taken by `set` or sees the keyring.
     pub(crate) fn on_ready(&self, f: SecretsWaiter) {
-        match self.get() {
-            Some(s) => f(s),
-            None => {
-                if let Ok(mut w) = self.waiting.lock() {
-                    w.push(f);
-                }
+        let mut waiting = lock(&self.waiting);
+        match self.store.get().cloned() {
+            Some(s) => {
+                drop(waiting);
+                f(s);
             }
+            None => waiting.push(f),
         }
     }
     fn set(&self, s: Arc<dyn SecretStore>) {
         let _ = self.store.set(Arc::clone(&s));
-        let waiting = self
-            .waiting
-            .lock()
-            .map(|mut w| std::mem::take(&mut *w))
-            .unwrap_or_default();
+        let waiting = std::mem::take(&mut *lock(&self.waiting));
         for f in waiting {
             f(Arc::clone(&s));
         }
@@ -101,6 +109,10 @@ pub(crate) struct SessionRegistry {
     next: AtomicU64,
 }
 
+#[allow(
+    dead_code,
+    reason = "used by DocumentSession (Task E10), CanvasBackend (Task E11) and the seams' install_session (test-seams)"
+)]
 impl SessionRegistry {
     /// A fresh session id (never 0).
     pub(crate) fn next_id(&self) -> u64 {
@@ -108,23 +120,23 @@ impl SessionRegistry {
     }
     /// Registers a session's link.
     pub(crate) fn register(&self, id: u64, shared: &Arc<session_link::SessionLink>) {
-        if let Ok(mut m) = self.map.lock() {
-            m.insert(id, Arc::downgrade(shared));
-        }
+        lock(&self.map).insert(id, Arc::downgrade(shared));
     }
     /// The link of `id`, if the session is alive.
     pub(crate) fn get(&self, id: u64) -> Option<Arc<session_link::SessionLink>> {
-        self.map.lock().ok()?.get(&id)?.upgrade()
+        lock(&self.map).get(&id)?.upgrade()
     }
     /// Forgets `id`.
     pub(crate) fn remove(&self, id: u64) {
-        if let Ok(mut m) = self.map.lock() {
-            m.remove(&id);
-        }
+        lock(&self.map).remove(&id);
     }
 }
 
 /// Everything that lives for the whole process.
+#[allow(
+    dead_code,
+    reason = "started by ffi_core::core_start (Task E1b, Step 15); its fields are read by the QObjects of Tasks E3-E13"
+)]
 pub(crate) struct Core {
     pub paths: Paths,
     pub settings: SettingsHandle,
@@ -147,30 +159,51 @@ pub(crate) struct Core {
 static INSTALLED: ArcSwapOption<Core> = ArcSwapOption::const_empty();
 
 /// The installed core (O(1)); `None` before `core_start` or after `core_shutdown`.
+#[allow(
+    dead_code,
+    reason = "used by ffi_core (Task E1b, Step 15) and every bridge QObject (Tasks E3-E15)"
+)]
 pub(crate) fn current() -> Option<Arc<Core>> {
     INSTALLED.load_full()
 }
 
 /// Installs `core` as the process core.
+#[allow(dead_code, reason = "used by ffi_core::core_start (Task E1b, Step 15)")]
 pub(crate) fn install(core: Arc<Core>) {
     INSTALLED.store(Some(core));
 }
 
 /// Uninstalls and returns the process core.
+#[allow(
+    dead_code,
+    reason = "used by ffi_core::core_shutdown (Task E1b, Step 15)"
+)]
 pub(crate) fn take() -> Option<Arc<Core>> {
     INSTALLED.swap(None)
 }
 
+#[allow(
+    dead_code,
+    reason = "started and stopped by ffi_core::{core_start, core_shutdown} (Task E1b, Step 15)"
+)]
 impl Core {
     /// Starts the core. Order: paths, logging, settings, device id, pools, render pool, fonts and
     /// pens, the sync hub; then, on the runtime, the keyring and (if a server is configured) the
-    /// sync engine, which opens the cached catalogue before any network (B6).
+    /// sync engine, which opens the cached catalogue before any network (B6). A log directory that
+    /// cannot be opened (a read-only state directory) does not stop the app: logs then go to stderr.
     pub(crate) fn start(cfg: CoreConfig) -> Result<Arc<Core>, CoreError> {
         let paths = match &cfg.root {
             Some(root) => Paths::for_tests(root),
             None => Paths::from_env().map_err(CoreError::Paths)?,
         };
-        let log = logging::init(&paths.logs_dir()).map_err(CoreError::Io)?;
+        let log = match logging::init(&paths.logs_dir()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                logging::init_stderr_only();
+                tracing::warn!(kind = ?error.kind(), "the log directory could not be opened; logging to stderr only");
+                None
+            }
+        };
         let settings = SettingsHandle::start(paths.settings_file());
         let device_id = match settings
             .get_str("device.id")
@@ -179,7 +212,10 @@ impl Core {
             Some(id) => id,
             None => {
                 let id = uuid::Uuid::new_v4();
-                settings.set_str("device.id", &id.hyphenated().to_string());
+                let text = id.hyphenated().to_string();
+                // A seed, not a user change: over an unreadable settings.toml it is saved with the
+                // user's first change, never on its own (A14 rule; the notice E8 shows says so).
+                settings.seed(move |s| s.set_str("device.id", &text));
                 id
             }
         };
@@ -205,19 +241,27 @@ impl Core {
             _log: log,
         });
         let weak = Arc::downgrade(&core);
+        // The open account's thumbnailer, rebuilt only when the account's thumbnail directory
+        // changes: a rebuild drops the 32 MiB memory cache and starts another disk pass, and the hub
+        // repeats the store to its subscribers on every forced refresh.
+        let thumbs_dir: Mutex<Option<PathBuf>> = Mutex::new(None);
         core.sync.on_store(Box::new(move |_store| {
-            if let Some(core) = weak.upgrade() {
-                let thumbs = core
-                    .sync
-                    .account_paths()
-                    .map(|p| Arc::new(Thumbnailer::new(p.thumbs, THUMB_BUDGET)));
-                core.thumbs.store(thumbs);
+            let Some(core) = weak.upgrade() else { return };
+            let dir = core.sync.account_paths().map(|p| p.thumbs);
+            let mut last = lock(&thumbs_dir);
+            if *last == dir && dir.is_some() == core.thumbs.load().is_some() {
+                return;
             }
+            core.thumbs.store(
+                dir.clone()
+                    .map(|d| Arc::new(Thumbnailer::new(d, THUMB_BUDGET))),
+            );
+            *last = dir;
         }));
         let starter = Arc::clone(&core);
-        let starter_memory_keyring = cfg.memory_keyring;
+        let memory_keyring = cfg.memory_keyring || cfg.root.is_some();
         core.rt.spawn(async move {
-            let secrets: Arc<dyn pl_secrets::store::SecretStore> = if starter_memory_keyring {
+            let secrets: Arc<dyn pl_secrets::store::SecretStore> = if memory_keyring {
                 Arc::new(pl_secrets::memory::MemoryStore::new())
             } else {
                 pl_secrets::store::open_default().await
@@ -243,7 +287,7 @@ impl Core {
         self.settings.flush(budget / 2);
         self.settings.stop(budget / 4);
         self.render.shutdown();
-        if let Some(rt) = self.runtime.lock().ok().and_then(|mut r| r.take()) {
+        if let Some(rt) = lock(&self.runtime).take() {
             rt.shutdown_timeout(budget / 4);
         }
     }
@@ -281,6 +325,112 @@ mod tests {
             "shutdown took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn a_core_under_a_test_root_never_uses_the_hosts_keyring() {
+        let root = tempfile::tempdir().unwrap();
+        let font_dir = std::path::PathBuf::from("/nonexistent-paperline-fonts");
+        // memory_keyring false, but a root is given: the memory store is used all the same.
+        let core = Core::start(CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir,
+            memory_keyring: false,
+        })
+        .unwrap();
+        let start = Instant::now();
+        while core.secrets.get().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the keyring never answered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let secrets = core.secrets.get().unwrap();
+        assert_eq!(
+            secrets.backend_name(),
+            pl_secrets::memory::MemoryStore::new().backend_name()
+        );
+        assert!(!secrets.persistent());
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_log_directory_that_cannot_be_opened_does_not_stop_the_core() {
+        let root = tempfile::tempdir().unwrap();
+        // A regular file where the state directory should be: the log directory cannot be created.
+        std::fs::write(root.path().join("state"), b"").unwrap();
+        let font_dir = std::path::PathBuf::from("/nonexistent-paperline-fonts");
+        let core = Core::start(CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir,
+            memory_keyring: true,
+        })
+        .expect("logs fall back to stderr");
+        assert!(core.settings.flush(Duration::from_secs(2)));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_callback_registered_while_the_keyring_answers_runs_exactly_once() {
+        for round in 0..10_000 {
+            let slot = Arc::new(SecretsSlot::default());
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let (setter_slot, setter_start) = (Arc::clone(&slot), Arc::clone(&start));
+            let setter = std::thread::spawn(move || {
+                setter_start.wait();
+                setter_slot.set(Arc::new(pl_secrets::memory::MemoryStore::new()));
+            });
+            let counted = Arc::clone(&runs);
+            start.wait();
+            slot.on_ready(Box::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+            setter.join().unwrap();
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone_at_start_and_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::for_tests(root.path());
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(paths.settings_file(), b"not [[[ toml").unwrap();
+        let font_dir = std::path::PathBuf::from("/nonexistent-paperline-fonts");
+        let core = Core::start(CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir,
+            memory_keyring: true,
+        })
+        .unwrap();
+        assert_eq!(core.settings.load_error(), Some(settings_actor::LOAD_ERROR));
+        assert!(core.settings.flush(Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_secs(2));
+        let names = || {
+            std::fs::read_dir(&paths.config)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            std::fs::read(paths.settings_file()).unwrap(),
+            b"not [[[ toml",
+            "untouched after start"
+        );
+        assert_eq!(
+            names(),
+            vec!["settings.toml".to_owned()],
+            "no .unreadable copy"
+        );
+        core.shutdown(Duration::from_millis(500));
+        assert_eq!(
+            std::fs::read(paths.settings_file()).unwrap(),
+            b"not [[[ toml",
+            "untouched after shutdown"
+        );
+        assert_eq!(names(), vec!["settings.toml".to_owned()]);
     }
 
     #[test]

@@ -99,21 +99,29 @@ fn open_log(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The level and target filter of every layer.
+/// The level and target filter of every log layer: DEBUG in debug builds, INFO in release, with
+/// the privacy rules of [`private_targets`].
 pub(crate) fn filter() -> Targets {
     let default = if cfg!(debug_assertions) {
-        Level::DEBUG
+        LevelFilter::DEBUG
     } else {
-        Level::INFO
+        LevelFilter::INFO
     };
+    private_targets(default)
+}
+
+/// The privacy rules every layer applies (spec §13.3, index "Logging", CA12) over `default`: the
+/// SSH crates are off (their records can carry hosts and banners), and the network and D-Bus crates
+/// never pass below WARN, because below it they log the server's host and IP and D-Bus traffic (they
+/// reach tracing through tracing-log). The Tracy layer of profiling builds uses it with TRACE, so
+/// pl-render's spans reach Tracy and those records do not.
+pub(crate) fn private_targets(default: LevelFilter) -> Targets {
     Targets::new()
         .with_default(default)
         .with_target("russh", LevelFilter::OFF)
         .with_target("russh_sftp", LevelFilter::OFF)
         .with_target("russh_keys", LevelFilter::OFF)
         .with_target("russh_cryptovec", LevelFilter::OFF)
-        // Spec §13.3 (index "Logging"): below WARN these crates log the server's host and IP and
-        // D-Bus traffic (they reach tracing through tracing-log), so they never log below WARN.
         .with_target("zbus", Level::WARN)
         .with_target("reqwest", Level::WARN)
         .with_target("hyper", Level::WARN)
@@ -146,11 +154,21 @@ pub(crate) fn init(dir: &Path) -> io::Result<Option<LogGuard>> {
     });
     let registry = Registry::default().with(file).with(stderr);
     #[cfg(feature = "profiling")]
-    let registry = registry.with(pl_render::profiling::tracy_layer());
+    let registry = registry
+        .with(pl_render::profiling::tracy_layer().with_filter(private_targets(LevelFilter::TRACE)));
     match registry.try_init() {
         Ok(()) => Ok(Some(LogGuard(guard))),
         Err(_already_set) => Ok(None),
     }
+}
+
+/// Installs a stderr-only subscriber (same filter) when the log directory cannot be opened, so a
+/// read-only state directory does not stop the app. Does nothing when a subscriber is installed.
+pub(crate) fn init_stderr_only() {
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_writer(io::stderr)
+        .with_filter(filter());
+    let _already_set = Registry::default().with(stderr).try_init();
 }
 
 #[cfg(test)]
@@ -220,6 +238,31 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn the_trace_level_privacy_filter_keeps_render_spans_and_drops_private_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared(Arc::new(Mutex::new(
+            SizeRotating::open(dir.path(), MAX_BYTES, FILES).unwrap(),
+        )));
+        let writer = shared.clone();
+        // What profiling builds put in front of the Tracy layer.
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_filter(private_targets(LevelFilter::TRACE));
+        tracing::subscriber::with_default(Registry::default().with(layer), || {
+            tracing::trace!(target: "pl_render::pool", "tile span kept");
+            tracing::trace!(target: "reqwest::connect", "canary-host");
+            tracing::debug!(target: "hyper_util::client::legacy::connect::http", "canary-ip 192.0.2.7");
+            tracing::trace!(target: "zbus::connection", "canary-dbus");
+            tracing::error!(target: "russh::client", "canary-russh");
+        });
+        let text = std::fs::read_to_string(dir.path().join(LOG_FILE)).unwrap();
+        assert!(!text.contains("canary"), "{text}");
+        assert!(text.contains("tile span kept"));
     }
 
     #[test]

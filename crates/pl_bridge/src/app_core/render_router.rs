@@ -59,6 +59,10 @@ impl RenderPoolHandle {
     }
 
     /// Runs `f` with the pool (O(1) read lock); `None` after shutdown.
+    #[allow(
+        dead_code,
+        reason = "used by DocumentSession, CanvasBackend and ExportController (Tasks E10, E11, E15) and the seams' install_session (test-seams)"
+    )]
     pub(crate) fn with_pool<R>(&self, f: impl FnOnce(&RenderPool) -> R) -> Option<R> {
         self.pool.read().ok().and_then(|p| p.as_ref().map(f))
     }
@@ -68,22 +72,35 @@ impl RenderPoolHandle {
     /// queued searches unanswered (`RenderPool::request_search`; under `Pressure` they are dropped),
     /// so E10 re-sends a find's in-flight pages when the count moves; its 10 s re-send covers the
     /// common cause, a full Prefetch lane.
+    #[allow(
+        dead_code,
+        reason = "called on window visibility changes by CanvasBackend (Task E11)"
+    )]
     pub(crate) fn set_memory_mode(&self, mode: MemoryMode) {
         self.with_pool(|p| p.set_memory_mode(mode));
         self.mode_changes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// How many times `set_memory_mode` ran (O(1)).
+    #[allow(dead_code, reason = "read by the find state machine (Task E10)")]
     pub(crate) fn mode_changes(&self) -> u64 {
         self.mode_changes.load(Ordering::Relaxed)
     }
 
     /// A fresh session-local document key.
+    #[allow(
+        dead_code,
+        reason = "used by DocumentSession (Task E10) and the seams' install_session (test-seams)"
+    )]
     pub(crate) fn next_key(&self) -> DocKey {
         DocKey(self.next.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Sends every event of `key` to `sink` until `unroute`.
+    #[allow(
+        dead_code,
+        reason = "used by DocumentSession (Task E10) and the seams' install_session (test-seams)"
+    )]
     pub(crate) fn route(&self, key: DocKey, sink: Weak<dyn RenderSink>) {
         if let Ok(mut t) = self.routes.lock() {
             t.insert(key, sink);
@@ -91,6 +108,10 @@ impl RenderPoolHandle {
     }
 
     /// Stops routing `key`.
+    #[allow(
+        dead_code,
+        reason = "used by DocumentSession (Task E10) and the seams' install_session (test-seams)"
+    )]
     pub(crate) fn unroute(&self, key: DocKey) {
         if let Ok(mut t) = self.routes.lock() {
             t.remove(&key);

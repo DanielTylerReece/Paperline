@@ -27,6 +27,7 @@ Module {
             isPropertyConstant: true
         }
     }
+    Component { file: "sync_status.cxxqt.h"; name: "paperline::bridge::SyncStatus"; accessSemantics: "reference"; prototype: "QObject" }
     Component {
         file: "library.cxxqt.h"
         lineNumber: 30

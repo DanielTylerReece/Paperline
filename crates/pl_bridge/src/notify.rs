@@ -5,14 +5,21 @@
 //! closure on the Qt thread (`CxxQtThread::queue(..).ok()`). That closure calls
 //! [`GuiNotifier::drain_into`], which clears the flag *before* taking the messages, so a message
 //! pushed during a drain wakes the GUI again and nothing is lost.
+//!
+//! The ready list is a crossbeam *list* channel with an atomic length cap, not an array channel of
+//! `READY_CAPACITY` slots: an array channel allocates and touches every slot up front (64 KiB for
+//! `u32`, about 0.5-0.9 MiB for 100-200-byte message enums, per QObject and per document window),
+//! while the list grows in blocks of 31 messages with what is actually waiting.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender};
 
-/// Ready-list capacity per QObject. A full list drops the message and counts it. Every message
-/// type in the bridge is either a hint whose state also lives in a snapshot or bounded by the work
-/// that produced it, so the owner re-reads its snapshot on drain and no state is lost.
+/// Ready-list bound per QObject (an upper bound only: nothing is allocated for it up front). A full
+/// list drops the message and counts it. Every message type in the bridge is either a hint whose
+/// state also lives in a snapshot or bounded by the work that produced it, so the owner re-reads its
+/// snapshot on drain and no state is lost. 4096 leaves room for the largest burst a frame can see
+/// (a thousand-document library's thumbnails or row diffs, E5) while bounding a stalled GUI thread.
 pub const READY_CAPACITY: usize = 4096;
 
 /// Wakes the GUI thread once; returns `false` when the QObject is gone.
@@ -24,6 +31,8 @@ struct Shared<M> {
     /// `send` learns the same from the channel; crossbeam-channel 0.5.17 has no public
     /// `Sender::is_disconnected` for the message-less `poke`.
     closed: AtomicBool,
+    /// Messages sent and not yet drained (the cap's count).
+    queued: AtomicUsize,
     dropped: AtomicU64,
     tx: Sender<M>,
     waker: Waker,
@@ -57,10 +66,11 @@ impl<M> Drop for GuiNotifier<M> {
 impl<M: Send + 'static> GuiNotifier<M> {
     /// A notifier whose `waker` queues one drain on the GUI thread.
     pub fn new(waker: Waker) -> GuiNotifier<M> {
-        let (tx, rx) = crossbeam_channel::bounded(READY_CAPACITY);
+        let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Shared {
             pending: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             tx,
             waker,
@@ -83,7 +93,12 @@ impl<M: Send + 'static> GuiNotifier<M> {
     pub fn drain_into(&self, out: &mut Vec<M>) {
         // Clear first: a push that lands after this store wakes the GUI again (no lost wake-up).
         self.shared.pending.store(false, Ordering::SeqCst);
+        let before = out.len();
         out.extend(self.rx.try_iter());
+        // Each drained message was counted by its sender before it was sent, so this never underflows.
+        self.shared
+            .queued
+            .fetch_sub(out.len() - before, Ordering::AcqRel);
     }
 
     /// Messages dropped because the ready list was full.
@@ -95,12 +110,16 @@ impl<M: Send + 'static> GuiNotifier<M> {
 impl<M: Send + 'static> GuiSender<M> {
     /// Pushes one message and wakes the GUI thread unless a wake is already pending. Never blocks.
     pub fn send(&self, msg: M) {
-        match self.shared.tx.try_send(msg) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(_)) => return,
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.shared.queued.fetch_add(1, Ordering::AcqRel) >= READY_CAPACITY {
+            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        } else if self.shared.tx.send(msg).is_err() {
+            // The notifier went away after the check above (an unbounded send fails only then).
+            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+            return;
         }
         self.wake();
     }
@@ -203,6 +222,23 @@ mod tests {
         let mut out = Vec::new();
         notifier.drain_into(&mut out);
         assert_eq!(out.len(), READY_CAPACITY);
+    }
+
+    #[test]
+    fn draining_makes_room_again() {
+        let (_wakes, waker) = counting(true);
+        let notifier = GuiNotifier::<usize>::new(waker);
+        let tx = notifier.sender();
+        let mut out = Vec::new();
+        for round in 0..3 {
+            for i in 0..READY_CAPACITY {
+                tx.send(i);
+            }
+            out.clear();
+            notifier.drain_into(&mut out);
+            assert_eq!(out.len(), READY_CAPACITY, "round {round}");
+        }
+        assert_eq!(notifier.dropped(), 0);
     }
 
     #[test]

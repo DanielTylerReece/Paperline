@@ -12,28 +12,36 @@ static CANVAS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static LISTENERS: Mutex<Vec<Box<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
 
 /// The `SyncStatus` override (E4 defines the fields), if a test set one.
+#[allow(dead_code, reason = "read by SyncStatus (Task E4)")]
 pub(crate) fn sync_override() -> Option<serde_json::Value> {
     SYNC.load_full().map(|v| (*v).clone())
 }
 
 /// The `DeviceController` override (E9 defines the fields), if a test set one.
+#[allow(dead_code, reason = "read by DeviceController (Task E9)")]
 pub(crate) fn device_override() -> Option<serde_json::Value> {
     DEVICE.load_full().map(|v| (*v).clone())
 }
 
 /// The `SettingsModel` override (E3 applies `loadError`, `saveError`, `saveErrorReason`; E8's
 /// tests show the settings-file notices with it), if a test set one.
+#[allow(dead_code, reason = "read by SettingsModel (Task E3)")]
 pub(crate) fn settings_override() -> Option<serde_json::Value> {
     SETTINGS.load_full().map(|v| (*v).clone())
 }
 
 /// The canvas override (E11 reads `pagePartial`, so E14's test can show the over-budget notice without a 24 MiB
 /// page), if a test set one.
+#[allow(dead_code, reason = "read by CanvasBackend::page_partial (Task E11)")]
 pub(crate) fn canvas_override() -> Option<serde_json::Value> {
     CANVAS.load_full().map(|v| (*v).clone())
 }
 
 /// Calls `f` whenever a test changes an override.
+#[allow(
+    dead_code,
+    reason = "subscribed by SettingsModel, SyncStatus, DeviceController and CanvasBackend (Tasks E3, E4, E9, E11)"
+)]
 pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
     if let Ok(mut l) = LISTENERS.lock() {
         l.push(f);
@@ -41,6 +49,10 @@ pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
 }
 
 /// Sets an override from JSON text; `false` when seams are off or the text is not a JSON object.
+#[allow(
+    dead_code,
+    reason = "called by ffi_core's seam_sync_status, seam_device, seam_settings and seam_canvas (Task E1b, Step 15)"
+)]
 pub(crate) fn set_override(which: Which, json: &str) -> bool {
     if !cfg!(feature = "test-seams") {
         return false;
@@ -65,6 +77,10 @@ pub(crate) fn set_override(which: Which, json: &str) -> bool {
 
 /// Which override.
 #[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "named by ffi_core's seam_* functions (Task E1b, Step 15)"
+)]
 pub(crate) enum Which {
     Sync,
     Device,
@@ -75,6 +91,10 @@ pub(crate) enum Which {
 /// A small synthetic PDF: `pages` pages of `width_pt` × `height_pt`, a grey bar near the bottom,
 /// optional Helvetica text "Paperline seam page <n>" (base-14, not embedded) and, on page 1,
 /// optional links (an `https://example.org/paperline` URI and a jump to the last page).
+#[allow(
+    dead_code,
+    reason = "the payload of install_library (test-seams builds; called from ffi_core::seam_library, Task E1b, Step 15)"
+)]
 pub(crate) fn synthetic_pdf(
     pages: u32,
     width_pt: f32,
@@ -217,6 +237,10 @@ mod synthetic {
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
     /// as the account's store, as if a mirror had finished.
+    #[allow(
+        dead_code,
+        reason = "called by ffi_core::seam_library (Task E1b, Step 15)"
+    )]
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -348,6 +372,10 @@ mod synthetic {
     /// A canvas-only session for `doc_id` of the installed library, so canvas tests (E11-E13) can
     /// draw a document without a `DocumentSession`. No wake closure is installed: tests call
     /// `update()` on the canvas themselves. Returns the session id.
+    #[allow(
+        dead_code,
+        reason = "called by ffi_core::seam_session (Task E1b, Step 15) for the canvas tests of Tasks E11-E13"
+    )]
     pub(crate) fn install_session(core: &Core, doc_id: &str) -> Result<u64, String> {
         let doc =
             DocId(uuid::Uuid::parse_str(doc_id).map_err(|_| "parse the document id".to_owned())?);
