@@ -221,6 +221,14 @@ else
 fi
 reset_to_start
 
+# The self-test proves bench-gate at its global limits, so the clone drops bench-noise.toml (Task G4): no probe below
+# edits a listed case, and once keep_cases below drops a pl-render case, an entry for it would be stale.
+if [[ -e bench-noise.toml ]]; then
+  git rm --quiet -- bench-noise.toml
+  # --no-verify: a setup commit, not a check (the hook is tested above and below).
+  git commit --quiet --no-verify -m 'test: the self-test clone has no bench-noise.toml allowances'
+fi
+
 # Bench gate. Every probe below edits only pl-render's level_scale and level_for (their cases, or level_scale's body),
 # so each run is restricted to pl-render with BENCH_GATE_ONLY_PACKAGE (bench_gate_only, which also checks the run said
 # so). Every CI job but guardrails refuses that switch, so the CI bench-gate job always compares every crate; the check
