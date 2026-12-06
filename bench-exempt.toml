@@ -236,5 +236,11 @@ reason = "test double behind the `fake` feature, never in a product build; exerc
 path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::banner"
 reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
 
+[[exempt_macro]]
+file = "crates/pl-device/src/ssh/templates.rs"
+macro = "include"
+invocation = 1
+reason = "includes the generated backup_lines.rs from OUT_DIR: four constants (BUNDLED_ROOTS and three command lines) written by build.rs from tablet-backup-set.toml, no functions; the lines are checked by the ssh::templates unit tests and the readonly-gate R5 scan of build.rs"
+
 # --- pl-testkit ---
 # (none: pl-testkit is test support and skipped by crate, index CA13)
