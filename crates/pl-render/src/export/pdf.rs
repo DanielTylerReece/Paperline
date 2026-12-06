@@ -275,6 +275,8 @@ fn write_part(
     let mut map: Option<PdfGraftMap> = None;
     let mut fonts = Fonts::new(&job.fonts);
     let mut font_objs: HashMap<FontFace, PdfObject> = HashMap::new();
+    // Element visits left for copying page resources ([`COPY_BUDGET`], one per export).
+    let mut copy_left = COPY_BUDGET;
     let mut approximated = false;
     // (output page, source page) of every grafted page.
     let mut grafted: Vec<(u32, u32)> = Vec::new();
@@ -312,7 +314,13 @@ fn write_part(
         let mut overlay = Overlay::new(&vp, &pg)?;
         overlay.draw(&mut out, &mut fonts, &vp)?;
         approximated |= vp.truncated || overlay.stats.approximated();
-        overlay.attach(&mut out, &mut pg, &mut fonts, &mut font_objs)?;
+        overlay.attach(
+            &mut out,
+            &mut pg,
+            &mut fonts,
+            &mut font_objs,
+            &mut copy_left,
+        )?;
         progress(index + 1, total);
     }
     if let (Some(src), Some(map)) = (source.as_ref(), map.as_mut()) {
@@ -921,15 +929,17 @@ impl Overlay {
 
     /// Adds what was drawn to `pg`: a copy of its resources (the page's own entries kept, so
     /// resources shared with other pages or inherited are never changed in place; its direct
-    /// dictionaries and arrays copied too, see [`copy_direct`]) with Paperline's ExtGStates,
-    /// forms, images and fonts under the overlay's prefix, and the content stream appended as an
-    /// overlay. A page with nothing drawn is left untouched.
+    /// dictionaries and arrays copied too, see [`copy_direct`], within what is `copy_left` of the
+    /// export's [`COPY_BUDGET`]) with Paperline's ExtGStates, forms, images and fonts under the
+    /// overlay's prefix, and the content stream appended as an overlay. A page with nothing drawn
+    /// is left untouched.
     fn attach(
         self,
         out: &mut PdfDocument,
         pg: &mut PdfPage,
         fonts: &mut Fonts<'_>,
         font_objs: &mut HashMap<FontFace, PdfObject>,
+        copy_left: &mut u64,
     ) -> Result<(), RenderError> {
         if self.ops.is_empty() {
             return Ok(());
@@ -938,7 +948,7 @@ impl Overlay {
         let (content, gss, forms) = self.ops.finish();
         let mut page_obj = pg.object();
         let resources = match page_obj.get_dict_inheritable("Resources")? {
-            Some(r) if r.is_dict()? => copy_direct(&r, 0)?,
+            Some(r) if r.is_dict()? => copy_direct(&r, 0, copy_left)?,
             _ => out.new_dict()?,
         };
         // An indirect object, which the page and every form share.
@@ -1022,9 +1032,31 @@ impl Overlay {
 /// comes near it (real resources nest two or three levels).
 const MAX_COPY_DEPTH: u32 = 64;
 
+/// Element visits one export's resource copies ([`copy_direct`]) may make in all: one per
+/// dictionary or array copied plus one per entry or element it holds. Each visit is a few MuPDF
+/// calls, so this bounds the time (about a second) and the memory a hostile file's huge direct
+/// array in a shared `/Resources` can cost, copied once per inked page; real resources are a few
+/// dozen elements a page. Past it the export fails with [`RenderError::MuPdf`] and writes no
+/// file. Kept apart from `pdf_annots`' `REACH_BUDGET`, which degrades by leaving annotations out:
+/// a copy cannot be left half done, and a large resources tree must not starve the annotations.
+const COPY_BUDGET: u64 = 1_000_000;
+
+/// The error an export over [`COPY_BUDGET`] fails with.
+const COPY_BUDGET_ERROR: &str =
+    "the source's page resources are too large to copy: over 1,000,000 elements in one export";
+
+/// Takes `n` element visits from `left`, or fails without taking any.
+fn spend(left: &mut u64, n: u64) -> Result<(), RenderError> {
+    *left = left
+        .checked_sub(n)
+        .ok_or_else(|| RenderError::MuPdf(COPY_BUDGET_ERROR.into()))?;
+    Ok(())
+}
+
 /// A copy of the dictionary or array `obj` (resolved when it is a reference) in which every
 /// direct dictionary and array it holds, at any depth, is copied too; references stay references
-/// and other values are shared (MuPDF never changes them).
+/// and other values are shared (MuPDF never changes them). Every container copied costs one visit
+/// from `left` plus one per entry or element (see [`COPY_BUDGET`]).
 ///
 /// Why: when MuPDF renumbers objects on save it rewrites the references inside each live object
 /// in place, once per object holding them. A direct dictionary held by two objects (two pages'
@@ -1034,33 +1066,36 @@ const MAX_COPY_DEPTH: u32 = 64;
 ///
 /// # Errors
 ///
-/// `MuPdf` past [`MAX_COPY_DEPTH`] or for a MuPDF failure.
-fn copy_direct(obj: &PdfObject, depth: u32) -> Result<PdfObject, RenderError> {
+/// `MuPdf` past [`MAX_COPY_DEPTH`], when `left` runs out, or for a MuPDF failure.
+fn copy_direct(obj: &PdfObject, depth: u32, left: &mut u64) -> Result<PdfObject, RenderError> {
     if depth > MAX_COPY_DEPTH {
         return Err(RenderError::MuPdf("resources nested too deeply".into()));
     }
     let own = |v: &PdfObject| -> Result<bool, RenderError> {
         Ok(!v.is_indirect()? && (v.is_dict()? || v.is_array()?))
     };
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX).saturating_add(1);
     if obj.is_dict()? {
+        spend(left, count(obj.dict_len()?))?;
         let mut copy = obj.copy_dict()?;
         for i in 0..copy.dict_len()? {
             let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("resources".into()))?;
             if let (Some(key), Some(val)) = (copy.get_dict_key(i)?, copy.get_dict_val(i)?)
                 && own(&val)?
             {
-                copy.dict_put(key, copy_direct(&val, depth + 1)?)?;
+                copy.dict_put(key, copy_direct(&val, depth + 1, left)?)?;
             }
         }
         Ok(copy)
     } else if obj.is_array()? {
+        spend(left, count(obj.len()?))?;
         let mut copy = obj.copy_array()?;
         for i in 0..copy.len()? {
             let i = i32::try_from(i).map_err(|_| RenderError::MuPdf("resources".into()))?;
             if let Some(val) = copy.get_array(i)?
                 && own(&val)?
             {
-                copy.array_put(i, copy_direct(&val, depth + 1)?)?;
+                copy.array_put(i, copy_direct(&val, depth + 1, left)?)?;
             }
         }
         Ok(copy)
@@ -1163,7 +1198,7 @@ mod tests {
             .unwrap()
             .dict_put("F1", font.clone())
             .unwrap();
-        let copy = copy_direct(&res, 0).unwrap();
+        let copy = copy_direct(&res, 0, &mut { COPY_BUDGET }).unwrap();
         // Change every nested container of the copy: the original must not see it.
         copy.get_dict("Font")
             .unwrap()
@@ -1222,7 +1257,7 @@ mod tests {
         assert_eq!(f1.as_indirect().unwrap(), font.as_indirect().unwrap());
         // A copy through a reference copies the object it names.
         let shared = doc.add_object(&res).unwrap();
-        let through = copy_direct(&shared, 0).unwrap();
+        let through = copy_direct(&shared, 0, &mut { COPY_BUDGET }).unwrap();
         assert!(!through.is_indirect().unwrap() && through.is_dict().unwrap());
     }
 
@@ -1237,8 +1272,27 @@ mod tests {
             );
             doc.new_object_from_str(&src).unwrap()
         };
-        assert!(copy_direct(&nested(MAX_COPY_DEPTH), 0).is_ok());
-        assert!(copy_direct(&nested(MAX_COPY_DEPTH + 1), 0).is_err());
+        assert!(copy_direct(&nested(MAX_COPY_DEPTH), 0, &mut { COPY_BUDGET }).is_ok());
+        assert!(copy_direct(&nested(MAX_COPY_DEPTH + 1), 0, &mut { COPY_BUDGET }).is_err());
+    }
+
+    #[test]
+    fn copy_direct_spends_one_visit_per_container_and_element_and_stops_at_its_budget() {
+        let doc = PdfDocument::new();
+        // The dictionary: 1 + 2 entries; the array: 1 + 3 elements; the scalar entry costs nothing
+        // more. Seven visits in all.
+        let res = doc.new_object_from_str("<< /A [1 2 3] /B 4 >>").unwrap();
+        let mut left = 10;
+        copy_direct(&res, 0, &mut left).unwrap();
+        assert_eq!(left, 3);
+        let mut exact = 7;
+        assert!(copy_direct(&res, 0, &mut exact).is_ok());
+        assert_eq!(exact, 0);
+        let mut short = 6;
+        match copy_direct(&res, 0, &mut short) {
+            Err(RenderError::MuPdf(m)) => assert_eq!(m, COPY_BUDGET_ERROR),
+            other => panic!("{:?}", other.err()),
+        }
     }
 
     #[test]
@@ -1327,7 +1381,9 @@ mod tests {
         let mut fonts = Fonts::new(&set);
         overlay.draw(&mut out, &mut fonts, &vp).unwrap();
         overlay
-            .attach(&mut out, &mut pg, &mut fonts, &mut HashMap::new())
+            .attach(&mut out, &mut pg, &mut fonts, &mut HashMap::new(), &mut {
+                COPY_BUDGET
+            })
             .unwrap();
         let res = pg.object().get_dict("Resources").unwrap().unwrap();
         let gs = res.get_dict("ExtGState").unwrap().unwrap();

@@ -1331,6 +1331,73 @@ fn a_resources_object_shared_with_a_form_of_the_pages_keeps_its_fonts() {
     }
 }
 
+#[test]
+fn a_hostile_wide_shared_resources_object_fails_the_export_within_its_copy_budget() {
+    // Each inked page copies its resources' direct containers, so a huge direct array in one
+    // shared /Resources costs its size once per page. The export's copy budget is 1,000,000
+    // element visits: two pages of a 350,000-element array fit, three do not, and the export then
+    // fails with a clear error and leaves no file behind.
+    let src = PdfDocument::from_copied_bytes(&pdf::text_pdf(3, 612.0, 792.0, 6)).unwrap();
+    let mut resources = src
+        .find_page(0)
+        .unwrap()
+        .get_dict("Resources")
+        .unwrap()
+        .unwrap();
+    assert!(
+        resources.is_indirect().unwrap(),
+        "one shared resources object"
+    );
+    let wide = src
+        .new_object_from_str(&format!("[{}]", "0 ".repeat(350_000)))
+        .unwrap();
+    resources.dict_put("Wide", wide).unwrap();
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).unwrap();
+    let inked = |n: u32| {
+        let mut p = pdf_page(n, 612.0, 792.0, 0);
+        p.rm_bytes = Some(Arc::from(fixtures::dense_page(1, 200)));
+        p
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let two = run(
+        &dir,
+        Some(bytes.clone()),
+        vec![inked(0), inked(1)],
+        None,
+        false,
+    );
+    let doc = PdfDocument::open(two.to_str().unwrap()).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 2, "two pages fit the budget");
+
+    let dir = tempfile::tempdir().unwrap();
+    let three = job(
+        &dir,
+        Some(bytes),
+        vec![inked(0), inked(1), inked(2)],
+        None,
+        false,
+    );
+    let err = export(
+        &three,
+        &PenRegistry::builtin(),
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    match err {
+        RenderError::MuPdf(m) => assert!(m.contains("too large to copy"), "{m}"),
+        other => panic!("{other}"),
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "src.pdf")
+        .collect();
+    assert!(left.is_empty(), "no output or .part file: {left:?}");
+}
+
 /// A small opaque PNG `w × h`: a red-to-green gradient.
 fn png(w: i32, h: i32) -> Vec<u8> {
     let mut pix =
