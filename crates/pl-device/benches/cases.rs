@@ -5,8 +5,12 @@ macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
             // --- d1: discovery ---
-            // A scripted /28 (RFC 5737 addresses) with one dropbear host: 13 probes, one candidate.
-            // The interface listing runs on a blocking-pool thread and is counted there (`worker:`).
+            // A scripted /30 (RFC 5737 addresses) whose one other host is a dropbear server that
+            // `remarkable` also resolves to: two lookups, the name check, one probe (the sweep
+            // finds the address already claimed), one candidate. One probe because every start
+            // after the first waits for its rate slot on a timer, and the number of timer wake-ups
+            // varies from run to run (13 probes measured 3 % to 10 % apart under Callgrind). The
+            // interface listing runs on a blocking-pool thread and is counted there (`worker:`).
             discovery_scan => pl_device::discover::scan {
                 setup: (
                     pl_bench::rt(),
@@ -15,20 +19,18 @@ macro_rules! cases {
                             .with_iface(pl_device::discover::Iface {
                                 name: "eth0".to_owned(),
                                 addr: std::net::Ipv4Addr::new(192, 0, 2, 2),
-                                prefix: 28,
+                                prefix: 30,
                                 loopback: false,
                                 tunnel: false,
                             })
+                            .with_name("remarkable", std::net::Ipv4Addr::new(192, 0, 2, 1))
                             .with_host(
-                                std::net::Ipv4Addr::new(192, 0, 2, 5),
+                                std::net::Ipv4Addr::new(192, 0, 2, 1),
                                 "SSH-2.0-dropbear_2099.1",
                                 std::time::Duration::ZERO,
                             ),
                     ) as std::sync::Arc<dyn pl_device::discover::Network>,
-                    pl_device::discover::DiscoveryConfig {
-                        rate_per_s: 1_000_000,
-                        ..pl_device::discover::DiscoveryConfig::default()
-                    },
+                    pl_device::discover::DiscoveryConfig::default(),
                     tokio_util::sync::CancellationToken::new(),
                 ),
                 run: |input: &(

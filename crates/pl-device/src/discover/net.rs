@@ -20,8 +20,12 @@ pub(crate) struct RealNetwork;
 
 impl Network for RealNetwork {
     fn interfaces(&self) -> Vec<Iface> {
-        let Ok(all) = if_addrs::get_if_addrs() else {
-            return Vec::new();
+        let all = match if_addrs::get_if_addrs() {
+            Ok(all) => all,
+            Err(error) => {
+                tracing::debug!(kind = ?error.kind(), "discovery: cannot list the interfaces");
+                return Vec::new();
+            }
         };
         all.iter()
             .filter_map(|iface| to_iface(iface, link_type))
@@ -131,18 +135,51 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(300);
 
-    /// A loopback server that sends `bytes` to the first client and then keeps the socket open
-    /// for `hold`.
-    async fn serve(bytes: Vec<u8>, hold: Duration) -> SocketAddr {
+    /// A loopback server for one client. It sends `bytes`, closes its sending side at once when
+    /// `hold` is zero (otherwise keeps it open), then reads until the client leaves (waiting at
+    /// most `hold`, or 5 s when `hold` is zero). The handle gives the number of bytes the client
+    /// sent, or `usize::MAX` if it was still connected when the wait ended.
+    async fn serve(bytes: Vec<u8>, hold: Duration) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let _ = socket.write_all(&bytes).await;
-                tokio::time::sleep(hold).await;
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return usize::MAX;
+            };
+            let _ = socket.write_all(&bytes).await;
+            if hold.is_zero() {
+                let _ = socket.shutdown().await;
             }
+            let wait = if hold.is_zero() {
+                Duration::from_secs(5)
+            } else {
+                hold
+            };
+            tokio::time::timeout(wait, async {
+                let mut received = 0usize;
+                let mut buf = [0u8; 1024];
+                // EOF, or a reset from a client that closed with unread bytes, ends it.
+                while let Ok(read) = socket.read(&mut buf).await {
+                    if read == 0 {
+                        break;
+                    }
+                    received += read;
+                }
+                received
+            })
+            .await
+            .unwrap_or(usize::MAX)
         });
-        addr
+        (addr, server)
+    }
+
+    /// The tablet-safety property of a probe: it never sends the server a single byte.
+    async fn sent_nothing(server: tokio::task::JoinHandle<usize>) {
+        assert_eq!(
+            server.await.unwrap(),
+            0,
+            "the client sent bytes or stayed connected"
+        );
     }
 
     #[test]
@@ -178,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_the_first_line() {
-        let addr = serve(
+        let (addr, server) = serve(
             b"SSH-2.0-dropbear_2099.1\r\nmore".to_vec(),
             Duration::from_secs(1),
         )
@@ -187,26 +224,51 @@ mod tests {
             read_banner(addr, SHORT).await.as_deref(),
             Some("SSH-2.0-dropbear_2099.1")
         );
+        sent_nothing(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_255_byte_line_with_its_line_end_is_read() {
+        // RFC 4253 §4.2: at most 255 bytes including CR LF. Here the LF is the 255th byte.
+        let text = format!("SSH-2.0-dropbear_{}", "x".repeat(253 - 17));
+        assert_eq!(format!("{text}\r\n").len(), 255);
+        let (addr, server) =
+            serve(format!("{text}\r\n").into_bytes(), Duration::from_secs(1)).await;
+        assert_eq!(read_banner(addr, SHORT).await, Some(text));
+        sent_nothing(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_256_byte_line_is_refused() {
+        let text = format!("SSH-2.0-dropbear_{}", "x".repeat(254 - 17));
+        assert_eq!(format!("{text}\r\n").len(), 256);
+        let (addr, server) =
+            serve(format!("{text}\r\n").into_bytes(), Duration::from_secs(1)).await;
+        assert_eq!(read_banner(addr, SHORT).await, None);
+        sent_nothing(server).await;
     }
 
     #[tokio::test]
     async fn a_line_longer_than_255_bytes_is_refused() {
-        let addr = serve(vec![b'A'; 400], Duration::from_secs(1)).await;
+        let (addr, server) = serve(vec![b'A'; 400], Duration::from_secs(1)).await;
         assert_eq!(read_banner(addr, SHORT).await, None);
+        sent_nothing(server).await;
     }
 
     #[tokio::test]
     async fn a_silent_server_times_out() {
-        let addr = serve(Vec::new(), Duration::from_secs(20)).await;
+        let (addr, server) = serve(Vec::new(), Duration::from_secs(20)).await;
         let started = tokio::time::Instant::now();
         assert_eq!(read_banner(addr, SHORT).await, None);
         assert!(started.elapsed() < Duration::from_secs(5));
+        sent_nothing(server).await;
     }
 
     #[tokio::test]
     async fn a_server_that_closes_without_a_line_gives_none() {
-        let addr = serve(b"SSH-2.0-cut".to_vec(), Duration::ZERO).await;
+        let (addr, server) = serve(b"SSH-2.0-cut".to_vec(), Duration::ZERO).await;
         assert_eq!(read_banner(addr, SHORT).await, None);
+        sent_nothing(server).await;
     }
 
     #[tokio::test]

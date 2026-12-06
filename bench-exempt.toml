@@ -201,6 +201,10 @@ path = "pl_device::discover::FakeNetwork::with_name"
 reason = "test double behind the `fake` feature, never in a product build; a builder that stores one entry"
 
 [[exempt]]
+path = "pl_device::discover::FakeNetwork::with_resolve_delay"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one field"
+
+[[exempt]]
 path = "pl_device::discover::FakeNetwork::connects"
 reason = "test double behind the `fake` feature, never in a product build; a test probe that copies a list"
 
@@ -210,6 +214,10 @@ reason = "test double behind the `fake` feature, never in a product build; a tes
 
 [[exempt]]
 path = "pl_device::discover::FakeNetwork::peak_in_flight"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::lookups"
 reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
 
 [[exempt]]

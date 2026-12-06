@@ -10,7 +10,6 @@ use std::time::Duration;
 use pl_secrets::store::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 mod net;
@@ -24,6 +23,17 @@ const TABLET_BANNER_PREFIX: &str = "SSH-2.0-dropbear_";
 /// The widest subnet ever swept, whatever `DiscoveryConfig::max_prefix` says: bounds the target list
 /// (65,534 addresses per interface) of a misconfigured scan.
 const WIDEST_PREFIX: u8 = 16;
+/// Hard bounds on a scan's limits, whatever the configuration says (like `WIDEST_PREFIX`): at most
+/// 1,000 connections started per second, 256 open at once (well under the usual soft limit of
+/// 1,024 open files) and 120 s in all. Each is a few times the spec's value (200, 64, 30 s).
+const MAX_RATE_PER_S: u32 = 1_000;
+/// See [`MAX_RATE_PER_S`].
+const MAX_CONCURRENCY: usize = 256;
+/// See [`MAX_RATE_PER_S`].
+const MAX_OVERALL: Duration = Duration::from_secs(120);
+/// Each name lookup gives up after this long, so a slow or dead resolver never holds a scan open
+/// longer (and never past the end of the subnet sweep).
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How a tablet address was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,11 +63,11 @@ pub struct DiscoveryConfig {
     pub max_prefix: u8,
     /// Timeout of one TCP connect, and again of the banner read.
     pub connect_timeout: Duration,
-    /// Most connections open at once.
+    /// Most connections open at once: 1 to 256 (values outside count as the nearest).
     pub concurrency: usize,
-    /// Most connections started per second.
+    /// Most connections started per second: 1 to 1,000 (values outside count as the nearest).
     pub rate_per_s: u32,
-    /// The whole scan stops after this long.
+    /// The whole scan stops after this long; at most 120 s (a longer value counts as 120 s).
     pub overall: Duration,
 }
 
@@ -69,6 +79,21 @@ impl Default for DiscoveryConfig {
             concurrency: 64,
             rate_per_s: 200,
             overall: Duration::from_secs(30),
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// This configuration with its limits inside their hard bounds: `rate_per_s` 1 to 1,000,
+    /// `concurrency` 1 to 256, `overall` at most 120 s. (`max_prefix` is bounded where the
+    /// targets are built.)
+    fn bounded(&self) -> DiscoveryConfig {
+        DiscoveryConfig {
+            max_prefix: self.max_prefix,
+            connect_timeout: self.connect_timeout,
+            concurrency: self.concurrency.clamp(1, MAX_CONCURRENCY),
+            rate_per_s: self.rate_per_s.clamp(1, MAX_RATE_PER_S),
+            overall: self.overall.min(MAX_OVERALL),
         }
     }
 }
@@ -118,6 +143,7 @@ pub async fn scan(
     if cancel.is_cancelled() {
         return Vec::new();
     }
+    let cfg = &cfg.bounded();
     let found: Found = Arc::default();
     {
         let work = sweep(net, cfg, Arc::clone(&found));
@@ -129,7 +155,7 @@ pub async fn scan(
             () = work => {}
         }
     }
-    let map = found.lock().map(|m| m.clone()).unwrap_or_default();
+    let map = lock(&found).clone();
     map.into_iter()
         .map(|(addr, banner)| Candidate {
             addr,
@@ -142,28 +168,36 @@ pub async fn scan(
 /// Starts connections no faster than the rate and never more than the limit at once.
 struct Limiter {
     permits: Arc<Semaphore>,
-    ticker: tokio::sync::Mutex<tokio::time::Interval>,
+    /// Shortest time between two starts (one second divided by the rate).
+    period: Duration,
+    /// Earliest time the next connection may start; `None` before the first.
+    next: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Limiter {
     fn new(cfg: &DiscoveryConfig) -> Limiter {
-        let period = (Duration::from_secs(1) / cfg.rate_per_s.max(1)).max(Duration::from_nanos(1));
-        let mut ticker = tokio::time::interval(period);
-        // After a late tick the next one is a full period later: the rate is a ceiling.
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Limiter {
-            // `Semaphore::new` panics above `MAX_PERMITS`.
-            permits: Arc::new(Semaphore::new(
-                cfg.concurrency.clamp(1, Semaphore::MAX_PERMITS),
-            )),
-            ticker: tokio::sync::Mutex::new(ticker),
+            // `scan` already bounded both; clamping again keeps the division and
+            // `Semaphore::new` (which panics above `MAX_PERMITS`) safe whatever the caller.
+            permits: Arc::new(Semaphore::new(cfg.concurrency.clamp(1, MAX_CONCURRENCY))),
+            period: Duration::from_secs(1) / cfg.rate_per_s.clamp(1, MAX_RATE_PER_S),
+            next: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// Waits for a free connection slot, then for the next rate tick.
+    /// Waits for a free connection slot, then until a full period has passed since the previous
+    /// start. The next slot is counted from when this start really happens, so a late wake-up
+    /// never lets the following start come early: the rate is a ceiling. A slot that is already
+    /// due costs no timer.
     async fn slot(&self) -> Option<OwnedSemaphorePermit> {
         let permit = Arc::clone(&self.permits).acquire_owned().await.ok()?;
-        self.ticker.lock().await.tick().await;
+        let mut next = self.next.lock().await;
+        if let Some(at) = *next
+            && at > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(at).await;
+        }
+        *next = Some(tokio::time::Instant::now() + self.period);
         Some(permit)
     }
 }
@@ -172,20 +206,38 @@ async fn sweep(net: Arc<dyn Network>, cfg: &DiscoveryConfig, found: Found) {
     let limiter = Limiter::new(cfg);
     let claimed: Claimed = Arc::default();
     let timeout = cfg.connect_timeout;
+    let lister = Arc::clone(&net);
+    let ifaces = match tokio::task::spawn_blocking(move || list_interfaces(&*lister)).await {
+        Ok(ifaces) => ifaces,
+        Err(error) => {
+            tracing::debug!(
+                panicked = error.is_panic(),
+                "discovery: the interface listing failed"
+            );
+            Vec::new()
+        }
+    };
+    // Set when the subnet sweep is done: a name lookup still running then is abandoned.
+    let sweep_done = CancellationToken::new();
     let names = async {
-        let mut probes = JoinSet::new();
-        for name in NAMES {
-            for addr in net.resolve(name).await {
-                probe(&mut probes, &net, &limiter, &claimed, &found, addr, timeout).await;
+        // Without a scannable subnet no result could be probed: no lookup, so no DNS query.
+        let resolved = if ifaces.iter().any(scannable) {
+            tokio::select! {
+                // A fixed poll order (no random branch choice) keeps the work the same every run.
+                biased;
+                resolved = resolve_names(&*net) => resolved,
+                () = sweep_done.cancelled() => Vec::new(),
             }
+        } else {
+            Vec::new()
+        };
+        let mut probes = JoinSet::new();
+        for addr in local_names(resolved, &ifaces) {
+            probe(&mut probes, &net, &limiter, &claimed, &found, addr, timeout).await;
         }
         while probes.join_next().await.is_some() {}
     };
     let subnets = async {
-        let lister = Arc::clone(&net);
-        let ifaces = tokio::task::spawn_blocking(move || list_interfaces(&*lister))
-            .await
-            .unwrap_or_default();
         let mut probes = JoinSet::new();
         for addr in enumerate_targets(&ifaces, cfg.max_prefix) {
             probe(
@@ -202,8 +254,80 @@ async fn sweep(net: Arc<dyn Network>, cfg: &DiscoveryConfig, found: Found) {
             while probes.try_join_next().is_some() {}
         }
         while probes.join_next().await.is_some() {}
+        sweep_done.cancel();
     };
     tokio::join!(names, subnets);
+}
+
+/// Resolves every name in [`NAMES`] at once, each lookup bounded by [`RESOLVE_TIMEOUT`]. A lookup
+/// that gives up counts as one that found nothing.
+async fn resolve_names(net: &dyn Network) -> Vec<IpAddr> {
+    let lookups = NAMES.map(|name| async move {
+        tokio::time::timeout(RESOLVE_TIMEOUT, net.resolve(name))
+            .await
+            .unwrap_or_default()
+    });
+    futures_util::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The resolved addresses a name probe may use: IPv4 hosts of a scannable interface's own
+/// connected subnet (the real prefix, not the clamped one), so a name probe never leaves the local
+/// network. Everything else is dropped and counted in one debug event, never with an address:
+/// IPv4 inside the subnet of an interface that is never scanned (a tunnel, loopback), other IPv4
+/// (off the LAN), and IPv6. Order is kept.
+fn local_names(resolved: Vec<IpAddr>, ifaces: &[Iface]) -> Vec<IpAddr> {
+    let (mut off_lan, mut tunnel, mut ipv6) = (0usize, 0usize, 0usize);
+    let mut local = Vec::new();
+    for addr in resolved {
+        match addr {
+            IpAddr::V6(_) => ipv6 += 1,
+            IpAddr::V4(v4) => {
+                if ifaces
+                    .iter()
+                    .any(|iface| scannable(iface) && on_link(v4, iface))
+                {
+                    local.push(addr);
+                } else if ifaces.iter().any(|iface| on_link(v4, iface)) {
+                    tunnel += 1;
+                } else {
+                    off_lan += 1;
+                }
+            }
+        }
+    }
+    if off_lan + tunnel + ipv6 > 0 {
+        tracing::debug!(
+            off_lan,
+            tunnel,
+            ipv6,
+            "discovery: name results outside the local subnets were not probed"
+        );
+    }
+    local
+}
+
+/// Interfaces whose subnet may be swept, and whose subnet a name result must be in: not
+/// loopback, not a tunnel, and a prefix with other hosts (/31 and /32 have none; prefix 0 is
+/// not a connected subnet).
+fn scannable(iface: &Iface) -> bool {
+    !iface.loopback && !iface.tunnel && (1..=30).contains(&iface.prefix)
+}
+
+/// True when `addr` is another host of the interface's connected subnet (its real prefix): not
+/// the interface's own address, the network address or the broadcast address.
+fn on_link(addr: Ipv4Addr, iface: &Iface) -> bool {
+    if !(1..=30).contains(&iface.prefix) {
+        return false;
+    }
+    let mask = u32::MAX << (32 - u32::from(iface.prefix));
+    let own = u32::from(iface.addr);
+    let host = u32::from(addr);
+    let network = own & mask;
+    host & mask == network && host != own && host != network && host != (network | !mask)
 }
 
 /// The interface listing, the one job of a scan that runs on a blocking-pool thread. Not inlined:
@@ -223,7 +347,7 @@ async fn probe(
     addr: IpAddr,
     timeout: Duration,
 ) {
-    let fresh = claimed.lock().map(|mut c| c.insert(addr)).unwrap_or(false);
+    let fresh = lock(claimed).insert(addr);
     if !fresh {
         return;
     }
@@ -237,9 +361,8 @@ async fn probe(
         drop(permit);
         if let Some(banner) = banner
             && is_tablet_banner(&banner)
-            && let Ok(mut map) = found.lock()
         {
-            map.insert(addr, banner);
+            lock(&found).insert(addr, banner);
         }
     });
 }
@@ -250,8 +373,7 @@ fn enumerate_targets(ifaces: &[Iface], max_prefix: u8) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for iface in ifaces {
-        // /31 and /32 have no other hosts to scan; prefix 0 is not a connected subnet.
-        if iface.loopback || iface.tunnel || iface.prefix == 0 || iface.prefix > 30 {
+        if !scannable(iface) {
             continue;
         }
         let prefix = u32::from(iface.prefix.max(max_prefix).clamp(WIDEST_PREFIX, 30));
@@ -276,6 +398,16 @@ fn is_tablet_banner(banner: &str) -> bool {
     banner.starts_with(TABLET_BANNER_PREFIX)
 }
 
+/// Locks `mutex`. A poisoned lock (something panicked while holding it) is logged, cleared and
+/// used as it is: every critical section here leaves its map or set consistent.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::debug!("discovery: a result lock was poisoned; recovered");
+        mutex.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 /// A scripted network for tests and benchmarks.
 #[cfg(any(test, feature = "fake"))]
 pub struct FakeNetwork {
@@ -283,6 +415,8 @@ pub struct FakeNetwork {
     hosts: BTreeMap<IpAddr, (String, Duration)>,
     silent_delay: Duration,
     names: BTreeMap<String, Vec<IpAddr>>,
+    resolve_delay: Duration,
+    lookups: std::sync::atomic::AtomicUsize,
     starts: Mutex<Vec<(IpAddr, tokio::time::Instant)>>,
     in_flight: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
@@ -298,6 +432,8 @@ impl FakeNetwork {
             hosts: BTreeMap::new(),
             silent_delay: Duration::ZERO,
             names: BTreeMap::new(),
+            resolve_delay: Duration::ZERO,
+            lookups: std::sync::atomic::AtomicUsize::new(0),
             starts: Mutex::new(Vec::new()),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
@@ -311,9 +447,13 @@ impl FakeNetwork {
     }
 
     /// Adds a host that answers with `banner` after `delay`.
-    pub fn with_host(mut self, addr: Ipv4Addr, banner: &str, delay: Duration) -> FakeNetwork {
-        self.hosts
-            .insert(IpAddr::V4(addr), (banner.to_owned(), delay));
+    pub fn with_host(
+        mut self,
+        addr: impl Into<IpAddr>,
+        banner: &str,
+        delay: Duration,
+    ) -> FakeNetwork {
+        self.hosts.insert(addr.into(), (banner.to_owned(), delay));
         self
     }
 
@@ -323,12 +463,18 @@ impl FakeNetwork {
         self
     }
 
-    /// Makes `name` resolve to `addr`.
-    pub fn with_name(mut self, name: &str, addr: Ipv4Addr) -> FakeNetwork {
+    /// Makes `name` resolve to `addr` (one more address each call).
+    pub fn with_name(mut self, name: &str, addr: impl Into<IpAddr>) -> FakeNetwork {
         self.names
             .entry(name.to_owned())
             .or_default()
-            .push(IpAddr::V4(addr));
+            .push(addr.into());
+        self
+    }
+
+    /// How long every name lookup takes to answer (default: at once).
+    pub fn with_resolve_delay(mut self, delay: Duration) -> FakeNetwork {
+        self.resolve_delay = delay;
         self
     }
 
@@ -352,6 +498,11 @@ impl FakeNetwork {
     pub fn peak_in_flight(&self) -> usize {
         self.peak.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// How many name lookups were started.
+    pub fn lookups(&self) -> usize {
+        self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[cfg(any(test, feature = "fake"))]
@@ -361,7 +512,14 @@ impl Network for FakeNetwork {
     }
 
     fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Vec<IpAddr>> {
-        Box::pin(async move { self.names.get(name).cloned().unwrap_or_default() })
+        Box::pin(async move {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.resolve_delay.is_zero() {
+                tokio::time::sleep(self.resolve_delay).await;
+            }
+            self.names.get(name).cloned().unwrap_or_default()
+        })
     }
 
     fn banner<'a>(&'a self, addr: IpAddr, _timeout: Duration) -> BoxFuture<'a, Option<String>> {
@@ -372,16 +530,14 @@ impl Network for FakeNetwork {
             }
             let now = self.in_flight.fetch_add(1, SeqCst) + 1;
             self.peak.fetch_max(now, SeqCst);
-            let answer = match self.hosts.get(&addr) {
-                Some((banner, delay)) => {
-                    tokio::time::sleep(*delay).await;
-                    Some(banner.clone())
-                }
-                None => {
-                    tokio::time::sleep(self.silent_delay).await;
-                    None
-                }
+            let (answer, delay) = match self.hosts.get(&addr) {
+                Some((banner, delay)) => (Some(banner.clone()), *delay),
+                None => (None, self.silent_delay),
             };
+            // A zero delay answers at once, without a timer.
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.in_flight.fetch_sub(1, SeqCst);
             answer
         })
@@ -406,10 +562,10 @@ mod tests {
         }
     }
 
-    /// Default limits, but with a rate high enough that tests are not slowed by it.
+    /// Default limits, but with the highest rate allowed so that tests are not slowed by it.
     fn fast() -> DiscoveryConfig {
         DiscoveryConfig {
-            rate_per_s: 100_000,
+            rate_per_s: MAX_RATE_PER_S,
             ..DiscoveryConfig::default()
         }
     }
@@ -563,16 +719,333 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_are_probed_even_without_a_matching_subnet() {
+    async fn a_name_without_a_matching_subnet_is_not_probed() {
+        // Inverted from the brief (controller decision, D1 review): a name probe never leaves
+        // the local subnets.
         let net = Arc::new(
             FakeNetwork::new()
                 .with_name("remarkable.local", Ipv4Addr::new(203, 0, 113, 5))
                 .with_host(Ipv4Addr::new(203, 0, 113, 5), DROPBEAR, Duration::ZERO),
         );
         let found = scan(net.clone(), &fast(), CancellationToken::new()).await;
+        assert!(found.is_empty());
+        assert!(net.connects().is_empty());
+    }
+
+    #[tokio::test]
+    async fn names_are_looked_up_only_when_a_subnet_can_be_scanned() {
+        // No scannable interface means no result could pass the check: no lookup (and no DNS
+        // query) at all.
+        let wg = Iface {
+            name: "wg0".to_owned(),
+            addr: Ipv4Addr::new(198, 51, 100, 2),
+            prefix: 24,
+            loopback: false,
+            tunnel: true,
+        };
+        let tunnel_only = Arc::new(FakeNetwork::new().with_iface(wg));
+        scan(tunnel_only.clone(), &fast(), CancellationToken::new()).await;
+        assert_eq!(tunnel_only.lookups(), 0);
+        let lan = Arc::new(FakeNetwork::new().with_iface(eth([192, 0, 2, 2], 30)));
+        scan(lan.clone(), &fast(), CancellationToken::new()).await;
+        assert_eq!(lan.lookups(), NAMES.len());
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_off_lan_is_not_probed() {
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 28))
+                .with_name("remarkable", Ipv4Addr::new(203, 0, 113, 5))
+                .with_host(Ipv4Addr::new(203, 0, 113, 5), DROPBEAR, Duration::ZERO),
+        );
+        let found = scan(net.clone(), &fast(), CancellationToken::new()).await;
+        assert!(found.is_empty());
+        assert_eq!(net.connects().len(), 13, "the sweep only");
+        assert!(!net.connects().contains(&v4(203, 0, 113, 5)));
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_inside_a_subnet_is_probed() {
+        // The interface is a /24 but the sweep is clamped to the /28 around .2, so .200 can only
+        // be reached through the name: the name check uses the real connected subnet.
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 24))
+                .with_name("remarkable.local", Ipv4Addr::new(192, 0, 2, 200))
+                .with_host(Ipv4Addr::new(192, 0, 2, 200), DROPBEAR, Duration::ZERO),
+        );
+        let cfg = DiscoveryConfig {
+            max_prefix: 28,
+            ..fast()
+        };
+        let found = scan(net.clone(), &cfg, CancellationToken::new()).await;
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].addr, v4(203, 0, 113, 5));
-        assert_eq!(net.connects(), vec![v4(203, 0, 113, 5)]);
+        assert_eq!(found[0].addr, v4(192, 0, 2, 200));
+        assert_eq!(net.connects().len(), 14, "13 swept plus the name");
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_name_result_is_dropped() {
+        let six: IpAddr = "2001:db8::5".parse().unwrap();
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 28))
+                .with_name("remarkable.local", six)
+                .with_host(six, DROPBEAR, Duration::ZERO),
+        );
+        let found = scan(net.clone(), &fast(), CancellationToken::new()).await;
+        assert!(found.is_empty());
+        assert!(!net.connects().contains(&six));
+    }
+
+    #[tokio::test]
+    async fn a_name_inside_a_tunnel_or_loopback_subnet_is_not_probed() {
+        let wg = Iface {
+            name: "wg0".to_owned(),
+            addr: Ipv4Addr::new(198, 51, 100, 2),
+            prefix: 24,
+            loopback: false,
+            tunnel: true,
+        };
+        let lo = Iface {
+            name: "lo".to_owned(),
+            addr: Ipv4Addr::new(127, 0, 0, 1),
+            prefix: 8,
+            loopback: true,
+            tunnel: false,
+        };
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(wg)
+                .with_iface(lo)
+                .with_name("remarkable", Ipv4Addr::new(198, 51, 100, 5))
+                .with_name("remarkable.local", Ipv4Addr::new(127, 0, 0, 2))
+                .with_host(Ipv4Addr::new(198, 51, 100, 5), DROPBEAR, Duration::ZERO)
+                .with_host(Ipv4Addr::new(127, 0, 0, 2), DROPBEAR, Duration::ZERO),
+        );
+        let found = scan(net.clone(), &fast(), CancellationToken::new()).await;
+        assert!(found.is_empty());
+        assert!(net.connects().is_empty());
+    }
+
+    /// Log output captured for one test.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_name_results_are_logged_as_counts_only() {
+        let logs = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let wg = Iface {
+            name: "wg0".to_owned(),
+            addr: Ipv4Addr::new(198, 51, 100, 2),
+            prefix: 24,
+            loopback: false,
+            tunnel: true,
+        };
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 28))
+                .with_iface(wg)
+                .with_name("remarkable", Ipv4Addr::new(203, 0, 113, 5))
+                .with_name("remarkable", Ipv4Addr::new(198, 51, 100, 5))
+                .with_name("remarkable.local", "2001:db8::5".parse::<IpAddr>().unwrap())
+                .with_name("remarkable.local", Ipv4Addr::new(192, 0, 2, 5))
+                .with_host(Ipv4Addr::new(192, 0, 2, 5), DROPBEAR, Duration::ZERO),
+        );
+        let found = scan(net, &fast(), CancellationToken::new()).await;
+        assert_eq!(found.len(), 1, "the local result is kept");
+        let text = logs.text();
+        for count in ["off_lan=1", "tunnel=1", "ipv6=1"] {
+            assert!(text.contains(count), "{count} missing from: {text}");
+        }
+        for address in [
+            "203.0.113",
+            "198.51.100",
+            "2001:db8",
+            "192.0.2",
+            "remarkable",
+        ] {
+            assert!(!text.contains(address), "{address} logged: {text}");
+        }
+    }
+
+    #[test]
+    fn limits_above_their_ceilings_count_as_the_ceilings() {
+        let huge = DiscoveryConfig {
+            max_prefix: 22,
+            connect_timeout: Duration::from_millis(300),
+            concurrency: usize::MAX,
+            rate_per_s: u32::MAX,
+            overall: Duration::MAX,
+        }
+        .bounded();
+        assert_eq!(huge.rate_per_s, MAX_RATE_PER_S);
+        assert_eq!(huge.concurrency, MAX_CONCURRENCY);
+        assert_eq!(huge.overall, MAX_OVERALL);
+        let zero = DiscoveryConfig {
+            concurrency: 0,
+            rate_per_s: 0,
+            overall: Duration::ZERO,
+            ..DiscoveryConfig::default()
+        }
+        .bounded();
+        assert_eq!(
+            (zero.rate_per_s, zero.concurrency, zero.overall),
+            (1, 1, Duration::ZERO)
+        );
+        assert_eq!(
+            DiscoveryConfig::default().bounded(),
+            DiscoveryConfig::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_rate_ceiling_holds_for_an_oversized_rate() {
+        let net = Arc::new(FakeNetwork::new().with_iface(eth([192, 0, 2, 2], 28)));
+        let cfg = DiscoveryConfig {
+            rate_per_s: u32::MAX,
+            ..DiscoveryConfig::default()
+        };
+        scan(net.clone(), &cfg, CancellationToken::new()).await;
+        let times = net.start_times();
+        assert_eq!(times.len(), 13);
+        let spread = times[12].duration_since(times[0]);
+        // 12 gaps of at least 1 ms (1,000 per second); 10 % allowed for timer granularity.
+        assert!(
+            spread >= Duration::from_micros(10_800),
+            "13 connects in {spread:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_concurrency_ceiling_holds_for_an_oversized_limit() {
+        // A /23: 509 targets, each taking 1.5 s. Starts come at most 1,000 per second (fewer in
+        // practice: timers round up to whole milliseconds), so well over 256 would be open at once
+        // without the ceiling, and the ceiling is reached as long as 171 start in a second.
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([198, 51, 100, 2], 23))
+                .with_silent_delay(Duration::from_millis(1_500)),
+        );
+        let cfg = DiscoveryConfig {
+            concurrency: usize::MAX,
+            rate_per_s: MAX_RATE_PER_S,
+            ..DiscoveryConfig::default()
+        };
+        scan(net.clone(), &cfg, CancellationToken::new()).await;
+        assert_eq!(net.connects().len(), 509);
+        assert_eq!(
+            net.peak_in_flight(),
+            MAX_CONCURRENCY,
+            "the ceiling, not something lower, was the limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_resolver_does_not_hold_the_scan_open_past_the_sweep() {
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 28))
+                .with_host(Ipv4Addr::new(192, 0, 2, 5), DROPBEAR, Duration::ZERO)
+                .with_resolve_delay(Duration::from_secs(60)),
+        );
+        let cfg = DiscoveryConfig {
+            overall: Duration::from_secs(5),
+            ..fast()
+        };
+        let started = tokio::time::Instant::now();
+        let found = scan(net, &cfg, CancellationToken::new()).await;
+        assert_eq!(found.len(), 1);
+        let took = started.elapsed();
+        assert!(
+            took < RESOLVE_TIMEOUT,
+            "the sweep ended long before; the scan took {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_name_is_given_up_after_the_resolve_timeout() {
+        // The sweep (13 silent hosts of 3.5 s) outlasts the resolve timeout, and the name answers
+        // after it: the name's address (inside the /24, outside the swept /28) is never probed.
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 24))
+                .with_silent_delay(Duration::from_millis(3_500))
+                .with_name("remarkable", Ipv4Addr::new(192, 0, 2, 200))
+                .with_host(Ipv4Addr::new(192, 0, 2, 200), DROPBEAR, Duration::ZERO)
+                .with_resolve_delay(RESOLVE_TIMEOUT + Duration::from_millis(500)),
+        );
+        let cfg = DiscoveryConfig {
+            max_prefix: 28,
+            ..fast()
+        };
+        let found = scan(net.clone(), &cfg, CancellationToken::new()).await;
+        assert!(found.is_empty());
+        assert!(!net.connects().contains(&v4(192, 0, 2, 200)));
+    }
+
+    #[tokio::test]
+    async fn a_hung_resolver_does_not_outlive_cancel() {
+        let net = Arc::new(
+            FakeNetwork::new()
+                .with_iface(eth([192, 0, 2, 2], 28))
+                .with_silent_delay(Duration::from_secs(20))
+                .with_resolve_delay(Duration::from_secs(60)),
+        );
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let started = tokio::time::Instant::now();
+        assert!(scan(net, &fast(), cancel).await.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_recovered_and_cleared() {
+        let mutex = Arc::new(Mutex::new(vec![1]));
+        let holder = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock(&mutex), vec![1]);
+        assert!(!mutex.is_poisoned());
     }
 
     #[tokio::test]
