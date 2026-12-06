@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,8 @@ pub const MANIFEST_TAIL: &str = "; do if [ -e \"$r\" ]; then find \"$r\" -type f
 /// Tail of the symlink-list command: one path per line.
 pub const LINKS_TAIL: &str =
     "; do if [ -e \"$r\" ]; then find \"$r\" -type l || s=1; fi; done; exit $s";
-/// Tail of the size command: `<KiB><tab><root>` per existing root.
+/// Tail of the size command: `<KiB><tab><root>` per existing root. Like BusyBox `du -sk`, the
+/// fixture reports the blocks the files occupy, so a sparse file counts far less than its size.
 pub const SIZE_TAIL: &str = "; do if [ -e \"$r\" ]; then du -sk \"$r\" || s=1; fi; done; exit $s";
 
 struct State {
@@ -45,6 +46,37 @@ struct State {
     stall_auth: AtomicBool,
     /// Commands of the exec channels the client closed, in order.
     closed: Mutex<Vec<String>>,
+    /// Bytes appended to the manifest command's output and its exit status (`tamper_manifest`).
+    tamper: Mutex<(Vec<u8>, u32)>,
+    /// The same for the symlink-list command (`tamper_links`).
+    tamper_links: Mutex<(Vec<u8>, u32)>,
+    /// The same for the size command (`tamper_size`).
+    tamper_size: Mutex<(Vec<u8>, u32)>,
+    /// Set by `escape_names_like_gnu`: the manifest escapes names as GNU coreutils does.
+    gnu_escapes: AtomicBool,
+    /// Set by `stall_manifest`: the manifest command sends this many bytes, then nothing.
+    stall_manifest: Mutex<Option<usize>>,
+}
+
+impl State {
+    fn new(root: &Path, password: &str) -> State {
+        State {
+            root: root.to_path_buf(),
+            password: password.to_owned(),
+            writes: AtomicU32::new(0),
+            auths: AtomicU32::new(0),
+            execs: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
+            refuse_exec: AtomicBool::new(false),
+            stall_auth: AtomicBool::new(false),
+            closed: Mutex::new(Vec::new()),
+            tamper: Mutex::new((Vec::new(), 0)),
+            tamper_links: Mutex::new((Vec::new(), 0)),
+            tamper_size: Mutex::new((Vec::new(), 0)),
+            gnu_escapes: AtomicBool::new(false),
+            stall_manifest: Mutex::new(None),
+        }
+    }
 }
 
 /// The fake tablet. Dropping it stops the server.
@@ -79,17 +111,7 @@ impl SshFixture {
             auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
-        let state = Arc::new(State {
-            root: tree.to_path_buf(),
-            password: password.to_owned(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        });
+        let state = Arc::new(State::new(tree, password));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shared = Arc::clone(&state);
@@ -177,6 +199,36 @@ impl SshFixture {
             pump.abort();
         }
     }
+
+    /// Makes the tablet misbehave: `extra` is appended to the output of the backup manifest
+    /// command, which then exits with `exit`. For tests of hostile or failing tablets.
+    pub fn tamper_manifest(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// Like `tamper_manifest`, for the backup symlink-list command.
+    pub fn tamper_links(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper_links.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// Like `tamper_manifest`, for the backup size command.
+    pub fn tamper_size(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper_size.lock().unwrap() = (extra.to_vec(), exit);
+    }
+
+    /// From now on, the manifest command prints names as GNU coreutils `sha256sum` does: a name
+    /// holding a backslash, newline or carriage return is escaped (`\\`, `\n`, `\r`) and its line
+    /// starts with a backslash. By default the fixture prints names raw, as BusyBox does.
+    pub fn escape_names_like_gnu(&self) {
+        self.state.gnu_escapes.store(true, SeqCst);
+    }
+
+    /// From now on, the backup manifest command sends only the first `after` bytes of its
+    /// output and then nothing: no exit status and no end of output, as a tablet that stopped
+    /// mid-stream would. For tests that cut a running command (cancel, lost connection).
+    pub fn stall_manifest(&self, after: usize) {
+        *self.state.stall_manifest.lock().unwrap() = Some(after);
+    }
 }
 
 impl Drop for SshFixture {
@@ -259,6 +311,15 @@ impl server::Handler for Conn {
         }
         let (output, code) = run_command(&self.state, &command);
         session.channel_success(id)?;
+        let stall = *self.state.stall_manifest.lock().unwrap();
+        if let Some(after) = stall
+            && shaped(&command, MANIFEST_TAIL).is_some()
+        {
+            // Part of the output, then silence: the channel stays open with no exit status.
+            let part = output.get(..after.min(output.len())).unwrap_or_default();
+            session.data(id, part.to_vec())?;
+            return Ok(());
+        }
         session.data(id, output)?;
         session.exit_status_request(id, code)?;
         session.eof(id)?;
@@ -503,14 +564,28 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
             for (rel, kind) in walk(&state.root, root) {
                 if kind == Kind::File {
                     let bytes = std::fs::read(state.root.join(&rel)).unwrap_or_default();
+                    let gnu = state.gnu_escapes.load(SeqCst) && rel.contains(['\\', '\n', '\r']);
+                    if gnu {
+                        out.push(b'\\');
+                    }
                     out.extend_from_slice(hex(&Sha256::digest(&bytes)).as_bytes());
                     out.extend_from_slice(b"  ");
-                    out.extend_from_slice(rel.as_bytes());
+                    if gnu {
+                        let escaped = rel
+                            .replace('\\', "\\\\")
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r");
+                        out.extend_from_slice(escaped.as_bytes());
+                    } else {
+                        out.extend_from_slice(rel.as_bytes());
+                    }
                     out.push(b'\n');
                 }
             }
         }
-        return (out, 0);
+        let (extra, exit) = state.tamper.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     if let Some(roots) = shaped(command, LINKS_TAIL) {
         let mut out = Vec::new();
@@ -522,7 +597,9 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
                 }
             }
         }
-        return (out, 0);
+        let (extra, exit) = state.tamper_links.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     if let Some(roots) = shaped(command, SIZE_TAIL) {
         let mut out = String::new();
@@ -530,18 +607,22 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
             if !state.root.join(root).exists() {
                 continue;
             }
+            // Allocated blocks (512-byte units), as BusyBox `du` counts, not the files' sizes.
             let bytes: u64 = walk(&state.root, root)
                 .into_iter()
                 .filter(|(_, kind)| *kind == Kind::File)
                 .map(|(rel, _)| {
                     std::fs::metadata(state.root.join(rel))
-                        .map(|m| m.len())
+                        .map(|m| m.blocks() * 512)
                         .unwrap_or(0)
                 })
                 .sum();
             out.push_str(&format!("{}\t{root}\n", bytes.div_ceil(1024)));
         }
-        return (out.into_bytes(), 0);
+        let mut out = out.into_bytes();
+        let (extra, exit) = state.tamper_size.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     state.writes.fetch_add(1, SeqCst);
     (Vec::new(), 127)
@@ -563,6 +644,17 @@ fn safe(path: &str) -> bool {
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// An absolute path an SFTP client asked for, mapped into the tree: like a real SFTP server the
+/// fixture serves any name (a backslash included), but never one with a `..` component or a
+/// control character, so nothing outside the tree is reachable.
+fn map_sftp_path(root: &Path, path: &str) -> Option<PathBuf> {
+    let rel = path.strip_prefix('/')?;
+    let plain = !rel.is_empty()
+        && rel.split('/').all(|part| part != "..")
+        && !rel.chars().any(char::is_control);
+    plain.then(|| root.join(rel))
 }
 
 /// An absolute tablet path mapped into the tree, or `None` when it is not a plain safe path.
@@ -651,7 +743,7 @@ impl russh_sftp::server::Handler for Sftp {
             self.state.writes.fetch_add(1, SeqCst);
             return Err(StatusCode::PermissionDenied);
         }
-        let local = map_path(&self.state.root, &filename).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &filename).ok_or(StatusCode::NoSuchFile)?;
         let file = std::fs::File::open(local).map_err(|_| StatusCode::NoSuchFile)?;
         self.next += 1;
         let handle = format!("h{}", self.next);
@@ -690,7 +782,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
         let meta = std::fs::symlink_metadata(local).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
@@ -699,7 +791,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
-        let local = map_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
+        let local = map_sftp_path(&self.state.root, &path).ok_or(StatusCode::NoSuchFile)?;
         let target = std::fs::read_link(local).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Name {
             id,
@@ -801,10 +893,17 @@ pub fn tablet_tree(root: &Path, docs: u32, seed: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A fixture plus the runtime it lives on, for benchmarks (`setup:` builds one per iteration).
+/// A fixture serving from a thread of its own plus a client runtime, for benchmarks (`setup:`
+/// builds one per iteration). The fixture's server work (key exchange, the commands' directory
+/// walks, SFTP) never runs on the thread a bench case measures, so a case measures the client
+/// alone: the server's allocations and instructions neither count nor move it.
 pub struct BenchRig {
+    /// The client runtime; bench cases run on it with `block_on`.
     runtime: tokio::runtime::Runtime,
+    /// Dropped before `_server`, which it runs on: its tasks are aborted first.
     fixture: SshFixture,
+    /// The fixture's runtime: one worker thread of its own, kept alive with the rig.
+    _server: tokio::runtime::Runtime,
     _tree: tempfile::TempDir,
     dest: tempfile::TempDir,
 }
@@ -813,25 +912,42 @@ impl BenchRig {
     /// Password of the fixture's `root` user.
     pub const PASSWORD: &'static str = "fixture-password";
 
-    /// A current-thread runtime, a small tablet tree (2 documents) and a fixture serving it.
+    /// A current-thread client runtime, a small tablet tree (2 documents) and a fixture serving
+    /// it from a one-worker runtime of its own.
+    ///
+    /// The client runtime has one blocking-pool thread. A backup hands every local file
+    /// operation to that pool; with more allowed, how many threads tokio starts depends on
+    /// whether the last one has gone idle yet, so each bench run allocated a different amount
+    /// (thread stacks and the pool's bookkeeping) and the DHAT totals moved between runs. One
+    /// thread runs the same work in the same order.
     pub fn start() -> BenchRig {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("bench-rig-fixture")
             .enable_all()
             .build()
             .unwrap();
         let tree = tempfile::tempdir().unwrap();
         tablet_tree(tree.path(), 2, 7).unwrap();
-        let fixture = runtime.block_on(SshFixture::start(tree.path(), BenchRig::PASSWORD));
+        // `start` spawns the server's tasks onto `server`, whose worker keeps serving after it
+        // returns.
+        let fixture = server.block_on(SshFixture::start(tree.path(), BenchRig::PASSWORD));
         BenchRig {
             runtime,
             fixture,
+            _server: server,
             _tree: tree,
             dest: tempfile::tempdir().unwrap(),
         }
     }
 
-    /// Runs a client future on the same runtime as the server (a different runtime would never
-    /// poll the server, and the client would hang).
+    /// Runs a client future on the client runtime. The fixture serves from its own thread, so
+    /// nothing else needs to be polled.
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
@@ -870,17 +986,7 @@ mod tests {
     fn commands_outside_the_known_shapes_are_counted() {
         let dir = tempfile::tempdir().unwrap();
         tablet_tree(dir.path(), 1, 1).unwrap();
-        let state = State {
-            root: dir.path().to_path_buf(),
-            password: String::new(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        };
+        let state = State::new(dir.path(), "");
         assert_eq!(
             run_command(&state, "cat /sys/devices/soc0/machine"),
             (b"reMarkable 2.0\n".to_vec(), 0)
@@ -903,17 +1009,7 @@ mod tests {
     fn the_manifest_shape_hashes_regular_files_only() {
         let dir = tempfile::tempdir().unwrap();
         tablet_tree(dir.path(), 1, 1).unwrap();
-        let state = State {
-            root: dir.path().to_path_buf(),
-            password: String::new(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        };
+        let state = State::new(dir.path(), "");
         let command =
             format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");
         let (out, code) = run_command(&state, &command);
@@ -936,6 +1032,122 @@ mod tests {
             links,
             b"etc/systemd/system/multi-user.target.wants/rmfakecloud-proxy.service\n".to_vec()
         );
+    }
+
+    #[test]
+    fn tampering_changes_only_the_manifest_command() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State::new(dir.path(), "");
+        *state.tamper.lock().unwrap() = (b"extra\n".to_vec(), 123);
+        let (out, code) = run_command(&state, &format!("{LOOP_HEAD}etc/hosts{MANIFEST_TAIL}"));
+        assert_eq!(code, 123);
+        assert!(
+            out.ends_with(b"  etc/hosts\nextra\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(
+            run_command(&state, &format!("{LOOP_HEAD}etc/hosts{SIZE_TAIL}")).1,
+            0
+        );
+        assert_eq!(state.writes.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn links_and_size_can_be_tampered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State::new(dir.path(), "");
+        *state.tamper_links.lock().unwrap() = (b"extra\n".to_vec(), 2);
+        *state.tamper_size.lock().unwrap() = (b"99\tetc\n".to_vec(), 3);
+        let (links, code) = run_command(&state, &format!("{LOOP_HEAD}etc{LINKS_TAIL}"));
+        assert_eq!(code, 2);
+        assert!(
+            links.ends_with(b".service\nextra\n"),
+            "{}",
+            String::from_utf8_lossy(&links)
+        );
+        let (size, code) = run_command(&state, &format!("{LOOP_HEAD}etc{SIZE_TAIL}"));
+        assert_eq!(code, 3);
+        assert!(
+            size.ends_with(b"\tetc\n99\tetc\n"),
+            "{}",
+            String::from_utf8_lossy(&size)
+        );
+        assert_eq!(
+            run_command(&state, &format!("{LOOP_HEAD}etc{MANIFEST_TAIL}")).1,
+            0
+        );
+        assert_eq!(state.writes.load(SeqCst), 0);
+    }
+
+    /// The size command counts allocated blocks, as BusyBox `du` does: a sparse file counts
+    /// almost nothing however large it is.
+    #[test]
+    fn the_size_shape_counts_allocated_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/root")).unwrap();
+        let sparse = std::fs::File::create(dir.path().join("home/root/sparse.img")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let state = State::new(dir.path(), "");
+        let (out, code) = run_command(&state, &format!("{LOOP_HEAD}home/root{SIZE_TAIL}"));
+        assert_eq!(code, 0);
+        let kib: u64 = String::from_utf8(out)
+            .unwrap()
+            .split('\t')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(kib < 1024, "a 1 GiB sparse file counts {kib} KiB");
+    }
+
+    /// Names are printed raw (BusyBox) by default and escaped with a leading backslash (GNU
+    /// coreutils) on request; only names holding a backslash, newline or CR are escaped.
+    #[test]
+    fn manifest_names_are_raw_or_escaped_like_gnu() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "etc/a\\x2db.service", b"x").unwrap();
+        put(dir.path(), "etc/new\nline", b"y").unwrap();
+        put(dir.path(), "etc/plain", b"z").unwrap();
+        let state = State::new(dir.path(), "");
+        let command = format!("{LOOP_HEAD}etc{MANIFEST_TAIL}");
+        let raw = String::from_utf8(run_command(&state, &command).0).unwrap();
+        assert!(raw.contains("  etc/a\\x2db.service\n"), "{raw}");
+        assert!(!raw.starts_with('\\'), "{raw}");
+        state.gnu_escapes.store(true, SeqCst);
+        let gnu = String::from_utf8(run_command(&state, &command).0).unwrap();
+        let lines: Vec<&str> = gnu.lines().collect();
+        assert_eq!(lines.len(), 3, "{gnu}");
+        assert!(
+            lines[0].starts_with('\\') && lines[0].ends_with("  etc/a\\\\x2db.service"),
+            "{gnu}"
+        );
+        assert!(
+            lines[1].starts_with('\\') && lines[1].ends_with("  etc/new\\nline"),
+            "{gnu}"
+        );
+        assert!(
+            !lines[2].starts_with('\\') && lines[2].ends_with("  etc/plain"),
+            "{gnu}"
+        );
+    }
+
+    #[test]
+    fn sftp_paths_may_hold_any_name_inside_the_tree() {
+        let root = Path::new("/tree");
+        assert_eq!(
+            map_sftp_path(root, "/etc/a\\x2db"),
+            Some(PathBuf::from("/tree/etc/a\\x2db"))
+        );
+        assert_eq!(
+            map_sftp_path(root, "/etc/a b"),
+            Some(PathBuf::from("/tree/etc/a b"))
+        );
+        for bad in ["etc/x", "/", "/etc/../x", "/../x", "/etc/a\nb"] {
+            assert_eq!(map_sftp_path(root, bad), None, "{bad:?}");
+        }
     }
 
     /// A client that accepts any host key, to send the requests a read-only client never sends.
@@ -1075,6 +1287,76 @@ mod tests {
             3,
             "two window changes and an X11 channel open"
         );
+    }
+
+    /// A stalled manifest command sends its first bytes and then neither more output nor an
+    /// exit status; other commands are not affected.
+    #[tokio::test]
+    async fn a_stalled_manifest_stops_mid_stream() {
+        let (_dir, fixture, handle) = client().await;
+        fixture.stall_manifest(10);
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel
+            .exec(true, format!("{LOOP_HEAD}etc{MANIFEST_TAIL}"))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while got.len() < 10 {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => got.extend_from_slice(&data),
+                Some(_) => {}
+                None => panic!("the channel closed"),
+            }
+        }
+        assert_eq!(got.len(), 10);
+        let rest = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Data { .. } | russh::ChannelMsg::ExitStatus { .. }) => {
+                        return true;
+                    }
+                    Some(_) => {}
+                    None => return true,
+                }
+            }
+        })
+        .await;
+        assert!(rest.is_err(), "nothing more arrives");
+        probe(&handle).await;
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// The rig's fixture answers while no runtime of the caller runs: it serves from a thread
+    /// of its own, so a bench case measures the client alone. A plain blocking socket reads its
+    /// SSH banner; and a client on the rig's runtime connects and reads a file.
+    #[test]
+    fn the_bench_rig_serves_from_its_own_thread() {
+        use std::io::Read as _;
+        let rig = BenchRig::start();
+        let mut tcp = std::net::TcpStream::connect((rig.host().as_str(), rig.port())).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut banner = [0u8; 8];
+        tcp.read_exact(&mut banner).unwrap();
+        assert_eq!(&banner, b"SSH-2.0-");
+        drop(tcp);
+        let read = rig.block_on(async {
+            let config = Arc::new(russh::client::Config::default());
+            let mut handle = russh::client::connect(config, (rig.host(), rig.port()), AnyKey)
+                .await
+                .unwrap();
+            assert!(
+                handle
+                    .authenticate_password("root", BenchRig::PASSWORD)
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let mut channel = handle.channel_open_session().await.unwrap();
+            channel.exec(true, "cat /etc/hosts").await.unwrap();
+            drain(&mut channel).await
+        });
+        assert_eq!(read, Some(0));
+        assert_eq!(rig.write_attempts(), 0);
     }
 
     /// The client closing an exec channel is recorded with the command it ran.

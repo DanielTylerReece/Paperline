@@ -230,7 +230,6 @@ impl Conn {
     }
 
     /// Opens the SFTP subsystem for reading.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn sftp(&self) -> Result<SftpRead, DeviceError> {
         let channel = self
             .handle
@@ -257,7 +256,6 @@ impl Conn {
 }
 
 /// What `lstat` reports about a path.
-#[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
 pub(crate) struct Stat {
     /// Size in bytes.
     pub(crate) size: u64,
@@ -273,7 +271,6 @@ pub(crate) struct SftpRead {
 }
 
 /// A remote file opened for reading.
-#[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
 pub(crate) struct RemoteFile {
     inner: russh_sftp::client::fs::File,
 }
@@ -309,7 +306,6 @@ fn absent<T>(error: russh_sftp::client::error::Error) -> Result<Option<T>, Devic
 
 impl SftpRead {
     /// Attributes of `path` itself (links are not followed).
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn lstat(&self, path: &str) -> Result<Option<Stat>, DeviceError> {
         match self.inner.symlink_metadata(path).await {
             Ok(attrs) => {
@@ -325,7 +321,6 @@ impl SftpRead {
     }
 
     /// Opens `path` with the read flag only.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn open(&self, path: &str) -> Result<Option<RemoteFile>, DeviceError> {
         match self.inner.open_with_flags(path, OpenFlags::READ).await {
             Ok(inner) => Ok(Some(RemoteFile { inner })),
@@ -334,7 +329,6 @@ impl SftpRead {
     }
 
     /// The target of the symlink at `path`.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn read_link(&self, path: &str) -> Result<Option<String>, DeviceError> {
         match self.inner.read_link(path).await {
             Ok(target) => Ok(Some(target)),
@@ -345,7 +339,6 @@ impl SftpRead {
 
 impl RemoteFile {
     /// Reads up to `buf.len()` bytes; 0 means end of file.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, DeviceError> {
         self.inner
             .read(buf)

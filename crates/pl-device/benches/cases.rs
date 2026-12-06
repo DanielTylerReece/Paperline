@@ -140,6 +140,92 @@ macro_rules! cases {
             // --- d3: tablet info ---
             // --- end d3 ---
             // --- d4: backup ---
+            backup_set_bundled => pl_device::backup::BackupSet::bundled {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_device::backup::BackupSet::bundled() },
+            }
+            backup_estimate => pl_device::backup::estimate {
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    (rig, session, pl_device::backup::BackupSet::bundled())
+                },
+                run: |input: &(pl_testkit::ssh::BenchRig, pl_device::ssh::SshSession, pl_device::backup::BackupSet)| {
+                    input.0.block_on(pl_device::backup::estimate(&input.1, &input.2))
+                },
+            }
+            backup_backup => pl_device::backup::backup {
+                // The local re-hash runs as one blocking-pool job (`hash_copies`), which gungraun
+                // counts only through `worker:`; `setup` never calls `backup`.
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    let plan = pl_device::backup::BackupPlan {
+                        dest_root: rig.dest().to_path_buf(),
+                        set: pl_device::backup::BackupSet::bundled(),
+                    };
+                    (rig, session, plan, tokio_util::sync::CancellationToken::new())
+                },
+                run: |input: &(
+                    pl_testkit::ssh::BenchRig,
+                    pl_device::ssh::SshSession,
+                    pl_device::backup::BackupPlan,
+                    tokio_util::sync::CancellationToken,
+                )| {
+                    input.0.block_on(pl_device::backup::backup(
+                        &input.1,
+                        &input.2,
+                        &|_: pl_device::backup::BackupProgress| {},
+                        input.3.clone(),
+                    ))
+                },
+                worker: "*::backup::hash_copies",
+            }
+            list_backups => pl_device::backup::list_backups {
+                // Two backup folders with the receipt `backup` writes, then the listing is
+                // measured (the receipts read and parsed, the folder names parsed, the
+                // newest-first sort). They are written here, not by `backup`: the heap two real
+                // backups leave behind (SSH, runtime) differed from run to run and moved malloc's
+                // paths, and so the Ir, by up to 2 %. Setup checks that both list as verified, so
+                // a change of the receipt format fails loudly instead of measuring a fallback.
+                setup: {
+                    let dest = tempfile::tempdir().expect("bench folder");
+                    for (n, taken) in ["2023-11-14T22:13:20Z", "2023-11-14T22:13:21Z"].iter().enumerate() {
+                        let folder = dest.path().join(format!("rm2-20231114-22132{n}"));
+                        std::fs::create_dir_all(folder.join("files/etc")).expect("backup folder");
+                        std::fs::write(folder.join("files/etc/hosts"), b"127.0.0.1 localhost\n").expect("copy");
+                        let receipt = format!(
+                            "# Paperline tablet backup receipt (spec 11.4). Written once, never changed.\n\
+                             format = 1\nmodel = \"rm2\"\nsoftware = \"20261101120000\"\ntaken = \"{taken}\"\n\
+                             roots = [\"home/root\", \"etc\", \"usr/local\"]\nfiles = 15\nlinks = 1\n\
+                             bytes = 337045\nverified = true\nmismatches = []\n"
+                        );
+                        std::fs::write(folder.join("receipt.toml"), receipt).expect("receipt");
+                    }
+                    let listed = pl_device::backup::list_backups(dest.path());
+                    assert!(listed.len() == 2 && listed.iter().all(|s| s.verified), "receipts must parse: {listed:?}");
+                    dest
+                },
+                run: |dest: &tempfile::TempDir| pl_device::backup::list_backups(dest.path()),
+            }
             // --- end d4 ---
         }
     };
