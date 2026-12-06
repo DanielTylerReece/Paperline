@@ -140,6 +140,98 @@ macro_rules! cases {
             // --- d3: tablet info ---
             // --- end d3 ---
             // --- d4: backup ---
+            backup_set_bundled => pl_device::backup::BackupSet::bundled {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_device::backup::BackupSet::bundled() },
+            }
+            backup_estimate => pl_device::backup::estimate {
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    (rig, session, pl_device::backup::BackupSet::bundled())
+                },
+                run: |input: &(pl_testkit::ssh::BenchRig, pl_device::ssh::SshSession, pl_device::backup::BackupSet)| {
+                    input.0.block_on(pl_device::backup::estimate(&input.1, &input.2))
+                },
+            }
+            backup_backup => pl_device::backup::backup {
+                // The local re-hash runs as one blocking-pool job (`hash_copies`), which gungraun
+                // counts only through `worker:`; `setup` never calls `backup`.
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    let plan = pl_device::backup::BackupPlan {
+                        dest_root: rig.dest().to_path_buf(),
+                        set: pl_device::backup::BackupSet::bundled(),
+                    };
+                    (rig, session, plan, tokio_util::sync::CancellationToken::new())
+                },
+                run: |input: &(
+                    pl_testkit::ssh::BenchRig,
+                    pl_device::ssh::SshSession,
+                    pl_device::backup::BackupPlan,
+                    tokio_util::sync::CancellationToken,
+                )| {
+                    input.0.block_on(pl_device::backup::backup(
+                        &input.1,
+                        &input.2,
+                        &|_: pl_device::backup::BackupProgress| {},
+                        input.3.clone(),
+                    ))
+                },
+                worker: "*::backup::hash_copies",
+            }
+            list_backups => pl_device::backup::list_backups {
+                // Three real backups of the bench tree, then the listing is measured.
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    let plan = pl_device::backup::BackupPlan {
+                        dest_root: rig.dest().to_path_buf(),
+                        set: pl_device::backup::BackupSet::bundled(),
+                    };
+                    for _ in 0..3 {
+                        rig.block_on(pl_device::backup::backup(
+                            &session,
+                            &plan,
+                            &|_: pl_device::backup::BackupProgress| {},
+                            tokio_util::sync::CancellationToken::new(),
+                        ))
+                        .expect("bench backup");
+                    }
+                    (rig, session)
+                },
+                run: |input: &(pl_testkit::ssh::BenchRig, pl_device::ssh::SshSession)| {
+                    pl_device::backup::list_backups(input.0.dest())
+                },
+            }
             // --- end d4 ---
         }
     };

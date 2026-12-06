@@ -45,6 +45,25 @@ struct State {
     stall_auth: AtomicBool,
     /// Commands of the exec channels the client closed, in order.
     closed: Mutex<Vec<String>>,
+    /// Bytes appended to the manifest command's output and its exit status (`tamper_manifest`).
+    tamper: Mutex<(Vec<u8>, u32)>,
+}
+
+impl State {
+    fn new(root: &Path, password: &str) -> State {
+        State {
+            root: root.to_path_buf(),
+            password: password.to_owned(),
+            writes: AtomicU32::new(0),
+            auths: AtomicU32::new(0),
+            execs: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
+            refuse_exec: AtomicBool::new(false),
+            stall_auth: AtomicBool::new(false),
+            closed: Mutex::new(Vec::new()),
+            tamper: Mutex::new((Vec::new(), 0)),
+        }
+    }
 }
 
 /// The fake tablet. Dropping it stops the server.
@@ -79,17 +98,7 @@ impl SshFixture {
             auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
-        let state = Arc::new(State {
-            root: tree.to_path_buf(),
-            password: password.to_owned(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        });
+        let state = Arc::new(State::new(tree, password));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shared = Arc::clone(&state);
@@ -176,6 +185,12 @@ impl SshFixture {
         for pump in self.state.pumps.lock().unwrap().drain(..) {
             pump.abort();
         }
+    }
+
+    /// Makes the tablet misbehave: `extra` is appended to the output of the backup manifest
+    /// command, which then exits with `exit`. For tests of hostile or failing tablets.
+    pub fn tamper_manifest(&self, extra: &[u8], exit: u32) {
+        *self.state.tamper.lock().unwrap() = (extra.to_vec(), exit);
     }
 }
 
@@ -510,7 +525,9 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
                 }
             }
         }
-        return (out, 0);
+        let (extra, exit) = state.tamper.lock().unwrap().clone();
+        out.extend_from_slice(&extra);
+        return (out, exit);
     }
     if let Some(roots) = shaped(command, LINKS_TAIL) {
         let mut out = Vec::new();
@@ -814,9 +831,16 @@ impl BenchRig {
     pub const PASSWORD: &'static str = "fixture-password";
 
     /// A current-thread runtime, a small tablet tree (2 documents) and a fixture serving it.
+    ///
+    /// The runtime has one blocking-pool thread. A backup hands every local file operation to
+    /// that pool; with more allowed, how many threads tokio starts depends on whether the last
+    /// one has gone idle yet, so each bench run allocated a different amount (thread stacks and
+    /// the pool's bookkeeping) and the DHAT totals moved between runs. One thread runs the same
+    /// work in the same order.
     pub fn start() -> BenchRig {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .max_blocking_threads(1)
             .build()
             .unwrap();
         let tree = tempfile::tempdir().unwrap();
@@ -870,17 +894,7 @@ mod tests {
     fn commands_outside_the_known_shapes_are_counted() {
         let dir = tempfile::tempdir().unwrap();
         tablet_tree(dir.path(), 1, 1).unwrap();
-        let state = State {
-            root: dir.path().to_path_buf(),
-            password: String::new(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        };
+        let state = State::new(dir.path(), "");
         assert_eq!(
             run_command(&state, "cat /sys/devices/soc0/machine"),
             (b"reMarkable 2.0\n".to_vec(), 0)
@@ -903,17 +917,7 @@ mod tests {
     fn the_manifest_shape_hashes_regular_files_only() {
         let dir = tempfile::tempdir().unwrap();
         tablet_tree(dir.path(), 1, 1).unwrap();
-        let state = State {
-            root: dir.path().to_path_buf(),
-            password: String::new(),
-            writes: AtomicU32::new(0),
-            auths: AtomicU32::new(0),
-            execs: Mutex::new(Vec::new()),
-            pumps: Mutex::new(Vec::new()),
-            refuse_exec: AtomicBool::new(false),
-            stall_auth: AtomicBool::new(false),
-            closed: Mutex::new(Vec::new()),
-        };
+        let state = State::new(dir.path(), "");
         let command =
             format!("{LOOP_HEAD}etc/systemd/system etc/hosts missing/root{MANIFEST_TAIL}");
         let (out, code) = run_command(&state, &command);
@@ -936,6 +940,26 @@ mod tests {
             links,
             b"etc/systemd/system/multi-user.target.wants/rmfakecloud-proxy.service\n".to_vec()
         );
+    }
+
+    #[test]
+    fn tampering_changes_only_the_manifest_command() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State::new(dir.path(), "");
+        *state.tamper.lock().unwrap() = (b"extra\n".to_vec(), 123);
+        let (out, code) = run_command(&state, &format!("{LOOP_HEAD}etc/hosts{MANIFEST_TAIL}"));
+        assert_eq!(code, 123);
+        assert!(
+            out.ends_with(b"  etc/hosts\nextra\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(
+            run_command(&state, &format!("{LOOP_HEAD}etc/hosts{SIZE_TAIL}")).1,
+            0
+        );
+        assert_eq!(state.writes.load(SeqCst), 0);
     }
 
     /// A client that accepts any host key, to send the requests a read-only client never sends.

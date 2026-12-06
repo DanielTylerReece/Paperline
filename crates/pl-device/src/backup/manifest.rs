@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The pure parts of a tablet backup: parsing what the tablet sends, checking paths, the space
+//! rule, timestamps and folder names, and the text of `manifest.tsv` and `receipt.toml`.
+//! Tablet output is hostile input (spec §12.1): nothing from it becomes a local path before
+//! `checked_path` accepted it, and a refused line is never echoed.
+
+use crate::error::DeviceError;
+use crate::ssh::TabletModel;
+
+/// Longest tablet path accepted (bytes).
+const PATH_MAX: usize = 4096;
+/// Longest symlink target recorded (bytes).
+const TARGET_MAX: usize = 4096;
+/// First line of `manifest.tsv`.
+pub(crate) const TSV_HEADER: &str =
+    "# type\tmode\tsize\ttablet_sha256\tlocal_sha256\tpath\ttarget\n";
+
+/// One regular file listed by the tablet's manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileEntry {
+    /// Path relative to the tablet's `/`, accepted by `checked_path`.
+    pub(crate) path: String,
+    /// SHA-256 computed on the tablet.
+    pub(crate) tablet: [u8; 32],
+    /// Permission bits seen by `lstat` at copy time.
+    pub(crate) mode: u32,
+    /// Bytes copied.
+    pub(crate) size: u64,
+    /// True once the whole file is on disk.
+    pub(crate) copied: bool,
+    /// SHA-256 of the local copy, read back from disk.
+    pub(crate) local: Option<[u8; 32]>,
+}
+
+impl FileEntry {
+    pub(crate) fn new(path: String, tablet: [u8; 32]) -> FileEntry {
+        FileEntry {
+            path,
+            tablet,
+            mode: 0,
+            size: 0,
+            copied: false,
+            local: None,
+        }
+    }
+}
+
+/// `receipt.toml`, written once when a backup finishes, verified or not.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReceiptFile {
+    /// Receipt format version (1).
+    pub(crate) format: u32,
+    /// Model slug (`TabletModel::slug`).
+    pub(crate) model: String,
+    /// Software version the tablet reported (cleaned; may be empty).
+    pub(crate) software: String,
+    /// Start of the backup, RFC 3339 UTC.
+    pub(crate) taken: String,
+    /// The backup roots.
+    pub(crate) roots: Vec<String>,
+    /// Regular files copied.
+    pub(crate) files: u64,
+    /// Symbolic links recorded.
+    pub(crate) links: u64,
+    /// Bytes copied.
+    pub(crate) bytes: u64,
+    /// True only when every hash matched.
+    pub(crate) verified: bool,
+    /// What did not match or could not be backed up.
+    pub(crate) mismatches: Vec<String>,
+}
+
+/// Refused lines recorded by number in each list; the rest are counted in one summary line, so a
+/// hostile tablet cannot grow the mismatch list (and the receipt) with its output.
+pub(crate) const REFUSED_LABELS: usize = 1000;
+
+/// The label recorded for a refused line of the manifest or the link list.
+pub(crate) fn refused(list: &str, number: usize) -> String {
+    format!("{list} line {number}: refused")
+}
+
+/// Records refused lines of one list: the first `REFUSED_LABELS` by number, then a count.
+struct Refusals {
+    list: &'static str,
+    count: usize,
+}
+
+impl Refusals {
+    fn new(list: &'static str) -> Refusals {
+        Refusals { list, count: 0 }
+    }
+
+    fn add(&mut self, number: usize, mismatches: &mut Vec<String>) {
+        if self.count < REFUSED_LABELS {
+            mismatches.push(refused(self.list, number));
+        }
+        self.count += 1;
+    }
+
+    fn finish(self, mismatches: &mut Vec<String>) {
+        if let Some(more) = self
+            .count
+            .checked_sub(REFUSED_LABELS)
+            .filter(|more| *more > 0)
+        {
+            mismatches.push(format!("{}: {more} more lines refused", self.list));
+        }
+    }
+}
+
+/// `raw` as a tablet path, when it is UTF-8, at most 4096 bytes, relative, made only of normal
+/// components (no empty, `.` or `..`), free of control characters and backslashes, and equal to
+/// or below one of `roots`. Everything else is `None`.
+pub(crate) fn checked_path<'a>(raw: &'a [u8], roots: &[&str]) -> Option<&'a str> {
+    let path = std::str::from_utf8(raw).ok()?;
+    let plain = !path.is_empty()
+        && path.len() <= PATH_MAX
+        && !path.starts_with('/')
+        && path.chars().all(|c| !c.is_control() && c != '\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    let inside = roots.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    (plain && inside).then_some(path)
+}
+
+/// Parses `sha256sum` output (`<64 lowercase hex><two spaces><path>` per line) into entries
+/// sorted by path. Refused lines and duplicate paths are added to `mismatches`.
+pub(crate) fn parse_manifest(
+    text: &[u8],
+    roots: &[&str],
+    mismatches: &mut Vec<String>,
+) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let mut refusals = Refusals::new("manifest");
+    for (index, line) in text.split(|b| *b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        match manifest_line(line, roots) {
+            Some((tablet, path)) => entries.push(FileEntry::new(path.to_owned(), tablet)),
+            None => refusals.add(index + 1, mismatches),
+        }
+    }
+    refusals.finish(mismatches);
+    // Stable sort: among equal paths the first line stays first, and dedup keeps it.
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut duplicates = Vec::new();
+    entries.dedup_by(|later, earlier| {
+        let same = later.path == earlier.path;
+        if same {
+            duplicates.push(earlier.path.clone());
+        }
+        same
+    });
+    duplicates.dedup();
+    mismatches.extend(duplicates);
+    entries
+}
+
+/// One `sha256sum` line: 64 lowercase hex digits, two spaces, an accepted path.
+fn manifest_line<'a>(line: &'a [u8], roots: &[&str]) -> Option<([u8; 32], &'a str)> {
+    let digits = line.get(..64)?;
+    if line.get(64..66)? != b"  ".as_slice()
+        || !digits
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let path = checked_path(line.get(66..)?, roots)?;
+    let mut hash = [0u8; 32];
+    hex::decode_to_slice(digits, &mut hash).ok()?;
+    Some((hash, path))
+}
+
+/// Parses the symlink list (one path per line) into sorted, distinct, checked paths.
+pub(crate) fn parse_link_list(
+    raw: &[u8],
+    roots: &[&str],
+    mismatches: &mut Vec<String>,
+) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut refusals = Refusals::new("link list");
+    for (index, line) in raw.split(|b| *b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        match checked_path(line, roots) {
+            Some(path) => links.push(path.to_owned()),
+            None => refusals.add(index + 1, mismatches),
+        }
+    }
+    refusals.finish(mismatches);
+    links.sort();
+    links.dedup();
+    links
+}
+
+/// Sums `du -sk` output (`<KiB><tab or space><root>` per line) into bytes. Every line must name
+/// one of `roots`.
+pub(crate) fn parse_size_report(raw: &[u8], roots: &[&str]) -> Result<u64, DeviceError> {
+    let text =
+        std::str::from_utf8(raw).map_err(|_| DeviceError::invalid("size report is not text"))?;
+    let mut kib: u64 = 0;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (count, root) = line
+            .split_once(['\t', ' '])
+            .ok_or_else(|| DeviceError::invalid("size report line names no root"))?;
+        if !roots.contains(&root.trim()) {
+            return Err(DeviceError::invalid("size report names an unknown root"));
+        }
+        if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DeviceError::invalid("size report count is not a number"));
+        }
+        let count: u64 = count
+            .parse()
+            .map_err(|_| DeviceError::invalid("size report count is not a number"))?;
+        kib = kib.saturating_add(count);
+    }
+    Ok(kib.saturating_mul(1024))
+}
+
+/// The free-space pre-check of spec §11.4: `have` ≥ 1.2 × `estimate`, rounded up.
+pub(crate) fn check_space(estimate: u64, have: u64) -> Result<(), DeviceError> {
+    // 1.2 × estimate = estimate + estimate / 5, rounded up; saturating, so a huge report can
+    // only ever ask for more space, never for less.
+    let need = estimate.saturating_add(estimate.div_ceil(5));
+    if have >= need {
+        Ok(())
+    } else {
+        Err(DeviceError::NoSpace { need, have })
+    }
+}
+
+/// The folder stamp `YYYYMMDD-HHMMSS` and the RFC 3339 form of `unix_secs`, both UTC.
+pub(crate) fn stamps(unix_secs: i64) -> Option<(String, String)> {
+    let t = time::OffsetDateTime::from_unix_timestamp(unix_secs).ok()?;
+    let (y, mo, d) = (t.year(), u8::from(t.month()), t.day());
+    let (h, mi, s) = (t.hour(), t.minute(), t.second());
+    Some((
+        format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}"),
+        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"),
+    ))
+}
+
+/// The model slug and the RFC 3339 time of a backup folder named
+/// `<slug>-<YYYYMMDD-HHMMSS>` or `<slug>-<YYYYMMDD-HHMMSS>-<1-3 digits>`; `None` for anything else,
+/// a stamp that is not a real UTC date and time included.
+pub(crate) fn parse_dir_name(name: &str) -> Option<(String, String)> {
+    let (base, _) = split_copy(name);
+    // `base` is `<slug>-YYYYMMDD-HHMMSS`: the stamp is the last 15 bytes, after a '-'.
+    let split = base.len().checked_sub(16)?;
+    if base.as_bytes().get(split) != Some(&b'-') {
+        return None;
+    }
+    let (slug, stamp) = (base.get(..split)?, base.get(split + 1..)?);
+    let known = [
+        TabletModel::Rm1,
+        TabletModel::Rm2,
+        TabletModel::PaperPro,
+        TabletModel::PaperProMove,
+        TabletModel::Unknown(String::new()),
+    ];
+    if !known.iter().any(|model| model.slug() == slug) || stamp.as_bytes().get(8) != Some(&b'-') {
+        return None;
+    }
+    let digits = |from: usize, to: usize| {
+        stamp
+            .get(from..to)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let (y, mo, d) = (digits(0, 4)?, digits(4, 6)?, digits(6, 8)?);
+    let (h, mi, s) = (digits(9, 11)?, digits(11, 13)?, digits(13, 15)?);
+    // Only a real date and time: Paperline never names a folder after anything else.
+    let month = time::Month::try_from(mo.parse::<u8>().ok()?).ok()?;
+    time::Date::from_calendar_date(y.parse().ok()?, month, d.parse().ok()?).ok()?;
+    time::Time::from_hms(h.parse().ok()?, mi.parse().ok()?, s.parse().ok()?).ok()?;
+    Some((slug.to_owned(), format!("{y}-{mo}-{d}T{h}:{mi}:{s}Z")))
+}
+
+/// `name` without its copy suffix (`-n`, 1-3 digits) and the copy number (1 when there is none).
+fn split_copy(name: &str) -> (&str, u32) {
+    match name.rsplit_once('-') {
+        Some((head, n)) if (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) => {
+            (head, n.parse().unwrap_or(1))
+        }
+        _ => (name, 1),
+    }
+}
+
+/// The copy number of a backup folder name: `n` for a `-n` suffix of 1-3 digits, else 1.
+pub(crate) fn copy_number(name: &str) -> u32 {
+    split_copy(name).1
+}
+
+/// The receipt as written to disk.
+pub(crate) fn receipt_text(receipt: &ReceiptFile) -> Result<String, DeviceError> {
+    let body = toml::to_string(receipt)
+        .map_err(|_| DeviceError::invalid("receipt could not be encoded"))?;
+    Ok(format!(
+        "# Paperline tablet backup receipt (spec §11.4). Written once, never changed.\n{body}"
+    ))
+}
+
+/// A receipt read back, or `None` when the text is not a receipt.
+pub(crate) fn parse_receipt(text: &str) -> Option<ReceiptFile> {
+    toml::from_str(text).ok()
+}
+
+/// One `manifest.tsv` row for a regular file: type, mode, size, tablet hash, local hash, path.
+pub(crate) fn file_row(entry: &FileEntry) -> String {
+    let local = entry.local.map_or_else(|| "-".to_owned(), hex::encode);
+    format!(
+        "f\t{:04o}\t{}\t{}\t{local}\t{}\n",
+        entry.mode,
+        entry.size,
+        hex::encode(entry.tablet),
+        entry.path
+    )
+}
+
+/// One `manifest.tsv` row for a symbolic link, with its target.
+pub(crate) fn link_row(path: &str, target: &str) -> String {
+    format!("l\t0777\t0\t-\t-\t{path}\t{}\n", recorded_target(target))
+}
+
+/// The link target as recorded: the text when it is printable and short, else `?`.
+fn recorded_target(target: &str) -> &str {
+    if !target.is_empty() && target.len() <= TARGET_MAX && target.chars().all(|c| !c.is_control()) {
+        target
+    } else {
+        "?"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOTS: &[&str] = &["home/root", "etc", "usr/local"];
+    const HASH: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn checked_path_accepts_plain_paths_inside_a_root() {
+        for path in [
+            "etc",
+            "etc/hosts",
+            "home/root/.config/remarkable/xochitl.conf",
+            "usr/local/share/ca-certificates/ca.crt",
+            "home/root/Ünïcode name.pdf",
+            "etc/a b/c",
+        ] {
+            assert_eq!(checked_path(path.as_bytes(), ROOTS), Some(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn checked_path_refuses_hostile_paths() {
+        for path in [
+            "",
+            "/etc/hosts",
+            "../etc/hosts",
+            "etc/../../x",
+            "etc/./hosts",
+            "etc//hosts",
+            "etc/",
+            "etcetera/x",
+            "home/rooted",
+            "opt/x",
+            "home/root/a\\b",
+            "home/root/a\tb",
+            "home/root/bell\u{7}",
+            "home/root/\u{9b}x",
+        ] {
+            assert_eq!(checked_path(path.as_bytes(), ROOTS), None, "{path:?}");
+        }
+        assert_eq!(checked_path(b"etc/\xff", ROOTS), None, "not UTF-8");
+        let long = format!("etc/{}", "a".repeat(PATH_MAX));
+        assert_eq!(checked_path(long.as_bytes(), ROOTS), None, "too long");
+    }
+
+    #[test]
+    fn manifest_lines_parse_and_bad_lines_are_refused_by_number() {
+        let text = format!(
+            "{HASH}  etc/hosts\n{HASH} etc/one-space\n{}  etc/upper\n{HASH}  ../escape\nshort\n\n{HASH}  home/root/a\n",
+            HASH.to_uppercase()
+        );
+        let mut mismatches = Vec::new();
+        let entries = parse_manifest(text.as_bytes(), ROOTS, &mut mismatches);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["etc/hosts", "home/root/a"]);
+        assert_eq!(hex::encode(entries[0].tablet), HASH);
+        assert!(entries.iter().all(|e| !e.copied && e.local.is_none()));
+        assert_eq!(
+            mismatches,
+            [
+                "manifest line 2: refused",
+                "manifest line 3: refused",
+                "manifest line 4: refused",
+                "manifest line 5: refused",
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_paths_are_reported_once_and_the_first_is_kept() {
+        let other = "f".repeat(64);
+        let text = format!("{HASH}  etc/hosts\n{other}  etc/hosts\n{other}  etc/hosts\n");
+        let mut mismatches = Vec::new();
+        let entries = parse_manifest(text.as_bytes(), ROOTS, &mut mismatches);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(hex::encode(entries[0].tablet), HASH);
+        assert_eq!(mismatches, ["etc/hosts"]);
+    }
+
+    /// A hostile tablet cannot grow the mismatch list with refused lines: past the cap they are
+    /// counted in one summary line per list.
+    #[test]
+    fn refused_lines_are_labelled_up_to_the_cap_then_counted() {
+        let junk = "x\n".repeat(REFUSED_LABELS + 5);
+        let mut mismatches = Vec::new();
+        let entries = parse_manifest(
+            format!("{junk}{HASH}  etc/hosts\n").as_bytes(),
+            ROOTS,
+            &mut mismatches,
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "a genuine line after the junk is still read"
+        );
+        assert_eq!(mismatches.len(), REFUSED_LABELS + 1);
+        assert_eq!(
+            mismatches.first().map(String::as_str),
+            Some("manifest line 1: refused")
+        );
+        assert_eq!(
+            mismatches.last().map(String::as_str),
+            Some("manifest: 5 more lines refused")
+        );
+        let mut mismatches = Vec::new();
+        assert!(
+            parse_link_list(junk.replace('x', "/x").as_bytes(), ROOTS, &mut mismatches).is_empty()
+        );
+        assert_eq!(mismatches.len(), REFUSED_LABELS + 1);
+        assert_eq!(
+            mismatches.last().map(String::as_str),
+            Some("link list: 5 more lines refused")
+        );
+        let mut mismatches = Vec::new();
+        parse_manifest(
+            "x\n".repeat(REFUSED_LABELS).as_bytes(),
+            ROOTS,
+            &mut mismatches,
+        );
+        assert_eq!(
+            mismatches.len(),
+            REFUSED_LABELS,
+            "no summary line when nothing is left out"
+        );
+    }
+
+    #[test]
+    fn link_lists_are_one_path_per_line_and_checked() {
+        let mut mismatches = Vec::new();
+        let links = parse_link_list(b"etc/b\netc/a\n/etc/abs\netc/a\n", ROOTS, &mut mismatches);
+        assert_eq!(links, ["etc/a", "etc/b"]);
+        assert_eq!(mismatches, ["link list line 3: refused"]);
+    }
+
+    #[test]
+    fn size_reports_sum_kib_into_bytes() {
+        assert_eq!(
+            parse_size_report(b"612345\thome/root\n7000\tetc\n", ROOTS).unwrap(),
+            (612_345 + 7_000) * 1024
+        );
+        assert_eq!(parse_size_report(b"12 etc\n", ROOTS).unwrap(), 12 * 1024);
+        assert_eq!(parse_size_report(b"", ROOTS).unwrap(), 0);
+    }
+
+    #[test]
+    fn size_reports_that_are_not_about_the_roots_are_refused() {
+        for bad in ["12\topt\n", "x\tetc\n", "12\n", "-1\tetc\n"] {
+            match parse_size_report(bad.as_bytes(), ROOTS) {
+                Err(DeviceError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{bad:?}")
+                }
+                other => panic!("{bad:?}: expected InvalidData, got {other:?}"),
+            }
+        }
+        assert!(
+            parse_size_report(b"12\t\xff\n", ROOTS).is_err(),
+            "not UTF-8"
+        );
+    }
+
+    #[test]
+    fn the_space_check_needs_one_point_two_times_the_estimate() {
+        assert!(check_space(1000, 1200).is_ok());
+        assert!(matches!(
+            check_space(1000, 1199),
+            Err(DeviceError::NoSpace {
+                need: 1200,
+                have: 1199
+            })
+        ));
+        assert!(matches!(
+            check_space(1, 1),
+            Err(DeviceError::NoSpace { need: 2, have: 1 })
+        ));
+        assert!(check_space(0, 0).is_ok());
+        assert!(matches!(
+            check_space(u64::MAX, u64::MAX - 1),
+            Err(DeviceError::NoSpace { need: u64::MAX, .. })
+        ));
+    }
+
+    #[test]
+    fn stamps_are_utc() {
+        assert_eq!(
+            stamps(1_700_000_000),
+            Some((
+                "20231114-221320".to_owned(),
+                "2023-11-14T22:13:20Z".to_owned()
+            ))
+        );
+        assert_eq!(
+            stamps(0),
+            Some((
+                "19700101-000000".to_owned(),
+                "1970-01-01T00:00:00Z".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn copy_numbers_come_from_the_suffix() {
+        assert_eq!(copy_number("rm2-20231114-221320"), 1);
+        assert_eq!(copy_number("rm2-20231114-221320-2"), 2);
+        assert_eq!(copy_number("rm2-20231114-221320-10"), 10);
+        assert_eq!(copy_number("paper-pro-move-20231114-221320-999"), 999);
+    }
+
+    #[test]
+    fn backup_folder_names_parse() {
+        let at = "2023-11-14T22:13:20Z".to_owned();
+        assert_eq!(
+            parse_dir_name("rm2-20231114-221320"),
+            Some(("rm2".to_owned(), at.clone()))
+        );
+        assert_eq!(
+            parse_dir_name("paper-pro-move-20231114-221320-12"),
+            Some(("paper-pro-move".to_owned(), at.clone()))
+        );
+        assert_eq!(
+            parse_dir_name("unknown-20231114-221320-2"),
+            Some(("unknown".to_owned(), at))
+        );
+    }
+
+    #[test]
+    fn other_folder_names_are_ignored() {
+        for name in [
+            "photos",
+            "rm2",
+            "rm2-2023111-221320",
+            "rm2-20231114-22132x",
+            "rm3-20231114-221320",
+            "rm2-20231114-221320-1234",
+            "rm2-20231114-221320-x",
+            "rm2_20231114-221320",
+            "-20231114-221320",
+            "rm2-20231399-221320",
+            "rm2-20230230-221320",
+            "rm2-20231114-246000",
+            "rm2-20231114-225960",
+        ] {
+            assert_eq!(parse_dir_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn receipts_round_trip_through_toml() {
+        let receipt = ReceiptFile {
+            format: 1,
+            model: "rm2".to_owned(),
+            software: "3.29 \"quoted\" \\ text".to_owned(),
+            taken: "2023-11-14T22:13:20Z".to_owned(),
+            roots: vec!["home/root".to_owned(), "etc".to_owned()],
+            files: 3,
+            links: 1,
+            bytes: 4096,
+            verified: false,
+            mismatches: vec![
+                "manifest line 2: refused".to_owned(),
+                "etc/hosts".to_owned(),
+            ],
+        };
+        let text = receipt_text(&receipt).unwrap();
+        assert!(
+            text.starts_with("# Paperline tablet backup receipt"),
+            "{text}"
+        );
+        assert!(text.contains("verified = false"), "{text}");
+        assert_eq!(parse_receipt(&text), Some(receipt));
+        assert_eq!(parse_receipt("not toml ["), None);
+    }
+
+    #[test]
+    fn link_targets_are_recorded_only_when_printable() {
+        assert_eq!(
+            recorded_target("../rmfakecloud-proxy.service"),
+            "../rmfakecloud-proxy.service"
+        );
+        for bad in ["a\tb", "a\nb", ""] {
+            assert_eq!(recorded_target(bad), "?", "{bad:?}");
+        }
+        assert_eq!(recorded_target(&"x".repeat(TARGET_MAX + 1)), "?");
+    }
+
+    #[test]
+    fn manifest_rows_are_tab_separated() {
+        let mut entry = FileEntry::new("etc/hosts".to_owned(), [0xab; 32]);
+        entry.mode = 0o644;
+        entry.size = 12;
+        entry.copied = true;
+        entry.local = Some([0xab; 32]);
+        let hash = "ab".repeat(32);
+        assert_eq!(
+            file_row(&entry),
+            format!("f\t0644\t12\t{hash}\t{hash}\tetc/hosts\n")
+        );
+        let missing = FileEntry::new("etc/gone".to_owned(), [0xab; 32]);
+        assert_eq!(
+            file_row(&missing),
+            format!("f\t0000\t0\t{hash}\t-\tetc/gone\n")
+        );
+        assert_eq!(link_row("etc/l", "../x"), "l\t0777\t0\t-\t-\tetc/l\t../x\n");
+        assert_eq!(link_row("etc/l", "a\nb"), "l\t0777\t0\t-\t-\tetc/l\t?\n");
+    }
+}

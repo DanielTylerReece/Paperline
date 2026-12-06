@@ -29,7 +29,6 @@ pub struct SshConfig {
 /// An authenticated, read-only session.
 pub struct SshSession {
     conn: wire::Conn,
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     sftp: OnceCell<wire::SftpRead>,
     info: OnceCell<TabletInfo>,
 }
@@ -98,7 +97,6 @@ impl SshSession {
     /// Runs one template and streams its stdout into `file`, at most `cap` bytes. Returns the
     /// number of bytes written, once they have all reached the file: a local write error is
     /// reported, and it closes the command's channel so the tablet stops sending.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn run_to_file(
         &self,
         template: Template,
@@ -126,7 +124,6 @@ impl SshSession {
     }
 
     /// The read-only SFTP channel, opened on first use.
-    #[cfg_attr(not(test), allow(dead_code))] // used by backup (Task D4)
     pub(crate) async fn sftp(&self) -> Result<&wire::SftpRead, DeviceError> {
         self.sftp.get_or_try_init(|| self.conn.sftp()).await
     }
