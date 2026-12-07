@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The tablet facts phase D left [I] (Task F6), read with the maintainer's own OpenSSH client and one read-only command
-# (no output redirection but to /dev/null, no command that writes). Prints nine `key: value` lines and nothing else:
+# (no output redirection but to /dev/null, no command that writes). Prints ten `key: value` lines and nothing else:
 #   model, software                  the model string and the software release (IMG_VERSION), the only tablet strings
 #                                    shown (decision #37), cleaned like D3 (index CA51)
 #   find, du, sha256sum              BusyBox, findutils or coreutils, other, or missing: the implementations D4's three
@@ -12,6 +12,9 @@
 #                                    name holds a backslash (under /etc, the systemd unit folders, /usr/local or
 #                                    /home/root), or not observed (index CA50)
 #   /usr/local                       present, present as a symbolic link, present but not a folder, or absent
+#   mounts under the backup roots    none, at a root or below a root (the mount points in /proc/mounts against
+#                                    /home/root, /etc and /usr/local; D4's find and du do not stay on one file system,
+#                                    index CA40), or error. Run before the first backup: anything but none stops it.
 # Paths, sizes, names, counts and the address never appear: the tablet answers in fixed words, apart from the first
 # line of the model file and of the IMG_VERSION value. The tablet's and ssh's messages are not shown.
 # Usage: tablet-facts.sh <tablet-address>
@@ -25,13 +28,17 @@ host=$1
 # An address or a host name for ssh: never an option, a user name or shell syntax.
 [[ $host =~ ^[A-Za-z0-9.:%_][A-Za-z0-9.:%_-]*$ ]] || usage
 
-# The maintainer's own client, whatever ~/.ssh/config says: a password prompt allowed, no terminal (a pty would turn
-# line ends into CR LF), no configured remote command, no forwarding of the agent, X11 or ports to the tablet.
-ssh_opts=(-T -o BatchMode=no -o ConnectTimeout=20 -o RemoteCommand=none -o ForwardAgent=no -o ForwardX11=no
-  -o ClearAllForwardings=yes)
+# The maintainer's own client, whatever ~/.ssh/config says: a password prompt allowed; an unknown or changed host key is
+# asked about, never accepted silently; no terminal (a pty would turn line ends into CR LF); no configured remote or
+# local command; no shared or lingering master connection; no forwarding of the agent, X11 or ports to the tablet; a
+# tablet that stops answering ends the call within about a minute.
+ssh_opts=(-T -o BatchMode=no -o StrictHostKeyChecking=ask -o ConnectTimeout=20 -o ServerAliveInterval=15
+  -o ServerAliveCountMax=3 -o RemoteCommand=none -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none
+  -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes)
 
-# Runs in the tablet's sh (BusyBox ash on a reMarkable). Every echo is a fixed word except the model's and the
-# release's first line; what it reads (link names, the size of /etc, the backslash file's name) stays in its variables.
+# Runs in the tablet's sh (BusyBox ash on a reMarkable); well under Dropbear's 9000-byte command limit. Every echo is a
+# fixed word except the model's and the release's first line; what it reads (link names, the size of /etc, the backslash
+# file's name, mount points and devices) stays in its variables.
 remote=$(
   cat <<'SH'
 cd / || exit 1
@@ -80,6 +87,18 @@ if [ -L usr/local ]; then echo usr_local=symlink
 elif [ -d usr/local ]; then echo usr_local=directory
 elif [ -e usr/local ]; then echo usr_local=other
 else echo usr_local=absent; fi
+if [ -r proc/mounts ]; then
+  mounts="none"
+  while read -r _ point _; do
+    case "$point" in
+      /home/root/*|/etc/*|/usr/local/*) mounts="below" ;;
+      /home/root|/etc|/usr/local) if [ "$mounts" = none ]; then mounts="at"; fi ;;
+    esac
+  done <proc/mounts
+else
+  mounts="error"
+fi
+echo "mounts=$mounts"
 SH
 )
 
@@ -106,7 +125,7 @@ while IFS= read -r line || [[ -n $line ]]; do
   [[ $line == *=* ]] || continue
   key=${line%%=*}
   case $key in
-    model | software | find | find_type_l | du | du_sep | sha256sum | backslash | usr_local)
+    model | software | find | find_type_l | du | du_sep | sha256sum | backslash | usr_local | mounts)
       [[ -v "got[$key]" ]] || got[$key]=${line#*=} ;;
   esac
 done <"$work/answer"
@@ -158,4 +177,6 @@ word backslash "escaped=escaped (GNU form)" "raw=raw (BusyBox form)" \
 echo "sha256sum with a backslash name: $REPLY"
 word usr_local directory=present "symlink=present, a symbolic link" "other=present, not a folder" absent=absent
 echo "/usr/local: $REPLY"
+word mounts none=none "at=at a root" "below=below a root" error=error
+echo "mounts under the backup roots: $REPLY"
 ((bad == 0)) || { echo "tablet-facts: the tablet's answer was incomplete or malformed" >&2; exit 1; }

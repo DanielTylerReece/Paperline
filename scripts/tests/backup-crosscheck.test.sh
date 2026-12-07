@@ -5,14 +5,19 @@
 # leading `cd /` replaced by `cd "$FAKE_ROOT"`. The tablet hashes with the host's coreutils `sha256sum` (GNU form: a
 # name holding a backslash, newline or CR is escaped and its line starts with a backslash) or, with
 # STUB_FLAVOUR=busybox, with a stand-in that prints every name raw like BusyBox. Manifests are made the way D4's
-# template makes them (`find ... -type f -exec sha256sum {} +` inside the tree), in either form.
+# template makes them (`find ... -type f -exec sha256sum {} +` inside the tree), in either form, with a receipt.toml
+# listing D4's roots. The stand-in logs every remote command, one per line, to ssh.cmds.
 # Covered: all match; an altered local copy, a file changed or missing on the tablet, a missing local copy, a local copy
 # that is a symbolic link or lies behind one (one mismatch each, exit 1); names with a single quote never picked, and a
 # manifest of only such names (exit 2, ssh never called); backslash names in both forms and mixed per line (index
-# CA50); refused lines (newline and CR names, unknown escapes, malformed hashes and separators, absolute names, empty,
-# . and .. components) never picked; a raw newline name (BusyBox) counted as a mismatch; shell syntax in names stays
-# inert; names with leading and trailing blanks; the default sample of 20, an explicit <n>, a sample larger than the
-# manifest; a last line without a newline; the remote command's exact shape and ssh's options; ssh failing and an
+# CA50); refused lines inside the roots (newline and CR names, unknown escapes, malformed hashes and separators, over
+# 4096 bytes) never picked; any name outside the receipt's roots (dev, proc, sys, var, boot, run, the boot partition,
+# absolute names, empty, . and .. components, other places, in either form) refuses the whole run before ssh is called
+# (exit 2); receipt.toml missing, without roots or with an unusable root (exit 2), and its accepted layouts; a raw
+# newline name (BusyBox) counted as a mismatch; shell syntax in names stays inert; names with leading and trailing
+# blanks; the default sample of 20, an explicit <n>, a sample larger than the manifest; commands kept under Dropbear's
+# 9000-byte limit by batching (several calls, each at most 8000 bytes, a 4096-byte name alone included), and a failing
+# second call; a last line without a newline; the remote command's exact shape and ssh's options; ssh failing and an
 # oversized answer (exit 2, no count line); usage errors (exit 2, ssh never called). The output of every run is checked
 # to hold no path, no hash and no address.
 # Run: scripts/tests/backup-crosscheck.test.sh
@@ -45,10 +50,13 @@ cat >"$stubs/ssh" <<'EOF'
 # Stand-in for OpenSSH: records its arguments, then runs the remote command (its last argument) in the fake tablet.
 printf '%s\n' "$@" >"$STUB_LOG.args"
 printf '%s' "${!#}" >"$STUB_LOG.cmd"
+printf '%s\n' "${!#}" >>"$STUB_LOG.cmds"
 echo call >>"$STUB_LOG.calls"
-if [[ -n ${STUB_SSH_EXIT:-} ]]; then
+echo call >>"$STUB_LOG.ever"
+calls=$(wc -l <"$STUB_LOG.calls")
+if [[ -n ${STUB_SSH_EXIT:-} || ${STUB_SSH_FAIL_ON:-0} == "$calls" ]]; then
   echo "ssh: connect to host stand-in port 22: Connection refused" >&2
-  exit "$STUB_SSH_EXIT"
+  exit "${STUB_SSH_EXIT:-255}"
 fi
 if [[ -n ${STUB_SSH_FLOOD:-} ]]; then
   while printf '%064d  home/root/flood\n' 0; do :; done
@@ -86,8 +94,16 @@ tablet() {
     printf 'synthetic content of %s\n' "$name" >"$dir/$name"
   done
 }
+# receipt <backup-dir> [<roots line>]: a synthetic receipt.toml in D4's layout (toml::to_string), roots as given or
+# D4's default set.
+receipt() {
+  local roots=${2-'roots = ["home/root", "etc", "usr/local"]'}
+  printf '%s\n' "# Paperline tablet backup receipt (spec §11.4). Written once, never changed." 'format = 1' 'model = "rm2"' \
+    'software = "3.99.0.1"' 'taken = "2026-01-01T00:00:00Z"' "$roots" 'files = 3' 'links = 0' 'bytes = 300' \
+    'verified = true' 'mismatches = []' >"$1/receipt.toml"
+}
 # backup <case-dir> <gnu|busybox>: <case-dir>/backup with manifest-tablet.txt made from <case-dir>/tablet the way D4's
-# template makes it, in that sha256sum form, and files/ holding copies of every file.
+# template makes it, in that sha256sum form, files/ holding copies of every file, and receipt.toml.
 backup() {
   local dir=$1 path=$PATH
   if [[ $2 == busybox ]]; then path="$bb:$PATH"; fi
@@ -95,13 +111,24 @@ backup() {
   (cd "$dir/tablet" && env PATH="$path" STUB_REAL_SHA="$real_sha" find home etc -type f -exec sha256sum {} +) \
     >"$dir/backup/manifest-tablet.txt"
   cp -a "$dir/tablet/." "$dir/backup/files/"
+  receipt "$dir/backup"
 }
+# variant <new-case-dir>: a copy of the all-match case, without its ssh logs.
+variant() { cp -a "$work/all" "$1"; rm -f "$1"/ssh.*; }
+# fits <file>: every line (one remote command each) is at most 8000 bytes.
+# shellcheck disable=SC2329 # invoked through expect's "$@"
+fits() { [[ -s $1 ]] && LC_ALL=C awk 'length($0) > 8000 { bad = 1 } END { exit bad }' "$1"; }
+# shaped <file>: every logged command is exactly `cd / && sha256sum --` and single-quoted names.
+# shellcheck disable=SC2329 # invoked through expect's "$@"
+shaped() { [[ -s $1 ]] && ! grep -qvxE "cd / && sha256sum --( '[^']+')+" "$1"; }
 # crosscheck <case-dir> [<VAR=value>...] -- [<argument>...]: the script with the stand-ins first on PATH and the
-# fake tablet of <case-dir>; the stand-in ssh logs to <case-dir>/ssh.{args,cmd,calls}.
+# fake tablet of <case-dir>; the stand-in ssh logs this run to <case-dir>/ssh.{args,cmd,cmds,calls} and every run of
+# the case to <case-dir>/ssh.ever.
 # shellcheck disable=SC2329 # invoked through run's "$@"
 crosscheck() {
   local dir=$1 envs=()
   shift
+  rm -f "$dir/ssh.args" "$dir/ssh.cmd" "$dir/ssh.cmds" "$dir/ssh.calls"
   while [[ $1 != -- ]]; do envs+=("$1"); shift; done
   shift
   env PATH="$stubs:$PATH" STUB_LOG="$dir/ssh" STUB_BUSYBOX="$bb" STUB_REAL_SHA="$real_sha" FAKE_ROOT="$dir/tablet" \
@@ -136,8 +163,15 @@ expect ssh-allows-a-password-prompt grep -qx "BatchMode=no" "$c/ssh.args"
 expect ssh-requests-no-terminal grep -qx -- "-T" "$c/ssh.args"
 expect ssh-forwards-no-agent grep -qx "ForwardAgent=no" "$c/ssh.args"
 expect ssh-runs-no-configured-command grep -qx "RemoteCommand=none" "$c/ssh.args"
-expect remote-command-is-one-read-only-sha256sum grep -qxE "cd / && sha256sum --( '[^']+')+" "$c/ssh.cmd"
+expect ssh-runs-no-local-command grep -qx "PermitLocalCommand=no" "$c/ssh.args"
+expect ssh-asks-about-unknown-host-keys grep -qx "StrictHostKeyChecking=ask" "$c/ssh.args"
+expect ssh-opens-no-master-connection grep -qx "ControlMaster=no" "$c/ssh.args"
+expect ssh-uses-no-shared-connection grep -qx "ControlPath=none" "$c/ssh.args"
+expect ssh-gives-up-on-a-silent-tablet grep -qx "ServerAliveInterval=15" "$c/ssh.args"
+expect ssh-gives-up-after-three-silent-probes grep -qx "ServerAliveCountMax=3" "$c/ssh.args"
+expect remote-command-is-one-read-only-sha256sum shaped "$c/ssh.cmds"
 expect remote-command-names-each-file-once [ "$(quotes "$c/ssh.cmd")" -eq 6 ]
+expect remote-command-fits-dropbear fits "$c/ssh.cmds"
 if command -v shellcheck >/dev/null 2>&1; then
   expect remote-command-is-busybox-sh shellcheck -s busybox "$c/ssh.cmd"
 else
@@ -201,7 +235,7 @@ c=$work/onlyquote
 tablet "$c/tablet" "home/root/quote'mark.txt" "etc/'quoted'"
 backup "$c" gnu
 run only-quote-names 2 "" "no eligible file" crosscheck "$c" -- "$c/backup" "$addr"
-expect only-quote-names-never-calls-ssh test ! -e "$c/ssh.calls"
+expect only-quote-names-never-calls-ssh test ! -e "$c/ssh.ever"
 
 bs=('etc/systemd/system/dev-a\x2db.swap' 'home/root/two\\back\slashes' 'home/root/end\')
 c=$work/bs-gnu
@@ -235,22 +269,78 @@ zeros=$(printf '%064d' 0)
 {
   printf '\\%s  home/root/tab\\tescape\n' "$zeros"
   printf '\\%s  home/root/trailing\\\n' "$zeros"
-  printf '%s  /etc/absolute\n' "$zeros"
-  printf '%s  home/root/../climb\n' "$zeros"
-  printf '%s  home//root/empty\n' "$zeros"
-  printf '%s  home/root/./dot\n' "$zeros"
-  printf '%s  home/root/dir/\n' "$zeros"
   printf '%s  home/root/upper\n' "${zeros//0/A}"
   printf '%s  home/root/short\n' "${zeros:1}"
   printf '%s home/root/one-space\n' "$zeros"
-  printf '%s  \n' "$zeros"
   printf '%s  home/root/raw\rcr\n' "$zeros"
   printf '%s  home/root/bell\a\n' "$zeros"
+  printf '%s  home/root/toolong-%s\n' "$zeros" "$(printf 'x%.0s' $(seq 1 4080))"
+  # A line that is not a sha256sum line names nothing, wherever its text points.
+  printf '%s  dev/zero\n' "${zeros//0/F}"
+  printf '%s dev/zero\n' "$zeros"
   printf 'not a sha256sum line\n\n'
 } >>"$c/backup/manifest-tablet.txt"
 run refused-lines-never-picked 0 "crosscheck: 3/3 match" "" crosscheck "$c" -- "$c/backup" "$addr"
 expect refused-names-never-sent \
-  never_sent "$c/ssh.cmd" -E 'new|carriage|escape|trailing|absolute|climb|empty|dot|dir|upper|short|space|raw|bell'
+  never_sent "$c/ssh.cmds" -E 'new|carriage|escape|trailing|upper|short|space|raw|bell|toolong|dev/'
+
+# Anything outside the receipt's roots refuses the whole run before ssh is called (I1: no read of the boot partition,
+# a kernel file or an endless device), whatever else the manifest holds.
+outside=(dev/mmcblk2boot0 proc/sysrq-trigger var/lib/uboot/uboot.env boot/zImage dev/zero sys/kernel/notes run/lock
+  /etc/absolute home/root/../../dev/zero home//root/empty home/root/./dot home/root/dir/ '' opt/x home/rootx/y
+  home/other/z usr/localx/y usr/lib/x etcetera/x . .. dev)
+i=0
+for name in "${outside[@]}"; do
+  i=$((i + 1))
+  c=$work/outside-$i
+  variant "$c"
+  printf '%s  %s\n' "$zeros" "$name" >>"$c/backup/manifest-tablet.txt"
+  run "outside-the-roots-[$name]" 2 "" "outside the backup's roots" crosscheck "$c" -- "$c/backup" "$addr"
+  expect "outside-the-roots-[$name]-never-calls-ssh" test ! -e "$c/ssh.ever"
+done
+odd_outside=("\\$zeros  dev/tab\\tescape" "\\$zeros  var/back\\\\slash" "$zeros  dev/raw"$'\r' "$zeros  dev/it's"
+  "\\$zeros  boot/new\\nline" "$zeros  dev/"$'\a')
+for line in "${odd_outside[@]}"; do
+  i=$((i + 1))
+  c=$work/outside-$i
+  variant "$c"
+  printf '%s\n' "$line" >>"$c/backup/manifest-tablet.txt"
+  run "outside-the-roots-in-an-odd-line-$i" 2 "" "outside the backup's roots" crosscheck "$c" -- "$c/backup" "$addr"
+  expect "outside-the-roots-in-an-odd-line-$i-never-calls-ssh" test ! -e "$c/ssh.ever"
+done
+c=$work/only-outside
+variant "$c"
+printf '%s  %s\n' "$zeros" dev/mmcblk2boot0 "$zeros" proc/sysrq-trigger "$zeros" var/lib/uboot/uboot.env \
+  "$zeros" boot/zImage "$zeros" dev/zero >"$c/backup/manifest-tablet.txt"
+run only-outside-names 2 "" "outside the backup's roots" crosscheck "$c" -- "$c/backup" "$addr"
+expect only-outside-names-never-call-ssh test ! -e "$c/ssh.ever"
+c=$work/narrow-roots
+variant "$c"
+receipt "$c/backup" 'roots = ["etc"]'
+run names-outside-narrower-roots 2 "" "outside the backup's roots" crosscheck "$c" -- "$c/backup" "$addr"
+expect names-outside-narrower-roots-never-call-ssh test ! -e "$c/ssh.ever"
+
+# receipt.toml: missing, no roots, an unusable root (exit 2, ssh never called); the layouts D4 or TOML may write.
+c=$work/receipts
+variant "$c"
+rm "$c/backup/receipt.toml"
+run receipt-missing 2 "" "no receipt.toml" crosscheck "$c" -- "$c/backup" "$addr"
+receipt "$c/backup" 'files = 3'
+run receipt-without-roots 2 "" "no usable roots" crosscheck "$c" -- "$c/backup" "$addr"
+bad_roots=('roots = ["home/root", "var"]' 'roots = ["dev/x"]' 'roots = ["/etc"]' 'roots = ["../x"]' 'roots = ["sys"]'
+  'roots = ["home/root x"]' 'roots = ["run"]' 'roots = ["boot/x"]' 'roots = []' 'roots = ["etc"' 'roots = [etc]'
+  'roots = ["home/root/../.."]' 'roots = ["etc", "a\"b"]' 'roots = ["etc", ""]' 'roots = ["proc"]' 'roots = ["."]')
+for roots in "${bad_roots[@]}"; do
+  receipt "$c/backup" "$roots"
+  run "receipt-unusable-[$roots]" 2 "" "no usable roots" crosscheck "$c" -- "$c/backup" "$addr"
+done
+expect unusable-receipts-never-call-ssh test ! -e "$c/ssh.ever"
+receipt "$c/backup" $'roots = [\n    "home/root",\n    "etc",\n    "usr/local",\n]'
+run receipt-roots-over-several-lines 0 "crosscheck: 3/3 match" "" crosscheck "$c" -- "$c/backup" "$addr"
+receipt "$c/backup" "roots = ['home/root', 'etc']"
+run receipt-roots-as-literal-strings 0 "crosscheck: 3/3 match" "" crosscheck "$c" -- "$c/backup" "$addr"
+receipt "$c/backup" 'roots = ["home/root", "etc",] # trailing comma'
+run receipt-roots-with-a-trailing-comma 0 "crosscheck: 3/3 match" "" crosscheck "$c" -- "$c/backup" "$addr"
 
 c=$work/raw-newline
 tablet "$c/tablet" "${base[@]}" $'home/root/split\nname'
@@ -279,6 +369,33 @@ expect explicit-sample-sends-5-names [ "$(quotes "$c/ssh.cmd")" -eq 10 ]
 run sample-larger-than-the-manifest 0 "crosscheck: 31/31 match" "" crosscheck "$c" -- "$c/backup" "$addr" 200
 printf 'changed\n' >>"$c/backup/files/home/root/many/file-7"
 run every-file-sampled-finds-the-change 1 "crosscheck: 30/31 match" "" crosscheck "$c" -- "$c/backup" "$addr" 31
+
+# Dropbear refuses a command over 9000 bytes: the sample goes out in calls of at most 8000 bytes each.
+seg=$(printf 'd%.0s' $(seq 1 240))
+c=$work/long
+long=()
+for i in $(seq 10 21); do long+=("home/root/long/$seg/$seg/$seg/$seg/$seg/$seg/file-$i"); done
+tablet "$c/tablet" "${long[@]}" etc/paperline-test.conf
+backup "$c" gnu
+run long-names-batched 0 "crosscheck: 12/12 match" "takes 3 ssh calls" crosscheck "$c" -- "$c/backup" "$addr" 12
+expect long-names-three-calls [ "$(wc -l <"$c/ssh.calls")" -eq 3 ]
+expect long-names-every-command-fits-dropbear fits "$c/ssh.cmds"
+expect long-names-every-command-shaped shaped "$c/ssh.cmds"
+expect long-names-each-sent-once [ "$(quotes "$c/ssh.cmds")" -eq 24 ]
+run long-names-batched-busybox 0 "crosscheck: 13/13 match" "each may ask for the password" \
+  crosscheck "$c" STUB_FLAVOUR=busybox -- "$c/backup" "$addr" 13
+printf 'changed\n' >>"$c/backup/files/${long[4]}"
+run long-names-change-found-in-any-batch 1 "crosscheck: 12/13 match" "" crosscheck "$c" -- "$c/backup" "$addr" 13
+run second-call-fails 2 "" "the ssh command failed" crosscheck "$c" STUB_SSH_FAIL_ON=2 -- "$c/backup" "$addr" 13
+expect second-call-fails-stops-there [ "$(wc -l <"$c/ssh.calls")" -eq 2 ]
+c=$work/longest
+variant "$c"
+# A 4096-byte name (the longest D4 accepts) goes alone in a command that still fits; it is not on the fake tablet or
+# in files/, so it is a mismatch.
+printf '%s  home/root/%s\n' "$zeros" "$(printf 'x%.0s' $(seq 1 4086))" >>"$c/backup/manifest-tablet.txt"
+run longest-name-fits 1 "crosscheck: 3/4 match" "" crosscheck "$c" -- "$c/backup" "$addr"
+expect longest-name-command-fits-dropbear fits "$c/ssh.cmds"
+expect longest-name-sent grep -q "xxxxxxxx" "$c/ssh.cmds"
 
 c=$work/nonewline
 tablet "$c/tablet" "${base[@]}"
@@ -312,6 +429,6 @@ done
 for bad in '' '-oProxyCommand=touch pwned-e' 'a;b' 'root@x' 'x y' '$(id)' '[::1]' $'x\ny'; do
   run "usage-address-[${bad//$'\n'/\\n}]" 2 "" "usage:" crosscheck "$c" -- "$c/backup" "$bad"
 done
-expect usage-never-calls-ssh test ! -e "$c/ssh.calls"
+expect usage-never-calls-ssh test ! -e "$c/ssh.ever"
 
 exit "$fail"
