@@ -2,6 +2,20 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="en" sourcelanguage="en">
 <context>
+    <name>Chip</name>
+    <message>
+        <source>%1, %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>CodeBoxes</name>
+    <message>
+        <source>One-time code, 8 characters</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>EditorWindow</name>
     <message>
         <source>Paperline — %1</source>
@@ -9,9 +23,331 @@
     </message>
 </context>
 <context>
+    <name>Gates</name>
+    <message>
+        <source>Library changes are disabled until validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Drawing and selection are disabled until the ink edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Typed text is disabled until the text edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Page changes are disabled until the pages edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Layer changes are disabled until the layers edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Inserting images is disabled until the images edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Grouping is disabled until the groups edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Undo and redo arrive with editing, once an edit class is validated with a tablet (§7.4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This page was written by newer tablet software</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add a note page to type</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search arrives with transcription and search (M2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Transcription arrives with the AI providers (M2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Arrives with proxy repair</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Used once Paperline writes to the server (M3)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Snapping, grid, guides and rulers arrive with editing (M4)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Offline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server busy, retrying</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Re-pair needed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Re-pair needed: the server&apos;s signing key changed. If rmfakecloud was restarted without JWT_SECRET_KEY set, every device has to pair again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The server&apos;s certificate is not trusted</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No documents yet. Has your tablet synced to this server?</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This library was written by a newer Paperline. Update Paperline to open it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline can&apos;t read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No keyring available: you will be asked again next time</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then press Sync now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The documents of the unpaired account could not be deleted yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpairing failed: the keyring did not delete the device token</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The record of an unpair could not be cleared from this computer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The library on this computer could not be opened. A library on a network file system (NFS) is not supported.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server answered: rmfakecloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No answer from the server. Check the address and that the server is running.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This server did not answer like rmfakecloud.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tokens and documents travel unencrypted</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter the 8-character code</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Code not accepted. Codes expire after 5 minutes and work once</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose a server first.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pairing failed. Check the server and try again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter the tablet&apos;s address or press Discover.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Wake the tablet and check it is on the same Wi-Fi, or enter its address.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet did not answer on port 22.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Confirm the tablet&apos;s SSH key: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet&apos;s SSH key changed. This happens after a tablet software update. Confirm the new key: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter the tablet&apos;s SSH password.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Authentication failed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backup incomplete</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not enough free space for the backup.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Some files changed during the backup. Leave the tablet idle and back up again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The backup failed.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet refused a read; Paperline made no change.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The device at this address did not identify as a reMarkable tablet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discovery scans your local network and asks your configured DNS resolver for the name remarkable; entering the tablet&apos;s address skips the lookup.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Update Paperline to view</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unable to view: this document could not be read</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Incomplete on server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Content not available: this document is archived in the cloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Download failed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open this book on your tablet once so it can lay out the pages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>That password did not open the document.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Today</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Yesterday</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>IconRail</name>
+    <message>
+        <source>Sync: not paired</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync: offline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Sync: fetching %1 of %n document(s)</source>
+        <translation>
+            <numerusform>Sync: fetching %1 of %n document</numerusform>
+            <numerusform>Sync: fetching %1 of %n documents</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Sync: up to date</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync: up to date, last sync %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sections</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Favorites</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tags</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Trash</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1/%2</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Main</name>
     <message>
         <source>Paperline</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>PlButton</name>
+    <message>
+        <source>%1 (%2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>PlSelect</name>
+    <message>
+        <source>%1: %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>ProgressRing</name>
+    <message>
+        <source>%1 percent</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -63,6 +399,13 @@
     </message>
     <message>
         <source>Highlighter pink</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>Toast</name>
+    <message>
+        <source>Dismiss</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

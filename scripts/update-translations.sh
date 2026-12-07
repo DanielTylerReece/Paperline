@@ -23,7 +23,7 @@ if [[ "${1:-}" == "--check" ]]; then
     diff -u "$ts" "$tmp/paperline_en.ts" | head -n 40 >&2 || true
     exit 1
   fi
-  if awk '/<message numerus="yes">/ {n = 1} n && /type="unfinished"/ {bad = 1} /<\/message>/ {n = 0} END {exit !bad}' "$ts"; then
+  if awk '/<message numerus="yes">/ {n = 1} n && (/type="unfinished"/ || /<numerusform>[[:space:]]*<\/numerusform>/ || /<numerusform\/>/) {bad = 1} /<\/message>/ {n = 0} END {exit !bad}' "$ts"; then
     echo "translations: a plural message has no English forms; fill both <numerusform> entries" >&2
     exit 1
   fi
