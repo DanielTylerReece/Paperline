@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `LibraryModel` (contract C7 + CR-E1-4): the library list model, its view state, filters, tags,
+//! `LibraryModel` (contract C7 + CR-E1-6): the library list model, its view state, filters, tags,
 //! selection and zoom. Thin shell over `logic::library` (Task E5 fills the bodies and the roles;
 //! this declaration is final).
 use core::pin::Pin;
@@ -44,6 +44,7 @@ pub mod qobject {
 
     unsafe extern "C++Qt" {
         include!("paperline/instance_singleton.h");
+        /// `paperline::bridge::LibraryModelBase`: a QAbstractListModel with Q_OBJECT, derived from
         /// `paperline::InstanceSingleton<LibraryModel, QAbstractListModel>`.
         #[qobject]
         #[namespace = "paperline::bridge"]
@@ -72,7 +73,9 @@ pub mod qobject {
         #[qproperty(i32, count, READ, NOTIFY)]
         #[qproperty(i32, selection_count, cxx_name = "selectionCount", READ, NOTIFY)]
         #[qproperty(i32, current_row, cxx_name = "currentRow", READ, WRITE = set_current_row, NOTIFY)]
-        #[qproperty(QString, layout, READ, WRITE = set_layout, NOTIFY)]
+        // "grid" or "list" (settings key `library.layout`). Not `layout`: its NOTIFY `layoutChanged()`
+        // would hide QAbstractItemModel::layoutChanged (E1b review I-1).
+        #[qproperty(QString, layout_mode, cxx_name = "layoutMode", READ, WRITE = set_layout_mode, NOTIFY)]
         #[qproperty(f64, grid_zoom, cxx_name = "gridZoom", READ, WRITE = set_grid_zoom, NOTIFY)]
         #[qproperty(QString, empty_reason, cxx_name = "emptyReason", READ, NOTIFY)]
         #[qproperty(QString, tag_tab, cxx_name = "tagTab", READ, WRITE = set_tag_tab, NOTIFY)]
@@ -98,9 +101,9 @@ pub mod qobject {
         /// Setter of `currentRow`.
         #[cxx_name = "setCurrentRow"]
         fn set_current_row(self: Pin<&mut LibraryModel>, value: i32);
-        /// Setter of `layout`.
-        #[cxx_name = "setLayout"]
-        fn set_layout(self: Pin<&mut LibraryModel>, value: QString);
+        /// Setter of `layoutMode`.
+        #[cxx_name = "setLayoutMode"]
+        fn set_layout_mode(self: Pin<&mut LibraryModel>, value: QString);
         /// Setter of `gridZoom`.
         #[cxx_name = "setGridZoom"]
         fn set_grid_zoom(self: Pin<&mut LibraryModel>, value: f64);
@@ -251,7 +254,7 @@ pub struct LibraryModelRust {
     count: i32,
     selection_count: i32,
     current_row: i32,
-    layout: QString,
+    layout_mode: QString,
     grid_zoom: f64,
     empty_reason: QString,
     tag_tab: QString,
@@ -293,10 +296,10 @@ impl qobject::LibraryModel {
             self.current_row_changed();
         }
     }
-    fn set_layout(mut self: Pin<&mut Self>, value: QString) {
-        if self.layout != value {
-            self.as_mut().rust_mut().layout = value;
-            self.layout_changed();
+    fn set_layout_mode(mut self: Pin<&mut Self>, value: QString) {
+        if self.layout_mode != value {
+            self.as_mut().rust_mut().layout_mode = value;
+            self.layout_mode_changed();
         }
     }
     fn set_grid_zoom(mut self: Pin<&mut Self>, value: f64) {
