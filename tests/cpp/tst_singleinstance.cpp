@@ -4,6 +4,8 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLockFile>
+#include <QtCore/QProcess>
+#include <QtCore/QProcessEnvironment>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
@@ -12,10 +14,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <latch>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -73,6 +78,31 @@ public:
     {
         const auto size = std::strlen(text);
         return ::send(m_fd, text, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
+    }
+    // As if the instance quit: accepts `count` connections without answering them (or gives up
+    // after `timeoutMs`), then closes them and itself and removes the socket file. Returns how many
+    // connections it accepted.
+    int acceptThenQuit(int count, int timeoutMs)
+    {
+        std::vector<int> accepted;
+        QElapsedTimer timer;
+        timer.start();
+        while (static_cast<int>(accepted.size()) < count && timer.elapsed() < timeoutMs) {
+            pollfd ready = {m_fd, POLLIN, 0};
+            if (::poll(&ready, 1, 100) > 0) {
+                const int fd = ::accept4(m_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd >= 0) {
+                    accepted.push_back(fd);
+                }
+            }
+        }
+        for (const int fd : accepted) {
+            ::close(fd);
+        }
+        close();
+        ::unlink(m_address.sun_path);
+        m_owner = false;
+        return static_cast<int>(accepted.size());
     }
     // As if the process died: the descriptor goes, the socket file stays.
     void abandon()
@@ -220,20 +250,26 @@ private slots:
         const QString path = pathFor(root);
         QLockFile otherLock(path + QStringLiteral(".lock"));
         QVERIFY(otherLock.tryLock(0));
+        // The other launch starts counting only when this one is about to call listen(), so the
+        // timing below does not depend on how fast the thread starts.
+        std::latch go(1);
         std::optional<RawSocket> other;
         std::thread otherLaunch([&] {
+            go.wait();
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             other.emplace(RawSocket::listening(path));
             otherLock.unlock();
         });
+        SingleInstance second(path);
         QElapsedTimer timer;
         timer.start();
-        SingleInstance second(path);
+        go.count_down();
         const bool first = second.listen();
         const qint64 waited = timer.elapsed();
         otherLaunch.join();
         QVERIFY2(!first, "the second launch replaced the socket of the first");
-        QVERIFY2(waited >= 250, qPrintable(QString::number(waited)));
+        // listen() returned only after the other launch released the lock, 300 ms after `go`.
+        QVERIFY2(waited >= 300, qPrintable(QString::number(waited)));
         QVERIFY(other.has_value() && other->ok());
     }
 
@@ -352,6 +388,38 @@ private slots:
         QCOMPARE(st.st_uid, ::geteuid());
         QVERIFY(::chmod(QFile::encodeName(dir).constData(), 0755) == 0);
         QCOMPARE(SingleInstance::socketPath(QString()), QString());
+    }
+
+    // main.cpp itself: a launch that finds a silent instance (one that is quitting holds its socket
+    // without answering until it exits) gets no answer, tries listen() once more and runs once the
+    // holder is gone, instead of reporting "already running" (E1b review M-3, M-11).
+    void the_app_starts_when_the_first_instance_quits_during_its_launch()
+    {
+        QTemporaryDir root;
+        RawSocket quitting = RawSocket::listening(pathFor(root));
+        QVERIFY(quitting.ok());
+        // The launch's two attempts to reach it: the probe inside listen(), then notifyRunning.
+        int reached = 0;
+        std::thread holder([&] { reached = quitting.acceptThenQuit(2, 30000); });
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtime.path());
+        env.insert(QStringLiteral("XDG_CACHE_HOME"), root.path() + QStringLiteral("/qt-cache"));
+        env.insert(QStringLiteral("PAPERLINE_FONT_DIR"), QStringLiteral(PAPERLINE_DEV_FONT_DIR));
+        QProcess app;
+        app.setProcessEnvironment(env);
+        app.setProcessChannelMode(QProcess::MergedChannels);
+        app.start(QStringLiteral(PAPERLINE_APP_BINARY),
+            {QStringLiteral("--smoke"), QStringLiteral("--data-root"), root.path()});
+        const bool finished = app.waitForFinished(60000);
+        holder.join();
+        const QByteArray output = app.readAll();
+        QVERIFY2(finished, output.constData());
+        QCOMPARE(reached, 2);
+        QVERIFY2(!output.contains("already running"), output.constData());
+        QCOMPARE(app.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(app.exitCode() == 0, output.constData());
     }
 
     void without_a_private_directory_the_guard_is_off()

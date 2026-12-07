@@ -45,6 +45,9 @@ paperline_qt_test(tst_singletons)                 # E1
 paperline_qt_test(tst_bridgeinstances_bench BENCH) # E1
 paperline_qt_test(tst_gpu_smoke GPU)              # E1
 paperline_qt_test(tst_singleinstance)             # E1
+# tst_singleinstance also runs the app itself (main.cpp's relaunch retry).
+target_compile_definitions(tst_singleinstance PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
+add_dependencies(tst_singleinstance paperline)
 paperline_qt_test(tst_singleinstance_bench BENCH) # E1
 paperline_qt_test(tst_thumbprovider)              # E5
 paperline_qt_test(tst_thumbprovider_bench BENCH)  # E5
