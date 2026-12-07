@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Icon provenance (Task E2). Lucide icons are ISC-licensed (the ones Lucide derived from Feather are also MIT;
+# both texts are in LICENSE-lucide.txt, copied unchanged) and stored with stroke-width 1.75 instead of 2;
+# upstream_sha256 is the file as published, sha256 the stored file. Regenerate the Lucide part with
+# scripts/import-lucide.sh; scripts/tests/icons.test.sh checks every entry.
+[lucide]
+version = "1.88.0"
+tarball_sha256 = "991739186ad4cd2835a27e90c0f117b61f18c81eac522e789dade10eaf8c373c"
+licence = "LICENSE-lucide.txt"
+
+[[icon]]
+name = "folder"
+source = "lucide"
+upstream_sha256 = "d33d82a52a1f5a3bb04ab2b18f444fa151e4698c6551941d02c1d0cf2a6a424e"
+sha256 = "8a955b799b474b3e1b793e7eeaef53c73fc95d3e3e4d7d8dd029135a925aa70a"
+
+[[icon]]
+name = "star"
+source = "lucide"
+upstream_sha256 = "bd8ca4525cb9a8fd7bfab6fac2d8220fd0b5139d9c698e55546988ed6d59d348"
+sha256 = "3b1c38550b0ec6349ede2a14ca6c1682f324f6fd727d4c58f7634faad35be1e9"
+
+[[icon]]
+name = "tag"
+source = "lucide"
+upstream_sha256 = "d0117a952bc6a2c16f8fe1cd442d1f9ed6b1ad02ac138893fed26f60d757cffb"
+sha256 = "11ca58ed8319b1a4e3057702623cd1e518deb215384f7a23fe822948c6eabd56"
+
+[[icon]]
+name = "trash-2"
+source = "lucide"
+upstream_sha256 = "964b28a68d37b7c21b4016165d0526b76e84404123625d084bda0ebf215aaa7d"
+sha256 = "3126d062db10393d2216a0e21c53ea9ffb8a65971470f8c881895976c11e4e07"
+
+[[icon]]
+name = "sliders-horizontal"
+source = "lucide"
+upstream_sha256 = "f4b46b31b3feca3b5c152ce366f14f6d9604900d3652c566760c7d9d80c42465"
+sha256 = "3a4feb9a27022f0d77906e79b91367b109a6bdac6f9b96485cdd40f9138041bc"
+
+[[icon]]
+name = "search"
+source = "lucide"
+upstream_sha256 = "b46dcb3c272e422f1d9547d6d1b52306b183b69cb400453a3595475faa877d9d"
+sha256 = "49d3aa13c3e5b2e341927535e422fbaac83830b1ba994ed1019ec8a1f1aad943"
+
+[[icon]]
+name = "plus"
+source = "lucide"
+upstream_sha256 = "df164a89a79f6826ba89f8ca96fbb40257f3e15f5ffc2e2dd0f043b67b813c8d"
+sha256 = "228c412adfde357e83de896d69673b746862da5c11988accb5a1754baf5a520b"
+
+[[icon]]
+name = "chevron-down"
+source = "lucide"
+upstream_sha256 = "e1be593abb34a8234c0cc3aae14f29cc75ddc9c676a704b92dfe9a4af95aaf34"
+sha256 = "a2d40da74daee19fd4eced897ac2f161e111cb73fe10c8d0ced6ec31ca1808e6"
+
+[[icon]]
+name = "chevron-up"
+source = "lucide"
+upstream_sha256 = "d2aefd609115fade242fa14a10d09c8bc8c0c25801ed4c07e87297255872803e"
+sha256 = "81c573e310f273b78b67cfcec8d228da1d65c51c3ac48f6358bfcc6b43aa41bf"
+
+[[icon]]
+name = "chevron-left"
+source = "lucide"
+upstream_sha256 = "fa9bcef7e9e39222321ff346a652c8de7e6411297d7ed2176f54f9a0a32780fc"
+sha256 = "92d6f460d85ecba51e319532e975b9f3fbdf108084280eb1f5e48db6471b135f"
+
+[[icon]]
+name = "layout-grid"
+source = "lucide"
+upstream_sha256 = "1874a44f24fb5d4f57f62035954ee55a399b3b0839a519fc5b07470331e0eec3"
+sha256 = "e7cd0263d689781bcb6e3533f7e6c18ba4b44d7c0ba5b7e35f832a82d2c436b0"
+
+[[icon]]
+name = "list"
+source = "lucide"
+upstream_sha256 = "9b944818c7a5210630dda9edd27b4df53872dae87a63d33b393f1dc39395b168"
+sha256 = "83664945e8099b412b92d86036c81ab6f92adb0b757cc04752e338d25e00abe9"
+
+[[icon]]
+name = "check"
+source = "lucide"
+upstream_sha256 = "9f7d2d20c62a341293c7704c65c7a15ad21465bd5d9ec9adb9aced9f70bcdcb1"
+sha256 = "e95f8f8b651443f94eb50f5c51a4944ac2792850f55ff5869f39ddeabfe1cf58"
+
+[[icon]]
+name = "x"
+source = "lucide"
+upstream_sha256 = "8ffe29709c1c6cc6657f3a626030c52f12353365d85a08b4bbae59e7b3206e0c"
+sha256 = "75c9b8d9701d8dfdb440aca465c96c9bc0ed3c18620a199c43761f0da39bab60"
+
+[[icon]]
+name = "folder-input"
+source = "lucide"
+upstream_sha256 = "9f214eb7395e89f73012513514e017f4e3e6c64669c94d4eb6c1d97de1806fa9"
+sha256 = "564d11a72d5af24283e8dd00fd11320389bd6c9b3082d2cd44dcb4f693ff6a26"
+
+[[icon]]
+name = "pencil"
+source = "lucide"
+upstream_sha256 = "9f82756e61e567a967ac8428322ba94c61224c478b9c7a2255957b200d650357"
+sha256 = "f28db3d44524ab4239e1989480c27e991ac69cc61369b903828c2dc8b330c36a"
+
+[[icon]]
+name = "share"
+source = "lucide"
+upstream_sha256 = "b85867d22e7d698a2e818b74348390ef20cc3c3587d4685750485518c7d12c2b"
+sha256 = "a150a45121daddd8b8f86b78373af39914a61597621f9e866e579177202de887"
+
+[[icon]]
+name = "server"
+source = "lucide"
+upstream_sha256 = "6fa8de93988eb3d72479921d37cb732026418fd2a0b2545e7ddb0bdd995dd9c0"
+sha256 = "a06b02db69a56cdbae3576605adffc9c49f7af8dae8133bc71d193243738f1c4"
+
+[[icon]]
+name = "wifi-off"
+source = "lucide"
+upstream_sha256 = "5918fbdf2122cf0cc8eef338d0cc8916b18284095c82d8ff1534502fd5cfaebc"
+sha256 = "17ffe12a9795a68ab4756d781eda871d0464588e5d3819b66133ff3e66255b31"
+
+[[icon]]
+name = "triangle-alert"
+source = "lucide"
+upstream_sha256 = "948e0bbb989947c93d13993fe48153c92d31b830dd61cc31f2c31efca669fea9"
+sha256 = "709ceca2f91538a28cc0543261cf1bb22d063e172b41e8fc356bb06ae3167953"
+
+[[icon]]
+name = "circle-check"
+source = "lucide"
+upstream_sha256 = "63a563e3abdee86a96592262d1ebd5283cc5bacaa91df2b62adcaf4c33fd6842"
+sha256 = "4ad999425e0fb63bfa1c8018c3b13c4b64e6c73836921e0ed887a44c3631524b"
+
+[[icon]]
+name = "radar"
+source = "lucide"
+upstream_sha256 = "24481f7f2553140c7ea98c186be740039ced15e8e16183f460bd295fd0310e09"
+sha256 = "81a274697f2f281e47eb2ff105282d84fd7a43dba147fd1400723b28f70674b5"
+
+[[icon]]
+name = "cloud"
+source = "lucide"
+upstream_sha256 = "977957d123aabfccfa3c63daa7dc0869db61302422a2d75b8f4153e2e27adefd"
+sha256 = "5a33fc2040521cf128464b82fe25c732430bddc4267859994fcbac84c7b4723f"
+
+[[icon]]
+name = "refresh-cw"
+source = "lucide"
+upstream_sha256 = "c17e33f6d86a322faa9e75705d44222ba553dcd35b02b843dac1ed25cc01bd1b"
+sha256 = "64661ac30ddf29cf43ea90b8d2f3133126da0edd68980c551bcd7639cd7c2a3b"
+
+[[icon]]
+name = "tablet"
+source = "lucide"
+upstream_sha256 = "03813a8f86f719b017b902bef187b9b69f97354ebd4a7d6ae2d46bde587e51d7"
+sha256 = "d285fdeba898bc0c94f9ef59e43d596adc2ec90bbc9d17b1d5db5e1c47f9e992"
+
+[[icon]]
+name = "wifi"
+source = "lucide"
+upstream_sha256 = "a4066248b258011997d4a12912bf0497068df7b583f9ab2244c42514dc10dc9d"
+sha256 = "93efc7ead1538455cfb21ea1894d2d761cbabf3d4e3d079cec59060dea1e3de9"
+
+[[icon]]
+name = "moon"
+source = "lucide"
+upstream_sha256 = "c1981da9c7a96d8e4eb69c480a37bb1ac071150fd5b981c8112521b33f54f757"
+sha256 = "bd2a2b98a6500a89256cec789837894d2d48f51434031f1fa1abf55d3e8d4d2d"
+
+[[icon]]
+name = "keyboard"
+source = "lucide"
+upstream_sha256 = "ae04b814bc6675c84766e64977bafe8e6b40c077dad198e425ef42937c882cc5"
+sha256 = "62429abc7083db8e4adaf81f84fe92a1f3599da7cc2bc4adbf41cdd53b3063ff"
+
+[[icon]]
+name = "panel-left-close"
+source = "lucide"
+upstream_sha256 = "597b6bb30ec1ed56f951e30aaee6112b52d00f9bd8111015f75072fb31e180cf"
+sha256 = "63f4a5ce64b0523ca8683b4a3f8ca6f8df3999a90ae8afa04eeb32f2027583d2"
+
+[[icon]]
+name = "panel-left-open"
+source = "lucide"
+upstream_sha256 = "326aac5f96f9717be081d08150c4476986094ed69a2eb6b809f6ccdc9140ca4b"
+sha256 = "3e703a42bcef7304b29396f97a40d39c255bddd2ac7a89195b216331a2d6b839"
+
+[[icon]]
+name = "panel-right-close"
+source = "lucide"
+upstream_sha256 = "9de43596786d2d6ec1f049ebc1c1ce2827e2a9124000e9525df9c3f7a99e6b6a"
+sha256 = "8ae78cc1055cc78228213890a2b12ff6b2196d8f8bae207e9bb14528857e6c7b"
+
+[[icon]]
+name = "panel-right-open"
+source = "lucide"
+upstream_sha256 = "087baa47a21e7c206ba1a995260f4f14a7887513d25e0c37acd96aa0d3ef8dab"
+sha256 = "87e905c4025cf38d4a72a0e298798a3a725fdc7ebbc92c818f535263411a2916"
+
+[[icon]]
+name = "undo-2"
+source = "lucide"
+upstream_sha256 = "cc87384f880b65f3b6136e52e6b37e3497397c3ed4eebe56aa29c851be42faa9"
+sha256 = "c46226e5e36cec25f7faa08e1c856ca40bcb4b6a881d41ac8ae9b6eb60bb9339"
+
+[[icon]]
+name = "redo-2"
+source = "lucide"
+upstream_sha256 = "5f9a82e086357f653076980fb5094ac9565299dd0b1092ee7824793d7e248481"
+sha256 = "27584105dc5cc64f58eb56374a1c4947478bcc1249f2ffb22be985d266215184"
+
+[[icon]]
+name = "zoom-out"
+source = "lucide"
+upstream_sha256 = "6415bf909f9ba22823c730232970ecd0f7552113ce16f466dc3e435e5d787173"
+sha256 = "c8fe55c362dd184217fc5c7106e731688c9bddd331b98e6c8b71c99ba180ac2d"
+
+[[icon]]
+name = "zoom-in"
+source = "lucide"
+upstream_sha256 = "b04f36d3a94e6a0f86db138a8a70c5ce64e39204b34bf07e8d27c0f8b744dd7f"
+sha256 = "dc338d09adb0d92b1a5803c4ffa41d9a8c8b5d0202f4efe599773dc3d2a11b4b"
+
+[[icon]]
+name = "maximize"
+source = "lucide"
+upstream_sha256 = "74f446bda01b4a3e73d1f3cb6d820da56ced5fda85495c81f6171119b3b95e9d"
+sha256 = "d8e47196a393b6390446221dcb3d6b40112f20ce8251123961a7b8d5dbc12bf7"
+
+[[icon]]
+name = "scan-text"
+source = "lucide"
+upstream_sha256 = "fd9c08c29f24cfb57168d2119f2fea96b99f16e9c5337c731d46e07ec39e2a69"
+sha256 = "6bc62a35c1852e97eb7086b492b7adcafaf1a0453aca288d9bb67471f6081dbe"
+
+[[icon]]
+name = "mouse-pointer-2"
+source = "lucide"
+upstream_sha256 = "a888e82b0ccd949390d01ab3bda3c3fe072de7bcb2df046fccc1cf8ad02a65a1"
+sha256 = "fcce40ca2dfd0f5b0aed136f25d44c5f37d7f78010df7a358bc1305363fe256b"
+
+[[icon]]
+name = "type"
+source = "lucide"
+upstream_sha256 = "256e49292b26053452030bc38a1707a0006392b302303a5d8889ff19686f0010"
+sha256 = "0ae8e8d6a8a7c10b7e638786cedf23d8fab87261dce5ffe59d9095825a4b00d4"
+
+[[icon]]
+name = "pen-line"
+source = "lucide"
+upstream_sha256 = "c2ae1e449fed61b5ff206c76257c61684c6c4d3dccea096f73ed711712217fce"
+sha256 = "cded70f5edeaa090f56008b807e18d2f3c89b3b4867f4c953394f297ce8dba2e"
+
+[[icon]]
+name = "eraser"
+source = "lucide"
+upstream_sha256 = "7a0f7b95980a59fad8f2b7d060b7e372c32994d675c04a7ee8f0d720e22ed667"
+sha256 = "54eb7576c868509f8351f3a66c2b164b5d6b07a6dae754dde219ad4ea79a776f"
+
+[[icon]]
+name = "image"
+source = "lucide"
+upstream_sha256 = "2bbd84f17b690a934e8d8a60e10a5dbc5693390cd3820e83c479fbef9e115cca"
+sha256 = "e3d7af7b6658c3327edd558a4f14c716ea1aca9e7ab430c02189d44c7791b6b1"
+
+[[icon]]
+name = "magnet"
+source = "lucide"
+upstream_sha256 = "b83efe36b096382cf525c7cde92e95a930e39a8acd756c2884e6eeff9955e41b"
+sha256 = "d5dae70a41dba277e9129ef6b7d7f0fe9be43e5e7b88030e034bb7d73bb0b6f4"
+
+[[icon]]
+name = "grid-3x3"
+source = "lucide"
+upstream_sha256 = "304b9f0853d9f90f5b7bbfcc650b3aa6f80cfa2e78a1554a8d01e46af9893d17"
+sha256 = "ab415e160afffc0fcb2a864368529e460b28a71cdb5aeaa6b5080b7a5ff9461e"
+
+[[icon]]
+name = "ruler"
+source = "lucide"
+upstream_sha256 = "84bffde46236fd6d38b20e97c67080693ca10026b59014cc445b2fc3a8b2baa1"
+sha256 = "7d6d41f5993d81e089be712765b4e2f84c251677b370387197c25361b42964ac"
+
+[[icon]]
+name = "group"
+source = "lucide"
+upstream_sha256 = "db4660f460d3c4baae59fc65a89c3e555d37939da0ea03252cb2c0c9118ab624"
+sha256 = "a282ae63e885b7934fe7c3114133bdf161a7bd2b05775eff069f5ff8ab3aeda1"
+
+[[icon]]
+name = "rotate-cw"
+source = "lucide"
+upstream_sha256 = "813686f25a410f5e26c85734bba49c62bd0bd6bd9777e0243d29492a2aaab946"
+sha256 = "10f177a288ea40e833c5b722b8ca10300fe5f0ba5304a7e747c93530cf80fe72"
+
+[[icon]]
+name = "copy"
+source = "lucide"
+upstream_sha256 = "88a34af8750d5c29101add697f9e814395b7a28cc796c63f0f1090baf9c1327d"
+sha256 = "1c4cf5f6afdbd724130daf59679d480a215aa0fad8bc90b70d78e744e2f9b3dc"
+
+[[icon]]
+name = "file-plus"
+source = "lucide"
+upstream_sha256 = "54361b9db0f2b1e0696fe69c397f8ee4a26243fc40d9dbe89f7984b0a818d5c8"
+sha256 = "2bb44ccb7cc7d6c75b8b6ea667fcf81f810db40de2250b498b9bac654d304602"
+
+[[icon]]
+name = "arrow-left"
+source = "lucide"
+upstream_sha256 = "10730e5104a0277001e84dc00cc9c7f304f1972465b9878c6a84463477241b89"
+sha256 = "eb63335ec720869284c864a581f88bbb0514b3e44d6154e575bb8d6ebc9d0586"
+
+[[icon]]
+name = "arrow-right"
+source = "lucide"
+upstream_sha256 = "0340321f366e3c5dfb86c754230fbf4d057b620ac9368e625fba81b80af5a6a7"
+sha256 = "c3fa2ce8046fef50e18471cdb22e6b53fa2b349436f7c907015958343c44dcbf"
+
+[[icon]]
+name = "bold"
+source = "lucide"
+upstream_sha256 = "274486c3030f46a312fc9ca9489806f0390da6b05b643e9f61f4d887122ee17a"
+sha256 = "b4cca8c8c96b5e0918f27a68ef9e16ecf008594b34344cc96c045da39388f647"
+
+[[icon]]
+name = "italic"
+source = "lucide"
+upstream_sha256 = "ecd3d9ee1416445040a5080435ad46d6885d74acc864c0cbe30aa8f74ad20df8"
+sha256 = "0a569a3ae5376d165d03ef58967ec19d08b369a0a86ff0039750b2d8d988bbfb"
+
+[[icon]]
+name = "list-ordered"
+source = "lucide"
+upstream_sha256 = "6d357e88f18adc6cb871f7fc58bc152deabd9e85efa39311f96982812b1899b2"
+sha256 = "65308ed894a25ede0561a595981b07d30fc542e11ece1cbf34d629df3ca1059d"
+
+[[icon]]
+name = "eye"
+source = "lucide"
+upstream_sha256 = "2ed66a303f1f9d215f8c7179432bef611b70ce0b4567e8739ed997b3c82c5ced"
+sha256 = "8e6dc77ffd8e0e4c77a9979cabc8b78901dea054271d00a58f9cf1dba9a0df27"
+
+[[icon]]
+name = "eye-off"
+source = "lucide"
+upstream_sha256 = "3b6a7df92fdbbb04e005a00655f46bdfceb499c25942ae3e802467dfe3295c7a"
+sha256 = "4fcfe918296ea5e21e7a5a603313965ff26478326fd50776ec6d25f7a3b00a31"
+
+[[icon]]
+name = "lock"
+source = "lucide"
+upstream_sha256 = "556c45bf5ce5e292c32513611b1ac5c41bb944cf8216d90839dd8b4412223ec4"
+sha256 = "46a57a86af08852323e7aeaf28805d9d4f2c8c479f8e6480bcc8826fb968d32a"
+
+[[icon]]
+name = "pen"
+source = "lucide"
+upstream_sha256 = "7a70d57f9db3befdf905c4b66c09674e0befe7ea6ca33eb150de5e8b82a96889"
+sha256 = "6808ce7227d74925e6c8a23bc66c7bed8422401be4db20bacdabfc43c8f73fd5"
+
+[[icon]]
+name = "highlighter"
+source = "lucide"
+upstream_sha256 = "73152940e5ab6ab391775cf44b73130efac6e4f6ca689a7512da9d8943d8db9a"
+sha256 = "fe20ab9c56607d8b213c2036c75ad12e369e897d78fb26f130741e7e65e4ac8d"
+
+[[icon]]
+name = "pen-tool"
+source = "lucide"
+upstream_sha256 = "933db25accd48e5ce7462c359fd9ff0b2300b3ee1e4eb9f32816df00ba5a42c1"
+sha256 = "3eb72f4ece38498c52de0c9283d3fb53002d65d35e80643519a351e3e836b925"
+
+[[icon]]
+name = "brush"
+source = "lucide"
+upstream_sha256 = "b9aa1100d54d88fc7509ab35e518f6236ee1e233d2e717bc1dca532cd5376baa"
+sha256 = "21f7b40c0ddddce2c0b496eac6d683cea4590ba0101d12d74e3b31e08ee10751"
+
+[[icon]]
+name = "spray-can"
+source = "lucide"
+upstream_sha256 = "de588b2bd6e0ad5fed92acf2aef0f782f6a9a722b681b596fcc6bd6af3c7b23b"
+sha256 = "e43fc2460cbfb8274e6b767d90367f441bc99681d3be1a96624bd0b3b7d7cf12"
+
+[[icon]]
+name = "align-start-vertical"
+source = "lucide"
+upstream_sha256 = "b64c33d40a966c02f6ba384acb225cbd8c1f8f344d48e18867081fc13ab9c45e"
+sha256 = "c3f148fdda6c73b574aa266fbb050ac385991093f99808664b3953c92dab7113"
+
+[[icon]]
+name = "align-center-vertical"
+source = "lucide"
+upstream_sha256 = "5ac8b1e4bbd301bba8c8bd6194a5d1249138fa4288100cfacad3e6eb46e68470"
+sha256 = "54ced30555f531ceb28b265e72e53ce288eab53df86ec7be52115ac936336346"
+
+[[icon]]
+name = "align-end-vertical"
+source = "lucide"
+upstream_sha256 = "837abec26436c5b579ba43a1f24750447917618a160c3cb25600c8eb4c700329"
+sha256 = "be2431a872f883f47a274ce06190b26d12de4a5fddfcf3a28dc0e33362e3e9a3"
+
+[[icon]]
+name = "align-start-horizontal"
+source = "lucide"
+upstream_sha256 = "51ccb11f99e691ddbd4a7be760978b69e2aa554e95cb1a3cec88388b0f1ab132"
+sha256 = "74570b9bf9fcaf70719c8ed2618658d5e59f224d7bbd937864b9bf772a573635"
+
+[[icon]]
+name = "align-center-horizontal"
+source = "lucide"
+upstream_sha256 = "aa4160134f223d028dec826324ba4d499b8284b032cd5c68312d641643a79be0"
+sha256 = "6bec034a26fa277039fb6ba46de649b212784f3a169e8937202aaecf934c5471"
+
+[[icon]]
+name = "align-end-horizontal"
+source = "lucide"
+upstream_sha256 = "6dec75bf91cf56272cd076343c9ce5b8cb317771bc46d1e70979157457bccfb9"
+sha256 = "5ff35b5f807d9a98ba5434f3bb70b76257558d5684d79e56fc8689ad156293e5"
+
+[[icon]]
+name = "align-horizontal-space-around"
+source = "lucide"
+upstream_sha256 = "d95067cfecb65e5803e27ebda0570d75dfd091f79fd93c7cb1572a7455214c22"
+sha256 = "9f9340acbb57ced3c492a5c47a281eecc24391400f618d67229ed9c326695001"
+
+[[icon]]
+name = "align-vertical-space-around"
+source = "lucide"
+upstream_sha256 = "b9ef99b0b1ba7abb8e69e65971d2b15c1b882f64721cc9822eabe5f64b27df95"
+sha256 = "ebdb72ea13662497b446506417afb6d810a0d6ce5c5794159903604b82d8bbcf"
+
+[[icon]]
+name = "external-link"
+source = "lucide"
+upstream_sha256 = "e3e41b4ab6fc978d47365e146778af9c16ef9042811e51beadd95a26452f9438"
+sha256 = "cd2016d0525701248a0cf477f52e9e08c71cb25e2d0bc02d38c524d1382f72dc"
+
+[[icon]]
+name = "folder-open"
+source = "lucide"
+upstream_sha256 = "2d3c129ef609152c3246b279bd22a35d89c51e9baf7f7afa73b3b9e7fc9083a5"
+sha256 = "cd04f57a9bdebf67bb07732679bf049067c7877171c617a942d8b01735088859"
+
+[[icon]]
+name = "archive"
+source = "lucide"
+upstream_sha256 = "5f9a1471e523cbecab41e8d6ee530dce589a997b51d3ab5b7414ef865fa49514"
+sha256 = "8fb114f9ead1ddea99b4e0996128fc7973ac732501b2dbb8e13dd9173b575b63"
+
+[[icon]]
+name = "info"
+source = "lucide"
+upstream_sha256 = "afa9429024d1f8c5e909df2a708aa849df41088705a4ec6ce65b25eee10390f9"
+sha256 = "43fbd308ca162a28231480c9daa8716836272ace21cb45b58ec23a72d78e91aa"
+
+[[icon]]
+name = "arrow-down-wide-narrow"
+source = "lucide"
+upstream_sha256 = "aa02b9fb4a5295bfb3650581b9620c24c09e2930ea5a9ecb41d2037e0f0e608d"
+sha256 = "a0605658fbfc9604d1250b8a0c0731129ccea86ff62d94781447951dbe811875"
+
+[[icon]]
+name = "arrow-up-narrow-wide"
+source = "lucide"
+upstream_sha256 = "d8ba75b8962110936414779a989057f90ba3069f1a655de796281f5cd53a4bf1"
+sha256 = "3c1374d63c88b624deb3b3075d75d39b6aaad0c0a65e9e14b7515a0e9a2a0ba3"
+
+# --- Paperline icons (drawn for Paperline from the approved design; AGPL-3.0-or-later) ---
+
+[[icon]]
+name = "pl-area-erase"
+source = "paperline"
+sha256 = "13b0b4bb611f29996dbee77cf8693a788bc5ad649394b7accb5059056ffe4f45"
+
+[[icon]]
+name = "pl-pressure"
+source = "paperline"
+sha256 = "2a74ce92c91c5558385fa658817b5f6f70d49eecb1a426d2fa16da252b40c257"
+
+[[icon]]
+name = "pl-guides"
+source = "paperline"
+sha256 = "76b46dcfe2386d592f840671372590d4da77bb70ad6d0688f6f3e24d76626144"
+
+[[icon]]
+name = "pl-marker"
+source = "paperline"
+sha256 = "c3c5284019da0bfa895e27f752a839728df6afe68f551062e2ce43f924db0971"
+
+[[icon]]
+name = "pl-mech-pencil"
+source = "paperline"
+sha256 = "100945a428f9872ed8218a73f286af855fc97992ff0dcd7c1f5e2d68bb921b70"
+
+[[icon]]
+name = "pl-mark-page"
+source = "paperline"
+sha256 = "611a0069c9aea2e6701f0f6534997e4f6a4db6241ed26c4cc58cfa9f8b458e44"
+
+[[icon]]
+name = "pl-mark-stroke"
+source = "paperline"
+sha256 = "c42f5bbcf5ebabebb775cb79fcfbe58a5aa887182995c0e25e252cd611ff61b3"
+
+[[icon]]
+name = "pl-star-filled"
+source = "lucide-modified"
+sha256 = "103af85ed1e3a0b64e6c499b0a199da423a295595489a525d609948fccb54f40"
+licence = "ISC (LICENSE-lucide.txt); Lucide's star outline path, filled"
