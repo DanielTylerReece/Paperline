@@ -62,7 +62,7 @@ const MAX_HEALTH_BYTES: u64 = 4096;
 /// `on_unauthorized` reuses a token younger than this (the 401 was for the one before it).
 const FRESH_MS: i64 = 1_000;
 /// A failed refresh is repeated, without a POST or a keyring read, for this long.
-const FAILED_REFRESH_MS: i64 = 30_000;
+pub(crate) const FAILED_REFRESH_MS: i64 = 30_000;
 /// After a failed refresh the cached user token is served until this long before it expires, so a request
 /// sent with it still arrives in time.
 const EXPIRY_MARGIN_MS: i64 = 30_000;
@@ -80,7 +80,7 @@ fn transient(error: &SyncError) -> bool {
 
 /// `now` lies in `[start, start + window)`. A clock that went back (an injected one; `CLOCK_BOOTTIME` does
 /// not) puts `now` before `start`, which is outside: a step back never stretches a reuse or a memory.
-fn within(start: i64, now: i64, window: i64) -> bool {
+pub(crate) fn within(start: i64, now: i64, window: i64) -> bool {
     matches!(now.checked_sub(start), Some(age) if (0..window).contains(&age))
 }
 
@@ -153,7 +153,7 @@ struct Published {
 /// Milliseconds on `CLOCK_BOOTTIME`: monotonic and counting through suspend (module doc, "Clocks").
 // `tv_nsec` is `i64` on 64-bit targets but a 32-bit `c_long` with rustix's libc backend on 32-bit ones.
 #[allow(clippy::useless_conversion)]
-fn boottime_ms() -> i64 {
+pub(crate) fn boottime_ms() -> i64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     now.tv_sec
         .saturating_mul(1000)
