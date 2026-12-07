@@ -18,6 +18,10 @@
 # count in <n>. A local copy counts only as a regular file at exactly files/<name>, with no symbolic link on the way; a
 # file the tablet cannot hash counts as a mismatch. The tablet's and ssh's messages are not shown (they would name
 # files and the address).
+# Containment is by name and relies on the manifest being D4's own (`find <roots> -type f`, which never follows a link),
+# so on the tablet each name is hashed only when it is a regular file reached through no symbolic link (its
+# `readlink -f` equals the name itself); any other name (a link, a folder, a device or pipe, a missing file, a link on
+# the way) gets the fixed answer `notfile`, is refused, and counts as a mismatch (stderr says how many).
 # The tablet's SSH server (Dropbear on a reMarkable) refuses a command over 9000 bytes, so the sample is sent in as
 # many ssh calls as it takes to keep each command under 8000 bytes: one call for the default 20 files of usual length;
 # more only for a large <n> or long names, each of which may ask for the password (stderr says how many).
@@ -137,19 +141,24 @@ fi
 shuf -n "$n" "$work/eligible" >"$work/picks"
 mapfile -t picks <"$work/picks"
 
-# The sample in batches: each command `cd / && sha256sum -- '<name>' ...` stays at or under cmd_max bytes.
-head_cmd="cd / && sha256sum --"
+# The sample in batches: each command (head_cmd, the single-quoted names, tail_cmd) stays at or under cmd_max bytes. On
+# the tablet it only tests and reads: a name is hashed only as a regular file whose canonical path is the name itself
+# under / (no symbolic link anywhere on the way); anything else answers `notfile`.
+# shellcheck disable=SC2016 # tablet-side shell code: $r, $n and $(...) expand on the tablet, never here
+head_cmd='cd / && r=$(pwd -P) && r=${r%/} && for n in'
+# shellcheck disable=SC2016 # tablet-side shell code, as above
+tail_cmd='; do if [ -f "$n" ] && [ ! -L "$n" ] && [ "$(readlink -f "$n")" = "$r/$n" ]; then sha256sum -- "$n"; else echo notfile; fi; done'
 batches=() sizes=()
 cmd=$head_cmd size=0
 for pick in "${picks[@]}"; do
   word=" '${pick#*$'\t'}'"
-  if ((size > 0 && ${#cmd} + ${#word} > cmd_max)); then
-    batches+=("$cmd") sizes+=("$size")
+  if ((size > 0 && ${#cmd} + ${#word} + ${#tail_cmd} > cmd_max)); then
+    batches+=("$cmd$tail_cmd") sizes+=("$size")
     cmd=$head_cmd size=0
   fi
   cmd+=$word size=$((size + 1))
 done
-batches+=("$cmd") sizes+=("$size")
+batches+=("$cmd$tail_cmd") sizes+=("$size")
 for cmd in "${batches[@]}"; do
   ((${#cmd} <= cmd_max)) || { echo "crosscheck: a name is too long for one command" >&2; exit 2; }
 done
@@ -160,7 +169,7 @@ fi
 : >"$work/answer"
 for i in "${!batches[@]}"; do
   # An honest answer is at most one line per file: a backslash, the hash, two spaces, a name escaped to twice its 4096
-  # bytes and a newline. Reading one byte more tells a larger answer apart.
+  # bytes and a newline (or the shorter `notfile`). Reading one byte more tells a larger answer apart.
   max=$((sizes[i] * (1 + 64 + 2 + 2 * 4096 + 1)))
   set +e
   # shellcheck disable=SC2029 # the command is built here on purpose; each name inside it is single-quoted for the tablet
@@ -200,5 +209,10 @@ ok=$(awk -F'\t' '
   END { print ok + 0 }
 ' "$work/tablet" "$work/checks")
 
+refused=$(grep -cx 'notfile' "$work/answer" || true)
+((refused <= ${#picks[@]})) || refused=${#picks[@]}
+if ((refused > 0)); then
+  echo "crosscheck: the tablet refused $refused sampled names that are not regular files reached through no symbolic link (counted as mismatches)" >&2
+fi
 echo "crosscheck: $ok/${#picks[@]} match"
 ((ok == ${#picks[@]}))

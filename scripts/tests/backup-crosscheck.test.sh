@@ -6,7 +6,8 @@
 # name holding a backslash, newline or CR is escaped and its line starts with a backslash) or, with
 # STUB_FLAVOUR=busybox, with a stand-in that prints every name raw like BusyBox. Manifests are made the way D4's
 # template makes them (`find ... -type f -exec sha256sum {} +` inside the tree), in either form, with a receipt.toml
-# listing D4's roots. The stand-in logs every remote command, one per line, to ssh.cmds.
+# listing D4's roots. The stand-in logs every remote command, one per line, to ssh.cmds, and a wrapper first on the fake
+# tablet's PATH logs every name its `sha256sum` is asked to read to ssh.hashed. Every run is bounded by `timeout`.
 # Covered: all match; an altered local copy, a file changed or missing on the tablet, a missing local copy, a local copy
 # that is a symbolic link or lies behind one (one mismatch each, exit 1); names with a single quote never picked, and a
 # manifest of only such names (exit 2, ssh never called); backslash names in both forms and mixed per line (index
@@ -18,8 +19,10 @@
 # blanks; the default sample of 20, an explicit <n>, a sample larger than the manifest; commands kept under Dropbear's
 # 9000-byte limit by batching (several calls, each at most 8000 bytes, a 4096-byte name alone included), and a failing
 # second call; a last line without a newline; the remote command's exact shape and ssh's options; ssh failing and an
-# oversized answer (exit 2, no count line); usage errors (exit 2, ssh never called). The output of every run is checked
-# to hold no path, no hash and no address.
+# oversized answer (exit 2, no count line); usage errors (exit 2, ssh never called); on the tablet, a sampled name that
+# is a symbolic link (etc/mtab), lies behind one, or is a folder, a pipe or missing is never read by sha256sum, answers
+# `notfile` and counts as a refused mismatch, in both forms (review R1). The output of every run is checked to hold no
+# path, no hash and no address.
 # Run: scripts/tests/backup-crosscheck.test.sh
 # shellcheck disable=SC1003 # backslashes inside single quotes are literal on purpose (tablet names, grep patterns)
 set -euo pipefail
@@ -64,9 +67,20 @@ if [[ -n ${STUB_SSH_FLOOD:-} ]]; then
 fi
 cmd=${!#}
 [[ $cmd == "cd /"* ]] || { echo "stand-in ssh: the remote command does not start with cd /" >&2; exit 97; }
-if [[ ${STUB_FLAVOUR:-gnu} == busybox ]]; then PATH="$STUB_BUSYBOX:$PATH"; fi
+PATH="$STUB_SHIM:$PATH"
 exec sh -c "cd \"\$FAKE_ROOT\"${cmd#cd /}"
 EOF
+shim="$work/shim"
+mkdir -p "$shim"
+cat >"$shim/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+# The fake tablet's sha256sum: records every name it is asked to read, then hashes with the host's coreutils (GNU form)
+# or, with STUB_FLAVOUR=busybox, with the BusyBox stand-in.
+for arg in "$@"; do [[ $arg == -- ]] || printf '%s\n' "$arg" >>"$STUB_LOG.hashed"; done
+if [[ ${STUB_FLAVOUR:-gnu} == busybox ]]; then exec "$STUB_BUSYBOX/sha256sum" "$@"; fi
+exec "$STUB_REAL_SHA" "$@"
+EOF
+chmod +x "$shim/sha256sum"
 cat >"$bb/sha256sum" <<'EOF'
 #!/usr/bin/env bash
 # Stand-in for BusyBox sha256sum: every name printed raw, never escaped; a file it cannot read goes to stderr.
@@ -118,21 +132,36 @@ variant() { cp -a "$work/all" "$1"; rm -f "$1"/ssh.*; }
 # fits <file>: every line (one remote command each) is at most 8000 bytes.
 # shellcheck disable=SC2329 # invoked through expect's "$@"
 fits() { [[ -s $1 ]] && LC_ALL=C awk 'length($0) > 8000 { bad = 1 } END { exit bad }' "$1"; }
-# shaped <file>: every logged command is exactly `cd / && sha256sum --` and single-quoted names.
+# The fixed parts of every remote command: it only tests and reads; sha256sum sees a name only when it is a regular
+# file whose canonical path is the name itself (no symbolic link on the way), anything else answers `notfile`.
+# shellcheck disable=SC2016 # tablet-side shell code, pinned literally
+shape_head='cd / && r=$(pwd -P) && r=${r%/} && for n in'
+# shellcheck disable=SC2016 # tablet-side shell code, pinned literally
+shape_tail='; do if [ -f "$n" ] && [ ! -L "$n" ] && [ "$(readlink -f "$n")" = "$r/$n" ]; then sha256sum -- "$n"; else echo notfile; fi; done'
+# shaped <file>: every logged command is exactly shape_head, single-quoted names, shape_tail.
 # shellcheck disable=SC2329 # invoked through expect's "$@"
-shaped() { [[ -s $1 ]] && ! grep -qvxE "cd / && sha256sum --( '[^']+')+" "$1"; }
+shaped() {
+  local line names
+  [[ -s $1 ]] || return 1
+  while IFS= read -r line; do
+    [[ $line == "$shape_head"* && $line == *"$shape_tail" ]] || return 1
+    names=${line#"$shape_head"}
+    names=${names%"$shape_tail"}
+    [[ $names =~ ^(\ \'[^\']+\')+$ ]] || return 1
+  done <"$1"
+}
 # crosscheck <case-dir> [<VAR=value>...] -- [<argument>...]: the script with the stand-ins first on PATH and the
-# fake tablet of <case-dir>; the stand-in ssh logs this run to <case-dir>/ssh.{args,cmd,cmds,calls} and every run of
-# the case to <case-dir>/ssh.ever.
+# fake tablet of <case-dir>, within two minutes; the stand-in ssh logs this run to
+# <case-dir>/ssh.{args,cmd,cmds,calls,hashed} and every run of the case to <case-dir>/ssh.ever.
 # shellcheck disable=SC2329 # invoked through run's "$@"
 crosscheck() {
   local dir=$1 envs=()
   shift
-  rm -f "$dir/ssh.args" "$dir/ssh.cmd" "$dir/ssh.cmds" "$dir/ssh.calls"
+  rm -f "$dir/ssh.args" "$dir/ssh.cmd" "$dir/ssh.cmds" "$dir/ssh.calls" "$dir/ssh.hashed"
   while [[ $1 != -- ]]; do envs+=("$1"); shift; done
   shift
-  env PATH="$stubs:$PATH" STUB_LOG="$dir/ssh" STUB_BUSYBOX="$bb" STUB_REAL_SHA="$real_sha" FAKE_ROOT="$dir/tablet" \
-    "${envs[@]}" "$script" "$@"
+  timeout 120 env PATH="$stubs:$PATH" STUB_LOG="$dir/ssh" STUB_BUSYBOX="$bb" STUB_SHIM="$shim" STUB_REAL_SHA="$real_sha" \
+    FAKE_ROOT="$dir/tablet" "${envs[@]}" "$script" "$@"
 }
 # run <name> <want-exit> <want-stdout> <stderr-fragment> <command>...: stdout must equal <want-stdout> exactly, and
 # neither stream may show a path, a hash or the address.
@@ -172,6 +201,7 @@ expect ssh-gives-up-after-three-silent-probes grep -qx "ServerAliveCountMax=3" "
 expect remote-command-is-one-read-only-sha256sum shaped "$c/ssh.cmds"
 expect remote-command-names-each-file-once [ "$(quotes "$c/ssh.cmd")" -eq 6 ]
 expect remote-command-fits-dropbear fits "$c/ssh.cmds"
+expect tablet-hashes-each-regular-file-once [ "$(wc -l <"$c/ssh.hashed")" -eq 3 ]
 if command -v shellcheck >/dev/null 2>&1; then
   expect remote-command-is-busybox-sh shellcheck -s busybox "$c/ssh.cmd"
 else
@@ -194,8 +224,9 @@ c=$work/gone
 tablet "$c/tablet" "${base[@]}"
 backup "$c" gnu
 rm "$c/tablet/${base[2]}"
-run missing-on-the-tablet 1 "crosscheck: 2/3 match" "" crosscheck "$c" -- "$c/backup" "$addr"
-run missing-on-a-busybox-tablet 1 "crosscheck: 2/3 match" "" crosscheck "$c" STUB_FLAVOUR=busybox -- "$c/backup" "$addr"
+run missing-on-the-tablet 1 "crosscheck: 2/3 match" "refused 1 sampled names" crosscheck "$c" -- "$c/backup" "$addr"
+run missing-on-a-busybox-tablet 1 "crosscheck: 2/3 match" "refused 1 sampled names" \
+  crosscheck "$c" STUB_FLAVOUR=busybox -- "$c/backup" "$addr"
 
 c=$work/nocopy
 tablet "$c/tablet" "${base[@]}"
@@ -346,6 +377,51 @@ c=$work/raw-newline
 tablet "$c/tablet" "${base[@]}" $'home/root/split\nname'
 backup "$c" busybox
 run busybox-newline-name-is-a-mismatch 1 "crosscheck: 3/4 match" "" crosscheck "$c" STUB_FLAVOUR=busybox -- "$c/backup" "$addr"
+
+# Review R1: on the tablet, sha256sum never reads through a symbolic link or anything but a regular file. Each case's
+# backup claims a regular file at the name, with a local copy and manifest hash equal to what reading through the link
+# would give, so only the tablet-side guard keeps the result from being a match.
+c=$work/notfile-base
+tablet "$c/tablet" "${base[@]}" proc/mounts outside/secret
+mkdir -p "$c/tablet/etc/folder"
+ln -s ../proc/mounts "$c/tablet/etc/mtab"
+ln -s ../outside "$c/tablet/etc/linkdir"
+ln -s ../outside/secret "$c/tablet/etc/filelink"
+ln -s ../outside "$c/tablet/etc/dirlink"
+mkfifo "$c/tablet/etc/fifo"
+backup "$c" gnu
+expect notfile-manifest-lists-only-regular-files [ "$(wc -l <"$c/backup/manifest-tablet.txt")" -eq 3 ]
+rm -rf "$c/backup/files/proc" "$c/backup/files/outside" "$c/backup/files/etc/"{folder,mtab,linkdir,filelink,dirlink,fifo}
+# claim <case-dir> <name> <file>: the backup lists <name> with <file>'s hash and holds a regular copy of <file> there.
+claim() {
+  local dir=$1 name=$2 sum
+  mkdir -p -- "$(dirname -- "$dir/backup/files/$name")"
+  cp -- "$3" "$dir/backup/files/$name"
+  sum=$(sha256sum <"$3")
+  printf '%s  %s\n' "${sum%% *}" "$name" >>"$dir/backup/manifest-tablet.txt"
+}
+notfiles=(etc/mtab:proc/mounts etc/linkdir/secret:outside/secret etc/filelink:outside/secret etc/dirlink:outside/secret
+  etc/folder:outside/secret etc/fifo:outside/secret etc/absent:outside/secret)
+i=0
+for spec in "${notfiles[@]}"; do
+  i=$((i + 1))
+  name=${spec%%:*}
+  c=$work/notfile-$i
+  cp -a "$work/notfile-base" "$c"
+  claim "$c" "$name" "$c/tablet/${spec#*:}"
+  for flavour in gnu busybox; do
+    run "tablet-refuses-[$name]-$flavour" 1 "crosscheck: 3/4 match" "refused 1 sampled names" \
+      crosscheck "$c" STUB_FLAVOUR="$flavour" -- "$c/backup" "$addr"
+    expect "tablet-never-reads-[$name]-$flavour" never_sent "$c/ssh.hashed" -x -F -e "$name"
+  done
+done
+c=$work/notfile-all
+cp -a "$work/notfile-base" "$c"
+for spec in "${notfiles[@]}"; do claim "$c" "${spec%%:*}" "$c/tablet/${spec#*:}"; done
+run tablet-refuses-every-non-regular-name 1 "crosscheck: 3/10 match" "refused 7 sampled names" \
+  crosscheck "$c" -- "$c/backup" "$addr"
+expect tablet-reads-only-the-regular-files [ "$(sort "$c/ssh.hashed" | tr '\n' ' ')" = "$(printf '%s\n' "${base[@]}" | sort | tr '\n' ' ')" ]
+expect tablet-refusals-shaped shaped "$c/ssh.cmds"
 
 c=$work/syntax
 # shellcheck disable=SC2016 # the names hold shell syntax on purpose; nothing may expand it
