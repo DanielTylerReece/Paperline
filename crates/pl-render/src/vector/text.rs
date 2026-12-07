@@ -80,7 +80,8 @@ fn family(face: FontFace) -> &'static str {
         | FontFace::PlexBold
         | FontFace::PlexItalic
         | FontFace::PlexBoldItalic
-        | FontFace::PlexMedium => "IBM Plex Sans",
+        | FontFace::PlexMedium
+        | FontFace::PlexMediumItalic => "IBM Plex Sans",
         FontFace::SerifRegular
         | FontFace::SerifBold
         | FontFace::SerifItalic
@@ -95,6 +96,7 @@ fn base14(face: FontFace) -> &'static str {
         FontFace::PlexRegular | FontFace::PlexMedium => "Helvetica",
         FontFace::PlexBold => "Helvetica-Bold",
         FontFace::PlexItalic => "Helvetica-Oblique",
+        FontFace::PlexMediumItalic => "Helvetica-Oblique",
         FontFace::PlexBoldItalic => "Helvetica-BoldOblique",
         FontFace::SerifRegular => "Times-Roman",
         FontFace::SerifBold => "Times-Bold",
@@ -247,6 +249,35 @@ mod tests {
         assert_eq!(fonts.loaded.len(), 4);
         fonts.get(FontFace::SerifBold).unwrap();
         assert_eq!(fonts.loaded.len(), 4, "loaded once per call");
+    }
+
+    #[test]
+    fn the_medium_italic_face_is_plex_with_an_oblique_stand_in() {
+        assert_eq!(family(FontFace::PlexMediumItalic), "IBM Plex Sans");
+        assert_eq!(base14(FontFace::PlexMediumItalic), "Helvetica-Oblique");
+        let set = FontSet::default();
+        let mut fonts = Fonts::new(&set);
+        let font = fonts.get(FontFace::PlexMediumItalic).unwrap();
+        assert!(font.encode_character('M' as i32).unwrap() > 0);
+    }
+
+    #[test]
+    fn every_bundled_font_file_loads_in_mupdf() {
+        // The files phase E bundles (assets/fonts, decision #26): a file MuPDF cannot read would
+        // silently draw its face with the base-14 stand-in in exports and thumbnails.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let mut loaded = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "ttf") {
+                let font = Font::from_bytes("bundled", &std::fs::read(&path).unwrap()).unwrap();
+                let gid = font.encode_character('M' as i32).unwrap();
+                assert!(gid > 0, "{} has an M", path.display());
+                assert!(font.advance_glyph(gid).unwrap() > 0.5, "{}", path.display());
+                loaded += 1;
+            }
+        }
+        assert!(loaded > 0, "assets/fonts holds the bundled .ttf files");
     }
 
     /// The font file MuPDF embeds for base-14 font `name` (its built-in data, written into a

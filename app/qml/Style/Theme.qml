@@ -2,10 +2,13 @@
 pragma Singleton
 import QtQuick
 
-// Paper colour tokens (spec §4.1). `dark` follows the system; tests may override it.
+// Paper colour tokens (spec §4.1). `dark` follows `scheme`; tests set `scheme`.
 // Spec token `onAccent` is `textOnAccent`: QML reserves on<Upper> names for signal handlers.
 QtObject {
-    property bool dark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+    // Appearance setting (SET-06): "system", "light" or "dark". Main.qml binds it to
+    // SettingsModel.theme; `dark` follows it, and the system scheme when it is "system".
+    property string scheme: "system"
+    readonly property bool dark: scheme === "dark" || (scheme !== "light" && Application.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
     readonly property color bg: dark ? "#1B1A18" : "#F4F1EA"
     readonly property color surface: dark ? "#232220" : "#FBFAF6"

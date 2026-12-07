@@ -1,35 +1,82 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen")
+add_subdirectory(qml/seams)
+
+# paperline_qt_test(<name> [BENCH] [GPU]): a QTest executable from cpp/<name>.cpp, linked against the
+# UI, with tests/support/test_main.h on its include path. BENCH: label bench, one iteration. GPU: label
+# gpu; it draws real pixels only under scripts/test-gpu.sh and skips otherwise.
+function(paperline_qt_test name)
+  cmake_parse_arguments(T "BENCH;GPU" "" "" ${ARGN})
+  qt_add_executable(${name} cpp/${name}.cpp)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+  target_link_libraries(${name} PRIVATE Qt::Test Qt::Quick Qt::Qml)
+  target_compile_definitions(${name} PRIVATE PAPERLINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  paperline_link_ui(${name})
+  set(args)
+  set(labels)
+  if(T_BENCH)
+    set(args -iterations 1)
+    list(APPEND labels bench)
+  endif()
+  if(T_GPU)
+    list(APPEND labels gpu)
+  endif()
+  add_test(NAME ${name} COMMAND ${name} ${args})
+  if(NOT T_GPU)
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
+  endif()
+  if(labels)
+    set_tests_properties(${name} PROPERTIES LABELS "${labels}")
+  endif()
+endfunction()
 
 qt_add_executable(tst_qml qml/tst_qml.cpp)
-target_link_libraries(tst_qml PRIVATE Qt::QuickTest)
+target_include_directories(tst_qml PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(tst_qml PRIVATE Qt::QuickTest paperline_testseams paperline_testseamsplugin)
 # The Cargo workspace version (root CMakeLists.txt); tst_main.qml compares AppInfo.version with it.
 target_compile_definitions(tst_qml PRIVATE PAPERLINE_VERSION="${PAPERLINE_VERSION}")
 paperline_link_ui(tst_qml)
 add_test(NAME tst_qml COMMAND tst_qml -input ${CMAKE_CURRENT_SOURCE_DIR}/qml)
 set_tests_properties(tst_qml PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
 
-qt_add_executable(tst_pagecanvas cpp/tst_pagecanvas.cpp)
-target_link_libraries(tst_pagecanvas PRIVATE Qt::Test)
-paperline_link_ui(tst_pagecanvas)
-add_test(NAME tst_pagecanvas COMMAND tst_pagecanvas)
-set_tests_properties(tst_pagecanvas PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}")
-
-qt_add_executable(tst_pagecanvas_bench cpp/tst_pagecanvas_bench.cpp)
-target_link_libraries(tst_pagecanvas_bench PRIVATE Qt::Test)
-paperline_link_ui(tst_pagecanvas_bench)
-add_test(NAME tst_pagecanvas_bench COMMAND tst_pagecanvas_bench -iterations 1)
-set_tests_properties(tst_pagecanvas_bench PROPERTIES ENVIRONMENT "${PAPERLINE_TEST_ENV}" LABELS bench)
+paperline_qt_test(tst_pagecanvas)                 # M0; reworked by E11
+paperline_qt_test(tst_pagecanvas_bench BENCH)     # M0; reworked by E11
+paperline_qt_test(tst_singletons)                 # E1
+paperline_qt_test(tst_bridgeinstances_bench BENCH) # E1
+paperline_qt_test(tst_gpu_smoke GPU)              # E1
+paperline_qt_test(tst_singleinstance)             # E1
+# tst_singleinstance also runs the app itself (main.cpp's relaunch retry).
+target_compile_definitions(tst_singleinstance PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
+add_dependencies(tst_singleinstance paperline)
+paperline_qt_test(tst_singleinstance_bench BENCH) # E1
+paperline_qt_test(tst_thumbprovider)              # E5
+paperline_qt_test(tst_thumbprovider_bench BENCH)  # E5
+paperline_qt_test(tst_windows)                    # E10
+paperline_qt_test(tst_windows_bench BENCH)        # E10
+paperline_qt_test(tst_inkmaterial GPU)            # E11
+paperline_qt_test(tst_inkmaterial_bench BENCH)    # E11
+paperline_qt_test(tst_tilecache)                  # E11
+paperline_qt_test(tst_tilecache_bench BENCH)      # E11
+paperline_qt_test(tst_canvas_gpu GPU)             # E11
+paperline_qt_test(tst_textlayout)                 # E12
+paperline_qt_test(tst_textlayout_bench BENCH)     # E12
+paperline_qt_test(tst_canvasinput)                # E13
+paperline_qt_test(tst_canvasinput_bench BENCH)    # E13
+paperline_qt_test(tst_ui_goldens GPU)             # E16 (part 2)
+paperline_qt_test(tst_accessibility)              # E16 (part 2)
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,
-# critical or fatal message (QML or C++); QT_FORCE_STDERR_LOGGING keeps those messages in the output.
+# critical or fatal message (QML or C++); QT_FORCE_STDERR_LOGGING keeps those messages in the output. --data-root keeps
+# its settings, caches and logs in the build tree (and its keyring in memory); XDG_CACHE_HOME keeps Qt's own caches
+# there too.
 # Scope: messages from argument parsing up to the first frame, plus the engine and window teardown. Warnings that only
 # later timers, animations or input would trigger are out of scope, and so is QGuiApplication's own construction.
-add_test(NAME app_smoke COMMAND paperline --smoke)
+add_test(NAME app_smoke COMMAND paperline --smoke --data-root ${CMAKE_BINARY_DIR}/test-data/app_smoke)
 set_tests_properties(app_smoke PROPERTIES
-  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1"
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/app_smoke-cache"
   TIMEOUT 60)
+add_test(NAME fonts_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fonts.test.sh)
 
 # QML lint with zero warnings allowed (MaxWarnings=0 in the repository's .qmllint.ini). Nothing is listed by hand:
 # - qmllint_files builds Qt's all_qmllint target, which lints every file of every qt_add_qml_module module;
@@ -45,7 +92,9 @@ if(NOT PAPERLINE_QML_TEST_FILES)
   message(FATAL_ERROR "no tests/qml/tst_*.qml files to lint")
 endif()
 add_test(NAME qmllint_tests
-  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_CXXQT_QML_IMPORT_DIR}
+  COMMAND Qt6::qmllint --max-warnings 0 -I ${QT_QML_OUTPUT_DIRECTORY} -I ${PAPERLINE_BRIDGE_TOOLING_DIR}
           ${PAPERLINE_QML_TEST_FILES})
 set_tests_properties(qmllint_files qmllint_modules qmllint_tests PROPERTIES LABELS lint)
-# The exports_<target> tests of every executable are added at the end of the root CMakeLists.txt.
+# The exports_all test of every executable is added at the end of the root CMakeLists.txt.
+add_test(NAME qmltypes_fix_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fix-bridge-qmltypes.test.sh)
+set_tests_properties(qmltypes_fix_selftest PROPERTIES LABELS lint)
