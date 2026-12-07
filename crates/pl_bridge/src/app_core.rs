@@ -16,6 +16,7 @@ pub(crate) mod settings_actor;
 pub(crate) mod sync_hub;
 
 use std::collections::HashMap;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -191,11 +192,17 @@ impl Core {
     /// pens, the sync hub; then, on the runtime, the keyring and (if a server is configured) the
     /// sync engine, which opens the cached catalogue before any network (B6). A log directory that
     /// cannot be opened (a read-only state directory) does not stop the app: logs then go to stderr.
-    /// A `root` (`--data-root`) is created if missing; one that is not a directory fails the start.
+    /// A `root` (`--data-root`) is created if missing, with any missing parent, mode 0700 like every
+    /// private directory of the app (pl-store's `fsutil::private_dir` rule); an existing one is the
+    /// user's and is left as it is. One that is not a directory fails the start.
     pub(crate) fn start(cfg: CoreConfig) -> Result<Arc<Core>, CoreError> {
         let paths = match &cfg.root {
             Some(root) => {
-                std::fs::create_dir_all(root).map_err(CoreError::Io)?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(root)
+                    .map_err(CoreError::Io)?;
                 Paths::for_tests(root)
             }
             None => Paths::from_env().map_err(CoreError::Paths)?,
@@ -301,6 +308,40 @@ impl Core {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_missing_data_root_is_created_private_and_an_existing_parent_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("existing");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = parent.join("a").join("b").join("root");
+        // The usual desktop umask, under which a plain create_dir_all makes 0755 directories.
+        // SAFETY: umask(2) cannot fail and only sets the process's file creation mask; the previous
+        // mask is restored right after the start (nextest runs each test in a process of its own).
+        let previous = unsafe { libc::umask(0o022) };
+        let started = Core::start(CoreConfig {
+            root: Some(root.clone()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        });
+        // SAFETY: as above.
+        unsafe { libc::umask(previous) };
+        let core = started.unwrap();
+        // Octal text, so a failure reads as a mode.
+        let mode = |p: &std::path::Path| {
+            format!(
+                "{:o}",
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+            )
+        };
+        assert_eq!(mode(&parent), "755", "an existing parent is the user's");
+        for level in [parent.join("a"), parent.join("a").join("b"), root] {
+            assert_eq!(mode(&level), "700", "{level:?}");
+        }
+        core.shutdown(Duration::from_millis(500));
+    }
 
     #[test]
     fn a_start_error_names_its_kind_and_nothing_else() {
