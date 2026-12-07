@@ -43,6 +43,10 @@ qt_add_shaders(paperline_ui "paperline_shaders"
 )
 target_include_directories(paperline_ui PUBLIC src ${CMAKE_SOURCE_DIR}/crates/pl_bridge/include)
 target_link_libraries(paperline_ui PUBLIC Qt::Quick Qt::QuickControls2 Qt::Svg pl_bridge paperline_style)
+# InkStrokeNode (src/inkmaterial.cpp) draws with QRhi, whose headers (<rhi/qrhi.h>) Qt ships with its private
+# include directories; the symbols are in Qt::Gui itself (Task E11).
+find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+target_link_libraries(paperline_ui PRIVATE Qt::GuiPrivate)
 # Development builds (test seams on) also find the fonts next to the build tree; packaging turns the
 # seams off, so no build path is compiled into a released binary.
 if(PAPERLINE_TEST_SEAMS)

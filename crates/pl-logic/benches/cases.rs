@@ -87,6 +87,33 @@ macro_rules! cases {
             // --- e10: sessions and find ---
             // --- end e10 ---
             // --- e11: canvas ---
+            canvas_fit_zoom => pl_logic::logic::canvas::fit_zoom {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::fit_zoom(pl_logic::logic::canvas::Fit::Page, 1404.0, 1872.0, 1100.0, 800.0) },
+            }
+            canvas_zoom_step => pl_logic::logic::canvas::zoom_step {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::zoom_step(0.75, 3) },
+            }
+            canvas_stroke_starts_dense => pl_logic::logic::canvas::stroke_starts {
+                // The dense page's shape (P12): 20,000 points, as 200 ballpoint strokes of 100 points,
+                // each segment a four-corner capsule quad.
+                setup: (0..20_000_u32).filter(|k| k % 100 != 99).flat_map(|k| { let p = |n: u32| [n as f32 * 0.5, (n % 13) as f32]; let (p0, p1) = (p(k), p(k + 1)); (0..4).map(move |corner| pl_render::ink::InkVertex { p0, p1, r0: 1.0, r1: 1.0, rgba: 0x0000_00FF, corner }) }).collect::<Vec<pl_render::ink::InkVertex>>(),
+                run: |v: &Vec<pl_render::ink::InkVertex>| pl_logic::logic::canvas::stroke_starts(v),
+            }
+            canvas_needs_per_stroke => pl_logic::logic::canvas::needs_per_stroke {
+                setup: pl_render::ink::InkMesh { vertices: Vec::new(), indices: Vec::new(), bbox: pl_render::geom::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, class: pl_render::pens::InkClass::Capsule, layer: 0, blend: pl_render::ink::Blend::GrainPencil, epoch: 0 },
+                run: |m: &pl_render::ink::InkMesh| pl_logic::logic::canvas::needs_per_stroke(m),
+            }
+            canvas_template_mesh_lined => pl_logic::logic::canvas::template_mesh {
+                // A lined template: 60 rules across a note page.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_mesh(prims),
+            }
+            canvas_tile_rect => pl_logic::logic::canvas::tile_rect {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::tile_rect(1404.0, 3, 2, 1, 512, 300) },
+            }
             // --- end e11 ---
             // --- e12: typed text ---
             // --- end e12 ---
