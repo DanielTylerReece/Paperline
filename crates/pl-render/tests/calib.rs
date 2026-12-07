@@ -18,8 +18,8 @@ use pl_render::error::RenderError;
 use pl_render::export::{RgbaImage, render_page_cpu};
 use pl_render::geom::Rect;
 use pl_render::golden::calib::{
-    CalibPage, Crop, GuideBox, Pass, crop_image, crops, fit_pen, guide_layout, guide_pages,
-    note_page, scrub_rm,
+    CalibPage, Crop, FitReport, FrozenGate, GuideBox, Pass, crop_image, crops, fit_pen,
+    guide_layout, guide_pages, note_page, scrub_rm,
 };
 use pl_render::pens::PenRegistry;
 use pl_render::vector::FontSet;
@@ -41,7 +41,8 @@ fn device(rm: &[u8], toml: &str) -> RgbaImage {
 fn the_guide_has_a_page_per_pen_and_boxes_inside_the_page() {
     let boxes = guide_layout();
     let pages: std::collections::BTreeSet<u32> = boxes.iter().map(|b| b.page).collect();
-    assert_eq!(pages.len(), 10, "nine pens and the eraser page");
+    // Review round 2 (R3): each eraser has its own page, so eleven, not the brief's ten.
+    assert_eq!(pages.len(), 11, "nine pens and a page for each eraser");
     assert!(boxes.iter().all(|b| b.rect.x >= -702.0 + 60.0 - 1e-3
         && b.rect.x + b.rect.w <= 702.0 - 60.0 + 1e-3
         && b.rect.y >= 60.0
@@ -57,15 +58,23 @@ fn the_guide_has_a_page_per_pen_and_boxes_inside_the_page() {
             .any(|b| b.tool == 15 && b.pass == Pass::TiltSweep),
         "no tilt sweep for ballpoint"
     );
-    assert_eq!(guide_pages().len(), 10);
+    assert!(
+        !boxes
+            .iter()
+            .any(|b| b.tool == 15 && b.pass == Pass::PressureRamp),
+        "no pressure ramp for ballpoint"
+    );
+    assert_eq!(guide_pages().len(), 11);
 }
 
 #[test]
 fn the_guide_rows_are_presets_and_its_columns_the_passes_of_each_pen() {
     use Pass::{Circles, Erase, FastLines, Overlap, PressureRamp, SlowLines, TiltSweep};
     let boxes = guide_layout();
+    // Review round 2 (R2): no pressure ramp for the ballpoint, whose pressure response the score
+    // cannot measure even at 0.5× and 2× (spike #6).
     let pens: [(u32, &[Pass]); 9] = [
-        (15, &[SlowLines, FastLines, PressureRamp, Circles]),
+        (15, &[SlowLines, FastLines, Circles]),
         (17, &[SlowLines, FastLines, PressureRamp, Circles]),
         (
             16,
@@ -95,9 +104,9 @@ fn the_guide_rows_are_presets_and_its_columns_the_passes_of_each_pen() {
             }
         }
     }
-    for tool in [6, 8] {
+    for (page, tool) in [(9, 6), (10, 8)] {
         for preset in 1..=3 {
-            expected.push((9, tool, preset, Erase));
+            expected.push((page, tool, preset, Erase));
         }
     }
     let mut got: Vec<(u32, u32, u8, Pass)> = boxes
@@ -150,6 +159,7 @@ fn guide_pages_draw_every_box_in_grey_with_its_label_above_it() {
         "Highlighter",
         "Shader",
         "Eraser",
+        "Erase area",
     ];
     for (p, page) in pages.iter().enumerate() {
         assert_eq!(page.desc.number as usize, p + 1);
@@ -332,9 +342,9 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 #[test]
 fn crops_with_a_guide_hold_the_strokes_of_each_box() {
     let page0: Vec<GuideBox> = guide_layout().into_iter().filter(|b| b.page == 0).collect();
-    assert_eq!(page0.len(), 12, "ballpoint: four passes × three presets");
-    // Thirteen 30-point ballpoint strokes: stroke k is centred in box k, the last one in no box.
-    let rm = fixtures::pen_page(7, 15, 13, 30);
+    assert_eq!(page0.len(), 9, "ballpoint: three passes × three presets");
+    // Ten 30-point ballpoint strokes: stroke k is centred in box k, the last one in no box.
+    let rm = fixtures::pen_page(7, 15, 10, 30);
     let moved = move_lines(&rm, |k, line| {
         let (cx, cy) = centre(line);
         let target = page0.get(k).map_or((660.0, 1840.0), |b| {
@@ -346,7 +356,7 @@ fn crops_with_a_guide_hold_the_strokes_of_each_box() {
     let c = crops(&moved, Some(&page0)).unwrap();
     assert_eq!(
         c.len(),
-        12,
+        9,
         "one crop per box with strokes; the stray stroke has none"
     );
     for (b, line) in page0.iter().zip(&strokes) {
@@ -395,7 +405,7 @@ fn crops_with_a_guide_hold_the_strokes_of_each_box() {
         c.windows(2)
             .all(|w| (w[0].rect.y, w[0].rect.x) <= (w[1].rect.y, w[1].rect.x))
     );
-    // Without the guide the thirteen strokes are one group: one tool, one thickness.
+    // Without the guide the ten strokes are one group: one tool, one thickness.
     let all = crops(&moved, None).unwrap();
     assert_eq!(all.len(), 1);
     assert!(c.iter().all(|c| contains(all[0].rect, c.rect)));
@@ -826,23 +836,58 @@ fn fit_pen_refuses_what_it_cannot_fit() {
         Err(RenderError::BadPenFile(m)) => assert!(m.contains("tool 9"), "{m}"),
         other => panic!("tool 9 is not a pen: {:?}", other.map(|r| r.1)),
     }
-    let too_few = |pages: &[CalibPage]| {
-        matches!(
-            fit_pen(RMC_TOML, 17, pages, 10),
-            Err(RenderError::Format(FormatError::Unsupported(_)))
-        )
+    let refusal = |pages: &[CalibPage]| match fit_pen(RMC_TOML, 17, pages, 10) {
+        Err(RenderError::Calibration(m)) => m,
+        other => panic!(
+            "expected a calibration refusal, got {:?}",
+            other.map(|r| r.1)
+        ),
     };
-    assert!(too_few(&[]), "no pages");
+    let none = refusal(&[]);
     assert!(
-        too_few(&[page(1, 17)]),
+        none.starts_with("tool 17: 0 usable crop(s) of the pen, 2 needed")
+            && none.contains("0 crop(s) were left out because other pens' strokes reach them"),
+        "{none}"
+    );
+    assert!(
+        refusal(&[page(1, 17)]).contains("1 usable crop(s) of the pen, 2 needed"),
         "one crop leaves nothing to hold out"
     );
-    assert!(too_few(&[page(1, 15), page(2, 15)]), "no fineliner strokes");
+    assert!(
+        refusal(&[page(1, 15), page(2, 15)]).contains("0 usable crop(s)"),
+        "no fineliner strokes"
+    );
+    // Review round 2 (R3): a fineliner page with a ballpoint stroke over it loses that crop, and
+    // the refusal says so.
+    let base = retooled(&fixtures::pen_page(3, 17, 3, 10), |k| {
+        (k == 0).then_some(15)
+    });
+    let target = centre(&lines(&base)[1]);
+    let mixed = move_lines(&base, |k, line| {
+        let c = centre(line);
+        if k == 0 {
+            (target.0 - c.0, target.1 - c.1)
+        } else {
+            (0.0, 0.0)
+        }
+    });
+    let one_left = refusal(&[
+        page(1, 17),
+        CalibPage {
+            rm: mixed,
+            device: white(1404, 1872),
+        },
+    ]);
+    assert!(
+        one_left.contains("1 usable crop(s)") && one_left.contains("1 crop(s) were left out"),
+        "{one_left}"
+    );
     let mut small = two.clone();
     small[1].device = white(702, 936);
+    let size = refusal(&small);
     assert!(
-        too_few(&small),
-        "a device raster must be the note page at 1 px per unit"
+        size.contains("page 2: the device raster is 702 × 936"),
+        "{size}"
     );
 }
 
@@ -871,6 +916,84 @@ fn a_fitted_file_always_has_a_new_version() {
         DEFAULT_TOML,
         "only the version changed, and the file keeps its layout"
     );
+}
+
+/// Guide page `page` (9: the eraser, 10: the erase area) drawn as the checklist asks (review
+/// round 2, R3): in each of its boxes three ballpoint strokes across it, then the box's tool in
+/// three narrow loops crossing them, at the box's preset (the erase area, which has none, at 1).
+fn guide_eraser_page(page: u32, seed: u64) -> Vec<u8> {
+    let boxes: Vec<GuideBox> = guide_layout()
+        .into_iter()
+        .filter(|b| b.page == page)
+        .collect();
+    let n = boxes.len() * 3;
+    let base = exercised(&fixtures::pen_page(seed, 15, 2 * n as u32, 40));
+    let mut k = 0_usize;
+    rewrite(&base, |v| match v {
+        BlockView::Line(item) => {
+            let line = item.line.as_mut().unwrap();
+            let (s, erasing) = (k % n, k >= n);
+            let b = boxes[s / 3];
+            let last = line.points.len().max(2) - 1;
+            for (j, p) in line.points.iter_mut().enumerate() {
+                let t = j as f32 / last as f32;
+                (p.x, p.y) = if erasing {
+                    // A 24-unit-wide loop from top to bottom of the box, one per third of it.
+                    let (x0, y0) = (b.rect.x + 40.0 + 50.0 * (s % 3) as f32, b.rect.y + 30.0);
+                    let (w, h) = (24.0, b.rect.h - 60.0);
+                    let d = t * 2.0 * (w + h);
+                    if d < h {
+                        (x0, y0 + d)
+                    } else if d < h + w {
+                        (x0 + d - h, y0 + h)
+                    } else if d < 2.0 * h + w {
+                        (x0 + w, y0 + h - (d - h - w))
+                    } else {
+                        (x0 + w - (d - 2.0 * h - w), y0)
+                    }
+                } else {
+                    (
+                        b.rect.x + 20.0 + 160.0 * t,
+                        b.rect.y + 75.0 + 150.0 * (s % 3) as f32 + 12.0 * (t * 6.3).sin(),
+                    )
+                };
+            }
+            if erasing {
+                line.tool = b.tool;
+                line.thickness_scale = if b.tool == 8 {
+                    1.0
+                } else {
+                    f64::from(b.preset)
+                };
+            }
+            k += 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn each_eraser_keeps_its_crops_on_its_own_guide_page() {
+    // Review round 2 (R3): drawn as the guide lays them out, each eraser on its own page keeps
+    // every crop (the ballpoint strokes it crosses are allowed in an eraser's crop) and is
+    // measured; the ballpoint, whose crops there all hold eraser strokes, keeps none of them.
+    for (page, tool) in [(9, 6), (10, 8)] {
+        let rm = guide_eraser_page(page, 30 + u64::from(page));
+        let pages = [CalibPage {
+            device: device(&rm, RMC_TOML),
+            rm: rm.clone(),
+        }];
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
+        assert!(r.passed && r.held_out == 1.0, "tool {tool}: {r:?}");
+        match pl_render::golden::calib::score_pen(RMC_TOML, 15, &pages) {
+            Err(RenderError::Calibration(m)) => assert!(
+                m.contains("0 usable crop(s)") && !m.contains(" 0 crop(s) were left out"),
+                "{m}"
+            ),
+            other => panic!("ballpoint on an eraser page: {:?}", other.map(|r| r.passed)),
+        }
+    }
 }
 
 /// `rm` with its strokes made to exercise every pen parameter (Task C11b review fix 1): stroke k
@@ -1011,18 +1134,21 @@ fn value(toml: &str, table: &str, key: &str) -> f32 {
     doc[table][key].as_float().unwrap() as f32
 }
 
-/// The two perturbed files of `[table] key` the thresholds are derived from (review fix 1): the
-/// value × 0.75 and × 1.25 (± 0.05 for a 0), clamped to 1 where that would make an invalid file
-/// (an opacity or grain over 1); each with its label.
-fn perturbed(toml: &str, table: &str, key: &str) -> Vec<(String, String)> {
+/// The perturbed files of `[table] key` for `factors` (each with its label): the value times the
+/// factor, or for a value of 0, ± `zero` instead (the smaller factor gives −, the larger +); a
+/// file that would be invalid (an opacity or grain over 1) has the value clamped to 1.
+fn scaled_files(
+    toml: &str,
+    table: &str,
+    key: &str,
+    factors: [f32; 2],
+    zero: f32,
+) -> Vec<(String, String)> {
     let v = value(toml, table, key);
     let targets = if v == 0.0 {
-        [(-0.05, "−0.05".to_owned()), (0.05, "+0.05".to_owned())]
+        [(-zero, format!("−{zero}")), (zero, format!("+{zero}"))]
     } else {
-        [
-            (v * 0.75, "×0.75".to_owned()),
-            (v * 1.25, "×1.25".to_owned()),
-        ]
+        factors.map(|f| (v * f, format!("×{f}")))
     };
     targets
         .into_iter()
@@ -1037,20 +1163,61 @@ fn perturbed(toml: &str, table: &str, key: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The two perturbed files of `[table] key` the thresholds are derived from (review fix 1):
+/// ×0.75 and ×1.25 (± 0.05 for a 0), clamped to 1 where over 1 is invalid.
+fn perturbed(toml: &str, table: &str, key: &str) -> Vec<(String, String)> {
+    scaled_files(toml, table, key, [0.75, 1.25], 0.05)
+}
+
+/// The gross errors every frozen parameter is checked with (review round 2, R2): ×0.5 and ×2
+/// (± 0.05 for a 0), clamped to 1 where over 1 is invalid.
+fn grossly(toml: &str, table: &str, key: &str) -> Vec<(String, String)> {
+    scaled_files(toml, table, key, [0.5, 2.0], 0.05)
+}
+
+/// The gate of `[table] key` in the library's frozen list, `None` when the fit varies it.
+fn gate(table: &str, key: &str) -> Option<FrozenGate> {
+    pl_render::golden::calib::FROZEN_PARAMETERS
+        .iter()
+        .find(|(t, k, _)| *t == table && *k == key)
+        .map(|(_, _, g)| *g)
+}
+
 /// Whether `[table] key` is in the library's frozen list.
 fn frozen(table: &str, key: &str) -> bool {
-    pl_render::golden::calib::FROZEN_PARAMETERS.contains(&(table, key))
+    gate(table, key).is_some()
+}
+
+/// The parameters the fit varies although a 25 % error in them is not identifiable (review
+/// round 2, R2): their 0.5× and 2× errors are (both score below J − 0.04) and would pass the
+/// threshold, so the fit corrects them instead of a gross-error check catching them.
+const GROSS_FITTED: [(&str, &str); 6] = [
+    ("marker", "tilt"),
+    ("pencil", "pressure"),
+    ("paintbrush", "l_speed"),
+    ("paintbrush", "grain"),
+    ("calligraphy", "tilt"),
+    ("calligraphy", "smooth"),
+];
+
+/// The tool of a pen table (the first of [`PEN_TABLES`] drawing it).
+fn tool_of(table: &str) -> u32 {
+    PEN_TABLES.iter().find(|(_, t)| *t == table).unwrap().0
 }
 
 /// The sub-pixel offset of the rasteriser-jitter reference: the score of the true model against
 /// the same page drawn 0.25 px off (right and down), what a perfect model can expect from another
-/// rasteriser (C11a's colour guard took 0.25 px as the jitter SSIM still accepts).
+/// rasteriser at its stroke edges (C11a's colour guard took 0.25 px as the jitter SSIM accepts).
 const JITTER_PX: f32 = 0.25;
 
-/// How far below the jitter reference a parameter's perturbation must score to count as
+/// How far below the reference J a parameter's perturbation must score to count as
 /// identifiable: twice the 0.02 that keeps the threshold (half-way, rounded down to 0.01)
 /// clearly between the two.
 const IDENTIFIABLE_MARGIN: f64 = 0.04;
+
+/// The seeds the reference J is the minimum over (review round 2, R1); the parameter
+/// perturbations are measured on the first.
+const J_SEEDS: [u64; 3] = [40, 41, 42];
 
 /// `pages` with their devices drawn by the true model `JITTER_PX` off.
 fn jittered(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
@@ -1059,6 +1226,32 @@ fn jittered(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
         .map(|p| CalibPage {
             rm: p.rm.clone(),
             device: shifted_device(&p.rm, toml, JITTER_PX),
+        })
+        .collect()
+}
+
+/// The page `rm` drawn by the true model with an independent grain texture (review round 2,
+/// R1): every stroke moved by (+7, +5) units and the raster moved back by (−7, −5) px, so the
+/// strokes land on the same pixels while the grain, a function of page coordinates on a lattice
+/// of 2 units, is sampled 3.5 × 2.5 cells away: the same strength, an unrelated pattern, as the
+/// tablet's own texture is.
+fn textured_device(rm: &[u8], toml: &str) -> RgbaImage {
+    let moved = move_lines(rm, |_, _| (7.0, 5.0));
+    let pens = PenRegistry::from_toml(toml).unwrap();
+    let mut page = note_page(&moved);
+    let pt_per_px = page.desc.geometry.width_pt / 1404.0;
+    page.desc.geometry.to_pdf[4] -= 7.0 * pt_per_px;
+    page.desc.geometry.to_pdf[5] -= 5.0 * pt_per_px;
+    render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap()
+}
+
+/// `pages` with their devices drawn by the true model with an independent grain texture.
+fn textured(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
+    pages
+        .iter()
+        .map(|p| CalibPage {
+            rm: p.rm.clone(),
+            device: textured_device(&p.rm, toml),
         })
         .collect()
 }
@@ -1090,35 +1283,80 @@ fn not_erasing(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
 
 /// Reproduces the measurements behind the per-pen thresholds and the frozen parameters
 /// (`Section::threshold`, `FROZEN_PARAMETERS` in `golden/calib.rs`); run with `--run-ignored only
-/// --no-capture` in a release build. Per pen, on seed 40 pages:
-/// - the jitter reference J: the true model against its own page drawn 0.25 px off;
-/// - for every parameter, the score of the rmc model against devices drawn with the parameter
-///   perturbed ([`perturbed`]); a parameter is identifiable when the higher of its two scores is
-///   below J − 0.04 (its error shows more than a quarter-pixel rasteriser offset does), else it
-///   is frozen (every parameter at ≥ 0.999 is among these);
+/// --no-capture` in a release build (`PL_DERIVE_TOOLS=12,15` limits it to those tools). Per pen:
+/// - the reference J: the lowest score of the true model against its own pages drawn 0.25 px
+///   off and drawn with an independent grain texture, over the seeds of [`J_SEEDS`] (with the
+///   spread of the per-seed values), and the highest gain any gross-error check finds on them
+///   (the check's false alarms);
+/// - on the first seed's pages, every parameter at ×0.75 and ×1.25 ([`perturbed`]): identifiable
+///   when the higher of its two scores is below J − 0.04, else frozen or [`GROSS_FITTED`] (every
+///   parameter at ≥ 0.999 is among these);
 /// - the threshold: half-way between the highest identifiable score and J, rounded down to 0.01
-///   (the erase area, without parameters: between a device that does not erase and J).
+///   (the erase area, without parameters: between a device that does not erase and J), with the
+///   margins to both;
+/// - every parameter that is not identifiable at ×0.5 and ×2 ([`grossly`]), on exact pages:
+///   whether that gross error is identifiable (both below J − 0.04) and whether it fails the
+///   threshold; and on pages drawn 0.25 px off, the held-out score and the highest gain the
+///   gross-error check finds for that parameter (it must exceed every false alarm).
 #[test]
 #[ignore = "threshold derivation printout, not a check"]
 fn derive_the_pass_thresholds() {
+    let only: Option<Vec<u32>> = std::env::var("PL_DERIVE_TOOLS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect());
+    let mut false_alarm: f64 = f64::NEG_INFINITY;
     for (tool, table) in PEN_TABLES {
-        let truth = calib_pages(tool, 40, RMC_TOML);
+        if only.as_ref().is_some_and(|o| !o.contains(&tool)) {
+            continue;
+        }
         let score = |pages: &[CalibPage]| {
             pl_render::golden::calib::score_pen(RMC_TOML, tool, pages).unwrap()
         };
-        let jitter = score(&jittered(&truth, RMC_TOML)).held_out;
+        let gain_of = |r: &FitReport, key: &str| {
+            r.gross
+                .iter()
+                .filter(|g| g.parameter == format!("{table}.{key}"))
+                .map(|g| g.gain)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut per_seed = Vec::new();
+        let mut pen_alarm: f64 = f64::NEG_INFINITY;
+        for seed in J_SEEDS {
+            let truth = calib_pages(tool, seed, RMC_TOML);
+            let jit = score(&jittered(&truth, RMC_TOML));
+            let tex = score(&textured(&truth, RMC_TOML));
+            let alarm = jit
+                .gross
+                .iter()
+                .chain(&tex.gross)
+                .map(|g| g.gain)
+                .fold(f64::NEG_INFINITY, f64::max);
+            pen_alarm = pen_alarm.max(alarm);
+            println!(
+                "tool {tool} {table} seed {seed}: jitter {:.4}, texture {:.4}, gross false alarm \
+                 {alarm:+.4}",
+                jit.held_out, tex.held_out
+            );
+            per_seed.push(jit.held_out.min(tex.held_out));
+        }
+        false_alarm = false_alarm.max(pen_alarm);
+        let j = per_seed.iter().copied().fold(1.0, f64::min);
+        let spread = per_seed.iter().copied().fold(0.0, f64::max) - j;
         let mut worst: Option<f64> = None;
+        let mut not_identifiable = Vec::new();
         for key in parameters(RMC_TOML, table) {
             let mut row = format!("tool {tool} {table}.{key}:");
             let mut highest: f64 = 0.0;
             for (label, file) in perturbed(RMC_TOML, table, &key) {
-                let r = score(&calib_pages(tool, 40, &file));
+                let r = score(&calib_pages(tool, J_SEEDS[0], &file));
                 row += &format!(" {label} {:.4};", r.held_out);
                 highest = highest.max(r.held_out);
             }
-            let identifiable = highest < jitter - IDENTIFIABLE_MARGIN;
+            let identifiable = highest < j - IDENTIFIABLE_MARGIN;
             if identifiable {
                 worst = Some(worst.map_or(highest, |w| w.max(highest)));
+            } else {
+                not_identifiable.push(key.clone());
             }
             println!(
                 "{row} {}{}",
@@ -1127,29 +1365,64 @@ fn derive_the_pass_thresholds() {
                 } else {
                     "NOT identifiable"
                 },
-                if frozen(table, &key) { " (frozen)" } else { "" }
+                match gate(table, &key) {
+                    Some(g) => format!(" (frozen, {g:?})"),
+                    None if GROSS_FITTED.contains(&(table, key.as_str())) => {
+                        " (fitted for gross errors)".to_owned()
+                    }
+                    None => String::new(),
+                }
             );
         }
         let wrong = match worst {
             Some(w) => w,
-            None if tool == 8 => score(&not_erasing(&truth, RMC_TOML)).held_out,
+            None if tool == 8 => {
+                score(&not_erasing(
+                    &calib_pages(tool, J_SEEDS[0], RMC_TOML),
+                    RMC_TOML,
+                ))
+                .held_out
+            }
             None => 0.0,
         };
-        let rule = ((wrong + jitter) / 2.0 * 100.0).floor() / 100.0;
-        let blank: Vec<CalibPage> = truth
-            .iter()
-            .map(|p| CalibPage {
-                rm: p.rm.clone(),
-                device: white(1404, 1872),
-            })
-            .collect();
-        let r = score(&blank);
+        let rule = ((wrong + j) / 2.0 * 100.0).floor() / 100.0;
         println!(
-            "tool {tool} {table}: jitter reference {jitter:.4}, worst identifiable error {wrong:.4}, \
-             rule gives {rule:.2}; blank {:.4}; threshold {}",
-            r.held_out, r.threshold
+            "tool {tool} {table}: J {j:.4} (seed spread {spread:.4}), worst identifiable error \
+             {wrong:.4}, rule gives {rule:.2} (margins: J − threshold {:.4}, threshold − worst \
+             {:.4}); threshold now {}; gross false alarm {pen_alarm:+.4}",
+            j - rule,
+            rule - wrong,
+            score(&calib_pages(tool, J_SEEDS[0], RMC_TOML)).threshold
         );
+        for key in not_identifiable {
+            let mut row = format!("tool {tool} {table}.{key} gross:");
+            let mut highest: f64 = 0.0;
+            let mut lowest_gain: f64 = f64::INFINITY;
+            for (label, file) in grossly(RMC_TOML, table, &key) {
+                let pages = calib_pages(tool, J_SEEDS[0], &file);
+                let exact = score(&pages);
+                let off = score(&jittered(&pages, &file));
+                let gain = gain_of(&off, &key);
+                row += &format!(
+                    " {label} {:.4} ({} px off: {:.4}, check gain {gain:+.4});",
+                    exact.held_out, JITTER_PX, off.held_out
+                );
+                highest = highest.max(exact.held_out);
+                lowest_gain = lowest_gain.min(gain);
+            }
+            println!(
+                "{row} {} at this scale; {} the threshold {rule:.2}; lowest check gain \
+                 {lowest_gain:+.4}",
+                if highest < j - IDENTIFIABLE_MARGIN {
+                    "identifiable"
+                } else {
+                    "NOT identifiable"
+                },
+                if highest < rule { "fails" } else { "PASSES" }
+            );
+        }
     }
+    println!("gross-error check: highest false alarm over every pen {false_alarm:+.4}");
 }
 
 /// The page `rm` rendered with `toml` as [`device`] does, moved by `px` pixels right and down:
@@ -1175,7 +1448,7 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
         let truth = calib_pages(tool, 70, RMC_TOML);
         let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &truth).unwrap();
         assert!(
-            r.passed && r.held_out == 1.0 && r.after == 1.0,
+            r.passed && r.held_out == 1.0 && r.after == 1.0 && r.gross_errors.is_empty(),
             "tool {tool}, true: {r:?}"
         );
         let blank: Vec<CalibPage> = truth
@@ -1198,6 +1471,12 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
             r.passed,
             "tool {tool}, true model {JITTER_PX} px off: {r:?}"
         );
+        // And so does the true model drawn with an independent grain texture (review round 2,
+        // R1), the tablet's own grain being one.
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &textured(&truth, RMC_TOML))
+            .unwrap();
+        println!("tool {tool}: true model, other texture: {:.4}", r.held_out);
+        assert!(r.passed, "tool {tool}, true model, other texture: {r:?}");
         if tool == 8 {
             let r =
                 pl_render::golden::calib::score_pen(RMC_TOML, tool, &not_erasing(&truth, RMC_TOML))
@@ -1206,7 +1485,7 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
             assert!(!r.passed, "tool 8, not erasing: {r:?}");
         }
         for key in parameters(RMC_TOML, table) {
-            if frozen(table, &key) {
+            if frozen(table, &key) || GROSS_FITTED.contains(&(table, key.as_str())) {
                 continue;
             }
             for (label, file) in perturbed(RMC_TOML, table, &key) {
@@ -1216,6 +1495,105 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
                 assert!(!r.passed, "tool {tool}, {table}.{key} {label}: {r:?}");
             }
         }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
+    // Review round 2 (R2): the device draws the pen with one frozen parameter at 0.5× or 2× (on
+    // pages the thresholds were not derived from, a quarter pixel off as another rasteriser
+    // would); the file keeps the rmc value. Every such error fails the pen: on the threshold,
+    // through the gross-error check, or not at all for a parameter no stroke shows.
+    for (table, key, gate) in pl_render::golden::calib::FROZEN_PARAMETERS {
+        let tool = tool_of(table);
+        for (label, file) in grossly(RMC_TOML, table, key) {
+            let exact = calib_pages(tool, 70, &file);
+            if gate == FrozenGate::NoEffect {
+                let truth = calib_pages(tool, 70, RMC_TOML);
+                assert!(
+                    exact.iter().zip(&truth).all(|(a, b)| a.device == b.device),
+                    "{table}.{key} {label} changes nothing"
+                );
+                continue;
+            }
+            let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &jittered(&exact, &file))
+                .unwrap();
+            println!(
+                "{table}.{key} {label}: held-out {:.4} (threshold {}), gross errors {:?}",
+                r.held_out, r.threshold, r.gross_errors
+            );
+            assert!(!r.passed, "{table}.{key} {label}: {r:?}");
+            match gate {
+                FrozenGate::Threshold => assert!(
+                    r.held_out < r.threshold,
+                    "{table}.{key} {label} fails the threshold: {r:?}"
+                ),
+                _ => assert!(
+                    r.gross_errors
+                        .iter()
+                        .any(|e| e.starts_with(&format!("{table}.{key} "))),
+                    "{table}.{key} {label}: the gross-error check names it: {r:?}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn the_fit_absorbs_a_gross_error_in_the_parameters_fitted_for_it() {
+    // Review round 2 (R2): a parameter whose 25 % error the score cannot see but whose 0.5× and
+    // 2× errors it can, and would pass, is fitted. The fit starts from a file with each of the
+    // pen's such parameters at 2× (the direction whose unfitted error passes the threshold for
+    // all six) against the true model's pages. It must end passing, and at least as close to the
+    // device as J, the true model drawn a quarter pixel off or with another grain texture on the
+    // same pages: either it brings the parameter back or the other fitted parameters make up for
+    // it (the fitted values are printed).
+    for table in ["marker", "pencil", "paintbrush", "calligraphy"] {
+        let tool = tool_of(table);
+        let mut start = RMC_TOML.to_owned();
+        for (_, key) in GROSS_FITTED.iter().filter(|(t, _)| *t == table) {
+            start = set(&start, table, key, value(RMC_TOML, table, key) * 2.0);
+        }
+        let pages = calib_pages(tool, 70, RMC_TOML);
+        let reference = |devices: Vec<CalibPage>| {
+            pl_render::golden::calib::score_pen(RMC_TOML, tool, &devices)
+                .unwrap()
+                .held_out
+        };
+        let j = reference(jittered(&pages, RMC_TOML)).min(reference(textured(&pages, RMC_TOML)));
+        let started = std::time::Instant::now();
+        let (fitted, r) = fit_pen(&start, tool, &pages, 120).unwrap();
+        println!(
+            "tool {tool}: before {:.4}, grid {:.4}, after {:.4}, held-out {:.4} (threshold {}, \
+             J {j:.4}), {} evaluations, {:.1} s",
+            r.before,
+            r.grid,
+            r.after,
+            r.held_out,
+            r.threshold,
+            r.evaluations,
+            started.elapsed().as_secs_f64()
+        );
+        for key in parameters(RMC_TOML, table) {
+            if !frozen(table, &key) {
+                println!(
+                    "tool {tool}: {table}.{key} start {}, fitted {}, truth {}",
+                    value(&start, table, &key),
+                    value(&fitted, table, &key),
+                    value(RMC_TOML, table, &key)
+                );
+            }
+        }
+        assert!(r.passed, "tool {tool}: {r:?}");
+        assert!(r.held_out >= j, "tool {tool}: {} < {j}", r.held_out);
     }
 }
 
@@ -1647,13 +2025,14 @@ fn the_checklist_has_a_line_per_box_in_the_guides_order() {
     for expected in [
         "Page 1: Ballpoint (tool 15)",
         "Page 1, row 1 (preset 1), column 2: fast lines: fast straight lines",
-        "Page 1, row 2 (preset 2), column 3: pressure ramp: a pressure ramp, light to heavy",
+        "Page 1, row 2 (preset 2), column 3: circles: three circles",
+        "Page 2, row 2 (preset 2), column 3: pressure ramp: a pressure ramp, light to heavy",
         "Page 4: Pencil (tool 14)",
         "Page 4, row 3 (preset 3), column 4: tilt sweep: a tilt sweep, upright to flat",
         "Page 4, row 3 (preset 3), column 5: circles: three circles",
         "Page 8, row 2 (preset 2), column 5: overlap: two overlapping passes",
         "Page 10, row 1 (preset 1), column 1: erase: erase across the strokes",
-        "Page 10, row 3 (no preset), column 2: erase: erase across the strokes",
+        "Page 11, row 3 (no preset), column 1: erase: erase across the strokes",
     ] {
         assert!(
             lines.iter().any(|l| l == expected),
@@ -1662,10 +2041,19 @@ fn the_checklist_has_a_line_per_box_in_the_guides_order() {
     }
     let eraser = lines.iter().find(|l| l.starts_with("Page 10: ")).unwrap();
     assert!(
-        eraser.contains("eraser (tool 6)")
-            && eraser.contains("erase area (tool 8)")
-            && eraser.contains("ballpoint"),
+        eraser.contains("Eraser (tool 6)") && eraser.contains("ballpoint"),
         "{eraser}"
+    );
+    let area = lines.iter().find(|l| l.starts_with("Page 11: ")).unwrap();
+    assert!(
+        area.contains("Erase area (tool 8)") && area.contains("ballpoint"),
+        "{area}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Never erase on a pen page")),
+        "the checklist warns against erasing on pen pages"
     );
     // Box lines come in the guide's order.
     for (line, b) in per_box.iter().zip(&boxes) {
@@ -1687,10 +2075,17 @@ fn the_fit_table_has_a_row_per_tool() {
         threshold: 0.93,
         evaluations: 201,
         passed: held_out >= 0.93,
+        gross: Vec::new(),
+        gross_errors: Vec::new(),
     };
+    let mut gross = report(13, 0.97);
+    gross.passed = false;
+    gross.gross_errors =
+        vec!["mechanical_pencil.grain ×2 scores +0.0290 better than the file's value".to_owned()];
     let rows = vec![
         (15, Ok(report(15, 0.97))),
         (18, Ok(report(18, 0.9))),
+        (13, Ok(gross)),
         (9, Err("pen-models file: tool 9 has no pen".to_owned())),
     ];
     assert_eq!(
@@ -1700,6 +2095,8 @@ fn the_fit_table_has_a_row_per_tool() {
             "|---|---|---|---|---|---|---|---|",
             "| 15 | 0.9123 | 0.9500 | 0.9877 | 0.9700 | 0.93 | 201 | yes |",
             "| 18 | 0.9123 | 0.9500 | 0.9877 | 0.9000 | 0.93 | 201 | no |",
+            "| 13 | 0.9123 | 0.9500 | 0.9877 | 0.9700 | 0.93 | 201 | no (gross: \
+             mechanical_pencil.grain ×2 scores +0.0290 better than the file's value) |",
             "| 9 | error: pen-models file: tool 9 has no pen | | | | | | no |",
         ]
     );
@@ -1783,7 +2180,7 @@ fn the_eraser_fits_its_own_width_after_a_mismatched_ballpoint() {
     ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
 )]
 fn one_erase_area_crop_is_measured_and_the_file_is_written() {
-    // Review fix 5: the guide's eraser page has three erase-area boxes with no preset, so one
+    // Review fix 5: the guide's erase-area page has three boxes with no preset, so one
     // width group and one crop; a pen without parameters is measured on it, not refused. The
     // erase area here runs over ballpoint strokes of its own (the first six strokes stay
     // ballpoint, the rest erase along them at one width).

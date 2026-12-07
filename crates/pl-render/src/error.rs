@@ -22,6 +22,11 @@ pub enum RenderError {
     /// `pen-models.toml` is invalid (the reason names the field or tool).
     #[error("pen-models file: {0}")]
     BadPenFile(String),
+    /// Calibration input the fit cannot use (Task C11b): too few crops of a pen (with how many
+    /// were left out and why), a device raster of the wrong size, or a page that does not render
+    /// exactly. The reason names counts and tool ids, never document content.
+    #[error("calibration: {0}")]
+    Calibration(String),
 }
 
 impl From<mupdf::Error> for RenderError {

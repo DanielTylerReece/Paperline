@@ -39,7 +39,7 @@ pub enum Pass {
     Circles,
     /// Two overlapping passes (highlighter, shader).
     Overlap,
-    /// Erasing across strokes drawn first with the ballpoint (the eraser page).
+    /// Erasing across strokes drawn first with the ballpoint (the eraser pages).
     Erase,
 }
 
@@ -93,6 +93,11 @@ const TITLE_PX: f32 = 32.0;
 /// Box outline: width and colour (`0xRRGGBBAA`).
 const BOX_STROKE: (f64, u32) = (1.5, 0x9A9A_9AFF);
 
+/// The ballpoint's columns: no pressure ramp (Task C11b review round 2, R2). The score cannot
+/// see the ballpoint's pressure response even at 0.5× and 2× (`w_pressure` 0.92 against the
+/// true model's 0.95 a quarter pixel off), so a ramp would cost a column and tell the fit
+/// nothing; `w_pressure` and `i_pressure` stay frozen, gross-checked on the other passes.
+const UNRAMPED: [Pass; 3] = [Pass::SlowLines, Pass::FastLines, Pass::Circles];
 const BASIC: [Pass; 4] = [
     Pass::SlowLines,
     Pass::FastLines,
@@ -116,7 +121,7 @@ const OVERLAPPING: [Pass; 5] = [
 
 /// The pen pages of the guide in page order: tool, name, passes (the columns).
 const PENS: [(u32, &str, &[Pass]); 9] = [
-    (15, "Ballpoint", &BASIC),
+    (15, "Ballpoint", &UNRAMPED),
     (17, "Fineliner", &BASIC),
     (16, "Marker", &TILTED),
     (14, "Pencil", &TILTED),
@@ -127,7 +132,9 @@ const PENS: [(u32, &str, &[Pass]); 9] = [
     (23, "Shader", &OVERLAPPING),
 ];
 
-/// The last guide page, the eraser's: one column per tool, each `Pass::Erase`.
+/// The last two guide pages, one per eraser, each a single column of `Pass::Erase` boxes. Each
+/// eraser has a page of its own (Task C11b review round 2): on a shared page the crops of one
+/// would reach the other's strokes, and the fit leaves such crops out.
 const ERASERS: [(u32, &str); 2] = [(6, "Eraser"), (8, "Erase area")];
 
 /// The box in row `row` (0-based: preset − 1) and column `col` of a guide page.
@@ -143,10 +150,12 @@ fn cell(row: usize, col: usize) -> Rect {
 /// Every box of the calibration guide (spec §8.5 calibration plan; open decision 3 (a) of the M1
 /// list), in page order and on each page in reading order: one page per pen (ballpoint 15,
 /// fineliner 17, marker 16, pencil 14, mechanical pencil 13, paintbrush 12, calligraphy 21,
-/// highlighter 18, shader 23) and a tenth page for the eraser (6) and the erase area (8). Rows are
-/// the width presets 1 to 3; columns are the passes that apply to the pen: slow lines, fast
-/// lines, pressure ramp, circles for every pen, a tilt sweep for pencil, marker, paintbrush and
-/// calligraphy, overlapping passes for highlighter and shader, erasing on the eraser page. Boxes
+/// highlighter 18, shader 23), then a page for the eraser (6) and one for the erase area (8). Rows
+/// are the width presets 1 to 3; columns are the passes that apply to the pen: slow lines, fast
+/// lines, circles for every pen, a pressure ramp for every pen but the ballpoint (whose pressure
+/// response the score cannot measure), a tilt sweep for pencil, marker, paintbrush and
+/// calligraphy, overlapping passes for highlighter and shader, erasing on the eraser pages (the
+/// erase area's rows are three attempts: it has no width preset). Boxes
 /// are 200 × 450 page units with 10-unit gutters inside 60-unit margins of a 1404 × 1872 note
 /// page, under a title line, each with three label lines above it.
 pub fn guide_layout() -> Vec<GuideBox> {
@@ -164,15 +173,14 @@ pub fn guide_layout() -> Vec<GuideBox> {
             }
         }
     }
-    let eraser_page = PENS.len() as u32;
-    for (row, preset) in (1_u8..=3).enumerate() {
-        for (col, (tool, _)) in ERASERS.iter().enumerate() {
+    for (page, (tool, _)) in (PENS.len() as u32..).zip(ERASERS) {
+        for (row, preset) in (1_u8..=3).enumerate() {
             boxes.push(GuideBox {
-                page: eraser_page,
-                tool: *tool,
+                page,
+                tool,
                 preset,
                 pass: Pass::Erase,
-                rect: cell(row, col),
+                rect: cell(row, 0),
             });
         }
     }
@@ -197,7 +205,10 @@ fn pen_name(tool: u32) -> &'static str {
 /// [`GuideBox::page`] `p`.
 pub fn guide_pages() -> Vec<ExportPage> {
     let boxes = guide_layout();
-    let titles = PENS.iter().map(|&(_, name, _)| name).chain([ERASERS[0].1]);
+    let titles = PENS
+        .iter()
+        .map(|&(_, name, _)| name)
+        .chain(ERASERS.map(|(_, name)| name));
     let line = |x: f32, baseline_y: f32, size_px: f32, font: FontFace, text: String| TextLine {
         x,
         baseline_y,

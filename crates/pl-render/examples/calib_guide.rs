@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo run -p pl-render --example calib_guide -- <out.pdf>` (Task C11b, spec §8.5 calibration
 //! plan): writes the pen-calibration box guide (open decision 3 (a) of the M1 list: one page per
-//! pen, boxes per width preset and pass, ten pages) as one PDF, re-opens it to check its page
-//! count, and prints the checklist for drawing the same passes freely in a notebook (decision 3
-//! (b), the route the fit uses). Exit 2 for a usage error, 1 when the PDF cannot be written.
+//! pen and one per eraser, boxes per width preset and pass, eleven pages) as one PDF, re-opens it
+//! to check its page count, and prints the checklist for drawing the same passes freely in a
+//! notebook (decision 3 (b), the route the fit uses). Exit 2 for a usage error, 1 when the PDF
+//! cannot be written.
 
 #[path = "../tests/support/calib_tools.rs"]
 mod calib_tools;

@@ -189,9 +189,17 @@ impl InkScore {
     }
 }
 
-/// [`InkScore`] of `a` against `b`: all zero for images of different sizes, malformed buffers,
-/// or images where either shows no ink.
-pub(super) fn ink_score(a: &RgbaImage, b: &RgbaImage) -> InkScore {
+/// The standard deviation, in pixels, of the Gaussian low-pass the grain pens are scored through
+/// (review round 2, R1): one cell of the grain lattice (2 page units, `vector/grain.rs`), so the
+/// texture inside a stroke averages out while its width and tone stay. The tablet's grain is an
+/// independent random texture, which no pen model can reproduce pixel for pixel: unfiltered, the
+/// true paintbrush scores 0.63 against its own strokes drawn with another grain pattern.
+pub(super) const GRAIN_SIGMA: f64 = 2.0;
+
+/// [`InkScore`] of `a` against `b`, with both ink channels first low-passed by a Gaussian of
+/// standard deviation `sigma` pixels (edges extended) when `sigma` is given: all zero for images
+/// of different sizes, malformed buffers, or images where either shows no ink.
+pub(super) fn ink_score(a: &RgbaImage, b: &RgbaImage, sigma: Option<f64>) -> InkScore {
     let zero = InkScore {
         ssim: 0.0,
         overlap: 0.0,
@@ -204,6 +212,10 @@ pub(super) fn ink_score(a: &RgbaImage, b: &RgbaImage) -> InkScore {
         return zero;
     };
     let (w, h) = (a.width as usize, a.height as usize);
+    let (x, y) = match sigma {
+        Some(s) => (gaussian_blur(&x, w, h, s), gaussian_blur(&y, w, h, s)),
+        None => (x, y),
+    };
     let ink_x: Vec<bool> = x.iter().map(|p| *p < INK_LEVEL).collect();
     let ink_y: Vec<bool> = y.iter().map(|q| *q < INK_LEVEL).collect();
     let count = |m: &[bool]| m.iter().filter(|v| **v).count();
@@ -281,6 +293,51 @@ fn ssim_over(x: &[f64], y: &[f64], ink: &[bool], w: usize, h: usize) -> f64 {
         }
     }
     if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+/// `map` (`w` × `h`, row-major) low-passed by a normalised Gaussian of standard deviation
+/// `sigma` pixels (taps out to 3σ), separably; pixels beyond the edges repeat the edge, so the
+/// result has the same size.
+fn gaussian_blur(map: &[f64], w: usize, h: usize, sigma: f64) -> Vec<f64> {
+    if w == 0 || h == 0 || sigma.is_nan() || sigma <= 0.0 {
+        return map.to_vec();
+    }
+    let radius = (3.0 * sigma).ceil() as isize;
+    let mut taps: Vec<f64> = (-radius..=radius)
+        .map(|d| (-((d * d) as f64) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let sum: f64 = taps.iter().sum();
+    taps.iter_mut().for_each(|t| *t /= sum);
+    let at = |v: &[f64], r: isize, c: isize| {
+        let r = r.clamp(0, h as isize - 1) as usize;
+        let c = c.clamp(0, w as isize - 1) as usize;
+        v.get(r * w + c).copied().unwrap_or(255.0)
+    };
+    let mut across = vec![0.0; map.len()];
+    for r in 0..h as isize {
+        for c in 0..w as isize {
+            let mut s = 0.0;
+            for (k, t) in (-radius..=radius).zip(&taps) {
+                s += t * at(map, r, c + k);
+            }
+            if let Some(v) = across.get_mut(r as usize * w + c as usize) {
+                *v = s;
+            }
+        }
+    }
+    let mut out = vec![0.0; map.len()];
+    for r in 0..h as isize {
+        for c in 0..w as isize {
+            let mut s = 0.0;
+            for (k, t) in (-radius..=radius).zip(&taps) {
+                s += t * at(&across, r + k, c);
+            }
+            if let Some(v) = out.get_mut(r as usize * w + c as usize) {
+                *v = s;
+            }
+        }
+    }
+    out
 }
 
 /// Filters every `w`-pixel row of `map` with `g` over the positions where the window fits:
@@ -487,7 +544,7 @@ mod tests {
     #[test]
     fn the_ink_score_counts_only_windows_near_ink() {
         let clean = stroke(|_, _| 255);
-        let s = ink_score(&clean, &clean);
+        let s = ink_score(&clean, &clean, None);
         assert_eq!((s.ssim, s.overlap, s.tone, s.value()), (1.0, 1.0, 1.0, 1.0));
         // Paper texture far from the stroke (still lighter than INK_LEVEL) costs the plain score
         // but not the score over ink.
@@ -499,42 +556,46 @@ mod tests {
             }
         });
         assert!(ssim(&clean, &grainy) < 0.995, "{}", ssim(&clean, &grainy));
-        assert_eq!(ink_score(&clean, &grainy).value(), 1.0);
+        assert_eq!(ink_score(&clean, &grainy, None).value(), 1.0);
         // A wider stroke scores below 1 on every factor but the overlap (its edge is one pixel
         // off).
         let wide = img(60, 40, |x, _| if (19..25).contains(&x) { 0 } else { 255 });
-        let w = ink_score(&clean, &wide);
+        let w = ink_score(&clean, &wide, None);
         assert!(w.ssim < 1.0 && w.tone < 1.0 && w.overlap == 1.0, "{w:?}");
-        assert_eq!(w, ink_score(&wide, &clean), "symmetric");
+        assert_eq!(w, ink_score(&wide, &clean, None), "symmetric");
     }
 
     #[test]
     fn a_blank_or_faint_image_against_ink_scores_zero() {
         let clean = stroke(|_, _| 255);
         let blank = img(60, 40, |_, _| 255);
-        assert_eq!(ink_score(&blank, &clean).value(), 0.0);
+        assert_eq!(ink_score(&blank, &clean, None).value(), 0.0);
         assert_eq!(
-            ink_score(&blank, &blank).value(),
+            ink_score(&blank, &blank, None).value(),
             0.0,
             "a crop must show ink"
         );
         // A stroke faded almost to paper against a blank page: SSIM over ink alone would be
         // high; the overlap is 0 whatever the shade.
         let faint = img(60, 40, |x, _| if (15..30).contains(&x) { 249 } else { 255 });
-        assert_eq!(ink_score(&faint, &blank).value(), 0.0);
+        assert_eq!(ink_score(&faint, &blank, None).value(), 0.0);
         let lighter = img(60, 40, |x, _| if x == 30 { 251 } else { 255 });
-        assert_eq!(ink_score(&lighter, &lighter).value(), 0.0, "251 is paper");
+        assert_eq!(
+            ink_score(&lighter, &lighter, None).value(),
+            0.0,
+            "251 is paper"
+        );
     }
 
     #[test]
     fn the_overlap_tolerates_one_pixel_and_no_more() {
         let clean = stroke(|_, _| 255);
         let shifted = img(60, 40, |x, _| if (21..25).contains(&x) { 0 } else { 255 });
-        assert_eq!(ink_score(&clean, &shifted).overlap, 1.0);
+        assert_eq!(ink_score(&clean, &shifted, None).overlap, 1.0);
         let far = img(60, 40, |x, _| if (40..44).contains(&x) { 0 } else { 255 });
-        assert_eq!(ink_score(&clean, &far).overlap, 0.0);
+        assert_eq!(ink_score(&clean, &far, None).overlap, 0.0);
         let smudge = img(60, 40, |x, y| if x == 22 && y == 20 { 0 } else { 255 });
-        let s = ink_score(&clean, &smudge).overlap;
+        let s = ink_score(&clean, &smudge, None).overlap;
         assert!(s > 0.0 && s < 0.1, "{s}");
     }
 
@@ -543,7 +604,7 @@ mod tests {
         // A 10-pixel stroke at grey 180 against the same at 255 − 1.25 × 75: 25 % more ink.
         let light = img(60, 40, |x, _| if (20..30).contains(&x) { 180 } else { 255 });
         let dark = img(60, 40, |x, _| if (20..30).contains(&x) { 161 } else { 255 });
-        let s = ink_score(&light, &dark);
+        let s = ink_score(&light, &dark, None);
         assert!((s.tone - 75.0 / 94.0).abs() < 1e-9, "{s:?}");
         assert_eq!(s.overlap, 1.0);
         assert!(s.ssim > 0.97, "SSIM barely sees it: {s:?}");
@@ -559,33 +620,84 @@ mod tests {
             255.0 - lum < 10.0,
             "on luminance it is under 10 levels from paper: {lum}"
         );
-        assert_eq!(ink_score(&yellow, &yellow).value(), 1.0);
-        assert_eq!(ink_score(&yellow, &coloured(0, 0, [0; 3])).value(), 0.0);
+        assert_eq!(ink_score(&yellow, &yellow, None).value(), 1.0);
+        assert_eq!(
+            ink_score(&yellow, &coloured(0, 0, [0; 3]), None).value(),
+            0.0
+        );
         // At 25 % more opacity the blue channel is 255 − 1.25 × 69 ≈ 169: the tone factor sees it.
         let deeper = coloured(20, 35, [254, 252, 169]);
-        let s = ink_score(&yellow, &deeper);
+        let s = ink_score(&yellow, &deeper, None);
         assert!(s.tone < 0.85 && s.overlap == 1.0, "{s:?}");
         // Pink 0xFFC0CB at the shader's 0.1: (255, 249, 250), darkest channel 249 < INK_LEVEL.
         let pink = coloured(20, 35, [255, 249, 250]);
-        assert_eq!(ink_score(&pink, &pink).value(), 1.0);
+        assert_eq!(ink_score(&pink, &pink, None).value(), 1.0);
+    }
+
+    #[test]
+    fn the_gaussian_blur_keeps_flat_maps_and_ink_mass() {
+        let flat = vec![200.0; 30 * 20];
+        let blurred = gaussian_blur(&flat, 30, 20, GRAIN_SIGMA);
+        assert!(blurred.iter().all(|v| (v - 200.0).abs() < 1e-9));
+        // A dot well inside the map spreads but keeps its ink, and spreads symmetrically.
+        let mut dot = vec![255.0; 31 * 31];
+        dot[15 * 31 + 15] = 0.0;
+        let b = gaussian_blur(&dot, 31, 31, GRAIN_SIGMA);
+        let ink = |m: &[f64]| m.iter().map(|v| 255.0 - v).sum::<f64>();
+        assert!((ink(&b) - 255.0).abs() < 1e-6, "{}", ink(&b));
+        assert!(b[15 * 31 + 15] > 200.0 && b[15 * 31 + 15] < 255.0);
+        assert!((b[15 * 31 + 13] - b[15 * 31 + 17]).abs() < 1e-9);
+        assert!((b[13 * 31 + 15] - b[15 * 31 + 13]).abs() < 1e-9);
+        // No smoothing for a zero or NaN sigma or an empty map.
+        assert_eq!(gaussian_blur(&dot, 31, 31, 0.0), dot);
+        assert_eq!(gaussian_blur(&dot, 31, 31, f64::NAN), dot);
+        assert!(gaussian_blur(&[], 0, 0, 2.0).is_empty());
+    }
+
+    #[test]
+    fn the_low_pass_scores_the_stroke_not_its_grain_texture() {
+        // The same 8-pixel stroke with the same mean tone, its grain in opposite phases (what an
+        // independent texture does): pixel for pixel the two disagree, through the low-pass they
+        // are the same stroke.
+        let grain = |phase: u32| {
+            img(60, 40, move |x, y| {
+                if (20..28).contains(&x) {
+                    if (x / 2 + y / 2 + phase).is_multiple_of(2) {
+                        40
+                    } else {
+                        160
+                    }
+                } else {
+                    255
+                }
+            })
+        };
+        let (a, b) = (grain(0), grain(1));
+        let raw = ink_score(&a, &b, None).value();
+        let low = ink_score(&a, &b, Some(GRAIN_SIGMA)).value();
+        assert!(raw < 0.5, "{raw}");
+        assert!(low > 0.95, "{low}");
+        // The low-pass still tells a wider stroke from a narrower one.
+        let wide = img(60, 40, |x, _| if (16..32).contains(&x) { 100 } else { 255 });
+        assert!(ink_score(&a, &wide, Some(GRAIN_SIGMA)).value() < 0.8);
     }
 
     #[test]
     fn the_ink_score_of_sizes_bytes_and_tiny_images() {
         let clean = stroke(|_, _| 255);
-        assert_eq!(ink_score(&clean, &img(59, 40, |_, _| 0)).value(), 0.0);
+        assert_eq!(ink_score(&clean, &img(59, 40, |_, _| 0), None).value(), 0.0);
         let mut short = stroke(|_, _| 255);
         short.data.pop();
-        assert_eq!(ink_score(&short, &clean).value(), 0.0);
+        assert_eq!(ink_score(&short, &clean, None).value(), 0.0);
         assert_eq!(
-            ink_score(&img(0, 0, |_, _| 0), &img(0, 0, |_, _| 0)).value(),
+            ink_score(&img(0, 0, |_, _| 0), &img(0, 0, |_, _| 0), None).value(),
             0.0
         );
         // Under 11 pixels: one window over the whole image.
         let tiny = img(8, 8, |x, _| if x < 2 { 0 } else { 255 });
-        assert_eq!(ink_score(&tiny, &tiny).value(), 1.0);
+        assert_eq!(ink_score(&tiny, &tiny, None).value(), 1.0);
         // Ink only in the border no window centre reaches (columns 0..2): no window counts.
         let edge = img(60, 40, |x, _| if x < 2 { 0 } else { 255 });
-        assert_eq!(ink_score(&edge, &edge).ssim, 0.0);
+        assert_eq!(ink_score(&edge, &edge, None).ssim, 0.0);
     }
 }

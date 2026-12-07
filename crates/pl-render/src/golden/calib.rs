@@ -53,37 +53,63 @@ use crate::vector::FontSet;
 /// SSIM over ink against a threshold derived per pen ([`FitReport::threshold`]).
 pub const CALIB_PASS: f64 = 0.95;
 
-/// The `(table, key)` parameters of `pen-models.toml` the synthetic derivation found not
-/// identifiable (`derive_the_pass_thresholds` in `tests/calib.rs`, release build, 2026-12-06,
-/// seed-40 pages that vary presets, pressure, speed and tilt): a 25 % error in them (the harder to
-/// see of 0.75× and 1.25×) scores within 0.04 of what the true model scores when another
-/// rasteriser draws it a quarter pixel off, so a device image cannot tell their error from
-/// rasteriser jitter. Every parameter scoring ≥ 0.999 both ways (the pencil's `cap`) is among
-/// them. [`fit_pen`] leaves them as they are. The scores are in `Section::threshold`'s table.
-pub const FROZEN_PARAMETERS: [(&str, &str); 23] = [
-    ("ballpoint", "w0"),
-    ("ballpoint", "w_pressure"),
-    ("ballpoint", "w_speed"),
-    ("ballpoint", "i0"),
-    ("ballpoint", "i_pressure"),
-    ("ballpoint", "i_speed"),
-    ("ballpoint", "grey_cap"),
-    ("marker", "tilt"),
-    ("marker", "smooth"),
-    ("pencil", "pressure"),
-    ("pencil", "tilt"),
-    ("pencil", "speed"),
-    ("pencil", "cap"),
-    ("pencil", "o_speed"),
-    ("pencil", "o_offset"),
-    ("mechanical_pencil", "grain"),
-    ("paintbrush", "tilt"),
-    ("paintbrush", "speed"),
-    ("paintbrush", "l_speed"),
-    ("paintbrush", "l_gain"),
-    ("paintbrush", "grain"),
-    ("calligraphy", "tilt"),
-    ("calligraphy", "smooth"),
+/// How a gross error (0.5× or 2× the value) of a frozen parameter is caught (Task C11b review
+/// round 2, R2). See [`FROZEN_PARAMETERS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenGate {
+    /// A gross error fails the pen's threshold on its own.
+    Threshold,
+    /// A gross error passes the threshold; the fit's gross-error check
+    /// ([`FitReport::gross_errors`]) catches it and fails the pen.
+    GrossCheck,
+    /// No calibration stroke shows the parameter: 0.5× and 2× render the synthetic pages
+    /// exactly as the file's value does (the pencil's `cap`, a bound on the width that no
+    /// stroke reaches). There is nothing to measure and nothing it changes.
+    NoEffect,
+}
+
+/// The frozen parameters of `pen-models.toml`, `(table, key, gate)`: the ones a calibration
+/// does not fit. "Frozen" means exactly this (Task C11b review round 2, recorded in spike #6):
+///
+/// - the fit never changes the value: the file's value (the rmc-derived one in the bundled
+///   file) is written back as it was;
+/// - in the synthetic derivation (`derive_the_pass_thresholds` in `tests/calib.rs`, release
+///   build, pages that vary presets, pressure, speed and tilt) a 25 % error in it (the harder to
+///   see of 0.75× and 1.25×) scores within 0.04 of J, the true model's lowest score against its
+///   own pages drawn a quarter pixel off or with an independent grain texture, so a device image
+///   cannot tell that error from rasteriser differences;
+/// - a gross error, 0.5× or 2×, is still caught, as its [`FrozenGate`] says: it fails the pen's
+///   threshold (`Threshold`), or the gross-error check names it and fails the pen
+///   (`GrossCheck`), or it changes no stroke at all (`NoEffect`). A parameter whose gross errors
+///   the score sees clearly (both below J − 0.04) but which would pass the threshold is not
+///   frozen: the fit varies it (marker `tilt`, pencil `pressure`, paintbrush `l_speed` and
+///   `grain`, calligraphy `tilt` and `smooth`), and from a 2× start either brings it back or
+///   makes up for it with the pen's other fitted parameters, ending at least as close to the
+///   device as J;
+/// - the set was derived from synthetic magnitudes (Paperline's own renders), so F5 re-derives
+///   it on device pages, whatever the synthetic fit finds (spike #6, F5 hand-off).
+///
+/// The scores behind each entry are in `Section::threshold`'s notes.
+pub const FROZEN_PARAMETERS: [(&str, &str, FrozenGate); 19] = [
+    ("ballpoint", "w0", FrozenGate::GrossCheck),
+    ("ballpoint", "w_pressure", FrozenGate::GrossCheck),
+    ("ballpoint", "w_speed", FrozenGate::GrossCheck),
+    ("ballpoint", "i0", FrozenGate::GrossCheck),
+    ("ballpoint", "i_pressure", FrozenGate::GrossCheck),
+    ("ballpoint", "i_speed", FrozenGate::GrossCheck),
+    ("ballpoint", "grey_cap", FrozenGate::GrossCheck),
+    ("marker", "smooth", FrozenGate::GrossCheck),
+    ("pencil", "tilt", FrozenGate::Threshold),
+    ("pencil", "speed", FrozenGate::GrossCheck),
+    ("pencil", "cap", FrozenGate::NoEffect),
+    ("pencil", "o_speed", FrozenGate::Threshold),
+    ("pencil", "o_offset", FrozenGate::Threshold),
+    ("pencil", "grain", FrozenGate::Threshold),
+    ("mechanical_pencil", "grain", FrozenGate::GrossCheck),
+    ("paintbrush", "tilt", FrozenGate::GrossCheck),
+    ("paintbrush", "speed", FrozenGate::GrossCheck),
+    ("paintbrush", "l_exp", FrozenGate::Threshold),
+    ("paintbrush", "l_gain", FrozenGate::Threshold),
 ];
 
 /// Padding of every crop, page units.
@@ -342,8 +368,32 @@ pub struct FitReport {
     /// Objective evaluations the search made (grid search and Nelder–Mead), each one render of
     /// the training pages unless the same parameters were already measured.
     pub evaluations: u32,
-    /// `held_out` ≥ `threshold`.
+    /// `held_out` ≥ `threshold` and no gross error (`gross_errors` empty).
     pub passed: bool,
+    /// The gross-error check of the frozen parameters (Task C11b review round 2): for each
+    /// parameter [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`], 0.5× and 2× of the
+    /// reported value, each with how much better it explains every crop (training and held-out)
+    /// than the reported value does.
+    pub gross: Vec<GrossChange>,
+    /// The changes of `gross` that explain the crops better than the reported value at all (a
+    /// gain above 0: in the synthetic derivation no gross change ever did for the true model, see
+    /// `GROSS_MARGIN`), as `"<table>.<key> ×2 scores +0.0123 better than the file's value"`: the
+    /// frozen value is grossly wrong. The fit does not vary frozen parameters, so this is what
+    /// catches one; any entry fails the pen.
+    pub gross_errors: Vec<String>,
+}
+
+/// One gross change of a frozen parameter in [`FitReport::gross`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrossChange {
+    /// The parameter, `"<table>.<key>"` (for example `"ballpoint.i0"`).
+    pub parameter: String,
+    /// The change: `"×0.5"` or `"×2"` (`"−0.05"` or `"+0.05"` for a 0), with `" clamped to 1"`
+    /// when the changed value made the file invalid and 1 was scored instead.
+    pub change: String,
+    /// The mean score of every crop with the change, minus the mean score with the reported
+    /// value: positive when the change explains the device better.
+    pub gain: f64,
 }
 
 /// The pen sections of `pen-models.toml` and their numeric parameters.
@@ -540,49 +590,57 @@ impl Section {
         }
     }
 
-    /// The held-out score ([`crop_score`]: SSIM over ink × ink overlap × tone, on `min(R, G, B)`)
-    /// the pen must reach (Task C11b review fix 1; replaces the plan's single [`CALIB_PASS`]).
+    /// The held-out score ([`crop_score`]: SSIM over ink × ink overlap × tone, on `min(R, G, B)`;
+    /// the paintbrush's through a σ = 2 px low-pass) the pen must reach (Task C11b review fix 1
+    /// and round 2; replaces the plan's single [`CALIB_PASS`]).
     ///
     /// Derived from synthetic runs (`tests/calib.rs`, `derive_the_pass_thresholds`, release build,
-    /// 2026-12-06) on the pinned rmc values and seed-40 pages that vary presets, pressure, speed
-    /// and tilt:
-    /// - J, the jitter reference: the true model against its own page drawn 0.25 px off, what a
-    ///   perfect model can expect from another rasteriser;
-    /// - every parameter at 0.75× and 1.25× (± 0.05 for a 0, clamped to 1 where over 1 is
-    ///   invalid); one whose higher score is below J − 0.04 is identifiable, the others are
-    ///   [`FROZEN_PARAMETERS`];
+    /// 2026-12-06) on the pinned rmc values and pages that vary presets, pressure, speed and tilt:
+    /// - J, the reference: the lowest score of the true model against its own pages drawn
+    ///   0.25 px off (another rasteriser) and drawn with an independent grain texture (the
+    ///   tablet's own grain), over seeds 40, 41 and 42; the spread is the highest per-seed value
+    ///   minus J;
+    /// - every parameter at 0.75× and 1.25× on the seed-40 pages (± 0.05 for a 0, clamped to 1
+    ///   where over 1 is invalid); one whose higher score is below J − 0.04 is identifiable, the
+    ///   others are [`FROZEN_PARAMETERS`] or fitted for their gross errors (see there);
     /// - threshold = half-way between the highest identifiable score and J, rounded down to 0.01
-    ///   (the erase area, without parameters: a device that does not erase, 0.2870). The midpoint
-    ///   keeps a perfect model under rasteriser jitter passing and every identifiable 25 % error
-    ///   failing, each by half the gap; the controller's (1 + worst) / 2 with a 0.999 cut-off gave
-    ///   0.97-0.99 for five pens, which the true model fails a quarter pixel off (0.93-0.95).
+    ///   (the erase area, without parameters: a device that does not erase, 0.2870). Both margins
+    ///   (J − threshold and threshold − worst) exceed the seed spread for every pen.
     ///
-    /// | Pen | J (0.25 px) | Identifiable: highest score of ±25 % | Frozen | Threshold |
-    /// |---|---|---|---|---|
-    /// | ballpoint | 0.9511 | `w_width` 0.5993 | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `i_speed`, `grey_cap` | 0.77 |
-    /// | fineliner | 0.9486 | `k` 0.6327 | | 0.79 |
-    /// | marker | 0.9376 | `a` 0.5621 | `tilt`, `smooth` | 0.74 |
-    /// | pencil | 0.9392 | `a` 0.6376, `base_k` 0.5945, `tilt_exp` 0.8155, `o_pressure` 0.7705, `grain` 0.8923 | `pressure`, `tilt`, `speed`, `cap`, `o_speed`, `o_offset` | 0.91 |
-    /// | mechanical pencil | 0.9344 | `opacity` 0.7686 | `grain` | 0.85 |
-    /// | paintbrush | 0.9252 | `a` 0.3544, `pressure` 0.5162, `l_exp` 0.8560 | `tilt`, `speed`, `l_speed`, `l_gain`, `grain` | 0.89 |
-    /// | calligraphy | 0.9444 | `a` 0.4345 | `tilt`, `smooth` | 0.68 |
-    /// | highlighter | 0.9692 | `width` 0.3808, `opacity` 0.7838 | | 0.87 |
-    /// | shader | 0.9812 | `width` 0.5700, `opacity` 0.8192 | | 0.90 |
-    /// | eraser | 0.8127 | `k` 0.3288 | | 0.57 |
-    /// | erase area | 0.9378 | (none; a device that does not erase 0.2870) | | 0.61 |
+    /// | Pen | J (spread) | Identifiable: highest score of ±25 % | Threshold (margins) | Frozen: gate | Fitted for gross errors |
+    /// |---|---|---|---|---|---|
+    /// | ballpoint | 0.9501 (0.0023) | `w_width` 0.5993 | 0.77 (0.180, 0.171) | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `i_speed`, `grey_cap`: gross check | |
+    /// | fineliner | 0.9479 (0.0009) | `k` 0.6327 | 0.79 (0.158, 0.157) | | |
+    /// | marker | 0.9376 (0.0078) | `a` 0.5621 | 0.74 (0.198, 0.178) | `smooth`: gross check | `tilt` |
+    /// | pencil | 0.9287 (0.0105) | `a` 0.6376, `base_k` 0.5945, `tilt_exp` 0.8155, `o_pressure` 0.7705 | 0.87 (0.059, 0.055) | `tilt`, `o_speed`, `o_offset`, `grain`: threshold; `speed`: gross check; `cap`: no effect | `pressure` |
+    /// | mechanical pencil | 0.9344 (0.0064) | `opacity` 0.7686 | 0.85 (0.084, 0.081) | `grain`: gross check | |
+    /// | paintbrush (low-pass) | 0.9044 (0.0049) | `a` 0.4274, `pressure` 0.6223 | 0.76 (0.144, 0.138) | `l_exp`, `l_gain`: threshold; `tilt`, `speed`: gross check | `l_speed`, `grain` |
+    /// | calligraphy | 0.9439 (0.0033) | `a` 0.4345 | 0.68 (0.264, 0.246) | | `tilt`, `smooth` |
+    /// | highlighter | 0.9670 (0.0022) | `width` 0.3808, `opacity` 0.7838 | 0.87 (0.097, 0.086) | | |
+    /// | shader | 0.9805 (0.0011) | `width` 0.5700, `opacity` 0.8192 | 0.89 (0.091, 0.071) | | |
+    /// | eraser | 0.8127 (0.0705) | `k` 0.3288 | 0.57 (0.243, 0.241) | | |
+    /// | erase area | 0.9378 (0.0240) | (none; a device that does not erase 0.2870) | 0.61 (0.328, 0.323) | | |
     ///
-    /// A blank device scores 0.0000 for every pen.
+    /// The independent texture is the lower reference only for the paintbrush (0.9044 against
+    /// 0.9863 a quarter pixel off, through its low-pass; unfiltered it scored 0.63); for the
+    /// pencil and the mechanical pencil the quarter pixel is (0.9287 against 0.9428, 0.9344
+    /// against 0.9677), and the other pens draw no grain (1.0000). The gross errors behind each
+    /// gate, at 0.5× and 2× on the seed-40 pages: "threshold" scores below the threshold both
+    /// ways; "gross check" scores above it and within 0.04 of J at least one way (too weak to
+    /// fit), and the check gains +0.0018 to +0.1741 on the same pages drawn a quarter pixel off;
+    /// "fitted" scores below J − 0.04 both ways but at or above the threshold one way. A blank
+    /// device scores 0.0000 for every pen.
     fn threshold(self) -> f64 {
         match self {
             Section::Ballpoint => 0.77,
             Section::Fineliner => 0.79,
             Section::Marker => 0.74,
-            Section::Pencil => 0.91,
+            Section::Pencil => 0.87,
             Section::Mechanical => 0.85,
-            Section::Paintbrush => 0.89,
+            Section::Paintbrush => 0.76,
             Section::Calligraphy => 0.68,
             Section::Highlighter => 0.87,
-            Section::Shader => 0.90,
+            Section::Shader => 0.89,
             Section::Eraser => 0.57,
             Section::EraseArea => 0.61,
         }
@@ -594,13 +652,29 @@ impl Section {
         matches!(self, Section::Eraser | Section::EraseArea)
     }
 
+    /// The Gaussian low-pass (standard deviation in pixels) the pen's crops are scored through,
+    /// if any (Task C11b review round 2, R1): the paintbrush's, whose grain the tablet draws as
+    /// a texture of its own. Against its own strokes drawn with an independent grain texture the
+    /// true paintbrush scores 0.63 unfiltered, far below the 0.89-0.93 it scores a quarter pixel
+    /// off: no model can match another texture pixel for pixel, so the score would judge the
+    /// texture instead of the stroke. One lattice cell of blur (σ = 2 px) lifts that to
+    /// 0.90-0.91 and keeps the width and the tone: a 25 % error in `a` or `pressure` still
+    /// scores 0.38-0.62. The pencil (0.94) and the mechanical pencil (0.97) lose less to an
+    /// independent texture than to the quarter-pixel offset, so they are scored unfiltered.
+    fn smoothing(self) -> Option<f64> {
+        match self {
+            Section::Paintbrush => Some(super::ssim::GRAIN_SIGMA),
+            _ => None,
+        }
+    }
+
     /// The section's keys in [`FROZEN_PARAMETERS`]: the fit leaves them as they are.
     fn frozen(self) -> Vec<&'static str> {
         let (table, _) = self.names();
         FROZEN_PARAMETERS
             .iter()
-            .filter(|(t, _)| *t == table)
-            .map(|(_, key)| *key)
+            .filter(|(t, _, _)| *t == table)
+            .map(|(_, key, _)| *key)
             .collect()
     }
 
@@ -640,6 +714,14 @@ const GRID_STEPS: u32 = 9;
 const SIMPLEX_TOL: f64 = 1e-2;
 /// Nelder–Mead's initial step for a parameter that is 0 (otherwise 10 % of its value).
 const ZERO_STEP: f64 = 0.05;
+/// How much better a gross change of a frozen parameter must explain every crop than the
+/// file's value before the value is reported as grossly wrong (Task C11b review round 2). In the
+/// synthetic derivation no gross change ever explained the true model's pages better: against
+/// pages drawn a quarter pixel off or with another grain texture every gain was at most −0.0077
+/// (paintbrush), while against a device with one frozen parameter at 0.5× or 2× (a quarter pixel
+/// off) the change back gained at least +0.0018 (paintbrush `speed` at 0.5×; every other
+/// parameter +0.0142 or more). Any gain at all is the evidence, so the margin is 0.
+const GROSS_MARGIN: f64 = 0.0;
 
 /// One crop to compare: its page (an index into the fit's pages), region and device pixels.
 struct Target {
@@ -674,6 +756,7 @@ impl Problem {
         let pens = PenRegistry::from_toml(pens_toml)?;
         let unsupported = |why: &'static str| RenderError::Format(FormatError::Unsupported(why));
         let mut found: Vec<(usize, Crop)> = Vec::new();
+        let mut left_out = 0_usize;
         for (i, page) in pages.iter().enumerate() {
             let strokes = page_strokes(&page.rm, &pens)?;
             for c in group_crops(&strokes, None) {
@@ -690,7 +773,9 @@ impl Problem {
                         && !(section.is_eraser() && other.is_some_and(|o| !o.is_eraser()))
                         && intersects(s.rect, c.rect)
                 });
-                if !foreign {
+                if foreign {
+                    left_out += 1;
+                } else {
                     found.push((i, c));
                 }
             }
@@ -699,10 +784,13 @@ impl Problem {
         // (the erase area, or a pen whose every parameter is frozen) is only measured.
         let needed = if section.free().is_empty() { 1 } else { 2 };
         if found.len() < needed {
-            return Err(unsupported(
-                "calibration needs at least two crops of a pen with parameters (one is held out) \
-                 and one of a pen without",
-            ));
+            return Err(RenderError::Calibration(format!(
+                "tool {tool}: {} usable crop(s) of the pen, {needed} needed (a pen with parameters \
+                 needs one to train on and one to hold out); {left_out} crop(s) were left out \
+                 because other pens' strokes reach them (keep every pen, and each eraser, to \
+                 its own pages)",
+                found.len()
+            )));
         }
         found.sort_by(|(pa, a), (pb, b)| {
             pa.cmp(pb)
@@ -721,9 +809,13 @@ impl Problem {
             if (device.width, device.height) != (NOTE_W as u32, NOTE_H as u32)
                 || device.data.len() as u64 != expected
             {
-                return Err(unsupported(
-                    "device raster that is not the 1404 × 1872 note page at one pixel per unit",
-                ));
+                return Err(RenderError::Calibration(format!(
+                    "page {}: the device raster is {} × {}, not the 1404 × 1872 note page at one \
+                     pixel per unit",
+                    page + 1,
+                    device.width,
+                    device.height
+                )));
             }
             let target = Target {
                 page,
@@ -766,6 +858,22 @@ impl Problem {
 
     /// The mean [`crop_score`] of `targets` rendered with `pens`, each page rendered once.
     fn score(&self, pens: &PenRegistry, targets: &[Target]) -> Result<f64, RenderError> {
+        self.score_refs(pens, &targets.iter().collect::<Vec<_>>())
+    }
+
+    /// The mean [`crop_score`] of every crop, training and held-out: what the gross-error check
+    /// compares (frozen parameters are not fitted, so the training crops judge them as fairly as
+    /// the held-out ones, and on a one-page pen there are three crops instead of one).
+    fn score_all(&self, pens: &PenRegistry) -> Result<f64, RenderError> {
+        let mut all: Vec<&Target> = self.train.iter().chain(&self.held).collect();
+        all.sort_by_key(|t| t.page);
+        self.score_refs(pens, &all)
+    }
+
+    /// [`Problem::score`] of `targets`, in page order (a page is rendered again whenever the
+    /// page changes).
+    fn score_refs(&self, pens: &PenRegistry, targets: &[&Target]) -> Result<f64, RenderError> {
+        let smoothing = self.section.smoothing();
         let mut sum = 0.0;
         let mut rendered: Option<(usize, RgbaImage)> = None;
         for t in targets {
@@ -778,14 +886,15 @@ impl Problem {
                         )))?;
                 let img = render_page_cpu(page, pens, &self.fonts, None, NOTE_W as u32)?;
                 if img.approximated {
-                    return Err(RenderError::Format(FormatError::Unsupported(
-                        "calibration page that does not render exactly",
+                    return Err(RenderError::Calibration(format!(
+                        "page {}: does not render exactly (over a render budget)",
+                        t.page + 1
                     )));
                 }
                 rendered = Some((t.page, img));
             }
             if let Some((_, img)) = &rendered {
-                sum += crop_score(&crop_image(img, t.rect, NOTE_W), &t.device);
+                sum += crop_score(&crop_image(img, t.rect, NOTE_W), &t.device, smoothing);
             }
         }
         Ok(sum / targets.len().max(1) as f64)
@@ -822,6 +931,17 @@ impl Problem {
         let after = self.train_score(&pens)?;
         let held_out = self.score(&pens, &self.held)?;
         let threshold = self.section.threshold();
+        let gross = self.gross_check(theta)?;
+        let gross_errors: Vec<String> = gross
+            .iter()
+            .filter(|g| g.gain > GROSS_MARGIN)
+            .map(|g| {
+                format!(
+                    "{} {} scores {:+.4} better than the file's value",
+                    g.parameter, g.change, g.gain
+                )
+            })
+            .collect();
         Ok(FitReport {
             tool: self.tool,
             before,
@@ -830,8 +950,65 @@ impl Problem {
             held_out,
             threshold,
             evaluations,
-            passed: held_out >= threshold,
+            passed: held_out >= threshold && gross_errors.is_empty(),
+            gross,
+            gross_errors,
         })
+    }
+
+    /// The gross-error check of the frozen parameters (Task C11b review round 2, R2): each
+    /// parameter that [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`] is set to 0.5×
+    /// and 2× its value in `theta` (± 0.05 for a 0; a value that makes the file invalid, such as
+    /// an opacity over 1, is set to 1 instead) and every crop, training and held-out, is scored
+    /// with it ([`Problem::score_all`]). The result holds each change's gain over `theta`.
+    fn gross_check(&self, theta: &[f64]) -> Result<Vec<GrossChange>, RenderError> {
+        let (table, names) = self.section.names();
+        let checked: Vec<&str> = FROZEN_PARAMETERS
+            .iter()
+            .filter(|(t, _, gate)| *t == table && *gate == FrozenGate::GrossCheck)
+            .map(|(_, key, _)| *key)
+            .collect();
+        let mut out = Vec::new();
+        if checked.is_empty() {
+            return Ok(out);
+        }
+        let base = self.score_all(&self.registry_or_err(theta)?)?;
+        for name in checked {
+            let Some(i) = names.iter().position(|n| *n == name) else {
+                continue;
+            };
+            let Some(&v) = theta.get(i) else {
+                continue;
+            };
+            let changes = if v == 0.0 {
+                [(-ZERO_STEP, "−0.05"), (ZERO_STEP, "+0.05")]
+            } else {
+                [(0.5 * v, "×0.5"), (2.0 * v, "×2")]
+            };
+            for (value, label) in changes {
+                let mut changed = theta.to_vec();
+                if let Some(slot) = changed.get_mut(i) {
+                    *slot = value;
+                }
+                let mut change = label.to_owned();
+                let registry = self.registry(&changed).or_else(|| {
+                    if let Some(slot) = changed.get_mut(i) {
+                        *slot = 1.0;
+                    }
+                    change += " clamped to 1";
+                    self.registry(&changed)
+                });
+                let Some(pens) = registry else {
+                    continue;
+                };
+                out.push(GrossChange {
+                    parameter: format!("{table}.{name}"),
+                    change,
+                    gain: self.score_all(&pens)? - base,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -839,14 +1016,17 @@ impl Problem {
 /// `ink_score` of `golden/ssim.rs` on the darkest channel `min(R, G, B)`, the product of the
 /// SSIM over the windows that hold ink, the ink overlap (ink the device does not show scores 0,
 /// however faint) and the tone (the ratio of the two crops' ink mass). 1 for identical crops.
-fn crop_score(render: &RgbaImage, device: &RgbaImage) -> f64 {
-    super::ssim::ink_score(render, device).value()
+/// With `smoothing`, both ink channels pass a Gaussian low-pass of that σ (pixels) first
+/// (`Section::smoothing`).
+fn crop_score(render: &RgbaImage, device: &RgbaImage, smoothing: Option<f64>) -> f64 {
+    super::ssim::ink_score(render, device, smoothing).value()
 }
 
 /// Measures the file's model of the pen that draws `tool` against the tablet's renderings in
 /// `pages`, without fitting: the crops, the held-out split and the score of [`fit_pen`], with
 /// the file's values as they are (`before`, `grid` and `after` are all the training score,
-/// `evaluations` is 0). For checking a pen file against device captures (spec §8.5).
+/// `evaluations` is 0) and the same gross-error check of the frozen parameters. For checking a
+/// pen file against device captures (spec §8.5).
 ///
 /// Renders with MuPDF's shared context on the caller's thread: never call it on the GUI thread.
 ///
@@ -885,12 +1065,15 @@ pub fn score_pen(
 ///   marker `a`, `tilt`; pencil `a`, `o_offset`; mechanical pencil `opacity`, `grain`;
 ///   paintbrush `a`, `l_gain`; calligraphy `a`, `tilt`; highlighter and shader `width`,
 ///   `opacity`; eraser `k`) at 9 values from 0.5× to 1.5× of the start, then Nelder–Mead over
-///   its parameters but the frozen ones (`Section::frozen`: not identifiable in the synthetic
-///   derivation) from the best grid point (initial step 10 % of each value, 0.05 for 0),
+///   its parameters but the frozen ones ([`FROZEN_PARAMETERS`]; the grid skips them too) from
+///   the best grid point (initial step 10 % of each value, 0.05 for 0),
 ///   stopping after `max_evals` evaluations or once every vertex is within 1 % of its initial
 ///   step of the best one. The erase area has no parameters: it is only measured.
+/// - Score of the paintbrush: through a Gaussian low-pass of σ = 2 px first (its grain is a
+///   texture the tablet draws its own way; see `Section::smoothing`).
 /// - Pass: the held-out mean score reaches the pen's threshold (`FitReport::threshold`), derived
-///   per pen from synthetic runs (see `Section::threshold`).
+///   per pen from synthetic runs (see `Section::threshold`), and the gross-error check of the
+///   frozen parameters finds nothing ([`FitReport::gross_errors`]).
 /// - Result: the file with the fitted values and `version` + 1, whatever the outcome (any
 ///   parameter change must invalidate caches keyed on the version, CA49). The caller writes the
 ///   file only when every pen passed, fitting pens in [`fit_order`].
@@ -901,9 +1084,11 @@ pub fn score_pen(
 /// # Errors
 ///
 /// [`RenderError::BadPenFile`] when `pens_toml` is invalid, `tool` has no pen, or the version
-/// cannot be raised; `Format(Unsupported)` with too few crops of the pen, a device raster that is
-/// not 1404 × 1872 RGBA, or a page that does not render exactly with the starting parameters;
-/// `Format` for a page that does not parse; otherwise as [`render_page_cpu`].
+/// cannot be raised; [`RenderError::Calibration`] with too few usable crops of the pen (naming how
+/// many there are, how many are needed and how many were left out because other pens' strokes
+/// reach them), a device raster that is not 1404 × 1872 RGBA (naming the page and its size), or a
+/// page that does not render exactly with the starting parameters; `Format` for a page that does
+/// not parse; otherwise as [`render_page_cpu`].
 pub fn fit_pen(
     pens_toml: &str,
     tool: u32,
@@ -1088,7 +1273,7 @@ mod tests {
 
     #[test]
     fn frozen_parameters_name_real_keys_and_the_rest_are_free() {
-        for (table, key) in FROZEN_PARAMETERS {
+        for (table, key, _) in FROZEN_PARAMETERS {
             let section = Section::ALL.into_iter().find(|s| s.names().0 == table);
             assert!(
                 section.is_some_and(|s| s.names().1.contains(&key)),
@@ -1101,7 +1286,9 @@ mod tests {
             for name in names {
                 assert_ne!(
                     free.contains(name),
-                    FROZEN_PARAMETERS.contains(&(table, *name)),
+                    FROZEN_PARAMETERS
+                        .iter()
+                        .any(|(t, k, _)| *t == table && k == name),
                     "{table}.{name} is free or frozen, not both"
                 );
             }

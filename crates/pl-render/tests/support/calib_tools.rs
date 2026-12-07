@@ -303,6 +303,10 @@ pub fn checklist() -> Vec<String> {
          width presets, columns the passes, as in the box guide. Keep typed text, highlights, \
          images and renamed layers off these pages: the scrubber refuses them."
             .to_owned(),
+        "Never erase on a pen page: if one goes wrong, draw it again on a new page. Erase only \
+         on the two eraser pages, each on its own page (a crop that another pen's strokes reach \
+         is left out of the fit)."
+            .to_owned(),
     ];
     for (p, page) in (0_u32..).zip(&pages) {
         let mine: Vec<&GuideBox> = boxes.iter().filter(|b| b.page == p).collect();
@@ -315,12 +319,20 @@ pub fn checklist() -> Vec<String> {
         tools.sort_unstable();
         tools.dedup();
         out.push(match tools.as_slice() {
-            [tool] => format!("Page {}: {name} (tool {tool})", p + 1),
-            _ => format!(
-                "Page {}: {name}: column 1 is the eraser (tool 6), column 2 the erase area \
-                 (tool 8); first draw three ballpoint strokes across each box, then erase across \
-                 them",
+            [6] => format!(
+                "Page {}: {name} (tool 6): first draw three ballpoint strokes across each box, \
+                 then erase across them",
                 p + 1
+            ),
+            [8] => format!(
+                "Page {}: {name} (tool 8): first draw three ballpoint strokes across each box, \
+                 then select an area across them with the erase-area tool",
+                p + 1
+            ),
+            _ => format!(
+                "Page {}: {name} (tool {})",
+                p + 1,
+                tools.first().unwrap_or(&0)
             ),
         });
         for b in mine {
@@ -368,7 +380,11 @@ pub fn table(rows: &[(u32, Result<FitReport, String>)]) -> Vec<String> {
                 r.held_out,
                 r.threshold,
                 r.evaluations,
-                if r.passed { "yes" } else { "no" }
+                match (r.passed, r.gross_errors.is_empty()) {
+                    (true, _) => "yes".to_owned(),
+                    (false, true) => "no".to_owned(),
+                    (false, false) => format!("no (gross: {})", r.gross_errors.join("; ")),
+                }
             ),
             Err(e) => format!("| {tool} | error: {e} | | | | | | no |"),
         });
