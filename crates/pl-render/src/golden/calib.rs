@@ -6,7 +6,8 @@
 //!
 //! A calibration pair is a `.rm` page and the tablet's PNG of it at 226 dpi, one pixel per page
 //! unit of a 1404 × 1872 note page. The fit renders the page with Paperline's model
-//! ([`render_page_cpu`]) and scores each crop by luminance SSIM ([`crate::golden::ssim`]).
+//! ([`render_page_cpu`]) and scores each crop over its ink (`golden/ssim.rs`, `ink_score`). The
+//! guide lives in `calib/guide.rs`, the scrubber in `calib/scrub.rs`; both are published here.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,14 +25,19 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pl_format::ids::{FormatError, PageId};
-use pl_format::rm::blocks::{AuthorIds, BlockView, Line, TextValue, encode_block};
+use pl_format::rm::blocks::Line;
 use pl_format::rm::file::RmFile;
 use pl_format::rm::scene::ItemView;
-use pl_format::template::TemplatePrim;
+
+mod guide;
+mod scrub;
+
+pub use guide::{GuideBox, Pass, guide_layout, guide_pages};
+pub use scrub::scrub_rm;
 
 use super::fit::{grid_search, nelder_mead};
 use crate::error::RenderError;
@@ -39,7 +45,7 @@ use crate::export::{ExportPage, RgbaImage, render_page_cpu};
 use crate::geom::{Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, Rect};
 use crate::pens::PenRegistry;
 use crate::pens::config::PenConfig;
-use crate::vector::{FontFace, FontSet, TextLine};
+use crate::vector::FontSet;
 
 /// The spec's single held-out threshold (spec §8.5, approved in §20 #35), on the plan's whole-crop
 /// mean SSIM. Not the pass rule any more (Task C11b pre-review fix, a deviation from spec §8.5
@@ -47,237 +53,41 @@ use crate::vector::{FontFace, FontSet, TextLine};
 /// SSIM over ink against a threshold derived per pen ([`FitReport::threshold`]).
 pub const CALIB_PASS: f64 = 0.95;
 
-/// One pass of the calibration guide: what is drawn in a box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Pass {
-    /// Slow straight lines, left to right.
-    SlowLines,
-    /// Fast straight lines.
-    FastLines,
-    /// A pressure ramp, light to heavy.
-    PressureRamp,
-    /// A tilt sweep, upright to flat (pencil, marker, paintbrush, calligraphy).
-    TiltSweep,
-    /// Three circles.
-    Circles,
-    /// Two overlapping passes (highlighter, shader).
-    Overlap,
-    /// Erasing across strokes drawn first with the ballpoint (the eraser page).
-    Erase,
-}
+/// The `(table, key)` parameters of `pen-models.toml` the synthetic derivation found not
+/// identifiable (`derive_the_pass_thresholds` in `tests/calib.rs`, release build, 2026-12-06,
+/// seed-40 pages that vary presets, pressure, speed and tilt): a 25 % error in them (the harder to
+/// see of 0.75× and 1.25×) scores within 0.04 of what the true model scores when another
+/// rasteriser draws it a quarter pixel off, so a device image cannot tell their error from
+/// rasteriser jitter. Every parameter scoring ≥ 0.999 both ways (the pencil's `cap`) is among
+/// them. [`fit_pen`] leaves them as they are. The scores are in `Section::threshold`'s table.
+pub const FROZEN_PARAMETERS: [(&str, &str); 23] = [
+    ("ballpoint", "w0"),
+    ("ballpoint", "w_pressure"),
+    ("ballpoint", "w_speed"),
+    ("ballpoint", "i0"),
+    ("ballpoint", "i_pressure"),
+    ("ballpoint", "i_speed"),
+    ("ballpoint", "grey_cap"),
+    ("marker", "tilt"),
+    ("marker", "smooth"),
+    ("pencil", "pressure"),
+    ("pencil", "tilt"),
+    ("pencil", "speed"),
+    ("pencil", "cap"),
+    ("pencil", "o_speed"),
+    ("pencil", "o_offset"),
+    ("mechanical_pencil", "grain"),
+    ("paintbrush", "tilt"),
+    ("paintbrush", "speed"),
+    ("paintbrush", "l_speed"),
+    ("paintbrush", "l_gain"),
+    ("paintbrush", "grain"),
+    ("calligraphy", "tilt"),
+    ("calligraphy", "smooth"),
+];
 
-/// The pass's name as the guide labels it ("pressure ramp").
-impl std::fmt::Display for Pass {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Pass::SlowLines => "slow lines",
-            Pass::FastLines => "fast lines",
-            Pass::PressureRamp => "pressure ramp",
-            Pass::TiltSweep => "tilt sweep",
-            Pass::Circles => "circles",
-            Pass::Overlap => "overlap",
-            Pass::Erase => "erase",
-        })
-    }
-}
-
-/// One box of the calibration guide.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GuideBox {
-    /// The guide page, 0-based: an index into [`guide_pages`].
-    pub page: u32,
-    /// The tool drawn in it (tablet tool id).
-    pub tool: u32,
-    /// The width preset, 1 to 3: the box's row. The erase area has no width preset; its three
-    /// boxes are three attempts, numbered the same way.
-    pub preset: u8,
-    /// What is drawn in it: the box's column.
-    pub pass: Pass,
-    /// The box in page units (x = 0 at the page's horizontal centre).
-    pub rect: Rect,
-}
-
-/// Page margin of the guide, in page units.
-const MARGIN: f32 = 60.0;
-/// Box width.
-const BOX_W: f32 = 200.0;
-/// Box height.
-const BOX_H: f32 = 450.0;
-/// Space between boxes.
-const GUTTER: f32 = 10.0;
-/// Room for the title line at the top of each guide page.
-const TITLE_BAND: f32 = 64.0;
-/// Room above each box for its three label lines (24 px text, 28 px apart).
-const LABEL_BAND: f32 = 96.0;
-/// Label text size, page units (pixels at 226 dpi).
-const LABEL_PX: f32 = 24.0;
-/// Title text size.
-const TITLE_PX: f32 = 32.0;
-/// Box outline: width and colour (`0xRRGGBBAA`).
-const BOX_STROKE: (f64, u32) = (1.5, 0x9A9A_9AFF);
 /// Padding of every crop, page units.
 const CROP_PAD: f32 = 8.0;
-
-const BASIC: [Pass; 4] = [
-    Pass::SlowLines,
-    Pass::FastLines,
-    Pass::PressureRamp,
-    Pass::Circles,
-];
-const TILTED: [Pass; 5] = [
-    Pass::SlowLines,
-    Pass::FastLines,
-    Pass::PressureRamp,
-    Pass::TiltSweep,
-    Pass::Circles,
-];
-const OVERLAPPING: [Pass; 5] = [
-    Pass::SlowLines,
-    Pass::FastLines,
-    Pass::PressureRamp,
-    Pass::Circles,
-    Pass::Overlap,
-];
-
-/// The pen pages of the guide in page order: tool, name, passes (the columns).
-const PENS: [(u32, &str, &[Pass]); 9] = [
-    (15, "Ballpoint", &BASIC),
-    (17, "Fineliner", &BASIC),
-    (16, "Marker", &TILTED),
-    (14, "Pencil", &TILTED),
-    (13, "Mechanical pencil", &BASIC),
-    (12, "Paintbrush", &TILTED),
-    (21, "Calligraphy", &TILTED),
-    (18, "Highlighter", &OVERLAPPING),
-    (23, "Shader", &OVERLAPPING),
-];
-
-/// The last guide page, the eraser's: one column per tool, each `Pass::Erase`.
-const ERASERS: [(u32, &str); 2] = [(6, "Eraser"), (8, "Erase area")];
-
-/// The box in row `row` (0-based: preset − 1) and column `col` of a guide page.
-fn cell(row: usize, col: usize) -> Rect {
-    Rect {
-        x: -NOTE_W / 2.0 + MARGIN + col as f32 * (BOX_W + GUTTER),
-        y: MARGIN + TITLE_BAND + LABEL_BAND + row as f32 * (LABEL_BAND + BOX_H + GUTTER),
-        w: BOX_W,
-        h: BOX_H,
-    }
-}
-
-/// Every box of the calibration guide (spec §8.5 calibration plan; open decision 3 (a) of the M1
-/// list), in page order and on each page in reading order: one page per pen (ballpoint 15,
-/// fineliner 17, marker 16, pencil 14, mechanical pencil 13, paintbrush 12, calligraphy 21,
-/// highlighter 18, shader 23) and a tenth page for the eraser (6) and the erase area (8). Rows are
-/// the width presets 1 to 3; columns are the passes that apply to the pen: slow lines, fast
-/// lines, pressure ramp, circles for every pen, a tilt sweep for pencil, marker, paintbrush and
-/// calligraphy, overlapping passes for highlighter and shader, erasing on the eraser page. Boxes
-/// are 200 × 450 page units with 10-unit gutters inside 60-unit margins of a 1404 × 1872 note
-/// page, under a title line, each with three label lines above it.
-pub fn guide_layout() -> Vec<GuideBox> {
-    let mut boxes = Vec::new();
-    for (page, (tool, _, passes)) in (0_u32..).zip(PENS) {
-        for (row, preset) in (1_u8..=3).enumerate() {
-            for (col, pass) in passes.iter().enumerate() {
-                boxes.push(GuideBox {
-                    page,
-                    tool,
-                    preset,
-                    pass: *pass,
-                    rect: cell(row, col),
-                });
-            }
-        }
-    }
-    let eraser_page = PENS.len() as u32;
-    for (row, preset) in (1_u8..=3).enumerate() {
-        for (col, (tool, _)) in ERASERS.iter().enumerate() {
-            boxes.push(GuideBox {
-                page: eraser_page,
-                tool: *tool,
-                preset,
-                pass: Pass::Erase,
-                rect: cell(row, col),
-            });
-        }
-    }
-    boxes
-}
-
-/// The name a guide label gives `tool`.
-fn pen_name(tool: u32) -> &'static str {
-    PENS.iter()
-        .map(|&(t, name, _)| (t, name))
-        .chain(ERASERS)
-        .find(|&(t, _)| t == tool)
-        .map_or("", |(_, name)| name)
-}
-
-/// The guide's pages ([`guide_layout`]'s boxes drawn), for export as the box guide PDF: note
-/// pages without ink whose `template` holds each box as a thin grey rectangle and whose `text`
-/// holds the title ("Paperline pen calibration · Ballpoint", 32 px bold sans) and, above each
-/// box, its label in three 24 px lines: pen, preset ("preset 2"; "no preset" for the erase area)
-/// and pass ("pressure ramp"). The label is three lines because "Mechanical pencil · preset 2 ·
-/// pressure ramp" on one line is far wider than a 200-unit box. Page `p` of the result is
-/// [`GuideBox::page`] `p`.
-pub fn guide_pages() -> Vec<ExportPage> {
-    let boxes = guide_layout();
-    let titles = PENS.iter().map(|&(_, name, _)| name).chain([ERASERS[0].1]);
-    let line = |x: f32, baseline_y: f32, size_px: f32, font: FontFace, text: String| TextLine {
-        x,
-        baseline_y,
-        size_px,
-        font,
-        text,
-        strike: false,
-    };
-    (0_u32..)
-        .zip(titles)
-        .map(|(page, title)| {
-            let mine: Vec<&GuideBox> = boxes.iter().filter(|b| b.page == page).collect();
-            let mut text = vec![line(
-                -NOTE_W / 2.0 + MARGIN,
-                MARGIN + 40.0,
-                TITLE_PX,
-                FontFace::PlexBold,
-                format!("Paperline pen calibration · {title}"),
-            )];
-            let mut prims = Vec::with_capacity(mine.len());
-            for b in mine {
-                prims.push(TemplatePrim::Rect {
-                    x: f64::from(b.rect.x + NOTE_W / 2.0),
-                    y: f64::from(b.rect.y),
-                    w: f64::from(b.rect.w),
-                    h: f64::from(b.rect.h),
-                    stroke: Some(BOX_STROKE),
-                    fill: None,
-                });
-                let preset = if b.tool == 8 {
-                    "no preset".to_owned()
-                } else {
-                    format!("preset {}", b.preset)
-                };
-                let label = [pen_name(b.tool).to_owned(), preset, b.pass.to_string()];
-                for (i, part) in (0_u8..).zip(label) {
-                    let baseline = b.rect.y - 12.0 - 28.0 * f32::from(2 - i);
-                    text.push(line(
-                        b.rect.x,
-                        baseline,
-                        LABEL_PX,
-                        FontFace::PlexRegular,
-                        part,
-                    ));
-                }
-            }
-            let mut out = note_page_with(None);
-            out.desc.number = page + 1;
-            out.template = Some(prims);
-            out.text = text;
-            out
-        })
-        .collect()
-}
-
 /// A region of a calibration page to compare: the strokes of one tool (and width preset).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crop {
@@ -386,17 +196,30 @@ fn thickness_group(scale: f64) -> i64 {
 ///
 /// [`RenderError::Format`] for bytes that do not parse as a `.rm` page.
 pub fn crops(rm: &[u8], guide: Option<&[GuideBox]>) -> Result<Vec<Crop>, RenderError> {
+    Ok(group_crops(
+        &page_strokes(rm, &PenRegistry::builtin())?,
+        guide,
+    ))
+}
+
+/// Every live line of every layer and group of `rm` as a [`StrokeBox`], widths as `pens` draws
+/// them.
+fn page_strokes(rm: &[u8], pens: &PenRegistry) -> Result<Vec<StrokeBox>, RenderError> {
     let file = RmFile::parse(rm)?;
     let scene = file.scene()?;
-    let pens = PenRegistry::builtin();
     let mut strokes = Vec::new();
     for layer in scene.layers() {
-        collect_lines(&layer.items, &pens, &mut strokes);
+        collect_lines(&layer.items, pens, &mut strokes);
     }
+    Ok(strokes)
+}
+
+/// The crops of [`crops`] from a page's strokes.
+fn group_crops(strokes: &[StrokeBox], guide: Option<&[GuideBox]>) -> Vec<Crop> {
     let mut out: Vec<Crop> = match guide {
         Some(boxes) => {
             let mut held: Vec<Option<Rect>> = vec![None; boxes.len()];
-            for s in &strokes {
+            for s in strokes {
                 let (cx, cy) = (s.rect.x + s.rect.w / 2.0, s.rect.y + s.rect.h / 2.0);
                 let inside = boxes.iter().position(|b| {
                     cx >= b.rect.x
@@ -419,7 +242,7 @@ pub fn crops(rm: &[u8], guide: Option<&[GuideBox]>) -> Result<Vec<Crop>, RenderE
         }
         None => {
             let mut groups: BTreeMap<(u32, i64), Rect> = BTreeMap::new();
-            for s in &strokes {
+            for s in strokes {
                 groups
                     .entry((s.tool, thickness_group(s.thickness)))
                     .and_modify(|r| *r = union(*r, s.rect))
@@ -438,7 +261,7 @@ pub fn crops(rm: &[u8], guide: Option<&[GuideBox]>) -> Result<Vec<Crop>, RenderE
             .then(a.rect.x.total_cmp(&b.rect.x))
             .then(a.tool.cmp(&b.tool))
     });
-    Ok(out)
+    out
 }
 
 /// The part of `img` (a page `page_w` units wide rendered at one pixel per unit) under `r`
@@ -577,9 +400,8 @@ impl Section {
         }
     }
 
-    /// The section's table name and its numeric keys, in the struct's (and file's) order: the
-    /// tests' record of what [`Section::fields`] and [`Section::grid`] index.
-    #[cfg(test)]
+    /// The section's table name and its numeric keys, in the struct's (and file's) order: what
+    /// [`Section::fields`], [`Section::grid`] and [`Section::frozen`] index or name.
     fn names(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Section::Ballpoint => (
@@ -718,45 +540,77 @@ impl Section {
         }
     }
 
-    /// The held-out score (SSIM over ink times ink overlap, [`crop_score`]) the pen must reach
-    /// (Task C11b pre-review fix; replaces the plan's single [`CALIB_PASS`], which a blank page
-    /// passed on the plan's crops).
+    /// The held-out score ([`crop_score`]: SSIM over ink × ink overlap × tone, on `min(R, G, B)`)
+    /// the pen must reach (Task C11b review fix 1; replaces the plan's single [`CALIB_PASS`]).
     ///
-    /// Derived from synthetic runs (`tests/calib.rs`, `derive_the_pass_thresholds`, release
-    /// build, 2026-12-06), on the pinned rmc values (`tests/data/pen-models-rmc.toml`): two pages
-    /// of twelve 40-point strokes per pen, the default model scored against "devices" drawn with
-    /// the pen's first grid parameter 0.75× and 1.25× (the main width parameter of every pen but
-    /// the mechanical pencil, whose first parameter is its opacity). Rule: halfway between the
-    /// better of those two scores (the harder error to see) and a perfect match (1.0), rounded
-    /// down to 0.01, so the margin to each side is half the gap. A blank device scores 0.0000 for
-    /// every pen.
+    /// Derived from synthetic runs (`tests/calib.rs`, `derive_the_pass_thresholds`, release build,
+    /// 2026-12-06) on the pinned rmc values and seed-40 pages that vary presets, pressure, speed
+    /// and tilt:
+    /// - J, the jitter reference: the true model against its own page drawn 0.25 px off, what a
+    ///   perfect model can expect from another rasteriser;
+    /// - every parameter at 0.75× and 1.25× (± 0.05 for a 0, clamped to 1 where over 1 is
+    ///   invalid); one whose higher score is below J − 0.04 is identifiable, the others are
+    ///   [`FROZEN_PARAMETERS`];
+    /// - threshold = half-way between the highest identifiable score and J, rounded down to 0.01
+    ///   (the erase area, without parameters: a device that does not erase, 0.2870). The midpoint
+    ///   keeps a perfect model under rasteriser jitter passing and every identifiable 25 % error
+    ///   failing, each by half the gap; the controller's (1 + worst) / 2 with a 0.999 cut-off gave
+    ///   0.97-0.99 for five pens, which the true model fails a quarter pixel off (0.93-0.95).
     ///
-    /// | Pen | ×0.75 | ×1.25 | Threshold |
-    /// |---|---|---|---|
-    /// | ballpoint `w_width` | 0.7782 | 0.7671 | 0.88 |
-    /// | fineliner `k` | 0.8520 | 0.8498 | 0.92 |
-    /// | marker `a` | 0.8026 | 0.7911 | 0.90 |
-    /// | pencil `a` | 0.9089 | 0.9113 | 0.95 |
-    /// | mechanical pencil `opacity` | 0.9550 | 0.9698 | 0.98 |
-    /// | paintbrush `a` | 0.1445 | 0.2186 | 0.60 |
-    /// | calligraphy `a` | 0.5477 | 0.5150 | 0.77 |
-    /// | highlighter `width` | 0.4460 | 0.5102 | 0.75 |
-    /// | shader `width` | 0.7226 | 0.7566 | 0.87 |
-    /// | eraser `k` | 0.8602 | 0.7026 | 0.93 |
-    /// | erase area | (no parameter) | | 0.93, the eraser's (it erases the same strokes) |
+    /// | Pen | J (0.25 px) | Identifiable: highest score of ±25 % | Frozen | Threshold |
+    /// |---|---|---|---|---|
+    /// | ballpoint | 0.9511 | `w_width` 0.5993 | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `i_speed`, `grey_cap` | 0.77 |
+    /// | fineliner | 0.9486 | `k` 0.6327 | | 0.79 |
+    /// | marker | 0.9376 | `a` 0.5621 | `tilt`, `smooth` | 0.74 |
+    /// | pencil | 0.9392 | `a` 0.6376, `base_k` 0.5945, `tilt_exp` 0.8155, `o_pressure` 0.7705, `grain` 0.8923 | `pressure`, `tilt`, `speed`, `cap`, `o_speed`, `o_offset` | 0.91 |
+    /// | mechanical pencil | 0.9344 | `opacity` 0.7686 | `grain` | 0.85 |
+    /// | paintbrush | 0.9252 | `a` 0.3544, `pressure` 0.5162, `l_exp` 0.8560 | `tilt`, `speed`, `l_speed`, `l_gain`, `grain` | 0.89 |
+    /// | calligraphy | 0.9444 | `a` 0.4345 | `tilt`, `smooth` | 0.68 |
+    /// | highlighter | 0.9692 | `width` 0.3808, `opacity` 0.7838 | | 0.87 |
+    /// | shader | 0.9812 | `width` 0.5700, `opacity` 0.8192 | | 0.90 |
+    /// | eraser | 0.8127 | `k` 0.3288 | | 0.57 |
+    /// | erase area | 0.9378 | (none; a device that does not erase 0.2870) | | 0.61 |
+    ///
+    /// A blank device scores 0.0000 for every pen.
     fn threshold(self) -> f64 {
         match self {
-            Section::Ballpoint => 0.88,
-            Section::Fineliner => 0.92,
-            Section::Marker => 0.90,
-            Section::Pencil => 0.95,
-            Section::Mechanical => 0.98,
-            Section::Paintbrush => 0.60,
-            Section::Calligraphy => 0.77,
-            Section::Highlighter => 0.75,
-            Section::Shader => 0.87,
-            Section::Eraser | Section::EraseArea => 0.93,
+            Section::Ballpoint => 0.77,
+            Section::Fineliner => 0.79,
+            Section::Marker => 0.74,
+            Section::Pencil => 0.91,
+            Section::Mechanical => 0.85,
+            Section::Paintbrush => 0.89,
+            Section::Calligraphy => 0.68,
+            Section::Highlighter => 0.87,
+            Section::Shader => 0.90,
+            Section::Eraser => 0.57,
+            Section::EraseArea => 0.61,
         }
+    }
+
+    /// An eraser (the eraser and the erase area): its crops keep the strokes it erases, since it
+    /// shows only on them, and it is fitted after the drawing pens.
+    fn is_eraser(self) -> bool {
+        matches!(self, Section::Eraser | Section::EraseArea)
+    }
+
+    /// The section's keys in [`FROZEN_PARAMETERS`]: the fit leaves them as they are.
+    fn frozen(self) -> Vec<&'static str> {
+        let (table, _) = self.names();
+        FROZEN_PARAMETERS
+            .iter()
+            .filter(|(t, _)| *t == table)
+            .map(|(_, key)| *key)
+            .collect()
+    }
+
+    /// The indices into [`Section::fields`] the fit varies: every parameter but the frozen ones.
+    fn free(self) -> Vec<usize> {
+        let (_, names) = self.names();
+        let frozen = self.frozen();
+        (0..names.len())
+            .filter(|&i| names.get(i).is_none_or(|n| !frozen.contains(n)))
+            .collect()
     }
 
     fn params(self, cfg: &PenConfig) -> Vec<f64> {
@@ -775,7 +629,7 @@ impl Section {
 }
 
 /// What the search scores a parameter vector it cannot use (one that makes an invalid pen file,
-/// a failed render or an inexact one): worse than any real score, since `1 − SSIM` is at most 2.
+/// a failed render or an inexact one): worse than any real score, since `1 − score` is at most 1.
 const UNUSABLE: f64 = 3.0;
 /// Grid points per varied parameter (0.5× to 1.5× of the start in steps of 0.125).
 const GRID_STEPS: u32 = 9;
@@ -792,6 +646,11 @@ struct Target {
     page: usize,
     rect: Rect,
     device: RgbaImage,
+}
+
+/// True when the two rectangles share area.
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 /// The calibration of one pen: the starting file, the section varied and the crops.
@@ -812,18 +671,37 @@ impl Problem {
         let cfg = PenConfig::parse(pens_toml).map_err(RenderError::BadPenFile)?;
         let section = Section::of(&cfg, tool)
             .ok_or_else(|| RenderError::BadPenFile(format!("tool {tool} has no pen")))?;
+        let pens = PenRegistry::from_toml(pens_toml)?;
         let unsupported = |why: &'static str| RenderError::Format(FormatError::Unsupported(why));
         let mut found: Vec<(usize, Crop)> = Vec::new();
         for (i, page) in pages.iter().enumerate() {
-            for c in crops(&page.rm, None)? {
-                if section.tools(&cfg).contains(&c.tool) {
+            let strokes = page_strokes(&page.rm, &pens)?;
+            for c in group_crops(&strokes, None) {
+                if Section::of(&cfg, c.tool) != Some(section) {
+                    continue;
+                }
+                // Another pen's ink in the crop would be scored with that pen's unfitted values:
+                // such a crop is left out. An eraser keeps the drawing pens' strokes it erases
+                // (it shows only on them; the drawing pens are fitted first), never the other
+                // eraser's.
+                let foreign = strokes.iter().any(|s| {
+                    let other = Section::of(&cfg, s.tool);
+                    other != Some(section)
+                        && !(section.is_eraser() && other.is_some_and(|o| !o.is_eraser()))
+                        && intersects(s.rect, c.rect)
+                });
+                if !foreign {
                     found.push((i, c));
                 }
             }
         }
-        if found.len() < 2 {
+        // A pen with parameters needs a crop to train on and one to hold out; one without
+        // (the erase area, or a pen whose every parameter is frozen) is only measured.
+        let needed = if section.free().is_empty() { 1 } else { 2 };
+        if found.len() < needed {
             return Err(unsupported(
-                "calibration needs at least two crops of the pen (one is held out)",
+                "calibration needs at least two crops of a pen with parameters (one is held out) \
+                 and one of a pen without",
             ));
         }
         found.sort_by(|(pa, a), (pb, b)| {
@@ -852,6 +730,7 @@ impl Problem {
                 rect: c.rect,
                 device: crop_image(device, c.rect, NOTE_W),
             };
+            // The brief's rule: every fourth crop, or the last one when there are fewer than four.
             let held_out = if n < 4 { k == n - 1 } else { k % 4 == 3 };
             if held_out {
                 held.push(target);
@@ -870,7 +749,8 @@ impl Problem {
         })
     }
 
-    /// The registry with `theta` substituted; `None` when that makes an invalid pen file.
+    /// The registry with the section's parameters set to `theta`; `None` when that makes an
+    /// invalid pen file.
     fn registry(&self, theta: &[f64]) -> Option<PenRegistry> {
         let mut cfg = self.cfg.clone();
         self.section.set(&mut cfg, theta);
@@ -919,7 +799,18 @@ impl Problem {
             .map_or(UNUSABLE, |s| 1.0 - s)
     }
 
-    /// A report for parameters `theta` after a search that found `grid` and `after`.
+    /// The training score of `pens`; the held-out score when there is nothing to train on (a pen
+    /// without parameters measured on one crop).
+    fn train_score(&self, pens: &PenRegistry) -> Result<f64, RenderError> {
+        if self.train.is_empty() {
+            self.score(pens, &self.held)
+        } else {
+            self.score(pens, &self.train)
+        }
+    }
+
+    /// The report for parameters `theta` after a search that started at `before` and found
+    /// `grid` at its best grid point.
     fn report(
         &self,
         before: f64,
@@ -928,7 +819,7 @@ impl Problem {
         evaluations: u32,
     ) -> Result<FitReport, RenderError> {
         let pens = self.registry_or_err(theta)?;
-        let after = self.score(&pens, &self.train)?;
+        let after = self.train_score(&pens)?;
         let held_out = self.score(&pens, &self.held)?;
         let threshold = self.section.threshold();
         Ok(FitReport {
@@ -944,14 +835,12 @@ impl Problem {
     }
 }
 
-/// How well a render's crop matches the device's (Task C11b pre-review fix of spike #6's finding;
-/// both factors in `golden/ssim.rs`): SSIM over ink, where only the 11 × 11 windows with ink near
-/// their centre in either crop count, so the paper between strokes cannot carry a match;
-/// multiplied by the ink overlap, the share of both crops' ink that lies within a pixel of the
-/// other's, so ink the device does not show (a blank device, or a pen faded almost to paper by
-/// the fit) scores 0. 1 for identical crops.
+/// How well a render's crop matches the device's (Task C11b review fixes; recorded in spike #6):
+/// `ink_score` of `golden/ssim.rs` on the darkest channel `min(R, G, B)`, the product of the
+/// SSIM over the windows that hold ink, the ink overlap (ink the device does not show scores 0,
+/// however faint) and the tone (the ratio of the two crops' ink mass). 1 for identical crops.
 fn crop_score(render: &RgbaImage, device: &RgbaImage) -> f64 {
-    super::ssim::ink_ssim(render, device) * super::ssim::ink_overlap(render, device)
+    super::ssim::ink_score(render, device).value()
 }
 
 /// Measures the file's model of the pen that draws `tool` against the tablet's renderings in
@@ -972,37 +861,39 @@ pub fn score_pen(
     let problem = Problem::new(pens_toml, tool, pages)?;
     let theta = problem.section.params(&problem.cfg);
     let pens = problem.registry_or_err(&theta)?;
-    let train = problem.score(&pens, &problem.train)?;
+    let train = problem.train_score(&pens)?;
     problem.report(train, train, &theta, 0)
 }
 
 /// Fits the parameters of the pen that draws `tool` to the tablet's renderings in `pages` (spec
-/// §8.5 calibration plan, with the Task C11b pre-review changes) and returns the rewritten
-/// `pen-models.toml` text with the report.
+/// §8.5 calibration plan, with the Task C11b review changes recorded in spike #6) and returns the
+/// rewritten `pen-models.toml` text with the report.
 ///
-/// - Crops: [`crops`] of each page without a guide, those of the pen's tools (both ids of a pen
-///   draw the same), ordered by `(page, top, left)`; every fourth (index % 4 == 3) is held out,
-///   or the last one when there are fewer than four.
-/// - Score of a crop: SSIM over ink (the mean SSIM of the 11 × 11 windows with ink within 3
-///   pixels of their centre in either image, so the paper between strokes does not count) times
-///   the ink overlap (the share of both images' ink within a pixel of the other's; 0 when the
-///   device shows none). Objective for a parameter vector θ: the mean over the training crops
-///   of `1 − score` of the crop of [`render_page_cpu`] (the page at one pixel per unit, with a
-///   registry made from the file with θ substituted) against the same crop of the device
-///   raster. Each page is rendered once per evaluation; parameters that make an invalid file
-///   score 3, worse than any render.
+/// - Crops: [`crops`] of each page without a guide, with the widths of the file being fitted,
+///   those of the pen's tools (both ids of a pen draw the same), ordered by `(page, top, left)`.
+///   A crop that another pen's strokes reach is left out (their unfitted values would leak into
+///   the score), except that an eraser keeps the drawing pens' strokes it erases. Every fourth
+///   crop (index % 4 == 3) is held out, or the last one when there are fewer than four; a pen
+///   with parameters needs two crops, a pen without (the erase area) one.
+/// - Score of a crop: `ink_score` (SSIM over the windows holding ink × ink overlap × tone, on
+///   `min(R, G, B)`; see `crop_score`). Objective for a parameter vector θ: the mean over the
+///   training crops of `1 − score` of the crop of [`render_page_cpu`] (the page at one pixel per
+///   unit, with a registry made from the file with θ substituted) against the same crop of the
+///   device raster. Each page is rendered once per evaluation; parameters that make an invalid
+///   file score 3, worse than any render.
 /// - Search: a grid over the pen's first parameters (ballpoint `w_width`, `w0`; fineliner `k`;
 ///   marker `a`, `tilt`; pencil `a`, `o_offset`; mechanical pencil `opacity`, `grain`;
 ///   paintbrush `a`, `l_gain`; calligraphy `a`, `tilt`; highlighter and shader `width`,
 ///   `opacity`; eraser `k`) at 9 values from 0.5× to 1.5× of the start, then Nelder–Mead over
-///   all its numeric parameters from the best grid point (initial step 10 % of each value, 0.05
-///   for 0), stopping after `max_evals` evaluations or once every vertex is within 1 % of its
-///   initial step of the best one. The erase area has no parameters: it is only measured.
+///   its parameters but the frozen ones (`Section::frozen`: not identifiable in the synthetic
+///   derivation) from the best grid point (initial step 10 % of each value, 0.05 for 0),
+///   stopping after `max_evals` evaluations or once every vertex is within 1 % of its initial
+///   step of the best one. The erase area has no parameters: it is only measured.
 /// - Pass: the held-out mean score reaches the pen's threshold (`FitReport::threshold`), derived
 ///   per pen from synthetic runs (see `Section::threshold`).
 /// - Result: the file with the fitted values and `version` + 1, whatever the outcome (any
 ///   parameter change must invalidate caches keyed on the version, CA49). The caller writes the
-///   file only when every pen passed.
+///   file only when every pen passed, fitting pens in [`fit_order`].
 ///
 /// Renders with MuPDF's shared context on the caller's thread: never call it on the GUI thread.
 /// A pen with strokes over most of two pages takes about a minute in a release build.
@@ -1010,10 +901,9 @@ pub fn score_pen(
 /// # Errors
 ///
 /// [`RenderError::BadPenFile`] when `pens_toml` is invalid, `tool` has no pen, or the version
-/// cannot be raised; `Format(Unsupported)` with fewer than two crops of the pen (nothing to hold
-/// out), a device raster that is not 1404 × 1872 RGBA, or a page that does not render exactly
-/// with the starting parameters; `Format` for a page that does not parse; otherwise as
-/// [`render_page_cpu`].
+/// cannot be raised; `Format(Unsupported)` with too few crops of the pen, a device raster that is
+/// not 1404 × 1872 RGBA, or a page that does not render exactly with the starting parameters;
+/// `Format` for a page that does not parse; otherwise as [`render_page_cpu`].
 pub fn fit_pen(
     pens_toml: &str,
     tool: u32,
@@ -1023,32 +913,51 @@ pub fn fit_pen(
     let problem = Problem::new(pens_toml, tool, pages)?;
     let section = problem.section;
     let theta0 = section.params(&problem.cfg);
+    let free = section.free();
     let start = problem.registry_or_err(&theta0)?;
-    let before = problem.score(&start, &problem.train)?;
-
+    let before = problem.train_score(&start)?;
+    // The search varies only the free parameters; `full` puts them back among the frozen ones.
+    let full = |sub: &[f64]| -> Vec<f64> {
+        let mut theta = theta0.clone();
+        for (&i, v) in free.iter().zip(sub) {
+            if let Some(slot) = theta.get_mut(i) {
+                *slot = *v;
+            }
+        }
+        theta
+    };
+    let sub0: Vec<f64> = free
+        .iter()
+        .filter_map(|&i| theta0.get(i).copied())
+        .collect();
     // Repeated points (the grid's centre is the start; Nelder–Mead starts at the grid's best) are
     // answered from memory.
     let memo: RefCell<HashMap<Vec<u64>, f64>> = RefCell::new(HashMap::new());
     let key = |theta: &[f64]| theta.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
-    memo.borrow_mut().insert(key(&theta0), 1.0 - before);
-    let objective = |theta: &[f64]| -> f64 {
-        if let Some(v) = memo.borrow().get(&key(theta)) {
+    memo.borrow_mut().insert(key(&sub0), 1.0 - before);
+    let objective = |sub: &[f64]| -> f64 {
+        if let Some(v) = memo.borrow().get(&key(sub)) {
             return *v;
         }
-        let v = problem.objective(theta);
-        memo.borrow_mut().insert(key(theta), v);
+        let v = problem.objective(&full(sub));
+        memo.borrow_mut().insert(key(sub), v);
         v
     };
-    let (mut best, mut best_f, mut evaluations) = (theta0.clone(), 1.0 - before, 0_u32);
-    if !theta0.is_empty() {
-        let (g, gf, ge) = grid_search(&objective, &theta0, section.grid(), GRID_STEPS);
+    let (mut best, mut best_f, mut evaluations) = (sub0.clone(), 1.0 - before, 0_u32);
+    if !sub0.is_empty() {
+        let dims: Vec<usize> = section
+            .grid()
+            .iter()
+            .filter_map(|d| free.iter().position(|f| f == d))
+            .collect();
+        let (g, gf, ge) = grid_search(&objective, &sub0, &dims, GRID_STEPS);
         evaluations = ge;
         if gf < best_f {
             (best, best_f) = (g, gf);
         }
     }
     let grid = 1.0 - best_f;
-    if !theta0.is_empty() && max_evals > 0 {
+    if !sub0.is_empty() && max_evals > 0 {
         let step: Vec<f64> = best
             .iter()
             .map(|v| if *v == 0.0 { ZERO_STEP } else { 0.1 * v.abs() })
@@ -1059,9 +968,10 @@ pub fn fit_pen(
             best = x;
         }
     }
-    let report = problem.report(before, grid, &best, evaluations)?;
+    let theta = full(&best);
+    let report = problem.report(before, grid, &theta, evaluations)?;
     let mut out = problem.cfg.clone();
-    section.set(&mut out, &best);
+    section.set(&mut out, &theta);
     out.version = out
         .version
         .checked_add(1)
@@ -1069,106 +979,39 @@ pub fn fit_pen(
     Ok((out.to_toml(), report))
 }
 
-/// Author index 1 in every committed page (contract C0).
-const AUTHOR_A: uuid::Uuid = uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000a);
-/// Author index 2 in every committed page (contract C0).
-const AUTHOR_B: uuid::Uuid = uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_00000000000b);
-
-/// The synthetic id of author index `index`: C0's `AUTHOR_A` and `AUTHOR_B` for 1 and 2, else
-/// `5a5a5a5a-0000-4000-8000-0000000000NN` with NN the index in hex.
-fn synthetic_author(index: u16) -> uuid::Uuid {
-    match index {
-        1 => AUTHOR_A,
-        2 => AUTHOR_B,
-        n => uuid::Uuid::from_u128(0x5a5a5a5a_0000_4000_8000_000000000000 | u128::from(n)),
-    }
-}
-
-/// A layer name the tablet gives itself: empty (the root and sub-groups) or "Layer N" with up to
-/// three digits.
-fn is_tablet_label(label: &str) -> bool {
-    label.is_empty()
-        || label
-            .strip_prefix("Layer ")
-            .is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()))
-}
-
-/// A tablet calibration page made safe to commit (spec §15.2): the author table rewritten to the
-/// synthetic identities of contract C0 (index 1 → `AUTHOR_A`, 2 → `AUTHOR_B`, any other index →
-/// `5a5a5a5a-0000-4000-8000-0000000000NN` with NN the index in hex), every other block kept byte
-/// for byte, so only calibration strokes are committed. The result re-parses and re-encodes to
-/// itself; scrubbing it again changes nothing.
+/// The tools to fit for `pages`, in the order to fit them: one tool per pen drawn on the pages
+/// (the smallest tool id the pages use of that pen, so a pen with two ids is fitted once), the
+/// drawing pens first in `pen-models.toml` order and the erasers last (their crops show the
+/// drawing pens' strokes, which must already be fitted), then any tool without a pen (its fit
+/// fails, naming it).
 ///
 /// # Errors
 ///
-/// `Format` for bytes that do not parse or whose scene cannot be built;
-/// `Format(Unsupported)` for a page that holds anything but strokes and the tablet's own
-/// structure: typed text (any text item with characters, live or not), a text highlight (it
-/// copies document text), images, a layer the user named (anything but "Layer N"), a block this
-/// build cannot read (its content cannot be checked), or an author table that would map two
-/// indices to one id (index 10 or 11 beside 1 or 2).
-pub fn scrub_rm(bytes: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let refuse = |why: &'static str| Err(RenderError::Format(FormatError::Unsupported(why)));
-    let file = RmFile::parse(bytes)?;
-    for b in file.blocks() {
-        match b.view() {
-            None | Some(BlockView::Unknown) => {
-                return refuse("calibration page with a block this build cannot read");
-            }
-            Some(BlockView::RootText(t))
-                if t.items
-                    .iter()
-                    .any(|i| matches!(&i.value, TextValue::Text(s) if !s.is_empty())) =>
-            {
-                return refuse("calibration page with typed text");
-            }
-            Some(BlockView::Glyph(_)) => {
-                return refuse("calibration page with highlighted text");
-            }
-            Some(BlockView::ImageInfo(_) | BlockView::Image(_)) => {
-                return refuse("calibration page with images");
-            }
-            Some(BlockView::TreeNode(n))
-                if n.label.as_ref().is_some_and(|l| !is_tablet_label(&l.value)) =>
-            {
-                return refuse("calibration page with a layer the user named");
-            }
-            _ => {}
-        }
+/// [`RenderError::BadPenFile`] for an invalid `pens_toml`; `Format` for a page that does not
+/// parse.
+pub fn fit_order(pens_toml: &str, pages: &[CalibPage]) -> Result<Vec<u32>, RenderError> {
+    let cfg = PenConfig::parse(pens_toml).map_err(RenderError::BadPenFile)?;
+    let pens = PenRegistry::from_toml(pens_toml)?;
+    let mut tools = BTreeSet::new();
+    for page in pages {
+        tools.extend(page_strokes(&page.rm, &pens)?.iter().map(|s| s.tool));
     }
-    let scene = file.scene()?;
-    if scene.flags().has_images {
-        return refuse("calibration page with images");
-    }
-    let header = bytes
-        .get(..43)
-        .ok_or(RenderError::Format(FormatError::BadHeader))?;
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(header);
-    for b in file.blocks() {
-        let h = b.header();
-        if let Some(BlockView::AuthorIds(a)) = b.view() {
-            let authors: Vec<(u16, uuid::Uuid)> = a
-                .authors
+    let mut order: Vec<u32> = Section::ALL
+        .into_iter()
+        .filter_map(|s| {
+            tools
                 .iter()
-                .map(|&(index, _)| (index, synthetic_author(index)))
-                .collect();
-            let unique: HashSet<uuid::Uuid> = authors.iter().map(|&(_, u)| u).collect();
-            if unique.len() != authors.len() {
-                return refuse("calibration page whose authors cannot all get their own id");
-            }
-            let view = BlockView::AuthorIds(AuthorIds { authors });
-            out.extend(encode_block(&view, h.kind, h.min_version, h.cur_version)?);
-        } else {
-            out.extend_from_slice(&h.len.to_le_bytes());
-            out.extend_from_slice(&[0, h.min_version, h.cur_version, h.kind]);
-            out.extend_from_slice(b.raw());
-        }
-    }
-    if RmFile::parse(&out)?.encode() != out {
-        return refuse("calibration page that does not re-encode to itself");
-    }
-    Ok(out)
+                .copied()
+                .find(|&t| Section::of(&cfg, t) == Some(s))
+        })
+        .collect();
+    order.extend(
+        tools
+            .iter()
+            .copied()
+            .filter(|&t| Section::of(&cfg, t).is_none()),
+    );
+    Ok(order)
 }
 
 /// A note page around `ink` (or none): the page every calibration render draws.
@@ -1244,6 +1087,34 @@ mod tests {
     }
 
     #[test]
+    fn frozen_parameters_name_real_keys_and_the_rest_are_free() {
+        for (table, key) in FROZEN_PARAMETERS {
+            let section = Section::ALL.into_iter().find(|s| s.names().0 == table);
+            assert!(
+                section.is_some_and(|s| s.names().1.contains(&key)),
+                "{table}.{key}"
+            );
+        }
+        for s in Section::ALL {
+            let (table, names) = s.names();
+            let free: Vec<&str> = s.free().iter().map(|&i| names[i]).collect();
+            for name in names {
+                assert_ne!(
+                    free.contains(name),
+                    FROZEN_PARAMETERS.contains(&(table, *name)),
+                    "{table}.{name} is free or frozen, not both"
+                );
+            }
+            // Every pen with parameters keeps at least one free grid parameter.
+            assert!(
+                names.is_empty() || s.grid().iter().any(|d| s.free().contains(d)),
+                "{table}"
+            );
+        }
+        assert!(Section::EraseArea.free().is_empty());
+    }
+
+    #[test]
     fn the_grid_varies_the_parameters_the_plan_names() {
         let named = |s: Section| -> Vec<&'static str> {
             s.grid().iter().map(|&d| s.names().1[d]).collect()
@@ -1259,49 +1130,6 @@ mod tests {
         assert_eq!(named(Section::Shader), ["width", "opacity"]);
         assert_eq!(named(Section::Eraser), ["k"]);
         assert!(named(Section::EraseArea).is_empty());
-    }
-
-    #[test]
-    fn tablet_layer_names_are_recognised() {
-        for ok in ["", "Layer 1", "Layer 12", "Layer 999"] {
-            assert!(is_tablet_label(ok), "{ok}");
-        }
-        for bad in [
-            "Layer",
-            "Layer ",
-            "Layer 1000",
-            "Layer 1a",
-            "layer 1",
-            "Notes",
-            "Layer 5551234",
-        ] {
-            assert!(!is_tablet_label(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn synthetic_authors_follow_contract_c0() {
-        assert_eq!(
-            synthetic_author(1).to_string(),
-            "5a5a5a5a-0000-4000-8000-00000000000a"
-        );
-        assert_eq!(
-            synthetic_author(2).to_string(),
-            "5a5a5a5a-0000-4000-8000-00000000000b"
-        );
-        assert_eq!(
-            synthetic_author(3).to_string(),
-            "5a5a5a5a-0000-4000-8000-000000000003"
-        );
-        assert_eq!(
-            synthetic_author(0xffff).to_string(),
-            "5a5a5a5a-0000-4000-8000-00000000ffff"
-        );
-        assert_eq!(
-            synthetic_author(10),
-            synthetic_author(1),
-            "why scrub_rm checks for collisions"
-        );
     }
 
     #[test]

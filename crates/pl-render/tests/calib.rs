@@ -628,7 +628,12 @@ fn scrubbing_keeps_every_other_block_byte_for_byte_and_is_idempotent() {
     assert_eq!(before.blocks().len(), after.blocks().len());
     for (a, b) in before.blocks().iter().zip(after.blocks()) {
         assert_eq!(a.header().kind, b.header().kind);
-        if !matches!(a.view(), Some(BlockView::AuthorIds(_))) {
+        // The fixture is built from views, so its blocks re-encode to themselves; only the
+        // author table and the page statistics change.
+        if !matches!(
+            a.view(),
+            Some(BlockView::AuthorIds(_) | BlockView::PageInfo(_))
+        ) {
             assert_eq!(a.raw(), b.raw(), "block {:#x} unchanged", a.header().kind);
         }
     }
@@ -640,12 +645,88 @@ fn scrubbing_keeps_every_other_block_byte_for_byte_and_is_idempotent() {
     );
     let synthetic = fixtures::pen_page(4, 15, 6, 20);
     assert_eq!(
-        scrub_rm(&synthetic).unwrap(),
-        synthetic,
+        authors_of(&scrub_rm(&synthetic).unwrap()),
+        authors_of(&synthetic),
         "fixtures already carry C0's ids"
     );
 }
 
+/// The page statistics of `rm`.
+fn page_info(rm: &[u8]) -> pl_format::rm::blocks::PageInfo {
+    RmFile::parse(rm)
+        .unwrap()
+        .blocks()
+        .iter()
+        .find_map(|b| match b.view() {
+            Some(BlockView::PageInfo(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// `rm` with `extra` appended to the payload of every block of type `kind`.
+fn with_extra(rm: &[u8], kind: u8, extra: &[u8]) -> Vec<u8> {
+    let file = RmFile::parse(rm).unwrap();
+    let mut out = rm[..43].to_vec();
+    for b in file.blocks() {
+        let h = b.header();
+        let mut payload = b.raw().to_vec();
+        if h.kind == kind {
+            payload.extend_from_slice(extra);
+        }
+        out.extend((payload.len() as u32).to_le_bytes());
+        out.extend([0, h.min_version, h.cur_version, h.kind]);
+        out.extend(payload);
+    }
+    out
+}
+
+#[test]
+fn scrubbing_drops_fields_it_does_not_model_and_zeroes_the_page_statistics() {
+    // Review fix 3: a field no view models is committed unread unless the block is rebuilt from
+    // its view. A sub-block field (tag `index << 4 | 0xC`, length, bytes) holding a marker is
+    // added to the scene info (field 6, as 3.27 writes), to every stroke (an envelope field 7)
+    // and to every tree node (field 5).
+    let marker = b"SYNTHETIC-UNREAD-FIELD";
+    let field = |index: u8| {
+        let mut f = vec![index << 4 | 0xC];
+        f.extend((marker.len() as u32).to_le_bytes());
+        f.extend_from_slice(marker);
+        f
+    };
+    let base = with_author(
+        &fixtures::pen_page(4, 15, 6, 20),
+        uuid::Uuid::from_u128(0x0f0f),
+    );
+    let mut rm = with_extra(&base, 0x0d, &field(6));
+    rm = with_extra(&rm, 0x05, &field(7));
+    rm = with_extra(&rm, 0x02, &field(5));
+    // The premise: the views still parse, the fields are in the bytes, the statistics are not 0.
+    assert_eq!(lines(&rm), lines(&base));
+    let count = |bytes: &[u8]| bytes.windows(marker.len()).filter(|w| w == marker).count();
+    assert!(count(&rm) >= 8, "{}", count(&rm));
+    assert_ne!(page_info(&rm).loads_count, 0);
+    let clean = scrub_rm(&rm).unwrap();
+    assert_eq!(count(&clean), 0, "every unmodelled field is dropped");
+    assert_eq!(lines(&clean), lines(&base), "every stroke kept");
+    let p = page_info(&clean);
+    assert_eq!(
+        (
+            p.loads_count,
+            p.merges_count,
+            p.text_chars_count,
+            p.text_lines_count
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(p.type_folio_use_count.is_none_or(|n| n == 0));
+    assert_eq!(scrub_rm(&clean).unwrap(), clean, "idempotent");
+    assert_eq!(
+        scrub_rm(&clean).unwrap(),
+        scrub_rm(&base).unwrap(),
+        "the same page as without the fields"
+    );
+}
 #[test]
 fn scrubbing_maps_every_author_index_and_refuses_a_table_it_would_collide() {
     let foreign = |n: u128| uuid::Uuid::from_u128(0x7777_0000_0000_4000_8000_0000_0000_0000 | n);
@@ -792,14 +873,43 @@ fn a_fitted_file_always_has_a_new_version() {
     );
 }
 
-/// One synthetic calibration page for `tool`: twelve 40-point strokes of the pen; for the
-/// eraser (6) and the erase area (8), six ballpoint strokes with the eraser drawn along the same
-/// paths over them, so its crops show what it leaves of the ink.
+/// `rm` with its strokes made to exercise every pen parameter (Task C11b review fix 1): stroke k
+/// takes width preset k % 3 + 1 (`thickness_scale` 1, 2 or 3) and point width fields scaled by
+/// (k % 3 + 1) / 2, and along each stroke the pressure ramps over 0..=255 (up on even strokes,
+/// down on odd ones), the tilt over 0..=255 and the speed over 0..=200 plus 60 × (k % 4).
+fn exercised(rm: &[u8]) -> Vec<u8> {
+    let mut k = 0_usize;
+    rewrite(rm, |v| match v {
+        BlockView::Line(item) => {
+            let Some(line) = item.line.as_mut() else {
+                return false;
+            };
+            let preset = k % 3 + 1;
+            line.thickness_scale = preset as f64;
+            let n = line.points.len().max(2) - 1;
+            for (j, p) in line.points.iter_mut().enumerate() {
+                let t = j as f32 / n as f32;
+                let up = if k.is_multiple_of(2) { t } else { 1.0 - t };
+                p.pressure = (255.0 * up).round() as u8;
+                p.direction = (255.0 * t).round() as u8;
+                p.speed = (200.0 * t).round() as u16 + 60 * (k % 4) as u16;
+                p.width = (u32::from(p.width) * preset as u32 / 2).max(1) as u16;
+            }
+            k += 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+/// One synthetic calibration page for `tool`, [`exercised`]: twelve 40-point strokes of the pen;
+/// for the eraser (6) and the erase area (8), six ballpoint strokes with the eraser drawn along
+/// the same paths over them, so its crops show what it leaves of the ink.
 fn calib_rm(tool: u32, seed: u64) -> Vec<u8> {
     if tool != 6 && tool != 8 {
-        return fixtures::pen_page(seed, tool, 12, 40);
+        return exercised(&fixtures::pen_page(seed, tool, 12, 40));
     }
-    let rm = fixtures::pen_page(seed, 15, 12, 40);
+    let rm = exercised(&fixtures::pen_page(seed, 15, 12, 40));
     let under = lines(&rm);
     let mut k = 0;
     rewrite(&rm, |v| match v {
@@ -829,24 +939,60 @@ fn calib_pages(tool: u32, seed: u64, toml: &str) -> Vec<CalibPage> {
         .collect()
 }
 
-/// Every tool the guide calibrates, with the table and key of its first grid parameter (`None`
-/// for the erase area, which has no parameters).
-const PEN_FIRST_PARAMETER: [(u32, Option<(&str, &str)>); 11] = [
-    (15, Some(("ballpoint", "w_width"))),
-    (17, Some(("fineliner", "k"))),
-    (16, Some(("marker", "a"))),
-    (14, Some(("pencil", "a"))),
-    (13, Some(("mechanical_pencil", "opacity"))),
-    (12, Some(("paintbrush", "a"))),
-    (21, Some(("calligraphy", "a"))),
-    (18, Some(("highlighter", "width"))),
-    (23, Some(("shader", "width"))),
-    (6, Some(("eraser", "k"))),
-    (8, None),
+/// `pages` with every stroke drawn in colour code `color` and no ARGB.
+fn recoloured(pages: &[CalibPage], color: u32, toml: &str) -> Vec<CalibPage> {
+    pages
+        .iter()
+        .map(|p| {
+            let rm = rewrite(&p.rm, |v| match v {
+                BlockView::Line(item) => {
+                    let line = item.line.as_mut().unwrap();
+                    line.color = color;
+                    line.argb = None;
+                    true
+                }
+                _ => false,
+            });
+            CalibPage {
+                device: device(&rm, toml),
+                rm,
+            }
+        })
+        .collect()
+}
+
+/// Every tool the guide calibrates with its `pen-models.toml` table.
+const PEN_TABLES: [(u32, &str); 11] = [
+    (15, "ballpoint"),
+    (17, "fineliner"),
+    (16, "marker"),
+    (14, "pencil"),
+    (13, "mechanical_pencil"),
+    (12, "paintbrush"),
+    (21, "calligraphy"),
+    (18, "highlighter"),
+    (23, "shader"),
+    (6, "eraser"),
+    (8, "erase_area"),
 ];
 
-/// `toml` with `key` of `[table]` multiplied by `factor`.
-fn scaled(toml: &str, table: &str, key: &str, factor: f32) -> String {
+/// The numeric keys of `[table]` in `toml`, in file order.
+fn parameters(toml: &str, table: &str) -> Vec<String> {
+    let doc: toml::Table = toml::from_str(toml).unwrap();
+    let section = doc[table].as_table().unwrap();
+    // toml::Table is ordered by key; the file order is the text's.
+    let text = &toml[toml.find(&format!("[{table}]\n")).unwrap()..];
+    let mut keys: Vec<(usize, String)> = section
+        .iter()
+        .filter(|(_, v)| v.is_float())
+        .map(|(k, _)| (text.find(&format!("\n{k} = ")).unwrap(), k.clone()))
+        .collect();
+    keys.sort();
+    keys.into_iter().map(|(_, k)| k).collect()
+}
+
+/// `toml` with `key` of `[table]` set to `value`.
+fn set(toml: &str, table: &str, key: &str, value: f32) -> String {
     let header = format!("[{table}]\n");
     let start = toml.find(&header).unwrap() + header.len();
     let prefix = format!("{key} = ");
@@ -856,19 +1002,166 @@ fn scaled(toml: &str, table: &str, key: &str, factor: f32) -> String {
             .map_or(0, |i| i + 1);
     assert!(toml[at..].starts_with(&prefix), "{table}.{key}");
     let end = at + toml[at..].find('\n').unwrap();
-    let value: f32 = toml[at + prefix.len()..end].parse().unwrap();
-    format!(
-        "{}{prefix}{:?}{}",
-        &toml[..at],
-        value * factor,
-        &toml[end..]
-    )
+    format!("{}{prefix}{value:?}{}", &toml[..at], &toml[end..])
 }
 
-/// The error a calibration must catch: the pen's first parameter 25 % too large (the main width
-/// parameter of every pen but the mechanical pencil, whose width is fixed and whose first
-/// parameter is its opacity).
-const WRONG: f32 = 1.25;
+/// The value of `key` in `[table]`.
+fn value(toml: &str, table: &str, key: &str) -> f32 {
+    let doc: toml::Table = toml::from_str(toml).unwrap();
+    doc[table][key].as_float().unwrap() as f32
+}
+
+/// The two perturbed files of `[table] key` the thresholds are derived from (review fix 1): the
+/// value × 0.75 and × 1.25 (± 0.05 for a 0), clamped to 1 where that would make an invalid file
+/// (an opacity or grain over 1); each with its label.
+fn perturbed(toml: &str, table: &str, key: &str) -> Vec<(String, String)> {
+    let v = value(toml, table, key);
+    let targets = if v == 0.0 {
+        [(-0.05, "−0.05".to_owned()), (0.05, "+0.05".to_owned())]
+    } else {
+        [
+            (v * 0.75, "×0.75".to_owned()),
+            (v * 1.25, "×1.25".to_owned()),
+        ]
+    };
+    targets
+        .into_iter()
+        .map(|(t, label)| {
+            let file = set(toml, table, key, t);
+            if PenRegistry::from_toml(&file).is_ok() {
+                (label, file)
+            } else {
+                (format!("{label} clamped to 1"), set(toml, table, key, 1.0))
+            }
+        })
+        .collect()
+}
+
+/// Whether `[table] key` is in the library's frozen list.
+fn frozen(table: &str, key: &str) -> bool {
+    pl_render::golden::calib::FROZEN_PARAMETERS.contains(&(table, key))
+}
+
+/// The sub-pixel offset of the rasteriser-jitter reference: the score of the true model against
+/// the same page drawn 0.25 px off (right and down), what a perfect model can expect from another
+/// rasteriser (C11a's colour guard took 0.25 px as the jitter SSIM still accepts).
+const JITTER_PX: f32 = 0.25;
+
+/// How far below the jitter reference a parameter's perturbation must score to count as
+/// identifiable: twice the 0.02 that keeps the threshold (half-way, rounded down to 0.01)
+/// clearly between the two.
+const IDENTIFIABLE_MARGIN: f64 = 0.04;
+
+/// `pages` with their devices drawn by the true model `JITTER_PX` off.
+fn jittered(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
+    pages
+        .iter()
+        .map(|p| CalibPage {
+            rm: p.rm.clone(),
+            device: shifted_device(&p.rm, toml, JITTER_PX),
+        })
+        .collect()
+}
+
+/// `pages` with their devices drawn as if the erase area erased nothing (its strokes given a
+/// tool id that is not a pen): the clearly wrong model the erase area, which has no parameter,
+/// is measured against.
+fn not_erasing(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
+    pages
+        .iter()
+        .map(|p| {
+            let drawn = rewrite(&p.rm, |v| match v {
+                BlockView::Line(item) => match item.line.as_mut() {
+                    Some(line) if line.tool == 8 => {
+                        line.tool = 9;
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            });
+            CalibPage {
+                rm: p.rm.clone(),
+                device: device(&drawn, toml),
+            }
+        })
+        .collect()
+}
+
+/// Reproduces the measurements behind the per-pen thresholds and the frozen parameters
+/// (`Section::threshold`, `FROZEN_PARAMETERS` in `golden/calib.rs`); run with `--run-ignored only
+/// --no-capture` in a release build. Per pen, on seed 40 pages:
+/// - the jitter reference J: the true model against its own page drawn 0.25 px off;
+/// - for every parameter, the score of the rmc model against devices drawn with the parameter
+///   perturbed ([`perturbed`]); a parameter is identifiable when the higher of its two scores is
+///   below J − 0.04 (its error shows more than a quarter-pixel rasteriser offset does), else it
+///   is frozen (every parameter at ≥ 0.999 is among these);
+/// - the threshold: half-way between the highest identifiable score and J, rounded down to 0.01
+///   (the erase area, without parameters: between a device that does not erase and J).
+#[test]
+#[ignore = "threshold derivation printout, not a check"]
+fn derive_the_pass_thresholds() {
+    for (tool, table) in PEN_TABLES {
+        let truth = calib_pages(tool, 40, RMC_TOML);
+        let score = |pages: &[CalibPage]| {
+            pl_render::golden::calib::score_pen(RMC_TOML, tool, pages).unwrap()
+        };
+        let jitter = score(&jittered(&truth, RMC_TOML)).held_out;
+        let mut worst: Option<f64> = None;
+        for key in parameters(RMC_TOML, table) {
+            let mut row = format!("tool {tool} {table}.{key}:");
+            let mut highest: f64 = 0.0;
+            for (label, file) in perturbed(RMC_TOML, table, &key) {
+                let r = score(&calib_pages(tool, 40, &file));
+                row += &format!(" {label} {:.4};", r.held_out);
+                highest = highest.max(r.held_out);
+            }
+            let identifiable = highest < jitter - IDENTIFIABLE_MARGIN;
+            if identifiable {
+                worst = Some(worst.map_or(highest, |w| w.max(highest)));
+            }
+            println!(
+                "{row} {}{}",
+                if identifiable {
+                    "identifiable"
+                } else {
+                    "NOT identifiable"
+                },
+                if frozen(table, &key) { " (frozen)" } else { "" }
+            );
+        }
+        let wrong = match worst {
+            Some(w) => w,
+            None if tool == 8 => score(&not_erasing(&truth, RMC_TOML)).held_out,
+            None => 0.0,
+        };
+        let rule = ((wrong + jitter) / 2.0 * 100.0).floor() / 100.0;
+        let blank: Vec<CalibPage> = truth
+            .iter()
+            .map(|p| CalibPage {
+                rm: p.rm.clone(),
+                device: white(1404, 1872),
+            })
+            .collect();
+        let r = score(&blank);
+        println!(
+            "tool {tool} {table}: jitter reference {jitter:.4}, worst identifiable error {wrong:.4}, \
+             rule gives {rule:.2}; blank {:.4}; threshold {}",
+            r.held_out, r.threshold
+        );
+    }
+}
+
+/// The page `rm` rendered with `toml` as [`device`] does, moved by `px` pixels right and down:
+/// the sub-pixel offset another rasteriser (the tablet's) may draw the same strokes with.
+fn shifted_device(rm: &[u8], toml: &str, px: f32) -> RgbaImage {
+    let pens = PenRegistry::from_toml(toml).unwrap();
+    let mut page = note_page(rm);
+    let pt_per_px = page.desc.geometry.width_pt / 1404.0;
+    page.desc.geometry.to_pdf[4] += px * pt_per_px;
+    page.desc.geometry.to_pdf[5] += px * pt_per_px;
+    render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap()
+}
 
 #[test]
 #[cfg_attr(
@@ -876,7 +1169,9 @@ const WRONG: f32 = 1.25;
     ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
 )]
 fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
-    for (tool, first) in PEN_FIRST_PARAMETER {
+    // On other pages than the thresholds were derived from (seed 40): the true parameters pass, a
+    // blank device fails, and so does every perturbation of every identifiable parameter.
+    for (tool, table) in PEN_TABLES {
         let truth = calib_pages(tool, 70, RMC_TOML);
         let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &truth).unwrap();
         assert!(
@@ -891,19 +1186,76 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
             })
             .collect();
         let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &blank).unwrap();
-        assert!(
-            !r.passed && r.held_out < r.threshold,
-            "tool {tool}, blank: {r:?}"
+        assert!(!r.passed && r.held_out == 0.0, "tool {tool}, blank: {r:?}");
+        // The true model seen through another rasteriser's quarter-pixel offset still passes.
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &jittered(&truth, RMC_TOML))
+            .unwrap();
+        println!(
+            "tool {tool}: true model {JITTER_PX} px off: {:.4}",
+            r.held_out
         );
-        // On other pages than the thresholds were derived from (seed 40): a 25 % error in either
-        // direction fails.
-        if let Some((table, key)) = first {
-            for factor in [2.0 - WRONG, WRONG] {
-                let wrong = scaled(RMC_TOML, table, key, factor);
-                let pages = calib_pages(tool, 70, &wrong);
+        assert!(
+            r.passed,
+            "tool {tool}, true model {JITTER_PX} px off: {r:?}"
+        );
+        if tool == 8 {
+            let r =
+                pl_render::golden::calib::score_pen(RMC_TOML, tool, &not_erasing(&truth, RMC_TOML))
+                    .unwrap();
+            println!("tool 8: a device that does not erase: {:.4}", r.held_out);
+            assert!(!r.passed, "tool 8, not erasing: {r:?}");
+        }
+        for key in parameters(RMC_TOML, table) {
+            if frozen(table, &key) {
+                continue;
+            }
+            for (label, file) in perturbed(RMC_TOML, table, &key) {
+                let pages = calib_pages(tool, 70, &file);
                 let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
-                println!("tool {tool}: {table}.{key} × {factor}: {:.4}", r.held_out);
-                assert!(!r.passed, "tool {tool}, {table}.{key} × {factor}: {r:?}");
+                println!("tool {tool}: {table}.{key} {label}: {:.4}", r.held_out);
+                assert!(!r.passed, "tool {tool}, {table}.{key} {label}: {r:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn light_palette_colours_are_scored_and_their_tone_errors_fail() {
+    // Review fix 2: the palette yellow (code 3, 0xFBF719) on the highlighter at 0.3 and pink
+    // (code 5, 0xFFC0CB) on the shader at 0.1 are barely darker than paper on luminance; they
+    // are scored on the darkest channel.
+    for (tool, table, color) in [(18_u32, "highlighter", 3_u32), (23, "shader", 5)] {
+        let truth = recoloured(&calib_pages(tool, 80, RMC_TOML), color, RMC_TOML);
+        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &truth).unwrap();
+        assert!(r.passed && r.held_out == 1.0, "tool {tool}, true: {r:?}");
+        let blank: Vec<CalibPage> = truth
+            .iter()
+            .map(|p| CalibPage {
+                rm: p.rm.clone(),
+                device: white(1404, 1872),
+            })
+            .collect();
+        assert!(
+            !pl_render::golden::calib::score_pen(RMC_TOML, tool, &blank)
+                .unwrap()
+                .passed
+        );
+        for key in ["opacity", "width"] {
+            for (label, file) in perturbed(RMC_TOML, table, key) {
+                let pages = recoloured(&truth, color, &file);
+                let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
+                println!(
+                    "tool {tool} colour {color}: {table}.{key} {label}: {:.4}",
+                    r.held_out
+                );
+                assert!(
+                    !r.passed,
+                    "tool {tool}, colour {color}, {table}.{key} {label}: {r:?}"
+                );
             }
         }
     }
@@ -930,49 +1282,6 @@ fn a_fit_cannot_pass_a_blank_device_by_drawing_the_pen_invisible() {
     }
 }
 
-/// Reproduces the measurements behind the per-pen thresholds (`Section::threshold` in
-/// `golden/calib.rs`); run with `--run-ignored only --no-capture` in a release build: the
-/// held-out score of the default model against devices drawn with the pen's first parameter
-/// scaled, and against a blank device.
-#[test]
-#[ignore = "threshold derivation printout, not a check"]
-fn derive_the_pass_thresholds() {
-    for (tool, first) in PEN_FIRST_PARAMETER {
-        let truth = calib_pages(tool, 40, RMC_TOML);
-        let mut row = format!("tool {tool}:");
-        // The rule: halfway between the harder-to-see 25 % error and a perfect match, rounded
-        // down to 0.01.
-        let mut wrong: f64 = 0.0;
-        if let Some((table, key)) = first {
-            for factor in [0.75_f32, 0.9, 1.1, 1.25, 1.5] {
-                let toml = scaled(RMC_TOML, table, key, factor);
-                if PenRegistry::from_toml(&toml).is_err() {
-                    row += &format!(" {table}.{key}×{factor} n/a (invalid);");
-                    continue;
-                }
-                let pages = calib_pages(tool, 40, &toml);
-                let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &pages).unwrap();
-                row += &format!(" {table}.{key}×{factor} {:.4};", r.held_out);
-                if factor == 0.75 || factor == WRONG {
-                    wrong = wrong.max(r.held_out);
-                }
-            }
-            let rule = ((wrong + 1.0) / 2.0 * 100.0).floor() / 100.0;
-            row += &format!(" rule gives {rule:.2};");
-        }
-        let blank: Vec<CalibPage> = truth
-            .iter()
-            .map(|p| CalibPage {
-                rm: p.rm.clone(),
-                device: white(1404, 1872),
-            })
-            .collect();
-        let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &blank).unwrap();
-        row += &format!(" blank {:.4}; threshold {}", r.held_out, r.threshold);
-        println!("{row}");
-    }
-}
-
 #[test]
 // 120 evaluations × 2 pages of full-page renders: minutes in release, far longer in a debug build, so the
 // workspace's debug test runs (phase gate, CI) skip it; step 5 runs it in release.
@@ -981,17 +1290,32 @@ fn derive_the_pass_thresholds() {
     ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
 )]
 fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
-    // "Device" = Paperline itself with known, perturbed parameters; the fit starts from the defaults.
-    let truth = RMC_TOML
-        .replace("w_width = 1.0", "w_width = 1.15")
-        .replace("w0 = 0.5", "w0 = 0.8")
-        .replace("width = 15.0", "width = 17.0")
-        .replace("opacity = 0.3", "opacity = 0.36");
-    for (tool, seed) in [(15_u32, 11_u64), (18, 12)] {
+    // "Device" = Paperline itself with known, perturbed values of the identifiable parameters
+    // (the frozen ones cannot be told from a quarter-pixel rasteriser offset), on pages that
+    // exercise them (presets, pressure, speed, tilt); the fit starts from rmc's values.
+    let truth = set(
+        &set(
+            &set(RMC_TOML, "ballpoint", "w_width", 1.15),
+            "highlighter",
+            "width",
+            17.0,
+        ),
+        "highlighter",
+        "opacity",
+        0.36,
+    );
+    for (tool, seed, recovered) in [
+        (15_u32, 11_u64, &[("ballpoint", "w_width")][..]),
+        (
+            18,
+            12,
+            &[("highlighter", "width"), ("highlighter", "opacity")][..],
+        ),
+    ] {
         let started = std::time::Instant::now();
         let pages: Vec<CalibPage> = (0..2)
             .map(|i| {
-                let rm = fixtures::pen_page(seed + i, tool, 24, 60);
+                let rm = exercised(&fixtures::pen_page(seed + i, tool, 24, 60));
                 CalibPage {
                     device: device(&rm, &truth),
                     rm,
@@ -1011,22 +1335,14 @@ fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
             report.passed,
             started.elapsed().as_secs_f64(),
         );
-        // The fitted values of the pen's table (truth: ballpoint w_width 1.15, w0 0.8;
-        // highlighter width 17, opacity 0.36).
-        let table = if tool == 15 {
-            "[ballpoint]"
-        } else {
-            "[highlighter]"
-        };
-        let section: Vec<&str> = fitted
-            .split(table)
-            .nth(1)
-            .unwrap()
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.is_empty())
-            .collect();
-        println!("tool {tool}: fitted {}", section.join(", "));
+        for &(table, key) in recovered {
+            let (got, want) = (value(&fitted, table, key), value(&truth, table, key));
+            println!("tool {tool}: {table}.{key} fitted {got}, truth {want}");
+            assert!(
+                (got - want).abs() <= 0.05 * want.abs(),
+                "tool {tool}: {table}.{key} recovered within 5 % ({got} for {want})"
+            );
+        }
         assert!(
             report.after > report.before,
             "tool {tool}: the fit improved the match ({} → {})",
@@ -1044,10 +1360,6 @@ fn fitting_recovers_perturbed_ballpoint_and_highlighter_models() {
             "tool {tool}: held-out score {} (threshold {})",
             report.held_out,
             report.threshold
-        );
-        assert!(
-            PenRegistry::from_toml(&fitted).is_ok(),
-            "the written file is valid"
         );
         assert_eq!(
             PenRegistry::from_toml(&fitted).unwrap().version(),
@@ -1180,6 +1492,22 @@ fn the_scrubber_refuses_a_directory_with_anything_but_pairs_and_changes_nothing(
         &|d| write(d, ".directory", b"x"),
         ".directory: not a calibration pair",
     );
+    // Review minor 5: names are 1-48 of a-z, 0-9 and -, never a tablet page id or a notebook name.
+    for stem in [
+        "Ballpoint",
+        "my notes",
+        "0123abcd-4567-4890-abcd-0123456789ab",
+        "0123abcd45674890abcd0123456789ab",
+        &"a".repeat(49),
+    ] {
+        refused(
+            &|d| {
+                write(d, &format!("{stem}.rm"), &rm);
+                write(d, &format!("{stem}.png"), &png);
+            },
+            &format!("{stem}.png: not a calibration pair"),
+        );
+    }
     refused(
         &|d| std::fs::create_dir(d.join("sub.rm")).unwrap(),
         "sub.rm: not a calibration pair",
@@ -1374,5 +1702,123 @@ fn the_fit_table_has_a_row_per_tool() {
             "| 18 | 0.9123 | 0.9500 | 0.9877 | 0.9000 | 0.93 | 201 | no |",
             "| 9 | error: pen-models file: tool 9 has no pen | | | | | | no |",
         ]
+    );
+}
+
+/// `rm` with stroke k (file order) given tool `tools(k)` (`None` keeps it).
+fn retooled(rm: &[u8], tools: impl Fn(usize) -> Option<u32>) -> Vec<u8> {
+    let mut k = 0;
+    rewrite(rm, |v| match v {
+        BlockView::Line(item) => {
+            let line = item.line.as_mut().unwrap();
+            if let Some(t) = tools(k) {
+                line.tool = t;
+            }
+            k += 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn each_pen_is_fitted_once_and_the_erasers_after_the_drawing_pens() {
+    // Review fix 4: tools 2 and 15 are both the ballpoint; the erasers' crops show the drawing
+    // pens' strokes, so they come last; a tool without a pen comes at the very end (it fails).
+    let rm = retooled(&fixtures::pen_page(3, 15, 12, 10), |k| match k % 6 {
+        0 => Some(8),
+        1 => Some(2),
+        2 => Some(6),
+        3 => Some(18),
+        4 => Some(9),
+        _ => None,
+    });
+    let page = CalibPage {
+        rm,
+        device: white(0, 0),
+    };
+    assert_eq!(
+        pl_render::golden::calib::fit_order(RMC_TOML, std::slice::from_ref(&page)).unwrap(),
+        [2, 18, 6, 8, 9]
+    );
+    assert!(matches!(
+        pl_render::golden::calib::fit_order("not toml [", &[page]),
+        Err(RenderError::BadPenFile(_))
+    ));
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn the_eraser_fits_its_own_width_after_a_mismatched_ballpoint() {
+    // Review fix 4: the device's ballpoint is 20 % wider than the starting file's and its eraser
+    // is the starting one. The ballpoint is fitted first (its crops on the eraser pages are left
+    // out: they hold eraser strokes); the eraser then fits over the fitted ballpoint and keeps its
+    // true width, instead of absorbing the ballpoint's error.
+    let truth = set(RMC_TOML, "ballpoint", "w_width", 1.2);
+    let mut pages = calib_pages(15, 90, &truth);
+    pages.extend(calib_pages(6, 92, &truth));
+    let fit = calib_tools::fit_dir(&pages, RMC_TOML, 40).unwrap();
+    let tools: Vec<u32> = fit.rows.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tools, [15, 6], "the ballpoint first");
+    for (tool, row) in &fit.rows {
+        let row = row.as_ref().unwrap();
+        println!("tool {tool}: {row:?}");
+        assert!(row.passed, "tool {tool}: {row:?}");
+    }
+    let toml = fit.toml.expect("both pens passed");
+    let k = value(&toml, "eraser", "k");
+    println!(
+        "ballpoint w_width {}, eraser k {k}",
+        value(&toml, "ballpoint", "w_width")
+    );
+    assert!((k - 2.0).abs() <= 0.1, "the eraser kept its width: k = {k}");
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode fit: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn one_erase_area_crop_is_measured_and_the_file_is_written() {
+    // Review fix 5: the guide's eraser page has three erase-area boxes with no preset, so one
+    // width group and one crop; a pen without parameters is measured on it, not refused. The
+    // erase area here runs over ballpoint strokes of its own (the first six strokes stay
+    // ballpoint, the rest erase along them at one width).
+    let rm = |seed: u64| {
+        let base = calib_rm(8, seed);
+        let mut k = 0;
+        rewrite(&base, |v| match v {
+            BlockView::Line(item) => {
+                let line = item.line.as_mut().unwrap();
+                if line.tool == 8 {
+                    line.thickness_scale = 2.0;
+                }
+                k += 1;
+                true
+            }
+            _ => false,
+        })
+    };
+    let mut pages = calib_pages(15, 95, RMC_TOML);
+    let eraser_page = rm(97);
+    pages.push(CalibPage {
+        device: device(&eraser_page, RMC_TOML),
+        rm: eraser_page,
+    });
+    let fit = calib_tools::fit_dir(&pages, RMC_TOML, 10).unwrap();
+    let rows: Vec<(u32, bool)> = fit
+        .rows
+        .iter()
+        .map(|(t, r)| (*t, r.as_ref().is_ok_and(|r| r.passed)))
+        .collect();
+    assert_eq!(rows, [(15, true), (8, true)], "{:?}", fit.rows);
+    let area = fit.rows[1].1.as_ref().unwrap();
+    assert_eq!((area.evaluations, area.held_out), (0, 1.0), "{area:?}");
+    assert!(
+        fit.toml.is_some(),
+        "every pen passed, so the file is written"
     );
 }

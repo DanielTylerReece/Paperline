@@ -96,9 +96,10 @@ fn kernel() -> [f64; WINDOW] {
     g
 }
 
-/// The mean SSIM over every window position fully inside a `w`-pixel-wide image: the five
-/// moments are Gaussian-filtered separably ("valid" region only, horizontal then vertical).
-fn windowed(x: &[f64], y: &[f64], w: usize) -> f64 {
+/// The five Gaussian-filtered moments of a `w`-pixel-wide pair, `[μx, μy, E[x²], E[y²], E[xy]]`,
+/// over every window position fully inside the image (separable, "valid" region only,
+/// horizontal then vertical), row-major with `w − 10` values per row.
+fn moments(x: &[f64], y: &[f64], w: usize) -> [Vec<f64>; 5] {
     let g = kernel();
     let out_w = w - (WINDOW - 1);
     let filter = |map: &[f64]| vertical(&horizontal(map, w, out_w, &g), out_w, &g);
@@ -107,6 +108,12 @@ fn windowed(x: &[f64], y: &[f64], w: usize) -> f64 {
     let exx = filter(&x.iter().map(|p| p * p).collect::<Vec<_>>());
     let eyy = filter(&y.iter().map(|q| q * q).collect::<Vec<_>>());
     let exy = filter(&x.iter().zip(y).map(|(p, q)| p * q).collect::<Vec<_>>());
+    [mx, my, exx, eyy, exy]
+}
+
+/// The mean SSIM over every window position fully inside a `w`-pixel-wide image.
+fn windowed(x: &[f64], y: &[f64], w: usize) -> f64 {
+    let [mx, my, exx, eyy, exy] = moments(x, y, w);
     let mut sum = 0.0;
     for ((((&mx, &my), &exx), &eyy), &exy) in mx.iter().zip(&my).zip(&exx).zip(&eyy).zip(&exy) {
         sum += score(mx, my, exx, eyy, exy);
@@ -114,18 +121,9 @@ fn windowed(x: &[f64], y: &[f64], w: usize) -> f64 {
     sum / mx.len() as f64
 }
 
-/// The SSIM of every window position fully inside a `w`-pixel-wide image, row-major (`w − 10`
-/// per row), filtered exactly as [`windowed`] does (which keeps its own loop, so the render
-/// goldens' score and its benchmark are unchanged).
+/// The SSIM of every window position fully inside a `w`-pixel-wide image, row-major.
 fn window_scores(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
-    let g = kernel();
-    let out_w = w - (WINDOW - 1);
-    let filter = |map: &[f64]| vertical(&horizontal(map, w, out_w, &g), out_w, &g);
-    let mx = filter(x);
-    let my = filter(y);
-    let exx = filter(&x.iter().map(|p| p * p).collect::<Vec<_>>());
-    let eyy = filter(&y.iter().map(|q| q * q).collect::<Vec<_>>());
-    let exy = filter(&x.iter().zip(y).map(|(p, q)| p * q).collect::<Vec<_>>());
+    let [mx, my, exx, eyy, exy] = moments(x, y, w);
     mx.iter()
         .zip(&my)
         .zip(&exx)
@@ -135,40 +133,125 @@ fn window_scores(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Luminance below which a pixel is ink rather than paper (paper is 255; the faintest pen
-/// stroke, the shader at opacity 0.1 over white, is about 234). Task C11b.
-pub(super) const INK_LEVEL: f64 = 245.0;
+/// The ink channel of the calibration score (Task C11b): `min(R, G, B)` of every pixel, row-major
+/// (the darkest channel, so light-coloured ink shows: the palette yellow at the highlighter's 0.3
+/// over white is about (254, 253, 186), luminance 245.6 but 186 here); `None` when `data` does not
+/// hold exactly `width × height × 4` bytes.
+fn ink_channel(img: &RgbaImage) -> Option<Vec<f64>> {
+    let count = (img.width as usize).checked_mul(img.height as usize)?;
+    if count.checked_mul(4)? != img.data.len() {
+        return None;
+    }
+    let (pixels, _) = img.data.as_chunks::<4>();
+    Some(
+        pixels
+            .iter()
+            .map(|&[r, g, b, _]| f64::from(r.min(g).min(b)))
+            .collect(),
+    )
+}
 
-/// A window counts for [`ink_ssim`] when ink lies within this many pixels of its centre, where
-/// the σ = 1.5 Gaussian still weighs at least e⁻² of the centre along an axis.
+/// Ink-channel value below which a pixel is ink rather than paper (paper is 255). The faintest
+/// palette ink, pink `0xFFC0CB` at the shader's opacity 0.1 over white, is about 248.7. Task
+/// C11b.
+pub(super) const INK_LEVEL: f64 = 250.0;
+
+/// A window counts for the SSIM over ink when ink lies within this many pixels of its centre,
+/// where the σ = 1.5 Gaussian still weighs at least e⁻² of the centre along an axis.
 const INK_RADIUS: usize = 3;
 
-/// SSIM over ink (Task C11b, the calibration score): the mean SSIM of the 11 × 11 windows (the
-/// same Gaussian windows and constants as [`mean_ssim`]) that hold ink, a pixel darker than
-/// [`INK_LEVEL`] in either image, within [`INK_RADIUS`] pixels of their centre. Paper away from
-/// the strokes, which every pen model matches trivially, does not count, so a blank image
-/// scores low against an inked one. `0.0` when no window holds ink in either image (a
-/// calibration crop always holds strokes, so ink must show), for images of different sizes and
-/// for malformed buffers. An image under 11 pixels in either direction is scored with one window
-/// over the whole image if it holds ink anywhere.
-pub(super) fn ink_ssim(a: &RgbaImage, b: &RgbaImage) -> f64 {
-    if a.width != b.width || a.height != b.height {
-        return 0.0;
+/// The three factors of the calibration score of a render against a device crop (Task C11b;
+/// [`InkScore::value`] is their product). All are computed on [`ink_channel`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct InkScore {
+    /// SSIM over ink: the mean SSIM of the 11 × 11 windows (the same Gaussian windows and
+    /// constants as [`mean_ssim`]) that hold ink, a pixel darker than [`INK_LEVEL`] in either
+    /// image, within [`INK_RADIUS`] pixels of their centre. Paper away from the strokes, which
+    /// every pen model matches trivially, does not count. An image under 11 pixels in either
+    /// direction is scored with one window over the whole image.
+    pub(super) ssim: f64,
+    /// Ink overlap: the share of both images' ink pixels that have ink of the other image within
+    /// one pixel (a stroke edge one pixel off, as two rasterisers draw it, still counts). Ink the
+    /// device does not show scores 0 here, however faint: SSIM alone barely sees a faint flat
+    /// stroke on paper (a window of 244.6 against 255 scores 0.999), so without this factor a fit
+    /// against a blank device could pass by fading its pen almost to paper.
+    pub(super) overlap: f64,
+    /// Ink mass: `min(Dr, Dd) / max(Dr, Dd)` with `D = Σ (255 − v)` over the union of both
+    /// images' ink, grown by one pixel. A tone error (a wrong opacity or grey) moves `D` in
+    /// proportion and SSIM hardly at all: 25 % more opacity gives about 0.8.
+    pub(super) tone: f64,
+}
+
+impl InkScore {
+    /// The score: `ssim × overlap × tone`; 1 for identical crops, 0 when either shows no ink.
+    pub(super) fn value(&self) -> f64 {
+        self.ssim * self.overlap * self.tone
     }
-    let (Some(x), Some(y)) = (luminance(a), luminance(b)) else {
-        return 0.0;
+}
+
+/// [`InkScore`] of `a` against `b`: all zero for images of different sizes, malformed buffers,
+/// or images where either shows no ink.
+pub(super) fn ink_score(a: &RgbaImage, b: &RgbaImage) -> InkScore {
+    let zero = InkScore {
+        ssim: 0.0,
+        overlap: 0.0,
+        tone: 0.0,
+    };
+    if a.width != b.width || a.height != b.height {
+        return zero;
+    }
+    let (Some(x), Some(y)) = (ink_channel(a), ink_channel(b)) else {
+        return zero;
     };
     let (w, h) = (a.width as usize, a.height as usize);
-    let ink: Vec<bool> = x
-        .iter()
-        .zip(&y)
-        .map(|(p, q)| *p < INK_LEVEL || *q < INK_LEVEL)
-        .collect();
-    if !ink.contains(&true) {
-        return 0.0;
+    let ink_x: Vec<bool> = x.iter().map(|p| *p < INK_LEVEL).collect();
+    let ink_y: Vec<bool> = y.iter().map(|q| *q < INK_LEVEL).collect();
+    let count = |m: &[bool]| m.iter().filter(|v| **v).count();
+    let (nx, ny) = (count(&ink_x), count(&ink_y));
+    if nx == 0 || ny == 0 {
+        return zero;
     }
+    // True when `mask` has ink within one pixel (the 3 × 3 neighbourhood) of `(r, c)`.
+    let near = |mask: &[bool], r: usize, c: usize| {
+        (r.saturating_sub(1)..(r + 2).min(h)).any(|rr| {
+            (c.saturating_sub(1)..(c + 2).min(w))
+                .any(|cc| mask.get(rr * w + cc).copied().unwrap_or(false))
+        })
+    };
+    let mut covered = 0_usize;
+    for (mine, other) in [(&ink_x, &ink_y), (&ink_y, &ink_x)] {
+        for (i, _) in mine.iter().enumerate().filter(|(_, v)| **v) {
+            if near(other, i / w, i % w) {
+                covered += 1;
+            }
+        }
+    }
+    let overlap = covered as f64 / (nx + ny) as f64;
+    let union: Vec<bool> = ink_x.iter().zip(&ink_y).map(|(p, q)| *p || *q).collect();
+    let (mut dx, mut dy) = (0.0, 0.0);
+    for (i, (p, q)) in x.iter().zip(&y).enumerate() {
+        if near(&union, i / w, i % w) {
+            dx += 255.0 - p;
+            dy += 255.0 - q;
+        }
+    }
+    let tone = if dx.max(dy) > 0.0 {
+        dx.min(dy) / dx.max(dy)
+    } else {
+        0.0
+    };
+    InkScore {
+        ssim: ssim_over(&x, &y, &union, w, h),
+        overlap,
+        tone,
+    }
+}
+
+/// The mean SSIM of the windows whose centre has `ink` within [`INK_RADIUS`] pixels (`ink`
+/// holds some; one window over the whole image when it is under 11 pixels either way).
+fn ssim_over(x: &[f64], y: &[f64], ink: &[bool], w: usize, h: usize) -> f64 {
     if w < WINDOW || h < WINDOW {
-        return global(&x, &y);
+        return global(x, y);
     }
     // A summed-area table of the ink mask: entry (r, c) counts the ink in rows < r and columns
     // < c, so each window's core is counted in constant time.
@@ -188,7 +271,7 @@ pub(super) fn ink_ssim(a: &RgbaImage, b: &RgbaImage) -> f64 {
     let out_w = w - (WINDOW - 1);
     let half = WINDOW / 2;
     let (mut sum, mut count) = (0.0, 0_usize);
-    for (i, s) in window_scores(&x, &y, w).into_iter().enumerate() {
+    for (i, s) in window_scores(x, y, w).into_iter().enumerate() {
         let (cy, cx) = (i / out_w + half, i % out_w + half);
         let (r0, r1) = (cy - INK_RADIUS, cy + INK_RADIUS + 1);
         let (c0, c1) = (cx - INK_RADIUS, cx + INK_RADIUS + 1);
@@ -228,48 +311,6 @@ fn vertical(map: &[f64], out_w: usize, g: &[f64; WINDOW]) -> Vec<f64> {
         out.extend_from_slice(&acc);
     }
     out
-}
-
-/// How much of the two images' ink lies where the other's does (Task C11b, the calibration
-/// score's second factor): the fraction of all ink pixels (darker than [`INK_LEVEL`]) of both
-/// images that have ink of the other image within one pixel. 1 for ink in the same places (a
-/// stroke edge one pixel off, as two rasterisers draw it, still counts), 0 when either image
-/// shows no ink, or for images of different sizes or malformed buffers.
-///
-/// SSIM alone cannot carry the calibration: its luminance term barely notices a faint stroke
-/// on paper (a window of grey 244.6 against white 255 scores 0.999), so a fit against a blank
-/// device could pass by drawing its pen just below paper. Ink that is not where the device's is
-/// scores 0 here, whatever its shade.
-pub(super) fn ink_overlap(a: &RgbaImage, b: &RgbaImage) -> f64 {
-    if a.width != b.width || a.height != b.height {
-        return 0.0;
-    }
-    let (Some(x), Some(y)) = (luminance(a), luminance(b)) else {
-        return 0.0;
-    };
-    let (w, h) = (a.width as usize, a.height as usize);
-    let ink_x: Vec<bool> = x.iter().map(|p| *p < INK_LEVEL).collect();
-    let ink_y: Vec<bool> = y.iter().map(|q| *q < INK_LEVEL).collect();
-    let total = ink_x.iter().filter(|v| **v).count() + ink_y.iter().filter(|v| **v).count();
-    if total == 0 {
-        return 0.0;
-    }
-    // True when `mask` has ink within one pixel (the 3 × 3 neighbourhood) of `(r, c)`.
-    let near = |mask: &[bool], r: usize, c: usize| {
-        (r.saturating_sub(1)..(r + 2).min(h)).any(|rr| {
-            (c.saturating_sub(1)..(c + 2).min(w))
-                .any(|cc| mask.get(rr * w + cc).copied().unwrap_or(false))
-        })
-    };
-    let mut covered = 0_usize;
-    for (mine, other) in [(&ink_x, &ink_y), (&ink_y, &ink_x)] {
-        for (i, _) in mine.iter().enumerate().filter(|(_, v)| **v) {
-            if near(other, i / w, i % w) {
-                covered += 1;
-            }
-        }
-    }
-    covered as f64 / total as f64
 }
 
 #[cfg(test)]
@@ -422,89 +463,129 @@ mod tests {
         })
     }
 
+    /// A 60 × 40 white page with a stroke of colour `rgb` at x = `from..to`.
+    fn coloured(from: u32, to: u32, rgb: [u8; 3]) -> RgbaImage {
+        let mut data = Vec::with_capacity(60 * 40 * 4);
+        for _ in 0..40 {
+            for x in 0..60 {
+                let [r, g, b] = if (from..to).contains(&x) {
+                    rgb
+                } else {
+                    [255; 3]
+                };
+                data.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        RgbaImage {
+            width: 60,
+            height: 40,
+            data,
+            approximated: false,
+        }
+    }
+
     #[test]
-    fn ink_ssim_scores_only_windows_near_ink() {
+    fn the_ink_score_counts_only_windows_near_ink() {
         let clean = stroke(|_, _| 255);
-        assert_eq!(ink_ssim(&clean, &clean), 1.0);
+        let s = ink_score(&clean, &clean);
+        assert_eq!((s.ssim, s.overlap, s.tone, s.value()), (1.0, 1.0, 1.0, 1.0));
         // Paper texture far from the stroke (still lighter than INK_LEVEL) costs the plain score
         // but not the score over ink.
         let grainy = stroke(|x, y| {
             if x > 40 {
-                246 + ((x * 7 + y * 3) % 9) as u8
+                251 + ((x * 7 + y * 3) % 5) as u8
             } else {
                 255
             }
         });
-        assert!(ssim(&clean, &grainy) < 0.99, "{}", ssim(&clean, &grainy));
-        assert_eq!(ink_ssim(&clean, &grainy), 1.0);
-        // A blank page against the stroke: every counted window lacks the stroke.
-        let blank = img(60, 40, |_, _| 255);
-        let s = ink_ssim(&blank, &clean);
-        assert!(s < 0.2 && s == ink_ssim(&clean, &blank), "{s}");
-        assert!(
-            ssim(&blank, &clean) > s,
-            "the plain score is lifted by the paper"
-        );
-        // A wider stroke scores below 1, above the blank page.
+        assert!(ssim(&clean, &grainy) < 0.995, "{}", ssim(&clean, &grainy));
+        assert_eq!(ink_score(&clean, &grainy).value(), 1.0);
+        // A wider stroke scores below 1 on every factor but the overlap (its edge is one pixel
+        // off).
         let wide = img(60, 40, |x, _| if (19..25).contains(&x) { 0 } else { 255 });
-        let w = ink_ssim(&clean, &wide);
-        assert!(w < 1.0 && w > s, "{w}");
+        let w = ink_score(&clean, &wide);
+        assert!(w.ssim < 1.0 && w.tone < 1.0 && w.overlap == 1.0, "{w:?}");
+        assert_eq!(w, ink_score(&wide, &clean), "symmetric");
     }
 
     #[test]
-    fn ink_ssim_without_ink_sizes_or_bytes_is_zero() {
+    fn a_blank_or_faint_image_against_ink_scores_zero() {
+        let clean = stroke(|_, _| 255);
         let blank = img(60, 40, |_, _| 255);
-        assert_eq!(ink_ssim(&blank, &blank), 0.0, "a crop must show ink");
-        let light = img(60, 40, |x, _| if x == 30 { 246 } else { 255 });
+        assert_eq!(ink_score(&blank, &clean).value(), 0.0);
         assert_eq!(
-            ink_ssim(&light, &blank),
+            ink_score(&blank, &blank).value(),
             0.0,
-            "lighter than INK_LEVEL is paper"
+            "a crop must show ink"
         );
-        assert_eq!(ink_ssim(&stroke(|_, _| 255), &img(59, 40, |_, _| 255)), 0.0);
+        // A stroke faded almost to paper against a blank page: SSIM over ink alone would be
+        // high; the overlap is 0 whatever the shade.
+        let faint = img(60, 40, |x, _| if (15..30).contains(&x) { 249 } else { 255 });
+        assert_eq!(ink_score(&faint, &blank).value(), 0.0);
+        let lighter = img(60, 40, |x, _| if x == 30 { 251 } else { 255 });
+        assert_eq!(ink_score(&lighter, &lighter).value(), 0.0, "251 is paper");
+    }
+
+    #[test]
+    fn the_overlap_tolerates_one_pixel_and_no_more() {
+        let clean = stroke(|_, _| 255);
+        let shifted = img(60, 40, |x, _| if (21..25).contains(&x) { 0 } else { 255 });
+        assert_eq!(ink_score(&clean, &shifted).overlap, 1.0);
+        let far = img(60, 40, |x, _| if (40..44).contains(&x) { 0 } else { 255 });
+        assert_eq!(ink_score(&clean, &far).overlap, 0.0);
+        let smudge = img(60, 40, |x, y| if x == 22 && y == 20 { 0 } else { 255 });
+        let s = ink_score(&clean, &smudge).overlap;
+        assert!(s > 0.0 && s < 0.1, "{s}");
+    }
+
+    #[test]
+    fn a_tone_error_costs_the_tone_factor_in_proportion() {
+        // A 10-pixel stroke at grey 180 against the same at 255 − 1.25 × 75: 25 % more ink.
+        let light = img(60, 40, |x, _| if (20..30).contains(&x) { 180 } else { 255 });
+        let dark = img(60, 40, |x, _| if (20..30).contains(&x) { 161 } else { 255 });
+        let s = ink_score(&light, &dark);
+        assert!((s.tone - 75.0 / 94.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.overlap, 1.0);
+        assert!(s.ssim > 0.97, "SSIM barely sees it: {s:?}");
+        assert!(s.value() < 0.82, "{s:?}");
+    }
+
+    #[test]
+    fn light_coloured_ink_shows_on_the_darkest_channel() {
+        // The palette yellow 0xFBF719 at the highlighter's 0.3 over white: (254, 253, 186).
+        let yellow = coloured(20, 35, [254, 253, 186]);
+        let lum = 0.299 * 254.0 + 0.587 * 253.0 + 0.114 * 186.0;
+        assert!(
+            255.0 - lum < 10.0,
+            "on luminance it is under 10 levels from paper: {lum}"
+        );
+        assert_eq!(ink_score(&yellow, &yellow).value(), 1.0);
+        assert_eq!(ink_score(&yellow, &coloured(0, 0, [0; 3])).value(), 0.0);
+        // At 25 % more opacity the blue channel is 255 − 1.25 × 69 ≈ 169: the tone factor sees it.
+        let deeper = coloured(20, 35, [254, 252, 169]);
+        let s = ink_score(&yellow, &deeper);
+        assert!(s.tone < 0.85 && s.overlap == 1.0, "{s:?}");
+        // Pink 0xFFC0CB at the shader's 0.1: (255, 249, 250), darkest channel 249 < INK_LEVEL.
+        let pink = coloured(20, 35, [255, 249, 250]);
+        assert_eq!(ink_score(&pink, &pink).value(), 1.0);
+    }
+
+    #[test]
+    fn the_ink_score_of_sizes_bytes_and_tiny_images() {
+        let clean = stroke(|_, _| 255);
+        assert_eq!(ink_score(&clean, &img(59, 40, |_, _| 0)).value(), 0.0);
         let mut short = stroke(|_, _| 255);
         short.data.pop();
-        assert_eq!(ink_ssim(&short, &stroke(|_, _| 255)), 0.0);
-        // Under 11 pixels: one window over the whole image when it holds ink.
-        let tiny = img(8, 8, |x, _| if x < 2 { 0 } else { 255 });
-        assert_eq!(ink_ssim(&tiny, &tiny), 1.0);
+        assert_eq!(ink_score(&short, &clean).value(), 0.0);
         assert_eq!(
-            ink_ssim(&img(8, 8, |_, _| 255), &img(8, 8, |_, _| 255)),
+            ink_score(&img(0, 0, |_, _| 0), &img(0, 0, |_, _| 0)).value(),
             0.0
         );
-        // Ink only in the border no window centre reaches (columns 0..2) counts nowhere.
+        // Under 11 pixels: one window over the whole image.
+        let tiny = img(8, 8, |x, _| if x < 2 { 0 } else { 255 });
+        assert_eq!(ink_score(&tiny, &tiny).value(), 1.0);
+        // Ink only in the border no window centre reaches (columns 0..2): no window counts.
         let edge = img(60, 40, |x, _| if x < 2 { 0 } else { 255 });
-        assert_eq!(ink_ssim(&edge, &edge), 0.0);
-    }
-
-    #[test]
-    fn ink_overlap_needs_ink_in_the_same_places_within_a_pixel() {
-        let clean = stroke(|_, _| 255);
-        assert_eq!(ink_overlap(&clean, &clean), 1.0);
-        // One pixel to the side, as another rasteriser may draw the edge: still all covered.
-        let shifted = img(60, 40, |x, _| if (21..25).contains(&x) { 0 } else { 255 });
-        assert_eq!(ink_overlap(&clean, &shifted), 1.0);
-        // Far away: none of it.
-        let far = img(60, 40, |x, _| if (40..44).contains(&x) { 0 } else { 255 });
-        assert_eq!(ink_overlap(&clean, &far), 0.0);
-        // Blank, or a stroke faded almost to paper against a blank page: 0, however faint.
-        let blank = img(60, 40, |_, _| 255);
-        assert_eq!(ink_overlap(&clean, &blank), 0.0);
-        let faint = img(60, 40, |x, _| if (15..30).contains(&x) { 244 } else { 255 });
-        assert_eq!(ink_overlap(&faint, &blank), 0.0);
-        assert!(
-            ink_ssim(&faint, &blank) > 0.5,
-            "why SSIM alone is not enough"
-        );
-        // A smudge where the device shows the stroke covers almost none of the stroke.
-        let smudge = img(60, 40, |x, y| if x == 22 && y == 20 { 0 } else { 255 });
-        let s = ink_overlap(&clean, &smudge);
-        assert!(s > 0.0 && s < 0.1, "{s}");
-        // Sizes and bytes.
-        assert_eq!(ink_overlap(&clean, &img(59, 40, |_, _| 0)), 0.0);
-        let mut short = stroke(|_, _| 255);
-        short.data.pop();
-        assert_eq!(ink_overlap(&short, &clean), 0.0);
-        assert_eq!(ink_overlap(&img(0, 0, |_, _| 0), &img(0, 0, |_, _| 0)), 0.0);
+        assert_eq!(ink_score(&edge, &edge).ssim, 0.0);
     }
 }

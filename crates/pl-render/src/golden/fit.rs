@@ -156,10 +156,6 @@ pub(crate) fn nelder_mead(
             replace(&mut simplex, xc, fc);
             continue;
         }
-        if fr < f_worst {
-            // The reflected point still beats the worst vertex: keep it rather than lose it.
-            replace(&mut simplex, xr, fr);
-        }
         // Shrink every vertex towards the best one; a vertex is replaced only once evaluated.
         let x_best = simplex.first().map(|v| v.0.clone()).unwrap_or_default();
         for vertex in simplex.iter_mut().skip(1) {

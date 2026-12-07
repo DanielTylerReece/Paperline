@@ -226,3 +226,12 @@ pub fn epub_style_annotated() -> (Vec<u8>, Vec<ExportPage>) {
     };
     (pdf::epub_style_pdf(1, 1), vec![pdf_page(0, b)])
 }
+
+/// Case `calib_guide_highlighter` (Task C11b): the calibration guide's widest page (the
+/// highlighter's five columns of boxes), as `pl_render::golden::calib::guide_pages` builds it
+/// for `examples/calib_guide.rs`.
+pub fn calib_guide_highlighter() -> ExportPage {
+    let mut pages = pl_render::golden::calib::guide_pages();
+    assert!(pages.len() > 7, "the guide has a highlighter page");
+    pages.swap_remove(7)
+}

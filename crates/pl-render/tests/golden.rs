@@ -259,13 +259,7 @@ fn case_page(case: &str) -> (ExportPage, Option<Vec<u8>>, u32) {
         "dense_20000" => (golden_pages::dense_20000(), None, 702),
         "typed_lines" => (golden_pages::typed_lines(), None, 702),
         "image_page" => (golden_pages::image_page(), None, 702),
-        // Task C11b: the widest page of the calibration guide (five columns), built by the
-        // library itself, as `examples/calib_guide.rs` exports it.
-        "calib_guide_highlighter" => (
-            pl_render::golden::calib::guide_pages().swap_remove(7),
-            None,
-            702,
-        ),
+        "calib_guide_highlighter" => (golden_pages::calib_guide_highlighter(), None, 702),
         "pdf_text_annotated" => {
             let (page, source) = first(golden_pages::pdf_text_annotated());
             (page, source, 612)

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use pl_render::export::RgbaImage;
 use pl_render::golden::calib::{
-    CalibPage, FitReport, GuideBox, Pass, fit_pen, guide_layout, guide_pages, scrub_rm,
+    CalibPage, FitReport, GuideBox, Pass, fit_order, fit_pen, guide_layout, guide_pages, scrub_rm,
 };
 use pl_render::pens::PenRegistry;
 
@@ -27,10 +27,22 @@ pub struct Pair {
     pub png: PathBuf,
 }
 
+/// A stem a committed calibration pair may have: 1 to 48 of `a-z`, `0-9` and `-`, and not shaped
+/// like a UUID (32 hex digits, with or without the four dashes), so a tablet page id or a
+/// notebook's name is never committed as a file name.
+fn safe_stem(stem: &str) -> bool {
+    let allowed = (1..=48).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    let hex: String = stem.chars().filter(|c| *c != '-').collect();
+    let uuid_like = hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit());
+    allowed && !uuid_like
+}
+
 /// The pairs in `dir`, sorted by stem. Every entry must be a regular file (not a directory or a
-/// symbolic link) named `<stem>.rm` or `<stem>.png` with a non-empty UTF-8 stem, and have its
-/// partner; anything else is refused, naming the first such entry
-/// ("<name>: not a calibration pair").
+/// symbolic link) named `<stem>.rm` or `<stem>.png` with a [`safe_stem`], and have its partner;
+/// anything else is refused, naming the first such entry ("<name>: not a calibration pair").
 pub fn pairs(dir: &Path) -> Result<Vec<Pair>, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut rms = std::collections::BTreeSet::new();
@@ -54,7 +66,7 @@ pub fn pairs(dir: &Path) -> Result<Vec<Pair>, String> {
                 .or_else(|| n.strip_suffix(".png").map(|s| (s, false)))
         });
         match parsed {
-            Some((stem, is_rm)) if regular && !stem.is_empty() => {
+            Some((stem, is_rm)) if regular && safe_stem(stem) => {
                 if is_rm {
                     rms.insert(stem.to_owned());
                 } else {
@@ -213,34 +225,9 @@ pub struct DirFit {
     pub toml: Option<String>,
 }
 
-/// Every tool drawn on `pages` (live lines of every layer and group), ascending.
-fn tools(pages: &[CalibPage]) -> Result<Vec<u32>, String> {
-    use pl_format::rm::scene::ItemView;
-    fn walk(items: &[ItemView<'_>], out: &mut std::collections::BTreeSet<u32>) {
-        for item in items {
-            match item {
-                ItemView::Line(l) => {
-                    out.insert(l.line.tool);
-                }
-                ItemView::Group(g) => walk(&g.items, out),
-                ItemView::Glyph(_) | ItemView::Image(_) => {}
-            }
-        }
-    }
-    let mut out = std::collections::BTreeSet::new();
-    for (i, page) in pages.iter().enumerate() {
-        let file = pl_format::rm::file::RmFile::parse(&page.rm)
-            .map_err(|e| format!("page {}: {e}", i + 1))?;
-        let scene = file.scene().map_err(|e| format!("page {}: {e}", i + 1))?;
-        for layer in scene.layers() {
-            walk(&layer.items, &mut out);
-        }
-    }
-    Ok(out.into_iter().collect())
-}
-
-/// Fits every tool drawn on `pages` with [`fit_pen`] (`max_evals` each), threading the file
-/// through the fits, so each pen starts from the values before it.
+/// Fits every pen drawn on `pages` with [`fit_pen`] (`max_evals` each) in [`fit_order`] (each pen
+/// once, the erasers after the drawing pens whose strokes they show on), threading the file
+/// through the fits, so each pen starts from the values the fits before it found.
 pub fn fit_dir(pages: &[CalibPage], toml: &str, max_evals: u32) -> Result<DirFit, String> {
     let start = PenRegistry::from_toml(toml).map_err(|e| e.to_string())?;
     let version = start
@@ -249,7 +236,7 @@ pub fn fit_dir(pages: &[CalibPage], toml: &str, max_evals: u32) -> Result<DirFit
         .ok_or("version cannot be raised")?;
     let mut current = toml.to_owned();
     let mut rows = Vec::new();
-    for tool in tools(pages)? {
+    for tool in fit_order(toml, pages).map_err(|e| e.to_string())? {
         match fit_pen(&current, tool, pages, max_evals) {
             Ok((fitted, report)) => {
                 current = fitted;

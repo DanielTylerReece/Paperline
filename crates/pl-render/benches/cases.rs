@@ -923,6 +923,15 @@ macro_rules! cases {
                 setup: pl_format::fixtures::pen_matrix_page(1),
                 run: |rm: &Vec<u8>| pl_render::golden::calib::note_page(rm),
             }
+            calib_fit_order => pl_render::golden::calib::fit_order {
+                // The bundled pen file and the pen matrix page (nine pens): the tools to fit, one
+                // per pen, erasers last. Devices are not read: an empty raster stands in.
+                setup: (
+                    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pen-models.toml")).unwrap(),
+                    vec![pl_render::golden::calib::CalibPage { rm: pl_format::fixtures::pen_matrix_page(1), device: pl_render::export::RgbaImage { width: 0, height: 0, data: Vec::new(), approximated: false } }],
+                ),
+                run: |p: &(String, Vec<pl_render::golden::calib::CalibPage>)| pl_render::golden::calib::fit_order(&p.0, &p.1),
+            }
             // --- end c11 ---
             // --- c12: spike 2 ---
             // --- end c12 ---
