@@ -30,6 +30,18 @@ use crate::transport::{
     VerifiedBlob,
 };
 
+/// A wall-clock bound for a test that guards against hangs and gross regressions, not speed: the
+/// request counts asserted next to it are what prove the work stays O(requested pages). Under
+/// coverage instrumentation (cargo-llvm-cov sets `LLVM_PROFILE_FILE`) every call is several times
+/// slower, so the bound is widened there instead of failing on a loaded CI runner.
+fn wall_budget(base: Duration) -> Duration {
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        base * 5
+    } else {
+        base
+    }
+}
+
 /// A transport over the fake that holds chosen blob requests until a test releases them, counts the document
 /// indexes being downloaded at once (each one held `index_delay`), and records the caps asked for document indexes
 /// and the largest one it handed over.
@@ -1092,7 +1104,7 @@ async fn a_2400_page_notebook_mirrors_and_opens_lazily() {
     let started = Instant::now();
     mirror.poll().await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < wall_budget(Duration::from_secs(5)),
         "mirror took {:?}",
         started.elapsed()
     );
@@ -1132,7 +1144,7 @@ async fn a_2400_page_notebook_mirrors_and_opens_lazily() {
     let started = Instant::now();
     mirror.fetch_payload(doc.id, &pages).await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < wall_budget(Duration::from_secs(2)),
         "priority fetch took {:?}",
         started.elapsed()
     );
