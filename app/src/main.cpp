@@ -97,19 +97,24 @@ void armSmoke(QQmlApplicationEngine &engine)
 }
 
 // The bundled fonts (spec §8.9): $PAPERLINE_FONT_DIR, else an installed tree's
-// ../share/paperline/fonts, else the copy next to the build.
+// ../share/paperline/fonts, else (development builds only) the copy next to the build.
 QString fontDir()
 {
-    const QString fromEnv = qEnvironmentVariable("PAPERLINE_FONT_DIR");
-    if (!fromEnv.isEmpty()) {
-        return fromEnv;
+    QString dir = qEnvironmentVariable("PAPERLINE_FONT_DIR");
+    if (!dir.isEmpty()) {
+        return dir;
     }
     const QFileInfo installed(
         QCoreApplication::applicationDirPath() + QStringLiteral("/../share/paperline/fonts"));
     if (installed.isDir()) {
-        return installed.canonicalFilePath();
+        dir = installed.canonicalFilePath();
     }
-    return QStringLiteral(PAPERLINE_DEV_FONT_DIR);
+#ifdef PAPERLINE_DEV_FONT_DIR
+    else {
+        dir = QStringLiteral(PAPERLINE_DEV_FONT_DIR);
+    }
+#endif
+    return dir;
 }
 
 // Registers every font file of `dir` with Qt; returns how many loaded.
@@ -198,12 +203,18 @@ int main(int argc, char *argv[])
     }
     const QString dataRoot = parser.value(dataRootOption);
 
-    // One Paperline per user and data root.
+    // One Paperline per user and data root. An instance that is quitting still holds its socket
+    // without answering until it exits (engine teardown, core shutdown): when the first one does
+    // not answer, try once more to become the first before saying it is running.
     paperline::SingleInstance guard(paperline::SingleInstance::socketPath(dataRoot));
-    if (!guard.listen()) {
+    bool first = guard.listen();
+    if (!first) {
         if (guard.notifyRunning(2000)) {
             return EXIT_SUCCESS; // the first instance raises its window
         }
+        first = guard.listen();
+    }
+    if (!first) {
         qCritical("paperline: Paperline is already running");
         if (!smoke) {
             QQmlApplicationEngine notice;

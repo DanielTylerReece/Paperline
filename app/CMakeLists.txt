@@ -43,7 +43,11 @@ qt_add_shaders(paperline_ui "paperline_shaders"
 )
 target_include_directories(paperline_ui PUBLIC src ${CMAKE_SOURCE_DIR}/crates/pl_bridge/include)
 target_link_libraries(paperline_ui PUBLIC Qt::Quick Qt::QuickControls2 Qt::Svg pl_bridge paperline_style)
-target_compile_definitions(paperline_ui PUBLIC PAPERLINE_DEV_FONT_DIR="${PAPERLINE_FONT_BUILD_DIR}")
+# Development builds (test seams on) also find the fonts next to the build tree; packaging turns the
+# seams off, so no build path is compiled into a released binary.
+if(PAPERLINE_TEST_SEAMS)
+  target_compile_definitions(paperline_ui PUBLIC PAPERLINE_DEV_FONT_DIR="${PAPERLINE_FONT_BUILD_DIR}")
+endif()
 
 # The bundled fonts (spec §8.9): copied next to the build for development and tests, installed for
 # packages. main.cpp loads them from PAPERLINE_FONT_DIR, ../share/paperline/fonts or this directory.

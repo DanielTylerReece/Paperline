@@ -23,6 +23,7 @@ pub mod qobject {
 
     unsafe extern "C++Qt" {
         include!("paperline/instance_singleton.h");
+        /// `paperline::bridge::DeviceControllerBase`: a QObject with Q_OBJECT, derived from
         /// `paperline::InstanceSingleton<DeviceController>`.
         #[qobject]
         #[namespace = "paperline::bridge"]

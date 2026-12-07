@@ -6,6 +6,8 @@
 
 #include <sys/types.h>
 
+#include <cstdint>
+
 class QSocketNotifier;
 
 namespace paperline {
@@ -45,7 +47,7 @@ signals:
     void raiseRequested();
 
 private:
-    enum class Probe { Answered, NoListener, Silent };
+    enum class Probe : std::uint8_t { Answered, NoListener, Silent };
     Probe probe(int timeoutMs);
     void acceptPending();
     void stopListening();
@@ -53,6 +55,7 @@ private:
     QString m_path;
     int m_listenFd = -1;
     QSocketNotifier *m_listenNotifier = nullptr;
+    bool m_acceptErrorLogged = false;
     // The socket file this instance created (removed at exit only if it is still that file).
     dev_t m_dev = 0;
     ino_t m_ino = 0;

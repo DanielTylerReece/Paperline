@@ -191,9 +191,13 @@ impl Core {
     /// pens, the sync hub; then, on the runtime, the keyring and (if a server is configured) the
     /// sync engine, which opens the cached catalogue before any network (B6). A log directory that
     /// cannot be opened (a read-only state directory) does not stop the app: logs then go to stderr.
+    /// A `root` (`--data-root`) is created if missing; one that is not a directory fails the start.
     pub(crate) fn start(cfg: CoreConfig) -> Result<Arc<Core>, CoreError> {
         let paths = match &cfg.root {
-            Some(root) => Paths::for_tests(root),
+            Some(root) => {
+                std::fs::create_dir_all(root).map_err(CoreError::Io)?;
+                Paths::for_tests(root)
+            }
             None => Paths::from_env().map_err(CoreError::Paths)?,
         };
         let log = match logging::init(&paths.logs_dir()) {

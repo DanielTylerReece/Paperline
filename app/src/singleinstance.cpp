@@ -2,6 +2,7 @@
 #include "singleinstance.h"
 
 #include <QtCore/QByteArray>
+#include <QtCore/QByteArrayView>
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
 #include <QtCore/QEventLoop>
@@ -25,8 +26,8 @@ namespace paperline {
 
 namespace {
 
-const QByteArray kRaise = QByteArrayLiteral("raise\n");
-const QByteArray kOk = QByteArrayLiteral("ok\n");
+constexpr QByteArrayView kRaise("raise\n");
+constexpr QByteArrayView kOk("ok\n");
 // A request or a reply is one short line; a peer that sends more without a newline is dropped.
 constexpr qsizetype kMaxLine = 64;
 // How long a launch waits for another launch that is between its probe and its listen.
@@ -35,6 +36,8 @@ constexpr int kLockWaitMs = 3000;
 constexpr int kProbeMs = 500;
 // A connection that has not sent its request after this long is closed.
 constexpr int kRequestTimeoutMs = 5000;
+// How long accepting pauses after the socket ran out of descriptors or memory.
+constexpr int kAcceptRetryMs = 1000;
 
 // Owns a file descriptor.
 class Fd
@@ -116,11 +119,11 @@ QString runtimeDirectory()
     if (!qEnvironmentVariableIsEmpty("XDG_RUNTIME_DIR")) {
         return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     }
-    const QString dir = QDir::tempPath() + QStringLiteral("/paperline-runtime-%1").arg(::getuid());
+    QString dir = QDir::tempPath() + QStringLiteral("/paperline-runtime-%1").arg(::getuid());
     QDir().mkdir(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     struct stat st = {};
     if (::lstat(QFile::encodeName(dir).constData(), &st) != 0 || !S_ISDIR(st.st_mode)
-        || st.st_uid != ::geteuid() || (st.st_mode & 077) != 0) {
+        || st.st_uid != ::geteuid() || (st.st_mode & 077U) != 0) {
         return {};
     }
     return dir;
@@ -155,8 +158,7 @@ private:
         const qsizetype end = m_request.indexOf('\n');
         const bool raise = end >= 0 && m_request.first(end + 1) == kRaise;
         if (raise) {
-            (void)::send(
-                m_fd.get(), kOk.constData(), static_cast<size_t>(kOk.size()), MSG_NOSIGNAL);
+            (void)::send(m_fd.get(), kOk.data(), static_cast<size_t>(kOk.size()), MSG_NOSIGNAL);
         }
         finish(); // one request per connection: whatever follows it is not read
         if (raise) {
@@ -199,7 +201,7 @@ QString SingleInstance::socketPath(const QString &dataRoot)
         name += QLatin1Char('-') + QString::fromLatin1(digest);
     }
     const QString path = dir + name + QStringLiteral(".sock");
-    sockaddr_un address;
+    sockaddr_un address{};
     return unixAddress(path, address) ? path : QString(); // too long for an AF_UNIX address
 }
 
@@ -232,7 +234,7 @@ bool SingleInstance::listen()
     if (probe(kProbeMs) != Probe::NoListener) {
         return false; // a live instance holds the socket, even if it does not answer
     }
-    sockaddr_un address;
+    sockaddr_un address{};
     if (!unixAddress(m_path, address)) {
         return false;
     }
@@ -268,9 +270,30 @@ void SingleInstance::acceptPending()
         const int fd = ::accept4(m_listenFd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd >= 0) {
             new Connection(fd, this);
-        } else if (errno != EINTR) {
-            return; // none left (EAGAIN), or an error on one connection
+            continue;
         }
+        const int error = errno;
+        if (error == EINTR || error == ECONNABORTED || error == EPROTO) {
+            continue; // interrupted, or one connection went away before it was taken
+        }
+        if (error == EAGAIN || error == EWOULDBLOCK) {
+            return; // none left
+        }
+        // Out of descriptors or memory (EMFILE, ENFILE, ENOBUFS, ENOMEM): the pending connection
+        // stays queued and the level-triggered notifier would fire again at once, so pause it.
+        if (!m_acceptErrorLogged) {
+            m_acceptErrorLogged = true;
+            qWarning("paperline: the single-instance socket cannot accept a connection (%s); "
+                     "retrying every second",
+                std::strerror(error));
+        }
+        m_listenNotifier->setEnabled(false);
+        QTimer::singleShot(kAcceptRetryMs, this, [this] {
+            if (m_listenNotifier != nullptr) {
+                m_listenNotifier->setEnabled(true);
+            }
+        });
+        return;
     }
 }
 
@@ -293,7 +316,7 @@ void SingleInstance::stopListening()
 
 SingleInstance::Probe SingleInstance::probe(int timeoutMs)
 {
-    sockaddr_un address;
+    sockaddr_un address{};
     if (!unixAddress(m_path, address)) {
         return Probe::NoListener;
     }
@@ -308,7 +331,7 @@ SingleInstance::Probe SingleInstance::probe(int timeoutMs)
         return error == ENOENT || error == ECONNREFUSED || error == ENOTSOCK ? Probe::NoListener
                                                                              : Probe::Silent;
     }
-    if (::send(fd.get(), kRaise.constData(), static_cast<size_t>(kRaise.size()), MSG_NOSIGNAL)
+    if (::send(fd.get(), kRaise.data(), static_cast<size_t>(kRaise.size()), MSG_NOSIGNAL)
         != static_cast<ssize_t>(kRaise.size())) {
         return Probe::Silent;
     }

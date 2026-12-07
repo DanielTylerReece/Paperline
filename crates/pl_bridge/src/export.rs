@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `ExportController` (contract C7 + CR-E1-8): exports documents to PDF, PNG, SVG or `.rmdoc` off
+//! `ExportController` (contract C7): exports documents to PDF, PNG, SVG or `.rmdoc` off
 //! the GUI thread. Thin shell over `logic::export` (Task E15 fills the bodies; this declaration is
 //! final).
 use core::pin::Pin;
@@ -26,6 +26,7 @@ pub mod qobject {
 
     unsafe extern "C++Qt" {
         include!("paperline/instance_singleton.h");
+        /// `paperline::bridge::ExportControllerBase`: a QObject with Q_OBJECT, derived from
         /// `paperline::InstanceSingleton<ExportController>`.
         #[qobject]
         #[namespace = "paperline::bridge"]

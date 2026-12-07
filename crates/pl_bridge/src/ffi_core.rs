@@ -63,8 +63,10 @@ use ffi::{CoreStartConfig, CoreStartResult};
 /// The settings key of the documents open at exit (CR-E1-11).
 pub(crate) const OPEN_DOCUMENTS: &str = "ui.open_documents";
 
+/// A document id in its one text form, lowercase and hyphenated as `uuid::Uuid` displays it (the
+/// form every `DocId` takes), so one document never gets two `window.<id>.*` settings keys.
 fn is_doc_id(s: &str) -> bool {
-    uuid::Uuid::parse_str(s).is_ok()
+    uuid::Uuid::parse_str(s).is_ok_and(|id| id.hyphenated().to_string() == s)
 }
 
 fn reopen_list(core: &Core) -> Vec<String> {
@@ -257,9 +259,39 @@ mod tests {
     #[test]
     fn a_doc_id_is_a_uuid_and_nothing_else() {
         assert!(is_doc_id(DOC_TEST));
-        for bad in ["../x", "", "a,b"] {
+        for bad in [
+            "../x",
+            "",
+            "a,b",
+            // Other forms uuid parses: simple, braced, URN, upper case.
+            "11111111222243338444555555555555",
+            "{11111111-2222-4333-8444-555555555555}",
+            "urn:uuid:11111111-2222-4333-8444-555555555555",
+            "AAAAAAAA-2222-4333-8444-555555555555",
+        ] {
             assert!(!is_doc_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_start_reports_only_the_kind_and_installs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // A data root that is a regular file: the core cannot start there.
+        let file = dir.path().join("private-data-root");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let started = core_start(&CoreStartConfig {
+            root: file.display().to_string(),
+            font_dir: "/nonexistent-paperline-fonts".to_owned(),
+        });
+        assert!(!started.ok);
+        assert_eq!(started.message, "io: AlreadyExists");
+        assert!(
+            !started.message.contains("private-data-root") && !started.message.contains('/'),
+            "no path in {:?}",
+            started.message
+        );
+        assert!(started.reopen.is_empty());
+        assert!(app_core::current().is_none(), "nothing installed");
     }
 
     #[test]

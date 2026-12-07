@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `PairingController` (contract C7): server choice, probe, CA trust and the one-time-code pairing.
-//! Thin shell over `logic::pairing` (Task E4 fills the bodies; this declaration is final).
+//! `PairingController` (contract C7 + CR-E1-4): server choice, probe, CA trust and the one-time-code
+//! pairing. Thin shell over `logic::pairing` (Task E4 fills the bodies; this declaration is final).
 use core::pin::Pin;
 
 use cxx_qt_lib::QString;
@@ -19,6 +19,7 @@ pub mod qobject {
 
     unsafe extern "C++Qt" {
         include!("paperline/instance_singleton.h");
+        /// `paperline::bridge::PairingControllerBase`: a QObject with Q_OBJECT, derived from
         /// `paperline::InstanceSingleton<PairingController>`.
         #[qobject]
         #[namespace = "paperline::bridge"]

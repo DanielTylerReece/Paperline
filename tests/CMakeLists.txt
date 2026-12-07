@@ -65,12 +65,13 @@ paperline_qt_test(tst_accessibility)              # E16 (part 2)
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,
 # critical or fatal message (QML or C++); QT_FORCE_STDERR_LOGGING keeps those messages in the output. --data-root keeps
-# its settings, caches and logs in the build tree (and its keyring in memory).
+# its settings, caches and logs in the build tree (and its keyring in memory); XDG_CACHE_HOME keeps Qt's own caches
+# there too.
 # Scope: messages from argument parsing up to the first frame, plus the engine and window teardown. Warnings that only
 # later timers, animations or input would trigger are out of scope, and so is QGuiApplication's own construction.
 add_test(NAME app_smoke COMMAND paperline --smoke --data-root ${CMAKE_BINARY_DIR}/test-data/app_smoke)
 set_tests_properties(app_smoke PROPERTIES
-  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR}"
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/app_smoke-cache"
   TIMEOUT 60)
 add_test(NAME fonts_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fonts.test.sh)
 

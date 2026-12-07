@@ -36,9 +36,18 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         const QImage image = window.grabWindow();
         QCOMPARE(image.pixelColor(32, 32), QColor(255, 0, 0));
+        // The backend scripts/test-gpu.sh asked for, not a fallback (and never the software
+        // renderer).
+        const QByteArray requested = qgetenv("QSG_RHI_BACKEND");
         const auto api = window.rendererInterface()->graphicsApi();
-        QVERIFY2(api == QSGRendererInterface::Vulkan || api == QSGRendererInterface::OpenGL,
-            "an RHI backend, not the software renderer");
+        if (requested == "vulkan") {
+            QCOMPARE(api, QSGRendererInterface::Vulkan);
+        } else if (requested == "opengl") {
+            QCOMPARE(api, QSGRendererInterface::OpenGL);
+        } else {
+            QFAIL(qPrintable(QStringLiteral("QSG_RHI_BACKEND must be vulkan or opengl, not '%1'")
+                    .arg(QString::fromLatin1(requested))));
+        }
     }
 };
 

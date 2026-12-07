@@ -3,13 +3,20 @@
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QLockFile>
+#include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtTest/QSignalSpy>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <optional>
+#include <thread>
 
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -66,6 +73,12 @@ public:
     {
         const auto size = std::strlen(text);
         return ::send(m_fd, text, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
+    }
+    // As if the process died: the descriptor goes, the socket file stays.
+    void abandon()
+    {
+        close();
+        m_owner = false;
     }
 
 private:
@@ -153,6 +166,117 @@ private slots:
         QVERIFY(second.notifyRunning(2000));
     }
 
+    void the_socket_of_a_crashed_instance_is_replaced()
+    {
+        QTemporaryDir root;
+        const QString path = pathFor(root);
+        RawSocket crashed = RawSocket::listening(path);
+        QVERIFY(crashed.ok());
+        crashed.abandon(); // the process died: a socket file nobody listens on
+        struct stat st = {};
+        QCOMPARE(::lstat(QFile::encodeName(path).constData(), &st), 0);
+        QVERIFY(S_ISSOCK(st.st_mode));
+        SingleInstance first(path);
+        QVERIFY(first.listen());
+        SingleInstance second(path);
+        QVERIFY(second.notifyRunning(2000));
+    }
+
+    void the_socket_is_private_to_the_user()
+    {
+        QTemporaryDir root;
+        const QString path = pathFor(root);
+        SingleInstance first(path);
+        QVERIFY(first.listen());
+        struct stat st = {};
+        QCOMPARE(::lstat(QFile::encodeName(path).constData(), &st), 0);
+        QVERIFY(S_ISSOCK(st.st_mode));
+        QCOMPARE(st.st_mode & 0777U, 0600U);
+        QCOMPARE(st.st_uid, ::geteuid());
+    }
+
+    // main.cpp: a launch whose first try finds a silent instance (one that is quitting holds its
+    // socket without answering until it exits) tries listen() once more after notifyRunning fails.
+    void a_relaunch_while_the_first_is_quitting_becomes_the_first()
+    {
+        QTemporaryDir root;
+        const QString path = pathFor(root);
+        std::optional<RawSocket> quitting(RawSocket::listening(path));
+        QVERIFY(quitting->ok());
+        SingleInstance next(path);
+        QVERIFY(!next.listen());
+        QVERIFY(!next.notifyRunning(200));
+        quitting.reset(); // it exits
+        QVERIFY(next.listen());
+        SingleInstance later(path);
+        QVERIFY(later.notifyRunning(2000));
+    }
+
+    // Two launches at once (a double click): the other one holds the lock between its probe and its
+    // listen. This one waits for the lock and then finds it, instead of replacing its socket.
+    void two_launches_at_once_meet_at_the_lock()
+    {
+        QTemporaryDir root;
+        const QString path = pathFor(root);
+        QLockFile otherLock(path + QStringLiteral(".lock"));
+        QVERIFY(otherLock.tryLock(0));
+        std::optional<RawSocket> other;
+        std::thread otherLaunch([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            other.emplace(RawSocket::listening(path));
+            otherLock.unlock();
+        });
+        QElapsedTimer timer;
+        timer.start();
+        SingleInstance second(path);
+        const bool first = second.listen();
+        const qint64 waited = timer.elapsed();
+        otherLaunch.join();
+        QVERIFY2(!first, "the second launch replaced the socket of the first");
+        QVERIFY2(waited >= 250, qPrintable(QString::number(waited)));
+        QVERIFY(other.has_value() && other->ok());
+    }
+
+    // Out of descriptors, accept fails with EMFILE while the connection stays queued: accepting
+    // pauses (one warning, no busy loop) and resumes a second later.
+    void accepting_pauses_when_out_of_descriptors_and_resumes()
+    {
+        QTemporaryDir root;
+        const QString path = pathFor(root);
+        SingleInstance first(path);
+        QVERIFY(first.listen());
+        QSignalSpy raised(&first, &SingleInstance::raiseRequested);
+        const RawSocket client = RawSocket::connected(path);
+        QVERIFY(client.ok());
+        QVERIFY(client.send("raise\n"));
+        // The lowest free descriptor number becomes the limit: no new descriptor can be made.
+        const int lowest = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        QVERIFY(lowest >= 0);
+        ::close(lowest);
+        rlimit saved = {};
+        QCOMPARE(::getrlimit(RLIMIT_NOFILE, &saved), 0);
+        rlimit tight = saved;
+        tight.rlim_cur = static_cast<rlim_t>(lowest);
+        QTest::ignoreMessage(
+            QtWarningMsg, QRegularExpression(QStringLiteral("cannot accept a connection")));
+        QCOMPARE(::setrlimit(RLIMIT_NOFILE, &tight), 0);
+        const auto restore = qScopeGuard([&saved] { ::setrlimit(RLIMIT_NOFILE, &saved); });
+        rusage before = {};
+        ::getrusage(RUSAGE_THREAD, &before);
+        QTest::qWait(400);
+        rusage after = {};
+        ::getrusage(RUSAGE_THREAD, &after);
+        QCOMPARE(::setrlimit(RLIMIT_NOFILE, &saved), 0);
+        const auto ms = [](const rusage &u) {
+            return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000
+                + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000;
+        };
+        QCOMPARE(raised.count(), 0);
+        QVERIFY2(ms(after) - ms(before) < 200,
+            qPrintable(QStringLiteral("%1 ms of CPU while paused").arg(ms(after) - ms(before))));
+        QTRY_COMPARE_WITH_TIMEOUT(raised.count(), 1, 3000);
+    }
+
     void an_unresponsive_first_instance_is_reported()
     {
         QTemporaryDir root;
@@ -224,7 +348,7 @@ private slots:
         QCOMPARE(QFileInfo(path).absolutePath(), dir);
         struct stat st = {};
         QCOMPARE(::lstat(QFile::encodeName(dir).constData(), &st), 0);
-        QCOMPARE(st.st_mode & 0777, mode_t(0700));
+        QCOMPARE(st.st_mode & 0777U, 0700U);
         QCOMPARE(st.st_uid, ::geteuid());
         QVERIFY(::chmod(QFile::encodeName(dir).constData(), 0755) == 0);
         QCOMPARE(SingleInstance::socketPath(QString()), QString());

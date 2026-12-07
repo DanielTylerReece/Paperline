@@ -137,11 +137,18 @@ if(NOT PAPERLINE_VERSION STREQUAL PROJECT_VERSION)
     "'${PAPERLINE_VERSION}' ([workspace.package] in Cargo.toml); keep the two equal")
 endif()
 
+# The app and test C++ (not the generated bridge, which pl_bridge's cc build already compiles with
+# -Wall -Wextra) builds with -Wall -Wextra and no warning.
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
 # The bundled fonts next to the build (app/CMakeLists.txt copies them; main.cpp and the tests load them).
 set(PAPERLINE_FONT_BUILD_DIR ${CMAKE_BINARY_DIR}/share/paperline/fonts)
 add_subdirectory(app)
 
 include(CTest)
+if(BUILD_TESTING AND NOT PAPERLINE_TEST_SEAMS)
+  message(FATAL_ERROR "PAPERLINE_TEST_SEAMS=OFF (a release build) needs BUILD_TESTING=OFF: the C++ and QML tests "
+    "start the core through the test seams and need the fonts of the build tree")
+endif()
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()

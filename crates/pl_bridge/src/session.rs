@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `DocumentSession` (contract C7 + CR-E1-6): one open document, created per window by
+//! `DocumentSession` (contract C7 + CR-E1-8): one open document, created per window by
 //! `WindowManager`. Thin shell over `logic::session` and `logic::find` (Task E10 fills the bodies
 //! and assigns `session_id`; this declaration is final).
 use core::pin::Pin;

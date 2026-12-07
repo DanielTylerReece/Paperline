@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <QtCore/QFile>
 #include <QtCore/QTemporaryDir>
 #include <QtGui/QGuiApplication>
 #include <QtQml/qqmlextensionplugin.h>
@@ -18,7 +19,9 @@ Q_IMPORT_QML_PLUGIN(Paperline_StylePlugin)
 #endif
 
 // A core started in a temporary root (test seams on), plus the bridge singletons (Task E1). Tests
-// never touch the real XDG directories, the network or a tablet.
+// never touch the real XDG directories, the network or a tablet: the core's data lives under the
+// root, and so do Qt's own caches (QML disk cache, RHI pipeline and shader caches), because
+// $XDG_CACHE_HOME points there before any QML engine or window exists.
 class TestCore
 {
 public:
@@ -27,6 +30,7 @@ public:
         if (!m_root.isValid()) {
             qFatal("TestCore: no temporary directory");
         }
+        qputenv("XDG_CACHE_HOME", QFile::encodeName(m_root.path() + QStringLiteral("/qt-cache")));
         paperline::bridge::CoreStartConfig cfg;
         cfg.root = rust::String(m_root.path().toStdString());
         cfg.font_dir = rust::String(std::string(PAPERLINE_DEV_FONT_DIR));
