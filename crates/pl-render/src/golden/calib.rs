@@ -740,7 +740,7 @@ const ZERO_STEP: f64 = 0.05;
 /// In the synthetic derivation and the release tests:
 /// - false alarms: no gross change ever explained the true model's pages better (every gain at
 ///   most −0.0077 on pages drawn a quarter pixel off or with another grain texture, seeds
-///   40-42; at most −0.0241 after a fit to such pages);
+///   40-42; at most −0.0153 after a fit to such pages, release test, seed 70);
 /// - compensation: a negligible parameter's gross error lets a compensating gross-checked
 ///   parameter gain at most +0.0030 (paintbrush `tilt` against a `speed` error, seed 70);
 /// - detection: against a device with one gross-checked parameter at 0.5× or 2× (a quarter
