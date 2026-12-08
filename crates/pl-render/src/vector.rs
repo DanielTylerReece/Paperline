@@ -80,6 +80,8 @@ pub enum FontFace {
     PlexBoldItalic,
     /// IBM Plex Sans medium (Subheading 2).
     PlexMedium,
+    /// IBM Plex Sans medium italic (italic Subheading 2).
+    PlexMediumItalic,
     /// Source Serif 4 regular.
     SerifRegular,
     /// Source Serif 4 bold.
