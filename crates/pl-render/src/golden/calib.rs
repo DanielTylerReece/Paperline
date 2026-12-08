@@ -60,20 +60,22 @@ pub enum FrozenGate {
     /// A gross error fails the pen's threshold on its own.
     Threshold,
     /// A gross error passes the threshold; the fit's gross-error check
-    /// ([`FitReport::gross_errors`]) catches it and fails the pen.
+    /// ([`FitReport::gross_errors`]) catches it and fails the pen. Assigned when the check's
+    /// weakest detection gain for it (0.5× and 2×, pages drawn a quarter pixel off, seeds 40 and
+    /// 70) clears `GROSS_MARGIN` by 0.005 and the pen's false alarms sit 0.005 below it.
     GrossCheck,
     /// No calibration stroke shows the parameter: 0.5× and 2× render the synthetic pages
     /// exactly as the file's value does (the pencil's `cap`, a bound on the width that no
     /// stroke reaches). There is nothing to measure and nothing it changes.
     NoEffect,
-    /// Negligible at 226 dpi (Task C11b review round 3): a gross error changes the render less
-    /// than the score can tell from rasteriser differences. The gross-error check's weakest
-    /// detection gain for it is no larger than its pen's false-alarm magnitude (the closest to
-    /// zero any gross change came on the true model's pages), and 0.5× and 2× both score at or
-    /// above J, so the error costs less than a quarter-pixel offset or another grain texture
-    /// (ballpoint `i_speed`, paintbrush `speed`). The check still measures it
-    /// ([`FitReport::gross`]) for F5's re-derivation on device pages, but never fails the pen on
-    /// it.
+    /// Negligible at 226 dpi (Task C11b review rounds 3 and 4): a gross error changes the render
+    /// less than the score can tell from rasteriser differences. The gross-error check's weakest
+    /// detection gain for it does not clear `GROSS_MARGIN` by 0.005, and 0.5× and 2× both score at
+    /// or above J, so the error costs less than a quarter-pixel offset or another grain texture
+    /// (paintbrush `speed`). The check still measures it ([`FitReport::gross`]) for F5's
+    /// re-derivation on device pages, and the pen passes: the parameter never flags, and the
+    /// small gains its error induces in compensating gross-checked parameters (at most +0.0030)
+    /// stay below the margin.
     Negligible,
 }
 
@@ -91,11 +93,12 @@ pub enum FrozenGate {
 /// - a gross error, 0.5× or 2×, is caught or harmless, as its [`FrozenGate`] says: it fails the
 ///   pen's threshold (`Threshold`), or the gross-error check names it and fails the pen
 ///   (`GrossCheck`), or it changes no stroke at all (`NoEffect`), or it costs less than J and
-///   the check cannot tell it from rasteriser noise (`Negligible`, review round 3: a parameter
-///   is gross-checked only when its weakest detection gain exceeds its pen's false-alarm
-///   magnitude). A parameter whose gross errors
-///   the score sees clearly (both below J − 0.04) but which would pass the threshold is not
-///   frozen: the fit varies it (marker `tilt`, pencil `pressure`, paintbrush `l_speed` and
+///   the check cannot tell it from rasteriser noise (`Negligible`). Review round 4's rule: a
+///   parameter is gross-checked when its weakest detection gain (seeds 40 and 70) clears
+///   `GROSS_MARGIN` by 0.005 and its pen's false alarms sit 0.005 below it, negligible when it
+///   does not and both its gross errors score at or above J; anything else is a design error
+///   to fit or re-gate. A parameter whose gross errors the score sees clearly (both below
+///   J − 0.04) but which would pass the threshold is not frozen: the fit varies it (marker `tilt`, pencil `pressure`, paintbrush `l_speed` and
 ///   `grain`, calligraphy `tilt` and `smooth`), and from a 2× start either brings it back or
 ///   makes up for it with the pen's other fitted parameters, ending at least as close to the
 ///   device as J;
@@ -109,7 +112,7 @@ pub const FROZEN_PARAMETERS: [(&str, &str, FrozenGate); 19] = [
     ("ballpoint", "w_speed", FrozenGate::GrossCheck),
     ("ballpoint", "i0", FrozenGate::GrossCheck),
     ("ballpoint", "i_pressure", FrozenGate::GrossCheck),
-    ("ballpoint", "i_speed", FrozenGate::Negligible),
+    ("ballpoint", "i_speed", FrozenGate::GrossCheck),
     ("ballpoint", "grey_cap", FrozenGate::GrossCheck),
     ("marker", "smooth", FrozenGate::GrossCheck),
     ("pencil", "tilt", FrozenGate::Threshold),
@@ -389,11 +392,10 @@ pub struct FitReport {
     /// it explains every crop (training and held-out) than the reported value does. Only the
     /// `GrossCheck` entries can fail the pen; the `Negligible` ones are there for F5.
     pub gross: Vec<GrossChange>,
-    /// The `GrossCheck` changes of `gross` that explain the crops better than the reported value at all (a
-    /// gain above 0: in the synthetic derivation no gross change ever did for the true model, see
-    /// `GROSS_MARGIN`), as `"<table>.<key> ×2 scores +0.0123 better than the file's value"`: the
-    /// frozen value is grossly wrong. The fit does not vary frozen parameters, so this is what
-    /// catches one; any entry fails the pen.
+    /// The `GrossCheck` changes of `gross` that explain the crops better than the reported value
+    /// by more than the gross margin (0.005, see `GROSS_MARGIN`), as `"<table>.<key> ×2 scores
+    /// +0.0123 better than the file's value"`: the frozen value is grossly wrong. The fit does not
+    /// vary frozen parameters, so this is what catches one; any entry fails the pen.
     pub gross_errors: Vec<String>,
 }
 
@@ -626,7 +628,7 @@ impl Section {
     ///
     /// | Pen | J (spread) | Identifiable: highest score of ±25 % | Threshold (margins) | Frozen: gate | Fitted for gross errors |
     /// |---|---|---|---|---|---|
-    /// | ballpoint | 0.9501 (0.0023) | `w_width` 0.5993 | 0.77 (0.180, 0.171) | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `grey_cap`: gross check; `i_speed`: negligible | |
+    /// | ballpoint | 0.9501 (0.0023) | `w_width` 0.5993 | 0.77 (0.180, 0.171) | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `i_speed`, `grey_cap`: gross check | |
     /// | fineliner | 0.9479 (0.0009) | `k` 0.6327 | 0.79 (0.158, 0.157) | | |
     /// | marker | 0.9376 (0.0078) | `a` 0.5621 | 0.74 (0.198, 0.178) | `smooth`: gross check | `tilt` |
     /// | pencil | 0.9287 (0.0105) | `a` 0.6376, `base_k` 0.5945, `tilt_exp` 0.8155, `o_pressure` 0.7705 | 0.87 (0.059, 0.055) | `tilt`, `o_speed`, `o_offset`, `grain`: threshold; `speed`: gross check; `cap`: no effect | `pressure` |
@@ -644,11 +646,11 @@ impl Section {
     /// against 0.9677), and the other pens draw no grain (1.0000). The gross errors behind each
     /// gate, at 0.5× and 2× on the seed-40 pages: "threshold" scores below the threshold both
     /// ways; "gross check" scores above it and within 0.04 of J at least one way (too weak to
-    /// fit), and the check gains +0.0145 to +0.1741 on the same pages drawn a quarter pixel off,
-    /// more than its pen's false-alarm magnitude; "negligible" is the same but the check's weakest
-    /// gain is not above that magnitude, and both gross errors score at or above J; "fitted"
-    /// scores below J − 0.04 both ways but at or above the threshold one way. A blank device
-    /// scores 0.0000 for every pen.
+    /// fit), and the check gains +0.0142 to +0.1741 on the same pages drawn a quarter pixel off
+    /// (seeds 40 and 70), clearing the gross margin by more than 0.005; "negligible" is the same
+    /// but the check's weakest gain does not clear it, and both gross errors score at or above
+    /// J; "fitted" scores below J − 0.04 both ways but at or above the threshold one way. A blank
+    /// device scores 0.0000 for every pen.
     fn threshold(self) -> f64 {
         match self {
             Section::Ballpoint => 0.77,
@@ -734,17 +736,20 @@ const SIMPLEX_TOL: f64 = 1e-2;
 /// Nelder–Mead's initial step for a parameter that is 0 (otherwise 10 % of its value).
 const ZERO_STEP: f64 = 0.05;
 /// How much better a gross change of a frozen parameter must explain every crop than the
-/// file's value before the value is reported as grossly wrong (Task C11b review rounds 2 and 3).
-/// In the synthetic derivation no gross change ever explained the true model's pages better:
-/// against pages drawn a quarter pixel off or with another grain texture every gain was at most
-/// −0.0077 (paintbrush; ballpoint −0.0148, pencil −0.0231, mechanical pencil −0.0559, marker
-/// −0.0613). Against a device with one gross-checked parameter at 0.5× or 2× (a quarter pixel
-/// off) the change back gained at least +0.0145 (paintbrush `tilt`), and every such parameter's
-/// weakest gain exceeds its pen's false-alarm magnitude; the two whose gain did not (ballpoint
-/// `i_speed` +0.0142 against 0.0148, paintbrush `speed` +0.0018 against 0.0077) are
-/// [`FrozenGate::Negligible`]. Any gain at all is the evidence, so the margin is 0; F5 sets the
-/// device's.
-const GROSS_MARGIN: f64 = 0.0;
+/// file's value before the value is reported as grossly wrong (Task C11b review rounds 2 to 4).
+/// In the synthetic derivation and the release tests:
+/// - false alarms: no gross change ever explained the true model's pages better (every gain at
+///   most −0.0077 on pages drawn a quarter pixel off or with another grain texture, seeds
+///   40-42; at most −0.0241 after a fit to such pages);
+/// - compensation: a negligible parameter's gross error lets a compensating gross-checked
+///   parameter gain at most +0.0030 (paintbrush `tilt` against a `speed` error, seed 70);
+/// - detection: against a device with one gross-checked parameter at 0.5× or 2× (a quarter
+///   pixel off) the change back gains at least +0.0142 (ballpoint `i_speed`, seed 40).
+///
+/// 0.005 sits 0.002 above the compensation ceiling and 0.009 below the weakest detection, so a
+/// negligible error never fails its pen while every gross-checked one does. F5 replaces it with
+/// a margin from the device's own false alarms.
+const GROSS_MARGIN: f64 = 0.005;
 
 /// One crop to compare: its page (an index into the fit's pages), region and device pixels.
 struct Target {

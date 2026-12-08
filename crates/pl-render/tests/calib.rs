@@ -1213,6 +1213,15 @@ const JITTER_PX: f32 = 0.25;
 /// clearly between the two.
 const IDENTIFIABLE_MARGIN: f64 = 0.04;
 
+/// The library's gross margin (`GROSS_MARGIN` in `golden/calib.rs`, private there; review
+/// round 4): a gross-checked change must gain more than this to flag.
+const GROSS_MARGIN: f64 = 0.005;
+
+/// How far the weakest detection must clear [`GROSS_MARGIN`], and the pen's highest false alarm
+/// sit below it, for a parameter to be gross-checked (review round 4): seed-to-seed detections
+/// moved by up to 0.004 between seeds 40 and 70.
+const GATE_DELTA: f64 = 0.005;
+
 /// The seeds the reference J is the minimum over (review round 2, R1); the parameter
 /// perturbations are measured on the first.
 const J_SEEDS: [u64; 3] = [40, 41, 42];
@@ -1296,9 +1305,11 @@ fn not_erasing(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
 ///   whether that gross error is identifiable (both below J − 0.04) and whether it fails the
 ///   threshold; and on pages drawn 0.25 px off, the held-out score and the highest gain the
 ///   gross-error check finds for that parameter;
-/// - for every gross-checked or negligible parameter, the review-round-3 rule: gross check when
-///   its weakest detection gain exceeds the magnitude of its pen's false alarm, else negligible
-///   (and whether both of its gross errors score at or above J).
+/// - for every gross-checked or negligible parameter, review round 4's gate rule on seeds 40 and
+///   70: gross check when its weakest detection gain clears [`GROSS_MARGIN`] by [`GATE_DELTA`]
+///   and its pen's highest false alarm sits [`GATE_DELTA`] below it; negligible when detection
+///   fails that and both gross errors score at or above J; otherwise a design error (fit the
+///   parameter or re-gate it), printed as such.
 #[test]
 #[ignore = "threshold derivation printout, not a check"]
 fn derive_the_pass_thresholds() {
@@ -1431,27 +1442,42 @@ fn derive_the_pass_thresholds() {
                 if highest < rule { "fails" } else { "PASSES" }
             );
             if let Some(g @ (FrozenGate::GrossCheck | FrozenGate::Negligible)) = gate(table, &key) {
-                // Review round 3: the pen's false alarm is the highest gain any of its checked
-                // or negligible parameters showed on the true model's pages.
+                // Review round 4's rule, on seeds 40 and 70: gross check when the weakest
+                // detection clears the margin by GATE_DELTA and the pen's highest false alarm
+                // (its checked or negligible parameters on the true model's pages) sits
+                // GATE_DELTA below it; negligible when detection fails that and both gross
+                // errors score at or above J; anything else is a design error.
+                let (mut weakest70, mut lowest70) = (f64::INFINITY, f64::INFINITY);
+                for (_, file) in grossly(RMC_TOML, table, &key) {
+                    let pages = calib_pages(tool, 70, &file);
+                    lowest70 = lowest70.min(score(&pages).held_out);
+                    weakest70 = weakest70.min(gain_of(&score(&jittered(&pages, &file)), &key));
+                }
                 let own = alarm_of
                     .get(&format!("{table}.{key}"))
                     .copied()
                     .unwrap_or(f64::NEG_INFINITY);
-                let verdict = if lowest_gain > pen_alarm.abs() {
-                    FrozenGate::GrossCheck
+                let weakest = lowest_gain.min(weakest70);
+                let gross_low = lowest.min(lowest70);
+                let detects = weakest > GROSS_MARGIN + GATE_DELTA;
+                let quiet = pen_alarm < GROSS_MARGIN - GATE_DELTA;
+                let verdict = if detects && quiet {
+                    Some(FrozenGate::GrossCheck)
+                } else if !detects && gross_low >= j {
+                    Some(FrozenGate::Negligible)
                 } else {
-                    FrozenGate::Negligible
+                    None
                 };
                 println!(
-                    "tool {tool} {table}.{key} gate: weakest check gain {lowest_gain:+.4} \
-                     against the pen's false-alarm magnitude {:.4} (its own false alarm \
-                     {own:+.4}): rule {verdict:?}, file {g:?}{}; gross scores {} J {j:.4}",
-                    pen_alarm.abs(),
-                    if verdict == g { "" } else { " (MISMATCH)" },
-                    if lowest >= j {
-                        "both at or above"
-                    } else {
-                        "not both at or above"
+                    "tool {tool} {table}.{key} gate: weakest check gain {weakest:+.4} (seed 40 \
+                     {lowest_gain:+.4}, seed 70 {weakest70:+.4}) against {GROSS_MARGIN} + \
+                     {GATE_DELTA}; pen false alarm {pen_alarm:+.4} (own {own:+.4}) against \
+                     {GROSS_MARGIN} − {GATE_DELTA}; lowest gross score {gross_low:.4} (seed 40 \
+                     {lowest:.4}, seed 70 {lowest70:.4}) against J {j:.4}: {}",
+                    match verdict {
+                        Some(v) if v == g => format!("rule {v:?}, file {g:?}"),
+                        Some(v) => format!("rule {v:?}, file {g:?} (MISMATCH)"),
+                        None => format!("DESIGN ERROR (fit or re-gate), file {g:?}"),
                     }
                 );
             }
@@ -1542,9 +1568,10 @@ fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
     // Review round 2 (R2): the device draws the pen with one frozen parameter at 0.5× or 2× (on
     // pages the thresholds were not derived from, a quarter pixel off as another rasteriser
     // would); the file keeps the rmc value. Every such error fails the pen, on the threshold or
-    // through the gross-error check, except for a parameter no stroke shows and (review round
-    // 3) a negligible one, whose gross error must cost less than J, the true model a quarter
-    // pixel off or with another grain texture on the same pages.
+    // through the gross-error check, except for a parameter no stroke shows and (review rounds
+    // 3 and 4) a negligible one, whose gross error must cost less than J, the true model a
+    // quarter pixel off or with another grain texture on the same pages, and leave the pen
+    // passing (exact pages).
     let mut j_of: std::collections::HashMap<u32, f64> = Default::default();
     for (table, key, gate) in pl_render::golden::calib::FROZEN_PARAMETERS {
         let tool = tool_of(table);
@@ -1581,6 +1608,8 @@ fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
                         .any(|e| e.starts_with(&format!("{table}.{key} "))),
                     "{table}.{key} {label} never flags itself: {r:?}"
                 );
+                // Review round 4: nor does it fail the pen through a compensating parameter.
+                assert!(r.passed, "{table}.{key} {label}: the pen passes: {r:?}");
                 continue;
             }
             let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &jittered(&exact, &file))
