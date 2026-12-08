@@ -85,10 +85,7 @@ pub fn zoom_step(zoom: f32, steps: i32) -> f32 {
 pub fn stroke_starts(vertices: &[InkVertex]) -> Vec<u32> {
     let mut starts = Vec::new();
     let mut previous_end: Option<[f32; 2]> = None;
-    for (segment, quad) in vertices.chunks_exact(4).enumerate() {
-        let Some(first) = quad.first() else {
-            continue;
-        };
+    for (segment, [first, ..]) in vertices.as_chunks::<4>().0.iter().enumerate() {
         if first.corner & 0xFF == CORNER_FILL {
             previous_end = None;
             continue;

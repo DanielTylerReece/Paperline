@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -323,7 +324,7 @@ private slots:
         QCOMPARE(outside, QColor(Qt::white));
     }
 
-    void normal_and_destination_out_blends()
+    void source_over_blends_premultiplied_colour()
     {
         Mesh line;
         line.capsule({-100, 0}, {100, 0}, 20, 20, kBlack);
@@ -368,35 +369,78 @@ private slots:
 
     void grain_matches_the_pinned_lattice()
     {
-        // pl-render's vector/grain.rs pins h(i, j) × 65535
-        // (the_lattice_is_pinned_for_the_shader_port); at page point (2i, 2j) the noise is exactly
-        // h(i, j), so a black fill with full grain leaves grey = 255 × h.
+        // pl-render's vector/grain.rs pins h(i, j) × 65535 for seven cells
+        // (the_lattice_is_pinned_for_the_shader_port). At page point (2i, 2j) the noise is exactly
+        // h(i, j), so a black fill with full grain leaves grey = 255 × h there. Each cell's fill
+        // sits under its own translation that puts that page point on a device pixel centre, at any
+        // devicePixelRatio whose double is whole (1, 1.5, 2, ...). The seventh cell is the next
+        // test.
         struct Cell
         {
             int i, j, h;
         };
-        const Cell cells[]
-            = {{0, 0, 12046}, {1, 0, 27954}, {0, 1, 17697}, {-1, -1, 60858}, {2, 3, 9663}};
-        Mesh mesh;
-        for (const QPointF p : {QPointF(-50, -50), QPointF(50, -50), QPointF(-50, 50),
-                 QPointF(-50, 50), QPointF(50, -50), QPointF(50, 50)}) {
-            mesh.fill(p, kBlack, 255);
-        }
+        const Cell cells[] = {{0, 0, 12046}, {1, 0, 27954}, {0, 1, 17697}, {-1, -1, 60858},
+            {2, 3, 9663}, {1000, -1000, 1273}};
         Scene scene;
-        const QPointF o(100.5, 100.5);
-        QVERIFY(scene.show(o, [&](QSGNode *root) {
-            root->appendChildNode(meshNode(mesh, new InkMaterial(InkMode::Pencil)));
+        const qreal d = scene.window.effectiveDevicePixelRatio();
+        QVERIFY2(std::abs(2 * d - std::round(2 * d)) < 1e-9, qPrintable(QString::number(d)));
+        const int k0 = int(std::floor(20 * d));
+        const qreal origin = (k0 + 0.5) / d; // a device pixel centre
+        const auto screen = [](int c) { return QPointF(40.0 * (c + 1), 40.0); };
+        QVERIFY(scene.show(QPointF(origin, origin), [&](QSGNode *root) {
+            for (int c = 0; c < int(std::size(cells)); ++c) {
+                const QPointF p(2 * cells[c].i, 2 * cells[c].j);
+                Mesh mesh;
+                for (const QPointF corner : {QPointF(-10, -10), QPointF(10, -10), QPointF(-10, 10),
+                         QPointF(-10, 10), QPointF(10, -10), QPointF(10, 10)}) {
+                    mesh.fill(p + corner, kBlack, 255);
+                }
+                auto *place = new QSGTransformNode;
+                QMatrix4x4 m;
+                const QPointF shift = screen(c) - p;
+                m.translate(float(shift.x()), float(shift.y()));
+                place->setMatrix(m);
+                place->appendChildNode(meshNode(mesh, new InkMaterial(InkMode::Pencil)));
+                root->appendChildNode(place);
+            }
         }));
-        for (const Cell &c : cells) {
-            const QPointF p = o + QPointF(2 * c.i, 2 * c.j);
-            const int expected = int(std::lround(c.h / 65535.0 * 255.0));
-            const int got = scene.gray(p);
+        QCOMPARE(scene.dpr, d);
+        for (int c = 0; c < int(std::size(cells)); ++c) {
+            const QPointF s = screen(c) * d;
+            const int got = qGray(
+                scene.image.pixel(k0 + int(std::lround(s.x())), k0 + int(std::lround(s.y()))));
+            const int expected = int(std::lround(cells[c].h / 65535.0 * 255.0));
             QVERIFY2(std::abs(got - expected) <= 3,
-                qPrintable(QStringLiteral("h(%1, %2): %3, expected %4")
-                        .arg(c.i)
-                        .arg(c.j)
+                qPrintable(QStringLiteral("h(%1, %2) at dpr %3: %4, expected %5")
+                        .arg(cells[c].i)
+                        .arg(cells[c].j)
+                        .arg(d)
                         .arg(got)
                         .arg(expected)));
+        }
+    }
+
+    void grain_saturates_far_out_as_rust_does()
+    {
+        // The seventh pinned cell, h(i32::MAX, i32::MIN) = 13102: every point with x / 2 >= 2^31
+        // and y / 2 < -2^31 floors onto it (Rust's `as i32` saturates, so does the shader) with no
+        // fraction left in f32, so a fill far out there shows that one value everywhere. A disc of
+        // radius 1e9 around (1.5 × 2^32, −1.5 × 2^32) covers the window whatever the rounding.
+        const double far = 1.5 * 4294967296.0;
+        Mesh mesh;
+        mesh.capsule({far, -far}, {far, -far}, 1.0e9F, 1.0e9F, kBlack, 255);
+        Scene scene;
+        QVERIFY(scene.show(QPointF(0, 0), [&](QSGNode *root) {
+            auto *place = new QSGTransformNode;
+            QMatrix4x4 m;
+            m.translate(float(200.0 - far), float(150.0 + far));
+            place->setMatrix(m);
+            place->appendChildNode(meshNode(mesh, new InkMaterial(InkMode::Pencil)));
+            root->appendChildNode(place);
+        }));
+        const int expected = int(std::lround(13102 / 65535.0 * 255.0));
+        for (const QPointF p : {QPointF(20, 20), QPointF(200, 150), QPointF(380, 280)}) {
+            QVERIFY2(std::abs(scene.gray(p) - expected) <= 3, qPrintable(where(p, scene.gray(p))));
         }
     }
 
@@ -500,6 +544,41 @@ private slots:
         QVERIFY2(blue.blue() > 240 && blue.red() < 16, "B, drawn after the eraser, stays");
         QVERIFY(red(QPointF(0, -80))); // the eraser alone shows the paper
         QVERIFY(red(QPointF(100, 0)));
+    }
+
+    void an_eraser_layer_stays_under_upper_layers_and_overlays()
+    {
+        // The eraser layer (A, then an eraser across it) is followed by an upper layer's stroke
+        // along the eraser's path and an overlay: both draw over the erased area as usual.
+        Mesh a;
+        a.capsule({-150, 0}, {150, 0}, 12, 12, kBlack);
+        Mesh eraser;
+        eraser.capsule({0, -100}, {0, 100}, 20, 20, 0xFFFFFFFFU);
+        Mesh upper;
+        upper.capsule({0, -100}, {0, 100}, 6, 6, 0x0000FFFFU);
+        const QPointF o(200.5, 150.5);
+        Scene scene;
+        QVERIFY(scene.show(o, [&](QSGNode *root) {
+            root->appendChildNode(rectNode(QRectF(-180, -120, 360, 240), QColor(255, 0, 0), false));
+            auto *layer = new InkLayerNode;
+            layer->addMesh(
+                InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, a.v(), a.i());
+            layer->addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal,
+                eraser.v(), eraser.i());
+            root->appendChildNode(layer);
+            root->appendChildNode(meshNode(upper, new InkMaterial));
+            root->appendChildNode(rectNode(QRectF(-10, -40, 20, 10), QColor(0, 255, 0), false));
+        }));
+        const QColor blue = scene.at(o);
+        QVERIFY2(
+            blue.blue() > 240 && blue.red() < 16, "the upper layer draws over the erased area");
+        const QColor paper = scene.at(o + QPointF(15, 0));
+        QVERIFY2(paper.red() > 240 && paper.green() < 16 && paper.blue() < 16,
+            "A is erased beside the upper stroke: the paper shows");
+        const QColor overlay = scene.at(o + QPointF(0, -35));
+        QVERIFY2(overlay.green() > 240 && overlay.red() < 16 && overlay.blue() < 16,
+            "the overlay draws over the eraser layer and the upper stroke");
+        QVERIFY(scene.gray(o + QPointF(-100, 0)) < 16); // A outside the eraser
     }
 
     void an_eraser_layer_draws_every_kind_and_leaves_the_stencil_clean()
