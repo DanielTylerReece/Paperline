@@ -209,6 +209,34 @@ TestCase {
         compare(spy.signalArguments[0][0], 0);
     }
 
+    function test_menu_click_on_an_enabled_row_triggers_it() {
+        // The mouse path on the T.Menu base (QQuickMenu handles presses and releases itself): a click on an enabled
+        // row reports that row and closes the menu.
+        const m = make("PlMenu", {
+            items: [
+                {
+                    text: "Open",
+                    enabled: true
+                },
+                {
+                    text: "Open in new window",
+                    enabled: true
+                }
+            ]
+        });
+        const spy = createTemporaryObject(signalSpyComponent, testCase, {
+            target: m,
+            signalName: "triggered"
+        });
+        m.open();
+        tryCompare(m, "opened", true);
+        compare(m.count, 0, "T.Menu adopted no row as one of its own items");
+        mouseClick(findChild(m.contentItem, "menuRow1"));
+        compare(spy.count, 1);
+        compare(spy.signalArguments[0][0], 1);
+        tryCompare(m, "visible", false);
+    }
+
     function test_select_shows_the_current_option_and_reports_choices() {
         const s = make("PlSelect", {
             label: "Sort",

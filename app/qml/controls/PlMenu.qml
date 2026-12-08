@@ -66,71 +66,77 @@ T.Menu {
             text: reason
         }
 
-        Repeater {
-            id: repeater
-            model: menu.items
+        // The rows sit one level below the content item: T.Menu adopts the direct children of its content item as
+        // menu items (Repeater rows then count in T.Menu.count and no longer receive clicks), so they are nested.
+        Column {
+            spacing: 2
 
-            delegate: T.Button {
-                id: row
+            Repeater {
+                id: repeater
+                model: menu.items
 
-                required property var modelData
-                required property int index
-                readonly property string disabledReason: row.modelData.reason ?? ""
+                delegate: T.Button {
+                    id: row
 
-                objectName: "menuRow" + row.index
-                width: menu.availableWidth
-                height: 36
-                text: row.modelData.text
-                enabled: row.modelData.enabled !== false
-                hoverEnabled: true
-                focusPolicy: Qt.StrongFocus
-                font: Theme.body
-                opacity: row.enabled ? 1 : Theme.disabledOpacity
-                onClicked: {
-                    menu.close();
-                    menu.triggered(row.index);
-                }
-                Keys.onUpPressed: menu.move(row.index, -1)
-                Keys.onDownPressed: menu.move(row.index, 1)
-                Keys.onReturnPressed: row.clicked()
-                Keys.onEnterPressed: row.clicked()
-                Accessible.role: Accessible.MenuItem
-                Accessible.name: row.text
-                Accessible.description: row.enabled ? (row.modelData.shortcut ?? "") : row.disabledReason
-                Accessible.checkable: row.modelData.checked !== undefined
-                Accessible.checked: row.modelData.checked === true
+                    required property var modelData
+                    required property int index
+                    readonly property string disabledReason: row.modelData.reason ?? ""
 
-                background: Rectangle {
-                    radius: Theme.radiusSmall
-                    color: row.enabled && (row.hovered || row.activeFocus) ? Theme.panel2 : "transparent"
-                }
-
-                contentItem: Row {
-                    leftPadding: 8
-                    spacing: 8
-
-                    Icon {
-                        anchors.verticalCenter: parent.verticalCenter
-                        iconName: "check"
-                        opacity: row.modelData.checked === true ? 1 : 0
-                        color: Theme.accent
+                    objectName: "menuRow" + row.index
+                    width: menu.availableWidth
+                    height: 36
+                    text: row.modelData.text
+                    enabled: row.modelData.enabled !== false
+                    hoverEnabled: true
+                    focusPolicy: Qt.StrongFocus
+                    font: Theme.body
+                    opacity: row.enabled ? 1 : Theme.disabledOpacity
+                    onClicked: {
+                        menu.close();
+                        menu.triggered(row.index);
                     }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: row.width - 8 - Theme.iconSize - 16 - shortcut.width - 8
-                        text: row.text
-                        textFormat: Text.PlainText
-                        font: row.font
-                        color: row.modelData.danger === true ? Theme.err : Theme.ink
-                        elide: Text.ElideRight
+                    Keys.onUpPressed: menu.move(row.index, -1)
+                    Keys.onDownPressed: menu.move(row.index, 1)
+                    Keys.onReturnPressed: row.clicked()
+                    Keys.onEnterPressed: row.clicked()
+                    Accessible.role: Accessible.MenuItem
+                    Accessible.name: row.text
+                    Accessible.description: row.enabled ? (row.modelData.shortcut ?? "") : row.disabledReason
+                    Accessible.checkable: row.modelData.checked !== undefined
+                    Accessible.checked: row.modelData.checked === true
+
+                    background: Rectangle {
+                        radius: Theme.radiusSmall
+                        color: row.enabled && (row.hovered || row.activeFocus) ? Theme.panel2 : "transparent"
                     }
-                    Text {
-                        id: shortcut
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: row.modelData.shortcut ?? ""
-                        textFormat: Text.PlainText
-                        font: Theme.small
-                        color: Theme.ink2
+
+                    contentItem: Row {
+                        leftPadding: 8
+                        spacing: 8
+
+                        Icon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconName: "check"
+                            opacity: row.modelData.checked === true ? 1 : 0
+                            color: Theme.accent
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: row.width - 8 - Theme.iconSize - 16 - shortcut.width - 8
+                            text: row.text
+                            textFormat: Text.PlainText
+                            font: row.font
+                            color: row.modelData.danger === true ? Theme.err : Theme.ink
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            id: shortcut
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: row.modelData.shortcut ?? ""
+                            textFormat: Text.PlainText
+                            font: Theme.small
+                            color: Theme.ink2
+                        }
                     }
                 }
             }
