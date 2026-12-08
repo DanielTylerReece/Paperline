@@ -26,3 +26,6 @@ pub mod mirror;
 pub mod notify;
 pub mod server;
 pub mod transport;
+
+#[cfg(test)]
+mod raw_value_trigger;

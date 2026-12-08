@@ -516,6 +516,32 @@ fn messages_are_parsed_leniently() {
     assert_eq!(parse(&huge, &OWN), Parsed::Ignored);
 }
 
+/// RUSTSEC-2026-0650 (`crate::raw_value_trigger`): the deepest nesting a message within `MAX_MESSAGE` can carry,
+/// beside the attributes Paperline reads, parsed on a product thread's stack. The key is plain data here, so the
+/// message still counts; with serde_json's `raw_value` feature on, 1.0.157 refuses it and it is ignored.
+#[test]
+fn rustsec_2026_0650_nested_raw_values_in_a_message_return_cleanly() {
+    use crate::raw_value_trigger::{by_feature, deepest, on_parse_stack, ran_in_child};
+    if ran_in_child(
+        "notify::tests::rustsec_2026_0650_nested_raw_values_in_a_message_return_cleanly",
+    ) {
+        return;
+    }
+    let message = |nested: &str| {
+        format!(
+            r#"{{"message":{{"attributes":{{"event":"SyncComplete","sourceDeviceID":"other","x":{nested}}}}}}}"#
+        )
+    };
+    let (layers, nested) = deepest(|n| message(n).len() <= MAX_MESSAGE);
+    let text = message(&nested);
+    println!("message: {layers} layers, {} bytes", text.len());
+    let parsed = on_parse_stack(move || parse(&text, &OWN));
+    assert_eq!(
+        parsed,
+        by_feature(Parsed::ForeignSyncComplete, Parsed::Ignored)
+    );
+}
+
 #[test]
 fn reconnect_backoff_doubles_to_the_cap_with_jitter() {
     for attempt in 0..12u32 {
