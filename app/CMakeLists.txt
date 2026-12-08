@@ -97,6 +97,9 @@ qt_add_resources(paperline_ui "paperline_translations"
   BASE ${CMAKE_CURRENT_BINARY_DIR}
   FILES ${PAPERLINE_QM_FILES}
 )
+# The Makefile generator writes the .qm rule into paperline_ui too (rcc reads the file); building paperline_lrelease
+# first keeps a parallel make from running two lrelease processes on it (add_custom_command documentation).
+add_dependencies(paperline_ui paperline_lrelease)
 
 # The UI lint and workflow tests. This directory is processed before the root CMakeLists.txt runs include(CTest), and
 # an add_test() made here then is silently dropped (no CTestTestfile for app/), so the tests are added at the end of
@@ -109,6 +112,8 @@ function(paperline_add_ui_lint_tests)
     add_test(NAME ${check}_lint COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/${check}.sh WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   endforeach()
   add_test(NAME translations_current COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/update-translations.sh --check
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME translations_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/update-translations.test.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME icons_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/icons.test.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
