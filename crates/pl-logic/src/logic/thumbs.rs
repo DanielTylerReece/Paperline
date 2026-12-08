@@ -211,14 +211,18 @@ struct Entry {
 /// Per-document revisions of thumbnails that wait for an input (CA57): a document's revision goes
 /// up when what it waited for arrives (its payload, a PDF's Info, a retry time) or when the
 /// document it was drawn from changed, so its thumbnail URL changes and QML requests it again.
-/// Holds at most 4,096 documents; the least recently touched is dropped first (its revision
-/// falls back to 0).
+/// Holds at most 4,096 documents; the least recently touched is dropped first. A dropped
+/// document never gets back a revision it had (QML may still cache that URL): every document the
+/// list does not hold is at a floor above every revision dropped so far, and starts from it when it
+/// comes back.
 #[derive(Default)]
 pub struct ThumbRetry {
     /// By id: ordered, so every walk (and its cost) is the same in every run, and the lists it
     /// returns come out sorted.
     docs: BTreeMap<DocId, Entry>,
     clock: u64,
+    /// The revision of a document the list does not hold: above every revision dropped so far.
+    floor: u32,
 }
 
 impl ThumbRetry {
@@ -233,11 +237,16 @@ impl ThumbRetry {
                 .iter()
                 .min_by_key(|(_, e)| e.touched)
                 .map(|(d, _)| *d)
+            && let Some(dropped) = self.docs.remove(&oldest)
+            && dropped.revision >= self.floor
+            && dropped.revision > 0
         {
-            self.docs.remove(&oldest);
+            // Every document the list does not hold now sits above the dropped revision.
+            self.floor = dropped.revision.saturating_add(1);
         }
+        let floor = self.floor;
         let entry = self.docs.entry(doc).or_insert(Entry {
-            revision: 0,
+            revision: floor,
             wait: None,
             info_retries: 0,
             stamp: None,
@@ -339,9 +348,10 @@ impl ThumbRetry {
         out
     }
 
-    /// `doc`'s revision (0 when it never had to be requested again).
+    /// `doc`'s revision: 0 when it never had to be requested again (or the floor above every
+    /// revision dropped so far, for a document the list does not hold).
     pub fn revision(&self, doc: &DocId) -> u32 {
-        self.docs.get(doc).map_or(0, |e| e.revision)
+        self.docs.get(doc).map_or(self.floor, |e| e.revision)
     }
 }
 
@@ -683,5 +693,40 @@ mod tests {
         assert_eq!(retry.revision(&doc(0)), 1, "touched recently: kept");
         assert!(!retry.docs.contains_key(&doc(1)), "the oldest went first");
         assert!(retry.docs.contains_key(&doc(5_000)));
+    }
+
+    #[test]
+    fn a_dropped_document_never_gets_back_a_revision_it_had() {
+        let doc = |n: u128| DocId(uuid::Uuid::from_u128(n));
+        let mut retry = ThumbRetry::default();
+        retry.wait(doc(0), ThumbWait::Payload, 0);
+        assert!(retry.payload_ready(&doc(0)));
+        retry.wait(doc(0), ThumbWait::Payload, 0);
+        assert!(retry.payload_ready(&doc(0)));
+        assert_eq!(retry.revision(&doc(0)), 2);
+        assert_eq!(
+            retry.revision(&doc(99_999)),
+            0,
+            "nothing dropped yet: an unknown document is at 0"
+        );
+        // Push doc(0) out with 4,096 newer documents.
+        for n in 1..=MAX_DOCS as u128 {
+            retry.wait(doc(n), ThumbWait::Payload, 0);
+        }
+        assert!(!retry.docs.contains_key(&doc(0)), "dropped");
+        let after = retry.revision(&doc(0));
+        assert!(
+            after > 2,
+            "its URL never falls back to one QML may still cache: {after}"
+        );
+        // It comes back, waits, and moves on from there.
+        retry.wait(doc(0), ThumbWait::Payload, 0);
+        assert_eq!(
+            retry.revision(&doc(0)),
+            after,
+            "coming back changes nothing"
+        );
+        assert!(retry.payload_ready(&doc(0)));
+        assert_eq!(retry.revision(&doc(0)), after + 1);
     }
 }

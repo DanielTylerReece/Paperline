@@ -98,6 +98,8 @@ pub mod qobject {
         #[qproperty(QList_QVariant, all_tags, cxx_name = "allTags", READ, NOTIFY)]
         #[qproperty(i32, count_tag_pages, cxx_name = "countTagPages", READ, NOTIFY)]
         #[qproperty(i32, count_tag_documents, cxx_name = "countTagDocuments", READ, NOTIFY)]
+        // The summed size of the documents and folders in scope, before the filter (CR-E6-1).
+        #[qproperty(f64, total_bytes, cxx_name = "totalBytes", READ, NOTIFY)]
         #[qproperty(bool, loading, READ, NOTIFY)]
         type LibraryModel = super::LibraryModelRust;
 
@@ -364,6 +366,7 @@ pub struct LibraryModelRust {
     all_tags: QList<QVariant>,
     count_tag_pages: i32,
     count_tag_documents: i32,
+    total_bytes: f64,
     loading: bool,
     /// Results from the workers (`None` without a core).
     notifier: Option<GuiNotifier<LibMsg>>,
@@ -414,6 +417,7 @@ impl Default for LibraryModelRust {
             all_tags: QList::default(),
             count_tag_pages: 0,
             count_tag_documents: 0,
+            total_bytes: 0.0,
             loading: true,
             notifier: None,
             computed: Arc::new(Computed::default()),
@@ -1067,6 +1071,11 @@ impl qobject::LibraryModel {
         if self.count_tag_documents != n(c.counts.tag_documents) {
             self.as_mut().rust_mut().count_tag_documents = n(c.counts.tag_documents);
             self.as_mut().count_tag_documents_changed();
+        }
+        let total = bytes_value(c.total_bytes);
+        if self.total_bytes.to_bits() != total.to_bits() {
+            self.as_mut().rust_mut().total_bytes = total;
+            self.as_mut().total_bytes_changed();
         }
         let count = to_i32(c.rows.len());
         if self.count != count {

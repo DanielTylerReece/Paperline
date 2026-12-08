@@ -79,6 +79,14 @@ public:
         postFinishedLocked(*m_state);
     }
 
+    // Nobody wants the image any more: the engine cancelled or deleted the response, or it already
+    // finished.
+    bool cancelled() const override
+    {
+        QMutexLocker lock(&m_state->mutex);
+        return m_state->finishedPosted || m_state->response == nullptr;
+    }
+
 private:
     std::shared_ptr<ThumbState> m_state;
 };

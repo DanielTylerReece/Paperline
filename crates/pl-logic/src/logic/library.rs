@@ -381,6 +381,9 @@ pub struct Computed {
     pub all_tags: Vec<(String, u32)>,
     /// Why there are no rows.
     pub empty: EmptyReason,
+    /// The summed `size_bytes` of the documents and folders in scope, before the filter (CR-E6-1;
+    /// each document once, page rows not counted again).
+    pub total_bytes: u64,
 }
 
 impl Default for Computed {
@@ -392,6 +395,7 @@ impl Default for Computed {
             breadcrumb: Vec::new(),
             all_tags: Vec::new(),
             empty: EmptyReason::None,
+            total_bytes: 0,
         }
     }
 }
@@ -468,6 +472,17 @@ pub fn compute(snapshot: &CatalogueSnapshot, q: &Query) -> Computed {
             None => {}
         }
     }
+    // Each document in scope once: only the Tags view can show a document twice (its own row and
+    // its pages' rows), so only there is it de-duplicated.
+    let total_bytes = if q.view == View::Tags {
+        let mut sized: HashSet<DocId> = HashSet::new();
+        rows.iter()
+            .filter(|r| sized.insert(r.key.doc))
+            .fold(0u64, |total, r| total.saturating_add(r.size_bytes))
+    } else {
+        rows.iter()
+            .fold(0u64, |total, r| total.saturating_add(r.size_bytes))
+    };
     let unfiltered = rows.len();
     rows.retain(|r| passes(q.filter, kind_of(r)));
     sort_rows(&mut rows, q, &by_id);
@@ -480,6 +495,7 @@ pub fn compute(snapshot: &CatalogueSnapshot, q: &Query) -> Computed {
         rows.len(),
     );
     Computed {
+        total_bytes,
         breadcrumb: breadcrumb(q, &by_id),
         all_tags: all_tags(snapshot),
         rows,
@@ -2100,5 +2116,67 @@ mod tests {
             vec![RowOp::Reset]
         );
         assert!(diff(&keys(&[]), &keys(&[])).is_empty());
+    }
+
+    #[test]
+    fn the_total_size_covers_the_scope_before_the_filter() {
+        assert_eq!(
+            compute(&library(), &Query::default()).total_bytes,
+            30,
+            "Projects, beta notes, Alpha paper"
+        );
+        assert_eq!(
+            compute(
+                &library(),
+                &Query {
+                    filter: Filter::Pdf,
+                    ..Query::default()
+                }
+            )
+            .total_bytes,
+            30,
+            "the filter does not change it"
+        );
+        assert_eq!(
+            compute(
+                &library(),
+                &Query {
+                    folder: Some(id(1)),
+                    ..Query::default()
+                }
+            )
+            .total_bytes,
+            10
+        );
+        let tagged = compute(
+            &library(),
+            &Query {
+                view: View::Tags,
+                tags: vec!["work".into()],
+                ..Query::default()
+            },
+        );
+        assert_eq!(
+            tagged.total_bytes, 20,
+            "beta notes and Book once each, their page rows not again"
+        );
+        let mut docs = vec![
+            doc(1, "Huge", Parent::Root, DocKind::Document, FileType::Pdf, 1),
+            doc(
+                2,
+                "Huger",
+                Parent::Root,
+                DocKind::Document,
+                FileType::Pdf,
+                2,
+            ),
+        ];
+        docs[0].size_bytes = u64::MAX;
+        assert_eq!(
+            compute(&snapshot(docs), &Query::default()).total_bytes,
+            u64::MAX,
+            "saturates"
+        );
+        assert_eq!(Computed::default().total_bytes, 0);
     }
 }

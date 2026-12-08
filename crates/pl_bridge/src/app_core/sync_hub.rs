@@ -235,7 +235,6 @@ impl SyncHub {
 
     /// Calls `f` once per published catalogue snapshot, and once whenever the store changes (pump
     /// thread).
-    #[allow(dead_code, reason = "subscribed by LibraryModel (Task E5)")]
     pub(crate) fn on_catalogue(&self, f: TickSub) {
         lock(&self.inner.shared.ticks).push(f);
     }

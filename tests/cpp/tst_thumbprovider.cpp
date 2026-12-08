@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <QtQuick/QQuickImageProvider>
 #include <QtQuick/QQuickTextureFactory>
+#include <QtTest/QAbstractItemModelTester>
 #include <QtTest/QSignalSpy>
 
 #include "pl_bridge/src/ffi_core.cxxqt.h"
@@ -99,6 +100,43 @@ private slots:
             response->cancel();
         }
         QTest::qWait(500); // late deliveries arrive after the responses are gone
+    }
+
+    // The row signals of a diff with several ranges keep the model consistent at every step
+    // (QAbstractItemModelTester checks counts and the rows around each change; E5 fix round 1, M6).
+    void the_model_stays_consistent_through_multi_op_diffs()
+    {
+        auto *model = paperline::bridge::LibraryModelBase::instance();
+        QAbstractItemModelTester tester(
+            model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        QSignalSpy removed(model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy inserted(model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy reset(model, &QAbstractItemModel::modelReset);
+        // The root of seed 7: the folder, a notebook, the PDF (folders first, then newest first).
+        QCOMPARE(model->rowCount({}), 3);
+        QString folder;
+        for (int row = 0; row < model->rowCount({}); ++row) {
+            const QModelIndex i = model->index(row, 0, {});
+            if (model->data(i, Qt::UserRole + 3).toString() == QLatin1String("folder")) {
+                folder = model->data(i, Qt::UserRole + 1).toString();
+            }
+        }
+        QVERIFY(!folder.isEmpty());
+        // Two removal ranges (rows 2 and 0), then two insertion ranges back.
+        QVERIFY(model->setProperty("filter", QStringLiteral("notebooks")));
+        QTRY_COMPARE_WITH_TIMEOUT(model->rowCount({}), 1, 10000);
+        QCOMPARE(removed.count(), 2);
+        QVERIFY(model->setProperty("filter", QStringLiteral("all")));
+        QTRY_COMPARE_WITH_TIMEOUT(model->rowCount({}), 3, 10000);
+        QCOMPARE(inserted.count(), 2);
+        // Into the folder (its two notebooks): one removal and one insertion in one diff.
+        QVERIFY(QMetaObject::invokeMethod(model, "openFolder", Q_ARG(QString, folder)));
+        QTRY_COMPARE_WITH_TIMEOUT(model->rowCount({}), 2, 10000);
+        QCOMPARE(removed.count(), 3);
+        QCOMPARE(inserted.count(), 3);
+        QVERIFY(QMetaObject::invokeMethod(model, "openFolder", Q_ARG(QString, QString())));
+        QTRY_COMPARE_WITH_TIMEOUT(model->rowCount({}), 3, 10000);
+        QCOMPARE(reset.count(), 0);
     }
 };
 
