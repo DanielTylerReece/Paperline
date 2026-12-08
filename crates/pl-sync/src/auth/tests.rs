@@ -1202,6 +1202,34 @@ fn jwt_payloads_are_read_leniently_but_need_an_account() {
     );
 }
 
+/// RUSTSEC-2026-0650 (`crate::raw_value_trigger`): the deepest nesting a token within the 64 KiB reply limit can
+/// carry, as a claim Paperline never reads, decoded on a product thread's stack. The key is plain data here, so
+/// the other claims read as usual; with serde_json's `raw_value` feature on, 1.0.157 refuses the payload.
+#[test]
+fn rustsec_2026_0650_nested_raw_values_in_a_token_return_cleanly() {
+    use crate::http::MAX_TOKEN_BYTES;
+    use crate::raw_value_trigger::{by_feature, deepest, on_parse_stack, ran_in_child};
+    if ran_in_child("auth::tests::rustsec_2026_0650_nested_raw_values_in_a_token_return_cleanly") {
+        return;
+    }
+    let token = |nested: &str| {
+        let claims = format!(r#"{{"sub":"plreader","scopes":"sync:fox","x":{nested}}}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        format!("e30.{payload}.c2ln")
+    };
+    let (layers, nested) = deepest(|n| token(n).len() as u64 <= MAX_TOKEN_BYTES);
+    let bearer = token(&nested);
+    println!("token: {layers} layers, {} bytes", bearer.len());
+    // `Err(true)`: refused as JSON.
+    let read = on_parse_stack(move || {
+        jwt::decode_unverified(bearer.as_bytes())
+            .map(|c| (c.account_id, c.scopes))
+            .map_err(|e| matches!(e, SyncError::Format(pl_format::ids::FormatError::Json)))
+    });
+    let claims = (Some("plreader".to_owned()), vec!["sync:fox".to_owned()]);
+    assert_eq!(read, by_feature(Ok(claims), Err(true)));
+}
+
 #[test]
 fn validity_follows_the_tokens_own_life_without_the_refresh_clamp() {
     let claims = |v: serde_json::Value| jwt::decode_unverified(jwt_of(v).as_bytes()).unwrap();
