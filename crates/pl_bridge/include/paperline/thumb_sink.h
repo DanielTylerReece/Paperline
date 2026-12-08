@@ -7,7 +7,9 @@
 
 namespace paperline {
 // Receives one thumbnail from Rust on a worker thread (Task E5). ThumbnailProvider's response
-// object implements it; all three calls are thread-safe and each sink is completed exactly once.
+// object implements it; all three calls are thread-safe. Rust completes a sink (deliver or fail) at
+// most once, and drops a sink it finds cancelled uncompleted; a deliver or fail that races a
+// cancellation is ignored (the response has finished already).
 class ThumbSink
 {
 public:

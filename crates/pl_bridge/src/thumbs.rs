@@ -6,15 +6,18 @@
 //! once with every sink that asked for it, at most 512 ids (past that the oldest is dropped), and
 //! drawn on the background pool by one drain job at a time. The job skips a request nobody wants
 //! any more (QML cancelled it) and lets the pool run one job injected from outside (sync restarts,
-//! settings, PDF Info clean-up) between two thumbnails, so a scrolled library never starves them and
-//! the delegates on screen (the newest requests) are served first. A thumbnail is drawn only from complete inputs: the page's real geometry (a PDF's
-//! Info) and every blob it needs (`.rm`, PDF, placed images). A request that lacks one fails with
-//! a retryable reason (`not downloaded`, `no page info`) and the document's revision goes up when
-//! the input arrives (`SyncEvent::PayloadReady`, a late Info, or [`INFO_RETRY_MS`] for an Info
-//! that never came, at most three times), so `LibraryModel` and `DocumentSession` give its
-//! thumbnails a new URL and QML asks again. The same happens when a document's index changes after
+//! settings, PDF Info clean-up) between two thumbnails, so a scrolled library never starves them
+//! and the delegates on screen (the newest requests) are served first.
+//!
+//! A thumbnail is drawn only from complete inputs: the page's real geometry (a PDF's Info) and
+//! every blob it needs (`.rm`, PDF, placed images). A request that lacks one fails with a retryable
+//! reason (`not downloaded`, `no page info`), and the document's revision goes up when the input
+//! arrives (`SyncEvent::PayloadReady`, a late Info, or [`INFO_RETRY_MS`] for an Info that never
+//! came, at most three times), so `LibraryModel` and `DocumentSession` give its thumbnails a new
+//! URL and QML asks again. The same happens to a request pushed out of the queue (`too many
+//! thumbnails waiting`), once the queue has drained, and when a document's index changes after
 //! one of its thumbnails was delivered (QML caches images by URL). Nothing polls.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
@@ -30,6 +33,7 @@ use pl_render::thumbs::{ThumbKey, thumb_content_hash};
 use pl_store::blobs::BlobCache;
 use pl_store::catalogue::{FileRow, StoreHandle};
 use pl_sync::engine::SyncEvent;
+use rayon::ThreadPool;
 
 use crate::app_core::render_router::RenderSink;
 use crate::app_core::{self, Core};
@@ -60,8 +64,8 @@ mod ffi {
     impl SharedPtr<ThumbSink> {}
 }
 
-// SAFETY: ThumbSink's two methods are documented thread-safe (thumb_sink.h); the C++ implementation
-// (app/src/thumbprovider.cpp) guards its state with a mutex.
+// SAFETY: ThumbSink's three methods (`deliver`, `fail`, `cancelled`) are documented thread-safe
+// (thumb_sink.h); the C++ implementation (app/src/thumbprovider.cpp) guards its state with a mutex.
 unsafe impl Send for ffi::ThumbSink {}
 // SAFETY: as above.
 unsafe impl Sync for ffi::ThumbSink {}
@@ -83,8 +87,12 @@ const POOL_STOPPED: &str = "render pool stopped";
 const QUEUE_FULL: &str = "too many thumbnails waiting";
 
 /// The most thumbnail ids waiting at once; past it the oldest (the least likely to be on screen,
-/// since the newest is drawn first) is dropped and its sinks fail with `QUEUE_FULL`.
+/// since the newest is drawn first) is dropped: its live sinks fail with `QUEUE_FULL`, a retryable
+/// reason, and its document's revision goes up once the queue has drained, so a delegate still on
+/// screen asks again under a new URL.
 const MAX_QUEUED: usize = 512;
+/// The most documents remembered for that retry between two drains (`ThumbRetry` holds 4,096).
+const MAX_EVICTED: usize = 4096;
 /// The most live sinks one id keeps (QML asks once per image; past it the oldest fail).
 const MAX_SINKS: usize = 64;
 
@@ -313,14 +321,20 @@ struct Queue {
     next_seq: u64,
     /// A drain job is scheduled or running.
     draining: bool,
+    /// Drain jobs inside their body (the tests' `quiesce` waits for 0).
+    drains: usize,
+    /// Documents with a live sink failed by a bound (`MAX_QUEUED`, `MAX_SINKS`): their revision
+    /// goes up once the queue has drained.
+    evicted: BTreeSet<DocId>,
 }
 
 impl Queue {
     /// Adds a request; the first value says whether the caller must start a drain job. An id
     /// already waiting moves to the front of the line and keeps its live sinks (cancelled ones are
     /// let go); an id being drawn gets the sink. A new id past `MAX_QUEUED` waiting ids pushes the
-    /// oldest one out, and an id past `MAX_SINKS` sinks its oldest sinks: those sinks are returned,
-    /// for the caller to fail with `QUEUE_FULL`.
+    /// oldest one out, and an id past `MAX_SINKS` sinks its oldest sinks: the live ones among them
+    /// are returned, for the caller to fail with `QUEUE_FULL`, and their document is marked for a
+    /// retry (cancelled ones are let go uncompleted).
     fn push(&mut self, id: ThumbId, sink: Box<dyn Deliver>) -> (bool, Vec<Box<dyn Deliver>>) {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -332,6 +346,7 @@ impl Queue {
                 if slot.sinks.len() > MAX_SINKS {
                     let over = slot.sinks.len() - MAX_SINKS;
                     dropped.extend(slot.sinks.drain(..over));
+                    mark_evicted(&mut self.evicted, id.doc);
                 }
                 if let Some(old) = slot.seq {
                     self.order.remove(&old);
@@ -344,7 +359,11 @@ impl Queue {
                     && let Some((_, oldest)) = self.order.pop_first()
                     && let Some(slot) = self.slots.remove(&oldest)
                 {
-                    dropped.extend(slot.sinks);
+                    let before = dropped.len();
+                    dropped.extend(slot.sinks.into_iter().filter(|s| !s.cancelled()));
+                    if dropped.len() > before {
+                        mark_evicted(&mut self.evicted, oldest.doc);
+                    }
                 }
                 self.slots.insert(
                     id,
@@ -385,6 +404,19 @@ impl Queue {
             .map(|slot| slot.sinks)
             .unwrap_or_default()
     }
+
+    /// The documents pushed out since the last call.
+    fn take_evicted(&mut self) -> BTreeSet<DocId> {
+        std::mem::take(&mut self.evicted)
+    }
+}
+
+/// Marks `doc` for a new revision once the queue has drained (at most `MAX_EVICTED` documents
+/// between two drains).
+fn mark_evicted(evicted: &mut BTreeSet<DocId>, doc: DocId) {
+    if evicted.len() < MAX_EVICTED {
+        evicted.insert(doc);
+    }
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(|| Mutex::new(Queue::default()));
@@ -407,22 +439,28 @@ fn thumb_request(id: &str, width: u32, sink: cxx::SharedPtr<ffi::ThumbSink>) {
     request(&core, tid, Box::new(sink));
 }
 
-/// Queues a thumbnail for `sink`; returns at once.
+/// Queues a thumbnail for `sink` on the core's background pool; returns at once.
 fn request(core: &Arc<Core>, id: ThumbId, sink: Box<dyn Deliver>) {
+    request_on(core, &core.background, id, sink);
+}
+
+/// `request` with the pool the drain job runs on (the tests use a pool of a known size).
+fn request_on(core: &Arc<Core>, pool: &Arc<ThreadPool>, id: ThumbId, sink: Box<dyn Deliver>) {
     let (start, dropped) = lock(&QUEUE).push(id, sink);
+    // Retryable: the queue marked their document, whose revision goes up once it has drained.
     for sink in dropped {
         sink.fail(QUEUE_FULL);
     }
     if start {
-        schedule(core);
+        schedule(core, pool);
     }
 }
 
-/// Starts the drain job on the background pool. Called from outside the pool (QML's image reader
-/// thread), so the job is injected like any other background work.
-fn schedule(core: &Arc<Core>) {
+/// Starts the drain job on `pool`. Called from outside the pool (QML's image reader thread), so the
+/// job is injected like any other background work.
+fn schedule(core: &Arc<Core>, pool: &Arc<ThreadPool>) {
     let worker = Arc::clone(core);
-    core.background.spawn(move || drain(&worker));
+    pool.spawn(move || drain(&worker));
 }
 
 /// The one drain job: draws the newest wanted thumbnail and goes on until the queue is empty.
@@ -430,14 +468,35 @@ fn schedule(core: &Arc<Core>) {
 /// settings write, `finish_info`): rayon serves a worker's own deque before injected jobs, so a job
 /// that re-queued itself after each thumbnail would hold the 1-thread background pool until the
 /// whole queue was drawn.
+///
+/// Once the queue is empty, every document marked by a bound gets a new revision, so a delegate
+/// still showing `QUEUE_FULL` asks again under a new URL. That holds even when another of its
+/// thumbnails was delivered meanwhile (which clears the document's wait in `ThumbRetry`): the
+/// failed delegate only asks again for a new URL.
 fn drain(core: &Arc<Core>) {
-    loop {
-        let Some(id) = lock(&QUEUE).next() else {
-            return;
+    lock(&QUEUE).drains += 1;
+    let evicted = loop {
+        let mut queue = lock(&QUEUE);
+        let Some(id) = queue.next() else {
+            // Taken with the empty queue under one lock, so nothing marked later is lost.
+            break queue.take_evicted();
         };
+        drop(queue);
         draw(core, &id);
         let _ = rayon::yield_now();
+    };
+    if !evicted.is_empty() {
+        let now = now_ms();
+        let mut retry = lock(&RETRY);
+        for doc in &evicted {
+            // The thumbnail waited for room in the queue, and the room is there now.
+            retry.wait(*doc, ThumbWait::Payload, now);
+            retry.payload_ready(doc);
+        }
+        drop(retry);
+        notify();
     }
+    lock(&QUEUE).drains -= 1;
 }
 
 /// Draws `id` and hands the result to every sink that asked for it.
@@ -1263,15 +1322,37 @@ mod tests {
         guard
     }
 
-    /// Waits until no drain job runs (the next test must not meet this test's work).
-    fn quiesce(core: &Arc<Core>) {
-        wait_until("the queue is drained", || !lock(&QUEUE).draining);
-        let (tx, rx) = mpsc::channel();
-        core.background.spawn(move || {
-            let _ = tx.send(());
+    /// Waits until no drain job is scheduled or running (the next test must not meet this test's
+    /// work). Reads the queue's own accounting, so it holds whatever the pool's size.
+    fn quiesce() {
+        wait_until("the queue is drained", || {
+            let queue = lock(&QUEUE);
+            !queue.draining && queue.drains == 0
         });
-        rx.recv_timeout(Duration::from_secs(20))
-            .expect("the background pool is idle");
+    }
+
+    /// A background pool of exactly one thread, like the app's below 8 cores, whatever this host
+    /// has.
+    fn one_thread_pool() -> Arc<ThreadPool> {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("a 1-thread pool"),
+        )
+    }
+
+    /// Holds `pool` until the returned sender is used (or dropped).
+    fn hold(pool: &ThreadPool) -> mpsc::Sender<()> {
+        let (release, released) = mpsc::channel::<()>();
+        let (held_tx, held) = mpsc::channel::<()>();
+        pool.spawn(move || {
+            let _ = held_tx.send(());
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the pool is held");
+        release
     }
 
     /// The page ids of `doc` in reading order.
@@ -1313,7 +1394,7 @@ mod tests {
             "ink"
         );
         assert!(made.index.is_some(), "the document index it was drawn from");
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1327,7 +1408,7 @@ mod tests {
         let made = make(&core, &cover(&doc, 512)).ok().unwrap();
         let red = count(&made.image, |r, g, b| r > 180 && g < 90 && b < 90);
         assert!(red > 1000, "the placed image is drawn: {red} red pixels");
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1361,7 +1442,7 @@ mod tests {
             Failure::Payload(file_hash(&doc, &image)).reason(),
             "not downloaded"
         );
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1407,7 +1488,7 @@ mod tests {
         record_wait(&core, doc.id, failure);
         assert_eq!(revision(&doc.id), 2);
         assert!(make(&core, &cover(&doc, 128)).is_ok(), "drawn now");
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1432,7 +1513,7 @@ mod tests {
             matches!(lock(&INFO).answers.get(&pdf_hash), Some(Some(_))),
             "Info is kept"
         );
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1474,7 +1555,7 @@ mod tests {
             started.elapsed() < INFO_WAIT,
             "no second request to the pool"
         );
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1524,7 +1605,7 @@ mod tests {
         wait_until("the new request is closed", || {
             lock(&INFO).pending.is_empty()
         });
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1566,7 +1647,7 @@ mod tests {
         wait_until("the late answer is handled", || revision(&doc) == 1);
         assert!(lock(&INFO).pending.is_empty());
         assert!(matches!(lock(&INFO).answers.get(&pdf), Some(Some(_))));
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1622,7 +1703,7 @@ mod tests {
             0,
             "final failures and deliveries keep the revision"
         );
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1649,7 +1730,7 @@ mod tests {
         assert_eq!(revision(&edited.id), 1, "its index changed");
         on_tick(&core);
         assert_eq!(revision(&edited.id), 1, "once per change");
-        quiesce(&core);
+        quiesce();
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -1810,6 +1891,11 @@ mod tests {
         let (dropped_start, dropped) = queue.push(id(9_999), sink().0);
         assert!(!dropped_start);
         assert_eq!(dropped.len(), 1, "one id over the bound: the oldest goes");
+        assert_eq!(
+            queue.take_evicted(),
+            BTreeSet::from([id(0).doc]),
+            "and its document is marked for a retry"
+        );
         for sink in dropped {
             sink.fail(QUEUE_FULL);
         }
@@ -1840,6 +1926,36 @@ mod tests {
         );
         assert_eq!(queue.next(), Some(id(3)));
         assert_eq!(queue.take(&id(3)).len(), 2);
+        assert!(queue.take_evicted().is_empty(), "nothing was pushed out");
+        // A pushed-out id that nobody wants any more is let go: not failed, not retried.
+        let mut queue = Queue::default();
+        let (gone, gone_rx) = cancelled_sink();
+        queue.push(id(0), gone);
+        for n in 1..MAX_QUEUED as u128 {
+            queue.push(id(n), sink().0);
+        }
+        assert!(queue.push(id(9_999), sink().0).1.is_empty());
+        assert!(gone_rx.try_recv().is_err());
+        assert!(queue.take_evicted().is_empty());
+        // One id keeps at most `MAX_SINKS` sinks: past it the oldest is failed and retried.
+        let mut queue = Queue::default();
+        let (first, first_rx) = sink();
+        queue.push(id(7), first);
+        for _ in 1..MAX_SINKS {
+            assert!(queue.push(id(7), sink().0).1.is_empty());
+        }
+        let dropped = queue.push(id(7), sink().0).1;
+        assert_eq!(dropped.len(), 1, "one sink over the bound");
+        for sink in dropped {
+            sink.fail(QUEUE_FULL);
+        }
+        assert_eq!(
+            first_rx.try_recv(),
+            Ok(Outcome::Failed(QUEUE_FULL.to_owned()))
+        );
+        assert_eq!(queue.take_evicted(), BTreeSet::from([id(7).doc]));
+        assert_eq!(queue.next(), Some(id(7)));
+        assert_eq!(queue.take(&id(7)).len(), MAX_SINKS);
     }
 
     #[test]
@@ -1874,9 +1990,9 @@ mod tests {
             queue.push(cover(&cancelled, 128), gone_sink);
             queue.draining = true;
         }
-        schedule(&core);
+        schedule(&core, &one_thread_pool());
         assert!(matches!(outcome(&live_rx), Outcome::Image(128, _)));
-        quiesce(&core);
+        quiesce();
         assert_eq!(
             MAKES.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -1896,19 +2012,17 @@ mod tests {
         let core = core(root.path());
         let doc = pl_format::fixtures::notebook(33, 6, &spec());
         install(&core, 1, std::slice::from_ref(&doc), &[]);
+        // The app's background pool has one thread below 8 cores; build exactly that, so a drain
+        // that re-queued itself on its own deque fails this test on any host.
+        let pool = one_thread_pool();
         // Hold the pool while everything is queued, so the order of what waits is known.
-        let (release, released) = mpsc::channel::<()>();
-        let (held_tx, held) = mpsc::channel::<()>();
-        core.background.spawn(move || {
-            let _ = held_tx.send(());
-            let _ = released.recv_timeout(Duration::from_secs(20));
-        });
-        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let release = hold(&pool);
         let mut outcomes = Vec::new();
         for page in page_ids(&doc) {
             let (s, rx) = sink();
-            request(
+            request_on(
                 &core,
+                &pool,
                 ThumbId {
                     doc: doc.id,
                     page: Some(page),
@@ -1920,7 +2034,7 @@ mod tests {
         }
         // Work from outside (a sync restart, a settings write, `finish_info`) queued after them.
         let (seen_tx, seen) = mpsc::channel();
-        core.background.spawn(move || {
+        pool.spawn(move || {
             let _ = seen_tx.send(MAKES.load(std::sync::atomic::Ordering::SeqCst));
         });
         release.send(()).unwrap();
@@ -1930,11 +2044,92 @@ mod tests {
         }
         assert!(
             drawn_before < outcomes.len(),
-            "the outside job ran after {drawn_before} of {} thumbnails ({} background threads)",
-            outcomes.len(),
-            core.background.current_num_threads()
+            "the outside job ran after {drawn_before} of {} thumbnails on a 1-thread pool",
+            outcomes.len()
         );
-        quiesce(&core);
+        quiesce();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_request_pushed_out_of_the_queue_is_asked_for_again_once_it_has_room() {
+        let _serial = serial();
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let (pushed_out, abandoned) = (
+            pl_format::fixtures::notebook(35, 2, &spec()),
+            pl_format::fixtures::notebook(36, 1, &spec()),
+        );
+        install(&core, 1, &[pushed_out.clone(), abandoned.clone()], &[]);
+        let pages = page_ids(&pushed_out);
+        let page = |n: usize| ThumbId {
+            doc: pushed_out.id,
+            page: Some(pages[n]),
+            width: 128,
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        on_revision(Box::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }));
+        let pool = one_thread_pool();
+        let release = hold(&pool);
+        let (first, first_rx) = sink();
+        request_on(&core, &pool, page(0), first);
+        let (gone, gone_rx) = cancelled_sink();
+        request_on(&core, &pool, cover(&abandoned, 128), gone);
+        // 512 newer requests (unknown documents) push both out of the 512-id queue.
+        let unknown = |n: u128| ThumbId {
+            doc: DocId(uuid::Uuid::from_u128(50_000 + n)),
+            page: None,
+            width: 128,
+        };
+        for n in 0..MAX_QUEUED as u128 {
+            let (s, _rx) = cancelled_sink();
+            request_on(&core, &pool, unknown(n), s);
+        }
+        assert_eq!(
+            first_rx.try_recv(),
+            Ok(Outcome::Failed(QUEUE_FULL.to_owned())),
+            "the oldest request is pushed out with a retryable reason"
+        );
+        assert!(
+            gone_rx.try_recv().is_err(),
+            "a cancelled one is let go uncompleted"
+        );
+        assert_eq!(
+            revision(&pushed_out.id),
+            0,
+            "no new URL while the queue is full"
+        );
+        // Another page of the same document is drawn before the queue drains. That clears the
+        // document's wait in `ThumbRetry`, but the failed delegate still needs a new URL.
+        let (other, other_rx) = sink();
+        request_on(&core, &pool, page(1), other);
+        release.send(()).unwrap();
+        assert!(matches!(outcome(&other_rx), Outcome::Image(128, _)));
+        quiesce();
+        assert_eq!(
+            revision(&pushed_out.id),
+            1,
+            "once the queue has room, the pushed-out document gets a new URL"
+        );
+        assert_eq!(
+            revision(&abandoned.id),
+            0,
+            "nobody waited for the cancelled one"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the model heard it"
+        );
+        // QML asks again under the new URL (the revision segment is ignored for drawing): drawn.
+        let (retried, retried_rx) = sink();
+        request_on(&core, &pool, page(0), retried);
+        assert!(matches!(outcome(&retried_rx), Outcome::Image(128, _)));
+        quiesce();
+        assert_eq!(revision(&pushed_out.id), 1, "delivered: no further retry");
         core.shutdown(Duration::from_millis(500));
     }
 
