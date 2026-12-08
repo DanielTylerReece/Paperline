@@ -3,7 +3,7 @@
 //! spec §3.1, §3.2, §4.3, §5.5 "QML models diff consecutive snapshots into minimal row signals").
 //! `compute` and `diff` run off the GUI thread; `Selection` is O(selected).
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pl_format::ids::{DocId, PageId};
@@ -311,7 +311,7 @@ impl Default for Query {
 }
 
 /// A row's identity: a document or folder, or one page of a document (Tags view).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RowKey {
     /// The document or folder.
     pub doc: DocId,
@@ -885,7 +885,8 @@ fn ranges(indices: impl Iterator<Item = usize>, mut emit: impl FnMut(usize, usiz
 #[derive(Default)]
 pub struct Selection {
     order: Vec<RowKey>,
-    set: HashSet<RowKey>,
+    /// Ordered, so pruning costs the same in every run (no per-process hash seed).
+    set: BTreeSet<RowKey>,
     anchor: Option<usize>,
 }
 
@@ -940,8 +941,15 @@ impl Selection {
 
     /// Drops the keys `index` does not hold (rows that went away).
     pub fn retain_in(&mut self, index: &HashMap<RowKey, usize>) {
-        self.order.retain(|k| index.contains_key(k));
-        self.set.retain(|k| index.contains_key(k));
+        // One look-up per selected key: a key that went is dropped from both lists at once.
+        let set = &mut self.set;
+        self.order.retain(|k| {
+            let keep = index.contains_key(k);
+            if !keep {
+                set.remove(k);
+            }
+            keep
+        });
     }
 
     /// Whether `key` is selected.

@@ -5,7 +5,7 @@
 //! URL grammar: `image://thumb/<doc>/<page id or cover>/<width>[/<rev>]`. The width is one of
 //! three buckets (128, 256, 512); the optional revision only makes a re-requested thumbnail a new
 //! URL (QML caches images by URL) and is ignored for rendering.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use pl_format::ids::{DocId, Hash, PageId};
@@ -215,7 +215,9 @@ struct Entry {
 /// falls back to 0).
 #[derive(Default)]
 pub struct ThumbRetry {
-    docs: HashMap<DocId, Entry>,
+    /// By id: ordered, so every walk (and its cost) is the same in every run, and the lists it
+    /// returns come out sorted.
+    docs: BTreeMap<DocId, Entry>,
     clock: u64,
 }
 
@@ -282,7 +284,6 @@ impl ThumbRetry {
                 out.push(*doc);
             }
         }
-        out.sort_unstable();
         out
     }
 
@@ -304,7 +305,6 @@ impl ThumbRetry {
                 out.push(*doc);
             }
         }
-        out.sort_unstable();
         out
     }
 
@@ -336,7 +336,6 @@ impl ThumbRetry {
                 Err(_) => entry.stamp = None,
             }
         }
-        out.sort_unstable();
         out
     }
 
