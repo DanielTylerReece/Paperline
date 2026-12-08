@@ -59,10 +59,10 @@ fn the_guide_has_a_page_per_pen_and_boxes_inside_the_page() {
         "no tilt sweep for ballpoint"
     );
     assert!(
-        !boxes
+        boxes
             .iter()
             .any(|b| b.tool == 15 && b.pass == Pass::PressureRamp),
-        "no pressure ramp for ballpoint"
+        "a pressure ramp for the ballpoint too (review round 3)"
     );
     assert_eq!(guide_pages().len(), 11);
 }
@@ -71,10 +71,8 @@ fn the_guide_has_a_page_per_pen_and_boxes_inside_the_page() {
 fn the_guide_rows_are_presets_and_its_columns_the_passes_of_each_pen() {
     use Pass::{Circles, Erase, FastLines, Overlap, PressureRamp, SlowLines, TiltSweep};
     let boxes = guide_layout();
-    // Review round 2 (R2): no pressure ramp for the ballpoint, whose pressure response the score
-    // cannot measure even at 0.5× and 2× (spike #6).
     let pens: [(u32, &[Pass]); 9] = [
-        (15, &[SlowLines, FastLines, Circles]),
+        (15, &[SlowLines, FastLines, PressureRamp, Circles]),
         (17, &[SlowLines, FastLines, PressureRamp, Circles]),
         (
             16,
@@ -342,9 +340,9 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 #[test]
 fn crops_with_a_guide_hold_the_strokes_of_each_box() {
     let page0: Vec<GuideBox> = guide_layout().into_iter().filter(|b| b.page == 0).collect();
-    assert_eq!(page0.len(), 9, "ballpoint: three passes × three presets");
-    // Ten 30-point ballpoint strokes: stroke k is centred in box k, the last one in no box.
-    let rm = fixtures::pen_page(7, 15, 10, 30);
+    assert_eq!(page0.len(), 12, "ballpoint: four passes × three presets");
+    // Thirteen 30-point ballpoint strokes: stroke k is centred in box k, the last one in no box.
+    let rm = fixtures::pen_page(7, 15, 13, 30);
     let moved = move_lines(&rm, |k, line| {
         let (cx, cy) = centre(line);
         let target = page0.get(k).map_or((660.0, 1840.0), |b| {
@@ -356,7 +354,7 @@ fn crops_with_a_guide_hold_the_strokes_of_each_box() {
     let c = crops(&moved, Some(&page0)).unwrap();
     assert_eq!(
         c.len(),
-        9,
+        12,
         "one crop per box with strokes; the stray stroke has none"
     );
     for (b, line) in page0.iter().zip(&strokes) {
@@ -405,7 +403,7 @@ fn crops_with_a_guide_hold_the_strokes_of_each_box() {
         c.windows(2)
             .all(|w| (w[0].rect.y, w[0].rect.x) <= (w[1].rect.y, w[1].rect.x))
     );
-    // Without the guide the ten strokes are one group: one tool, one thickness.
+    // Without the guide the thirteen strokes are one group: one tool, one thickness.
     let all = crops(&moved, None).unwrap();
     assert_eq!(all.len(), 1);
     assert!(c.iter().all(|c| contains(all[0].rect, c.rect)));
@@ -1297,7 +1295,10 @@ fn not_erasing(pages: &[CalibPage], toml: &str) -> Vec<CalibPage> {
 /// - every parameter that is not identifiable at ×0.5 and ×2 ([`grossly`]), on exact pages:
 ///   whether that gross error is identifiable (both below J − 0.04) and whether it fails the
 ///   threshold; and on pages drawn 0.25 px off, the held-out score and the highest gain the
-///   gross-error check finds for that parameter (it must exceed every false alarm).
+///   gross-error check finds for that parameter;
+/// - for every gross-checked or negligible parameter, the review-round-3 rule: gross check when
+///   its weakest detection gain exceeds the magnitude of its pen's false alarm, else negligible
+///   (and whether both of its gross errors score at or above J).
 #[test]
 #[ignore = "threshold derivation printout, not a check"]
 fn derive_the_pass_thresholds() {
@@ -1321,6 +1322,7 @@ fn derive_the_pass_thresholds() {
         };
         let mut per_seed = Vec::new();
         let mut pen_alarm: f64 = f64::NEG_INFINITY;
+        let mut alarm_of: std::collections::BTreeMap<String, f64> = Default::default();
         for seed in J_SEEDS {
             let truth = calib_pages(tool, seed, RMC_TOML);
             let jit = score(&jittered(&truth, RMC_TOML));
@@ -1332,6 +1334,12 @@ fn derive_the_pass_thresholds() {
                 .map(|g| g.gain)
                 .fold(f64::NEG_INFINITY, f64::max);
             pen_alarm = pen_alarm.max(alarm);
+            for g in jit.gross.iter().chain(&tex.gross) {
+                let a = alarm_of
+                    .entry(g.parameter.clone())
+                    .or_insert(f64::NEG_INFINITY);
+                *a = a.max(g.gain);
+            }
             println!(
                 "tool {tool} {table} seed {seed}: jitter {:.4}, texture {:.4}, gross false alarm \
                  {alarm:+.4}",
@@ -1398,6 +1406,7 @@ fn derive_the_pass_thresholds() {
             let mut row = format!("tool {tool} {table}.{key} gross:");
             let mut highest: f64 = 0.0;
             let mut lowest_gain: f64 = f64::INFINITY;
+            let mut lowest: f64 = f64::INFINITY;
             for (label, file) in grossly(RMC_TOML, table, &key) {
                 let pages = calib_pages(tool, J_SEEDS[0], &file);
                 let exact = score(&pages);
@@ -1408,6 +1417,7 @@ fn derive_the_pass_thresholds() {
                     exact.held_out, JITTER_PX, off.held_out
                 );
                 highest = highest.max(exact.held_out);
+                lowest = lowest.min(exact.held_out);
                 lowest_gain = lowest_gain.min(gain);
             }
             println!(
@@ -1420,6 +1430,31 @@ fn derive_the_pass_thresholds() {
                 },
                 if highest < rule { "fails" } else { "PASSES" }
             );
+            if let Some(g @ (FrozenGate::GrossCheck | FrozenGate::Negligible)) = gate(table, &key) {
+                // Review round 3: the pen's false alarm is the highest gain any of its checked
+                // or negligible parameters showed on the true model's pages.
+                let own = alarm_of
+                    .get(&format!("{table}.{key}"))
+                    .copied()
+                    .unwrap_or(f64::NEG_INFINITY);
+                let verdict = if lowest_gain > pen_alarm.abs() {
+                    FrozenGate::GrossCheck
+                } else {
+                    FrozenGate::Negligible
+                };
+                println!(
+                    "tool {tool} {table}.{key} gate: weakest check gain {lowest_gain:+.4} \
+                     against the pen's false-alarm magnitude {:.4} (its own false alarm \
+                     {own:+.4}): rule {verdict:?}, file {g:?}{}; gross scores {} J {j:.4}",
+                    pen_alarm.abs(),
+                    if verdict == g { "" } else { " (MISMATCH)" },
+                    if lowest >= j {
+                        "both at or above"
+                    } else {
+                        "not both at or above"
+                    }
+                );
+            }
         }
     }
     println!("gross-error check: highest false alarm over every pen {false_alarm:+.4}");
@@ -1506,8 +1541,11 @@ fn a_blank_or_wrong_device_fails_and_the_true_parameters_pass_for_every_pen() {
 fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
     // Review round 2 (R2): the device draws the pen with one frozen parameter at 0.5× or 2× (on
     // pages the thresholds were not derived from, a quarter pixel off as another rasteriser
-    // would); the file keeps the rmc value. Every such error fails the pen: on the threshold,
-    // through the gross-error check, or not at all for a parameter no stroke shows.
+    // would); the file keeps the rmc value. Every such error fails the pen, on the threshold or
+    // through the gross-error check, except for a parameter no stroke shows and (review round
+    // 3) a negligible one, whose gross error must cost less than J, the true model a quarter
+    // pixel off or with another grain texture on the same pages.
+    let mut j_of: std::collections::HashMap<u32, f64> = Default::default();
     for (table, key, gate) in pl_render::golden::calib::FROZEN_PARAMETERS {
         let tool = tool_of(table);
         for (label, file) in grossly(RMC_TOML, table, key) {
@@ -1517,6 +1555,31 @@ fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
                 assert!(
                     exact.iter().zip(&truth).all(|(a, b)| a.device == b.device),
                     "{table}.{key} {label} changes nothing"
+                );
+                continue;
+            }
+            if gate == FrozenGate::Negligible {
+                let j = *j_of.entry(tool).or_insert_with(|| {
+                    let truth = calib_pages(tool, 70, RMC_TOML);
+                    let reference = |devices: Vec<CalibPage>| {
+                        pl_render::golden::calib::score_pen(RMC_TOML, tool, &devices)
+                            .unwrap()
+                            .held_out
+                    };
+                    reference(jittered(&truth, RMC_TOML)).min(reference(textured(&truth, RMC_TOML)))
+                });
+                let r = pl_render::golden::calib::score_pen(RMC_TOML, tool, &exact).unwrap();
+                println!(
+                    "{table}.{key} {label} (negligible): held-out {:.4} against J {j:.4}, gross \
+                     errors {:?}",
+                    r.held_out, r.gross_errors
+                );
+                assert!(r.held_out >= j, "{table}.{key} {label}: {r:?}");
+                assert!(
+                    !r.gross_errors
+                        .iter()
+                        .any(|e| e.starts_with(&format!("{table}.{key} "))),
+                    "{table}.{key} {label} never flags itself: {r:?}"
                 );
                 continue;
             }
@@ -1539,6 +1602,46 @@ fn a_gross_error_in_a_frozen_parameter_fails_the_pen_as_its_gate_says() {
                     "{table}.{key} {label}: the gross-error check names it: {r:?}"
                 ),
             }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-mode renders: cargo nextest run --release -p pl-render --test calib --run-ignored all"
+)]
+fn a_fit_to_the_true_model_another_rasteriser_draws_raises_no_gross_error() {
+    // Review round 3 (Minor 2): `calib_fit` runs the gross-error check after the fit, once the
+    // free parameters may have moved to absorb rasteriser differences. For every pen with
+    // gross-checked parameters, a short fit to the true model drawn a quarter pixel off, and to
+    // it drawn with another grain texture, must pass with no gross error.
+    let checked: std::collections::BTreeSet<&str> = pl_render::golden::calib::FROZEN_PARAMETERS
+        .iter()
+        .filter(|(_, _, g)| *g == FrozenGate::GrossCheck)
+        .map(|(t, _, _)| *t)
+        .collect();
+    for table in checked {
+        let tool = tool_of(table);
+        let truth = calib_pages(tool, 70, RMC_TOML);
+        for (name, devices) in [
+            ("0.25 px off", jittered(&truth, RMC_TOML)),
+            ("other texture", textured(&truth, RMC_TOML)),
+        ] {
+            let (_, r) = fit_pen(RMC_TOML, tool, &devices, 12).unwrap();
+            let worst = r
+                .gross
+                .iter()
+                .filter(|g| g.gate == FrozenGate::GrossCheck)
+                .map(|g| g.gain)
+                .fold(f64::NEG_INFINITY, f64::max);
+            println!(
+                "tool {tool} {table}, {name}: held-out {:.4} (threshold {}), {} evaluations, \
+                 highest gross gain {worst:+.4}",
+                r.held_out, r.threshold, r.evaluations
+            );
+            assert!(r.gross_errors.is_empty(), "tool {tool}, {name}: {r:?}");
+            assert!(r.passed, "tool {tool}, {name}: {r:?}");
         }
     }
 }
@@ -2025,8 +2128,8 @@ fn the_checklist_has_a_line_per_box_in_the_guides_order() {
     for expected in [
         "Page 1: Ballpoint (tool 15)",
         "Page 1, row 1 (preset 1), column 2: fast lines: fast straight lines",
-        "Page 1, row 2 (preset 2), column 3: circles: three circles",
-        "Page 2, row 2 (preset 2), column 3: pressure ramp: a pressure ramp, light to heavy",
+        "Page 1, row 2 (preset 2), column 3: pressure ramp: a pressure ramp, light to heavy",
+        "Page 1, row 2 (preset 2), column 4: circles: three circles",
         "Page 4: Pencil (tool 14)",
         "Page 4, row 3 (preset 3), column 4: tilt sweep: a tilt sweep, upright to flat",
         "Page 4, row 3 (preset 3), column 5: circles: three circles",
@@ -2054,6 +2157,14 @@ fn the_checklist_has_a_line_per_box_in_the_guides_order() {
             .iter()
             .any(|l| l.starts_with("Never erase on a pen page")),
         "the checklist warns against erasing on pen pages"
+    );
+    let ramp = lines
+        .iter()
+        .find(|l| l.starts_with("Draw every pressure ramp"))
+        .expect("the checklist explains the pressure ramps");
+    assert!(
+        ramp.contains("ballpoint") && ramp.contains("gross-error check") && ramp.contains("F5"),
+        "{ramp}"
     );
     // Box lines come in the guide's order.
     for (line, b) in per_box.iter().zip(&boxes) {

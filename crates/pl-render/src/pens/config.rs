@@ -32,7 +32,9 @@ pub(crate) const RMC: &str = include_str!("../../tests/data/pen-models-rmc.toml"
 const HEADER: &str = "# SPDX-License-Identifier: AGPL-3.0-or-later
 # Paperline pen models (spec §8.5), loaded by PenRegistry. Starting values are rmc's per-tool model
 # (MIT; research note R4 §2.2); the calibration fit (Task C11b) rewrites them. `version` rises with
-# every change so thumbnails and meshes cached with older values are rebuilt.
+# every change so thumbnails and meshes cached with older values are rebuilt. Fitted values are a
+# set that matches the tablet's rendering together, not physical constants: the fit may trade one
+# parameter against another (spike #6).
 ";
 
 /// Every tool id the tablet draws with a pen (spec §8.5 table; 9, 10, 11, 19, 20 and 22 are not

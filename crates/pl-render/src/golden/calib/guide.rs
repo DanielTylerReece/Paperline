@@ -93,11 +93,6 @@ const TITLE_PX: f32 = 32.0;
 /// Box outline: width and colour (`0xRRGGBBAA`).
 const BOX_STROKE: (f64, u32) = (1.5, 0x9A9A_9AFF);
 
-/// The ballpoint's columns: no pressure ramp (Task C11b review round 2, R2). The score cannot
-/// see the ballpoint's pressure response even at 0.5× and 2× (`w_pressure` 0.92 against the
-/// true model's 0.95 a quarter pixel off), so a ramp would cost a column and tell the fit
-/// nothing; `w_pressure` and `i_pressure` stay frozen, gross-checked on the other passes.
-const UNRAMPED: [Pass; 3] = [Pass::SlowLines, Pass::FastLines, Pass::Circles];
 const BASIC: [Pass; 4] = [
     Pass::SlowLines,
     Pass::FastLines,
@@ -119,9 +114,12 @@ const OVERLAPPING: [Pass; 5] = [
     Pass::Overlap,
 ];
 
-/// The pen pages of the guide in page order: tool, name, passes (the columns).
+/// The pen pages of the guide in page order: tool, name, passes (the columns). Every pen draws a
+/// pressure ramp, the ballpoint's included: its frozen `w_pressure` and `i_pressure` are
+/// gross-checked on strokes that span the pressure range, and F5 re-derives their
+/// identifiability from the same strokes on the device (Task C11b review round 3).
 const PENS: [(u32, &str, &[Pass]); 9] = [
-    (15, "Ballpoint", &UNRAMPED),
+    (15, "Ballpoint", &BASIC),
     (17, "Fineliner", &BASIC),
     (16, "Marker", &TILTED),
     (14, "Pencil", &TILTED),
@@ -152,8 +150,7 @@ fn cell(row: usize, col: usize) -> Rect {
 /// fineliner 17, marker 16, pencil 14, mechanical pencil 13, paintbrush 12, calligraphy 21,
 /// highlighter 18, shader 23), then a page for the eraser (6) and one for the erase area (8). Rows
 /// are the width presets 1 to 3; columns are the passes that apply to the pen: slow lines, fast
-/// lines, circles for every pen, a pressure ramp for every pen but the ballpoint (whose pressure
-/// response the score cannot measure), a tilt sweep for pencil, marker, paintbrush and
+/// lines, pressure ramp, circles for every pen, a tilt sweep for pencil, marker, paintbrush and
 /// calligraphy, overlapping passes for highlighter and shader, erasing on the eraser pages (the
 /// erase area's rows are three attempts: it has no width preset). Boxes
 /// are 200 × 450 page units with 10-unit gutters inside 60-unit margins of a 1404 × 1872 note

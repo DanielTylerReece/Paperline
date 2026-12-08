@@ -307,6 +307,10 @@ pub fn checklist() -> Vec<String> {
          on the two eraser pages, each on its own page (a crop that another pen's strokes reach \
          is left out of the fit)."
             .to_owned(),
+        "Draw every pressure ramp in full, light to heavy, the ballpoint's too: the ramps feed \
+         the gross-error check of the frozen pressure parameters and F5's re-derivation of what \
+         the fit can identify."
+            .to_owned(),
     ];
     for (p, page) in (0_u32..).zip(&pages) {
         let mine: Vec<&GuideBox> = boxes.iter().filter(|b| b.page == p).collect();

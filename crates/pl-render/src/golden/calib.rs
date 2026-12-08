@@ -66,10 +66,20 @@ pub enum FrozenGate {
     /// exactly as the file's value does (the pencil's `cap`, a bound on the width that no
     /// stroke reaches). There is nothing to measure and nothing it changes.
     NoEffect,
+    /// Negligible at 226 dpi (Task C11b review round 3): a gross error changes the render less
+    /// than the score can tell from rasteriser differences. The gross-error check's weakest
+    /// detection gain for it is no larger than its pen's false-alarm magnitude (the closest to
+    /// zero any gross change came on the true model's pages), and 0.5× and 2× both score at or
+    /// above J, so the error costs less than a quarter-pixel offset or another grain texture
+    /// (ballpoint `i_speed`, paintbrush `speed`). The check still measures it
+    /// ([`FitReport::gross`]) for F5's re-derivation on device pages, but never fails the pen on
+    /// it.
+    Negligible,
 }
 
 /// The frozen parameters of `pen-models.toml`, `(table, key, gate)`: the ones a calibration
-/// does not fit. "Frozen" means exactly this (Task C11b review round 2, recorded in spike #6):
+/// does not fit. "Frozen" means exactly this (Task C11b review rounds 2 and 3, recorded in spike
+/// #6):
 ///
 /// - the fit never changes the value: the file's value (the rmc-derived one in the bundled
 ///   file) is written back as it was;
@@ -78,9 +88,12 @@ pub enum FrozenGate {
 ///   see of 0.75× and 1.25×) scores within 0.04 of J, the true model's lowest score against its
 ///   own pages drawn a quarter pixel off or with an independent grain texture, so a device image
 ///   cannot tell that error from rasteriser differences;
-/// - a gross error, 0.5× or 2×, is still caught, as its [`FrozenGate`] says: it fails the pen's
-///   threshold (`Threshold`), or the gross-error check names it and fails the pen
-///   (`GrossCheck`), or it changes no stroke at all (`NoEffect`). A parameter whose gross errors
+/// - a gross error, 0.5× or 2×, is caught or harmless, as its [`FrozenGate`] says: it fails the
+///   pen's threshold (`Threshold`), or the gross-error check names it and fails the pen
+///   (`GrossCheck`), or it changes no stroke at all (`NoEffect`), or it costs less than J and
+///   the check cannot tell it from rasteriser noise (`Negligible`, review round 3: a parameter
+///   is gross-checked only when its weakest detection gain exceeds its pen's false-alarm
+///   magnitude). A parameter whose gross errors
 ///   the score sees clearly (both below J − 0.04) but which would pass the threshold is not
 ///   frozen: the fit varies it (marker `tilt`, pencil `pressure`, paintbrush `l_speed` and
 ///   `grain`, calligraphy `tilt` and `smooth`), and from a 2× start either brings it back or
@@ -96,7 +109,7 @@ pub const FROZEN_PARAMETERS: [(&str, &str, FrozenGate); 19] = [
     ("ballpoint", "w_speed", FrozenGate::GrossCheck),
     ("ballpoint", "i0", FrozenGate::GrossCheck),
     ("ballpoint", "i_pressure", FrozenGate::GrossCheck),
-    ("ballpoint", "i_speed", FrozenGate::GrossCheck),
+    ("ballpoint", "i_speed", FrozenGate::Negligible),
     ("ballpoint", "grey_cap", FrozenGate::GrossCheck),
     ("marker", "smooth", FrozenGate::GrossCheck),
     ("pencil", "tilt", FrozenGate::Threshold),
@@ -107,7 +120,7 @@ pub const FROZEN_PARAMETERS: [(&str, &str, FrozenGate); 19] = [
     ("pencil", "grain", FrozenGate::Threshold),
     ("mechanical_pencil", "grain", FrozenGate::GrossCheck),
     ("paintbrush", "tilt", FrozenGate::GrossCheck),
-    ("paintbrush", "speed", FrozenGate::GrossCheck),
+    ("paintbrush", "speed", FrozenGate::Negligible),
     ("paintbrush", "l_exp", FrozenGate::Threshold),
     ("paintbrush", "l_gain", FrozenGate::Threshold),
 ];
@@ -370,12 +383,13 @@ pub struct FitReport {
     pub evaluations: u32,
     /// `held_out` ≥ `threshold` and no gross error (`gross_errors` empty).
     pub passed: bool,
-    /// The gross-error check of the frozen parameters (Task C11b review round 2): for each
-    /// parameter [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`], 0.5× and 2× of the
-    /// reported value, each with how much better it explains every crop (training and held-out)
-    /// than the reported value does.
+    /// The gross-error check of the frozen parameters (Task C11b review rounds 2 and 3): for each
+    /// parameter [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`] or
+    /// [`FrozenGate::Negligible`], 0.5× and 2× of the reported value, each with how much better
+    /// it explains every crop (training and held-out) than the reported value does. Only the
+    /// `GrossCheck` entries can fail the pen; the `Negligible` ones are there for F5.
     pub gross: Vec<GrossChange>,
-    /// The changes of `gross` that explain the crops better than the reported value at all (a
+    /// The `GrossCheck` changes of `gross` that explain the crops better than the reported value at all (a
     /// gain above 0: in the synthetic derivation no gross change ever did for the true model, see
     /// `GROSS_MARGIN`), as `"<table>.<key> ×2 scores +0.0123 better than the file's value"`: the
     /// frozen value is grossly wrong. The fit does not vary frozen parameters, so this is what
@@ -388,6 +402,9 @@ pub struct FitReport {
 pub struct GrossChange {
     /// The parameter, `"<table>.<key>"` (for example `"ballpoint.i0"`).
     pub parameter: String,
+    /// Its gate in [`FROZEN_PARAMETERS`]: [`FrozenGate::GrossCheck`] (a gain fails the pen) or
+    /// [`FrozenGate::Negligible`] (measured only).
+    pub gate: FrozenGate,
     /// The change: `"×0.5"` or `"×2"` (`"−0.05"` or `"+0.05"` for a 0), with `" clamped to 1"`
     /// when the changed value made the file invalid and 1 was scored instead.
     pub change: String,
@@ -609,12 +626,12 @@ impl Section {
     ///
     /// | Pen | J (spread) | Identifiable: highest score of ±25 % | Threshold (margins) | Frozen: gate | Fitted for gross errors |
     /// |---|---|---|---|---|---|
-    /// | ballpoint | 0.9501 (0.0023) | `w_width` 0.5993 | 0.77 (0.180, 0.171) | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `i_speed`, `grey_cap`: gross check | |
+    /// | ballpoint | 0.9501 (0.0023) | `w_width` 0.5993 | 0.77 (0.180, 0.171) | `w0`, `w_pressure`, `w_speed`, `i0`, `i_pressure`, `grey_cap`: gross check; `i_speed`: negligible | |
     /// | fineliner | 0.9479 (0.0009) | `k` 0.6327 | 0.79 (0.158, 0.157) | | |
     /// | marker | 0.9376 (0.0078) | `a` 0.5621 | 0.74 (0.198, 0.178) | `smooth`: gross check | `tilt` |
     /// | pencil | 0.9287 (0.0105) | `a` 0.6376, `base_k` 0.5945, `tilt_exp` 0.8155, `o_pressure` 0.7705 | 0.87 (0.059, 0.055) | `tilt`, `o_speed`, `o_offset`, `grain`: threshold; `speed`: gross check; `cap`: no effect | `pressure` |
     /// | mechanical pencil | 0.9344 (0.0064) | `opacity` 0.7686 | 0.85 (0.084, 0.081) | `grain`: gross check | |
-    /// | paintbrush (low-pass) | 0.9044 (0.0049) | `a` 0.4274, `pressure` 0.6223 | 0.76 (0.144, 0.138) | `l_exp`, `l_gain`: threshold; `tilt`, `speed`: gross check | `l_speed`, `grain` |
+    /// | paintbrush (low-pass) | 0.9044 (0.0049) | `a` 0.4274, `pressure` 0.6223 | 0.76 (0.144, 0.138) | `l_exp`, `l_gain`: threshold; `tilt`: gross check; `speed`: negligible | `l_speed`, `grain` |
     /// | calligraphy | 0.9439 (0.0033) | `a` 0.4345 | 0.68 (0.264, 0.246) | | `tilt`, `smooth` |
     /// | highlighter | 0.9670 (0.0022) | `width` 0.3808, `opacity` 0.7838 | 0.87 (0.097, 0.086) | | |
     /// | shader | 0.9805 (0.0011) | `width` 0.5700, `opacity` 0.8192 | 0.89 (0.091, 0.071) | | |
@@ -934,7 +951,7 @@ impl Problem {
         let gross = self.gross_check(theta)?;
         let gross_errors: Vec<String> = gross
             .iter()
-            .filter(|g| g.gain > GROSS_MARGIN)
+            .filter(|g| g.gate == FrozenGate::GrossCheck && g.gain > GROSS_MARGIN)
             .map(|g| {
                 format!(
                     "{} {} scores {:+.4} better than the file's value",
@@ -956,24 +973,27 @@ impl Problem {
         })
     }
 
-    /// The gross-error check of the frozen parameters (Task C11b review round 2, R2): each
-    /// parameter that [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`] is set to 0.5×
+    /// The gross-error check of the frozen parameters (Task C11b review rounds 2 and 3): each
+    /// parameter that [`FROZEN_PARAMETERS`] gates with [`FrozenGate::GrossCheck`] or
+    /// [`FrozenGate::Negligible`] is set to 0.5×
     /// and 2× its value in `theta` (± 0.05 for a 0; a value that makes the file invalid, such as
     /// an opacity over 1, is set to 1 instead) and every crop, training and held-out, is scored
     /// with it ([`Problem::score_all`]). The result holds each change's gain over `theta`.
     fn gross_check(&self, theta: &[f64]) -> Result<Vec<GrossChange>, RenderError> {
         let (table, names) = self.section.names();
-        let checked: Vec<&str> = FROZEN_PARAMETERS
+        let checked: Vec<(&str, FrozenGate)> = FROZEN_PARAMETERS
             .iter()
-            .filter(|(t, _, gate)| *t == table && *gate == FrozenGate::GrossCheck)
-            .map(|(_, key, _)| *key)
+            .filter(|(t, _, gate)| {
+                *t == table && matches!(gate, FrozenGate::GrossCheck | FrozenGate::Negligible)
+            })
+            .map(|(_, key, gate)| (*key, *gate))
             .collect();
         let mut out = Vec::new();
         if checked.is_empty() {
             return Ok(out);
         }
         let base = self.score_all(&self.registry_or_err(theta)?)?;
-        for name in checked {
+        for (name, gate) in checked {
             let Some(i) = names.iter().position(|n| *n == name) else {
                 continue;
             };
@@ -1003,6 +1023,7 @@ impl Problem {
                 };
                 out.push(GrossChange {
                     parameter: format!("{table}.{name}"),
+                    gate,
                     change,
                     gain: self.score_all(&pens)? - base,
                 });
