@@ -233,6 +233,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pl_format::rm::file::RmFile;
+use pl_format::template::TemplatePrim;
 use pl_render::error::RenderError;
 use pl_render::geom::{Background, DocKey, PageDescriptor, PageKind, Rect, TemplateRef};
 use pl_render::ink::cache::{MESH_BUDGET, MeshCache};
@@ -246,7 +247,10 @@ use pl_render::text::{LinkTarget, PageLink, PageText, Quad};
 
 use crate::app_core;
 use crate::app_core::session_link::{CanvasSink, HIDE_HIGHLIGHTS, HIDE_TEMPLATE, SessionLink};
-use crate::logic::canvas::{needs_per_stroke, stroke_starts, template_mesh};
+use crate::logic::canvas::{
+    TEMPLATE_VERTEX_BUDGET, extended_tiles, needs_per_stroke, stroke_starts, template_mesh,
+    template_vertices,
+};
 
 /// Rendered tiles waiting for upload, all canvases together (spec §8.3: raster tiles, CPU, 64 MiB).
 static CPU_TILES: OnceLock<TileCache> = OnceLock::new();
@@ -427,6 +431,8 @@ struct InkFrame {
     /// The page's PDF/EPUB background shows (SceneInfo; true when the page says nothing).
     document_visible: bool,
     template: Vec<(Vec<InkVertex>, Vec<u16>)>,
+    /// The template needed more than `TEMPLATE_VERTEX_BUDGET` vertices and is not drawn.
+    template_over_budget: bool,
     /// Per mesh of `ink`: the `AnchoredGroup` it belongs to, or -1.
     anchors: Vec<i32>,
     /// Per mesh of `ink`: stroke starts when it is drawn per stroke (CA27), else `None`.
@@ -442,6 +448,7 @@ impl InkFrame {
             layer_visible: Vec::new(),
             document_visible: true,
             template: Vec::new(),
+            template_over_budget: false,
             anchors: Vec::new(),
             starts: Vec::new(),
             images: Vec::new(),
@@ -674,13 +681,29 @@ struct Requested {
 }
 
 /// What the ink job's result depends on beyond the page: the descriptions, the Methods templates
-/// and the hidden bits (compared by identity, so a `pages_changed` that only moved find
-/// highlights starts no job).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// and the hidden bits. The descriptions and templates are compared by identity (`Arc::ptr_eq`),
+/// so a `pages_changed` that only moved find highlights starts no job; the `Arc`s are held, so an
+/// address cannot be freed and reused by a later store between two calls (review I3).
+#[derive(Clone, Debug, Default)]
 struct Inputs {
-    pages: usize,
-    methods: usize,
+    pages: Option<Arc<Vec<PageDescriptor>>>,
+    methods: Option<Arc<HashMap<u32, Arc<Vec<TemplatePrim>>>>>,
     hidden: u8,
+}
+
+impl Inputs {
+    fn same(&self, other: &Inputs) -> bool {
+        fn same_arc<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        same_arc(self.pages.as_ref(), other.pages.as_ref())
+            && same_arc(self.methods.as_ref(), other.methods.as_ref())
+            && self.hidden == other.hidden
+    }
 }
 
 /// The canvas side of one session.
@@ -789,8 +812,8 @@ impl CanvasBackend {
 
     fn inputs_of(link: &SessionLink) -> Inputs {
         Inputs {
-            pages: Arc::as_ptr(&link.pages.load_full()) as usize,
-            methods: Arc::as_ptr(&link.methods.load_full()) as usize,
+            pages: Some(link.pages.load_full()),
+            methods: Some(link.methods.load_full()),
             hidden: link.hidden.load(Ordering::Acquire),
         }
     }
@@ -843,7 +866,7 @@ impl CanvasBackend {
             self.enter_pdf_page(pdf_page);
         }
         let inputs = Self::inputs_of(&link);
-        let inputs_changed = inputs != self.inputs;
+        let inputs_changed = !inputs.same(&self.inputs);
         self.inputs = inputs;
         let zoom_moved = settled
             && (zoom_dpr > self.built_zoom * RETESSELLATE_FACTOR
@@ -880,11 +903,25 @@ impl CanvasBackend {
             Rect { x, y, w, h },
             zoom_for_level,
         );
+        // The prefetch ring within the extended view PageCanvas keeps on the GPU, shrunk to the ring
+        // budget (review M6; PageCanvas pins the same span).
+        let span = extended_tiles(
+            Rect { x, y, w, h },
+            desc.geometry.width,
+            desc.geometry.height,
+            plan.level,
+        );
+        let prefetch_ring: Vec<(u16, u16)> = plan
+            .prefetch
+            .iter()
+            .copied()
+            .filter(|&(tx, ty)| span.contains(tx, ty))
+            .collect();
         if view_changed {
-            // PageCanvas keeps the tiles of the extended view at every level; past it, a tile may
-            // be evicted, so it is no longer counted as handed over.
+            // PageCanvas keeps the tiles of the extended view of the current level; past it, a
+            // tile may be evicted, so it is no longer counted as handed over.
             let keep: HashSet<(u16, u16)> =
-                plan.visible.iter().chain(&plan.prefetch).copied().collect();
+                plan.visible.iter().chain(&prefetch_ring).copied().collect();
             let level = plan.level;
             self.delivered
                 .retain(|t| t.0 == level && keep.contains(&(t.1, t.2)));
@@ -932,7 +969,7 @@ impl CanvasBackend {
             send(pdf_page, plan.level, missing, Priority::Visible);
         }
         if settled && view_changed {
-            let prefetch = self.missing(pdf_page, plan.level, &plan.prefetch);
+            let prefetch = self.missing(pdf_page, plan.level, &prefetch_ring);
             if !prefetch.is_empty() {
                 send(pdf_page, plan.level, prefetch, Priority::Prefetch);
             }
@@ -1319,8 +1356,9 @@ impl CanvasBackend {
         let over_budget = lock(&self.shared.frame)
             .as_ref()
             .filter(|f| f.page == page)
-            .and_then(|f| f.ink.as_ref())
-            .is_some_and(|ink| ink.over_budget);
+            .is_some_and(|f| {
+                f.template_over_budget || f.ink.as_ref().is_some_and(|i| i.over_budget)
+            });
         over_budget
             || app_core::seams::canvas_override()
                 .and_then(|v| v.get("pagePartial").and_then(serde_json::Value::as_bool))
@@ -1532,18 +1570,25 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
     }
     let hidden = link.hidden.load(Ordering::Acquire);
     if hidden & HIDE_TEMPLATE == 0 && background_visible {
-        frame.template =
-            match &desc.background {
-                Background::Template(TemplateRef::Builtin(name)) => template_mesh(
-                    &builtin_template(name, desc.geometry.width, desc.geometry.height),
-                ),
-                Background::Template(TemplateRef::Methods(_)) => link
-                    .methods
-                    .load()
+        let mut build = |prims: &[TemplatePrim]| {
+            // Whole or nothing (review I4): over the budget the page is partial.
+            frame.template_over_budget = template_vertices(prims) > TEMPLATE_VERTEX_BUDGET;
+            template_mesh(prims)
+        };
+        frame.template = match &desc.background {
+            Background::Template(TemplateRef::Builtin(name)) => build(&builtin_template(
+                name,
+                desc.geometry.width,
+                desc.geometry.height,
+            )),
+            Background::Template(TemplateRef::Methods(_)) => {
+                let methods = link.methods.load();
+                methods
                     .get(&page)
-                    .map_or_else(Vec::new, |prims| template_mesh(prims)),
-                Background::None | Background::Pdf { .. } => Vec::new(),
-            };
+                    .map_or_else(Vec::new, |prims| build(prims))
+            }
+            Background::None | Background::Pdf { .. } => Vec::new(),
+        };
     }
     if let Some(ink) = frame.ink.clone()
         && !ink.images.is_empty()
@@ -1639,12 +1684,13 @@ mod tests {
     use pl_render::pool::tiles::test_buffer;
 
     /// The documents `tests/cpp/tst_pagecanvas.cpp` and `tests/cpp/tst_canvas_gpu.cpp` open with
-    /// `seam_session`: the first notebook of `seam_library(5, 1, 0, 0, 0)`, and the notebook and
-    /// the PDF of `seam_library(9, 1, 1, 0, 0)`. C++ cannot list the seam library, so the tests
-    /// name them; this test fails when the fixture generator changes them.
+    /// `seam_session`: the first notebook of `seam_library(5, 1, 0, 0, 0)`, and the notebook, the
+    /// PDF and the EPUB of `seam_library(9, 1, 1, 1, 0)`. C++ cannot list the seam library, so
+    /// the tests name them; this test fails when the fixture generator changes them.
     const SEAM_NOTEBOOK_5: &str = "fad6e246-7125-4235-9b1a-399b7fc87089";
     const SEAM_NOTEBOOK_9: &str = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
     const SEAM_PDF_9: &str = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
+    const SEAM_EPUB_9: &str = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
 
     /// Caches of their own, so no test sees another's tiles or meshes.
     fn caches() -> (&'static TileCache, &'static MeshCache) {
@@ -1750,6 +1796,7 @@ mod tests {
             layer_visible,
             document_visible: true,
             template: vec![(quad(0xC3C3_C3FF, 0.0), vec![0, 1, 2, 2, 1, 3])],
+            template_over_budget: false,
             anchors: vec![-1; n],
             images: Vec::new(),
         }
@@ -2168,12 +2215,64 @@ mod tests {
     }
 
     #[test]
+    fn an_over_budget_template_makes_the_page_partial() {
+        let link = pdf_link(1);
+        let b = backend(&link);
+        let mut f = frame(0, page_ink(Vec::new()), Vec::new());
+        f.template = Vec::new();
+        f.template_over_budget = true;
+        assert!(b.shared.publish(f, 0, None));
+        assert!(b.page_partial(0));
+        let mut f = frame(0, page_ink(Vec::new()), Vec::new());
+        f.template_over_budget = false;
+        assert!(b.shared.publish(f, 0, None));
+        assert!(!b.page_partial(0), "positive control");
+    }
+
+    #[test]
+    fn two_stores_between_two_viewports_restart_the_ink_job() {
+        let link = pdf_link(2);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let first = b.shared.ink_epoch.load(Ordering::Acquire);
+        view(&mut b, 0);
+        assert_eq!(
+            b.shared.ink_epoch.load(Ordering::Acquire),
+            first,
+            "nothing changed: no new job"
+        );
+        // Two stores before the next set_viewport (the notifier coalesces wakes per frame): the
+        // first new list is freed by the second store, so its address may come back, but the
+        // list the backend compared against is held, so its address cannot.
+        for _ in 0..2 {
+            link.pages.store(Arc::new((0..2).map(pdf_page).collect()));
+        }
+        view(&mut b, 0);
+        assert_eq!(
+            b.shared.ink_epoch.load(Ordering::Acquire),
+            first + 1,
+            "new descriptions restart the job"
+        );
+        for _ in 0..2 {
+            link.methods.store(Arc::new(HashMap::new()));
+        }
+        view(&mut b, 0);
+        assert_eq!(
+            b.shared.ink_epoch.load(Ordering::Acquire),
+            first + 2,
+            "new Methods templates restart the job"
+        );
+        view(&mut b, 0);
+        assert_eq!(b.shared.ink_epoch.load(Ordering::Acquire), first + 2);
+    }
+
+    #[test]
     fn the_cpp_canvas_tests_name_the_seam_documents() {
-        let ids = |seed: u64, notebooks: u32, pdfs: u32| {
+        let ids = |seed: u64, notebooks: u32, pdfs: u32, epubs: u32| {
             let shape = LibraryShape {
                 notebooks,
                 pdfs,
-                epubs: 0,
+                epubs,
                 folders: 0,
             };
             let docs =
@@ -2189,29 +2288,710 @@ mod tests {
             let has = |d: &pl_format::fixtures::FixtureDoc, ext: &str| {
                 d.files.iter().any(|(n, _)| n.ends_with(ext))
             };
-            let notebook = docs
-                .iter()
-                .find(|d| has(d, ".rm") && !has(d, ".pdf"))
-                .map(|d| d.id.0.to_string());
-            let pdf = docs
-                .iter()
-                .find(|d| has(d, ".pdf"))
-                .map(|d| d.id.0.to_string());
-            (notebook, pdf)
+            let find = |f: &dyn Fn(&pl_format::fixtures::FixtureDoc) -> bool| {
+                docs.iter().find(|d| f(d)).map(|d| d.id.0.to_string())
+            };
+            (
+                find(&|d| has(d, ".rm") && !has(d, ".pdf")),
+                find(&|d| has(d, ".pdf") && !has(d, ".epub")),
+                find(&|d| has(d, ".epub")),
+            )
         };
-        let (notebook_5, _) = ids(5, 1, 0);
-        let (notebook_9, pdf_9) = ids(9, 1, 1);
+        let (notebook_5, _, _) = ids(5, 1, 0, 0);
+        let (notebook_9, pdf_9, _) = ids(9, 1, 1, 0);
+        // tst_canvas_gpu adds an EPUB (a 445 x 594 pt PDF beside the 612 x 792 one, review I2);
+        // the notebook and the PDF keep their ids.
+        let (notebook_9e, pdf_9e, epub_9) = ids(9, 1, 1, 1);
         assert_eq!(
             (
                 notebook_5.as_deref(),
                 notebook_9.as_deref(),
-                pdf_9.as_deref()
+                pdf_9.as_deref(),
+                notebook_9e.as_deref(),
+                pdf_9e.as_deref(),
+                epub_9.as_deref()
             ),
             (
                 Some(SEAM_NOTEBOOK_5),
                 Some(SEAM_NOTEBOOK_9),
-                Some(SEAM_PDF_9)
+                Some(SEAM_PDF_9),
+                Some(SEAM_NOTEBOOK_9),
+                Some(SEAM_PDF_9),
+                Some(SEAM_EPUB_9)
             )
         );
+    }
+
+    /// The pages the C++ GPU tests draw on the GPU and compare with pl-render's CPU raster
+    /// (`tests/cpp/tst_inkmaterial.cpp`: `a_dense_pencil_stroke_matches_pl_render`,
+    /// `an_eraser_layer_matches_pl_render`; review I1 and I6). C++ cannot call pl-render, so this
+    /// test writes what both sides need into a marked block of that file: pl-render's meshes for the
+    /// page (`tessellate_page`) and the CPU raster's colour at chosen points (`render_page_cpu`, one
+    /// pixel per page unit), with what each point must show checked here first. It fails when
+    /// pl-render's output changes; `PAPERLINE_UPDATE_PINS=1` writes the new block.
+    mod gpu_pins {
+        use super::*;
+        use pl_format::crdt::{CrdtId, Lww};
+        use pl_format::rm::blocks::{
+            BlockView, GroupItem, ItemEnvelope, Line, LineItem, Point, SceneTreeOp, TreeNode,
+            encode_block,
+        };
+        use pl_render::export::{AnchorOffset, ExportPage, RgbaImage, render_page_cpu};
+        use pl_render::geom::{NOTE_H, NOTE_W};
+        use pl_render::ink::tessellate_page;
+        use pl_render::pens::PenRegistry;
+        use pl_render::vector::FontSet;
+        use std::fmt::Write as _;
+
+        const NULL: CrdtId = CrdtId {
+            author: 0,
+            counter: 0,
+        };
+        const LAYER_1: CrdtId = CrdtId {
+            author: 0,
+            counter: 11,
+        };
+        const MECHANICAL_PENCIL: u32 = 13;
+        const HIGHLIGHTER: u32 = 18;
+        const ERASER: u32 = 6;
+        /// The image asset's colour (an 8 x 8 opaque PNG).
+        const IMAGE_RGB: [u8; 3] = [40, 120, 200];
+        /// The anchored group: its stored x origin and where the layout put its line.
+        const ORIGIN_X: f32 = -100.0;
+        const ANCHOR_Y: f32 = 500.0;
+        const BEGIN: &str = "// --- BEGIN PINNED pl-render rasters ---";
+        const END: &str = "// --- END PINNED pl-render rasters ---";
+
+        fn id(counter: u64) -> CrdtId {
+            CrdtId { author: 1, counter }
+        }
+
+        fn line(tool: u32, color: u32, width: u16, points: &[[f32; 2]]) -> Line {
+            Line {
+                tool,
+                color,
+                thickness_scale: 2.0,
+                starting_length: 0.0,
+                points: points
+                    .iter()
+                    .map(|&[x, y]| Point {
+                        x,
+                        y,
+                        speed: 10,
+                        width,
+                        direction: 0,
+                        pressure: 128,
+                    })
+                    .collect(),
+                argb: None,
+                move_id: None,
+            }
+        }
+
+        /// Points every `step` units from `a` to `b` (both included).
+        fn walk(a: [f32; 2], b: [f32; 2], step: f32) -> Vec<[f32; 2]> {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let n = ((dx.hypot(dy) / step).ceil() as usize).max(1);
+            (0..=n)
+                .map(|k| {
+                    let t = k as f32 / n as f32;
+                    [a[0] + dx * t, a[1] + dy * t]
+                })
+                .collect()
+        }
+
+        fn line_block(parent: CrdtId, item: CrdtId, left: CrdtId, value: Line) -> Vec<u8> {
+            let view = BlockView::Line(LineItem {
+                envelope: ItemEnvelope {
+                    parent,
+                    id: item,
+                    left,
+                    right: NULL,
+                    deleted_length: 0,
+                },
+                line: Some(value),
+            });
+            encode_block(&view, 0x05, 2, 2).unwrap()
+        }
+
+        /// A file of `blocks` (each a whole block, header included).
+        fn file(blocks: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = pl_format::rm::file::HEADER.to_vec();
+            for b in blocks {
+                out.extend_from_slice(b);
+            }
+            out
+        }
+
+        /// `fixture` with its blocks re-encoded: the lines of layer 1 replaced by `lines` in order,
+        /// `tree` and `nodes` added after the last tree op and tree node, `items` at the end.
+        fn rebuild(
+            fixture: &[u8],
+            mut lines: Vec<Line>,
+            tree: Vec<Vec<u8>>,
+            nodes: Vec<Vec<u8>>,
+            items: Vec<Vec<u8>>,
+        ) -> (Vec<u8>, Vec<CrdtId>) {
+            let rm = RmFile::parse(fixture).unwrap();
+            lines.reverse();
+            let mut blocks = Vec::new();
+            let mut ids = Vec::new();
+            let (mut last_tree, mut last_node) = (0, 0);
+            for b in rm.blocks() {
+                let h = b.header();
+                if let Some(BlockView::Line(item)) = b.view()
+                    && item.envelope.parent == LAYER_1
+                    && item.line.is_some()
+                    && let Some(value) = lines.pop()
+                {
+                    ids.push(item.envelope.id);
+                    blocks.push(line_block(
+                        LAYER_1,
+                        item.envelope.id,
+                        item.envelope.left,
+                        value,
+                    ));
+                    continue;
+                }
+                let mut whole = h.len.to_le_bytes().to_vec();
+                whole.extend_from_slice(&[0, h.min_version, h.cur_version, h.kind]);
+                whole.extend_from_slice(b.raw());
+                blocks.push(whole);
+                match h.kind {
+                    0x01 => last_tree = blocks.len(),
+                    0x02 => last_node = blocks.len(),
+                    _ => {}
+                }
+            }
+            assert!(
+                lines.is_empty(),
+                "the fixture has fewer lines than replacements"
+            );
+            for (i, n) in nodes.into_iter().enumerate() {
+                blocks.insert(last_node + i, n);
+            }
+            for (i, t) in tree.into_iter().enumerate() {
+                blocks.insert(last_tree + i, t);
+            }
+            blocks.extend(items);
+            (file(&blocks), ids)
+        }
+
+        fn png_solid(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = 0xFFFF_FFFF_u32;
+                for &b in data {
+                    c ^= u32::from(b);
+                    for _ in 0..8 {
+                        c = if c & 1 == 1 {
+                            0xEDB8_8320 ^ (c >> 1)
+                        } else {
+                            c >> 1
+                        };
+                    }
+                }
+                !c
+            }
+            fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+                let mut body = kind.to_vec();
+                body.extend_from_slice(data);
+                out.extend_from_slice(&body);
+                out.extend_from_slice(&crc32(&body).to_be_bytes());
+            }
+            // Each row: filter byte 0 (none), then the pixels.
+            let row: Vec<u8> = std::iter::once(0)
+                .chain((0..w).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]))
+                .collect();
+            let raw: Vec<u8> = (0..h).flat_map(|_| row.iter().copied()).collect();
+            let (mut a, mut b) = (1_u32, 0_u32);
+            for &x in &raw {
+                a = (a + u32::from(x)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+            let len = u16::try_from(raw.len()).unwrap();
+            let mut zlib = vec![0x78, 0x01, 0x01];
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&raw);
+            zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+            let mut ihdr = w.to_be_bytes().to_vec();
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            chunk(&mut out, b"IHDR", &ihdr);
+            chunk(&mut out, b"IDAT", &zlib);
+            chunk(&mut out, b"IEND", &[]);
+            out
+        }
+
+        fn note_page(
+            rm: Vec<u8>,
+            anchors: Vec<AnchorOffset>,
+            images: Vec<([u8; 16], Arc<[u8]>)>,
+        ) -> ExportPage {
+            ExportPage {
+                desc: PageDescriptor {
+                    doc: DocKey(1),
+                    page: PageId(uuid::Uuid::nil()),
+                    number: 1,
+                    geometry: PageGeometry::note(NOTE_W, NOTE_H),
+                    rm: None,
+                    template: None,
+                    background: Background::None,
+                },
+                rm_bytes: Some(Arc::from(rm)),
+                template: None,
+                text: Vec::new(),
+                hide_template: false,
+                anchors,
+                images,
+            }
+        }
+
+        /// pl-render's CPU raster at one pixel per page unit.
+        fn raster(page: &ExportPage) -> RgbaImage {
+            let fonts = FontSet { files: Vec::new() };
+            render_page_cpu(page, &PenRegistry::builtin(), &fonts, None, NOTE_W as u32).unwrap()
+        }
+
+        /// The raster's colour at page point `p` (a pixel centre).
+        fn at(img: &RgbaImage, p: [f32; 2]) -> [u8; 3] {
+            let i = (p[0] + NOTE_W / 2.0).floor() as usize;
+            let j = p[1].floor() as usize;
+            let k = (j * img.width as usize + i) * 4;
+            [img.data[k], img.data[k + 1], img.data[k + 2]]
+        }
+
+        fn ink_of(rm: &[u8]) -> PageInk {
+            let rm = RmFile::parse(rm).unwrap();
+            let scene = rm.scene().unwrap();
+            tessellate_page(&scene, &PenRegistry::builtin(), INK_TOLERANCE_PX, 1)
+        }
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        /// `hex` as adjacent C++ string literals of 64 characters, one per line.
+        fn literal(hex: &str, indent: &str) -> String {
+            if hex.is_empty() {
+                return "\"\"".to_owned();
+            }
+            hex.as_bytes()
+                .chunks(64)
+                .map(|c| format!("\"{}\"", std::str::from_utf8(c).unwrap()))
+                .collect::<Vec<_>>()
+                .join(&format!("\n{indent}"))
+        }
+
+        fn f(v: f32) -> String {
+            let s = format!("{v:?}");
+            format!("{s}F")
+        }
+
+        /// A mesh in the C++ form: capsule quads as one 32-byte record per segment (p0, p1, r0,
+        /// r1, rgba, the corner word without its corner index), anything else as raw vertices and
+        /// indices.
+        fn mesh_entry(ink: &PageInk, i: usize) -> String {
+            let m = &ink.meshes[i];
+            let anchor = ink
+                .anchored
+                .iter()
+                .position(|g| g.mesh_range.contains(&(i as u32)))
+                .map_or(-1, |g| g as i32);
+            let quads = m.vertices.len().is_multiple_of(4)
+                && m.indices.len() == m.vertices.len() / 4 * 6
+                && m.vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .all(|(q, v)| {
+                        let b = (q * 4) as u16;
+                        m.indices[q * 6..q * 6 + 6] == [b, b + 1, b + 2, b + 2, b + 1, b + 3]
+                            && (0..4).all(|c| {
+                                v[c].corner & 0xFF == c as u32
+                                    && v[c].p0 == v[0].p0
+                                    && v[c].p1 == v[0].p1
+                                    && v[c].rgba == v[0].rgba
+                                    && v[c].corner >> 8 == v[0].corner >> 8
+                            })
+                    });
+            let mut data = Vec::new();
+            let mut indices = Vec::new();
+            if quads {
+                for v in m.vertices.as_chunks::<4>().0.iter().map(|q| q[0]) {
+                    for x in [v.p0[0], v.p0[1], v.p1[0], v.p1[1], v.r0, v.r1] {
+                        data.extend_from_slice(&x.to_le_bytes());
+                    }
+                    data.extend_from_slice(&v.rgba.to_le_bytes());
+                    data.extend_from_slice(&(v.corner & !0xFF).to_le_bytes());
+                }
+            } else {
+                for v in &m.vertices {
+                    for x in [v.p0[0], v.p0[1], v.p1[0], v.p1[1], v.r0, v.r1] {
+                        data.extend_from_slice(&x.to_le_bytes());
+                    }
+                    data.extend_from_slice(&v.rgba.to_le_bytes());
+                    data.extend_from_slice(&v.corner.to_le_bytes());
+                }
+                for x in &m.indices {
+                    indices.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            let starts: Vec<u8> = if needs_per_stroke(m) {
+                stroke_starts(&m.vertices)
+                    .iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ind = "     ";
+            format!(
+                "    {{{}, {}, {}, {}, {},\n     {},\n     {},\n     {}}},\n",
+                m.class as u8,
+                m.blend as u8,
+                m.layer,
+                anchor,
+                if quads { m.vertices.len() / 4 } else { 0 },
+                literal(&hex(&data), ind),
+                literal(&hex(&indices), ind),
+                literal(&hex(&starts), ind)
+            )
+        }
+
+        struct Sample {
+            p: [f32; 2],
+            rgb: [u8; 3],
+            tolerance: u8,
+        }
+
+        fn samples(name: &str, list: &[Sample]) -> String {
+            let mut out = format!("const PinnedSample {name}[] = {{\n");
+            for s in list {
+                let _ = writeln!(
+                    out,
+                    "    {{{}, {}, 0x{:02X}{:02X}{:02X}, {}}},",
+                    f(s.p[0]),
+                    f(s.p[1]),
+                    s.rgb[0],
+                    s.rgb[1],
+                    s.rgb[2],
+                    s.tolerance
+                );
+            }
+            out.push_str("};\n");
+            out
+        }
+
+        fn grey_dark(c: [u8; 3]) -> bool {
+            c.iter().all(|&v| (40..=150).contains(&v))
+        }
+
+        /// Page 1 (review I1): one dense mechanical-pencil zigzag, its points closer together than
+        /// its radius, sampled on each leg's centreline just past each join.
+        fn dense_pencil() -> String {
+            let joins = [
+                [-150.5_f32, 160.5],
+                [-60.5, 250.5],
+                [29.5, 160.5],
+                [119.5, 250.5],
+            ];
+            let mut points = Vec::new();
+            for leg in joins.windows(2) {
+                let mut w = walk(leg[0], leg[1], 1.0);
+                if !points.is_empty() {
+                    w.remove(0);
+                }
+                points.extend(w);
+            }
+            let base = pl_format::fixtures::pen_page(7, MECHANICAL_PENCIL, 1, 2);
+            let (rm, _) = rebuild(
+                &base,
+                vec![line(MECHANICAL_PENCIL, 0, 16, &points)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let ink = ink_of(&rm);
+            assert_eq!(ink.meshes.len(), 1);
+            let m = &ink.meshes[0];
+            assert!(needs_per_stroke(m), "{:?} {:?}", m.class, m.blend);
+            let r = m.vertices[0].r0;
+            assert!(
+                r > 1.5,
+                "segments (1 unit) are shorter than the radius ({r})"
+            );
+            let img = raster(&note_page(rm, Vec::new(), Vec::new()));
+            let mut list = Vec::new();
+            for k in 1..3 {
+                let j = joins[k];
+                let next = joins[k + 1];
+                let len = (next[0] - j[0]).hypot(next[1] - j[1]);
+                let dir = [(next[0] - j[0]) / len, (next[1] - j[1]) / len];
+                for d in [r, 2.0 * r, 20.0] {
+                    let p = [
+                        (j[0] + dir[0] * d).floor() + 0.5,
+                        (j[1] + dir[1] * d).floor() + 0.5,
+                    ];
+                    let rgb = at(&img, p);
+                    assert!(grey_dark(rgb), "fully covered pencil at {p:?}: {rgb:?}");
+                    list.push(Sample {
+                        p,
+                        rgb,
+                        tolerance: 25,
+                    });
+                }
+            }
+            let white = [0.5, 300.5];
+            assert_eq!(at(&img, white), [255, 255, 255]);
+            list.push(Sample {
+                p: white,
+                rgb: [255, 255, 255],
+                tolerance: 6,
+            });
+            let mut out = String::from("const PinnedMesh kPencilMeshes[] = {\n");
+            out.push_str(&mesh_entry(&ink, 0));
+            out.push_str("};\n");
+            out.push_str(&samples("kPencilSamples", &list));
+            out
+        }
+
+        /// Page 2 (review I6): one layer of mechanical pencil, an image, a highlighter (multiply),
+        /// an anchored group, an eraser crossing all of them, and pencil drawn after the eraser.
+        fn eraser_layer() -> String {
+            let pencil =
+                |a: [f32; 2], b: [f32; 2]| line(MECHANICAL_PENCIL, 0, 16, &walk(a, b, 2.0));
+            let group_node = id(1001);
+            let char_id = id(1002);
+            let ts = id(1003);
+            let (highlighter, group_item, eraser, after) = (id(1010), id(1011), id(1012), id(1013));
+            let tree = vec![
+                encode_block(
+                    &BlockView::SceneTree(SceneTreeOp {
+                        tree_id: group_node,
+                        node_id: NULL,
+                        is_update: true,
+                        parent_id: LAYER_1,
+                    }),
+                    0x01,
+                    1,
+                    1,
+                )
+                .unwrap(),
+            ];
+            let nodes = vec![
+                encode_block(
+                    &BlockView::TreeNode(TreeNode {
+                        node_id: group_node,
+                        label: Some(Lww {
+                            ts,
+                            value: String::new(),
+                        }),
+                        visible: Some(Lww {
+                            ts: NULL,
+                            value: true,
+                        }),
+                        anchor_id: Some(Lww { ts, value: char_id }),
+                        anchor_type: Some(Lww { ts, value: 1 }),
+                        anchor_threshold: Some(Lww { ts, value: 12.5 }),
+                        anchor_origin_x: Some(Lww {
+                            ts,
+                            value: ORIGIN_X,
+                        }),
+                    }),
+                    0x02,
+                    1,
+                    2,
+                )
+                .unwrap(),
+            ];
+            let base = pl_format::fixtures::image_page(11);
+            // Layer 1 of the fixture: a line, the image (-300..300 x 400..800), a line.
+            let first = pencil([-150.5, 340.5], [150.5, 340.5]);
+            let second = pencil([-150.5, 380.5], [150.5, 580.5]);
+            let probe = rebuild(
+                &base,
+                vec![first.clone(), second.clone()],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .1;
+            let last = probe[1];
+            let items = vec![
+                line_block(
+                    LAYER_1,
+                    highlighter,
+                    last,
+                    line(
+                        HIGHLIGHTER,
+                        3,
+                        40,
+                        &walk([-180.5, 470.5], [180.5, 470.5], 4.0),
+                    ),
+                ),
+                encode_block(
+                    &BlockView::GroupItem(GroupItem {
+                        envelope: ItemEnvelope {
+                            parent: LAYER_1,
+                            id: group_item,
+                            left: highlighter,
+                            right: NULL,
+                            deleted_length: 0,
+                        },
+                        node: Some(group_node),
+                    }),
+                    0x04,
+                    1,
+                    1,
+                )
+                .unwrap(),
+                // Relative to the anchor: drawn from (-150, 500) to (100, 500).
+                line_block(
+                    group_node,
+                    id(1020),
+                    NULL,
+                    line(
+                        MECHANICAL_PENCIL,
+                        0,
+                        16,
+                        &walk([-50.5, 0.5], [200.5, 0.5], 2.0),
+                    ),
+                ),
+                line_block(
+                    LAYER_1,
+                    eraser,
+                    group_item,
+                    line(ERASER, 0, 40, &walk([0.5, 320.5], [0.5, 600.5], 4.0)),
+                ),
+                line_block(
+                    LAYER_1,
+                    after,
+                    eraser,
+                    pencil([-150.5, 560.5], [150.5, 560.5]),
+                ),
+            ];
+            let (rm, _) = rebuild(&base, vec![first, second], tree, nodes, items);
+            let ink = ink_of(&rm);
+            assert_eq!(ink.images.len(), 1, "the fixture's image");
+            assert_eq!(ink.anchored.len(), 1, "the anchored group");
+            assert!(
+                ink.meshes.iter().any(|m| m.class == InkClass::Eraser),
+                "an eraser mesh"
+            );
+            assert!(ink.meshes.iter().all(|m| m.layer == 0), "one layer");
+            let png = png_solid(8, 8, IMAGE_RGB);
+            let asset = ink.images[0].asset;
+            let page = note_page(
+                rm.clone(),
+                vec![AnchorOffset {
+                    char_id,
+                    x: ORIGIN_X,
+                    y: ANCHOR_Y,
+                }],
+                vec![(asset, Arc::from(png.clone()))],
+            );
+            let img = raster(&page);
+            let mut list = Vec::new();
+            let mut pin =
+                |p: [f32; 2], tolerance: u8, check: &dyn Fn([u8; 3]) -> bool, what: &str| {
+                    let rgb = at(&img, p);
+                    assert!(check(rgb), "{what} at {p:?}: {rgb:?}");
+                    list.push(Sample { p, rgb, tolerance });
+                };
+            let white = |c: [u8; 3]| c.iter().all(|&v| v >= 250);
+            let image = |c: [u8; 3]| c.iter().zip(IMAGE_RGB).all(|(&a, b)| a.abs_diff(b) <= 3);
+            pin([-100.5, 340.5], 25, &grey_dark, "pencil");
+            pin([0.5, 340.5], 8, &white, "pencil under the eraser");
+            pin([-150.5, 430.5], 8, &image, "the image");
+            pin([0.5, 430.5], 8, &white, "the image under the eraser");
+            pin(
+                [-120.5, 470.5],
+                12,
+                &|c: [u8; 3]| c.iter().zip(IMAGE_RGB).all(|(&a, b)| a <= b) && !image(c),
+                "highlighter over the image",
+            );
+            pin([0.5, 470.5], 8, &white, "highlighter under the eraser");
+            pin(
+                [-100.5, 500.5],
+                25,
+                &|c: [u8; 3]| c.iter().zip(IMAGE_RGB).all(|(&a, b)| a < b),
+                "anchored pencil over the image",
+            );
+            pin([0.5, 500.5], 8, &white, "anchored pencil under the eraser");
+            pin(
+                [0.5, 560.5],
+                25,
+                &grey_dark,
+                "pencil drawn after the eraser, over the paper it returned",
+            );
+            pin([-180.5, 620.5], 8, &image, "the image's lower part");
+            let mut out = String::from("const PinnedMesh kLayerMeshes[] = {\n");
+            for i in 0..ink.meshes.len() {
+                out.push_str(&mesh_entry(&ink, i));
+            }
+            out.push_str("};\n");
+            let p = &ink.images[0];
+            let _ = writeln!(
+                out,
+                "const PinnedImage kLayerImage = {{{}, {}, {}, {}, {}, {}, {}}};",
+                p.before_mesh,
+                f(p.quad[0][0]),
+                f(p.quad[0][1]),
+                f(p.quad[1][0]),
+                f(p.quad[1][1]),
+                f(p.quad[2][0]),
+                f(p.quad[2][1])
+            );
+            let _ = writeln!(
+                out,
+                "const char *const kLayerPng =\n    {};",
+                literal(&hex(&png), "    ")
+            );
+            let _ = writeln!(
+                out,
+                "const float kLayerAnchor[2] = {{{}, {}}};",
+                f(ORIGIN_X),
+                f(ANCHOR_Y)
+            );
+            out.push_str(&samples("kLayerSamples", &list));
+            out
+        }
+
+        #[test]
+        fn the_cpp_gpu_tests_pin_pl_render_rasters() {
+            let block = format!(
+                "{BEGIN}\n// Written by crates/pl_bridge/src/canvas.rs (gpu_pins): pl-render's meshes \
+                 (tessellate_page) and CPU\n// raster colours (render_page_cpu, one pixel per page \
+                 unit) for two synthetic pages. Do not edit;\n// regenerate with \
+                 PAPERLINE_UPDATE_PINS=1 cargo nextest run -p pl_bridge gpu_pins.\n{}{}{END}",
+                dense_pencil(),
+                eraser_layer()
+            );
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/cpp/tst_inkmaterial.cpp"
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            let (Some(b), Some(e)) = (text.find(BEGIN), text.find(END)) else {
+                panic!("{path} has no pinned block");
+            };
+            let current = &text[b..e + END.len()];
+            if current == block {
+                return;
+            }
+            if std::env::var_os("PAPERLINE_UPDATE_PINS").is_some() {
+                let updated = format!("{}{}{}", &text[..b], block, &text[e + END.len()..]);
+                std::fs::write(path, updated).unwrap();
+                return;
+            }
+            panic!(
+                "pl-render's output for the pinned pages changed: run with PAPERLINE_UPDATE_PINS=1 \
+                 and rerun the GPU tests\n{block}"
+            );
+        }
     }
 }

@@ -90,6 +90,15 @@ std::int64_t TileCache::weight() const
     return m_weight;
 }
 
+std::int64_t TileCache::pinnedBytes() const
+{
+    std::int64_t bytes = 0;
+    for (const Entry &entry : m_lru) {
+        bytes += entry.pinned ? entry.bytes : 0;
+    }
+    return bytes;
+}
+
 int TileCache::size() const
 {
     return int(m_index.size());

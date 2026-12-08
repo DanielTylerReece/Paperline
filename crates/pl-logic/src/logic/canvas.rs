@@ -108,6 +108,32 @@ pub fn needs_per_stroke(mesh: &InkMesh) -> bool {
 const CHUNK_VERTICES: usize = 65_535;
 /// Chords of a stroked circle.
 const RING_SEGMENTS: u32 = 64;
+/// Most vertices a page's template meshes hold (32 MiB of `InkVertex`): a template that would need
+/// more is not drawn at all, as `builtin_template` drops a whole page past its primitive limit
+/// (review I4: pl-format allows 100,000 primitives, and 100,000 stroked circles would be 25.6 M
+/// vertices). The busiest built-in templates need a few ten thousand.
+pub const TEMPLATE_VERTEX_BUDGET: u64 = 1 << 20;
+
+/// Where a template's primitives go: built into meshes, or only counted.
+trait TemplateSink {
+    /// A capsule from `p0` to `p1` of radius `r` (a disc when they are equal).
+    fn capsule(&mut self, p0: [f32; 2], p1: [f32; 2], r: f32, rgba: u32);
+    /// A filled axis-aligned rectangle from `lo` to `hi`.
+    fn fill_rect(&mut self, lo: [f32; 2], hi: [f32; 2], rgba: u32);
+}
+
+/// Counts the vertices the primitives would make (four per capsule or rectangle).
+#[derive(Default)]
+struct Count(u64);
+
+impl TemplateSink for Count {
+    fn capsule(&mut self, _: [f32; 2], _: [f32; 2], _: f32, _: u32) {
+        self.0 = self.0.saturating_add(4);
+    }
+    fn fill_rect(&mut self, _: [f32; 2], _: [f32; 2], _: u32) {
+        self.0 = self.0.saturating_add(4);
+    }
+}
 
 /// Template meshes being built: the closed chunks and the open one.
 #[derive(Default)]
@@ -138,7 +164,15 @@ impl Chunks {
             .extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
     }
 
-    /// A capsule from `p0` to `p1` of radius `r` (a disc when they are equal).
+    fn finish(mut self) -> Vec<(Vec<InkVertex>, Vec<u16>)> {
+        if !self.vertices.is_empty() {
+            self.done.push((self.vertices, self.indices));
+        }
+        self.done
+    }
+}
+
+impl TemplateSink for Chunks {
     fn capsule(&mut self, p0: [f32; 2], p1: [f32; 2], r: f32, rgba: u32) {
         self.quad(std::array::from_fn(|i| InkVertex {
             p0,
@@ -150,9 +184,8 @@ impl Chunks {
         }));
     }
 
-    /// A filled axis-aligned rectangle from `(x0, y0)` to `(x1, y1)`: two triangles of fill
-    /// vertices, corners in the capsule quad's order (top-left, top-right, bottom-left,
-    /// bottom-right).
+    /// Two triangles of fill vertices, corners in the capsule quad's order (top-left, top-right,
+    /// bottom-left, bottom-right).
     fn fill_rect(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2], rgba: u32) {
         let v = |x: f32, y: f32| InkVertex {
             p0: [x, y],
@@ -163,13 +196,6 @@ impl Chunks {
             corner: CORNER_FILL,
         };
         self.quad([v(x0, y0), v(x1, y0), v(x0, y1), v(x1, y1)]);
-    }
-
-    fn finish(mut self) -> Vec<(Vec<InkVertex>, Vec<u16>)> {
-        if !self.vertices.is_empty() {
-            self.done.push((self.vertices, self.indices));
-        }
-        self.done
     }
 }
 
@@ -185,14 +211,8 @@ fn half_width(width: f64) -> Option<f32> {
     (half.is_finite() && half > 0.0).then_some(half)
 }
 
-/// A template's primitives as ink meshes in template space (page units from the page's top-left
-/// corner): lines and the sides of stroked rectangles as capsules, stroked circles as rings of 64
-/// capsule chords, filled rectangles as two triangles of fill vertices, filled circles as one disc
-/// (a capsule whose ends coincide: exact and antialiased, where a fan of 64 triangles would hold 16
-/// times the vertices); text primitives are not drawn (M1, CR-E1-15), and a primitive with a
-/// coordinate or width that is not finite in `f32` is left out. Chunks hold at most 65,535 vertices.
-pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> {
-    let mut chunks = Chunks::default();
+/// Sends every drawable primitive to `sink` (see [`template_mesh`]).
+fn walk(prims: &[TemplatePrim], sink: &mut impl TemplateSink) {
     for prim in prims {
         match *prim {
             TemplatePrim::Line {
@@ -206,7 +226,7 @@ pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> 
                 if let (Some(p0), Some(p1), Some(r)) =
                     (point(x0, y0), point(x1, y1), half_width(width))
                 {
-                    chunks.capsule(p0, p1, r, rgba);
+                    sink.capsule(p0, p1, r, rgba);
                 }
             }
             TemplatePrim::Rect {
@@ -228,14 +248,14 @@ pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> 
                     && lo[0] < hi[0]
                     && lo[1] < hi[1]
                 {
-                    chunks.fill_rect(lo, hi, rgba);
+                    sink.fill_rect(lo, hi, rgba);
                 }
                 if let Some((width, rgba)) = stroke
                     && let Some(r) = half_width(width)
                 {
                     let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
                     for i in 0..4 {
-                        chunks.capsule(corners[i], corners[(i + 1) % 4], r, rgba);
+                        sink.capsule(corners[i], corners[(i + 1) % 4], r, rgba);
                     }
                 }
             }
@@ -250,7 +270,7 @@ pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> 
                     continue;
                 };
                 if let Some(rgba) = fill {
-                    chunks.capsule(c, c, radius, rgba);
+                    sink.capsule(c, c, radius, rgba);
                 }
                 if let Some((width, rgba)) = stroke
                     && let Some(half) = half_width(width)
@@ -261,7 +281,7 @@ pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> 
                     };
                     for k in 0..RING_SEGMENTS {
                         if let (Some(p0), Some(p1)) = (at(k), at(k + 1)) {
-                            chunks.capsule(p0, p1, half, rgba);
+                            sink.capsule(p0, p1, half, rgba);
                         }
                     }
                 }
@@ -269,7 +289,134 @@ pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> 
             TemplatePrim::Text { .. } => {}
         }
     }
+}
+
+/// How many vertices [`template_mesh`] builds for `prims` when they fit
+/// [`TEMPLATE_VERTEX_BUDGET`] (one pass over the primitives, nothing allocated).
+pub fn template_vertices(prims: &[TemplatePrim]) -> u64 {
+    let mut count = Count::default();
+    walk(prims, &mut count);
+    count.0
+}
+
+/// A template's primitives as ink meshes in template space (page units from the page's top-left
+/// corner): lines and the sides of stroked rectangles as capsules, stroked circles as rings of 64
+/// capsule chords, filled rectangles as two triangles of fill vertices, filled circles as one disc
+/// (a capsule whose ends coincide: exact and antialiased, where a fan of 64 triangles would hold 16
+/// times the vertices); text primitives are not drawn (M1, CR-E1-15), and a primitive with a
+/// coordinate or width that is not finite in `f32` is left out. Chunks hold at most 65,535 vertices.
+/// Whole or nothing: a template needing more than [`TEMPLATE_VERTEX_BUDGET`] vertices gives no
+/// meshes and a warning with its count (the caller marks the page partial).
+pub fn template_mesh(prims: &[TemplatePrim]) -> Vec<(Vec<InkVertex>, Vec<u16>)> {
+    let needed = template_vertices(prims);
+    if needed > TEMPLATE_VERTEX_BUDGET {
+        tracing::warn!(
+            vertices = needed,
+            budget = TEMPLATE_VERTEX_BUDGET,
+            "template over its vertex budget; not drawn"
+        );
+        return Vec::new();
+    }
+    let mut chunks = Chunks::default();
+    walk(prims, &mut chunks);
     chunks.finish()
+}
+
+/// Most bytes the tiles of one level's extended view may hold on the GPU: three quarters of
+/// [`GPU_TILE_BUDGET`], the rest for the level shown under it while the view changes level (spec
+/// §8.3; review M6: at deep zoom on a 4K surface three views by three are about 375 tiles).
+pub const RING_BUDGET: u64 = GPU_TILE_BUDGET / 4 * 3;
+
+/// The tiles of one level a rectangle reaches: columns `c0..=c1`, rows `r0..=r1` (inclusive);
+/// `count` 0 when it reaches none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileSpan {
+    /// First column.
+    pub c0: u32,
+    /// Last column.
+    pub c1: u32,
+    /// First row.
+    pub r0: u32,
+    /// Last row.
+    pub r1: u32,
+    /// Tiles in the span.
+    pub count: u64,
+}
+
+impl TileSpan {
+    /// Whether tile `(tx, ty)` is in the span.
+    pub fn contains(&self, tx: u16, ty: u16) -> bool {
+        let (tx, ty) = (u32::from(tx), u32::from(ty));
+        self.count > 0 && (self.c0..=self.c1).contains(&tx) && (self.r0..=self.r1).contains(&ty)
+    }
+}
+
+/// The tiles of zoom `level` on a `page_w` × `page_h` page that `r` (page units, x from the page's
+/// centre) reaches, in `f64` from the `f32` inputs (PageCanvas mirrors it bit for bit).
+fn span(r: [f64; 4], page_w: f32, page_h: f32, level: i8) -> TileSpan {
+    let s = f64::from(level_scale(level));
+    let tile = f64::from(TILE_PX);
+    let (pw, ph) = (f64::from(page_w) * s, f64::from(page_h) * s);
+    if !(pw > 0.0 && ph > 0.0 && pw.is_finite() && ph.is_finite()) {
+        return TileSpan::default();
+    }
+    let last = |extent: f64| ((extent / tile).ceil() - 1.0).max(0.0);
+    let (max_c, max_r) = (last(pw), last(ph));
+    let left = -f64::from(page_w) / 2.0;
+    let x0 = (r[0] - left) * s;
+    let x1 = (r[0] + r[2] - left) * s;
+    let y0 = r[1] * s;
+    let y1 = (r[1] + r[3]) * s;
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite())
+        || x1 <= 0.0
+        || y1 <= 0.0
+        || x0 >= pw
+        || y0 >= ph
+        || x1 <= x0
+        || y1 <= y0
+    {
+        return TileSpan::default();
+    }
+    let c0 = (x0 / tile).floor().clamp(0.0, max_c);
+    let c1 = ((x1 / tile).ceil() - 1.0).clamp(0.0, max_c);
+    let r0 = (y0 / tile).floor().clamp(0.0, max_r);
+    let r1 = ((y1 / tile).ceil() - 1.0).clamp(0.0, max_r);
+    // Whole, not negative and at most a page's tile count (u16 tile indices), so exact.
+    let (c0, c1, r0, r1) = (c0 as u32, c1 as u32, r0 as u32, r1 as u32);
+    TileSpan {
+        c0,
+        c1,
+        r0,
+        r1,
+        count: u64::from(c1 - c0 + 1) * u64::from(r1 - r0 + 1),
+    }
+}
+
+/// The extended view of `view` at zoom `level` that PageCanvas keeps on the GPU and CanvasBackend
+/// counts as handed over: the view grown by its own size on each side, or by a half, a quarter or
+/// nothing of it, the largest whose tiles fit [`RING_BUDGET`] (every tile counted as a full 512²
+/// RGBA tile), so the outer ring goes first. The span always holds the view's own tiles.
+pub fn extended_tiles(view: Rect, page_w: f32, page_h: f32, level: i8) -> TileSpan {
+    let tile_bytes = u64::from(TILE_PX) * u64::from(TILE_PX) * 4;
+    let (x, y, w, h) = (
+        f64::from(view.x),
+        f64::from(view.y),
+        f64::from(view.w),
+        f64::from(view.h),
+    );
+    let mut out = TileSpan::default();
+    for f in [1.0, 0.5, 0.25, 0.0] {
+        out = span(
+            [x - f * w, y - f * h, w + 2.0 * f * w, h + 2.0 * f * h],
+            page_w,
+            page_h,
+            level,
+        );
+        if out.count.saturating_mul(tile_bytes) <= RING_BUDGET {
+            break;
+        }
+    }
+    out
 }
 
 /// Where tile `(tx, ty)` of zoom `level`, `w_px` × `h_px` pixels, lies on a page `page_w` units
@@ -604,5 +751,137 @@ mod tests {
         assert_eq!(chunks[1].0.len(), 4);
         assert_eq!(chunks[1].1, vec![0, 1, 2, 2, 1, 3]);
         assert!(template_mesh(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_extended_view_drops_its_outer_ring_past_the_ring_budget() {
+        // tests/cpp/tst_pagecanvas.cpp pins PageCanvas's mirror to these same spans.
+        let span_of = |x: f32, y: f32, w: f32, h: f32, level: i8| {
+            let t = extended_tiles(Rect { x, y, w, h }, 1404.0, 1872.0, level);
+            (t.c0, t.c1, t.r0, t.r1, t.count)
+        };
+        let tile = u64::from(TILE_PX) * u64::from(TILE_PX) * 4;
+        // A note page at zoom 1 in an 1100 x 800 view: the whole ring (a view on each side).
+        assert_eq!(span_of(-550.0, 0.0, 1100.0, 800.0, 0), (0, 2, 0, 3, 12));
+        // Deep zoom (level 12): half a view on each side, then a quarter (a 4K view).
+        assert_eq!(
+            span_of(-100.0, 700.0, 200.0, 120.0, 12),
+            (14, 25, 18, 25, 96)
+        );
+        assert_eq!(
+            span_of(-132.0, 600.0, 264.0, 148.5, 12),
+            (14, 25, 15, 22, 96)
+        );
+        // Positive control: the whole ring of that 4K view is over the budget, and so is half.
+        for f in [1.0, 0.5] {
+            let whole = span(
+                [
+                    -132.0 - f * 264.0,
+                    600.0 - f * 148.5,
+                    264.0 * (1.0 + 2.0 * f),
+                    148.5 * (1.0 + 2.0 * f),
+                ],
+                1404.0,
+                1872.0,
+                12,
+            );
+            assert!(whole.count * tile > RING_BUDGET, "{f}: {whole:?}");
+        }
+        let t = extended_tiles(
+            Rect {
+                x: -132.0,
+                y: 600.0,
+                w: 264.0,
+                h: 148.5,
+            },
+            1404.0,
+            1872.0,
+            12,
+        );
+        assert!(t.contains(14, 15) && t.contains(25, 22));
+        assert!(!t.contains(26, 15) && !t.contains(14, 23) && !t.contains(13, 15));
+        let none = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        assert_eq!(
+            extended_tiles(none, f32::NAN, 1872.0, 0),
+            TileSpan::default()
+        );
+        assert!(!TileSpan::default().contains(0, 0));
+    }
+
+    /// `n` stroked circles: 64 chords of four vertices each.
+    fn rings(n: u32) -> Vec<TemplatePrim> {
+        (0..n)
+            .map(|k| TemplatePrim::Circle {
+                cx: f64::from(k % 100) * 10.0,
+                cy: f64::from(k / 100) * 10.0,
+                r: 4.0,
+                stroke: Some((1.0, 0x0000_00FF)),
+                fill: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_template_over_its_vertex_budget_is_left_out_whole() {
+        let per_ring = 4 * u64::from(RING_SEGMENTS);
+        let fit = u32::try_from(TEMPLATE_VERTEX_BUDGET / per_ring).unwrap();
+        // Positive control: exactly the budget is drawn, every vertex of it.
+        let at_budget = rings(fit);
+        assert_eq!(template_vertices(&at_budget), TEMPLATE_VERTEX_BUDGET);
+        let built: usize = template_mesh(&at_budget).iter().map(|c| c.0.len()).sum();
+        assert_eq!(built as u64, TEMPLATE_VERTEX_BUDGET);
+        // One ring more is over: nothing at all, not a truncated prefix.
+        let over = rings(fit + 1);
+        assert_eq!(template_vertices(&over), TEMPLATE_VERTEX_BUDGET + per_ring);
+        assert!(template_mesh(&over).is_empty());
+        // The review's hostile case: pl-format's 100,000 primitives as stroked circles.
+        let hostile = rings(100_000);
+        assert_eq!(template_vertices(&hostile), 25_600_000);
+        assert!(template_mesh(&hostile).is_empty());
+    }
+
+    #[test]
+    fn template_vertices_counts_what_template_mesh_builds() {
+        let prims = vec![
+            TemplatePrim::Line {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 5.0,
+                y1: 0.0,
+                width: 1.0,
+                rgba: 0xFF,
+            },
+            TemplatePrim::Line {
+                x0: f64::NAN,
+                y0: 0.0,
+                x1: 5.0,
+                y1: 0.0,
+                width: 1.0,
+                rgba: 0xFF,
+            },
+            TemplatePrim::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                stroke: Some((1.0, 0xFF)),
+                fill: Some(0xFF),
+            },
+            TemplatePrim::Circle {
+                cx: 1.0,
+                cy: 1.0,
+                r: 2.0,
+                stroke: Some((0.5, 0xFF)),
+                fill: Some(0xFF),
+            },
+        ];
+        let built: usize = template_mesh(&prims).iter().map(|c| c.0.len()).sum();
+        assert_eq!(template_vertices(&prims), built as u64);
+        assert_eq!(built, 4 + (4 + 16) + (4 + 4 * 64));
     }
 }

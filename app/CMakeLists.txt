@@ -39,14 +39,18 @@ add_dependencies(paperline_ui paperline_bridge_tooling)
 qt_add_shaders(paperline_ui "paperline_shaders"
   PREFIX "/qt/qml/Paperline"
   FILES shaders/ink_capsule.vert shaders/ink_capsule.frag shaders/ink_fill.vert shaders/ink_translucent.frag
-        shaders/highlight.frag
+        shaders/highlight.frag shaders/ink_texture.vert shaders/ink_texture.frag
 )
 target_include_directories(paperline_ui PUBLIC src ${CMAKE_SOURCE_DIR}/crates/pl_bridge/include)
 target_link_libraries(paperline_ui PUBLIC Qt::Quick Qt::QuickControls2 Qt::Svg pl_bridge paperline_style)
 # InkStrokeNode and InkLayerNode use QRhi; Qt ships <rhi/qrhi.h> only in its private include directories (E11).
 # Only the headers (the symbols are in Qt::Gui), so the executables never inherit its link interface (XKB::XKB).
-set(QT_NO_PRIVATE_MODULE_WARNING ON)
-find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+# Packaging note (global-constraints 2026-12-07): private API ties the build to the Qt minor version (6.12). Qt's
+# warning that says so is silenced for this one find_package only.
+block(SCOPE_FOR VARIABLES)
+  set(QT_NO_PRIVATE_MODULE_WARNING ON)
+  find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+endblock()
 target_include_directories(paperline_ui PRIVATE $<TARGET_PROPERTY:Qt::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>)
 # Development builds (test seams on) also find the fonts next to the build tree; packaging turns the
 # seams off, so no build path is compiled into a released binary.

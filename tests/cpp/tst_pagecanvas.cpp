@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QThreadPool>
 #include <QtQuick/QSGGeometryNode>
 #include <QtQuick/QSGNode>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -26,10 +28,56 @@ class ExposedCanvas : public PageCanvas
 {
 public:
     using PageCanvas::backend;
+    using PageCanvas::eraserLayersWithin;
+    using PageCanvas::extendedTileSpan;
+    using PageCanvas::gpuGeneration;
+    using PageCanvas::imageDecodePool;
+    using PageCanvas::itemChange;
     using PageCanvas::releaseResources;
     using PageCanvas::setOverlay;
+    using PageCanvas::tileLevel;
     using PageCanvas::updatePaintNode;
+
+    // The device pixel ratio a test sets (a canvas without a window has none).
+    qreal dpr = 1.0;
+    qreal tileDevicePixelRatio() const override
+    {
+        return dpr;
+    }
 };
+
+// A PNG of `w` x `h` declared in its header: signature, IHDR, an empty IDAT and IEND (nothing a
+// decoder could draw).
+QByteArray pngHeader(quint32 w, quint32 h)
+{
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    const auto be = [](QByteArray &out, quint32 v) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            out.append(char((v >> shift) & 0xFF));
+        }
+    };
+    const auto chunk = [&](const char *type, const QByteArray &data) {
+        be(png, quint32(data.size()));
+        const QByteArray body = QByteArray(type, 4) + data;
+        png.append(body);
+        quint32 c = 0xFFFFFFFFU; // CRC-32 of the type and data
+        for (const char byte : body) {
+            c ^= quint8(byte);
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) != 0 ? 0xEDB88320U ^ (c >> 1) : c >> 1;
+            }
+        }
+        be(png, ~c);
+    };
+    QByteArray ihdr;
+    be(ihdr, w);
+    be(ihdr, h);
+    ihdr.append("\x08\x06\x00\x00\x00", 5);
+    chunk("IHDR", ihdr);
+    chunk("IDAT", QByteArray());
+    chunk("IEND", QByteArray());
+    return png;
+}
 
 // Vertex counts of the plain (not multiplied) highlight-material nodes: find hits, selection,
 // hover.
@@ -237,6 +285,7 @@ private slots:
         showNotebook();
         const int before = inkNodes(m_root.get());
         QVERIFY(before > 0);
+        const int generation = m_canvas->gpuGeneration();
         m_canvas->releaseResources();
         QTRY_COMPARE_WITH_TIMEOUT(
             [&] {
@@ -244,6 +293,9 @@ private slots:
                 return inkNodes(m_root.get());
             }(),
             before, 20000);
+        // Review M4: the nodes were dropped and built again, not left as they were (a release
+        // that did nothing would leave the count equal too).
+        QCOMPARE(m_canvas->gpuGeneration(), generation + 1);
     }
 
     void another_page_brings_its_own_ink()
@@ -279,6 +331,95 @@ private slots:
         canvas.setOverlay(PageCanvas::Overlay::Selection, {});
         root.reset(canvas.updatePaintNode(root.release(), nullptr));
         QCOMPARE(overlayVertices(root.get()), QList<int>({0, 0, 24}));
+    }
+
+    void a_screen_of_another_scale_changes_the_tile_level_at_once()
+    {
+        // Review M8: moving to a screen of another devicePixelRatio picks the tile level for it
+        // without waiting for the next view change.
+        ExposedCanvas canvas;
+        canvas.setSize(QSizeF(1100, 800));
+        canvas.zoomReset();
+        QTRY_COMPARE(canvas.tileLevel(), 0); // level_for(1 x 1), once the view settles
+        canvas.dpr = 2.0;
+        QQuickItem::ItemChangeData data(2.0);
+        canvas.itemChange(QQuickItem::ItemDevicePixelRatioHasChanged, data);
+        QCOMPARE(canvas.tileLevel(), 4); // level_for(1 x 2) = ceil(ln 2 / ln 1.25)
+        canvas.dpr = 1.5;
+        canvas.itemChange(QQuickItem::ItemDevicePixelRatioHasChanged, data);
+        QCOMPARE(canvas.tileLevel(), 2); // level_for(1.5)
+    }
+
+    void the_extended_view_mirrors_the_rust_ring_budget()
+    {
+        // Review M6: the tiles pinned beyond the view are the span CanvasBackend counts as handed
+        // over, shrunk from the outer ring to logic::canvas::RING_BUDGET (144 tiles of 1 MiB).
+        // crates/pl-logic/src/logic/canvas.rs pins the same spans
+        // (the_extended_view_drops_its_outer_ring_past_the_ring_budget).
+        using Span = std::array<std::uint64_t, 5>;
+        QCOMPARE(ExposedCanvas::extendedTileSpan({-550, 0, 1100, 800}, 1404, 1872, 0),
+            (Span{0, 2, 0, 3, 12}));
+        QCOMPARE(ExposedCanvas::extendedTileSpan({-100, 700, 200, 120}, 1404, 1872, 12),
+            (Span{14, 25, 18, 25, 96}));
+        QCOMPARE(ExposedCanvas::extendedTileSpan({-132, 600, 264, 148.5F}, 1404, 1872, 12),
+            (Span{14, 25, 15, 22, 96}));
+        // At most 144 MiB for a 4K view (3840 x 2160 px) at any level: the rest of the 192 MiB
+        // budget is for the level under it. (Only a view whose own tiles pass 144 would be kept
+        // whole, which takes a frame of more than 8K pixels.)
+        for (const int level : {-4, 0, 4, 8, 12}) {
+            const float s = float(std::pow(1.25, level));
+            const float w = 3840.0F / s;
+            const float h = 2160.0F / s;
+            const auto span
+                = ExposedCanvas::extendedTileSpan({-w / 2.0F, 300.0F, w, h}, 1404, 1872, level);
+            QVERIFY2(span[4] > 0 && span[4] <= 144,
+                qPrintable(QStringLiteral("level %1: %2").arg(level).arg(span[4])));
+        }
+    }
+
+    void eraser_layers_past_their_texture_budget_are_left_out()
+    {
+        // Each eraser layer holds a colour and a stencil texture at the frame's size, and a third
+        // with multiply ink: 256 MiB of them at most.
+        const std::vector<std::pair<std::uint8_t, bool>> plain(40, {0, false});
+        const std::size_t hd = ExposedCanvas::eraserLayersWithin(QSize(1920, 1080), plain);
+        QCOMPARE(hd, std::size_t(16)); // 16 x 2 x 8,294,400 B = 253 MiB
+        const std::vector<std::pair<std::uint8_t, bool>> multiply(40, {0, true});
+        QCOMPARE(ExposedCanvas::eraserLayersWithin(QSize(1920, 1080), multiply), std::size_t(10));
+        QCOMPARE(ExposedCanvas::eraserLayersWithin(QSize(3840, 2160), plain), std::size_t(4));
+        // Positive control: what fits is admitted whole.
+        QCOMPARE(ExposedCanvas::eraserLayersWithin(QSize(1920, 1080), {{0, false}, {1, true}}),
+            std::size_t(2));
+    }
+
+    void image_assets_stay_within_the_page_pixel_budget()
+    {
+        // Review I5: assets are reserved in z-order by the size their header declares; one past
+        // 64 Mi pixels on the page, or one past pl-render's per-asset cap, is not decoded.
+        QCOMPARE(ImageBudget::declaredPixels(pngHeader(8192, 8192)), qint64(1) << 26);
+        QCOMPARE(ImageBudget::declaredPixels(pngHeader(8193, 8192)), qint64(-1));
+        QCOMPARE(ImageBudget::declaredPixels(QByteArray("not an image")), qint64(0));
+        ImageBudget budget;
+        const qint64 photo = 4000 * 3000;
+        for (quint64 id = 1; id <= 5; ++id) {
+            QVERIFY(budget.reserve(id, photo)); // positive control: 5 photos fit (60 Mi)
+        }
+        QVERIFY(!budget.reserve(6, photo)); // the sixth would pass 64 Mi
+        QVERIFY(budget.isOver(6));
+        QVERIFY(!budget.reserve(7, -1));
+        QCOMPARE(budget.overCount(), qsizetype(2));
+        QCOMPARE(budget.used(), 5 * photo);
+        budget.release(5); // a failed decode
+        QCOMPARE(budget.used(), 4 * photo);
+        budget.keepOnly({1, 6});
+        QCOMPARE(budget.used(), photo);
+        QCOMPARE(budget.overCount(), qsizetype(1));
+        QVERIFY(budget.reserve(2, ImageBudget::kPagePixels - photo)); // exactly the budget
+        QVERIFY(!budget.reserve(3, 1));
+        // Decoding runs on one thread of its own, not on Qt's global pool.
+        QThreadPool *pool = ExposedCanvas::imageDecodePool();
+        QVERIFY(pool != QThreadPool::globalInstance());
+        QCOMPARE(pool->maxThreadCount(), 1);
     }
 
     void cleanupTestCase()

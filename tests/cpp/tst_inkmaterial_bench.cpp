@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <QtGui/QMatrix4x4>
 #include <QtGui/QRegion>
+#include <QtQuick/QQuickItem>
+#include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGTransformNode>
+#include <QtTest/QSignalSpy>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
 #include "inkmaterial.h"
 #include "test_main.h"
 
-// One QBENCHMARK slot per public method of the three materials, InkStrokeNode and the free
-// functions of inkmaterial.h, each asserting its result (M0 N5). Offscreen: no GPU work here (the
-// pixel tests are tst_inkmaterial).
+// One QBENCHMARK slot per public method of the three materials, InkStrokeNode, InkLayerNode and the
+// free functions of inkmaterial.h, each asserting its result (M0 N5). The render nodes' prepare()
+// and render() are measured in whole frames of a window's render loop on Qt Quick's Null RHI
+// backend, so Qt's renderer calls them with a real command buffer and every QRhi call they make
+// runs (the Null backend records and draws nothing; the frame includes Qt's own work and the
+// event loop that delivers it); the slots named "outside_a_frame" and "without_resources" measure
+// the early returns. No pixels here (the pixel tests are tst_inkmaterial).
 namespace {
 using Pod = paperline::bridge::InkVertexPod;
 
@@ -88,6 +97,61 @@ public:
 private:
     QMatrix4x4 m_matrix;
 };
+
+// An item whose node `build` makes once; `shift` moves it every frame (so a layer's textures are
+// drawn again each frame).
+class FrameItem : public QQuickItem
+{
+public:
+    std::function<QSGNode *()> build;
+    float shift = 0;
+    FrameItem()
+    {
+        setFlag(ItemHasContents, true);
+    }
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
+    {
+        auto *root = static_cast<QSGTransformNode *>(old);
+        if (root == nullptr) {
+            root = new QSGTransformNode;
+            root->appendChildNode(build());
+        }
+        QMatrix4x4 m;
+        m.translate(10.0F + shift, 300.0F);
+        m.scale(0.25F);
+        root->setMatrix(m);
+        return root;
+    }
+};
+
+// A window on the Null RHI backend (set in initTestCase) holding one FrameItem.
+struct NullFrame
+{
+    QQuickWindow window;
+    FrameItem item;
+    bool show(std::function<QSGNode *()> build)
+    {
+        window.resize(600, 600);
+        item.build = std::move(build);
+        item.setSize(QSizeF(600, 600));
+        item.setParentItem(window.contentItem());
+        window.show();
+        return QTest::qWaitForWindowExposed(&window);
+    }
+    // One whole frame of the window's render loop on its own QRhi: sync (updatePaintNode), then
+    // prepare() and render() of every render node; false when no frame came.
+    bool frame(bool move)
+    {
+        if (move) {
+            item.shift = item.shift > 0.5F ? 0.0F : 1.0F;
+        }
+        QSignalSpy swapped(&window, &QQuickWindow::frameSwapped);
+        item.update();
+        return swapped.wait(5000);
+    }
+};
 } // namespace
 
 class BenchInkMaterial : public QObject
@@ -97,6 +161,14 @@ class BenchInkMaterial : public QObject
     Stroke m_stroke;
 
 private slots:
+    void initTestCase()
+    {
+        // Before any window exists: Qt Quick's QRhi renderer with the Null backend (named
+        // explicitly: the offscreen platform would otherwise get the software renderer).
+        QQuickWindow::setSceneGraphBackend(QStringLiteral("rhi"));
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Null);
+    }
+
     void bench_inkAttributes()
     {
         int count = 0;
@@ -307,17 +379,17 @@ private slots:
         QCOMPARE(node.rect(), bounds);
     }
 
-    void bench_InkStrokeNode_prepare()
+    void bench_InkStrokeNode_prepare_outside_a_frame()
     {
         InkStrokeNode node;
         node.setMesh(m_stroke.v(), m_stroke.i(), m_stroke.s(), inkBounds(m_stroke.v()));
         QBENCHMARK {
-            node.prepare(); // outside a frame: no command buffer, nothing to do
+            node.prepare(); // no command buffer: returns at once
         }
         QCOMPARE(node.strokeCount(), 1);
     }
 
-    void bench_InkStrokeNode_render()
+    void bench_InkStrokeNode_render_without_resources()
     {
         InkStrokeNode node;
         node.setMesh(m_stroke.v(), m_stroke.i(), m_stroke.s(), inkBounds(m_stroke.v()));
@@ -326,6 +398,38 @@ private slots:
             node.render(&state); // no GPU resources yet: returns at once
         }
         QCOMPARE(node.strokeCount(), 1);
+    }
+
+    void bench_InkStrokeNode_prepare_and_render_in_a_frame()
+    {
+        // The 2,000-segment stroke in a frame: prepare() (uniforms, the clear quad) and render()
+        // (the stroke's two draws and the stencil clears), plus Qt's frame around them.
+        NullFrame f;
+        InkStrokeNode *node = nullptr;
+        QVERIFY(f.show([&] {
+            node = new InkStrokeNode;
+            node->setMesh(m_stroke.v(), m_stroke.i(), m_stroke.s(), inkBounds(m_stroke.v()));
+            return node;
+        }));
+        QVERIFY(f.frame(false));
+        QVERIFY(node != nullptr);
+        const int before = node->framesDrawn();
+        bool framed = true;
+        QBENCHMARK {
+            framed = f.frame(false) && framed;
+        }
+        QVERIFY(framed);
+        QVERIFY(node->framesDrawn() > before);
+    }
+
+    void bench_InkStrokeNode_framesDrawn()
+    {
+        const InkStrokeNode node;
+        int frames = -1;
+        QBENCHMARK {
+            frames = node.framesDrawn();
+        }
+        QCOMPARE(frames, 0);
     }
 
     void bench_InkStrokeNode_releaseResources()
@@ -397,43 +501,140 @@ private slots:
         int meshes = 0;
         QBENCHMARK {
             InkLayerNode node;
-            node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal,
-                m_stroke.v(), m_stroke.i());
-            node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal,
-                m_stroke.v(), m_stroke.i());
+            node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Pencil, InkBlend::Normal, 0, -1,
+                m_stroke.v(), m_stroke.i(), m_stroke.s());
+            node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, 1, -1,
+                m_stroke.v(), m_stroke.i(), {});
             meshes = node.meshCount();
         }
         QCOMPARE(meshes, 2);
     }
 
-    void bench_InkLayerNode_prepare()
+    void bench_InkLayerNode_setImages()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
         QBENCHMARK {
-            node.prepare(); // outside a frame: nothing to do
+            node.setImages({{0, nullptr, {QPointF(0, 0), QPointF(10, 0), QPointF(10, 10)}}});
         }
-        QCOMPARE(node.meshCount(), 1);
+        QCOMPARE(node.imageCount(), 1);
     }
 
-    void bench_InkLayerNode_render()
+    void bench_InkLayerNode_setAnchorMatrix()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
+        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, 0, 0,
+            m_stroke.v(), m_stroke.i(), {});
+        QMatrix4x4 m;
+        float x = 0;
+        QBENCHMARK {
+            m.setToIdentity();
+            m.translate(x, 0.0F);
+            x = x > 0.5F ? 0.0F : 1.0F;
+            node.setAnchorMatrix(0, m);
+        }
+        QVERIFY(node.rect().width() > 2000.0);
+    }
+
+    void bench_InkLayerNode_prepare_outside_a_frame()
+    {
+        InkLayerNode node;
+        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
+        QBENCHMARK {
+            node.prepare(); // no command buffer: returns at once
+        }
+        QCOMPARE(node.offscreenRenders(), 0);
+    }
+
+    void bench_InkLayerNode_render_without_resources()
+    {
+        InkLayerNode node;
+        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
         const NoState state;
         QBENCHMARK {
-            node.render(&state);
+            node.render(&state); // no GPU resources yet: returns at once
         }
-        QCOMPARE(node.meshCount(), 1);
+        QVERIFY(!node.composited());
+    }
+
+    void bench_InkLayerNode_prepare_and_render_in_a_frame()
+    {
+        // A layer of the 2,000-segment pencil stroke (per stroke), a multiply copy and an eraser,
+        // moved every frame: prepare() draws its two textures again (A and K, the pencil's interior
+        // and rim draws, the eraser), render() composites them; plus Qt's frame around them.
+        NullFrame f;
+        InkLayerNode *node = nullptr;
+        QVERIFY(f.show([&] {
+            node = new InkLayerNode;
+            node->addMesh(InkLayerNode::Kind::Capsule, InkMode::Pencil, InkBlend::Normal, 0, -1,
+                m_stroke.v(), m_stroke.i(), m_stroke.s());
+            node->addMesh(InkLayerNode::Kind::Translucent, InkMode::Opaque, InkBlend::Multiply, 1,
+                -1, m_stroke.v(), m_stroke.i(), {});
+            node->addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, 2, -1,
+                m_stroke.v(), m_stroke.i(), {});
+            return node;
+        }));
+        QVERIFY(f.frame(true));
+        QVERIFY(node != nullptr);
+        const int before = node->offscreenRenders();
+        bool framed = true;
+        QBENCHMARK {
+            framed = f.frame(true) && framed;
+        }
+        QVERIFY(framed);
+        QVERIFY(node->offscreenRenders() > before);
+        QVERIFY(node->composited());
+    }
+
+    void bench_InkLayerNode_imageCount()
+    {
+        InkLayerNode node;
+        node.setImages({{0, nullptr, {QPointF(0, 0), QPointF(10, 0), QPointF(10, 10)}}});
+        int images = 0;
+        QBENCHMARK {
+            images = node.imageCount();
+        }
+        QCOMPARE(images, 1);
+    }
+
+    void bench_InkLayerNode_hasMultiply()
+    {
+        InkLayerNode node;
+        node.addMesh(InkLayerNode::Kind::Translucent, InkMode::Opaque, InkBlend::Multiply, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
+        bool multiply = false;
+        QBENCHMARK {
+            multiply = node.hasMultiply();
+        }
+        QVERIFY(multiply);
+    }
+
+    void bench_InkLayerNode_offscreenRenders()
+    {
+        const InkLayerNode node;
+        int renders = -1;
+        QBENCHMARK {
+            renders = node.offscreenRenders();
+        }
+        QCOMPARE(renders, 0);
+    }
+
+    void bench_InkLayerNode_composited()
+    {
+        const InkLayerNode node;
+        bool composited = true;
+        QBENCHMARK {
+            composited = node.composited();
+        }
+        QVERIFY(!composited);
     }
 
     void bench_InkLayerNode_releaseResources()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
+        node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
         QBENCHMARK {
             node.releaseResources();
         }
@@ -463,8 +664,8 @@ private slots:
     void bench_InkLayerNode_rect()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
+        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
         QRectF rect;
         QBENCHMARK {
             rect = node.rect();
@@ -475,8 +676,8 @@ private slots:
     void bench_InkLayerNode_meshCount()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
+        node.addMesh(InkLayerNode::Kind::Capsule, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
         int meshes = 0;
         QBENCHMARK {
             meshes = node.meshCount();
@@ -487,8 +688,8 @@ private slots:
     void bench_InkLayerNode_eraserCount()
     {
         InkLayerNode node;
-        node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, m_stroke.v(),
-            m_stroke.i());
+        node.addMesh(InkLayerNode::Kind::Eraser, InkMode::Opaque, InkBlend::Normal, 0, -1,
+            m_stroke.v(), m_stroke.i(), {});
         int erasers = 0;
         QBENCHMARK {
             erasers = node.eraserCount();

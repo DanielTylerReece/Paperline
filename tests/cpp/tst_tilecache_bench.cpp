@@ -149,6 +149,20 @@ private slots:
         QCOMPARE(weight, 16 * kTile);
     }
 
+    void bench_pinnedBytes()
+    {
+        auto cache = filled(64);
+        cache->beginFrame();
+        for (int k = 0; k < 16; ++k) {
+            cache->find(tile(k));
+        }
+        std::int64_t pinned = 0;
+        QBENCHMARK {
+            pinned = cache->pinnedBytes();
+        }
+        QCOMPARE(pinned, 16 * kTile);
+    }
+
     void bench_size()
     {
         auto cache = filled(16);

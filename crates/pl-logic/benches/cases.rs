@@ -110,6 +110,20 @@ macro_rules! cases {
                 setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
                 run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_mesh(prims),
             }
+            canvas_template_vertices_lined => pl_logic::logic::canvas::template_vertices {
+                // The lined template above: counting only, nothing allocated.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_vertices(prims),
+            }
+            canvas_extended_tiles_4k_deep => pl_logic::logic::canvas::extended_tiles {
+                // A 4K view at the deepest level: the ring is shrunk to fit RING_BUDGET.
+                setup: pl_render::geom::Rect { x: -132.0, y: 600.0, w: 264.0, h: 148.5 },
+                run: |view: pl_render::geom::Rect| pl_logic::logic::canvas::extended_tiles(view, 1404.0, 1872.0, 12),
+            }
+            canvas_tile_span_contains => pl_logic::logic::canvas::TileSpan::contains {
+                setup: pl_logic::logic::canvas::TileSpan { c0: 3, c1: 17, r0: 2, r1: 10, count: 135 },
+                run: |span: pl_logic::logic::canvas::TileSpan| pl_logic::logic::canvas::TileSpan::contains(&span, 9, 4),
+            }
             canvas_tile_rect => pl_logic::logic::canvas::tile_rect {
                 setup: (),
                 run: |unit: ()| { let () = unit; pl_logic::logic::canvas::tile_rect(1404.0, 3, 2, 1, 512, 300) },

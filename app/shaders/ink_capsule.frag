@@ -14,8 +14,8 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float pxPerUnit; // device pixels per page unit (InkShader computes it from the matrix and viewport)
-    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain
-    float pad0;
+    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain, 3 eraser (offscreen layer)
+    float pass;      // 0 every fragment; 1 only fully covered ones (the first draw of a stroke, CA27)
 };
 
 float cro(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
@@ -102,10 +102,22 @@ void main()
         float d = sdUnevenCapsule(vLocal, vSeg.xy, vSeg.zw, vRadii.x, vRadii.y);
         coverage = clamp(0.5 - d * pxPerUnit, 0.0, 1.0);
     }
+    // The first of a per-stroke pair of draws takes only the stroke's interior, so a later
+    // segment's full coverage is never hidden behind an earlier segment's antialiased rim.
+    if (pass > 0.5 && coverage < 1.0)
+        discard;
+    if (mode > 2.5) {
+        // An eraser in an offscreen layer: its coverage e in every channel. The layer's blends
+        // turn it into destination-out (A × (1 − e)) and the backdrop's return (e + K × (1 − e)).
+        if (coverage <= 0.0)
+            discard;
+        fragColor = vec4(coverage);
+        return;
+    }
     float g = mode > 0.5 ? grain(vLocal, vGrain) : 1.0;
     float a = vColor.a * coverage * g * qt_Opacity;
-    // Nothing to draw: also writes no stencil (an eraser layer marks exactly what its erasers
-    // cover, not the antialiasing margin of their quads). Visually neutral for every blend used.
+    // Nothing to draw: also writes no stencil (a stroke marks exactly what it covers, not the
+    // antialiasing margin of its quads). Visually neutral for every blend used.
     if (a <= 0.0)
         discard;
     fragColor = vec4(vColor.rgb * a, a); // premultiplied

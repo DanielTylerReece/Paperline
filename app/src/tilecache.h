@@ -12,6 +12,8 @@
 
 // One GPU texture per (document, page, level, tx, ty) (spec §8.3: 192 MiB, LRU). Textures used in
 // the current frame are pinned and never evicted; the budget halves while the window is hidden.
+// PageCanvas pins only what it draws and the extended view of the current level, which
+// logic::canvas::extended_tiles keeps within three quarters of the budget (review M6).
 // Used on the render thread only (inside updatePaintNode, or while the scene graph is invalidated).
 struct TileId
 {
@@ -42,6 +44,7 @@ public:
     void setBudget(std::int64_t bytes);
     std::int64_t budget() const;
     std::int64_t weight() const;
+    std::int64_t pinnedBytes() const; // the bytes of the entries pinned this frame
     int size() const;
     void clear(); // device loss, releaseResources
     QList<TileId> idsFor(std::uint64_t doc, std::uint32_t page, std::int8_t level) const;

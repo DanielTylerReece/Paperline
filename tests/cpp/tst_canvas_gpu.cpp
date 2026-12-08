@@ -11,10 +11,12 @@
 #include "test_main.h"
 
 namespace {
-// The notebook and the PDF of seam_library(9, 1, 1, 0, 0); crates/pl_bridge/src/canvas.rs pins
-// them (the_cpp_canvas_tests_name_the_seam_documents).
+// The notebook, the PDF (612 x 792 pt) and the EPUB (its PDF 445 x 594 pt) of
+// seam_library(9, 1, 1, 1, 0); crates/pl_bridge/src/canvas.rs pins them
+// (the_cpp_canvas_tests_name_the_seam_documents).
 const char *const kSeamNotebook9 = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
 const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
+const char *const kSeamEpub9 = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
 // Page units per point (pl-render geom UNITS_PER_PT).
 constexpr qreal kUnitsPerPt = 226.0 / 72.0;
 // The desk around the page: anything but white.
@@ -23,9 +25,14 @@ const QColor kDesk(0xE9, 0xE6, 0xDF);
 class TestCanvas : public PageCanvas
 {
 public:
+    using PageCanvas::gpuGeneration;
     using PageCanvas::gpuTileCount;
     using PageCanvas::maxUploadsInOneFrame;
+    using PageCanvas::pinnedTileBytes;
     using PageCanvas::releaseResources;
+    using PageCanvas::tileLevel;
+    using PageCanvas::tileMatrix;
+    using PageCanvas::tilesUploaded;
 };
 
 // A 600 × 800 window holding one canvas.
@@ -108,6 +115,7 @@ class TestCanvasGpu : public QObject
 
     quint64 m_notebook = 0;
     quint64 m_pdf = 0;
+    quint64 m_epub = 0;
 
 private slots:
     void initTestCase()
@@ -115,10 +123,11 @@ private slots:
         if (!property("gpu").toBool()) {
             QSKIP("pixel tests run under scripts/test-gpu.sh");
         }
-        QVERIFY(paperline::bridge::seam_library(9, 1, 1, 0, 0));
+        QVERIFY(paperline::bridge::seam_library(9, 1, 1, 1, 0));
         m_notebook = paperline::bridge::seam_session(kSeamNotebook9);
         m_pdf = paperline::bridge::seam_session(kSeamPdf9);
-        QVERIFY(m_notebook != 0 && m_pdf != 0);
+        m_epub = paperline::bridge::seam_session(kSeamEpub9);
+        QVERIFY(m_notebook != 0 && m_pdf != 0 && m_epub != 0);
     }
 
     void a_notebook_page_shows_its_ink()
@@ -178,6 +187,47 @@ private slots:
         QVERIFY2(tiles > 8, qPrintable(QString::number(tiles)));
         QCOMPARE(view.canvas->maxUploadsInOneFrame(), 8);
         QVERIFY(frames.count() >= (tiles + 7) / 8);
+        // Review M6: what stays pinned is within the GPU budget.
+        QVERIFY(view.canvas->pinnedTileBytes() > 0);
+        QVERIFY(view.canvas->pinnedTileBytes() <= qint64(192) << 20);
+    }
+
+    void tiles_follow_the_page_width_at_one_level()
+    {
+        // Review I2: the PDF (612 pt wide) and then the EPUB's PDF (445 pt) at one zoom, so one
+        // tile level: the tile container's matrix follows the page's width, and the grey bar's
+        // right end (36 pt from the page's right edge) is where the page puts it. With the
+        // matrix of the wider page, the raster would sit 83.5 pt to the left (white there).
+        View view;
+        view.create(m_pdf);
+        view.canvas->zoomReset();
+        for (int k = 0; k < 5; ++k) {
+            view.canvas->zoomOut(); // 1.25^-5: both pages fit the view
+        }
+        QVERIFY(view.show());
+        QVERIFY(view.settledTiles() > 0);
+        const int level = view.canvas->tileLevel();
+        view.canvas->setSessionId(m_epub);
+        QCOMPARE(view.canvas->fitMode(), QStringLiteral("none"));
+        QCOMPARE(view.canvas->tileLevel(), level);
+        const QPointF probe(
+            (445.0 - 36.0 - 12.0 - 222.5) * kUnitsPerPt, (594.0 - 48.0) * kUnitsPerPt);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                const QImage image = view.grab();
+                const QPoint p
+                    = (view.canvas->pageToItem(probe) * image.devicePixelRatio()).toPoint();
+                return std::abs(qGray(image.pixel(p)) - 217) <= 10;
+            }(),
+            20000);
+        const float s = float(std::pow(1.25, level));
+        QMatrix4x4 expected;
+        expected.translate(float(-445.0 * kUnitsPerPt / 2.0), 0.0F);
+        expected.scale(1.0F / s, 1.0F / s);
+        const QMatrix4x4 got = view.canvas->tileMatrix();
+        QVERIFY2(std::abs(got(0, 3) - expected(0, 3)) < 0.05F
+                && std::abs(got(0, 0) - expected(0, 0)) < 1e-4F,
+            qPrintable(QStringLiteral("x %1 vs %2").arg(got(0, 3)).arg(expected(0, 3))));
     }
 
     void zoom_rerenders_sharper_after_settle()
@@ -199,11 +249,22 @@ private slots:
         View view;
         view.create(m_pdf);
         QVERIFY(view.show());
-        view.settledTiles();
+        const int tiles = view.settledTiles();
+        QVERIFY(tiles > 0);
         const QImage before = view.grab();
+        const int uploaded = view.canvas->tilesUploaded();
+        const int generation = view.canvas->gpuGeneration();
         view.canvas->releaseResources();
         QTRY_VERIFY_WITH_TIMEOUT(differing(view.grab(), before) <= 0.01, 20000);
         QVERIFY(view.canvas->gpuTileCount() > 0);
+        // Review M4: the same picture comes from new nodes and newly uploaded textures (a release
+        // that did nothing would also redraw the same picture).
+        QVERIFY(view.canvas->gpuGeneration() > generation);
+        QVERIFY2(view.canvas->tilesUploaded() >= uploaded + tiles,
+            qPrintable(QStringLiteral("%1 -> %2 for %3 tiles")
+                    .arg(uploaded)
+                    .arg(view.canvas->tilesUploaded())
+                    .arg(tiles)));
     }
 };
 

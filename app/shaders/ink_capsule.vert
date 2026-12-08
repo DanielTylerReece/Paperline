@@ -22,8 +22,8 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float pxPerUnit; // device pixels per page unit (InkShader computes it from the matrix and viewport)
-    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain
-    float pad0;
+    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain, 3 eraser (offscreen layer)
+    float pass;      // 0 every fragment; 1 only fully covered ones (the first draw of a stroke, CA27)
 };
 
 void main()

@@ -56,8 +56,12 @@ constexpr std::uint8_t kBlendMultiply = 1;
 constexpr std::uint8_t kBlendGrainPencil = 2;
 constexpr std::uint8_t kBlendGrainBrush = 3;
 constexpr std::uint8_t kKindPdf = 1;
-// An image asset larger than this is not drawn (pl-render's vector/device.rs MAX_IMAGE_PX).
-constexpr qint64 kMaxImagePixels = qint64(1) << 26;
+// The offscreen textures of a page's eraser layers (InkLayerNode: the layer's colour and stencil,
+// and its backdrop factor when it has multiply ink), each counted at the frame's size. Layers past
+// it, from the top, are not drawn and the page is partial.
+constexpr qint64 kEraserLayerBudget = qint64(256) << 20;
+// logic::canvas::RING_BUDGET: three quarters of the GPU tile budget.
+constexpr qint64 kRingBudget = TileCache::kDefaultBudget / 4 * 3;
 // The page size until the session describes the page (a reMarkable 1/2 note page).
 const QSizeF kDefaultPage(1404.0, 1872.0);
 // The paper's edge and soft shadow (spec §4.4.3), widths in logical pixels.
@@ -118,6 +122,69 @@ qreal zoomStep(qreal zoom, int steps)
 {
     const qreal z = std::isfinite(zoom) && zoom > 0.0 ? zoom : 1.0;
     return std::clamp(z * std::pow(kZoomStep, std::clamp(steps, -64, 64)), kMinZoom, kMaxZoom);
+}
+
+// logic::canvas::TileSpan and extended_tiles, computed exactly as Rust does (f64 from the same f32
+// inputs): the tiles of the current level PageCanvas keeps on the GPU and CanvasBackend counts as
+// handed over (review M6). tst_pagecanvas pins it against the Rust test's values.
+struct TileSpan
+{
+    std::uint32_t c0 = 0, c1 = 0, r0 = 0, r1 = 0;
+    std::uint64_t count = 0;
+    bool contains(int tx, int ty) const
+    {
+        return count > 0 && tx >= 0 && ty >= 0 && std::uint32_t(tx) >= c0 && std::uint32_t(tx) <= c1
+            && std::uint32_t(ty) >= r0 && std::uint32_t(ty) <= r1;
+    }
+};
+
+TileSpan tileSpan(const std::array<double, 4> &r, float pageW, float pageH, int level)
+{
+    const double s = double(levelScale(level));
+    const double tile = kTilePx;
+    const double pw = double(pageW) * s;
+    const double ph = double(pageH) * s;
+    if (!(pw > 0.0 && ph > 0.0 && std::isfinite(pw) && std::isfinite(ph))) {
+        return {};
+    }
+    const auto last
+        = [tile](double extent) { return std::max(std::ceil(extent / tile) - 1.0, 0.0); };
+    const double maxC = last(pw);
+    const double maxR = last(ph);
+    const double left = -double(pageW) / 2.0;
+    const double x0 = (r[0] - left) * s;
+    const double x1 = (r[0] + r[2] - left) * s;
+    const double y0 = r[1] * s;
+    const double y1 = (r[1] + r[3]) * s;
+    if (!(std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1))
+        || x1 <= 0.0 || y1 <= 0.0 || x0 >= pw || y0 >= ph || x1 <= x0 || y1 <= y0) {
+        return {};
+    }
+    TileSpan out;
+    out.c0 = std::uint32_t(std::clamp(std::floor(x0 / tile), 0.0, maxC));
+    out.c1 = std::uint32_t(std::clamp(std::ceil(x1 / tile) - 1.0, 0.0, maxC));
+    out.r0 = std::uint32_t(std::clamp(std::floor(y0 / tile), 0.0, maxR));
+    out.r1 = std::uint32_t(std::clamp(std::ceil(y1 / tile) - 1.0, 0.0, maxR));
+    out.count = std::uint64_t(out.c1 - out.c0 + 1) * std::uint64_t(out.r1 - out.r0 + 1);
+    return out;
+}
+
+TileSpan extendedTiles(const std::array<float, 4> &view, float pageW, float pageH, int level)
+{
+    const std::uint64_t tileBytes = std::uint64_t(kTilePx) * kTilePx * 4;
+    const double x = view[0];
+    const double y = view[1];
+    const double w = view[2];
+    const double h = view[3];
+    TileSpan out;
+    for (const double f : {1.0, 0.5, 0.25, 0.0}) {
+        out = tileSpan(
+            {x - f * w, y - f * h, w + 2.0 * f * w, h + 2.0 * f * h}, pageW, pageH, level);
+        if (out.count * tileBytes <= std::uint64_t(kRingBudget)) {
+            break;
+        }
+    }
+    return out;
 }
 
 QString fromRust(const rust::String &s)
@@ -213,9 +280,9 @@ std::size_t hashQuads(const rust::Vec<paperline::bridge::QuadF> &quads)
     return qHashBits(quads.data(), quads.size() * sizeof(paperline::bridge::QuadF));
 }
 
-// An image asset decoded for upload, or a null image when it is not a PNG or JPEG, does not
-// decode, or is larger than kMaxImagePixels.
-QImage decodeAsset(const QByteArray &bytes)
+// An image asset decoded for upload, or a null image when it does not decode or does not have the
+// size its header declared.
+QImage decodeAsset(const QByteArray &bytes, qint64 declared)
 {
     QBuffer buffer;
     buffer.setData(bytes);
@@ -224,20 +291,13 @@ QImage decodeAsset(const QByteArray &bytes)
     }
     QImageReader reader(&buffer);
     reader.setDecideFormatFromContent(true);
-    const QByteArray format = reader.format();
-    if (format != "png" && format != "jpeg") {
-        return {};
-    }
-    const QSize size = reader.size();
-    if (!size.isValid() || qint64(size.width()) * size.height() > kMaxImagePixels) {
-        return {};
-    }
     QImage image = reader.read();
-    if (image.isNull()) {
+    if (image.isNull() || qint64(image.width()) * image.height() != declared) {
         return {};
     }
     return image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
 }
+
 } // namespace
 
 // The canvas's scene graph (spec §5.4, §8.1): built once, then only updated. Owned by the scene
@@ -263,8 +323,6 @@ struct PageCanvas::Nodes
     QSGGeometryNode *hover = nullptr;
     QHash<quint64, QSGImageNode *> prevTiles;
     QHash<quint64, QSGImageNode *> curTiles;
-    int prevLevel = std::numeric_limits<int>::min();
-    int curLevel = std::numeric_limits<int>::min();
     QRectF pageRect;
     qreal paperZoom = 0;
     QMatrix4x4 view;
@@ -278,7 +336,129 @@ struct PageCanvas::ImageInbox
     QHash<quint64, QImage> done;
     QSet<quint64> pending;
     QSet<quint64> failed;
+    ImageBudget budget;
 };
+
+// --- ImageBudget
+
+qint64 ImageBudget::declaredPixels(const QByteArray &bytes)
+{
+    QBuffer buffer;
+    buffer.setData(bytes);
+    if (!buffer.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    QImageReader reader(&buffer);
+    reader.setDecideFormatFromContent(true);
+    const QByteArray format = reader.format();
+    if (format != "png" && format != "jpeg") {
+        return 0;
+    }
+    const QSize size = reader.size();
+    if (!size.isValid() || size.isEmpty()) {
+        return 0;
+    }
+    const qint64 pixels = qint64(size.width()) * size.height();
+    return pixels > kAssetPixels ? -1 : pixels;
+}
+
+bool ImageBudget::reserve(quint64 id, qint64 pixels)
+{
+    if (m_pixels.contains(id)) {
+        return true;
+    }
+    if (pixels < 0 || m_used + pixels > kPagePixels) {
+        m_over.insert(id);
+        return false;
+    }
+    m_used += pixels;
+    m_pixels.insert(id, pixels);
+    return true;
+}
+
+void ImageBudget::release(quint64 id)
+{
+    m_used -= m_pixels.take(id);
+}
+
+void ImageBudget::keepOnly(const QSet<quint64> &live)
+{
+    for (auto it = m_pixels.begin(); it != m_pixels.end();) {
+        if (live.contains(it.key())) {
+            ++it;
+        } else {
+            m_used -= it.value();
+            it = m_pixels.erase(it);
+        }
+    }
+    for (auto it = m_over.begin(); it != m_over.end();) {
+        it = live.contains(*it) ? std::next(it) : m_over.erase(it);
+    }
+}
+
+bool ImageBudget::isOver(quint64 id) const
+{
+    return m_over.contains(id);
+}
+
+qsizetype ImageBudget::overCount() const
+{
+    return m_over.size();
+}
+
+qint64 ImageBudget::used() const
+{
+    return m_used;
+}
+
+namespace {
+// The image decode pool: one thread, created on first use from whichever thread asks (the render
+// thread does), destroyed at exit after waiting for its task, as QThreadPool::globalInstance() is.
+struct DecodePool : QThreadPool
+{
+    DecodePool()
+    {
+        setObjectName(QStringLiteral("paperline-image-decode"));
+        setMaxThreadCount(1);
+        setExpiryTimeout(30000);
+    }
+};
+Q_GLOBAL_STATIC(DecodePool, decodePool)
+} // namespace
+
+// The one thread image assets are decoded on (review I5): one decode at a time for every canvas, so
+// at most one asset's pixels are ever being decoded; a canvas destroyed meanwhile leaves its inbox
+// to the task.
+QThreadPool *PageCanvas::imageDecodePool()
+{
+    return decodePool();
+}
+
+std::array<std::uint64_t, 5> PageCanvas::extendedTileSpan(
+    const std::array<float, 4> &view, float pageW, float pageH, int level)
+{
+    const TileSpan t = extendedTiles(view, pageW, pageH, level);
+    return {t.c0, t.c1, t.r0, t.r1, t.count};
+}
+
+std::size_t PageCanvas::eraserLayersWithin(
+    QSize frame, const std::vector<std::pair<std::uint8_t, bool>> &layers)
+{
+    // Bottom layer first: each costs its colour and stencil textures, and its backdrop factor
+    // when it has multiply ink, at the frame's size (the most its textures grow to).
+    const qint64 pixels = qint64(std::max(frame.width(), 1)) * std::max(frame.height(), 1);
+    qint64 used = 0;
+    std::size_t admitted = 0;
+    for (const auto &layer : layers) {
+        const qint64 cost = pixels * 4 * (layer.second ? 3 : 2);
+        if (used + cost > kEraserLayerBudget) {
+            break;
+        }
+        used += cost;
+        ++admitted;
+    }
+    return admitted;
+}
 
 PageCanvas::PageCanvas(QQuickItem *parent)
     : QQuickItem(parent)
@@ -298,6 +478,8 @@ PageCanvas::PageCanvas(QQuickItem *parent)
 
 PageCanvas::~PageCanvas()
 {
+    // First: a device loss during destruction must not reach members being destroyed (review M7).
+    disconnect(m_invalidated);
     {
         QMutexLocker lock(&m_inbox->mutex);
         m_inbox->alive = false;
@@ -362,6 +544,8 @@ void PageCanvas::setSessionId(quint64 id)
     }
     m_resetScene = true;
     m_lastPageSize = QSizeF();
+    m_anchorOffsets.clear();
+    m_anchorsDirty = true;
     emit sessionIdChanged();
     refit();
     refreshStatus();
@@ -380,6 +564,8 @@ void PageCanvas::setPage(int page)
     }
     m_page = page;
     m_haveCover = false;
+    m_anchorOffsets.clear(); // anchor groups are the page's
+    m_anchorsDirty = true;
     emit pageChanged();
     if (m_fitMode == QLatin1String("none")) {
         // Keep the zoom and start at the page's top.
@@ -601,10 +787,12 @@ void PageCanvas::pushViewport(bool settled, bool armRecheck)
     if (!(w > 0.0) || !(h > 0.0)) {
         return;
     }
-    const qreal dpr = window() != nullptr ? window()->effectiveDevicePixelRatio() : 1.0;
+    const qreal dpr = tileDevicePixelRatio();
     const QRectF visible = visiblePageRect();
-    m_backend->set_viewport(quint32(m_page), float(visible.x()), float(visible.y()),
-        float(visible.width()), float(visible.height()), float(m_zoom), float(dpr), settled);
+    m_lastView
+        = {float(visible.x()), float(visible.y()), float(visible.width()), float(visible.height())};
+    m_backend->set_viewport(quint32(m_page), m_lastView[0], m_lastView[1], m_lastView[2],
+        m_lastView[3], float(m_zoom), float(dpr), settled);
     if (settled) {
         m_level = std::int8_t(levelFor(m_zoom * dpr));
         if (armRecheck) {
@@ -724,7 +912,8 @@ void PageCanvas::refreshStatus()
         m_pageError = error;
         emit pageErrorChanged();
     }
-    const bool partial = m_backend->page_partial(quint32(m_page));
+    const bool partial
+        = m_backend->page_partial(quint32(m_page)) || m_layersPartial || m_imagesPartial;
     if (partial != m_pagePartial) {
         m_pagePartial = partial;
         emit pagePartialChanged();
@@ -754,6 +943,9 @@ void PageCanvas::itemChange(ItemChange change, const ItemChangeData &value)
         connectWindow(value.window);
     } else if (change == ItemVisibleHasChanged) {
         updateVisibility();
+    } else if (change == ItemDevicePixelRatioHasChanged) {
+        // A move to a screen of another scale: the tile level follows at once (review M8).
+        pushViewport(true, true);
     }
 }
 
@@ -848,6 +1040,46 @@ paperline::bridge::CanvasBackend *PageCanvas::backend()
     return &*m_backend;
 }
 
+void PageCanvas::setAnchorOffset(std::int32_t group, QPointF offset)
+{
+    if (group < 0 || !std::isfinite(offset.x()) || !std::isfinite(offset.y())) {
+        return;
+    }
+    m_anchorOffsets.insert(group, offset);
+    m_anchorsDirty = true;
+    update();
+}
+
+qreal PageCanvas::tileDevicePixelRatio() const
+{
+    return window() != nullptr ? window()->effectiveDevicePixelRatio() : 1.0;
+}
+
+int PageCanvas::tileLevel() const
+{
+    return m_level;
+}
+
+int PageCanvas::tilesUploaded() const
+{
+    return m_tilesUploaded;
+}
+
+int PageCanvas::gpuGeneration() const
+{
+    return m_gpuGeneration;
+}
+
+qint64 PageCanvas::pinnedTileBytes() const
+{
+    return m_pinnedBytes;
+}
+
+QMatrix4x4 PageCanvas::tileMatrix() const
+{
+    return m_nodes != nullptr ? m_nodes->tiles->matrix() : QMatrix4x4();
+}
+
 int PageCanvas::gpuTileCount() const
 {
     return m_gpuTileCount;
@@ -930,6 +1162,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         m_overlaysDirty = true;
         m_haveCover = false;
         if (m_builtOnce) {
+            ++m_gpuGeneration;
             QMutexLocker lock(&m_gpuMutex);
             m_tiles->clear();
             qDeleteAll(m_imageTextures);
@@ -942,6 +1175,17 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     } else if (m_releaseGpu.exchange(false) || m_resetScene.exchange(false)) {
         dropGpuNodes();
         m_backend->invalidate_gpu();
+    }
+    // Eraser layers were admitted for the frame's size: another size may admit more or fewer, so
+    // the ink is handed over again (a window resize across a threshold only).
+    const QSize frame = framePixels();
+    if (!m_eraserLayerList.empty() && frame != m_admitFrame) {
+        const std::size_t before = m_admitted;
+        admitEraserLayers(frame);
+        if (m_admitted != before) {
+            dropGpuNodes();
+            m_backend->invalidate_gpu();
+        }
     }
     QMutexLocker lock(&m_gpuMutex);
     const std::int64_t budget
@@ -959,6 +1203,9 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     const int uploaded = uploadTiles();
     layoutTiles();
     syncInk();
+    if (m_anchorsDirty.exchange(false)) {
+        applyAnchors();
+    }
     const bool imagesReady = m_imagesReady.exchange(false);
     if (m_inkBatch || imagesReady) {
         syncImages();
@@ -969,15 +1216,16 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     syncOverlays();
     m_tiles->evict();
     m_gpuTileCount = m_tiles->size();
+    m_pinnedBytes = m_tiles->pinnedBytes();
     if (uploaded > m_maxUploads) {
         m_maxUploads = uploaded;
     }
     if (uploaded >= int(kMaxUploads)) {
         update(); // more tiles wait: the next frame takes the next eight
     }
-    if (m_inkBatch) {
+    if (m_inkBatch || imagesReady) {
         m_inkBatch = false;
-        // pagePartial and pageError follow the new ink (GUI thread).
+        // pagePartial and pageError follow the new ink and images (GUI thread).
         QMetaObject::invokeMethod(this, &PageCanvas::refreshStatus, Qt::QueuedConnection);
     }
     return m_nodes->root;
@@ -985,6 +1233,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 
 void PageCanvas::dropGpuNodes()
 {
+    ++m_gpuGeneration;
     for (auto it = m_meshNodes.begin(); it != m_meshNodes.end(); ++it) {
         QSGNode *node = it->node;
         if (node->parent() != nullptr) {
@@ -1084,6 +1333,7 @@ int PageCanvas::uploadTiles()
         texture->setFiltering(QSGTexture::Linear);
         m_tiles->insert(TileId{m_sessionId, t.page, t.level, t.tx, t.ty}, std::move(texture),
             std::int64_t(t.width) * t.height * 4);
+        ++m_tilesUploaded;
     }
     return int(ready.size());
 }
@@ -1114,8 +1364,7 @@ void PageCanvas::layoutTiles()
     const qreal pw = g.width;
     const QRectF pageRect(-pw / 2.0, 0.0, pw, g.height);
     const QRectF visible = visiblePageRect().intersected(pageRect);
-    // The view grown by its size on each side, plus a tile: what CanvasBackend counts as handed
-    // over.
+    // The visible part of the page (tiles drawn this frame).
     const QRectF view = visiblePageRect();
     const auto inRect = [&](const TileId &id, const QRectF &r, int level) {
         const qreal s = levelScale(level);
@@ -1176,13 +1425,14 @@ void PageCanvas::layoutTiles()
         under = m_coverLevel;
     }
     const auto place = [&](QSGTransformNode *container, QHash<quint64, QSGImageNode *> &nodes,
-                           int &containerLevel, int level, const QList<TileId> &ids) {
-        if (level != containerLevel) {
-            containerLevel = level;
-            const float s = levelScale(level);
-            QMatrix4x4 m;
-            m.translate(float(-pw / 2.0), 0.0F);
-            m.scale(1.0F / s, 1.0F / s);
+                           int level, const QList<TileId> &ids) {
+        // Set every frame (review I2): the matrix depends on the page's width as well as the
+        // level, and pages of one document, or two documents, differ in width.
+        const float s = levelScale(level);
+        QMatrix4x4 m;
+        m.translate(float(-pw / 2.0), 0.0F);
+        m.scale(1.0F / s, 1.0F / s);
+        if (container->matrix() != m) {
             container->setMatrix(m);
         }
         QSet<quint64> wanted;
@@ -1228,21 +1478,19 @@ void PageCanvas::layoutTiles()
             }
         }
     };
-    place(n.tiles, n.curTiles, n.curLevel, top, topIds);
+    place(n.tiles, n.curTiles, top, topIds);
     if (under != std::numeric_limits<int>::min()) {
-        place(n.tilesPrev, n.prevTiles, n.prevLevel, under, idsAt(under));
+        place(n.tilesPrev, n.prevTiles, under, idsAt(under));
     } else {
         clearContainer(n.tilesPrev, n.prevTiles);
     }
-    // Keep the extended view's tiles of the current level on the GPU (CanvasBackend counts them as
-    // handed over), whichever level shows.
-    const QRectF extended = view.adjusted(-view.width() - kTilePx, -view.height() - kTilePx,
-        view.width() + kTilePx, view.height() + kTilePx);
-    for (const int level : {top, int(m_level)}) {
-        for (const TileId &id : (level == top ? topIds : idsAt(level))) {
-            if (inRect(id, extended, level)) {
-                m_tiles->find(id);
-            }
+    // Keep the extended view's tiles of the current level on the GPU, whichever level shows: the
+    // span CanvasBackend counts as handed over, shrunk from the outer ring in to RING_BUDGET
+    // (review M6), so pinned tiles stay within the GPU budget.
+    const TileSpan span = extendedTiles(m_lastView, float(pw), float(g.height), m_level);
+    for (const TileId &id : idsAt(m_level)) {
+        if (span.contains(id.tx, id.ty)) {
+            m_tiles->find(id);
         }
     }
 }
@@ -1280,10 +1528,64 @@ QSGNode *PageCanvas::meshParent(std::uint8_t layer, std::int32_t anchor)
     QSGTransformNode *node = m_anchorNodes.value(key);
     if (node == nullptr) {
         node = new QSGTransformNode;
+        const auto offset = m_anchorOffsets.constFind(anchor);
+        if (offset != m_anchorOffsets.cend()) {
+            QMatrix4x4 m;
+            m.translate(float(offset->x()), float(offset->y()));
+            node->setMatrix(m);
+        }
         container->appendChildNode(node);
         m_anchorNodes.insert(key, node);
     }
     return node;
+}
+
+void PageCanvas::applyAnchors()
+{
+    const auto matrixOf = [this](std::int32_t anchor) {
+        QMatrix4x4 m;
+        const auto offset = m_anchorOffsets.constFind(anchor);
+        if (offset != m_anchorOffsets.cend()) {
+            m.translate(float(offset->x()), float(offset->y()));
+        }
+        return m;
+    };
+    for (auto it = m_anchorNodes.begin(); it != m_anchorNodes.end(); ++it) {
+        const QMatrix4x4 m = matrixOf(std::int32_t(quint32(it.key())));
+        if (it.value()->matrix() != m) {
+            it.value()->setMatrix(m);
+        }
+    }
+    for (InkLayerNode *layer : std::as_const(m_eraserLayers)) {
+        for (auto it = m_anchorOffsets.cbegin(); it != m_anchorOffsets.cend(); ++it) {
+            layer->setAnchorMatrix(it.key(), matrixOf(it.key()));
+        }
+    }
+}
+
+QSize PageCanvas::framePixels() const
+{
+    QQuickWindow *win = window();
+    if (win == nullptr) {
+        return {};
+    }
+    const qreal dpr = win->effectiveDevicePixelRatio();
+    return QSize(int(std::ceil(win->width() * dpr)), int(std::ceil(win->height() * dpr)));
+}
+
+void PageCanvas::admitEraserLayers(QSize frame)
+{
+    const std::size_t admitted = eraserLayersWithin(frame, m_eraserLayerList);
+    const std::size_t skipped = m_eraserLayerList.size() - admitted;
+    if (skipped > 0 && (admitted != m_admitted || frame != m_admitFrame)) {
+        qWarning("PageCanvas: %zu of %zu eraser layers are past the %lld MiB budget for a %dx%d "
+                 "frame and are not drawn",
+            skipped, m_eraserLayerList.size(), kEraserLayerBudget >> 20, frame.width(),
+            frame.height());
+    }
+    m_admitted = admitted;
+    m_admitFrame = frame;
+    m_layersPartial = skipped > 0;
 }
 
 namespace {
@@ -1381,12 +1683,34 @@ void PageCanvas::syncInk()
         dropEraserLayers();
     }
     // A layer with eraser lines is drawn by one InkLayerNode, so its erasers remove only that
-    // layer's earlier ink (§8.4).
-    QSet<std::uint8_t> eraserLayers;
+    // layer's earlier ink (§8.4). Layers past kEraserLayerBudget are not drawn (pagePartial); the
+    // list is rebuilt from each hand-over.
+    QHash<std::uint8_t, bool> eraserLayers; // layer -> has multiply ink
     for (const auto &ref : refs) {
         if (!ref.removed && ref.layer != kTemplateLayer && ref.ink_class == kClassEraser) {
-            eraserLayers.insert(ref.layer);
+            eraserLayers.insert(ref.layer, false);
         }
+    }
+    for (const auto &ref : refs) {
+        if (!ref.removed && eraserLayers.contains(ref.layer) && ref.ink_class != kClassEraser
+            && ref.blend == kBlendMultiply) {
+            eraserLayers.insert(ref.layer, true);
+        }
+    }
+    m_eraserLayerList.clear();
+    for (auto it = eraserLayers.cbegin(); it != eraserLayers.cend(); ++it) {
+        m_eraserLayerList.emplace_back(it.key(), it.value());
+    }
+    std::sort(m_eraserLayerList.begin(), m_eraserLayerList.end());
+    if (m_eraserLayerList.empty()) {
+        m_admitted = 0;
+        m_layersPartial = false;
+    } else {
+        admitEraserLayers(framePixels());
+    }
+    QSet<std::uint8_t> admitted;
+    for (std::size_t i = 0; i < std::min(m_admitted, m_eraserLayerList.size()); ++i) {
+        admitted.insert(m_eraserLayerList[i].first);
     }
     m_inkOrder.clear();
     for (const auto &ref : refs) {
@@ -1395,11 +1719,20 @@ void PageCanvas::syncInk()
         }
         const bool page = ref.layer != kTemplateLayer;
         if (page && eraserLayers.contains(ref.layer)) {
+            if (!admitted.contains(ref.layer)) {
+                m_inkOrder.push_back(nullptr);
+                continue;
+            }
             InkLayerNode *layer = m_eraserLayers.value(ref.layer);
             if (layer == nullptr) {
                 layer = new InkLayerNode;
                 layerNode(ref.layer)->appendChildNode(layer);
                 m_eraserLayers.insert(ref.layer, layer);
+                for (auto it = m_anchorOffsets.cbegin(); it != m_anchorOffsets.cend(); ++it) {
+                    QMatrix4x4 m;
+                    m.translate(float(it->x()), float(it->y()));
+                    layer->setAnchorMatrix(it.key(), m);
+                }
             }
             const auto kind = ref.ink_class == kClassEraser ? InkLayerNode::Kind::Eraser
                 : ref.ink_class == kClassTranslucent        ? InkLayerNode::Kind::Translucent
@@ -1409,8 +1742,11 @@ void PageCanvas::syncInk()
                                                                 : InkMode::Opaque;
             const InkBlend blend
                 = ref.blend == kBlendMultiply ? InkBlend::Multiply : InkBlend::Normal;
-            layer->addMesh(
-                kind, mode, blend, m_backend->mesh_vertices(ref), m_backend->mesh_indices(ref));
+            const rust::Slice<const std::uint32_t> starts = ref.per_stroke
+                ? m_backend->mesh_strokes(ref)
+                : rust::Slice<const std::uint32_t>();
+            layer->addMesh(kind, mode, blend, std::uint32_t(m_inkOrder.size()), ref.anchor_group,
+                m_backend->mesh_vertices(ref), m_backend->mesh_indices(ref), starts);
             m_inkOrder.push_back(layer);
             continue;
         }
@@ -1453,7 +1789,14 @@ void PageCanvas::syncImages()
     m_imageNodes.clear();
     const rust::Vec<paperline::bridge::ImagePod> pods = m_backend->images(quint32(m_page));
     QSet<quint64> live;
+    QHash<std::uint8_t, std::vector<InkLayerNode::Image>> layerImages;
     for (const auto &pod : pods) {
+        const bool eraserLayer = std::any_of(m_eraserLayerList.begin(), m_eraserLayerList.end(),
+            [&pod](const auto &l) { return l.first == pod.layer; });
+        InkLayerNode *eraserNode = m_eraserLayers.value(pod.layer);
+        if (eraserLayer && eraserNode == nullptr) {
+            continue; // a layer past the eraser-layer budget: not drawn, nothing decoded
+        }
         live.insert(pod.id);
         QSGTexture *texture = m_imageTextures.value(pod.id);
         if (texture == nullptr && win != nullptr) {
@@ -1463,7 +1806,7 @@ void PageCanvas::syncImages()
                 QMutexLocker lock(&m_inbox->mutex);
                 decoded = m_inbox->done.take(pod.id);
                 start = decoded.isNull() && !m_inbox->pending.contains(pod.id)
-                    && !m_inbox->failed.contains(pod.id);
+                    && !m_inbox->failed.contains(pod.id) && !m_inbox->budget.isOver(pod.id);
                 if (start) {
                     m_inbox->pending.insert(pod.id);
                 }
@@ -1475,30 +1818,48 @@ void PageCanvas::syncImages()
                     m_imageTextures.insert(pod.id, texture);
                 }
             } else if (start) {
-                // Decoding is parsing: never on the render or GUI thread.
+                // Decoding is parsing: never on the render or GUI thread, one asset at a time, in
+                // z-order, within the page's pixel budget (review I5).
                 const rust::Slice<const std::uint8_t> bytes = m_backend->image_bytes(pod.id);
                 QByteArray copy(
                     reinterpret_cast<const char *>(bytes.data()), qsizetype(bytes.size()));
                 const std::shared_ptr<ImageInbox> inbox = m_inbox;
                 const quint64 id = pod.id;
-                QThreadPool::globalInstance()->start([inbox, copy, id, this] {
-                    const QImage image = decodeAsset(copy);
+                PageCanvas::imageDecodePool()->start([inbox, copy, id, this] {
+                    // Called with the inbox locked: the canvas cannot be destroyed meanwhile.
+                    const auto notify = [inbox, this] {
+                        if (inbox->alive) {
+                            QMetaObject::invokeMethod(
+                                this,
+                                [this] {
+                                    m_imagesReady = true;
+                                    update();
+                                },
+                                Qt::QueuedConnection);
+                        }
+                    };
+                    const qint64 pixels = ImageBudget::declaredPixels(copy);
+                    {
+                        QMutexLocker lock(&inbox->mutex);
+                        if (!inbox->pending.contains(id)) {
+                            return; // the page no longer shows it
+                        }
+                        if (pixels != 0 && !inbox->budget.reserve(id, pixels)) {
+                            inbox->pending.remove(id);
+                            notify(); // pagePartial follows
+                            return;
+                        }
+                    }
+                    const QImage image = pixels > 0 ? decodeAsset(copy, pixels) : QImage();
                     QMutexLocker lock(&inbox->mutex);
                     inbox->pending.remove(id);
                     if (image.isNull()) {
                         inbox->failed.insert(id);
+                        inbox->budget.release(id);
                         return;
                     }
                     inbox->done.insert(id, image);
-                    if (inbox->alive) { // the canvas cannot be destroyed while this lock is held
-                        QMetaObject::invokeMethod(
-                            this,
-                            [this] {
-                                m_imagesReady = true;
-                                update();
-                            },
-                            Qt::QueuedConnection);
-                    }
+                    notify();
                 });
             }
         }
@@ -1509,6 +1870,11 @@ void PageCanvas::syncImages()
         const QPointF c0(pod.quad[0], pod.quad[1]);
         const QPointF c1(pod.quad[2], pod.quad[3]);
         const QPointF c2(pod.quad[4], pod.quad[5]);
+        if (eraserNode != nullptr) {
+            // Drawn by the layer's InkLayerNode in its z-order, under its erasers.
+            layerImages[pod.layer].push_back({pod.before_mesh, texture, {c0, c1, c2}});
+            continue;
+        }
         const QPointF c3 = c0 + c2 - c1;
         auto *geometry = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(), 4);
         geometry->setDrawingMode(QSGGeometry::DrawTriangleStrip);
@@ -1534,13 +1900,28 @@ void PageCanvas::syncImages()
         }
         m_imageNodes.insert(pod.id, node);
     }
+    for (auto it = m_eraserLayers.cbegin(); it != m_eraserLayers.cend(); ++it) {
+        it.value()->setImages(layerImages.take(it.key()));
+    }
+    bool overBudget = false;
     {
-        // Decoded images of assets this page no longer shows are dropped too.
+        // Assets this page no longer shows give their decoded images and their budget back.
         QMutexLocker lock(&m_inbox->mutex);
         for (auto it = m_inbox->done.begin(); it != m_inbox->done.end();) {
             it = live.contains(it.key()) ? std::next(it) : m_inbox->done.erase(it);
         }
+        for (auto it = m_inbox->pending.begin(); it != m_inbox->pending.end();) {
+            it = live.contains(*it) ? std::next(it) : m_inbox->pending.erase(it);
+        }
+        m_inbox->budget.keepOnly(live);
+        overBudget = m_inbox->budget.overCount() > 0;
+        if (overBudget && !m_imagesPartial) {
+            qWarning(
+                "PageCanvas: %lld image assets past the page's %lld-pixel budget are not drawn",
+                qlonglong(m_inbox->budget.overCount()), ImageBudget::kPagePixels);
+        }
     }
+    m_imagesPartial = overBudget;
     for (auto it = m_imageTextures.begin(); it != m_imageTextures.end();) {
         if (!live.contains(it.key())) {
             delete it.value();

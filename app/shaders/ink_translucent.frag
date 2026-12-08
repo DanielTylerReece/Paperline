@@ -15,8 +15,8 @@ layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
     float pxPerUnit; // device pixels per page unit (InkShader computes it from the matrix and viewport)
-    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain
-    float pad0;
+    float mode;      // 0 opaque capsule, 1 pencil grain, 2 brush grain, 3 eraser (offscreen layer)
+    float pass;      // 0 every fragment; 1 only fully covered ones (the first draw of a stroke, CA27)
 };
 
 // The procedural grain of pl-render's vector/grain.rs (C10a, CA41): 1 - strength * noise(x / 2, y / 2),
@@ -71,6 +71,11 @@ float grain(vec2 p, float strength) { return 1.0 - clamp(strength, 0.0, 1.0) * n
 
 void main()
 {
+    if (mode > 2.5) {
+        // An erase-area outline in an offscreen layer (exact polygon, so full coverage).
+        fragColor = vec4(1.0);
+        return;
+    }
     float g = mode > 0.5 ? grain(vLocal, vGrain) : 1.0;
     float a = vColor.a * g * qt_Opacity;
     // Nothing to draw: also writes no stencil (an eraser layer marks exactly what its erasers
