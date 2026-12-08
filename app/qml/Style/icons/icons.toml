@@ -470,7 +470,7 @@ source = "lucide"
 upstream_sha256 = "d8ba75b8962110936414779a989057f90ba3069f1a655de796281f5cd53a4bf1"
 sha256 = "3c1374d63c88b624deb3b3075d75d39b6aaad0c0a65e9e14b7515a0e9a2a0ba3"
 
-# --- Paperline icons (drawn for Paperline from the approved design; AGPL-3.0-or-later) ---
+# --- Paperline and Lucide-modified icons (from the approved design; AGPL-3.0-or-later unless an entry names its licence) ---
 
 [[icon]]
 name = "pl-area-erase"
@@ -510,5 +510,6 @@ sha256 = "c42f5bbcf5ebabebb775cb79fcfbe58a5aa887182995c0e25e252cd611ff61b3"
 [[icon]]
 name = "pl-star-filled"
 source = "lucide-modified"
-sha256 = "103af85ed1e3a0b64e6c499b0a199da423a295595489a525d609948fccb54f40"
-licence = "ISC (LICENSE-lucide.txt); Lucide's star outline path, filled"
+sha256 = "c9ee661f95ff2cfcb06bb8915d59f1034e0aaf31e21f5c255c4a972d800ec1fe"
+licence = "ISC (LICENSE-lucide.txt)"
+note = "path from the approved design (an older Lucide star; 1.88.0 rounds 2.123 to 2.12), drawn filled"

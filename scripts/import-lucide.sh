@@ -12,7 +12,7 @@ pkg=$1 version=$2 tarball=$3
 root=$(cd "$(dirname "$0")/.." && pwd)
 dir="$root/app/qml/Style/icons"
 toml="$dir/icons.toml"
-marker='# --- Paperline icons (drawn for Paperline from the approved design; AGPL-3.0-or-later) ---'
+marker='# --- Paperline and Lucide-modified icons (from the approved design; AGPL-3.0-or-later unless an entry names its licence) ---'
 NAMES=(folder star tag trash-2 sliders-horizontal search plus chevron-down chevron-up chevron-left layout-grid list
   check x folder-input pencil share server wifi-off triangle-alert circle-check radar cloud refresh-cw tablet wifi
   moon keyboard panel-left-close panel-left-open panel-right-close panel-right-open undo-2 redo-2 zoom-out zoom-in
