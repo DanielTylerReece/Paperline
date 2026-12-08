@@ -17,7 +17,7 @@
 #   - the first argument of a Gates.<name>(...) or SettingsModel.<name>(...) call (message and shortcut ids:
 #     `Gates.device("notFound", "")`, `SettingsModel.shortcut("undo")`);
 #   - an array of literals that is searched: `["tlsUntrusted", "noKeyring"].indexOf(id)` or `.includes(id)`.
-# Any other literal with a letter (escape sequences such as "\n" do not count) is refused: a bare value, either branch
+# Any other literal with a letter (escape sequences such as "\n", "\u00a0" or "\x20" do not count) is refused: a bare value, either branch
 # of a ternary, a `return "..."` in a binding block, an `.arg("...")` argument, the display strings of a lookup map
 # (`({ folder: "Folder" })[kind]`, also inside a binding block), a display string passed to any other function.
 # Not seen (review these by eye): '...' and `...` strings; a qsTr argument holding an escaped quote; an expression
@@ -56,6 +56,8 @@ program='
   }
   # A literal with a letter outside its escape sequences.
   function lettered(tok) {
+    gsub(/\\u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/, "", tok)
+    gsub(/\\x[0-9A-Fa-f][0-9A-Fa-f]/, "", tok)
     gsub(/\\./, "", tok)
     return tok ~ /[[:alpha:]]/
   }

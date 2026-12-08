@@ -60,6 +60,9 @@ expect 0 tool_rows '    property var tools: [{ id: "select", icon: "mouse-pointe
 expect 0 joined_names '    Accessible.name: [statusLine.text, guidance.visible ? guidance.text : ""].join(" ")'
 expect 0 filtered_join '    Accessible.description: [card.kindLabel, card.badge ? card.badge.text : ""].filter(s => s !== "").join(", ")'
 expect 0 escape_in_block $'    property string text: {\n        return Gates.session("epubPending") + (who !== "" ? "\\n" + who : "");\n    }'
+expect 0 unicode_escape_only '    property string text: "\u00a0"'
+expect 0 hex_escape_only '    property string text: "\x20"'
+expect 1 word_with_unicode_escape '    property string text: "Open\u00a0now"'
 # Display strings in any other call, a call argument after the id, a lookup map or a joined array stay refused.
 expect 1 other_function '    property string text: Format.label("Folder")'
 expect 1 gates_second_argument '    Text { text: Gates.device(id, "Unknown device") }'

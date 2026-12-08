@@ -14,7 +14,7 @@
 # of literals that is searched (`["error", "failed"].includes(state) ? Theme.err : Theme.ink`).
 # Not seen: '...' and `...` strings; an expression that continues on the next line without opening a `{` block;
 # colours that reach a property through a variable or a function; `to`/`from` of a PropertyAnimation or other
-# animation on a colour property.
+# animation on a colour property. A `//` comment on a checked line that quotes a word is refused.
 # Exit 0 clean, 1 a literal colour was found, 2 the check could not run.
 set -euo pipefail
 if (($# == 0)); then
@@ -45,6 +45,8 @@ program='
     return out s
   }
   function lettered(tok) {
+    gsub(/\\u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/, "", tok)
+    gsub(/\\x[0-9A-Fa-f][0-9A-Fa-f]/, "", tok)
     gsub(/\\./, "", tok)
     return tok ~ /[[:alpha:]]/
   }
