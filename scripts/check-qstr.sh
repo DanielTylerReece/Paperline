@@ -7,18 +7,26 @@
 # toolTip, shortcutText, note, menuNote, menuLabel, emptyText, accessibleName, suffix, reason, actionText,
 # Accessible.name, Accessible.description, ToolTip.text, as a property binding (also `readonly`/`required` property
 # declarations) or as a key of an object literal.
-# On such a line, and on every line of a binding block that opens with `{` right after the key, qsTr("...") and
-# qsTranslate("...", "...") calls are removed first; then these id literals are allowed: comparison operands
-# (===, !==, ==, !=), `case "...":` labels, subscripts (x["name"]) and the values of the other keys of the same object
-# literal (`value: "grid"`). Any lettered string literal left over is refused: a bare value, either branch of a
-# ternary, a `return "..."` in a binding block, an `.arg("...")` argument. A literal without a letter (a symbol such
-# as "↵") is allowed.
-# Not seen (review these by eye): '...' and `...` strings (only "..." literals are read); a qsTr argument holding an
-# escaped quote; an expression that continues on the next line without opening a `{` block; strings that reach a
-# property through a variable, a function or a model; a `//` comment on a checked line that quotes a word (refused).
+# On such a line, and on every line of a binding block that opens with `{` right after the key, every "..." literal
+# is read in order. qsTr("...") and qsTranslate("...", "...") arguments are translated text. These id literals are
+# allowed:
+#   - comparison operands (===, !==, ==, !=) and `case "...":` labels;
+#   - a subscript (x["name"]);
+#   - the value of an id key of an object literal: value, id, action, icon, iconName, kind, mode, target, objectName, state,
+#     type (`{ value: "grid", text: qsTr("Grid") }`);
+#   - the first argument of a Gates.<name>(...) or SettingsModel.<name>(...) call (message and shortcut ids:
+#     `Gates.device("notFound", "")`, `SettingsModel.shortcut("undo")`);
+#   - an array of literals that is searched: `["tlsUntrusted", "noKeyring"].indexOf(id)` or `.includes(id)`.
+# Any other literal with a letter (escape sequences such as "\n" do not count) is refused: a bare value, either branch
+# of a ternary, a `return "..."` in a binding block, an `.arg("...")` argument, the display strings of a lookup map
+# (`({ folder: "Folder" })[kind]`, also inside a binding block), a display string passed to any other function.
+# Not seen (review these by eye): '...' and `...` strings; a qsTr argument holding an escaped quote; an expression
+# that continues on the next line without opening a `{` block; strings that reach a property through a variable, a
+# function or a model; a `//` comment on a checked line that quotes a word (refused).
 # Exit 0 clean, 1 a bare literal was found, 2 the check could not run.
 set -euo pipefail
 props='text|title|placeholderText|label|caption|description|disabledReason|toolTipText|toolTip|shortcutText|note|menuNote|menuLabel|emptyText|accessibleName|suffix|reason|actionText|Accessible\.name|Accessible\.description|ToolTip\.text'
+id_keys='value|id|action|icon|iconName|kind|mode|target|objectName|state|type'
 if (($# == 0)); then
   root=$(cd "$(dirname "$0")/.." && pwd)
   mapfile -t files < <(find "$root/app/qml" -name '*.qml' -type f | LC_ALL=C sort)
@@ -32,8 +40,8 @@ program='
     props = ENVIRON["PROPS"]
     decl = "((readonly|required|default)[[:space:]]+)*(property[[:space:]]+[[:alnum:]_<>]+[[:space:]]+)?"
     key_line = "(^[[:space:]]*" decl "|[{,(][[:space:]]*)(" props ")[[:space:]]*:"
-    keyed_literal = "(^|[{,(])[[:space:]]*" decl "[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*:[[:space:]]*\"[^\"]*\""
-    user_key = "^(" props ")$"
+    key_before = "[{,(][[:space:]]*" decl "[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*:[[:space:]]*$"
+    id_key = "^(" ENVIRON["ID_KEYS"] ")$"
     string = "\"([^\"\\\\]|\\\\.)*\""
     depth = 0
   }
@@ -46,31 +54,45 @@ program='
     }
     return out s
   }
-  # Removes what a checked line may legitimately hold; a lettered literal left over is a finding.
-  function strip(s,    out, m, k, lead) {
+  # A literal with a letter outside its escape sequences.
+  function lettered(tok) {
+    gsub(/\\./, "", tok)
+    return tok ~ /[[:alpha:]]/
+  }
+  # Whether a literal between pre and post is an id (see the header).
+  function allowed(pre, post,    k) {
+    if (pre ~ /(===|!==|==|!=)[[:space:]]*$/ || post ~ /^[[:space:]]*(===|!==|==|!=)/)
+      return 1
+    if (pre ~ /(^|[^A-Za-z0-9_])case[[:space:]]+$/ && post ~ /^[[:space:]]*:/)
+      return 1
+    if (pre ~ /\[[[:space:]]*$/ && post ~ /^[[:space:]]*\]/)
+      return 1
+    if (pre ~ /(^|[^A-Za-z0-9_.])(Gates|SettingsModel)\.[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*$/)
+      return 1
+    if (match("{" pre, key_before)) {
+      k = substr("{" pre, RSTART + 1)
+      sub(/[[:space:]]*:[[:space:]]*$/, "", k)
+      sub(/^.*[[:space:]]/, "", k)
+      return k ~ id_key
+    }
+    return 0
+  }
+  # 1 when the line holds a lettered literal that is not translated and not an id.
+  function finding(s,    pre, post, tok) {
     s = replace_all(s, "qsTr[[:space:]]*\\([[:space:]]*" string "([[:space:]]*,[[:space:]]*" string ")?", "qsTr(")
     s = replace_all(s, "qsTranslate[[:space:]]*\\([[:space:]]*" string "[[:space:]]*,[[:space:]]*" string "([[:space:]]*,[[:space:]]*" string ")?", "qsTranslate(")
-    s = replace_all(s, "(===|!==|==|!=)[[:space:]]*\"[^\"]*\"", "== ID")
-    s = replace_all(s, "\"[^\"]*\"[[:space:]]*(===|!==|==|!=)", "ID ==")
-    s = replace_all(s, "case[[:space:]]+\"[^\"]*\"[[:space:]]*:", "case ID:")
-    s = replace_all(s, "\\[[[:space:]]*\"[^\"]*\"[[:space:]]*\\]", "[ID]")
-    # A key (or the declared property) with a literal value: keep the literal only for a user-visible key.
-    out = ""
-    while (match(s, keyed_literal)) {
-      m = substr(s, RSTART, RLENGTH)
-      lead = substr(m, 1, 1)
-      if (lead !~ /[{,(]/)
-        lead = ""
-      k = substr(m, length(lead) + 1)
-      sub(/[[:space:]]*:.*$/, "", k)
-      sub(/^.*[[:space:]]/, "", k)
-      if (k ~ user_key)
-        out = out substr(s, 1, RSTART + RLENGTH - 1)
-      else
-        out = out substr(s, 1, RSTART - 1) lead " " k ": ID"
-      s = substr(s, RSTART + RLENGTH)
+    s = replace_all(s, "\\[[[:space:]]*" string "([[:space:]]*,[[:space:]]*" string ")*[[:space:]]*\\][[:space:]]*\\.(indexOf|includes)[[:space:]]*\\(", "IDS.indexOf(")
+    pre = ""
+    while (match(s, string)) {
+      tok = substr(s, RSTART, RLENGTH)
+      pre = pre substr(s, 1, RSTART - 1)
+      post = substr(s, RSTART + RLENGTH)
+      if (lettered(tok) && !allowed(pre, post))
+        return 1
+      pre = pre tok
+      s = post
     }
-    return out s
+    return 0
   }
   # Net { minus } outside string literals.
   function braces(s,    t) {
@@ -87,14 +109,14 @@ program='
       if (substr($0, RSTART + RLENGTH) ~ /^[[:space:]]*\{[[:space:]]*(\/\/.*)?$/)
         depth = braces($0)
     }
-    if (checked && strip($0) ~ /"[^"]*[[:alpha:]][^"]*"/)
+    if (checked && finding($0))
       print FNR
   }
 '
 status=0
 for f in "${files[@]}"; do
   [[ "$f" == *.qml && -f "$f" ]] || continue
-  lines=$(PROPS="$props" awk "$program" "$f") || { echo "check-qstr: awk failed on $f" >&2; exit 2; }
+  lines=$(PROPS="$props" ID_KEYS="$id_keys" awk "$program" "$f") || { echo "check-qstr: awk failed on $f" >&2; exit 2; }
   for line in $lines; do
     echo "check-qstr: $f:$line: wrap the user-visible string in qsTr()" >&2
     status=1

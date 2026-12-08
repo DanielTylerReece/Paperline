@@ -34,4 +34,20 @@ expect 1 block.qml $'    Rectangle {\n        color: {\n            if (hovered)
 expect 0 comparison.qml '    Rectangle { color: kind === "tag" ? Theme.accentSoft : "transparent" }'
 expect 0 not_a_colour.qml '    property string pen: "white"'
 expect 0 block_closes.qml $'    Rectangle {\n        color: {\n            return Theme.ink;\n        }\n        objectName: "red"\n    }'
+# ColorAnimation's to/from are colour values; a searched id array is not a colour.
+expect 1 animation_to.qml '    ColorAnimation { to: "red" }'
+expect 1 animation_from.qml $'    ColorAnimation on color {\n        from: "white"\n        duration: 120\n    }'
+expect 1 animation_block_to.qml $'    Rectangle {\n        Behavior on color {\n            ColorAnimation {\n                to: "red"\n            }\n        }\n    }'
+expect 0 animation_token.qml '    ColorAnimation { to: Theme.accent; duration: Theme.fadeMs }'
+expect 0 not_an_animation.qml $'    NumberAnimation {\n        property: "opacity"\n        to: 1\n    }'
+expect 0 searched_ids.qml '    Rectangle { color: ["error", "failed"].includes(state) ? Theme.err : Theme.ink }'
+expect 0 searched_ids_index.qml '    Rectangle { color: ["error", "failed"].indexOf(state) >= 0 ? Theme.err : "transparent" }'
+expect 1 searched_then_named.qml '    Rectangle { color: ["error"].includes(state) ? "red" : Theme.ink }'
+# Other colour properties and keys on a shared line (the review's probe patterns).
+expect 1 shape_stroke.qml '    ShapePath { strokeColor: "red" }'
+expect 1 property_changes.qml '    PropertyChanges { target: r; color: "red" }'
+expect 1 gradient_stop.qml $'    GradientStop {\n        position: 0\n        color: "red"\n    }'
+expect 0 palette_lookup.qml '    Rectangle { color: Theme.penPalette.find(p => p.id === "blue").color }'
+expect 0 model_colour.qml '    Rectangle { color: Qt.color(modelData.color) }'
+expect 0 other_key_same_line.qml '    PropertyChanges { target: r; state: "busy"; color: Theme.ink }'
 echo "check-qml-tokens self-test: $pass passed"
