@@ -24,7 +24,7 @@ T.CheckBox {
         y: (box.height - height) / 2
         implicitWidth: 16
         implicitHeight: 16
-        radius: 4
+        radius: Theme.radiusCheck
         color: box.checked ? Theme.accent : Theme.bg
         border.width: 1
         border.color: box.checked ? Theme.accent : Theme.ink2
@@ -39,7 +39,7 @@ T.CheckBox {
 
         PlButton.FocusRing {
             shown: box.visualFocus
-            baseRadius: 4
+            baseRadius: Theme.radiusCheck
         }
     }
 

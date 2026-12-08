@@ -12,7 +12,7 @@ Rectangle {
 
     implicitWidth: label.implicitWidth + 12
     implicitHeight: 20
-    radius: 6
+    radius: Theme.radiusKey
     color: cap.inverted ? "transparent" : Theme.bg
     border.width: 1
     border.color: cap.inverted ? Theme.bg : Theme.rule

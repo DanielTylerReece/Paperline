@@ -5,8 +5,12 @@ import QtQuick.Templates as T
 import Paperline.Style
 
 // Menu and context menu (spec §4.3 context menu, LIB-15; the select menus). Disabled items stay listed and readable;
-// `note` explains why below them (one sentence for the whole menu, from Gates). Up/Down skip disabled items.
-T.Popup {
+// `note` explains why below them (one sentence for the whole menu, from Gates), and an item's own `reason` is its
+// accessible description and the tooltip over it. Up/Down skip disabled items.
+// A T.Menu, not a bare T.Popup: Qt then reports the popup itself as a PopupMenu (a T.Popup is an unnamed Dialog, and
+// a popup refuses an Accessible attached property). The rows are this file's own buttons (MenuItem role), so
+// T.Menu's item API (contentModel, addItem, currentIndex) stays unused.
+T.Menu {
     id: menu
 
     property var items: []
@@ -42,11 +46,25 @@ T.Popup {
         border.color: Theme.rule
     }
 
-    // The popup itself cannot carry an Accessible attached property (Qt refuses it on a non-Item), so the content is
-    // the PopupMenu inside the popup, as a ComboBox popup holds its list.
     contentItem: Column {
-        Accessible.role: Accessible.PopupMenu
+        id: content
+
         spacing: 2
+
+        // A disabled row gets no hover events: the content asks Gates.reasonAt, as each screen root does.
+        HoverHandler {
+            id: reasonHover
+        }
+
+        PlToolTip {
+            readonly property string reason: reasonHover.hovered ? Gates.reasonAt(content, reasonHover.point.position.x, reasonHover.point.position.y) : ""
+
+            objectName: "menuReasonTip"
+            x: reasonHover.point.position.x + 12
+            y: reasonHover.point.position.y + 18
+            visible: reason !== ""
+            text: reason
+        }
 
         Repeater {
             id: repeater
@@ -57,6 +75,7 @@ T.Popup {
 
                 required property var modelData
                 required property int index
+                readonly property string disabledReason: row.modelData.reason ?? ""
 
                 objectName: "menuRow" + row.index
                 width: menu.availableWidth
@@ -77,6 +96,7 @@ T.Popup {
                 Keys.onEnterPressed: row.clicked()
                 Accessible.role: Accessible.MenuItem
                 Accessible.name: row.text
+                Accessible.description: row.enabled ? (row.modelData.shortcut ?? "") : row.disabledReason
                 Accessible.checkable: row.modelData.checked !== undefined
                 Accessible.checked: row.modelData.checked === true
 

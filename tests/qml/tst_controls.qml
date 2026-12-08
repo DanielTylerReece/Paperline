@@ -193,6 +193,8 @@ TestCase {
             target: m,
             signalName: "triggered"
         });
+        // A T.Menu: Qt reports the popup itself as a PopupMenu (E16 asserts the tree from C++).
+        verify(m instanceof T.Menu);
         m.open();
         tryCompare(m, "opened", true);
         verify(m.height >= 2 * 36 + m.topPadding + m.bottomPadding, "the menu is as high as its rows");
@@ -233,6 +235,40 @@ TestCase {
         const menu = findChild(s, "selectMenu");
         menu.triggered(0);
         compare(spy.signalArguments[0][0], "modified");
+    }
+
+    function test_select_explains_a_disabled_option() {
+        const s = make("PlSelect", {
+            label: "Page size",
+            value: "a4",
+            options: [
+                {
+                    value: "a4",
+                    text: "A4"
+                },
+                {
+                    value: "letter",
+                    text: "Letter",
+                    enabled: false,
+                    reason: "Not on this tablet"
+                }
+            ]
+        });
+        const menu = findChild(s, "selectMenu");
+        menu.open();
+        tryCompare(menu, "opened", true);
+        const off = findChild(menu.contentItem, "menuRow1");
+        verify(!off.enabled);
+        compare(off.disabledReason, "Not on this tablet");
+        compare(off.Accessible.description, "Not on this tablet");
+        const offAt = off.mapToItem(menu.contentItem, off.width / 2, off.height / 2);
+        compare(Gates.reasonAt(menu.contentItem, offAt.x, offAt.y), "Not on this tablet", "the menu's reason tooltip finds it");
+        const on = findChild(menu.contentItem, "menuRow0");
+        verify(on.enabled);
+        compare(on.Accessible.description, "");
+        const onAt = on.mapToItem(menu.contentItem, on.width / 2, on.height / 2);
+        compare(Gates.reasonAt(menu.contentItem, onAt.x, onAt.y), "");
+        menu.close();
     }
 
     // Chip, Segmented
@@ -519,6 +555,20 @@ TestCase {
         verify(sync.Accessible.name.indexOf("Sync") === 0);
     }
 
+    function test_rail_sync_button_says_why_it_is_off() {
+        // Unpaired (the test core has no account): Sync now is off and carries its reason.
+        compare(SyncStatus.paired, false);
+        const r = make("IconRail", {
+            height: 600
+        });
+        const sync = findChild(r, "rail-sync");
+        verify(!sync.enabled);
+        compare(sync.disabledReason, "Sync starts once Paperline is paired with a server");
+        compare(sync.Accessible.description, sync.disabledReason);
+        const at = sync.mapToItem(testCase, sync.width / 2, sync.height / 2);
+        compare(Gates.reasonAt(testCase, at.x, at.y), sync.disabledReason, "the screen's reason tooltip finds it");
+    }
+
     function test_rail_sync_text_counts_documents_with_english_plurals() {
         // "1 document" comes from the English catalogue's numerus forms (TestCore installs it as main.cpp does).
         const r = make("IconRail", {
@@ -575,19 +625,21 @@ TestCase {
     }
 
     function test_caller_text_is_plain() {
-        // Every control that shows a caller's string (CA57); popups are searched from their content item.
+        // Every control that shows a caller's string (CA57), with how many text items show it; popups are searched
+        // from their content item. PlSelect's options and SplitButton's menu items are PlMenu rows: the PlMenu case
+        // covers them.
         const markup = "<b>x</b>";
-        const cases = [["PlButton", make("PlButton", {
+        const cases = [["PlButton", 1, make("PlButton", {
                     text: markup
-                })], ["SplitButton", make("SplitButton", {
+                })], ["SplitButton", 1, make("SplitButton", {
                     text: markup
-                })], ["Chip", make("Chip", {
+                })], ["Chip", 1, make("Chip", {
                     text: markup
-                })], ["Chip suffix", make("Chip", {
+                })], ["Chip suffix", 1, make("Chip", {
                     text: "draft",
                     kind: "partial",
                     suffix: markup
-                })], ["Segmented", make("Segmented", {
+                })], ["Segmented", 1, make("Segmented", {
                     value: "a",
                     options: [
                         {
@@ -595,18 +647,18 @@ TestCase {
                             text: markup
                         }
                     ]
-                })], ["KeyCap", make("KeyCap", {
+                })], ["KeyCap", 1, make("KeyCap", {
                     keys: markup
-                })], ["Card", make("Card", {
+                })], ["Card", 1, make("Card", {
                     title: markup
-                })], ["Toast", make("Toast", {
+                })], ["Toast text and action", 2, make("Toast", {
                     text: markup,
                     actionText: markup,
                     persistent: true,
                     error: false
-                })], ["PlCheckBox", make("PlCheckBox", {
+                })], ["PlCheckBox", 1, make("PlCheckBox", {
                     text: markup
-                })], ["PlSelect", make("PlSelect", {
+                })], ["PlSelect", 1, make("PlSelect", {
                     options: [
                         {
                             value: 1,
@@ -616,13 +668,13 @@ TestCase {
                         }
                     ],
                     value: 1
-                })], ["PlTextField placeholder", make("PlTextField", {
+                })], ["PlTextField placeholder", 1, make("PlTextField", {
                     placeholderText: markup
-                })], ["Sheet", make("Sheet", {
+                })], ["Sheet", 1, make("Sheet", {
                     title: markup
-                }).contentItem], ["PlToolTip", make("PlToolTip", {
+                }).contentItem], ["PlToolTip", 1, make("PlToolTip", {
                     text: markup
-                }).contentItem], ["PlMenu", make("PlMenu", {
+                }).contentItem], ["PlMenu item, shortcut and note", 3, make("PlMenu", {
                     items: [
                         {
                             text: markup,
@@ -631,14 +683,12 @@ TestCase {
                     ],
                     note: markup
                 }).contentItem]];
-        for (const [label, root] of cases) {
+        for (const [label, count, root] of cases) {
             const texts = textsShowing(root, markup);
-            verify(texts.length > 0, label + " shows the caller's text");
+            compare(texts.length, count, label + " shows the caller's text");
             for (const t of texts)
                 compare(t.textFormat, Text.PlainText, label + " shows it as plain text");
         }
-        const menu = textsShowing(cases[13][1], markup);
-        compare(menu.length, 3, "PlMenu: the item, its shortcut and the note");
     }
 
     Component {

@@ -191,6 +191,8 @@ TestCase {
         compare(Theme.trayRailBelow, 960);
         compare(Theme.railWidth, 76);
         compare(Theme.edgeStripWidth, 14);
+        compare(Theme.radiusCheck, 4);
+        compare(Theme.radiusKey, 6);
     }
 
     function benchmark_Theme_scheme_switch() {

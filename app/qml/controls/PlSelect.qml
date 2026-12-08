@@ -2,7 +2,8 @@
 import QtQuick
 
 // A select (spec §4.3 Sort, §4.7 Sync every, language, page size; §4.4.4 template): the current option and a
-// chevron; the options open in a PlMenu. The owner writes `value` in onActivated.
+// chevron; the options open in a PlMenu. The owner writes `value` in onActivated. A disabled option keeps its `reason`
+// (the menu row's accessible description and the tooltip over it).
 PlButton {
     id: select
 
@@ -34,7 +35,8 @@ PlButton {
         items: select.options.map((option, i) => ({
                     text: option.text,
                     enabled: option.enabled !== false,
-                    checked: i === select.currentIndex
+                    checked: i === select.currentIndex,
+                    reason: option.reason ?? ""
                 }))
         onTriggered: index => select.activated(select.options[index].value)
     }

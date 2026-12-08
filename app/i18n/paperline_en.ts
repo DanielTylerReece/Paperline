@@ -319,6 +319,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Sync starts once Paperline is paired with a server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>%1/%2</source>
         <translation type="unfinished"></translation>
     </message>

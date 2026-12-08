@@ -152,6 +152,11 @@ Rectangle {
 
         T.Button {
             id: sync
+
+            // Why the button is off while unpaired: Gates.reasonAt finds it for the screen's reason tooltip (a disabled
+            // item gets no hover of its own).
+            readonly property string disabledReason: qsTr("Sync starts once Paperline is paired with a server")
+
             objectName: "rail-sync"
             width: 60
             height: 54
@@ -161,6 +166,7 @@ Rectangle {
             onClicked: SyncStatus.syncNow()
             Accessible.role: Accessible.Button
             Accessible.name: rail.syncLabel
+            Accessible.description: sync.enabled ? "" : sync.disabledReason
 
             background: Rectangle {
                 radius: Theme.radiusRail

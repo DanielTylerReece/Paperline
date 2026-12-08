@@ -179,6 +179,9 @@ QtObject {
     })
 
     // Shape and size (spec §4.1, §4.3, §4.4, §4.7).
+    // The check box's and the key cap's own radii (the values the plan gave PlCheckBox and KeyCap).
+    readonly property int radiusCheck: 4
+    readonly property int radiusKey: 6
     readonly property int radiusSmall: 8
     readonly property int radiusControl: 10
     readonly property int radiusRail: 12
