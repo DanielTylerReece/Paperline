@@ -26,3 +26,6 @@ pub mod json;
 pub mod rm;
 pub mod rmdoc;
 pub mod template;
+
+#[cfg(test)]
+mod raw_value_trigger;

@@ -937,6 +937,34 @@ mod tests {
         }
     }
 
+    /// RUSTSEC-2026-0650 (`raw_value_trigger`): the advisory's crashing input, well under
+    /// `MAX_JSON_BYTES`, on a product thread's stack. The key is plain data here, so both files read it
+    /// losslessly; with serde_json's `raw_value` feature on, 1.0.157 refuses it (1.0.154 aborted).
+    #[test]
+    #[cfg_attr(miri, ignore = "starts a child process")]
+    fn rustsec_2026_0650_nested_raw_values_return_cleanly() {
+        use crate::raw_value_trigger::{
+            ADVISORY_LAYERS, by_feature, nest, on_parse_stack, ran_in_child,
+        };
+        if ran_in_child("json::tests::rustsec_2026_0650_nested_raw_values_return_cleanly") {
+            return;
+        }
+        let input = nest(ADVISORY_LAYERS);
+        assert!(input.len() <= MAX_JSON_BYTES, "the parse is reached");
+        let read = on_parse_stack(move || {
+            let bytes = input.as_bytes();
+            (
+                Metadata::parse(bytes).map(|m| m.to_bytes() == bytes),
+                Content::parse(bytes).map(|c| c.to_bytes() == bytes),
+            )
+        });
+        let refused = Err(FormatError::Json);
+        assert_eq!(
+            read,
+            by_feature((Ok(true), Ok(true)), (refused.clone(), refused))
+        );
+    }
+
     #[test]
     fn a_number_beyond_f64_fails_the_whole_parse() {
         // Fails closed: one unrepresentable number anywhere refuses the file.
