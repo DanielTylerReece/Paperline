@@ -163,6 +163,45 @@ fn root_pointer_rules() {
     assert_eq!(parse_root(br#"{"generation":1500000000000000,"hash":"0000000000000000000000000000000000000000000000000000000000000000"}"#).unwrap().schema, 3, "a missing schemaVersion reads as 3");
 }
 
+/// RUSTSEC-2026-0650 (`crate::raw_value_trigger`): the deepest nesting a root reply within `MAX_ROOT_JSON` can
+/// carry, read by both of its parses on a product thread's stack. `parse_root` is typed and skips the unknown key
+/// without building a `Value`, so it reads the pointer either way; `deleted_immutable_action` reads a `Value`: the
+/// key is plain data here, and with serde_json's `raw_value` feature on, 1.0.157 refuses the reply (`Other`).
+#[test]
+fn rustsec_2026_0650_nested_raw_values_in_a_root_reply_return_cleanly() {
+    use super::MAX_ROOT_JSON;
+    use super::verify::{ImmutableAction, deleted_immutable_action, parse_root};
+    use crate::raw_value_trigger::{by_feature, deepest, on_parse_stack, ran_in_child};
+    if ran_in_child(
+        "transport::tests::rustsec_2026_0650_nested_raw_values_in_a_root_reply_return_cleanly",
+    ) {
+        return;
+    }
+    let hash = "ab".repeat(32);
+    let reply = |nested: &str| {
+        format!(
+            r#"{{"generation":7,"hash":"{hash}","schemaVersion":4,"deletedImmutableAction":"None","x":{nested}}}"#
+        )
+    };
+    let (layers, nested) = deepest(|n| reply(n).len() as u64 <= MAX_ROOT_JSON);
+    let body = reply(&nested);
+    println!("root reply: {layers} layers, {} bytes", body.len());
+    let (pointer, action) = on_parse_stack(move || {
+        (
+            parse_root(body.as_bytes()).map(|p| (p.generation, p.schema)),
+            deleted_immutable_action(body.as_bytes()),
+        )
+    });
+    assert_eq!(pointer.unwrap(), (7, 4));
+    assert_eq!(
+        action,
+        by_feature(
+            ImmutableAction::Word("None".to_owned()),
+            ImmutableAction::Other
+        )
+    );
+}
+
 #[tokio::test]
 async fn a_file_blob_is_verified_and_sent_with_rm_filename() {
     let server = MockServer::start().await;
