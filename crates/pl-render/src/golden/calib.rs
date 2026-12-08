@@ -644,9 +644,11 @@ impl Section {
     /// against 0.9677), and the other pens draw no grain (1.0000). The gross errors behind each
     /// gate, at 0.5× and 2× on the seed-40 pages: "threshold" scores below the threshold both
     /// ways; "gross check" scores above it and within 0.04 of J at least one way (too weak to
-    /// fit), and the check gains +0.0018 to +0.1741 on the same pages drawn a quarter pixel off;
-    /// "fitted" scores below J − 0.04 both ways but at or above the threshold one way. A blank
-    /// device scores 0.0000 for every pen.
+    /// fit), and the check gains +0.0145 to +0.1741 on the same pages drawn a quarter pixel off,
+    /// more than its pen's false-alarm magnitude; "negligible" is the same but the check's weakest
+    /// gain is not above that magnitude, and both gross errors score at or above J; "fitted"
+    /// scores below J − 0.04 both ways but at or above the threshold one way. A blank device
+    /// scores 0.0000 for every pen.
     fn threshold(self) -> f64 {
         match self {
             Section::Ballpoint => 0.77,
@@ -732,12 +734,16 @@ const SIMPLEX_TOL: f64 = 1e-2;
 /// Nelder–Mead's initial step for a parameter that is 0 (otherwise 10 % of its value).
 const ZERO_STEP: f64 = 0.05;
 /// How much better a gross change of a frozen parameter must explain every crop than the
-/// file's value before the value is reported as grossly wrong (Task C11b review round 2). In the
-/// synthetic derivation no gross change ever explained the true model's pages better: against
-/// pages drawn a quarter pixel off or with another grain texture every gain was at most −0.0077
-/// (paintbrush), while against a device with one frozen parameter at 0.5× or 2× (a quarter pixel
-/// off) the change back gained at least +0.0018 (paintbrush `speed` at 0.5×; every other
-/// parameter +0.0142 or more). Any gain at all is the evidence, so the margin is 0.
+/// file's value before the value is reported as grossly wrong (Task C11b review rounds 2 and 3).
+/// In the synthetic derivation no gross change ever explained the true model's pages better:
+/// against pages drawn a quarter pixel off or with another grain texture every gain was at most
+/// −0.0077 (paintbrush; ballpoint −0.0148, pencil −0.0231, mechanical pencil −0.0559, marker
+/// −0.0613). Against a device with one gross-checked parameter at 0.5× or 2× (a quarter pixel
+/// off) the change back gained at least +0.0145 (paintbrush `tilt`), and every such parameter's
+/// weakest gain exceeds its pen's false-alarm magnitude; the two whose gain did not (ballpoint
+/// `i_speed` +0.0142 against 0.0148, paintbrush `speed` +0.0018 against 0.0077) are
+/// [`FrozenGate::Negligible`]. Any gain at all is the evidence, so the margin is 0; F5 sets the
+/// device's.
 const GROSS_MARGIN: f64 = 0.0;
 
 /// One crop to compare: its page (an index into the fit's pages), region and device pixels.
