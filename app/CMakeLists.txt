@@ -75,3 +75,50 @@ qt_add_executable(paperline src/main.cpp)
 # --version and Qt.application.version: the Cargo workspace version (root CMakeLists.txt).
 target_compile_definitions(paperline PRIVATE PAPERLINE_VERSION="${PAPERLINE_VERSION}")
 paperline_link_ui(paperline)
+
+# --- Task E2 (CR-E2-1): controls added after the scaffold, the English catalogue, UI lint tests ---
+set_source_files_properties(qml/controls/Gates.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+qt_target_qml_sources(paperline_ui
+  QML_FILES qml/controls/PlSelect.qml qml/controls/PlCheckBox.qml qml/controls/PlMenu.qml
+            qml/controls/PlShortcut.qml qml/controls/Gates.qml
+)
+
+# SET-02: English ships; app/i18n/paperline_en.ts carries the English plural forms. scripts/update-translations.sh
+# refreshes it; main.cpp loads :/i18n/paperline_<language>.qm. Qt 6.7+ form without a leading target (the target
+# form is the legacy signature Qt 7 removes); rcc depends on the .qm through the resource below.
+find_package(Qt6 6.12 REQUIRED COMPONENTS LinguistTools)
+qt_add_lrelease(
+  TS_FILES ${CMAKE_CURRENT_SOURCE_DIR}/i18n/paperline_en.ts
+  LRELEASE_TARGET paperline_lrelease
+  QM_FILES_OUTPUT_VARIABLE PAPERLINE_QM_FILES
+)
+qt_add_resources(paperline_ui "paperline_translations"
+  PREFIX "/i18n"
+  BASE ${CMAKE_CURRENT_BINARY_DIR}
+  FILES ${PAPERLINE_QM_FILES}
+)
+# The Makefile generator writes the .qm rule into paperline_ui too (rcc reads the file); building paperline_lrelease
+# first keeps a parallel make from running two lrelease processes on it (add_custom_command documentation).
+add_dependencies(paperline_ui paperline_lrelease)
+
+# The UI lint and workflow tests. This directory is processed before the root CMakeLists.txt runs include(CTest), and
+# an add_test() made here then is silently dropped (no CTestTestfile for app/), so the tests are added at the end of
+# the root directory, where BUILD_TESTING is known, like every other test.
+function(paperline_add_ui_lint_tests)
+  if(NOT BUILD_TESTING)
+    return()
+  endif()
+  foreach(check IN ITEMS check-qstr check-qml-tokens)
+    add_test(NAME ${check}_lint COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/${check}.sh WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  endforeach()
+  add_test(NAME translations_current COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/update-translations.sh --check
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME translations_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/update-translations.test.sh
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME icons_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/icons.test.sh
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME lint_scripts_selftest
+    COMMAND bash -c "bash scripts/tests/check-qstr.test.sh && bash scripts/tests/check-qml-tokens.test.sh"
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endfunction()
+cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL paperline_add_ui_lint_tests)
