@@ -169,6 +169,7 @@ fn render_error_kind(error: &RenderError) -> &'static str {
         RenderError::Format(_) => "Format",
         RenderError::Cancelled => "Cancelled",
         RenderError::BadPenFile(_) => "BadPenFile",
+        RenderError::Calibration(_) => "Calibration",
     }
 }
 
