@@ -24,7 +24,6 @@ pub(crate) const DEBOUNCE: Duration = Duration::from_millis(500);
 pub(crate) const LOAD_ERROR: &str = "settingsLoadError";
 /// Message id of the notice shown while the last save failed. E8 shows "Paperline could not save
 /// your settings: <reason>. Your changes apply until you quit." with the reason of `save_reason`.
-#[allow(dead_code, reason = "SettingsModel.saveError (Task E3)")]
 pub(crate) const SAVE_ERROR: &str = "settingsSaveError";
 
 /// Why a save failed, as a reason id E8 turns into translatable text: `tooLarge` (A14 refuses a
@@ -144,10 +143,6 @@ impl SettingsHandle {
     }
 
     /// Calls `f` (on the actor thread) after every applied update.
-    #[allow(
-        dead_code,
-        reason = "SettingsModel and SyncStatus listen (Tasks E3, E4)"
-    )]
     pub(crate) fn on_change(&self, f: Box<dyn Fn() + Send + Sync>) {
         lock(&self.shared.listeners).push(f);
     }
@@ -168,14 +163,12 @@ impl SettingsHandle {
     }
 
     /// The load notice, when `settings.toml` could not be read.
-    #[allow(dead_code, reason = "SettingsModel.loadError (Task E3)")]
     pub(crate) fn load_error(&self) -> Option<&'static str> {
         self.load_error
     }
 
     /// The `save_reason` id while the last save failed (listeners hear every change of it); the
     /// notice's message id is `SAVE_ERROR`.
-    #[allow(dead_code, reason = "SettingsModel.saveErrorReason (Task E3)")]
     pub(crate) fn save_error(&self) -> Option<&'static str> {
         *lock(&self.shared.save_failed)
     }
