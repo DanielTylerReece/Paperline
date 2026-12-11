@@ -177,6 +177,208 @@ macro_rules! cases {
             }
             // --- end e3 ---
             // --- e4: sync status and pairing ---
+            pairing_normalize_code => pl_logic::logic::pairing::normalize_code {
+                // A pasted line: separators, upper case, more than 8 characters.
+                setup: " AbCd-EfGh-9xyz ",
+                run: |text: &'static str| pl_logic::logic::pairing::normalize_code(text),
+            }
+            pairing_code_complete => pl_logic::logic::pairing::code_complete {
+                setup: "abcd1234",
+                run: |code: &'static str| pl_logic::logic::pairing::code_complete(code),
+            }
+            pairing_choose_server => pl_logic::logic::pairing::choose_server {
+                // A self-hosted address: trimmed, parsed by pl-sync, its scheme read.
+                setup: " http://192.0.2.10:3000/base ",
+                run: |url: &'static str| pl_logic::logic::pairing::choose_server("rmfakecloud", url),
+            }
+            pairing_stored_server => pl_logic::logic::pairing::stored_server {
+                setup: "http://192.0.2.10:3000",
+                run: |url: &'static str| pl_logic::logic::pairing::stored_server(Some("rmfakecloud"), Some(url)),
+            }
+            pairing_apply_server => pl_logic::logic::pairing::apply_server {
+                setup: (pl_store::settings::Settings::default(), pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address")),
+                run: |p: &mut (pl_store::settings::Settings, pl_logic::logic::pairing::ServerChoice)| pl_logic::logic::pairing::apply_server(&mut p.0, &p.1),
+            }
+            pairing_configured_server => pl_logic::logic::pairing::configured_server {
+                setup: {
+                    let mut settings = pl_store::settings::Settings::default();
+                    settings.set_str("server.kind", "rmfakecloud");
+                    settings.set_str("server.url", "https://192.0.2.10:3000");
+                    settings
+                },
+                run: |s: &pl_store::settings::Settings| pl_logic::logic::pairing::configured_server(s),
+            }
+            pairing_probe_view => pl_logic::logic::pairing::probe_view {
+                // An untrusted certificate: the fingerprint is copied into the answer.
+                setup: Err(pl_sync::error::SyncError::Tls { fingerprint_sha256: "ab".repeat(32) }),
+                run: |r: &Result<pl_sync::auth::ProbeResult, pl_sync::error::SyncError>| pl_logic::logic::pairing::probe_view(r),
+            }
+            pairing_pair_view => pl_logic::logic::pairing::pair_view {
+                setup: pl_sync::engine::PairError::Other(500),
+                run: |e: &pl_sync::engine::PairError| pl_logic::logic::pairing::pair_view(e),
+            }
+            pairing_notice_id => pl_logic::logic::pairing::notice_id {
+                // The last notice of the match.
+                setup: Some(pl_sync::engine::SyncNotice::EmptyAccount),
+                run: |n: &Option<pl_sync::engine::SyncNotice>| pl_logic::logic::pairing::notice_id(n.as_ref(), true, true),
+            }
+            pairing_message_text => pl_logic::logic::pairing::message_text {
+                // The table's last id: the longest search.
+                setup: "localDataUnavailable",
+                run: |id: &'static str| pl_logic::logic::pairing::message_text(id),
+            }
+            pairing_status_view => pl_logic::logic::pairing::status_view {
+                // A full snapshot (paired, connected, a mirror fetching, a notice) and every input.
+                setup: {
+                    let snapshot = pl_sync::engine::SyncStatusSnapshot {
+                        connected: true,
+                        paired: true,
+                        server_label: "192.0.2.10:3000".to_owned(),
+                        last_sync_ms: Some(1_700_000_000_000),
+                        fetching: Some((3, 10)),
+                        downloads: vec![],
+                        notice: Some(pl_sync::engine::SyncNotice::EmptyAccount),
+                        unpair_pending: false,
+                    };
+                    let inputs = pl_logic::logic::pairing::StatusInputs {
+                        cached_paired: true,
+                        account: Some(pl_sync::auth::AccountInfo { account_id: "reader".to_owned(), scopes: vec!["sync:tortoise".to_owned()], sync15: true, level: Some("connect".to_owned()), expires_ms: 0 }),
+                        keyring: Some(("KWallet".to_owned(), true)),
+                        server: pl_sync::server::ServerKind::rmfakecloud("https://192.0.2.10:3000").ok(),
+                        warning_dismissed: false,
+                        offline: false,
+                        restart_hint: false,
+                    };
+                    (snapshot, inputs)
+                },
+                run: |p: &(pl_sync::engine::SyncStatusSnapshot, pl_logic::logic::pairing::StatusInputs)| pl_logic::logic::pairing::status_view(Some(&p.0), &p.1),
+            }
+            pairing_status_event => pl_logic::logic::pairing::status_event {
+                // A verify report: two hash lists reduced to counts.
+                setup: pl_sync::engine::SyncEvent::Verified(pl_sync::mirror::VerifyReport { docs: 1000, blobs_checked: 4000, missing: vec![pl_format::ids::Hash::of(b"a")], corrupt: vec![pl_format::ids::Hash::of(b"b")] }),
+                run: |e: &pl_sync::engine::SyncEvent| pl_logic::logic::pairing::status_event(e),
+            }
+            pairing_apply_status_event => pl_logic::logic::pairing::apply_status_event {
+                // `apply_status_event` consumes the event, so the pair is taken by value; the inputs
+                // are returned with the answer.
+                setup: (pl_logic::logic::pairing::StatusInputs::default(), pl_logic::logic::pairing::StatusEvent::Paired(pl_sync::auth::AccountInfo { account_id: "reader".to_owned(), scopes: vec![], sync15: true, level: None, expires_ms: 0 })),
+                run: |p: (pl_logic::logic::pairing::StatusInputs, pl_logic::logic::pairing::StatusEvent)| { let (mut inputs, event) = p; let verified = pl_logic::logic::pairing::apply_status_event(&mut inputs, event); (inputs, verified) },
+            }
+            pairing_forget_engine => pl_logic::logic::pairing::forget_engine {
+                // An engine's account, offline state and hint (the account is dropped: the work).
+                setup: pl_logic::logic::pairing::StatusInputs { account: Some(pl_sync::auth::AccountInfo { account_id: "reader".to_owned(), scopes: vec![], sync15: true, level: None, expires_ms: 0 }), offline: true, restart_hint: true, ..pl_logic::logic::pairing::StatusInputs::default() },
+                run: |inputs: &mut pl_logic::logic::pairing::StatusInputs| pl_logic::logic::pairing::forget_engine(inputs),
+            }
+            pairing_cached_paired_update => pl_logic::logic::pairing::cached_paired_update {
+                setup: pl_sync::engine::SyncStatusSnapshot { paired: true, ..pl_sync::engine::SyncStatusSnapshot::default() },
+                run: |s: &pl_sync::engine::SyncStatusSnapshot| pl_logic::logic::pairing::cached_paired_update(Some(s), false),
+            }
+            pairing_engine_gate_new => pl_logic::logic::pairing::EngineGate::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::pairing::EngineGate::new() },
+            }
+            pairing_engine_gate_observe => pl_logic::logic::pairing::EngineGate::observe {
+                // A new engine whose first status is a published one (it says paired).
+                setup: {
+                    let (tx, events) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1);
+                    let status = std::sync::Arc::new(pl_sync::engine::SyncStatusSnapshot { paired: true, server_label: "192.0.2.10:3000".to_owned(), ..pl_sync::engine::SyncStatusSnapshot::default() });
+                    (pl_logic::logic::pairing::EngineGate::new(), tx, events, status)
+                },
+                run: |p: &mut (pl_logic::logic::pairing::EngineGate, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>, std::sync::Arc<pl_sync::engine::SyncStatusSnapshot>)| pl_logic::logic::pairing::EngineGate::observe(&mut p.0, Some((&p.2, &p.3))),
+            }
+            pairing_apply_override => pl_logic::logic::pairing::apply_override {
+                // A five-field override (the seam's usual size), the notice through the id table.
+                setup: (pl_logic::logic::pairing::StatusView::default(), serde_json::json!({ "paired": true, "connected": false, "notice": "emptyAccount", "fetchDone": 3, "accountName": "reader" })),
+                run: |p: &mut (pl_logic::logic::pairing::StatusView, serde_json::Value)| pl_logic::logic::pairing::apply_override(&mut p.0, &p.1),
+            }
+            pairing_same_server => pl_logic::logic::pairing::same_server {
+                // Two self-hosted choices: the kinds and the addresses are compared.
+                setup: (pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address"), pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3001").expect("an accepted address")),
+                run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_logic::logic::pairing::ServerChoice)| pl_logic::logic::pairing::same_server(&p.0, &p.1),
+            }
+            pairing_stored_choice => pl_logic::logic::pairing::stored_choice {
+                setup: { let mut s = pl_store::settings::Settings::default(); s.set_str("server.kind", "rmfakecloud"); s.set_str("server.url", "http://192.0.2.10:3000"); s },
+                run: |s: &pl_store::settings::Settings| pl_logic::logic::pairing::stored_choice(s),
+            }
+            pairing_server_stored => pl_logic::logic::pairing::server_stored {
+                // The choice this object stored and the settings name: both are compared, parsed.
+                setup: {
+                    let choice = pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address");
+                    let mut settings = pl_store::settings::Settings::default();
+                    pl_logic::logic::pairing::apply_server(&mut settings, &choice);
+                    (choice, settings)
+                },
+                run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_store::settings::Settings)| pl_logic::logic::pairing::server_stored(Some(&p.0), &p.0, &p.1),
+            }
+            pairing_reseed_server => pl_logic::logic::pairing::reseed_server {
+                // Another writer stored another server.
+                setup: {
+                    let mine = pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address");
+                    let mut settings = pl_store::settings::Settings::default();
+                    settings.set_str("server.kind", "rmfakecloud");
+                    settings.set_str("server.url", "http://198.51.100.7:3000");
+                    (mine, settings)
+                },
+                run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_store::settings::Settings)| pl_logic::logic::pairing::reseed_server(Some(&p.0), &p.1),
+            }
+            pairing_reseed_ca_path => pl_logic::logic::pairing::reseed_ca_path {
+                setup: { let mut s = pl_store::settings::Settings::default(); s.set_str("server.ca_path", "/config/ca/a.pem"); s },
+                run: |s: &pl_store::settings::Settings| pl_logic::logic::pairing::reseed_ca_path(Some("/config/ca/b.pem"), s),
+            }
+            pairing_flow_pair_outcome => pl_logic::logic::pairing::flow::pair_outcome {
+                // A TLS failure: its fingerprint is copied into the outcome.
+                setup: pl_sync::engine::SyncEvent::PairFailed(pl_sync::engine::PairError::TlsUntrusted { fingerprint_sha256: "ab".repeat(32) }),
+                run: |e: &pl_sync::engine::SyncEvent| pl_logic::logic::pairing::flow::pair_outcome(e),
+            }
+            pairing_flow_new => pl_logic::logic::pairing::flow::PairFlow::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::pairing::flow::PairFlow::new() },
+            }
+            pairing_flow_begin => pl_logic::logic::pairing::flow::PairFlow::begin {
+                // A code sent to the running engine; `begin` consumes the code, so the triple is
+                // taken by value and the flow and channel are returned with the step.
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); (pl_logic::logic::pairing::flow::PairFlow::new(), "abcd1234".to_owned(), (tx, rx)) },
+                run: |p: (pl_logic::logic::pairing::flow::PairFlow, String, (crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>))| { let (mut flow, code, channel) = p; let step = pl_logic::logic::pairing::flow::PairFlow::begin(&mut flow, code, false, Some(&channel.1)); (flow, channel, step) },
+            }
+            pairing_flow_restarted => pl_logic::logic::pairing::flow::PairFlow::restarted {
+                // A code that waited for a server switch goes to the new engine.
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let mut flow = pl_logic::logic::pairing::flow::PairFlow::new(); let _ = flow.begin("abcd1234".to_owned(), true, None); (flow, tx, rx) },
+                run: |p: &mut (pl_logic::logic::pairing::flow::PairFlow, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>)| pl_logic::logic::pairing::flow::PairFlow::restarted(&mut p.0, false, Some(&p.2)),
+            }
+            pairing_flow_engine_now => pl_logic::logic::pairing::flow::PairFlow::engine_now {
+                // A pairing sent to an engine that was replaced: it fails.
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let (tx2, rx2) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let mut flow = pl_logic::logic::pairing::flow::PairFlow::new(); let _ = flow.begin("abcd1234".to_owned(), false, Some(&rx)); (flow, (tx, rx), (tx2, rx2)) },
+                run: |p: &mut (pl_logic::logic::pairing::flow::PairFlow, (crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>), (crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>))| pl_logic::logic::pairing::flow::PairFlow::engine_now(&mut p.0, Some(&(p.2).1)),
+            }
+            pairing_flow_outcome => pl_logic::logic::pairing::flow::PairFlow::outcome {
+                // The engine's answer to a sent pairing; `outcome` consumes it, so the pair is taken
+                // by value and the flow and channel are returned with the answer.
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let mut flow = pl_logic::logic::pairing::flow::PairFlow::new(); let _ = flow.begin("abcd1234".to_owned(), false, Some(&rx)); let outcome = pl_logic::logic::pairing::flow::pair_outcome(&pl_sync::engine::SyncEvent::PairFailed(pl_sync::engine::PairError::CodeRejected)).expect("a pairing outcome"); (flow, outcome, (tx, rx)) },
+                run: |p: (pl_logic::logic::pairing::flow::PairFlow, pl_logic::logic::pairing::flow::PairOutcome, (crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>))| { let (mut flow, outcome, channel) = p; let shown = pl_logic::logic::pairing::flow::PairFlow::outcome(&mut flow, outcome); (flow, channel, shown) },
+            }
+            pairing_flow_lapse => pl_logic::logic::pairing::flow::PairFlow::lapse {
+                // The timeout of the pairing that was sent.
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let mut flow = pl_logic::logic::pairing::flow::PairFlow::new(); let _ = flow.begin("abcd1234".to_owned(), false, Some(&rx)); (flow, tx, rx) },
+                run: |p: &mut (pl_logic::logic::pairing::flow::PairFlow, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>)| pl_logic::logic::pairing::flow::PairFlow::lapse(&mut p.0, 1),
+            }
+            pairing_flow_cancel => pl_logic::logic::pairing::flow::PairFlow::cancel {
+                // A sent pairing is dropped (its channel clone is released: the work).
+                setup: { let (tx, rx) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1); let mut flow = pl_logic::logic::pairing::flow::PairFlow::new(); let _ = flow.begin("abcd1234".to_owned(), false, Some(&rx)); (flow, tx, rx) },
+                run: |p: &mut (pl_logic::logic::pairing::flow::PairFlow, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>)| pl_logic::logic::pairing::flow::PairFlow::cancel(&mut p.0),
+            }
+            pairing_paired_cache_new => pl_logic::logic::pairing::flow::PairedCache::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::pairing::flow::PairedCache::new() },
+            }
+            pairing_paired_cache_known => pl_logic::logic::pairing::flow::PairedCache::known {
+                // A write the settings now hold: it is forgotten.
+                setup: { let mut cache = pl_logic::logic::pairing::flow::PairedCache::new(); cache.wrote(true); cache },
+                run: |c: &mut pl_logic::logic::pairing::flow::PairedCache| pl_logic::logic::pairing::flow::PairedCache::known(c, true),
+            }
+            pairing_paired_cache_wrote => pl_logic::logic::pairing::flow::PairedCache::wrote {
+                setup: pl_logic::logic::pairing::flow::PairedCache::new(),
+                run: |c: &mut pl_logic::logic::pairing::flow::PairedCache| pl_logic::logic::pairing::flow::PairedCache::wrote(c, true),
+            }
             // --- end e4 ---
             // --- e5: library and thumbnails ---
             library_view_parse => pl_logic::logic::library::View::parse {

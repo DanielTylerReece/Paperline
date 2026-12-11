@@ -15,20 +15,23 @@ Rectangle {
 
     property string current: "files"
     readonly property bool fetching: SyncStatus.fetchTotal > 0 && SyncStatus.fetchDone < SyncStatus.fetchTotal
-    readonly property bool offline: SyncStatus.paired && !SyncStatus.connected
-    readonly property string syncLabel: rail.syncText(SyncStatus.paired, SyncStatus.connected, SyncStatus.fetchDone, SyncStatus.fetchTotal, SyncStatus.lastSync)
+    // Offline is the engine's word for it (SyncStatus's "offline" notice: an Offline event, not just "not connected
+    // yet"), so the ring shows no offline glyph before the first poll or with manual sync (E4 fix round 1).
+    readonly property bool offline: SyncStatus.notice === "offline"
+    readonly property string syncLabel: rail.syncText(SyncStatus.paired, rail.offline, SyncStatus.fetchDone, SyncStatus.fetchTotal, SyncStatus.lastSync)
 
     signal navigate(string target)
 
-    // The sync ring's accessible name and tooltip (a function, so tests can pass any state).
-    function syncText(paired: bool, connected: bool, done: int, total: int, lastSync: string): string {
+    // The sync ring's accessible name and tooltip (a function, so tests can pass any state). Before the first poll of
+    // this run (no last sync yet, not offline) nothing has been checked: "not synced yet", never "up to date".
+    function syncText(paired: bool, offline: bool, done: int, total: int, lastSync: string): string {
         if (!paired)
             return qsTr("Sync: not paired");
-        if (!connected)
+        if (offline)
             return qsTr("Sync: offline");
         if (total > 0 && done < total)
             return qsTr("Sync: fetching %1 of %n document(s)", "", total).arg(done);
-        return lastSync === "" ? qsTr("Sync: up to date") : qsTr("Sync: up to date, last sync %1").arg(lastSync);
+        return lastSync === "" ? qsTr("Sync: not synced yet") : qsTr("Sync: up to date, last sync %1").arg(lastSync);
     }
 
     component RailItem: T.Button {
