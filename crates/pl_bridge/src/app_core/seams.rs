@@ -177,6 +177,246 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) use images::synthetic_png;
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) use images::{WITH_IMAGES, image_document};
+
+/// The image document of the synthetic library (review round 4: the canvas's image path end to
+/// end, E11): built from `pl_format::fixtures::image_page`, synthetic assets only.
+#[cfg(any(test, feature = "test-seams"))]
+mod images {
+    use pl_format::crdt::CrdtId;
+    use pl_format::fixtures::{FixtureDoc, PageSpec};
+    use pl_format::rm::blocks::{BlockView, ImageItem};
+    use pl_format::rm::file::RmFile;
+
+    /// The seed bit that adds [`image_document`] to a synthetic library: `seam_library(seed |
+    /// WITH_IMAGES, ..)` installs the library of `seed` and that document, so a library asked for
+    /// without the bit (every other test's) is unchanged. QML's `int` seeds cannot set it.
+    pub(crate) const WITH_IMAGES: u64 = 1 << 63;
+    /// The image document's seed (its id, its page and asset A's id follow from it).
+    const SEED: u64 = 0x1A6E;
+    /// Asset B's id (synthetic, contract C0's prefix).
+    const ASSET_B: uuid::Uuid = uuid::Uuid::from_u128(0x5a5a5a5a_1111_4000_8000_00000000000b);
+    /// Where B is drawn, as `4 × (x, y, u, v)`: over the lower right quarter of A (A, from the
+    /// fixture, spans x -300..300, y 400..800).
+    const QUAD_B: [f32; 16] = [
+        100.0, 600.0, 0.0, 0.0, 500.0, 600.0, 1.0, 0.0, 500.0, 1000.0, 1.0, 1.0, 100.0, 1000.0,
+        0.0, 1.0,
+    ];
+    /// A second, smaller placement of asset A, lower on the page (one asset drawn twice).
+    const QUAD_A2: [f32; 16] = [
+        -500.0, 1200.0, 0.0, 0.0, -200.0, 1200.0, 1.0, 0.0, -200.0, 1400.0, 1.0, 1.0, -500.0,
+        1400.0, 0.0, 1.0,
+    ];
+    /// Asset A: left half red, right half green (64 × 64).
+    const A_LEFT: [u8; 3] = [220, 40, 40];
+    const A_RIGHT: [u8; 3] = [40, 160, 40];
+    /// Asset B: top half blue, bottom half yellow (64 × 64).
+    const B_TOP: [u8; 3] = [40, 60, 220];
+    const B_BOTTOM: [u8; 3] = [230, 200, 30];
+
+    /// A one-page notebook whose page is `pl_format::fixtures::image_page`'s (a stroke, image A,
+    /// a stroke) with two more placements after them in z-order: B over A's lower right quarter,
+    /// then A again, smaller, lower on the page. Its assets are files
+    /// `<doc>/<page>/<asset uuid>.png` beside the page's `.rm`, named as `pl_format`'s library
+    /// fixture names an image page's asset.
+    /// `tests/cpp/tst_canvas_gpu.cpp` draws it, and canvas.rs checks pl-render's raster of it at
+    /// the regions that test samples.
+    pub(crate) fn image_document() -> Result<FixtureDoc, String> {
+        let spec = PageSpec {
+            strokes: 0,
+            points_per_stroke: 0,
+            layers: 1,
+            text: false,
+            template: "Blank",
+        };
+        let mut doc = pl_format::fixtures::notebook(SEED, 1, &spec);
+        let page = pl_format::fixtures::image_page(SEED);
+        let file = RmFile::parse(&page).map_err(|_| "parse the image page".to_owned())?;
+        let (layer, asset_a) = file
+            .blocks()
+            .iter()
+            .find_map(|b| match b.view() {
+                Some(BlockView::Image(ImageItem {
+                    envelope,
+                    image: Some(image),
+                })) => Some((envelope.parent, image.asset)),
+                _ => None,
+            })
+            .ok_or("the image page has no image")?;
+        let last = file
+            .blocks()
+            .iter()
+            .filter_map(|b| match b.view() {
+                Some(BlockView::Line(item)) if item.envelope.parent == layer => {
+                    Some(item.envelope.id)
+                }
+                _ => None,
+            })
+            .last()
+            .ok_or("the image page has no stroke")?;
+        let id = |n: u64| CrdtId {
+            author: 1,
+            counter: file.clock() + n,
+        };
+        let mut rm = page.clone();
+        rm.extend(image_item(
+            layer,
+            id(2),
+            last,
+            id(1),
+            *ASSET_B.as_bytes(),
+            &QUAD_B,
+        ));
+        rm.extend(image_item(layer, id(4), id(2), id(3), asset_a, &QUAD_A2));
+        let slot = doc
+            .files
+            .iter_mut()
+            .find(|(name, _)| name.ends_with(".rm"))
+            .ok_or("a notebook without a page")?;
+        let dir = slot.0.trim_end_matches(".rm").to_owned();
+        slot.1 = rm;
+        let a = uuid::Uuid::from_bytes(asset_a);
+        doc.files.push((
+            format!("{dir}/{a}.png"),
+            synthetic_png(64, 64, |x, _| if x < 32 { A_LEFT } else { A_RIGHT }),
+        ));
+        doc.files.push((
+            format!("{dir}/{ASSET_B}.png"),
+            synthetic_png(64, 64, |_, y| if y < 32 { B_TOP } else { B_BOTTOM }),
+        ));
+        Ok(doc)
+    }
+
+    /// One `0x0F` image item block in `parent`'s sequence after `left`, laid out as
+    /// `pl_format`'s fixture pages write it: `1:id parent, 2:id item, 3:id left, 4:id right (0:0),
+    /// 5:b4 0, 6:sub { u8 7, 1:sub { 1:id ts, 2:sub asset }, 2:id ts, 3:sub quad, 4:sub
+    /// triangles } }` (the image blocks have no typed encoder).
+    fn image_item(
+        parent: CrdtId,
+        item: CrdtId,
+        left: CrdtId,
+        ts: CrdtId,
+        asset: [u8; 16],
+        quad: &[f32; 16],
+    ) -> Vec<u8> {
+        const ID: u64 = 0xF;
+        const BYTE4: u64 = 0x4;
+        const SUB: u64 = 0xC;
+        fn varuint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(byte);
+                    return;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        fn id(out: &mut Vec<u8>, index: u64, id: CrdtId) {
+            varuint(out, (index << 4) | ID);
+            out.push(id.author);
+            varuint(out, id.counter);
+        }
+        fn sub(out: &mut Vec<u8>, index: u64, body: &[u8]) {
+            varuint(out, (index << 4) | SUB);
+            // Small by construction (ids, 16 bytes, 16 floats).
+            out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(body);
+        }
+        let mut lww = Vec::new();
+        id(&mut lww, 1, ts);
+        sub(&mut lww, 2, &asset);
+        let mut corners = vec![16];
+        corners.extend(quad.iter().flat_map(|f| f.to_le_bytes()));
+        let mut triangles = vec![6];
+        triangles.extend([0_u32, 1, 2, 2, 3, 0].iter().flat_map(|i| i.to_le_bytes()));
+        let mut value = vec![0x07];
+        sub(&mut value, 1, &lww);
+        id(&mut value, 2, ts);
+        sub(&mut value, 3, &corners);
+        sub(&mut value, 4, &triangles);
+        let mut payload = Vec::new();
+        id(&mut payload, 1, parent);
+        id(&mut payload, 2, item);
+        id(&mut payload, 3, left);
+        id(&mut payload, 4, CrdtId::default());
+        varuint(&mut payload, (5 << 4) | BYTE4);
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        sub(&mut payload, 6, &value);
+        let mut block = u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes()
+            .to_vec();
+        block.extend_from_slice(&[0, 2, 2, 0x0F]);
+        block.extend_from_slice(&payload);
+        block
+    }
+
+    /// An opaque PNG of `w × h` whose pixel `(x, y)` is `rgb(x, y)` (8-bit RGBA, stored deflate
+    /// blocks, no compression): synthetic image assets for the seams and the canvas tests.
+    pub(crate) fn synthetic_png(w: u32, h: u32, rgb: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFF_u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+        // Each row: filter byte 0 (none), then the pixels.
+        let raw: Vec<u8> = (0..h)
+            .flat_map(|y| {
+                let rgb = &rgb;
+                std::iter::once(0).chain((0..w).flat_map(move |x| {
+                    let [r, g, b] = rgb(x, y);
+                    [r, g, b, 255]
+                }))
+            })
+            .collect();
+        let (mut a, mut b) = (1_u32, 0_u32);
+        for &x in &raw {
+            a = (a + u32::from(x)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        // Stored deflate blocks of at most 65,535 bytes, the last one marked final.
+        let mut zlib = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+        for (i, block) in blocks.iter().enumerate() {
+            zlib.push(u8::from(i + 1 == blocks.len()));
+            let len = u16::try_from(block.len()).unwrap_or(u16::MAX);
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &zlib);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+}
+
 #[cfg(feature = "test-seams")]
 pub(crate) use synthetic::{install_library, install_session};
 
@@ -204,7 +444,7 @@ mod synthetic {
     use super::super::Core;
     use super::super::render_router::RenderSink;
     use super::super::session_link::SessionLink;
-    use super::synthetic_pdf;
+    use super::{WITH_IMAGES, image_document, synthetic_pdf};
 
     /// An empty ZIP archive (only the end-of-central-directory record): the seam's EPUB payload.
     const EMPTY_ZIP: [u8; 22] = [
@@ -221,7 +461,8 @@ mod synthetic {
         Mutex::new(Vec::new());
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
-    /// as the account's store, as if a mirror had finished.
+    /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`] set in `seed`,
+    /// the library of the seed without it plus [`image_document`].
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -240,11 +481,17 @@ mod synthetic {
             .map_err(|e| format!("open the catalogue: {}", store_error_kind(&e)))?;
         let blobs = BlobCache::open(&paths.blobs)
             .map_err(|e| format!("open the blob cache: {}", store_error_kind(&e)))?;
-        let docs = pl_format::fixtures::library(seed, &shape, &|kind, _seed, pages| match kind {
-            PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
-            PayloadKind::EpubPdf => synthetic_pdf(pages, 445.0, 594.0, true, false),
-            PayloadKind::Epub => EMPTY_ZIP.to_vec(),
-        });
+        let mut docs =
+            pl_format::fixtures::library(seed & !WITH_IMAGES, &shape, &|kind, _seed, pages| {
+                match kind {
+                    PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
+                    PayloadKind::EpubPdf => synthetic_pdf(pages, 445.0, 594.0, true, false),
+                    PayloadKind::Epub => EMPTY_ZIP.to_vec(),
+                }
+            });
+        if seed & WITH_IMAGES != 0 {
+            docs.push(image_document()?);
+        }
         let mut upserts = Vec::with_capacity(docs.len());
         let mut roots = Vec::with_capacity(docs.len());
         for doc in &docs {
@@ -520,6 +767,51 @@ mod synthetic {
                 1,
                 "a second library in one process"
             );
+            core.shutdown(Duration::from_millis(500));
+        }
+
+        #[test]
+        fn a_library_with_images_adds_the_image_document_and_keeps_every_other_id() {
+            // Review round 4: the seed bit adds one document; every other id is the plain
+            // library's (the C++ tests pin them).
+            let root = tempfile::tempdir().unwrap();
+            let core = core(root.path());
+            let shape = LibraryShape {
+                notebooks: 1,
+                pdfs: 1,
+                epubs: 1,
+                folders: 0,
+            };
+            let ids = |core: &Core| {
+                let mut ids: Vec<uuid::Uuid> = core
+                    .sync
+                    .store()
+                    .unwrap()
+                    .snapshot()
+                    .docs
+                    .iter()
+                    .map(|d| d.id.0)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            install_library(&core, 9, shape).unwrap();
+            let plain = ids(&core);
+            assert_eq!(plain.len(), 3);
+            install_library(&core, 9 | WITH_IMAGES, shape).unwrap();
+            let image = image_document().unwrap().id;
+            let mut expected = plain.clone();
+            expected.push(image.0);
+            expected.sort();
+            assert_eq!(ids(&core), expected);
+            // The image document opens as a one-page notebook whose assets are cached.
+            let id = install_session(&core, &image.0.to_string()).unwrap();
+            let link = core.sessions.get(id).unwrap();
+            assert_eq!(link.pages.load().len(), 1);
+            assert!(link.pages.load()[0].rm.is_some());
+            let files = core.sync.store().unwrap().files_of(image).unwrap();
+            assert_eq!(files.iter().filter(|f| f.name.ends_with(".png")).count(), 2);
+            assert!(files.iter().all(|f| f.cached));
             core.shutdown(Duration::from_millis(500));
         }
 

@@ -254,8 +254,8 @@ use pl_render::text::{LinkTarget, PageLink, PageText, Quad};
 use crate::app_core;
 use crate::app_core::session_link::{CanvasSink, HIDE_HIGHLIGHTS, HIDE_TEMPLATE, SessionLink};
 use crate::logic::canvas::{
-    TEMPLATE_VERTEX_BUDGET, extended_tiles, needs_per_stroke, stroke_starts, template_mesh,
-    template_vertices,
+    TEMPLATE_VERTEX_BUDGET, asset_file, extended_tiles, needs_per_stroke, stroke_starts,
+    template_mesh, template_vertices,
 };
 
 /// Rendered tiles waiting for upload, all canvases together (spec §8.3: raster tiles, CPU, 64 MiB).
@@ -517,7 +517,25 @@ impl InkFrame {
             .copied()
             .unwrap_or(true)
     }
+
+    /// The image assets of its shown layers in z-order, each once: what its job decodes.
+    fn wanted_images(&self) -> Vec<[u8; 16]> {
+        let mut wanted = Vec::new();
+        for p in self.ink.iter().flat_map(|ink| &ink.images) {
+            if self.layer_shown(p.layer) && !wanted.contains(&p.asset) {
+                wanted.push(p.asset);
+            }
+        }
+        wanted
+    }
 }
+
+/// Page epochs of every canvas, from one rising counter (E10 review). The render pool keeps one
+/// view epoch per document, never lowers it (`RenderPool::set_epoch`) and drops a request made
+/// under an older one. A canvas made again for a document an earlier canvas paged through (a
+/// window closed and opened on the same session, a recreated item) therefore takes its epochs from
+/// here, above any epoch a canvas set before, instead of starting at 1 again.
+static PAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The part of a canvas the render router, the ink job and the session reach (`CanvasSink`).
 struct Shared {
@@ -525,7 +543,8 @@ struct Shared {
     key: DocKey,
     cpu: &'static TileCache,
     meshes: &'static MeshCache,
-    /// The page epoch: bumped on every page change; tiles of another epoch are dropped.
+    /// The page epoch: a new one from [`PAGE_EPOCH`] on every page change; tiles of another epoch
+    /// are dropped.
     epoch: AtomicU64,
     /// The ink job generation: bumped for every job, so a superseded job stops early.
     ink_epoch: AtomicU64,
@@ -1117,7 +1136,8 @@ impl CanvasBackend {
     /// and the old page's meshes are taken back at the next `take_ink` (until the new page's ink
     /// arrives the canvas shows none).
     fn enter_page(&mut self, page: u32) {
-        let epoch = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch = PAGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.epoch.store(epoch, Ordering::Release);
         self.page = Some(page);
         self.resend = true;
         self.uploading.clear();
@@ -1699,16 +1719,7 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
         tracing::warn!(page, kind = %kind, "a page's ink could not be read");
     }
     // The ink first (review round 3): strokes, template and highlights show while images decode.
-    let ink = frame.ink.clone();
-    let wanted: Vec<[u8; 16]> = ink.as_ref().map_or_else(Vec::new, |ink| {
-        let mut wanted = Vec::new();
-        for p in &ink.images {
-            if frame.layer_shown(p.layer) && !wanted.contains(&p.asset) {
-                wanted.push(p.asset);
-            }
-        }
-        wanted
-    });
+    let wanted = frame.wanted_images();
     if !shared.publish(frame, epoch, error) {
         return;
     }
@@ -1732,9 +1743,10 @@ fn read_rm(
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread
 /// (an app_core pool: controller ruling 2026-12-08) and published as each decodes (review round
-/// 3). An asset's file is `…/<asset uuid>.png` or `.jpg` (the blob mapped, not copied); one that is
-/// not downloaded is left out until the next job. Images of the same page's previous publish keep
-/// their id (C++ keeps their texture), unless the GPU lost them since.
+/// 3). An asset's file is pl-logic's `asset_file` (`…/<asset uuid>.png` or `.jpg`; the blob
+/// mapped, not copied); one that is not downloaded is left out until the next job. Images of the
+/// same page's previous publish keep their id (C++ keeps their texture), unless the GPU lost them
+/// since.
 fn resolve_images(
     shared: &Shared,
     core: &app_core::Core,
@@ -1758,12 +1770,7 @@ fn resolve_images(
                     .and_then(|store| store.files_of(link.doc).ok())
                     .unwrap_or_default()
             });
-            let name = uuid::Uuid::from_bytes(*asset).hyphenated().to_string();
-            let found = files.iter().find(|f| {
-                [".png", ".jpg"]
-                    .iter()
-                    .any(|ext| f.name.ends_with(&format!("/{name}{ext}")))
-            })?;
+            let found = asset_file(files, asset)?;
             core.sync.blobs()?.get(&found.hash).ok().flatten()
         },
         decode_asset,
@@ -1792,10 +1799,14 @@ const PAGE_IMAGE_PIXELS: u64 = 1 << 26;
 /// (`bytes_of`, `None` when not downloaded) and decoded with the budget left as its bound, so an
 /// asset past it is refused from its header. What is ready is published before each decode, and
 /// everything at the end; before each decode the job checks it is still current and stops when it
-/// is not (a page flipped past). An asset that does not decode is left out as the CPU raster leaves
-/// it out; one past the budget or the per-image cap marks the page partial. The budget is spent
-/// anew by every job, so an asset left out is tried again as soon as a job runs without what
-/// crowded it out (a layer hidden, an earlier asset gone or undecodable). Returns the decodes run.
+/// is not (a page flipped past). Until that final publish every publish also lists the images of
+/// `previous` the walk has not kept (review round 4, I1): C++ deletes the texture of an image no
+/// longer listed, and a kept image's pixels are gone once uploaded, so leaving one out of even one
+/// publish (while an earlier asset decodes) would blank it until the page changes. An asset that
+/// does not decode is left out as the CPU raster leaves it out; one past the budget or the
+/// per-image cap marks the page partial. The budget is spent anew by every job, so an asset left
+/// out is tried again as soon as a job runs without what crowded it out (a layer hidden, an
+/// earlier asset gone or undecodable). Returns the decodes run.
 fn publish_images<B: AsRef<[u8]>>(
     shared: &Shared,
     epoch: u64,
@@ -1809,16 +1820,18 @@ fn publish_images<B: AsRef<[u8]>>(
     let mut used = 0_u64;
     let mut over = false;
     let mut decodes = 0;
-    let mut published = None;
-    let publish = |out: &[Arc<FrameImage>], over: bool, published: &mut Option<usize>| {
-        if *published == Some(out.len()) {
+    // The ids of the last publish: one that would list the same images again is skipped.
+    let mut last: Option<Vec<u64>> = None;
+    let publish = |images: Vec<Arc<FrameImage>>, over: bool, last: &mut Option<Vec<u64>>| {
+        let ids: Vec<u64> = images.iter().map(|i| i.id).collect();
+        if last.as_ref() == Some(&ids) {
             return true;
         }
-        *published = Some(out.len());
+        *last = Some(ids);
         shared.publish_images(
             PageImages {
                 page,
-                images: out.to_vec(),
+                images,
                 over_budget: over,
             },
             epoch,
@@ -1837,10 +1850,18 @@ fn publish_images<B: AsRef<[u8]>>(
         let Some(bytes) = bytes_of(asset) else {
             continue;
         };
-        // What is ready shows now; a job that is no longer current (a page flipped past) stops
-        // here, before its next decode.
-        if shared.ink_epoch.load(Ordering::Acquire) != epoch || !publish(&out, over, &mut published)
-        {
+        // What is ready shows now, beside the previous images not kept yet; a job that is no
+        // longer current (a page flipped past) stops here, before its next decode.
+        let ready: Vec<Arc<FrameImage>> = out
+            .iter()
+            .chain(
+                previous
+                    .iter()
+                    .filter(|p| !out.iter().any(|o| o.id == p.id)),
+            )
+            .cloned()
+            .collect();
+        if shared.ink_epoch.load(Ordering::Acquire) != epoch || !publish(ready, over, &mut last) {
             return decodes;
         }
         decodes += 1;
@@ -1863,8 +1884,10 @@ fn publish_images<B: AsRef<[u8]>>(
             DecodedAsset::NotAnImage => {}
         }
     }
-    published = None; // the last publish carries `over` whatever was published before
-    publish(&out, over, &mut published);
+    // The final publish says which images the page keeps, and carries `over` whatever was
+    // published before.
+    last = None;
+    publish(out, over, &mut last);
     decodes
 }
 
@@ -1881,13 +1904,16 @@ mod tests {
     use pl_render::pool::tiles::test_buffer;
 
     /// The documents `tests/cpp/tst_pagecanvas.cpp` and `tests/cpp/tst_canvas_gpu.cpp` open with
-    /// `seam_session`: the first notebook of `seam_library(5, 1, 0, 0, 0)`, and the notebook, the
-    /// PDF and the EPUB of `seam_library(9, 1, 1, 1, 0)`. C++ cannot list the seam library, so
-    /// the tests name them; this test fails when the fixture generator changes them.
+    /// `seam_session`: the first notebook of `seam_library(5, 1, 0, 0, 0)`; the notebook, the
+    /// PDF and the EPUB of `seam_library(9, 1, 1, 1, 0)`; and the image document that
+    /// `seam_library(9 | WITH_IMAGES, 1, 1, 1, 0)` adds (review round 4). C++ cannot list the
+    /// seam library, so the tests name them; this test fails when the fixture generator changes
+    /// them.
     const SEAM_NOTEBOOK_5: &str = "fad6e246-7125-4235-9b1a-399b7fc87089";
     const SEAM_NOTEBOOK_9: &str = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
     const SEAM_PDF_9: &str = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
     const SEAM_EPUB_9: &str = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
+    const SEAM_IMAGES: &str = "1ba70726-7053-405c-bb1d-35c0ced29b0e";
 
     /// Caches of their own, so no test sees another's tiles or meshes.
     fn caches() -> (&'static TileCache, &'static MeshCache) {
@@ -2049,6 +2075,98 @@ mod tests {
             [0, 1, 2, 3, 4]
         );
         assert_eq!((TEMPLATE_LAYER, MAX_INK_LAYER), (255, 254));
+    }
+
+    /// Hands the test the document's Info and each tile the pool renders, as (page, epoch).
+    struct PoolSeen {
+        info: crossbeam_channel::Sender<pl_render::geom::PdfInfo>,
+        tiles: crossbeam_channel::Sender<(u32, u64)>,
+    }
+
+    impl crate::app_core::render_router::RenderSink for PoolSeen {
+        fn on_render(&self, event: RenderEvent) {
+            match event {
+                RenderEvent::Tile { key, epoch, .. } => {
+                    let _ = self.tiles.send((key.page, epoch));
+                }
+                RenderEvent::Info { info: Ok(info), .. } => {
+                    let _ = self.info.send(info);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a tile of `page` rendered under `epoch` arrives within 20 s.
+    fn served(rx: &crossbeam_channel::Receiver<(u32, u64)>, page: u32, epoch: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match rx.recv_deadline(deadline) {
+                Ok(seen) if seen == (page, epoch) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    #[test]
+    fn a_canvas_made_again_for_a_document_has_its_first_tiles_served() {
+        // E10 review: the render pool keeps one view epoch per document and never lowers it
+        // (`RenderPool::set_epoch`), and drops a request made under an older one. A canvas made
+        // again for a document an earlier canvas paged through (a window closed and opened on the
+        // same session, a recreated item) must start above that epoch.
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::app_core::Core::start(crate::app_core::CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        })
+        .unwrap();
+        crate::app_core::install(Arc::clone(&core));
+        let pdf = root.path().join("e11-epochs.pdf");
+        std::fs::write(
+            &pdf,
+            crate::app_core::seams::synthetic_pdf(3, 612.0, 792.0, true, false),
+        )
+        .unwrap();
+        let link = pdf_link(3);
+        let (info_tx, info_rx) = crossbeam_channel::unbounded();
+        let (tiles_tx, tiles) = crossbeam_channel::unbounded();
+        let sink: Arc<dyn crate::app_core::render_router::RenderSink> = Arc::new(PoolSeen {
+            info: info_tx,
+            tiles: tiles_tx,
+        });
+        core.render.route(link.key, Arc::downgrade(&sink));
+        core.render
+            .with_pool(|p| {
+                p.open(link.key, pdf, None);
+                p.request_info(link.key);
+            })
+            .unwrap();
+        let info = info_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        link.pdf_info.store(Some(Arc::new(info)));
+        // The first canvas shows page 1 (its tiles come: the positive control), then 2 and 1
+        // again, so the pool's epoch for the document rises past where a new canvas used to
+        // start. It never shows page 0, so a page-0 tile can only answer the second canvas.
+        let first_epoch = {
+            let mut first = backend(&link);
+            view(&mut first, 1);
+            let epoch = first.shared.epoch.load(Ordering::Acquire);
+            assert!(served(&tiles, 1, epoch), "the first canvas's tiles");
+            view(&mut first, 2);
+            view(&mut first, 1);
+            first.shared.epoch.load(Ordering::Acquire)
+        };
+        let mut second = backend(&link);
+        view(&mut second, 0);
+        let epoch = second.shared.epoch.load(Ordering::Acquire);
+        assert!(
+            served(&tiles, 0, epoch),
+            "the second canvas's first tile requests (epoch {epoch}, the first canvas left \
+             {first_epoch}) were dropped as stale"
+        );
+        assert!(epoch > first_epoch);
+        core.shutdown(Duration::from_millis(500));
     }
 
     #[test]
@@ -2737,6 +2855,255 @@ mod tests {
         assert_eq!(RESIDENT_IMAGE_BYTES.load(Ordering::Acquire), base);
     }
 
+    /// Asset `[k; 16]` placed on `layer` before mesh `before` (a 30 × 20 quad at x = 40k).
+    fn placement(k: u8, layer: u8, before: u32) -> pl_render::ink::ImagePlacement {
+        let x = 40.0 * f32::from(k);
+        pl_render::ink::ImagePlacement {
+            asset: [k; 16],
+            quad: [[x, 0.0], [x + 30.0, 0.0], [x + 30.0, 20.0], [x, 20.0]],
+            layer,
+            before_mesh: before,
+        }
+    }
+
+    /// C++'s side of the page's images, kept as `PageCanvas::syncImages` keeps it: one texture per
+    /// image id, made from pixels taken once (`take_tile_buffer`); the texture of an id no longer
+    /// listed is deleted.
+    #[derive(Default)]
+    struct Textures {
+        /// Image id → the asset byte its pixels carry.
+        by_id: HashMap<u64, u8>,
+        /// Ids listed after their pixels were gone: drawn blank.
+        blank: Vec<u64>,
+    }
+
+    impl Textures {
+        /// One frame of page 0: the (asset, id) pairs drawn, in pod order.
+        fn frame(&mut self, b: &mut CanvasBackend) -> Vec<(u8, u64)> {
+            let pods = b.images(0);
+            let mut drawn = Vec::new();
+            for pod in &pods {
+                if !self.by_id.contains_key(&pod.id) {
+                    let buf = b.take_tile_buffer(pod.id);
+                    let Some(&k) = tile_buf_pixels(&buf).first() else {
+                        self.blank.push(pod.id);
+                        continue;
+                    };
+                    self.by_id.insert(pod.id, k);
+                }
+                drawn.push((self.by_id[&pod.id], pod.id));
+            }
+            let live: HashSet<u64> = pods.iter().map(|p| p.id).collect();
+            self.by_id.retain(|id, _| live.contains(id));
+            drawn
+        }
+    }
+
+    /// One ink job for page 0 of `b`, as `ink_job` runs it: a new epoch; the ink (one mesh per
+    /// layer of `visible`, with `images` placed among them) published and taken; then the images
+    /// half on a thread of its own. Asset k's file is missing when k is in `absent`, is not an
+    /// image when in `undecodable`, else decodes to 1 × 1 pixels of value k. The canvas draws a
+    /// frame (`gpu`) before each decode, after the publish that precedes it, and one after the
+    /// job. Returns those frames and the decodes run.
+    fn image_job(
+        b: &mut CanvasBackend,
+        gpu: &mut Textures,
+        images: Vec<pl_render::ink::ImagePlacement>,
+        visible: Vec<bool>,
+        absent: &[u8],
+        undecodable: &[u8],
+    ) -> (Vec<Vec<(u8, u64)>>, usize) {
+        b.shared.ink_epoch.fetch_add(1, Ordering::AcqRel); // as start_ink does
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let layers = u8::try_from(visible.len()).unwrap();
+        let mut ink = page_ink(
+            (0..layers)
+                .map(|l| mesh(l, InkClass::Capsule, Blend::Normal))
+                .collect(),
+        );
+        ink.images = images;
+        let frame = frame(0, ink, visible);
+        let wanted = frame.wanted_images();
+        assert!(b.shared.publish(frame, epoch, None));
+        let _ = b.take_ink();
+        let previous = reusable_images(&b.shared, 0);
+        let (at_tx, at_rx) = crossbeam_channel::bounded::<()>(0);
+        let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(0);
+        let shared = Arc::clone(&b.shared);
+        let (absent, undecodable) = (absent.to_vec(), undecodable.to_vec());
+        let job = std::thread::spawn(move || {
+            publish_images(
+                &shared,
+                epoch,
+                0,
+                &wanted,
+                &previous,
+                |asset| (!absent.contains(&asset[0])).then(|| vec![asset[0]]),
+                |bytes, _| {
+                    at_tx.send(()).unwrap(); // the canvas draws a frame now
+                    go_rx.recv().unwrap();
+                    let k = bytes[0];
+                    if undecodable.contains(&k) {
+                        return DecodedAsset::NotAnImage;
+                    }
+                    DecodedAsset::Image(RgbaImage {
+                        width: 1,
+                        height: 1,
+                        data: vec![k, k, k, 255],
+                        approximated: false,
+                    })
+                },
+            )
+        });
+        let mut frames = Vec::new();
+        while at_rx.recv().is_ok() {
+            frames.push(gpu.frame(b));
+            go_tx.send(()).unwrap();
+        }
+        let decodes = job.join().unwrap();
+        frames.push(gpu.frame(b));
+        (frames, decodes)
+    }
+
+    /// A new job after `first` (whose last frame drew image `kept` alone): every frame of the new
+    /// job still draws `kept` under its id, its pixels are never needed again, and the last frame
+    /// draws `then` (assets in pod order).
+    fn assert_kept_throughout(
+        gpu: &Textures,
+        first: &[Vec<(u8, u64)>],
+        kept: u8,
+        frames: &[Vec<(u8, u64)>],
+        then: &[u8],
+    ) {
+        let id = match first.last().unwrap().as_slice() {
+            [(k, id)] if *k == kept => *id,
+            other => panic!("the first job ends with {other:?}"),
+        };
+        assert!(frames.len() >= 2, "a frame during a decode and one after");
+        for (i, f) in frames.iter().enumerate() {
+            assert!(
+                f.contains(&(kept, id)),
+                "frame {i} of {} lists {f:?}: the kept image must stay listed",
+                frames.len()
+            );
+        }
+        let last: Vec<u8> = frames.last().unwrap().iter().map(|&(k, _)| k).collect();
+        assert_eq!(last, then);
+        assert!(gpu.blank.is_empty(), "drawn blank: {:?}", gpu.blank);
+    }
+
+    #[test]
+    fn an_undecodable_earlier_asset_never_blanks_a_kept_image_on_a_retessellation() {
+        // Review round 4, I1: A (not an image) before B. Every re-tessellation (a zoom past ×2)
+        // runs a job that tries A again; B, kept from the first job, stays listed throughout.
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let mut gpu = Textures::default();
+        let images = || vec![placement(1, 0, 0), placement(2, 0, 1)];
+        let (first, decodes) = image_job(&mut b, &mut gpu, images(), vec![true], &[], &[1]);
+        assert_eq!(decodes, 2);
+        for _ in 0..3 {
+            let (frames, decodes) = image_job(&mut b, &mut gpu, images(), vec![true], &[], &[1]);
+            assert_eq!(decodes, 1, "A is tried again, B is kept");
+            assert_kept_throughout(&gpu, &first, 2, &frames, &[2]);
+        }
+    }
+
+    #[test]
+    fn an_earlier_asset_arriving_later_never_blanks_a_kept_image() {
+        // A's file is not downloaded yet: B shows alone. When it arrives, the next job decodes A
+        // while B stays.
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let mut gpu = Textures::default();
+        let images = || vec![placement(1, 0, 0), placement(2, 0, 1)];
+        let (first, _) = image_job(&mut b, &mut gpu, images(), vec![true], &[1], &[]);
+        let (frames, decodes) = image_job(&mut b, &mut gpu, images(), vec![true], &[], &[]);
+        assert_eq!(decodes, 1);
+        assert_kept_throughout(&gpu, &first, 2, &frames, &[1, 2]);
+    }
+
+    #[test]
+    fn an_image_added_in_front_while_open_never_blanks_a_kept_image() {
+        // A sync adds A in front of B while the page is open: new ink, and a job that decodes A.
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let mut gpu = Textures::default();
+        let (first, _) = image_job(
+            &mut b,
+            &mut gpu,
+            vec![placement(2, 0, 1)],
+            vec![true],
+            &[],
+            &[],
+        );
+        let (frames, decodes) = image_job(
+            &mut b,
+            &mut gpu,
+            vec![placement(1, 0, 0), placement(2, 0, 1)],
+            vec![true],
+            &[],
+            &[],
+        );
+        assert_eq!(decodes, 1);
+        assert_kept_throughout(&gpu, &first, 2, &frames, &[1, 2]);
+    }
+
+    #[test]
+    fn a_layer_shown_again_under_an_image_never_blanks_a_kept_image() {
+        // A on layer 0 (hidden), B on layer 1. Showing layer 0 again decodes A under B.
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let mut gpu = Textures::default();
+        let images = || vec![placement(1, 0, 1), placement(2, 1, 2)];
+        let (first, _) = image_job(&mut b, &mut gpu, images(), vec![false, true], &[], &[]);
+        let (frames, decodes) = image_job(&mut b, &mut gpu, images(), vec![true, true], &[], &[]);
+        assert_eq!(decodes, 1);
+        assert_kept_throughout(&gpu, &first, 2, &frames, &[1, 2]);
+    }
+
+    #[test]
+    fn a_kept_image_leaves_only_with_the_final_publish() {
+        // B, kept, fills the page's pixel budget; A, new and earlier in z-order, now takes the
+        // budget first. B stays listed while A decodes and leaves with the final publish.
+        let link = pdf_link(1);
+        let b = backend(&link);
+        let kept = Arc::new(FrameImage {
+            id: IMAGE_HANDLE | 2,
+            asset: [2; 16],
+            width: 8192,
+            height: 8192,
+            pixels: Mutex::new(None),
+        });
+        let listed = || {
+            lock(&b.shared.images)
+                .as_ref()
+                .map(|s| s.images.iter().map(|i| i.asset[0]).collect::<Vec<_>>())
+        };
+        let mut during = Vec::new();
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let decodes = publish_images(
+            &b.shared,
+            epoch,
+            0,
+            &[[1; 16], [2; 16]],
+            &[kept],
+            |asset| Some(vec![asset[0]]),
+            |_, _| {
+                during.push(listed());
+                DecodedAsset::Image(sized(4, 4))
+            },
+        );
+        assert_eq!(decodes, 1);
+        assert_eq!(during, vec![Some(vec![2])], "B listed while A decodes");
+        assert_eq!(listed(), Some(vec![1]), "the final publish leaves B out");
+        assert!(lock(&b.shared.images).as_ref().unwrap().over_budget);
+    }
+
     #[test]
     fn page_partial_follows_images_left_out() {
         let link = pdf_link(1);
@@ -2811,8 +3178,11 @@ mod tests {
                 epubs,
                 folders: 0,
             };
-            let docs =
-                pl_format::fixtures::library(seed, &shape, &|kind, _seed, pages| match kind {
+            // install_library builds the library of the seed without the image bit.
+            let docs = pl_format::fixtures::library(
+                seed & !crate::app_core::seams::WITH_IMAGES,
+                &shape,
+                &|kind, _seed, pages| match kind {
                     PayloadKind::Pdf => {
                         crate::app_core::seams::synthetic_pdf(pages, 612.0, 792.0, true, true)
                     }
@@ -2820,7 +3190,8 @@ mod tests {
                         crate::app_core::seams::synthetic_pdf(pages, 445.0, 594.0, true, false)
                     }
                     PayloadKind::Epub => Vec::new(),
-                });
+                },
+            );
             let has = |d: &pl_format::fixtures::FixtureDoc, ext: &str| {
                 d.files.iter().any(|(n, _)| n.ends_with(ext))
             };
@@ -2835,9 +3206,9 @@ mod tests {
         };
         let (notebook_5, _, _) = ids(5, 1, 0, 0);
         let (notebook_9, pdf_9, _) = ids(9, 1, 1, 0);
-        // tst_canvas_gpu adds an EPUB (a 445 x 594 pt PDF beside the 612 x 792 one, review I2);
-        // the notebook and the PDF keep their ids.
-        let (notebook_9e, pdf_9e, epub_9) = ids(9, 1, 1, 1);
+        // tst_canvas_gpu adds an EPUB (a 445 x 594 pt PDF beside the 612 x 792 one, review I2)
+        // and the image document (the seed bit, review round 4); the others keep their ids.
+        let (notebook_9e, pdf_9e, epub_9) = ids(9 | crate::app_core::seams::WITH_IMAGES, 1, 1, 1);
         assert_eq!(
             (
                 notebook_5.as_deref(),
@@ -2855,6 +3226,14 @@ mod tests {
                 Some(SEAM_PDF_9),
                 Some(SEAM_EPUB_9)
             )
+        );
+        assert_eq!(
+            crate::app_core::seams::image_document()
+                .unwrap()
+                .id
+                .0
+                .to_string(),
+            SEAM_IMAGES
         );
     }
 
@@ -3019,56 +3398,7 @@ mod tests {
         }
 
         fn png_solid(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
-            fn crc32(data: &[u8]) -> u32 {
-                let mut c = 0xFFFF_FFFF_u32;
-                for &b in data {
-                    c ^= u32::from(b);
-                    for _ in 0..8 {
-                        c = if c & 1 == 1 {
-                            0xEDB8_8320 ^ (c >> 1)
-                        } else {
-                            c >> 1
-                        };
-                    }
-                }
-                !c
-            }
-            fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
-                let mut body = kind.to_vec();
-                body.extend_from_slice(data);
-                out.extend_from_slice(&body);
-                out.extend_from_slice(&crc32(&body).to_be_bytes());
-            }
-            // Each row: filter byte 0 (none), then the pixels.
-            let row: Vec<u8> = std::iter::once(0)
-                .chain((0..w).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]))
-                .collect();
-            let raw: Vec<u8> = (0..h).flat_map(|_| row.iter().copied()).collect();
-            let (mut a, mut b) = (1_u32, 0_u32);
-            for &x in &raw {
-                a = (a + u32::from(x)) % 65_521;
-                b = (b + a) % 65_521;
-            }
-            // Stored deflate blocks of at most 65,535 bytes, the last one marked final.
-            let mut zlib = vec![0x78, 0x01];
-            let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-            for (i, block) in blocks.iter().enumerate() {
-                zlib.push(u8::from(i + 1 == blocks.len()));
-                let len = u16::try_from(block.len()).unwrap();
-                zlib.extend_from_slice(&len.to_le_bytes());
-                zlib.extend_from_slice(&(!len).to_le_bytes());
-                zlib.extend_from_slice(block);
-            }
-            zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-            let mut ihdr = w.to_be_bytes().to_vec();
-            ihdr.extend_from_slice(&h.to_be_bytes());
-            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-            let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-            chunk(&mut out, b"IHDR", &ihdr);
-            chunk(&mut out, b"IDAT", &zlib);
-            chunk(&mut out, b"IEND", &[]);
-            out
+            crate::app_core::seams::synthetic_png(w, h, |_, _| rgb)
         }
 
         fn note_page(
@@ -3113,6 +3443,120 @@ mod tests {
             let rm = RmFile::parse(rm).unwrap();
             let scene = rm.scene().unwrap();
             tessellate_page(&scene, &PenRegistry::builtin(), INK_TOLERANCE_PX, 1)
+        }
+
+        /// The regions `tests/cpp/tst_canvas_gpu.cpp` samples on the image seam document (page
+        /// units: x0, y0, x1, y1) and the colour each shows there.
+        const IMAGE_REGIONS: [([f32; 4], [u8; 3]); 7] = [
+            ([-290.0, 410.0, -10.0, 790.0], [220, 40, 40]), // kALeft
+            ([10.0, 410.0, 290.0, 590.0], [40, 160, 40]),   // kARightAboveB
+            ([110.0, 610.0, 290.0, 790.0], [40, 60, 220]),  // kBOverA
+            ([310.0, 610.0, 490.0, 790.0], [40, 60, 220]),  // kBTopBesideA
+            ([110.0, 810.0, 490.0, 990.0], [230, 200, 30]), // kBBottom
+            ([-490.0, 1210.0, -360.0, 1390.0], [220, 40, 40]), // kA2Left
+            ([-340.0, 1210.0, -210.0, 1390.0], [40, 160, 40]), // kA2Right
+        ];
+        /// Beside image A (kLeftOfA, kAboveA): neither of A's colours.
+        const BESIDE_A: [[f32; 4]; 2] = [
+            [-360.0, 410.0, -320.0, 790.0],
+            [-290.0, 340.0, 290.0, 380.0],
+        ];
+
+        /// How many points of a 5 × 5 grid over `region` show `rgb` (within 12 per channel).
+        fn grid_matches(img: &RgbaImage, region: [f32; 4], rgb: [u8; 3]) -> usize {
+            let mut matching = 0;
+            for i in 0..5_u8 {
+                for j in 0..5_u8 {
+                    let p = [
+                        region[0] + (region[2] - region[0]) * f32::from(i) / 4.0,
+                        region[1] + (region[3] - region[1]) * f32::from(j) / 4.0,
+                    ];
+                    let c = at(img, p);
+                    if c.iter().zip(rgb).all(|(&x, y)| x.abs_diff(y) <= 12) {
+                        matching += 1;
+                    }
+                }
+            }
+            matching
+        }
+
+        #[test]
+        fn the_image_seam_document_draws_what_the_canvas_test_expects() {
+            // Review round 4: the document tst_canvas_gpu draws. Its page places A, B and A again
+            // in that z-order, each asset is a file pl-logic's lookup finds and pl-render decodes,
+            // and pl-render's raster shows at the test's regions the colours the test expects of
+            // the GPU (B over A where they overlap).
+            let doc = crate::app_core::seams::image_document().unwrap();
+            let rm = doc
+                .files
+                .iter()
+                .find(|(n, _)| n.ends_with(".rm"))
+                .unwrap()
+                .1
+                .clone();
+            let ink = ink_of(&rm);
+            let quads: Vec<[[f32; 2]; 4]> = ink.images.iter().map(|p| p.quad).collect();
+            assert_eq!(
+                quads,
+                vec![
+                    [
+                        [-300.0, 400.0],
+                        [300.0, 400.0],
+                        [300.0, 800.0],
+                        [-300.0, 800.0]
+                    ],
+                    [
+                        [100.0, 600.0],
+                        [500.0, 600.0],
+                        [500.0, 1000.0],
+                        [100.0, 1000.0]
+                    ],
+                    [
+                        [-500.0, 1200.0],
+                        [-200.0, 1200.0],
+                        [-200.0, 1400.0],
+                        [-500.0, 1400.0]
+                    ],
+                ]
+            );
+            let (a, b) = (ink.images[0].asset, ink.images[1].asset);
+            assert_ne!(a, b);
+            assert_eq!(ink.images[2].asset, a, "A placed twice");
+            let meshes = u32::try_from(ink.meshes.len()).unwrap();
+            let before: Vec<u32> = ink.images.iter().map(|p| p.before_mesh).collect();
+            assert!(
+                before[0] > 0 && before[0] < meshes && before[1..] == [meshes, meshes],
+                "A between the strokes, B and A again above them: {before:?} of {meshes}"
+            );
+            let rows: Vec<pl_store::catalogue::FileRow> = doc
+                .files
+                .iter()
+                .map(|(name, bytes)| pl_store::catalogue::FileRow {
+                    name: name.clone(),
+                    hash: Hash::of(bytes),
+                    size: bytes.len() as u64,
+                    cached: true,
+                })
+                .collect();
+            let bytes_of = |asset: &[u8; 16]| -> Arc<[u8]> {
+                let row = asset_file(&rows, asset).expect("the asset's file");
+                let (_, bytes) = doc.files.iter().find(|(n, _)| *n == row.name).unwrap();
+                match decode_asset(bytes, PAGE_IMAGE_PIXELS) {
+                    DecodedAsset::Image(image) => assert_eq!((image.width, image.height), (64, 64)),
+                    _ => panic!("the asset decodes"),
+                }
+                Arc::from(bytes.as_slice())
+            };
+            let images = vec![(a, bytes_of(&a)), (b, bytes_of(&b))];
+            let img = raster(&note_page(rm, Vec::new(), images));
+            for (region, rgb) in IMAGE_REGIONS {
+                let n = grid_matches(&img, region, rgb);
+                assert!(n >= 20, "{region:?}: {n} of 25 show {rgb:?}");
+            }
+            for region in BESIDE_A {
+                assert_eq!(grid_matches(&img, region, IMAGE_REGIONS[0].1), 0);
+                assert_eq!(grid_matches(&img, region, IMAGE_REGIONS[1].1), 0);
+            }
         }
 
         fn hex(bytes: &[u8]) -> String {

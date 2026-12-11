@@ -128,6 +128,11 @@ macro_rules! cases {
                 setup: (),
                 run: |unit: ()| { let () = unit; pl_logic::logic::canvas::tile_rect(1404.0, 3, 2, 1, 512, 300) },
             }
+            canvas_asset_file_notebook => pl_logic::logic::canvas::asset_file {
+                // A 100-page notebook with 10 image assets: the last asset, found after 109 names.
+                setup: (0..110_u32).map(|k| pl_store::catalogue::FileRow { name: if k < 100 { format!("doc/{k:036}.rm") } else { format!("doc/page/{}.png", uuid::Uuid::from_u128(u128::from(k)).hyphenated()) }, hash: pl_format::ids::Hash::of(&k.to_le_bytes()), size: 1, cached: true }).collect::<Vec<pl_store::catalogue::FileRow>>(),
+                run: |files: &Vec<pl_store::catalogue::FileRow>| pl_logic::logic::canvas::asset_file(files, uuid::Uuid::from_u128(109).as_bytes()).is_some(),
+            }
             // --- end e11 ---
             // --- e12: typed text ---
             // --- end e12 ---

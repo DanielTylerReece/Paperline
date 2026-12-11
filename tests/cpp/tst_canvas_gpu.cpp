@@ -5,6 +5,7 @@
 #include <QtTest/QSignalSpy>
 
 #include <cmath>
+#include <cstdint>
 #include <memory>
 
 #include "pagecanvas.h"
@@ -17,6 +18,17 @@ namespace {
 const char *const kSeamNotebook9 = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
 const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
 const char *const kSeamEpub9 = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
+// The image document seam_library adds with the seed bit kWithImages (crates/pl_bridge/src/
+// app_core/seams.rs image_document; canvas.rs pins its id and checks pl-render's raster of it at
+// the regions below): a stroke, image A (left half red, right half green) at x -300..300,
+// y 400..800, a stroke, image B (top half blue, bottom half yellow) over A's lower right quarter at
+// x 100..500, y 600..1000, and A again at x -500..-200, y 1200..1400.
+const char *const kSeamImages = "1ba70726-7053-405c-bb1d-35c0ced29b0e";
+constexpr std::uint64_t kWithImages = std::uint64_t(1) << 63;
+const QColor kRed(220, 40, 40);
+const QColor kGreen(40, 160, 40);
+const QColor kBlue(40, 60, 220);
+const QColor kYellow(230, 200, 30);
 // Page units per point (pl-render geom UNITS_PER_PT).
 constexpr qreal kUnitsPerPt = 226.0 / 72.0;
 // The desk around the page: anything but white.
@@ -27,6 +39,9 @@ class TestCanvas : public PageCanvas
 public:
     using PageCanvas::gpuGeneration;
     using PageCanvas::gpuTileCount;
+    using PageCanvas::imageNodeCount;
+    using PageCanvas::imagesUploaded;
+    using PageCanvas::inkBatches;
     using PageCanvas::maxUploadsInOneFrame;
     using PageCanvas::pinnedTileBytes;
     using PageCanvas::releaseResources;
@@ -88,6 +103,67 @@ int darkInPage(const QImage &image, const QRectF &page)
     return dark;
 }
 
+// A 5 x 5 grid over `region` (page units) as drawn in `image`: how many grid points fall inside
+// the window, and how many of those are within 12 of `colour` in every channel.
+struct Share
+{
+    int visible = 0;
+    int matching = 0;
+};
+
+Share shareOf(
+    const QImage &image, const PageCanvas &canvas, const QRectF &region, const QColor &colour)
+{
+    Share share;
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            const QPointF page(
+                region.left() + region.width() * i / 4.0, region.top() + region.height() * j / 4.0);
+            const QPoint p = (canvas.pageToItem(page) * image.devicePixelRatio()).toPoint();
+            if (!image.rect().contains(p)) {
+                continue;
+            }
+            ++share.visible;
+            const QColor c = image.pixelColor(p);
+            if (std::abs(c.red() - colour.red()) <= 12 && std::abs(c.green() - colour.green()) <= 12
+                && std::abs(c.blue() - colour.blue()) <= 12) {
+                ++share.matching;
+            }
+        }
+    }
+    return share;
+}
+
+// At least `minVisible` grid points of `region` are in the window, and 80 % of those show
+// `colour` (a stroke of the page may cross a few).
+bool shows(const QImage &image, const PageCanvas &canvas, const QRectF &region,
+    const QColor &colour, int minVisible = 25)
+{
+    const Share share = shareOf(image, canvas, region, colour);
+    return share.visible >= minVisible && share.matching * 5 >= share.visible * 4;
+}
+
+// Image A's halves, B's halves and B over A, in page units (10 units inside each edge).
+const QRectF kALeft(QPointF(-290, 410), QPointF(-10, 790));
+const QRectF kARightAboveB(QPointF(10, 410), QPointF(290, 590));
+const QRectF kBOverA(QPointF(110, 610), QPointF(290, 790));
+const QRectF kBTopBesideA(QPointF(310, 610), QPointF(490, 790));
+const QRectF kBBottom(QPointF(110, 810), QPointF(490, 990));
+const QRectF kA2Left(QPointF(-490, 1210), QPointF(-360, 1390));
+const QRectF kA2Right(QPointF(-340, 1210), QPointF(-210, 1390));
+// Beside A: left of it and above it.
+const QRectF kLeftOfA(QPointF(-360, 410), QPointF(-320, 790));
+const QRectF kAboveA(QPointF(-290, 340), QPointF(290, 380));
+
+// Every region of the image document shows its colour.
+bool showsTheImages(const QImage &image, const PageCanvas &canvas)
+{
+    return shows(image, canvas, kALeft, kRed) && shows(image, canvas, kARightAboveB, kGreen)
+        && shows(image, canvas, kBOverA, kBlue) && shows(image, canvas, kBTopBesideA, kBlue)
+        && shows(image, canvas, kBBottom, kYellow) && shows(image, canvas, kA2Left, kRed)
+        && shows(image, canvas, kA2Right, kGreen);
+}
+
 // The fraction of pixels whose channels differ by more than 8.
 double differing(const QImage &a, const QImage &b)
 {
@@ -116,6 +192,7 @@ class TestCanvasGpu : public QObject
     quint64 m_notebook = 0;
     quint64 m_pdf = 0;
     quint64 m_epub = 0;
+    quint64 m_images = 0;
 
 private slots:
     void initTestCase()
@@ -123,11 +200,13 @@ private slots:
         if (!property("gpu").toBool()) {
             QSKIP("pixel tests run under scripts/test-gpu.sh");
         }
-        QVERIFY(paperline::bridge::seam_library(9, 1, 1, 1, 0));
+        // The seed bit adds the image document; the other documents keep their ids.
+        QVERIFY(paperline::bridge::seam_library(9 | kWithImages, 1, 1, 1, 0));
         m_notebook = paperline::bridge::seam_session(kSeamNotebook9);
         m_pdf = paperline::bridge::seam_session(kSeamPdf9);
         m_epub = paperline::bridge::seam_session(kSeamEpub9);
-        QVERIFY(m_notebook != 0 && m_pdf != 0 && m_epub != 0);
+        m_images = paperline::bridge::seam_session(kSeamImages);
+        QVERIFY(m_notebook != 0 && m_pdf != 0 && m_epub != 0 && m_images != 0);
     }
 
     void a_notebook_page_shows_its_ink()
@@ -242,6 +321,128 @@ private slots:
         view.canvas->zoomIn(); // × 1.95: two levels finer
         QTest::qWait(150); // the settle timer (SETTLE_MS = 100) has fired
         QTRY_VERIFY_WITH_TIMEOUT(view.settledTiles(3) > before, 20000);
+    }
+
+    void an_image_draws_at_its_quad()
+    {
+        // Review round 4: the ink job decodes the page's assets (pl-render) and PageCanvas draws
+        // them from the moved pixels, each placement at its quad, the right way up.
+        View view;
+        view.create(m_images);
+        QVERIFY(view.show());
+        QImage image;
+        QTRY_VERIFY_WITH_TIMEOUT((image = view.grab(), showsTheImages(image, *view.canvas)), 20000);
+        QVERIFY(shows(image, *view.canvas, kALeft, kRed));
+        QVERIFY(shows(image, *view.canvas, kARightAboveB, kGreen));
+        // Nothing of A outside its quad.
+        for (const QRectF &beside : {kLeftOfA, kAboveA}) {
+            QCOMPARE(shareOf(image, *view.canvas, beside, kRed).matching, 0);
+            QCOMPARE(shareOf(image, *view.canvas, beside, kGreen).matching, 0);
+        }
+        // A placed twice: one texture per asset, one node per placement.
+        QVERIFY(shows(image, *view.canvas, kA2Left, kRed));
+        QVERIFY(shows(image, *view.canvas, kA2Right, kGreen));
+        QCOMPARE(view.canvas->imagesUploaded(), 2);
+        QCOMPARE(view.canvas->imageNodeCount(), 3);
+        if (qEnvironmentVariable("PAPERLINE_SAVE_GRABS") == QLatin1String("1")) {
+            QVERIFY(image.save(QDir(QCoreApplication::applicationDirPath())
+                    .absoluteFilePath(QStringLiteral("../canvas-images.png"))));
+        }
+    }
+
+    void two_images_draw_in_z_order()
+    {
+        // B comes after A in the page's z-order: where they overlap, B shows.
+        View view;
+        view.create(m_images);
+        QVERIFY(view.show());
+        QImage image;
+        QTRY_VERIFY_WITH_TIMEOUT((image = view.grab(), showsTheImages(image, *view.canvas)), 20000);
+        QVERIFY(shows(image, *view.canvas, kBOverA, kBlue));
+        QCOMPARE(shareOf(image, *view.canvas, kBOverA, kGreen).matching, 0);
+        QVERIFY(shows(image, *view.canvas, kBTopBesideA, kBlue));
+        QVERIFY(shows(image, *view.canvas, kBBottom, kYellow));
+        QVERIFY(shows(image, *view.canvas, kALeft, kRed));
+    }
+
+    void images_stay_drawn_after_a_zoom_past_two()
+    {
+        // Past x2 the ink is tessellated again (a new ink job): the images it keeps keep their
+        // textures, so nothing is decoded or uploaded again, and they stay drawn.
+        View view;
+        view.create(m_images);
+        QVERIFY(view.show());
+        QTRY_VERIFY_WITH_TIMEOUT(showsTheImages(view.grab(), *view.canvas), 20000);
+        const int batches = view.canvas->inkBatches();
+        const int uploaded = view.canvas->imagesUploaded();
+        QCOMPARE(uploaded, 2);
+        view.canvas->zoomAt(2.5, view.canvas->pageToItem(QPointF(200, 700)));
+        QTRY_VERIFY_WITH_TIMEOUT((view.grab(), view.canvas->inkBatches() > batches), 20000);
+        QImage image;
+        QTRY_VERIFY_WITH_TIMEOUT((image = view.grab(),
+                                     shows(image, *view.canvas, kBOverA, kBlue)
+                                         && shows(image, *view.canvas, kARightAboveB, kGreen, 10)
+                                         && shows(image, *view.canvas, kBBottom, kYellow, 10)
+                                         && shows(image, *view.canvas, kALeft, kRed, 10)),
+            20000);
+        // A few more frames: the job's last image publish changes nothing.
+        for (int i = 0; i < 10; ++i) {
+            image = view.grab();
+            QTest::qWait(20);
+        }
+        QVERIFY(shows(image, *view.canvas, kBOverA, kBlue));
+        QCOMPARE(view.canvas->imagesUploaded(), uploaded);
+        QCOMPARE(view.canvas->imageNodeCount(), 3);
+    }
+
+    void images_return_after_release_resources()
+    {
+        // A device loss drops the textures and the decoded pixels are gone: the next ink job
+        // decodes the assets again and they are drawn from new textures.
+        View view;
+        view.create(m_images);
+        QVERIFY(view.show());
+        QTRY_VERIFY_WITH_TIMEOUT(showsTheImages(view.grab(), *view.canvas), 20000);
+        const int uploaded = view.canvas->imagesUploaded();
+        const int generation = view.canvas->gpuGeneration();
+        view.canvas->releaseResources();
+        QTRY_VERIFY_WITH_TIMEOUT((view.grab(), view.canvas->gpuGeneration() > generation), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(showsTheImages(view.grab(), *view.canvas), 20000);
+        QCOMPARE(view.canvas->imagesUploaded(), uploaded + 2);
+        QCOMPARE(view.canvas->imageNodeCount(), 3);
+    }
+
+    void a_canvas_made_again_for_a_session_gets_its_tiles()
+    {
+        // E10 review: the render pool keeps one view epoch per document, never lowers it and
+        // drops requests made under an older one. A canvas made again for a session an earlier
+        // canvas paged through starts above that epoch, so its first tiles come. The EPUB's PDF
+        // has 10 pages or more.
+        {
+            View first;
+            first.create(m_epub);
+            QVERIFY(first.show());
+            for (int page : {1, 2, 3}) {
+                first.canvas->setPage(page);
+                QCOMPARE(first.canvas->page(), page);
+                QVERIFY(first.settledTiles() > 0);
+            }
+        }
+        View second;
+        second.create(m_epub);
+        QCOMPARE(second.canvas->page(), 0);
+        QVERIFY(second.show());
+        // The synthetic page's grey bar (36 pt from the bottom, 24 pt high) at its centre.
+        const QPointF bar(0.0, (594.0 - 48.0) * kUnitsPerPt);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                const QImage image = second.grab();
+                const QPoint p
+                    = (second.canvas->pageToItem(bar) * image.devicePixelRatio()).toPoint();
+                return std::abs(qGray(image.pixel(p)) - 217) <= 10;
+            }(),
+            20000);
+        QVERIFY(second.canvas->gpuTileCount() > 0);
     }
 
     void device_loss_redraws()

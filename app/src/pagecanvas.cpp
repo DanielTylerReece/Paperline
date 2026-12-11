@@ -938,6 +938,21 @@ int PageCanvas::gpuGeneration() const
     return m_gpuGeneration;
 }
 
+int PageCanvas::inkBatches() const
+{
+    return m_inkBatches;
+}
+
+int PageCanvas::imagesUploaded() const
+{
+    return m_imagesUploaded;
+}
+
+int PageCanvas::imageNodeCount() const
+{
+    return m_imageNodeCount;
+}
+
 qint64 PageCanvas::pinnedTileBytes() const
 {
     return m_pinnedBytes;
@@ -1025,6 +1040,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         m_layerNodes.assign(kLayerCount, nullptr);
         m_inkOrder.clear();
         m_imageNodes.clear();
+        m_imageNodeCount = 0;
         m_highlightHash = 0;
         m_imageHash = 0;
         m_findHash = 0;
@@ -1135,6 +1151,7 @@ void PageCanvas::dropGpuNodes()
         delete image;
     }
     m_imageNodes.clear();
+    m_imageNodeCount = 0;
     m_inkOrder.clear();
     for (auto *tiles : {&m_nodes->prevTiles, &m_nodes->curTiles}) {
         for (QSGImageNode *node : std::as_const(*tiles)) {
@@ -1596,6 +1613,7 @@ void PageCanvas::syncInk()
         return;
     }
     m_inkBatch = true;
+    ++m_inkBatches;
     bool removed = false;
     for (const auto &ref : refs) {
         if (ref.removed) {
@@ -1753,6 +1771,7 @@ void PageCanvas::syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods)
             }
             texture->setFiltering(QSGTexture::Linear);
             m_imageTextures.insert(pod.id, texture);
+            ++m_imagesUploaded;
         }
         if (texture == nullptr) {
             continue;
@@ -1789,8 +1808,9 @@ void PageCanvas::syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods)
         } else {
             container->appendChildNode(node);
         }
-        m_imageNodes.insert(pod.id, node);
+        m_imageNodes.push_back(node);
     }
+    m_imageNodeCount = int(m_imageNodes.size());
     for (auto it = m_eraserLayers.cbegin(); it != m_eraserLayers.cend(); ++it) {
         it.value()->setImages(layerImages.take(it.key()));
     }

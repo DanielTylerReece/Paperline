@@ -7,6 +7,7 @@ use pl_render::geom::Rect;
 use pl_render::ink::{Blend, CORNER_FILL, InkMesh, InkVertex};
 use pl_render::pens::InkClass;
 use pl_render::pool::{TILE_PX, level_scale};
+use pl_store::catalogue::FileRow;
 
 /// GPU texture budget of the page tiles (spec §8.3: 192 MiB, LRU).
 pub const GPU_TILE_BUDGET: u64 = 192 << 20;
@@ -438,9 +439,71 @@ pub fn tile_rect(page_w: f32, level: i8, tx: u16, ty: u16, w_px: u32, h_px: u32)
     }
 }
 
+/// The file of image asset `asset` among a document's files (`files_of`, file order): the first
+/// whose name ends in `/<asset uuid>.png` or `/<asset uuid>.jpg`, the uuid lowercase and
+/// hyphenated (a page's assets beside its `.rm`, as `pl_format`'s fixtures name them). `None`
+/// when the document has no such file. The canvas (E11) and the export (E15) look assets up through this one
+/// definition and decode the blob with `pl_render::export::asset::decode_asset`.
+pub fn asset_file<'a>(files: &'a [FileRow], asset: &[u8; 16]) -> Option<&'a FileRow> {
+    let mut buf = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+    let id: &str = uuid::Uuid::from_bytes(*asset)
+        .hyphenated()
+        .encode_lower(&mut buf);
+    files.iter().find(|f| {
+        [".png", ".jpg"].iter().any(|ext| {
+            f.name
+                .strip_suffix(ext)
+                .and_then(|stem| stem.strip_suffix(id))
+                .is_some_and(|dir| dir.ends_with('/'))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(name: &str) -> FileRow {
+        FileRow {
+            name: name.to_owned(),
+            hash: pl_format::ids::Hash::of(name.as_bytes()),
+            size: 1,
+            cached: true,
+        }
+    }
+
+    #[test]
+    fn an_asset_is_the_png_or_jpg_named_by_its_uuid_beside_a_page() {
+        let a = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let b = uuid::Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
+        let c = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let files = [
+            file("doc.content"),
+            file("doc.metadata"),
+            file("doc/page.rm"),
+            file(&format!("{a}.png")), // no directory: not a page's asset
+            file(&format!("doc/page/x{a}.png")), // another name that ends in the uuid
+            file(&format!("doc/page/{c}.pdf")), // not an image extension
+            file(&format!("doc/page/{a}.png")),
+            file(&format!("doc/page/{b}.jpg")),
+            file(&format!("doc/other/{b}.png")), // a second file for b: the first in order wins
+            file(&format!(
+                "doc/page/{}.png",
+                c.hyphenated().to_string().to_uppercase()
+            )),
+        ];
+        let name =
+            |asset: &uuid::Uuid| asset_file(&files, asset.as_bytes()).map(|f| f.name.as_str());
+        assert_eq!(name(&a), Some(format!("doc/page/{a}.png").as_str()));
+        assert_eq!(name(&b), Some(format!("doc/page/{b}.jpg").as_str()));
+        assert_eq!(
+            name(&c),
+            None,
+            "a .pdf and an uppercase name are not its asset"
+        );
+        assert_eq!(name(&uuid::Uuid::nil()), None);
+        assert_eq!(asset_file(&[], a.as_bytes()), None);
+    }
 
     fn seg(p0: [f32; 2], p1: [f32; 2]) -> [InkVertex; 4] {
         std::array::from_fn(|i| InkVertex {

@@ -137,12 +137,17 @@ protected:
 
     // Test hooks: tile textures on the GPU after the last frame, the most tiles one frame
     // uploaded, every tile texture ever uploaded, how many times the GPU nodes were dropped and
-    // built again, the tile level of the last settled view, the bytes of tile textures pinned in
-    // the last frame, and the tile container's matrix.
+    // built again, the ink batches taken (take_ink handing anything over), every image texture
+    // ever uploaded, the image nodes drawn after the last frame (outside eraser layers), the tile
+    // level of the last settled view, the bytes of tile textures pinned in the last frame, and
+    // the tile container's matrix.
     int gpuTileCount() const;
     int maxUploadsInOneFrame() const;
     int tilesUploaded() const;
     int gpuGeneration() const;
+    int inkBatches() const;
+    int imagesUploaded() const;
+    int imageNodeCount() const;
     int tileLevel() const;
     qint64 pinnedTileBytes() const;
     QMatrix4x4 tileMatrix() const;
@@ -260,9 +265,13 @@ private:
     std::atomic<qint64> m_pinnedBytes{0};
     std::atomic<int> m_tilesUploaded{0};
     std::atomic<int> m_gpuGeneration{0};
+    std::atomic<int> m_inkBatches{0};
+    std::atomic<int> m_imagesUploaded{0};
+    std::atomic<int> m_imageNodeCount{0};
     std::vector<QSGNode *> m_layerNodes;
     std::vector<QSGNode *> m_inkOrder; // page ink nodes (no template) in take_ink order
-    QHash<quint64, QSGNode *> m_imageNodes;
+    // One node per placement: an asset placed twice on a page has one texture and two nodes.
+    std::vector<QSGNode *> m_imageNodes;
     QHash<quint64, QSGTexture *> m_imageTextures;
     bool m_inkBatch = false;
     std::size_t m_highlightHash = 0;
