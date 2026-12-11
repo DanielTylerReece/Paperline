@@ -5,6 +5,7 @@
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGGeometryNode>
+#include <QtQuick/QSGImageNode>
 #include <QtQuick/QSGTexture>
 #include <QtQuick/QSGTransformNode>
 
@@ -812,6 +813,43 @@ private slots:
                         .arg(got)
                         .arg(expected)));
         }
+    }
+
+    void an_uploaded_image_releases_its_pixels()
+    {
+        // Review round 3, minor 2: PageCanvas hands a decoded image to Qt as a QImage over the
+        // Rust buffer whose cleanup drops it (as tiles). Once the frame has uploaded the texture,
+        // Qt holds no reference to the QImage, so the cleanup has run: only the texture remains.
+        struct Held
+        {
+            std::vector<uchar> pixels = [] {
+                std::vector<uchar> px;
+                for (int k = 0; k < 16 * 16; ++k) {
+                    px.insert(px.end(), {0x40, 0x40, 0x40, 0x80}); // grey 128 at half alpha
+                }
+                return px;
+            }();
+            bool released = false;
+        };
+        auto *held = new Held;
+        Scene scene;
+        QVERIFY(scene.show(QPointF(0, 0), [&](QSGNode *root) {
+            QImage image(
+                held->pixels.data(), 16, 16, 16 * 4, QImage::Format_RGBA8888_Premultiplied,
+                [](void *p) { static_cast<Held *>(p)->released = true; }, held);
+            QSGTexture *texture = scene.window.createTextureFromImage(image);
+            image = QImage();
+            root->appendChildNode(new TextureOwner(texture));
+            QSGImageNode *node = scene.window.createImageNode();
+            node->setTexture(texture);
+            node->setRect(QRectF(10, 10, 64, 64));
+            root->appendChildNode(node);
+        }));
+        QTRY_VERIFY2(held->released, "the pixels were released after the upload");
+        // The texture still draws them: grey 128 at half alpha over white is 64 + 127 = 191.
+        const int g = scene.gray(QPointF(40, 40));
+        QVERIFY2(std::abs(g - 191) <= 6, qPrintable(QString::number(g)));
+        delete held;
     }
 
     void a_dense_pencil_stroke_matches_pl_render()

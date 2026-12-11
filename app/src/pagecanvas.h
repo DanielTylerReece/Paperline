@@ -199,7 +199,7 @@ private:
     int uploadTiles();
     void layoutTiles();
     void syncInk();
-    void syncImages();
+    void syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods);
     void syncHighlights();
     void syncOverlays();
     QSGNode *createMeshNode(const paperline::bridge::InkMeshRef &ref);
@@ -266,6 +266,7 @@ private:
     QHash<quint64, QSGTexture *> m_imageTextures;
     bool m_inkBatch = false;
     std::size_t m_highlightHash = 0;
+    std::size_t m_imageHash = 0;
     std::size_t m_findHash = 0;
     std::vector<paperline::bridge::QuadF> m_selection;
     std::vector<paperline::bridge::QuadF> m_hover;

@@ -1026,6 +1026,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         m_inkOrder.clear();
         m_imageNodes.clear();
         m_highlightHash = 0;
+        m_imageHash = 0;
         m_findHash = 0;
         m_overlaysDirty = true;
         m_haveCover = false;
@@ -1074,8 +1075,18 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     if (m_anchorsDirty.exchange(false)) {
         applyAnchors();
     }
-    if (m_inkBatch) {
-        syncImages();
+    // Images arrive after their page's ink, as each decodes (review round 3): looked at every
+    // frame, rebuilt when the ink or the page's images changed.
+    const rust::Vec<paperline::bridge::ImagePod> pods = m_backend->images(quint32(m_page));
+    std::size_t imageHash = pods.size();
+    for (const auto &pod : pods) {
+        imageHash
+            = qHashMulti(imageHash, pod.id, pod.width, pod.height, pod.before_mesh, pod.layer);
+    }
+    const bool imagesChanged = imageHash != m_imageHash;
+    if (m_inkBatch || imagesChanged) {
+        m_imageHash = imageHash;
+        syncImages(pods);
     }
     if (m_inkBatch) {
         syncHighlights();
@@ -1090,7 +1101,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     if (uploaded >= int(kMaxUploads)) {
         update(); // more tiles wait: the next frame takes the next eight
     }
-    if (m_inkBatch) {
+    if (m_inkBatch || imagesChanged) {
         m_inkBatch = false;
         // pagePartial and pageError follow the new ink and images (GUI thread).
         QMetaObject::invokeMethod(this, &PageCanvas::refreshStatus, Qt::QueuedConnection);
@@ -1141,6 +1152,7 @@ void PageCanvas::dropGpuNodes()
     m_nodes->highlights->geometry()->allocate(0);
     m_nodes->highlights->markDirty(QSGNode::DirtyGeometry);
     m_highlightHash = 0;
+    m_imageHash = 0;
     m_findHash = 0;
     m_overlaysDirty = true;
     m_haveCover = false;
@@ -1693,7 +1705,7 @@ void PageCanvas::dropEraserLayers()
     m_eraserLayers.clear();
 }
 
-void PageCanvas::syncImages()
+void PageCanvas::syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods)
 {
     QQuickWindow *win = window();
     for (QSGNode *image : std::as_const(m_imageNodes)) {
@@ -1702,8 +1714,8 @@ void PageCanvas::syncImages()
     }
     m_imageNodes.clear();
     // The ink job decoded the page's assets with pl-render, within the page's pixel budget (review
-    // I5): each pod names its decoded size, and image_bytes its premultiplied RGBA pixels.
-    const rust::Vec<paperline::bridge::ImagePod> pods = m_backend->images(quint32(m_page));
+    // I5): each pod names its decoded size; its premultiplied RGBA pixels are taken once by
+    // take_tile_buffer(pod.id), a move, and dropped when Qt has uploaded them (review round 3).
     QSet<quint64> live;
     QHash<std::uint8_t, std::vector<InkLayerNode::Image>> layerImages;
     for (const auto &pod : pods) {
@@ -1716,21 +1728,26 @@ void PageCanvas::syncImages()
         live.insert(pod.id);
         QSGTexture *texture = m_imageTextures.value(pod.id);
         if (texture == nullptr && win != nullptr) {
-            const rust::Slice<const std::uint8_t> px = m_backend->image_bytes(pod.id);
+            rust::Box<paperline::bridge::TileBuf> box = m_backend->take_tile_buffer(pod.id);
+            const rust::Slice<const std::uint8_t> px = paperline::bridge::tile_buf_pixels(*box);
             const qsizetype stride = qsizetype(pod.width) * 4;
             if (pod.width == 0 || pod.height == 0
                 || px.size() != std::size_t(stride) * pod.height) {
-                continue;
+                continue; // already taken (its texture was lost) or empty: the next job decodes it
             }
-            // One copy: the frame that owns the pixels may be replaced before Qt uploads them.
-            QImage image(int(pod.width), int(pod.height), QImage::Format_RGBA8888_Premultiplied);
-            if (image.isNull()) {
-                continue;
-            }
-            for (int y = 0; y < image.height(); ++y) {
-                std::memcpy(image.scanLine(y), px.data() + qsizetype(y) * stride, stride);
-            }
+            // The QImage owns the pixels until Qt has uploaded them; then its cleanup drops them,
+            // so only the texture holds the image (no copy, nothing resident beside it).
+            paperline::bridge::TileBuf *raw = box.into_raw();
+            QImage image(
+                px.data(), int(pod.width), int(pod.height), stride,
+                QImage::Format_RGBA8888_Premultiplied,
+                [](void *p) {
+                    (void)rust::Box<paperline::bridge::TileBuf>::from_raw(
+                        static_cast<paperline::bridge::TileBuf *>(p));
+                },
+                raw);
             texture = win->createTextureFromImage(image);
+            image = QImage();
             if (texture == nullptr) {
                 continue;
             }

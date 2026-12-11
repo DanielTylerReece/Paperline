@@ -420,16 +420,67 @@ impl PageCaches {
     }
 }
 
-/// An image asset of the current page, decoded by pl-render as the CPU raster decodes it
-/// (premultiplied RGBA).
+/// The bytes of decoded image pixels held on the Rust side, waiting for C++ to take them (review
+/// round 3: after the upload none stay resident).
+static RESIDENT_IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Image ids carry this bit, so `take_tile_buffer` tells an image's handle from a tile's.
+const IMAGE_HANDLE: u64 = 1 << 63;
+
+/// Decoded pixels (premultiplied RGBA), counted in [`RESIDENT_IMAGE_BYTES`] while they live.
+struct ImagePixels(Vec<u8>);
+
+impl ImagePixels {
+    fn new(data: Vec<u8>) -> ImagePixels {
+        RESIDENT_IMAGE_BYTES.fetch_add(data.len(), Ordering::AcqRel);
+        ImagePixels(data)
+    }
+}
+
+impl Drop for ImagePixels {
+    fn drop(&mut self) {
+        RESIDENT_IMAGE_BYTES.fetch_sub(self.0.len(), Ordering::AcqRel);
+    }
+}
+
+/// An image asset of the current page, decoded by pl-render as the CPU raster decodes it. Its
+/// pixels wait here until C++ takes them (`take_tile_buffer`, a move): after that only the GPU
+/// texture holds the image, and a device loss decodes it again (`invalidate_gpu`).
 struct FrameImage {
     id: u64,
     asset: [u8; 16],
-    image: Arc<RgbaImage>,
+    width: u32,
+    height: u32,
+    pixels: Mutex<Option<ImagePixels>>,
+}
+
+impl FrameImage {
+    fn decoded(id: u64, asset: [u8; 16], image: RgbaImage) -> FrameImage {
+        FrameImage {
+            id,
+            asset,
+            width: image.width,
+            height: image.height,
+            pixels: Mutex::new(Some(ImagePixels::new(image.data))),
+        }
+    }
+
+    fn pixel_count(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+/// The current page's decoded images, published by the ink job after its ink, as each decodes.
+struct PageImages {
+    page: u32,
+    images: Vec<Arc<FrameImage>>,
+    /// An asset of a shown layer was left out: past the page's decoded-pixel budget or
+    /// pl-render's per-image cap.
+    over_budget: bool,
 }
 
 /// Everything the ink job prepared for one page: the ink, which of its layers show, the template
-/// as meshes (template space), the per-mesh draw facts and the image assets.
+/// as meshes (template space) and the per-mesh draw facts. Its images follow in [`PageImages`].
 struct InkFrame {
     page: u32,
     ink: Option<Arc<PageInk>>,
@@ -444,10 +495,6 @@ struct InkFrame {
     anchors: Vec<i32>,
     /// Per mesh of `ink`: stroke starts when it is drawn per stroke (CA27), else `None`.
     starts: Vec<Option<Vec<u32>>>,
-    images: Vec<FrameImage>,
-    /// An image asset of a shown layer was left out: past the page's decoded-pixel budget or
-    /// pl-render's per-image cap.
-    images_over_budget: bool,
 }
 
 impl InkFrame {
@@ -461,8 +508,6 @@ impl InkFrame {
             template_over_budget: false,
             anchors: Vec::new(),
             starts: Vec::new(),
-            images: Vec::new(),
-            images_over_budget: false,
         }
     }
 
@@ -471,13 +516,6 @@ impl InkFrame {
             .get(usize::from(layer))
             .copied()
             .unwrap_or(true)
-    }
-
-    fn image_bytes(&self, id: u64) -> Option<&[u8]> {
-        self.images
-            .iter()
-            .find(|i| i.id == id)
-            .map(|i| i.image.data.as_slice())
     }
 }
 
@@ -504,8 +542,13 @@ struct Shared {
     built: Mutex<HashMap<u32, f32>>,
     /// The session's pages, hidden bits or find highlights changed (`pages_changed`).
     stale: AtomicBool,
-    /// Image ids, never reused within the canvas.
+    /// Image ids, never reused within the canvas (with [`IMAGE_HANDLE`] set).
     next_image: AtomicU64,
+    /// The current page's decoded images.
+    images: Mutex<Option<PageImages>>,
+    /// The GPU lost every texture (`invalidate_gpu`): the next ink job decodes its images again
+    /// instead of reusing ones whose pixels C++ already took.
+    images_lost: AtomicBool,
 }
 
 impl Shared {
@@ -529,8 +572,23 @@ impl Shared {
             ink_errors: Mutex::new(HashMap::new()),
             built: Mutex::new(HashMap::new()),
             stale: AtomicBool::new(false),
-            next_image: AtomicU64::new(1),
+            next_image: AtomicU64::new(IMAGE_HANDLE | 1),
+            images: Mutex::new(None),
+            images_lost: AtomicBool::new(false),
         })
+    }
+
+    /// Stores the page's images if job `epoch` is still current, and wakes the GUI.
+    fn publish_images(&self, images: PageImages, epoch: u64) -> bool {
+        {
+            let mut slot = lock(&self.images);
+            if self.ink_epoch.load(Ordering::Acquire) != epoch {
+                return false;
+            }
+            *slot = Some(images);
+        }
+        self.wake();
+        true
     }
 
     fn wake(&self) {
@@ -755,12 +813,24 @@ fn canvas_backend_for(session_id: u64) -> Box<CanvasBackend> {
 }
 
 fn tile_buf_pixels(buf: &TileBuf) -> &[u8] {
-    buf.0.as_ref().map_or(&[], |b| b.as_slice())
+    match &buf.0 {
+        Some(Pixels::Tile(b)) => b.as_slice(),
+        Some(Pixels::Image(p)) => &p.0,
+        None => &[],
+    }
 }
 
-/// The pixels of one tile, handed to C++ for upload: the pool's buffer itself (zero copies after
-/// the pool's single `memcpy`, CA23), dropped by the `QImage` cleanup function once Qt uploaded it.
-struct TileBuf(Option<Arc<PooledBuffer>>);
+/// What a `TileBuf` holds.
+enum Pixels {
+    /// A tile: the pool's buffer itself (zero copies after the pool's single `memcpy`, CA23).
+    Tile(Arc<PooledBuffer>),
+    /// A decoded image's premultiplied RGBA, moved out of its frame.
+    Image(ImagePixels),
+}
+
+/// The pixels of one tile or image, handed to C++ for upload and dropped by the `QImage` cleanup
+/// function once Qt uploaded them.
+struct TileBuf(Option<Pixels>);
 
 impl CanvasBackend {
     /// A backend for `link` (none: an inert backend whose every call returns an empty value).
@@ -1143,8 +1213,17 @@ impl CanvasBackend {
         out
     }
 
+    /// A tile's buffer by its `ReadyTile` handle, or an image's pixels by its `ImagePod.id`
+    /// ([`IMAGE_HANDLE`] set): moved out, so after the upload nothing stays on the Rust side.
     fn take_tile_buffer(&mut self, handle: u64) -> Box<TileBuf> {
-        Box::new(TileBuf(self.uploading.remove(&handle)))
+        if handle & IMAGE_HANDLE == 0 {
+            return Box::new(TileBuf(self.uploading.remove(&handle).map(Pixels::Tile)));
+        }
+        let pixels = lock(&self.shared.images).as_ref().and_then(|slot| {
+            let image = slot.images.iter().find(|i| i.id == handle)?;
+            lock(&image.pixels).take()
+        });
+        Box::new(TileBuf(pixels.map(Pixels::Image)))
     }
 
     fn take_ink(&mut self) -> Vec<InkMeshRef> {
@@ -1299,11 +1378,15 @@ impl CanvasBackend {
         let Some(ink) = &frame.ink else {
             return Vec::new();
         };
+        let slot = lock(&self.shared.images);
+        let Some(decoded) = slot.as_ref().filter(|i| i.page == page) else {
+            return Vec::new();
+        };
         ink.images
             .iter()
             .filter(|p| frame.layer_shown(p.layer))
             .filter_map(|p| {
-                let image = frame.images.iter().find(|i| i.asset == p.asset)?;
+                let image = decoded.images.iter().find(|i| i.asset == p.asset)?;
                 let [a, b, c, d] = p.quad;
                 Some(ImagePod {
                     id: image.id,
@@ -1315,18 +1398,17 @@ impl CanvasBackend {
                         self.sent_ink.partition_point(|&i| i < p.before_mesh),
                     )
                     .unwrap_or(u32::MAX),
-                    width: image.image.width,
-                    height: image.image.height,
+                    width: image.width,
+                    height: image.height,
                 })
             })
             .collect()
     }
 
-    fn image_bytes(&self, id: u64) -> &[u8] {
-        self.frame
-            .as_ref()
-            .and_then(|f| f.image_bytes(id))
-            .unwrap_or(&[])
+    /// Superseded (review round 3): an image's pixels are moved to C++ by
+    /// `take_tile_buffer(ImagePod.id)` and dropped once uploaded, so none stay here to borrow.
+    fn image_bytes(&self, _id: u64) -> &[u8] {
+        &[]
     }
 
     fn page_geometry(&self, page: u32) -> PageGeom {
@@ -1370,10 +1452,11 @@ impl CanvasBackend {
             .as_ref()
             .filter(|f| f.page == page)
             .is_some_and(|f| {
-                f.template_over_budget
-                    || f.images_over_budget
-                    || f.ink.as_ref().is_some_and(|i| i.over_budget)
-            });
+                f.template_over_budget || f.ink.as_ref().is_some_and(|i| i.over_budget)
+            })
+            || lock(&self.shared.images)
+                .as_ref()
+                .is_some_and(|i| i.page == page && i.over_budget);
         over_budget
             || app_core::seams::canvas_override()
                 .and_then(|v| v.get("pagePartial").and_then(serde_json::Value::as_bool))
@@ -1475,6 +1558,12 @@ impl CanvasBackend {
         if let Some(v) = self.view.take() {
             self.set_viewport(v.page, v.x, v.y, v.w, v.h, v.zoom, v.dpr, true);
         }
+        // The images' pixels went to textures that are gone: decode them again (a new job, whose
+        // ink comes from the mesh cache).
+        self.shared.images_lost.store(true, Ordering::Release);
+        if let (Some(link), Some(page)) = (self.link.clone(), self.page) {
+            self.start_ink(&link, page, self.built_zoom);
+        }
     }
 
     fn viewport_state(&self) -> ViewportStatePod {
@@ -1505,8 +1594,9 @@ impl Drop for CanvasBackend {
 }
 
 /// The ink job of one page (interactive pool): the page's scene, its ink (from the mesh cache, or
-/// tessellated and cached), the template meshes, the per-mesh draw facts and the image assets.
-/// Gives up as soon as a newer job starts.
+/// tessellated and cached), the template meshes and the per-mesh draw facts, published first; then
+/// the image assets, published as each decodes (review round 3). Gives up as soon as a newer job
+/// starts, between images too.
 fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u64, zoom_dpr: f32) {
     let (Some(shared), Some(link), Some(core)) =
         (shared.upgrade(), link.upgrade(), app_core::current())
@@ -1605,19 +1695,24 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
             Background::None | Background::Pdf { .. } => Vec::new(),
         };
     }
-    if let Some(ink) = frame.ink.clone()
-        && !ink.images.is_empty()
-    {
-        let previous = lock(&shared.frame).clone();
-        let (images, over) =
-            resolve_images(&shared, &core, &link, &ink, &frame, previous.as_deref());
-        frame.images = images;
-        frame.images_over_budget = over;
-    }
     if let Some(kind) = error {
         tracing::warn!(page, kind = %kind, "a page's ink could not be read");
     }
-    shared.publish(frame, epoch, error);
+    // The ink first (review round 3): strokes, template and highlights show while images decode.
+    let ink = frame.ink.clone();
+    let wanted: Vec<[u8; 16]> = ink.as_ref().map_or_else(Vec::new, |ink| {
+        let mut wanted = Vec::new();
+        for p in &ink.images {
+            if frame.layer_shown(p.layer) && !wanted.contains(&p.asset) {
+                wanted.push(p.asset);
+            }
+        }
+        wanted
+    });
+    if !shared.publish(frame, epoch, error) {
+        return;
+    }
+    resolve_images(&shared, &core, &link, page, epoch, &wanted);
 }
 
 /// The page's `.rm` blob, parsed; `None` while it is not downloaded. Errors are kinds only.
@@ -1635,33 +1730,27 @@ fn read_rm(
     }
 }
 
-/// The image assets `ink` places on a shown layer, decoded in z-order by pl-render on this
-/// job's thread (an app_core pool: controller ruling 2026-12-08) within [`PAGE_IMAGE_PIXELS`];
-/// also whether an asset was left out for the budget or pl-render's per-image cap. An asset's file
-/// is `…/<asset uuid>.png` or `.jpg` (the blob mapped, not copied); one that is not downloaded is
-/// left out until the next job. Assets of the previous frame keep their id and pixels.
+/// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread
+/// (an app_core pool: controller ruling 2026-12-08) and published as each decodes (review round
+/// 3). An asset's file is `…/<asset uuid>.png` or `.jpg` (the blob mapped, not copied); one that is
+/// not downloaded is left out until the next job. Images of the same page's previous publish keep
+/// their id (C++ keeps their texture), unless the GPU lost them since.
 fn resolve_images(
     shared: &Shared,
     core: &app_core::Core,
     link: &SessionLink,
-    ink: &PageInk,
-    frame: &InkFrame,
-    previous: Option<&InkFrame>,
-) -> (Vec<FrameImage>, bool) {
-    let mut wanted: Vec<[u8; 16]> = Vec::new();
-    for p in &ink.images {
-        if frame.layer_shown(p.layer) && !wanted.contains(&p.asset) {
-            wanted.push(p.asset);
-        }
-    }
+    page: u32,
+    epoch: u64,
+    wanted: &[[u8; 16]],
+) {
+    let previous = reusable_images(shared, page);
     let mut files = None;
-    admit_images(
-        &wanted,
-        |asset| {
-            previous
-                .and_then(|f| f.images.iter().find(|i| i.asset == *asset))
-                .map(|i| (i.id, Arc::clone(&i.image)))
-        },
+    publish_images(
+        shared,
+        epoch,
+        page,
+        wanted,
+        &previous,
         |asset| {
             let files = files.get_or_insert_with(|| {
                 core.sync
@@ -1678,57 +1767,89 @@ fn resolve_images(
             core.sync.blobs()?.get(&found.hash).ok().flatten()
         },
         decode_asset,
-        || shared.next_image.fetch_add(1, Ordering::Relaxed),
-    )
+    );
+}
+
+/// The images of `page`'s last publish a new job keeps (C++ holds their textures, or will take
+/// their pixels): none after the GPU lost its textures, so they are decoded again.
+fn reusable_images(shared: &Shared, page: u32) -> Vec<Arc<FrameImage>> {
+    if shared.images_lost.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    lock(&shared.images)
+        .as_ref()
+        .filter(|i| i.page == page)
+        .map(|i| i.images.clone())
+        .unwrap_or_default()
 }
 
 /// The decoded pixels one page's image assets may hold (review I5): one asset of pl-render's
 /// largest size, or several photos. Past it, an asset is left out and the page is partial.
 const PAGE_IMAGE_PIXELS: u64 = 1 << 26;
 
-/// `wanted` (z-order) as frame images within [`PAGE_IMAGE_PIXELS`]: each asset reuses the previous
-/// frame's pixels (`previous`) or is read (`bytes_of`, `None` when not downloaded) and decoded with
-/// the budget left as its bound, so an asset past it is refused from its header, before any
-/// decoding. Returns the images and whether one was left out for the budget or the per-image cap
-/// (an asset that does not decode is left out as the CPU raster leaves it out, not counted). The
-/// budget is spent anew by every ink job, so an asset left out is tried again as soon as a job runs
-/// without what crowded it out (a layer hidden, an earlier asset gone or undecodable).
-fn admit_images<B: AsRef<[u8]>>(
+/// Publishes `wanted` (z-order) as the page's images within [`PAGE_IMAGE_PIXELS`]: an asset of
+/// `previous` is kept (its pixels, or C++'s texture of them, still charged); another is read
+/// (`bytes_of`, `None` when not downloaded) and decoded with the budget left as its bound, so an
+/// asset past it is refused from its header. What is ready is published before each decode, and
+/// everything at the end; before each decode the job checks it is still current and stops when it
+/// is not (a page flipped past). An asset that does not decode is left out as the CPU raster leaves
+/// it out; one past the budget or the per-image cap marks the page partial. The budget is spent
+/// anew by every job, so an asset left out is tried again as soon as a job runs without what
+/// crowded it out (a layer hidden, an earlier asset gone or undecodable). Returns the decodes run.
+fn publish_images<B: AsRef<[u8]>>(
+    shared: &Shared,
+    epoch: u64,
+    page: u32,
     wanted: &[[u8; 16]],
-    mut previous: impl FnMut(&[u8; 16]) -> Option<(u64, Arc<RgbaImage>)>,
+    previous: &[Arc<FrameImage>],
     mut bytes_of: impl FnMut(&[u8; 16]) -> Option<B>,
     mut decode: impl FnMut(&[u8], u64) -> DecodedAsset,
-    mut next_id: impl FnMut() -> u64,
-) -> (Vec<FrameImage>, bool) {
-    let mut out = Vec::with_capacity(wanted.len());
+) -> usize {
+    let mut out: Vec<Arc<FrameImage>> = Vec::with_capacity(wanted.len());
     let mut used = 0_u64;
     let mut over = false;
-    let pixels = |image: &RgbaImage| u64::from(image.width) * u64::from(image.height);
+    let mut decodes = 0;
+    let mut published = None;
+    let publish = |out: &[Arc<FrameImage>], over: bool, published: &mut Option<usize>| {
+        if *published == Some(out.len()) {
+            return true;
+        }
+        *published = Some(out.len());
+        shared.publish_images(
+            PageImages {
+                page,
+                images: out.to_vec(),
+                over_budget: over,
+            },
+            epoch,
+        )
+    };
     for asset in wanted {
-        if let Some((id, image)) = previous(asset) {
-            if used + pixels(&image) > PAGE_IMAGE_PIXELS {
+        if let Some(image) = previous.iter().find(|i| i.asset == *asset) {
+            if used + image.pixel_count() > PAGE_IMAGE_PIXELS {
                 over = true;
                 continue;
             }
-            used += pixels(&image);
-            out.push(FrameImage {
-                id,
-                asset: *asset,
-                image,
-            });
+            used += image.pixel_count();
+            out.push(Arc::clone(image));
             continue;
         }
         let Some(bytes) = bytes_of(asset) else {
             continue;
         };
+        // What is ready shows now; a job that is no longer current (a page flipped past) stops
+        // here, before its next decode.
+        if shared.ink_epoch.load(Ordering::Acquire) != epoch || !publish(&out, over, &mut published)
+        {
+            return decodes;
+        }
+        decodes += 1;
         match decode(bytes.as_ref(), PAGE_IMAGE_PIXELS - used) {
             DecodedAsset::Image(image) => {
-                used += pixels(&image);
-                out.push(FrameImage {
-                    id: next_id(),
-                    asset: *asset,
-                    image: Arc::new(image),
-                });
+                let id = shared.next_image.fetch_add(1, Ordering::Relaxed) | IMAGE_HANDLE;
+                let image = FrameImage::decoded(id, *asset, image);
+                used += image.pixel_count();
+                out.push(Arc::new(image));
             }
             DecodedAsset::TooLarge { width, height } => {
                 tracing::warn!(
@@ -1742,7 +1863,9 @@ fn admit_images<B: AsRef<[u8]>>(
             DecodedAsset::NotAnImage => {}
         }
     }
-    (out, over)
+    published = None; // the last publish carries `over` whatever was published before
+    publish(&out, over, &mut published);
+    decodes
 }
 
 #[cfg(test)]
@@ -1872,8 +1995,6 @@ mod tests {
             template: vec![(quad(0xC3C3_C3FF, 0.0), vec![0, 1, 2, 2, 1, 3])],
             template_over_budget: false,
             anchors: vec![-1; n],
-            images: Vec::new(),
-            images_over_budget: false,
         }
     }
 
@@ -2013,7 +2134,13 @@ mod tests {
         assert_eq!(b.mesh_strokes(&refs[2]), &[0]);
         assert!(b.mesh_strokes(&refs[1]).is_empty());
         assert!(b.take_ink().is_empty(), "nothing new");
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
         b.invalidate_gpu();
+        assert_eq!(
+            b.shared.ink_epoch.load(Ordering::Acquire),
+            epoch + 1,
+            "a new ink job, which decodes the images again"
+        );
         let again = b.take_ink();
         assert_eq!(again.len(), 3, "every mesh again");
         assert!(
@@ -2026,7 +2153,8 @@ mod tests {
             "an old id names nothing"
         );
         let ink = page_ink(vec![mesh(0, InkClass::Translucent, Blend::Multiply)]);
-        assert!(b.shared.publish(frame(0, ink, vec![true]), 0, None));
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        assert!(b.shared.publish(frame(0, ink, vec![true]), epoch, None));
         let next = b.take_ink();
         assert_eq!(next.iter().filter(|r| r.removed).count(), 3);
         assert_eq!(next.iter().filter(|r| !r.removed).count(), 2);
@@ -2341,7 +2469,7 @@ mod tests {
         assert_eq!(b.shared.ink_epoch.load(Ordering::Acquire), first + 2);
     }
 
-    /// A decoded image of `w × h` whose pixels are not stored (admission reads only the size).
+    /// A decoded image of `w × h` whose pixels are not stored (the budget reads only the size).
     fn sized(w: u32, h: u32) -> RgbaImage {
         RgbaImage {
             width: w,
@@ -2351,27 +2479,40 @@ mod tests {
         }
     }
 
-    /// Admission with a fake decoder that "decodes" asset k (first byte) to `sizes[k]`, refusing
-    /// it from its size as `decode_asset` does; `undecodable` assets are not images.
+    /// `publish_images` on a fresh backend with a fake decoder that "decodes" asset k (its first
+    /// byte) to `sizes[k]`, refusing it from its size as `decode_asset` does; `undecodable` assets
+    /// are not images; `previous` (asset, w, h) are images of the page's last publish. Returns the
+    /// assets published, the over-budget flag and the decodes run.
     fn admit(
         wanted: &[u8],
         sizes: &[(u32, u32)],
         undecodable: &[u8],
         previous: &[(u8, u32, u32)],
     ) -> (Vec<u8>, bool, usize) {
-        let mut decoded = 0;
+        let link = pdf_link(1);
+        let b = backend(&link);
+        let previous: Vec<Arc<FrameImage>> = previous
+            .iter()
+            .map(|&(k, w, h)| {
+                Arc::new(FrameImage {
+                    id: IMAGE_HANDLE | u64::from(k),
+                    asset: [k; 16],
+                    width: w,
+                    height: h,
+                    pixels: Mutex::new(None),
+                })
+            })
+            .collect();
         let wanted: Vec<[u8; 16]> = wanted.iter().map(|&k| [k; 16]).collect();
-        let (images, over) = admit_images(
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let decodes = publish_images(
+            &b.shared,
+            epoch,
+            0,
             &wanted,
-            |asset| {
-                previous
-                    .iter()
-                    .find(|p| p.0 == asset[0])
-                    .map(|p| (u64::from(p.0), Arc::new(sized(p.1, p.2))))
-            },
+            &previous,
             |asset| Some(vec![asset[0]]),
             |bytes, max| {
-                decoded += 1;
                 let k = bytes[0];
                 if undecodable.contains(&k) {
                     return DecodedAsset::NotAnImage;
@@ -2386,9 +2527,14 @@ mod tests {
                     DecodedAsset::Image(sized(w, h))
                 }
             },
-            || 0,
         );
-        (images.iter().map(|i| i.asset[0]).collect(), over, decoded)
+        let slot = lock(&b.shared.images);
+        let slot = slot.as_ref().unwrap();
+        (
+            slot.images.iter().map(|i| i.asset[0]).collect(),
+            slot.over_budget,
+            decodes,
+        )
     }
 
     #[test]
@@ -2401,10 +2547,9 @@ mod tests {
         assert_eq!(kept, vec![0, 1, 2, 3, 4, 6]);
         assert!(over, "the page is partial");
         // Exactly the budget fits.
-        let exact = [(8192, 8192)];
-        assert_eq!(admit(&[0], &exact, &[], &[]), (vec![0], false, 1));
+        assert_eq!(admit(&[0], &[(8192, 8192)], &[], &[]), (vec![0], false, 1));
         assert_eq!(admit(&[0, 1], &[(8192, 8192), (1, 1)], &[], &[]).0, vec![0]);
-        // The previous frame's pixels are reused, not decoded again, and still charged.
+        // The previous publish's images are kept, not decoded again, and still charged.
         let (kept, over, decoded) =
             admit(&[0, 1], &[(8192, 8192), (8, 8)], &[], &[(0, 8192, 8192)]);
         assert_eq!((kept, over, decoded), (vec![0], true, 1));
@@ -2421,11 +2566,9 @@ mod tests {
         assert_eq!(admit(&[0, 1], &sizes, &[0], &[]), (vec![1], false, 2));
     }
 
-    #[test]
-    fn images_hand_over_their_decoded_size_and_premultiplied_pixels() {
-        let link = pdf_link(1);
-        let mut b = backend(&link);
-        view(&mut b, 0);
+    /// A page with one stroke and one image placement of asset `[7; 16]`, published as the ink
+    /// job publishes its ink.
+    fn ink_with_an_image(b: &CanvasBackend) -> u64 {
         let mut ink = page_ink(vec![mesh(0, InkClass::Capsule, Blend::Normal)]);
         ink.images = vec![pl_render::ink::ImagePlacement {
             asset: [7; 16],
@@ -2433,41 +2576,189 @@ mod tests {
             layer: 0,
             before_mesh: 1,
         }];
-        let png = gpu_pins::png_rgb(3, 2, [200, 100, 50]);
-        let DecodedAsset::Image(decoded) = decode_asset(&png, PAGE_IMAGE_PIXELS) else {
-            panic!("the PNG decodes");
-        };
-        let mut f = frame(0, ink, vec![true]);
-        f.images = vec![FrameImage {
-            id: 41,
-            asset: [7; 16],
-            image: Arc::new(decoded),
-        }];
         let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
-        assert!(b.shared.publish(f, epoch, None));
-        assert_eq!(b.take_ink().len(), 2, "template chunk and mesh");
+        assert!(b.shared.publish(frame(0, ink, vec![true]), epoch, None));
+        epoch
+    }
+
+    #[test]
+    fn strokes_show_while_an_image_decode_is_pending() {
+        // Review round 3, minor 1: the ink is published first; the image follows when decoded.
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let epoch = ink_with_an_image(&b);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        let shared = Arc::clone(&b.shared);
+        let job = std::thread::spawn(move || {
+            publish_images(
+                &shared,
+                epoch,
+                0,
+                &[[7; 16]],
+                &[],
+                |_| Some(gpu_pins::png_rgb(3, 2, [200, 100, 50])),
+                |bytes, max| {
+                    gate_rx.recv().unwrap(); // the decode waits here
+                    decode_asset(bytes, max)
+                },
+            )
+        });
+        let refs = b.take_ink();
+        assert_eq!(
+            refs.len(),
+            2,
+            "the stroke and the template, with the decode pending"
+        );
+        assert!(b.images(0).is_empty(), "no image yet");
+        gate_tx.send(()).unwrap();
+        assert_eq!(job.join().unwrap(), 1);
         let pods = b.images(0);
-        assert_eq!(pods.len(), 1);
-        assert_eq!((pods[0].id, pods[0].width, pods[0].height), (41, 3, 2));
-        assert_eq!(pods[0].before_mesh, 1);
-        let px = b.image_bytes(41);
-        assert_eq!(px.len(), 3 * 2 * 4, "width x height RGBA");
-        assert_eq!(&px[..4], &[200, 100, 50, 255]);
-        assert!(b.image_bytes(42).is_empty());
+        assert_eq!(pods.len(), 1, "the image after its decode");
+        assert_eq!((pods[0].width, pods[0].height), (3, 2));
+        assert!(
+            b.take_ink().is_empty(),
+            "an image publish hands no ink over again"
+        );
+    }
+
+    #[test]
+    fn a_job_for_a_page_flipped_past_stops_after_the_current_image() {
+        let link = pdf_link(1);
+        let b = backend(&link);
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let mut decodes = 0;
+        let ran = publish_images(
+            &b.shared,
+            epoch,
+            0,
+            &[[1; 16], [2; 16], [3; 16]],
+            &[],
+            |asset| Some(vec![asset[0]]),
+            |_, _| {
+                decodes += 1;
+                // The user flips to the next page while this asset decodes.
+                b.shared.ink_epoch.fetch_add(1, Ordering::AcqRel);
+                DecodedAsset::Image(sized(4, 4))
+            },
+        );
+        assert_eq!((ran, decodes), (1, 1), "no decode after the job went stale");
+        assert!(
+            lock(&b.shared.images)
+                .as_ref()
+                .is_some_and(|i| i.images.is_empty()),
+            "and nothing it decoded published"
+        );
+        // Positive control: a current job decodes all three.
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let ran = publish_images(
+            &b.shared,
+            epoch,
+            0,
+            &[[1; 16], [2; 16], [3; 16]],
+            &[],
+            |asset| Some(vec![asset[0]]),
+            |_, _| DecodedAsset::Image(sized(4, 4)),
+        );
+        assert_eq!(ran, 3);
+    }
+
+    #[test]
+    fn decoded_pixels_leave_the_rust_side_once_taken_and_device_loss_decodes_again() {
+        // Review round 3, minor 2. Images decode to pixels held until C++ takes them (a move into
+        // the TileBuf it uploads from); dropping that buffer (the QImage cleanup after the upload)
+        // leaves none resident. After a device loss the next job decodes the images again.
+        let base = RESIDENT_IMAGE_BYTES.load(Ordering::Acquire);
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let epoch = ink_with_an_image(&b);
+        assert_eq!(b.take_ink().len(), 2);
+        let png = gpu_pins::png_rgb(3, 2, [200, 100, 50]);
+        let decode_once = |b: &CanvasBackend, epoch: u64, previous: &[Arc<FrameImage>]| {
+            publish_images(
+                &b.shared,
+                epoch,
+                0,
+                &[[7; 16]],
+                previous,
+                |_| Some(png.clone()),
+                decode_asset,
+            )
+        };
+        assert_eq!(decode_once(&b, epoch, &[]), 1);
+        assert_eq!(
+            RESIDENT_IMAGE_BYTES.load(Ordering::Acquire),
+            base + 3 * 2 * 4
+        );
+        let pod = b.images(0)[0];
+        assert!(pod.id & IMAGE_HANDLE != 0);
+        let buf = b.take_tile_buffer(pod.id);
+        assert_eq!(
+            &tile_buf_pixels(&buf)[..4],
+            &[200, 100, 50, 255],
+            "premultiplied RGBA"
+        );
+        assert_eq!(tile_buf_pixels(&buf).len(), 3 * 2 * 4);
+        assert!(
+            tile_buf_pixels(&b.take_tile_buffer(pod.id)).is_empty(),
+            "taken once"
+        );
+        assert_eq!(
+            RESIDENT_IMAGE_BYTES.load(Ordering::Acquire),
+            base + 3 * 2 * 4,
+            "held by the buffer until Qt uploads it"
+        );
+        drop(buf);
+        assert_eq!(
+            RESIDENT_IMAGE_BYTES.load(Ordering::Acquire),
+            base,
+            "none after the upload"
+        );
+        // A new job for the page keeps the image (C++ keeps its texture): same id, no decode.
+        let kept = reusable_images(&b.shared, 0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(decode_once(&b, epoch, &kept), 0);
+        assert_eq!(b.images(0)[0].id, pod.id);
+        // Device loss: the textures are gone, so the next job decodes again, under a new id.
+        b.invalidate_gpu();
+        let previous = reusable_images(&b.shared, 0);
+        assert!(previous.is_empty(), "nothing kept after a device loss");
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let _ = ink_with_an_image(&b);
+        assert_eq!(decode_once(&b, epoch, &previous), 1);
+        let restored = b.images(0);
+        assert_eq!(restored.len(), 1);
+        assert_ne!(restored[0].id, pod.id);
+        assert_eq!(
+            tile_buf_pixels(&b.take_tile_buffer(restored[0].id)).len(),
+            3 * 2 * 4
+        );
+        assert_eq!(RESIDENT_IMAGE_BYTES.load(Ordering::Acquire), base);
     }
 
     #[test]
     fn page_partial_follows_images_left_out() {
         let link = pdf_link(1);
         let b = backend(&link);
-        let mut f = frame(0, page_ink(Vec::new()), Vec::new());
-        f.images_over_budget = true;
-        assert!(b.shared.publish(f, 0, None));
+        assert!(b.shared.publish_images(
+            PageImages {
+                page: 0,
+                images: Vec::new(),
+                over_budget: true
+            },
+            0
+        ));
         assert!(b.page_partial(0));
-        assert!(
-            b.shared
-                .publish(frame(0, page_ink(Vec::new()), Vec::new()), 0, None)
-        );
+        assert!(!b.page_partial(1), "only that page");
+        assert!(b.shared.publish_images(
+            PageImages {
+                page: 0,
+                images: Vec::new(),
+                over_budget: false
+            },
+            0
+        ));
         assert!(!b.page_partial(0), "positive control");
     }
 
