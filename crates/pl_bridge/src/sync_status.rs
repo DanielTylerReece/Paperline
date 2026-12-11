@@ -13,6 +13,7 @@ use cxx_qt_lib::QString;
 
 use crate::app_core::{self, seams};
 use crate::logic::SettingsAccess;
+use crate::logic::pairing::flow::PairedCache;
 use crate::logic::pairing::{self, EngineGate, StatusEvent, StatusInputs, StatusView};
 use crate::logic::shortcuts::WriteTracker;
 use crate::notify::GuiNotifier;
@@ -139,9 +140,8 @@ pub struct SyncStatusRust {
     gate: EngineGate,
     /// `dismissCloudLimitWarning` was called (the setting may not be stored yet).
     warning_dismissed: bool,
-    /// The `sync.paired` value this object wrote, until the settings snapshot holds it (so a drain
-    /// before the settings actor applies it neither reads the old value nor writes it again).
-    paired_written: Option<bool>,
+    /// The last known pairing: this object's `sync.paired` write until the settings hold it.
+    paired_cache: PairedCache,
     /// The view the properties show.
     shown: StatusView,
 }
@@ -241,12 +241,9 @@ impl qobject::SyncStatus {
                     }
                 }
             }
-            // The last known pairing: this object's own write until the settings hold it.
-            let stored = settings.get_bool(pairing::PAIRED_KEY).unwrap_or_default();
-            if rust.paired_written == Some(stored) {
-                rust.paired_written = None;
-            }
-            inputs.cached_paired = rust.paired_written.unwrap_or(stored);
+            inputs.cached_paired = rust
+                .paired_cache
+                .known(settings.get_bool(pairing::PAIRED_KEY).unwrap_or_default());
             inputs.server = pairing::configured_server(&settings);
             inputs.warning_dismissed = rust.warning_dismissed
                 || settings
@@ -264,7 +261,7 @@ impl qobject::SyncStatus {
                 Box::new(move |s| s.set_bool(pairing::PAIRED_KEY, paired)),
             )
         {
-            self.as_mut().rust_mut().paired_written = Some(paired);
+            self.as_mut().rust_mut().paired_cache.wrote(paired);
         }
         let mut view = view;
         if let Some(seam) = seams::sync_override() {

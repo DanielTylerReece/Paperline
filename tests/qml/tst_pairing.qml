@@ -74,12 +74,30 @@ TestCase {
         compare(PairingController.probeMessage, "");
     }
 
+    // Each refusal says why (E4 fix round 1); the fingerprint shown stays as it was.
     function test_a_ca_file_that_cannot_be_read_is_not_trusted() {
         PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
         PairingController.trustCa("/nonexistent/paperline-test-ca.pem");
         tryCompare(PairingController, "probeState", "tls");
-        compare(PairingController.probeMessage, "probeTls");
+        compare(PairingController.probeMessage, "caUnreadable");
         compare(PairingController.caFingerprint, "");
+    }
+
+    function test_a_directory_is_not_a_ca_file() {
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        PairingController.trustCa("/");
+        tryCompare(PairingController, "probeMessage", "caNotAFile");
+        compare(PairingController.probeState, "tls");
+    }
+
+    function test_the_same_server_again_changes_nothing() {
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        PairingController.pair("abc");
+        compare(PairingController.pairMessage, "codeIncomplete");
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        compare(PairingController.pairMessage, "codeIncomplete", "no reset for the server already shown");
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:7");
+        compare(PairingController.pairMessage, "", "another server resets the pairing line");
     }
 
     // No assertion inside a benchmark: QuickTest repeats a benchmark whose check fails without end

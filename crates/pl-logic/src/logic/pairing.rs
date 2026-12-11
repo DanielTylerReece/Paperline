@@ -6,10 +6,6 @@
 //!
 //! **Message ids.** Rust hands QML stable ids; [`message_text`] is the one English table of this
 //! task, and QML shows each id through `qsTr` (E2's `Gates`).
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,10 +14,13 @@ use pl_store::settings::Settings;
 use pl_sync::auth::{AccountInfo, Auth, ProbeResult};
 use pl_sync::engine::{PairError, SyncEvent, SyncNotice, SyncStatusSnapshot};
 use pl_sync::error::SyncError;
-use pl_sync::http::{Http, HttpConfig, validate_ca_pem};
+use pl_sync::http::{Http, HttpConfig};
 use pl_sync::server::{ServerKind, cloud_limit_warning};
 
 use super::shortcuts::MAX_SETTING_BYTES;
+
+pub mod ca;
+pub mod flow;
 
 /// `server.kind`: `rmfakecloud` or `official`.
 pub const KIND_KEY: &str = "server.kind";
@@ -44,11 +43,6 @@ const CODE_LEN: usize = 8;
 /// The most UTF-16 units of typed or pasted text the bridge reads for a code; the rest is never
 /// copied.
 pub const MAX_CODE_INPUT: usize = 256;
-/// The largest CA file `trustCa` reads (a CA certificate is about 1-2 KiB).
-pub const MAX_TRUSTED_CA_BYTES: u64 = 64 << 10;
-/// The largest `server.ca_path` file read for a probe or a fingerprint: the bound the sync hub
-/// reads it with, so the probe and the engine trust the same file.
-pub const MAX_CA_FILE_BYTES: u64 = 1 << 20;
 /// The probe's connect and read timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -139,11 +133,10 @@ pub fn stored_server(kind: Option<&str>, url: Option<&str>) -> ServerChoice {
     })
 }
 
-/// Whether `settings` already name `choice` (then nothing is written and the engine is kept).
-pub fn server_unchanged(settings: &Settings, choice: &ServerChoice) -> bool {
-    settings.get_str(KIND_KEY).as_deref() == Some(choice.kind)
-        && (choice.kind == "official"
-            || settings.get_str(URL_KEY).as_deref() == Some(choice.url.as_str()))
+/// Whether `a` and `b` name the same server (the official cloud has no address of its own). A
+/// choice the same as the one `PairingController` last issued changes nothing.
+pub fn same_server(a: &ServerChoice, b: &ServerChoice) -> bool {
+    a.kind == b.kind && (a.kind == "official" || a.url == b.url)
 }
 
 /// Stores `choice`: `server.kind`, and `server.url` for a self-hosted server. Choosing the official
@@ -242,17 +235,6 @@ pub fn pair_view(event: &PairError) -> (&'static str, &'static str) {
     }
 }
 
-/// What a sync event says about a pairing `PairingController` asked for: `Paired` succeeded,
-/// `PairFailed` and `Sync10Refused` failed; every other event is not about it.
-pub fn pair_event(event: &SyncEvent) -> Option<(&'static str, &'static str)> {
-    match event {
-        SyncEvent::Paired(_) => Some(("paired", "")),
-        SyncEvent::PairFailed(error) => Some(pair_view(error)),
-        SyncEvent::Sync10Refused => Some(("sync10", "sync10")),
-        _ => None,
-    }
-}
-
 /// The notice id for the status line. The snapshot carries one notice (pl-sync picks it; B6f
 /// gives `KeyringUnreadable` the top precedence); without one, a paired app whose server is not
 /// reachable is offline.
@@ -274,8 +256,11 @@ pub fn notice_id(notice: Option<&SyncNotice>, connected: bool, paired: bool) -> 
     }
 }
 
-/// Every message id of this task and its English text ("spec" ones verbatim, the rest plan
-/// wording, OD-E1-1). `keyringLocked` is E2's `Gates.notice` text exactly (CA57).
+/// Every message id of this task and its English text: one text per id, equal to E2's
+/// `Gates.notice` or `Gates.pairing` text for it (`tst_sync_status` compares every id). "spec" ones
+/// are verbatim (`emptyAccount` is spec §4.3's States text, `sync10` spec §4.3 plus the plan's fix
+/// sentence; controller ruling 2026-12-11), the rest plan wording (OD-E1-1); `keyringLocked` is
+/// CA57's.
 const MESSAGES: &[(&str, &str)] = &[
     ("probeOk", "Server answered: rmfakecloud"),
     (
@@ -295,10 +280,32 @@ const MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "sync10",
-        "This account uses sync 1.0, which Paperline cannot read. Turn on sync 1.5 for it on the server, then press Sync now.",
+        "This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then press Sync now.",
     ),
     ("noServer", "Choose a server first."),
-    ("pairError", "Pairing failed (server answered %1)."),
+    // Why "Trust this CA" refused a file (`ca::trust_ca_file`; plan wording).
+    ("caUnreadable", "This file could not be read."),
+    (
+        "caNotAFile",
+        "This is not a file. Choose the CA certificate file.",
+    ),
+    (
+        "caTooLarge",
+        "This file is too large to be a CA certificate.",
+    ),
+    ("caInvalid", "This file does not hold a PEM certificate."),
+    (
+        "caMultiple",
+        "This file holds more than one certificate or key. Choose a file with the CA certificate alone, so the fingerprint shown is everything that is trusted.",
+    ),
+    (
+        "caNotStored",
+        "The certificate could not be saved on this computer.",
+    ),
+    (
+        "pairError",
+        "Pairing failed. Check the server and try again.",
+    ),
     ("offline", "Offline"),
     ("serverBusy", "Server busy, retrying"),
     ("rePairNeeded", "Re-pair needed"),
@@ -309,7 +316,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("tlsUntrusted", "The server's certificate is not trusted"),
     (
         "emptyAccount",
-        "No documents yet: has your tablet synced to this server?",
+        "No documents yet. Has your tablet synced to this server?",
     ),
     (
         "localDataNewer",
@@ -715,134 +722,11 @@ pub fn apply_override(view: &mut StatusView, json: &serde_json::Value) {
     }
 }
 
-/// Why a CA file could not be read.
-enum ReadError {
-    /// Larger than the bound.
-    TooLarge,
-    /// Missing, not a regular file, or unreadable.
-    Unreadable,
-}
-
-/// The bytes of the regular file at `path`, at most `max`. Anything but a regular file (a FIFO
-/// would block the reader forever, a device never ends) is refused before it is opened.
-fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
-    let is_file = std::fs::metadata(path)
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    if !is_file {
-        return Err(ReadError::Unreadable);
-    }
-    let file = File::open(path).map_err(|_| ReadError::Unreadable)?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(ReadError::Unreadable);
-    }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ReadError::Unreadable)?;
-    if bytes.len() as u64 > max {
-        return Err(ReadError::TooLarge);
-    }
-    Ok(bytes)
-}
-
-/// The configured CA file's bytes (at most `MAX_CA_FILE_BYTES`) for a probe; `None` when it cannot
-/// be read, as the engine then trusts the system roots only.
-pub fn ca_bytes(path: &Path) -> Option<Vec<u8>> {
-    read_bounded(path, MAX_CA_FILE_BYTES).ok()
-}
-
-/// The SHA-256 fingerprint of the configured CA file's first certificate (spec §4.7 "custom CA
-/// certificate (with fingerprint)"); an error kind (`caUnreadable`, `caTooLarge`, `caInvalid`) for
-/// the log otherwise.
-pub fn ca_fingerprint(path: &Path) -> Result<String, &'static str> {
-    let pem = read_bounded(path, MAX_CA_FILE_BYTES).map_err(read_error_kind)?;
-    validate_ca_pem(&pem).map_err(|_| "caInvalid")
-}
-
-fn read_error_kind(error: ReadError) -> &'static str {
-    match error {
-        ReadError::TooLarge => "caTooLarge",
-        ReadError::Unreadable => "caUnreadable",
-    }
-}
-
-/// Trusts the CA file at `source`: reads it (at most `MAX_TRUSTED_CA_BYTES`, `caTooLarge`
-/// otherwise), checks it as the HTTP client will (`validate_ca_pem`, `caInvalid`) and keeps a copy
-/// as `<ca_dir>/<fingerprint>.pem` (directory 0700, file 0600; `caNotStored` when that fails).
-/// Returns the fingerprint and the copy's path. A copy with that name and the same bytes is kept as
-/// it is; one with other bytes (another bundle that starts with the same certificate) is replaced
-/// atomically. Errors are kinds for the log, never a path.
-pub fn trust_ca_file(source: &Path, ca_dir: &Path) -> Result<(String, PathBuf), &'static str> {
-    let pem = read_bounded(source, MAX_TRUSTED_CA_BYTES).map_err(read_error_kind)?;
-    let fingerprint = validate_ca_pem(&pem).map_err(|_| "caInvalid")?;
-    let stored = store_ca(ca_dir, &fingerprint, &pem).map_err(|_| "caNotStored")?;
-    Ok((fingerprint, stored))
-}
-
-/// Writes `pem` as `<dir>/<fingerprint>.pem` (see [`trust_ca_file`]).
-fn store_ca(dir: &Path, fingerprint: &str, pem: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::{Error, ErrorKind};
-    let hex = fingerprint.len() == 64
-        && fingerprint
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !hex {
-        return Err(Error::from(ErrorKind::InvalidInput));
-    }
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    // The directory itself, never a symbolic link to one elsewhere.
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(Error::from(ErrorKind::InvalidInput));
-    }
-    std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-    let target = dir.join(format!("{fingerprint}.pem"));
-    match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() => {
-            if read_bounded(&target, MAX_TRUSTED_CA_BYTES).is_ok_and(|kept| kept == pem) {
-                return Ok(target);
-            }
-        }
-        // A link or a directory where the copy goes is not ours to replace.
-        Ok(_) => return Err(Error::from(ErrorKind::InvalidInput)),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let temporary = dir.join(format!(".{fingerprint}.pem.tmp"));
-    // A leftover of an interrupted copy (the directory is this app's own).
-    let _ = std::fs::remove_file(&temporary);
-    let written = write_then_rename(dir, &temporary, &target, pem);
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written.map(|()| target)
-}
-
-/// Writes `bytes` to the new file `temporary` (0600), syncs it, renames it to `target` and syncs
-/// `dir`, so a crash leaves either the old copy or the new one.
-fn write_then_rename(
-    dir: &Path,
-    temporary: &Path,
-    target: &Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(temporary, target)?;
-    File::open(dir)?.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pl_sync::engine::{PairError, SyncNotice, SyncStatusSnapshot};
     use pl_sync::error::SyncError;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn codes_are_lowercased_filtered_and_capped() {
@@ -1089,24 +973,6 @@ mod tests {
 
     // --- Beyond the brief's mapping tests: the decisions the two bridge objects delegate here. ---
 
-    /// A synthetic CA certificate (CN "Paperline test CA", generated for these tests; its private
-    /// key was discarded), so the CA tests need neither the system's roots nor openssl.
-    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
-MIIBfjCCASSgAwIBAgIUbCnjVLHNUut6AVCVjExNT70O3B0wCgYIKoZIzj0EAwIw
-HDEaMBgGA1UEAwwRUGFwZXJsaW5lIHRlc3QgQ0EwIBcNMjYxMjExMTMxNDU2WhgP
-MjEyNjExMTcxMzE0NTZaMBwxGjAYBgNVBAMMEVBhcGVybGluZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWkrr1PspBrtQ+b8lvw2Gjc/ZNFMER9SZ
-hbI6tSyglOlaYjmmxsamGsoJt9IdoTXy8xF1VBHSE1be/9Z3CaCqY6NCMEAwHQYD
-VR0OBBYEFDUCCzAUNiAo4s/o1Q6UiwmXGGLqMA8GA1UdEwEB/wQFMAMBAf8wDgYD
-VR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCICwNrj6AXFkD2/uu1f4MEIls
-WE3KpX+Q3UWh+3lUpm4JAiEA59FkSeNgOe9VQuqGKbxqE5CbZx14IhkrmAje+GgD
-bjQ=
------END CERTIFICATE-----
-";
-    /// Its SHA-256 (`openssl x509 -fingerprint -sha256`, lower-cased, without colons).
-    const TEST_CA_FINGERPRINT: &str =
-        "19bced8d4f80202e9b0a5462958251272f06733bc76e89aef0789e2ad8f6e80e";
-
     fn account(level: Option<&str>) -> AccountInfo {
         AccountInfo {
             account_id: "reader".into(),
@@ -1115,10 +981,6 @@ bjQ=
             level: level.map(str::to_owned),
             expires_ms: 0,
         }
-    }
-
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -1194,15 +1056,12 @@ bjQ=
     fn a_server_choice_is_one_write_that_keeps_the_official_overrides() {
         let mut s = Settings::default();
         let rm = choose_server("rmfakecloud", "https://192.0.2.10/").unwrap();
-        assert!(!server_unchanged(&s, &rm));
         apply_server(&mut s, &rm);
-        assert!(server_unchanged(&s, &rm));
+        assert_eq!(s.get_str(KIND_KEY).as_deref(), Some("rmfakecloud"));
         assert_eq!(s.get_str(URL_KEY).as_deref(), Some("https://192.0.2.10/"));
         s.set_str(AUTH_URL_KEY, "http://127.0.0.1:9");
         let official = choose_server("official", "").unwrap();
-        assert!(!server_unchanged(&s, &official));
         apply_server(&mut s, &official);
-        assert!(server_unchanged(&s, &official));
         assert_eq!(s.get_str(KIND_KEY).as_deref(), Some("official"));
         assert_eq!(
             s.get_str(URL_KEY).as_deref(),
@@ -1213,8 +1072,27 @@ bjQ=
             s.get_str(AUTH_URL_KEY).as_deref(),
             Some("http://127.0.0.1:9")
         );
+    }
+
+    #[test]
+    fn the_same_server_is_its_kind_and_for_a_self_hosted_one_its_address() {
+        let rm = choose_server("rmfakecloud", "https://192.0.2.10/").unwrap();
         let other = choose_server("rmfakecloud", "https://198.51.100.7/").unwrap();
-        assert!(!server_unchanged(&s, &other));
+        let official = choose_server("official", "").unwrap();
+        assert!(same_server(&rm, &rm.clone()));
+        assert!(!same_server(&rm, &other));
+        assert!(!same_server(&rm, &official));
+        assert!(same_server(
+            &official,
+            &stored_server(Some("official"), Some("https://x.test"))
+        ));
+        assert!(
+            !same_server(
+                &rm,
+                &choose_server("rmfakecloud", "https://192.0.2.10").unwrap()
+            ),
+            "addresses as entered: the engine restart decides whether they are one server"
+        );
     }
 
     #[test]
@@ -1258,30 +1136,6 @@ bjQ=
         }
         assert_eq!(probe_view(&Err(SyncError::TooLarge)).0, "notRmfakecloud");
         assert_eq!(probe_view(&Err(SyncError::Status(401))).0, "notRmfakecloud");
-    }
-
-    #[test]
-    fn only_pairing_events_reach_the_pairing_controller() {
-        assert_eq!(
-            pair_event(&SyncEvent::Paired(account(None))),
-            Some(("paired", ""))
-        );
-        assert_eq!(
-            pair_event(&SyncEvent::PairFailed(PairError::CodeRejected)),
-            Some(("codeRejected", "codeRejected"))
-        );
-        assert_eq!(
-            pair_event(&SyncEvent::Sync10Refused),
-            Some(("sync10", "sync10"))
-        );
-        for other in [
-            SyncEvent::Unpaired,
-            SyncEvent::Offline,
-            SyncEvent::Progress,
-            SyncEvent::VerifyFailed,
-        ] {
-            assert_eq!(pair_event(&other), None);
-        }
     }
 
     #[test]
@@ -1353,7 +1207,32 @@ bjQ=
         );
         assert_eq!(
             message_text("emptyAccount"),
-            "No documents yet: has your tablet synced to this server?"
+            "No documents yet. Has your tablet synced to this server?",
+            "spec §4.3"
+        );
+        assert_eq!(
+            message_text("sync10"),
+            "This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then press Sync now."
+        );
+        assert_eq!(
+            message_text("pairError"),
+            "Pairing failed. Check the server and try again.",
+            "no placeholder: pl-sync's Other(0) has no status to show"
+        );
+        for id in [
+            "caUnreadable",
+            "caNotAFile",
+            "caTooLarge",
+            "caInvalid",
+            "caMultiple",
+            "caNotStored",
+        ] {
+            assert!(!message_text(id).is_empty(), "{id}");
+        }
+        let texts: Vec<&str> = MESSAGES.iter().map(|(_, text)| *text).collect();
+        assert!(
+            texts.iter().all(|t| !t.contains('%')),
+            "no placeholder in any text"
         );
     }
 
@@ -1626,110 +1505,5 @@ bjQ=
         let before = v.clone();
         apply_override(&mut v, &serde_json::json!([1, 2]));
         assert_eq!(v, before, "not an object: nothing");
-    }
-
-    #[test]
-    fn a_trusted_ca_is_kept_private_under_its_fingerprint() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("picked.crt");
-        std::fs::write(&source, TEST_CA_PEM).unwrap();
-        let ca_dir = dir.path().join("config").join("ca");
-        let (fingerprint, stored) = trust_ca_file(&source, &ca_dir).unwrap();
-        assert_eq!(fingerprint, TEST_CA_FINGERPRINT);
-        assert_eq!(stored, ca_dir.join(format!("{TEST_CA_FINGERPRINT}.pem")));
-        assert_eq!(std::fs::read(&stored).unwrap(), TEST_CA_PEM.as_bytes());
-        assert_eq!(mode(&ca_dir), 0o700);
-        assert_eq!(mode(&stored), 0o600);
-        assert_eq!(
-            trust_ca_file(&source, &ca_dir).unwrap(),
-            (fingerprint.clone(), stored.clone()),
-            "the same certificate again"
-        );
-        // A bundle that starts with the same certificate replaces the copy.
-        let bundle = format!("{TEST_CA_PEM}{TEST_CA_PEM}");
-        std::fs::write(&source, &bundle).unwrap();
-        assert_eq!(trust_ca_file(&source, &ca_dir).unwrap().1, stored);
-        assert_eq!(std::fs::read(&stored).unwrap(), bundle.as_bytes());
-        let names: Vec<_> = std::fs::read_dir(&ca_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 1, "no temporary file left: {names:?}");
-        assert_eq!(ca_fingerprint(&stored).as_deref(), Ok(TEST_CA_FINGERPRINT));
-        assert_eq!(ca_bytes(&stored).as_deref(), Some(bundle.as_bytes()));
-    }
-
-    #[test]
-    fn a_ca_that_cannot_be_trusted_says_why_without_a_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let ca_dir = dir.path().join("ca");
-        let missing = dir.path().join("missing.pem");
-        assert_eq!(trust_ca_file(&missing, &ca_dir), Err("caUnreadable"));
-        assert_eq!(
-            trust_ca_file(dir.path(), &ca_dir),
-            Err("caUnreadable"),
-            "a directory"
-        );
-        let large = dir.path().join("large.pem");
-        std::fs::write(&large, vec![b'A'; (MAX_TRUSTED_CA_BYTES + 1) as usize]).unwrap();
-        assert_eq!(trust_ca_file(&large, &ca_dir), Err("caTooLarge"));
-        let text = dir.path().join("text.pem");
-        std::fs::write(&text, "not a certificate").unwrap();
-        assert_eq!(trust_ca_file(&text, &ca_dir), Err("caInvalid"));
-        assert!(!ca_dir.exists(), "nothing stored for a refused file");
-        assert_eq!(ca_fingerprint(&missing), Err("caUnreadable"));
-        assert_eq!(ca_fingerprint(&text), Err("caInvalid"));
-        assert!(ca_bytes(&missing).is_none());
-        let huge = dir.path().join("huge.pem");
-        std::fs::write(&huge, vec![b'A'; (MAX_CA_FILE_BYTES + 1) as usize]).unwrap();
-        assert!(ca_bytes(&huge).is_none(), "over the engine's bound");
-        assert_eq!(ca_fingerprint(&huge), Err("caTooLarge"));
-    }
-
-    #[test]
-    fn a_fifo_is_refused_before_it_is_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("pipe.pem");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-        if !made.is_ok_and(|s| s.success()) {
-            eprintln!("skipped: mkfifo is not available");
-            return;
-        }
-        // Opening a FIFO for reading blocks until a writer appears: this returns only because the
-        // FIFO is never opened.
-        assert_eq!(
-            trust_ca_file(&fifo, &dir.path().join("ca")),
-            Err("caUnreadable")
-        );
-        assert!(ca_bytes(&fifo).is_none());
-    }
-
-    #[test]
-    fn a_link_where_the_copy_goes_is_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("picked.pem");
-        std::fs::write(&source, TEST_CA_PEM).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        let ca_dir = dir.path().join("ca");
-        std::os::unix::fs::symlink(&elsewhere, &ca_dir).unwrap();
-        assert_eq!(
-            trust_ca_file(&source, &ca_dir),
-            Err("caNotStored"),
-            "a linked directory"
-        );
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let target = real.join(format!("{TEST_CA_FINGERPRINT}.pem"));
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, b"keep").unwrap();
-        std::os::unix::fs::symlink(&victim, &target).unwrap();
-        assert_eq!(
-            trust_ca_file(&source, &real),
-            Err("caNotStored"),
-            "a linked copy"
-        );
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 }

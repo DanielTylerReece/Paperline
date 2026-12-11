@@ -111,16 +111,16 @@ path = "pl_logic::logic::pairing::probe_with"
 reason = "one HTTP request through the client it is given: pl-sync's Auth::probe case measures it; the rest is probe_view, which has its own case"
 
 [[exempt]]
-path = "pl_logic::logic::pairing::ca_bytes"
+path = "pl_logic::logic::pairing::ca::ca_bytes"
 reason = "one bounded read of a small local file on the blocking pool: the work is the kernel's stat, open and read, with nothing of Paperline's own to measure"
 
 [[exempt]]
-path = "pl_logic::logic::pairing::ca_fingerprint"
+path = "pl_logic::logic::pairing::ca::ca_fingerprint"
 reason = "a bounded read of a small local file plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures"
 
 [[exempt]]
-path = "pl_logic::logic::pairing::trust_ca_file"
-reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing"
+path = "pl_logic::logic::pairing::ca::trust_ca_file"
+reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing::ca"
 
 # --- pl-bench ---
 [[exempt]]

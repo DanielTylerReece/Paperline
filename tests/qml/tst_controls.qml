@@ -602,12 +602,13 @@ TestCase {
         const r = make("IconRail", {
             height: 600
         });
+        // syncText(paired, offline, done, total, lastSync) (E4 fix round 1: offline is SyncStatus's notice).
         compare(r.syncText(false, false, 0, 0, ""), "Sync: not paired");
-        compare(r.syncText(true, false, 1, 3, ""), "Sync: offline");
-        compare(r.syncText(true, true, 0, 1, ""), "Sync: fetching 0 of 1 document");
-        compare(r.syncText(true, true, 2, 5, ""), "Sync: fetching 2 of 5 documents");
-        compare(r.syncText(true, true, 5, 5, ""), "Sync: up to date");
-        compare(r.syncText(true, true, 5, 5, "10:42"), "Sync: up to date, last sync 10:42");
+        compare(r.syncText(true, true, 1, 3, ""), "Sync: offline");
+        compare(r.syncText(true, false, 0, 1, ""), "Sync: fetching 0 of 1 document");
+        compare(r.syncText(true, false, 2, 5, ""), "Sync: fetching 2 of 5 documents");
+        compare(r.syncText(true, false, 5, 5, ""), "Sync: not synced yet", "no poll yet: nothing was checked");
+        compare(r.syncText(true, false, 5, 5, "10:42"), "Sync: up to date, last sync 10:42");
     }
 
     function test_gates_formatters() {

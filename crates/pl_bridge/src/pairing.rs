@@ -2,18 +2,27 @@
 //! `PairingController` (contract C7 + CR-E1-4): server choice, probe, CA trust and the one-time-code
 //! pairing. Thin shell over `logic::pairing` (Task E4).
 //!
-//! The GUI thread only reads `self` and hands work off: settings writes, the CA file and the
-//! engine restart run on the background pool, the probe on the runtime; their answers come back
-//! through the notifier. A probe answer older than the last `setServer`/`probe` is dropped.
+//! **Order.** Settings writes happen on the GUI thread, in call order (an O(1) enqueue on the
+//! settings actor), and are decided against the choice this object last stored, not against the
+//! actor's snapshot, which can lag. Only the engine restart runs on the background pool: it waits
+//! for the writes enqueued before it and re-reads the settings, and the last restart to run wins, so
+//! the server shown, the server stored and the engine agree whatever the pool's size. The CA file
+//! is read and copied on the pool; its settings write comes back here. The probe runs on the
+//! runtime. A probe answer older than the last `setServer`/`probe` is dropped; a pairing ends on
+//! every path (`logic::pairing::flow`).
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use pl_sync::engine::SyncHandle;
 
 use crate::app_core::{self, Core};
 use crate::logic::SettingsAccess;
-use crate::logic::pairing::{self, ServerChoice};
+use crate::logic::pairing::flow::{PAIR_TIMEOUT, PairFlow, PairOutcome, PairStep};
+use crate::logic::pairing::{self, ServerChoice, ca};
 use crate::logic::shortcuts::{MAX_SETTING_BYTES, WriteTracker};
 use crate::notify::GuiNotifier;
 
@@ -85,7 +94,8 @@ pub mod qobject {
     impl cxx_qt::Constructor<(*mut QObject,), BaseArguments = (*mut QObject,)> for PairingController {}
 }
 
-/// What reaches `drain_gui` from other threads.
+/// What reaches `drain_gui` from other threads. The sync hub's store subscription only pokes: it
+/// wakes the drain when an engine starts or stops, so a pairing sent to a replaced engine ends.
 enum PairMsg {
     /// A probe finished: its epoch and `(probeState, message id, tls fingerprint)`.
     Probe {
@@ -94,12 +104,18 @@ enum PairMsg {
         message: &'static str,
         fingerprint: String,
     },
-    /// `trustCa` finished: the stored CA's fingerprint, or why it was not trusted.
-    Ca(Result<String, &'static str>),
+    /// `trustCa` copied the certificate: its fingerprint and the copy's path.
+    CaStored { fingerprint: String, path: String },
+    /// `trustCa` refused the file: a message id (`ca::trust_ca_file`).
+    CaRefused(&'static str),
     /// The configured CA's fingerprint, read at start.
     CaLoaded(String),
-    /// The engine answered a pairing: `(pairState, message id)`.
-    Pair(&'static str, &'static str),
+    /// The engine reported a pairing outcome.
+    Pair(PairOutcome),
+    /// A restart this object asked for finished.
+    Restarted,
+    /// `PAIR_TIMEOUT` passed for this pairing.
+    PairTimeout(u64),
 }
 
 /// Rust state behind `PairingController`.
@@ -114,10 +130,18 @@ pub struct PairingControllerRust {
     pair_state: QString,
     pair_message: QString,
     plain_http: bool,
-    /// Wakes `drain_gui` with probe, CA and pairing answers.
+    /// Wakes `drain_gui` with probe, CA, restart and pairing answers.
     notifier: Option<GuiNotifier<PairMsg>>,
-    /// Counts `setServer` and `probe` calls; a probe answer of an older epoch is dropped.
+    /// Counts `setServer`, `probe` and CA refusals; a probe answer of an older epoch is dropped.
     probe_epoch: u64,
+    /// The server this object last stored (or found stored at start): what is shown.
+    issued: Option<ServerChoice>,
+    /// The CA file this object last stored in `server.ca_path` (or found there at start).
+    ca_path: Option<String>,
+    /// Engine restarts this object asked for that have not finished (a code waits for them).
+    restarts: Arc<AtomicUsize>,
+    /// The pairing this object asked for.
+    flow: PairFlow,
 }
 
 /// A `QString` property's storage in `PairingControllerRust`.
@@ -129,11 +153,15 @@ type Changed = fn(Pin<&mut qobject::PairingController>);
 const MAX_KIND_UNITS: usize = 16;
 /// The longest CA path read (Linux `PATH_MAX`).
 const MAX_PATH_UNITS: usize = 4096;
+/// How the CA file is opened: a FIFO or terminal swapped in after the stat is refused instead of
+/// blocking a pool thread or becoming the controlling terminal (`ca` module).
+const CA_OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
 
 impl qobject::PairingController {
-    /// Checks the choice and shows it at once; the settings write and the engine restart run on the
-    /// background pool (the hub waits for the write before it reads the settings). A refused choice
-    /// changes nothing but the probe line ("Choose a server first.").
+    /// Checks the choice and, when it differs from the server shown, stores it (here, in call
+    /// order), shows it and restarts the engine on the background pool. A refused choice changes
+    /// nothing but the probe line ("Choose a server first."); the same choice again changes
+    /// nothing, so a running pairing goes on.
     fn set_server(mut self: Pin<&mut Self>, kind: &QString, url: &QString) {
         let Some(core) = app_core::current() else {
             return;
@@ -145,6 +173,17 @@ impl qobject::PairingController {
             self.as_mut().refuse_server();
             return;
         };
+        let mut issued = self.issued.clone();
+        match store_server(&core.settings, &mut issued, &choice) {
+            Stored::Unchanged => return,
+            Stored::Dropped => {
+                tracing::warn!("the server choice was not stored: the settings queue is full");
+                return;
+            }
+            Stored::Written => {}
+        }
+        self.as_mut().rust_mut().issued = issued;
+        self.as_mut().rust_mut().flow.cancel();
         self.as_mut().next_probe_epoch();
         self.as_mut()
             .set_text(choice.kind, Self::server_kind_field());
@@ -161,12 +200,11 @@ impl qobject::PairingController {
         // A pairing with the previous server is moot (its engine stops).
         self.as_mut().set_text("idle", Self::pair_state_field());
         self.as_mut().set_text("", Self::pair_message_field());
-        let job = std::sync::Arc::clone(&core);
-        core.background.spawn(move || store_server(&job, &choice));
+        self.restart_engine(&core);
     }
 
-    /// Probes the server shown (rmfakecloud's `/health`, with the configured CA; the official cloud
-    /// is not probed), on the runtime.
+    /// Probes the server shown (rmfakecloud's `/health`, with the CA this object knows; the
+    /// official cloud is not probed), on the runtime.
     fn probe(mut self: Pin<&mut Self>) {
         let Some(core) = app_core::current() else {
             return;
@@ -185,18 +223,15 @@ impl qobject::PairingController {
         self.as_mut().set_text("probing", Self::probe_state_field());
         self.as_mut().set_text("", Self::probe_message_field());
         self.as_mut().set_text("", Self::tls_fingerprint_field());
-        let ca_path = core
-            .settings
-            .get_str(pairing::CA_PATH_KEY)
-            .filter(|p| !p.is_empty());
+        let ca_path = self.ca_path.clone();
         core.rt.spawn(async move {
             let ca = match ca_path {
-                Some(path) => {
-                    tokio::task::spawn_blocking(move || pairing::ca_bytes(Path::new(&path)))
-                        .await
-                        .ok()
-                        .flatten()
-                }
+                Some(path) => tokio::task::spawn_blocking(move || {
+                    ca::ca_bytes(Path::new(&path), CA_OPEN_FLAGS)
+                })
+                .await
+                .ok()
+                .flatten(),
                 None => None,
             };
             let (state, message, fingerprint) = pairing::probe_server(&choice, ca).await;
@@ -209,9 +244,10 @@ impl qobject::PairingController {
         });
     }
 
-    /// Trusts the CA file at `path`: on the background pool it is read (at most 64 KiB), checked,
-    /// copied to `<config>/ca/<fingerprint>.pem` and named in `server.ca_path`, and the engine
-    /// restarts with it; then the server is probed again.
+    /// Trusts the CA file at `path`: on the background pool it is read (at most 64 KiB), required
+    /// to hold one certificate and copied to `<config>/ca/<fingerprint>.pem`; then, here, named in
+    /// `server.ca_path`, the engine restarts with it and the server is probed again. A refusal says
+    /// why (`caNotAFile`, `caTooLarge`, `caMultiple`, …).
     fn trust_ca(mut self: Pin<&mut Self>, path: &QString) {
         let Some(core) = app_core::current() else {
             return;
@@ -221,21 +257,30 @@ impl qobject::PairingController {
         };
         if qstring_len(path) > MAX_PATH_UNITS {
             tracing::warn!(kind = "caUnreadable", "the CA certificate was not trusted");
-            self.as_mut().ca_refused();
+            self.as_mut().ca_refused("caUnreadable");
             return;
         }
         let source = PathBuf::from(String::from(path));
-        let job = std::sync::Arc::clone(&core);
+        let ca_dir = core.paths.config.join("ca");
         core.background.spawn(move || {
-            let answer = trust_ca_file(&job, &source);
-            if let Err(kind) = answer {
+            let answer = ca::trust_ca_file(&source, &ca_dir, CA_OPEN_FLAGS).and_then(
+                |(fingerprint, stored)| match stored.to_str() {
+                    Some(path) => Ok(PairMsg::CaStored {
+                        fingerprint,
+                        path: path.to_owned(),
+                    }),
+                    None => Err("caNotStored"),
+                },
+            );
+            sender.send(answer.unwrap_or_else(|kind| {
                 tracing::warn!(kind, "the CA certificate was not trusted");
-            }
-            sender.send(PairMsg::Ca(answer));
+                PairMsg::CaRefused(kind)
+            }));
         });
     }
 
-    /// Sends the code to the engine; an incomplete code, or no engine, is answered here.
+    /// Pairs with the code. An incomplete code is answered here; while this object's server change
+    /// restarts the engine the code waits for the new engine; with no engine it fails.
     fn pair(mut self: Pin<&mut Self>, code: &QString) {
         let code = pairing::normalize_code(&bounded_code(code));
         if !pairing::code_complete(&code) {
@@ -244,15 +289,18 @@ impl qobject::PairingController {
                 .set_text("codeIncomplete", Self::pair_message_field());
             return;
         }
-        let Some(handle) = app_core::current().and_then(|core| core.sync.handle()) else {
-            self.as_mut().set_text("error", Self::pair_state_field());
-            self.as_mut()
-                .set_text("noServer", Self::pair_message_field());
+        let Some(core) = app_core::current() else {
             return;
         };
-        self.as_mut().set_text("pairing", Self::pair_state_field());
-        self.as_mut().set_text("", Self::pair_message_field());
-        handle.pair(code);
+        let handle = core.sync.handle();
+        let engine = handle.as_ref().map(SyncHandle::events);
+        let restarting = self.restarts.load(Ordering::SeqCst) > 0;
+        let step = self
+            .as_mut()
+            .rust_mut()
+            .flow
+            .begin(code, restarting, engine.as_ref());
+        self.as_mut().take_step(&core, handle.as_ref(), step);
     }
 
     /// The code as the server expects it.
@@ -260,12 +308,16 @@ impl qobject::PairingController {
         QString::from(pairing::normalize_code(&bounded_code(text)).as_str())
     }
 
-    /// Applies what arrived since the last frame (queued by the notifier's waker).
+    /// Applies what arrived since the last frame (queued by the notifier's waker), then ends a
+    /// pairing whose engine is no longer the one running.
     fn drain_gui(mut self: Pin<&mut Self>) {
         let mut messages = Vec::new();
         if let Some(notifier) = self.notifier.as_ref() {
             notifier.drain_into(&mut messages);
         }
+        let Some(core) = app_core::current() else {
+            return;
+        };
         for message in messages {
             match message {
                 PairMsg::Probe {
@@ -284,30 +336,123 @@ impl qobject::PairingController {
                     self.as_mut()
                         .set_text(&fingerprint, Self::tls_fingerprint_field());
                 }
-                PairMsg::Ca(Ok(fingerprint)) => {
+                PairMsg::CaStored { fingerprint, path } => {
+                    let mut known = self.ca_path.clone();
+                    match store_ca_path(&core.settings, &mut known, path) {
+                        Stored::Dropped => {
+                            tracing::warn!(
+                                kind = "caNotStored",
+                                "the CA certificate was not trusted"
+                            );
+                            self.as_mut().ca_refused("caNotStored");
+                            continue;
+                        }
+                        Stored::Written => {
+                            self.as_mut().rust_mut().ca_path = known;
+                            self.restart_engine(&core);
+                        }
+                        Stored::Unchanged => {}
+                    }
                     self.as_mut()
                         .set_text(&fingerprint, Self::ca_fingerprint_field());
                     self.as_mut().probe();
                 }
-                PairMsg::Ca(Err(_)) => self.as_mut().ca_refused(),
+                PairMsg::CaRefused(id) => self.as_mut().ca_refused(id),
                 PairMsg::CaLoaded(fingerprint) => {
                     self.as_mut()
                         .set_text(&fingerprint, Self::ca_fingerprint_field());
                 }
-                PairMsg::Pair(state, message) => {
-                    // Only the pairing this object asked for: the engine also reports, once per run,
-                    // the account behind a stored pairing (`Paired`), which is not a new pairing.
-                    if !qstring_is(&self.pair_state, "pairing") {
-                        continue;
+                PairMsg::Pair(outcome) => {
+                    let shown = self.as_mut().rust_mut().flow.outcome(outcome);
+                    self.as_mut().show_outcome(shown);
+                }
+                PairMsg::Restarted => {
+                    let handle = core.sync.handle();
+                    let engine = handle.as_ref().map(SyncHandle::events);
+                    let restarting = self.restarts.load(Ordering::SeqCst) > 0;
+                    let step = self
+                        .as_mut()
+                        .rust_mut()
+                        .flow
+                        .restarted(restarting, engine.as_ref());
+                    if let Some(step) = step {
+                        self.as_mut().take_step(&core, handle.as_ref(), step);
                     }
-                    self.as_mut().set_text(state, Self::pair_state_field());
-                    self.as_mut().set_text(message, Self::pair_message_field());
-                    if state == "paired" {
-                        self.as_mut().paired();
-                    }
+                }
+                PairMsg::PairTimeout(seq) => {
+                    let shown = self.as_mut().rust_mut().flow.lapse(seq);
+                    self.as_mut().show_outcome(shown);
                 }
             }
         }
+        let engine = core.sync.handle().map(|h| h.events());
+        let shown = self.as_mut().rust_mut().flow.engine_now(engine.as_ref());
+        self.as_mut().show_outcome(shown);
+    }
+
+    /// Carries out a pairing step: sends the code (with its timeout), shows that it waits, or shows
+    /// the failure.
+    fn take_step(
+        mut self: Pin<&mut Self>,
+        core: &Arc<Core>,
+        handle: Option<&SyncHandle>,
+        step: PairStep,
+    ) {
+        match step {
+            PairStep::Send { code, seq } => {
+                self.as_mut().set_text("pairing", Self::pair_state_field());
+                self.as_mut().set_text("", Self::pair_message_field());
+                if let Some(handle) = handle {
+                    handle.pair(code);
+                }
+                if let Some(sender) = self.notifier.as_ref().map(GuiNotifier::sender) {
+                    core.rt.spawn(async move {
+                        tokio::time::sleep(PAIR_TIMEOUT).await;
+                        sender.send(PairMsg::PairTimeout(seq));
+                    });
+                }
+            }
+            PairStep::Wait => {
+                self.as_mut().set_text("pairing", Self::pair_state_field());
+                self.as_mut().set_text("", Self::pair_message_field());
+            }
+            PairStep::Fail(outcome) => self.show_outcome(Some(outcome)),
+        }
+    }
+
+    /// Shows a pairing outcome; `paired()` fires for a success. A TLS failure's fingerprint goes to
+    /// `tlsFingerprint`, so the screen can offer to trust it.
+    fn show_outcome(mut self: Pin<&mut Self>, outcome: Option<PairOutcome>) {
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.as_mut()
+            .set_text(outcome.state, Self::pair_state_field());
+        self.as_mut()
+            .set_text(outcome.message, Self::pair_message_field());
+        if !outcome.fingerprint.is_empty() {
+            self.as_mut()
+                .set_text(&outcome.fingerprint, Self::tls_fingerprint_field());
+        }
+        if outcome.state == "paired" {
+            self.as_mut().paired();
+        }
+    }
+
+    /// Restarts the engine on the background pool (it re-reads the settings after the writes
+    /// enqueued before it) and reports back, so a waiting code can go to the new engine.
+    fn restart_engine(&self, core: &Arc<Core>) {
+        let Some(sender) = self.notifier.as_ref().map(GuiNotifier::sender) else {
+            return;
+        };
+        let restarts = Arc::clone(&self.restarts);
+        restarts.fetch_add(1, Ordering::SeqCst);
+        let job = Arc::clone(core);
+        core.background.spawn(move || {
+            job.sync.restart(&job);
+            restarts.fetch_sub(1, Ordering::SeqCst);
+            sender.send(PairMsg::Restarted);
+        });
     }
 
     /// A server choice that was refused: the probe line asks for a server, and a running probe's
@@ -320,13 +465,12 @@ impl qobject::PairingController {
             .set_text("noServer", Self::probe_message_field());
     }
 
-    /// A CA that could not be trusted (the kind is logged by the caller): the probe line says the
-    /// certificate is not trusted, and a running probe's answer no longer replaces it.
-    fn ca_refused(mut self: Pin<&mut Self>) {
+    /// A CA file that was not trusted: the probe line says why (`id`), and a running probe's
+    /// answer no longer replaces it.
+    fn ca_refused(mut self: Pin<&mut Self>, id: &'static str) {
         self.as_mut().next_probe_epoch();
         self.as_mut().set_text("tls", Self::probe_state_field());
-        self.as_mut()
-            .set_text("probeTls", Self::probe_message_field());
+        self.as_mut().set_text(id, Self::probe_message_field());
     }
 
     /// Starts a new probe epoch: answers of earlier probes are dropped.
@@ -418,40 +562,60 @@ fn bounded_code(text: &QString) -> String {
     String::from_utf16_lossy(&units[..units.len().min(pairing::MAX_CODE_INPUT)])
 }
 
-/// Background pool: writes the chosen server (one settings update; nothing when the settings
-/// already say so) and restarts the engine to match. The hub's restart waits for the write.
-fn store_server(core: &std::sync::Arc<Core>, choice: &ServerChoice) {
-    if pairing::server_unchanged(&core.settings.snapshot(), choice) {
-        return;
-    }
-    let written = choice.clone();
-    let enqueued = WriteTracker::new().write(
-        &core.settings,
-        Box::new(move |settings| pairing::apply_server(settings, &written)),
-    );
-    if !enqueued {
-        tracing::warn!("the server choice was not stored: the settings queue is full");
-        return;
-    }
-    core.sync.restart(core);
+/// What a settings write did.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    /// The value is the one this object stored last: nothing written.
+    Unchanged,
+    /// Enqueued on the settings actor (in call order: this runs on the GUI thread).
+    Written,
+    /// The actor's full queue dropped it: nothing changed.
+    Dropped,
 }
 
-/// Background pool: trusts the CA file at `source` and restarts the engine with it. The answer is
-/// its fingerprint, or an error kind (logged by the caller; never a path).
-fn trust_ca_file(core: &std::sync::Arc<Core>, source: &Path) -> Result<String, &'static str> {
-    let (fingerprint, stored) = pairing::trust_ca_file(source, &core.paths.config.join("ca"))?;
-    let stored = stored.to_str().ok_or("caNotStored")?.to_owned();
-    if core.settings.get_str(pairing::CA_PATH_KEY).as_deref() != Some(stored.as_str()) {
-        let enqueued = WriteTracker::new().write(
-            &core.settings,
-            Box::new(move |settings| settings.set_str(pairing::CA_PATH_KEY, &stored)),
-        );
-        if !enqueued {
-            return Err("caNotStored");
-        }
+/// Stores `choice` when it differs from `issued` (the server this object stored last; updated on
+/// a write). One settings update: `server.kind`, and `server.url` for a self-hosted server.
+fn store_server(
+    settings: &dyn SettingsAccess,
+    issued: &mut Option<ServerChoice>,
+    choice: &ServerChoice,
+) -> Stored {
+    if issued
+        .as_ref()
+        .is_some_and(|last| pairing::same_server(last, choice))
+    {
+        return Stored::Unchanged;
     }
-    core.sync.restart(core);
-    Ok(fingerprint)
+    let written = choice.clone();
+    if !WriteTracker::new().write(
+        settings,
+        Box::new(move |s| pairing::apply_server(s, &written)),
+    ) {
+        return Stored::Dropped;
+    }
+    *issued = Some(choice.clone());
+    Stored::Written
+}
+
+/// Stores `path` as `server.ca_path` when it differs from `known` (the CA file this object stored
+/// last; updated on a write).
+fn store_ca_path(
+    settings: &dyn SettingsAccess,
+    known: &mut Option<String>,
+    path: String,
+) -> Stored {
+    if known.as_deref() == Some(path.as_str()) {
+        return Stored::Unchanged;
+    }
+    let written = path.clone();
+    if !WriteTracker::new().write(
+        settings,
+        Box::new(move |s| s.set_str(pairing::CA_PATH_KEY, &written)),
+    ) {
+        return Stored::Dropped;
+    }
+    *known = Some(path);
+    Stored::Written
 }
 
 impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
@@ -474,16 +638,17 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
     }
 
     /// Runs once, right after construction: shows the configured server, subscribes once to the
-    /// sync events (pairing answers only) and reads the configured CA's fingerprint on the
-    /// background pool.
+    /// sync events (pairing outcomes) and the store (engine changes), and reads the configured CA's
+    /// fingerprint on the background pool.
     fn initialize(mut self: Pin<&mut Self>, (): ()) {
         let Some(core) = app_core::current() else {
             tracing::error!("PairingController: no core");
             return;
         };
         let settings = core.settings.snapshot();
+        let kind = settings.get_str(pairing::KIND_KEY);
         let shown = pairing::stored_server(
-            settings.get_str(pairing::KIND_KEY).as_deref(),
+            kind.as_deref(),
             settings.get_str(pairing::URL_KEY).as_deref(),
         );
         self.as_mut()
@@ -496,29 +661,156 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
         );
         self.as_mut().set_text("idle", Self::probe_state_field());
         self.as_mut().set_text("idle", Self::pair_state_field());
+        // A first run has stored nothing: the shown default is not a stored choice.
+        if kind.is_some() {
+            self.as_mut().rust_mut().issued = Some(shown);
+        }
+        let ca_path = settings
+            .get_str(pairing::CA_PATH_KEY)
+            .filter(|p| !p.is_empty());
+        self.as_mut().rust_mut().ca_path = ca_path.clone();
         let thread = self.qt_thread();
         let notifier = GuiNotifier::new(Box::new(move || {
             thread.queue(|object| object.drain_gui()).is_ok()
         }));
         let on_event = notifier.sender();
         core.sync.on_event(Box::new(move |event| {
-            if let Some((state, message)) = pairing::pair_event(event) {
-                on_event.send(PairMsg::Pair(state, message));
+            if let Some(outcome) = pairing::flow::pair_outcome(event) {
+                on_event.send(PairMsg::Pair(outcome));
             }
         }));
-        if let Some(path) = settings
-            .get_str(pairing::CA_PATH_KEY)
-            .filter(|p| !p.is_empty())
-        {
+        let on_store = notifier.sender();
+        core.sync.on_store(Box::new(move |_store| on_store.poke()));
+        if let Some(path) = ca_path {
             let on_ca = notifier.sender();
-            core.background
-                .spawn(move || match pairing::ca_fingerprint(Path::new(&path)) {
+            core.background.spawn(move || {
+                match ca::ca_fingerprint(Path::new(&path), CA_OPEN_FLAGS) {
                     Ok(fingerprint) => on_ca.send(PairMsg::CaLoaded(fingerprint)),
                     Err(kind) => {
-                        tracing::warn!(kind, "the configured CA certificate is not usable")
+                        tracing::warn!(kind, "the configured CA certificate is not shown")
                     }
-                });
+                }
+            });
         }
         self.as_mut().rust_mut().notifier = Some(notifier);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The order of `setServer`'s writes and restarts, against the real settings actor and sync hub,
+    //! with the restarts on a 2-thread pool (the background pool's size on machines with 8 or more
+    //! cores). Engines point at closed loopback ports and are never paired: nothing is sent.
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{Stored, store_ca_path, store_server};
+    use crate::app_core::{Core, CoreConfig};
+    use crate::logic::SettingsAccess;
+    use crate::logic::pairing::{self, ServerChoice};
+
+    fn core(root: &std::path::Path) -> Arc<Core> {
+        let core = Core::start(CoreConfig {
+            root: Some(root.to_owned()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        })
+        .unwrap();
+        let start = Instant::now();
+        while core.secrets.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "keyring");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core
+    }
+
+    fn choice(url: &str) -> ServerChoice {
+        pairing::choose_server("rmfakecloud", url).unwrap()
+    }
+
+    #[test]
+    fn choices_in_a_row_leave_the_settings_and_the_engine_on_the_last_on_a_two_thread_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (done, finished) = crossbeam_channel::unbounded();
+        let ports = [9, 7, 9, 7, 7, 9, 5, 9, 7, 5, 5, 9];
+        let mut issued = None;
+        let mut restarts = 0;
+        for round in 0..4 {
+            for (i, port) in ports.iter().enumerate() {
+                let url = format!("http://127.0.0.1:{port}");
+                match store_server(&core.settings, &mut issued, &choice(&url)) {
+                    Stored::Written => {
+                        restarts += 1;
+                        let (job, done) = (Arc::clone(&core), done.clone());
+                        pool.spawn(move || {
+                            job.sync.restart(&job);
+                            let _ = done.send(());
+                        });
+                    }
+                    Stored::Unchanged => {
+                        assert!(i > 0 || round > 0, "the first choice is a change");
+                    }
+                    Stored::Dropped => panic!("the settings queue is not full"),
+                }
+            }
+        }
+        for _ in 0..restarts {
+            finished.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        let last = issued.unwrap();
+        assert_eq!(last.url, "http://127.0.0.1:9");
+        assert_eq!(
+            core.settings.get_str(pairing::URL_KEY).as_deref(),
+            Some(last.url.as_str()),
+            "stored = shown"
+        );
+        assert_eq!(
+            core.sync
+                .handle()
+                .expect("an engine runs")
+                .status()
+                .server_label,
+            "127.0.0.1:9",
+            "engine = shown"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_same_choice_again_writes_nothing_and_a_first_run_choice_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let mut issued = None;
+        let official = pairing::choose_server("official", "").unwrap();
+        assert_eq!(
+            store_server(&core.settings, &mut issued, &official),
+            Stored::Written
+        );
+        assert_eq!(
+            store_server(&core.settings, &mut issued, &official),
+            Stored::Unchanged
+        );
+        let mut known = None;
+        let path = root.path().join("ca").join("x.pem").display().to_string();
+        assert_eq!(
+            store_ca_path(&core.settings, &mut known, path.clone()),
+            Stored::Written
+        );
+        assert_eq!(
+            store_ca_path(&core.settings, &mut known, path.clone()),
+            Stored::Unchanged
+        );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        assert_eq!(
+            core.settings.get_str(pairing::KIND_KEY).as_deref(),
+            Some("official")
+        );
+        assert_eq!(core.settings.get_str(pairing::CA_PATH_KEY), Some(path));
+        core.shutdown(Duration::from_millis(500));
     }
 }
