@@ -6,6 +6,7 @@
 //! vanish without an answer (a full Prefetch lane, `MemoryMode::Pressure`), so the pages still in
 //! flight are sent again by [`FindState::reissue`].
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use pl_render::text::find::{ScanOrder, scan_order};
 
@@ -96,10 +97,74 @@ impl FindState {
         count: u32,
         epoch: u64,
     ) -> (FindState, Vec<FindCmd>) {
-        let _ = (
-            needle, page_only, current, sources, count, epoch, scan_order,
-        );
-        todo!("E10 step 2")
+        let total = match (needle.is_empty() || count == 0, page_only) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => count,
+        };
+        let mut state = FindState {
+            epoch,
+            order: scan_order(current, count),
+            total,
+            issued: 0,
+            scanned: 0,
+            count,
+            in_flight: Vec::with_capacity(MAX_IN_FLIGHT),
+            hits: BTreeMap::new(),
+            hit_total: 0,
+            current: None,
+            navigated: false,
+            start_page: if current < count { current } else { 0 },
+            truncated: false,
+        };
+        let cmds = state.issue(sources);
+        (state, cmds)
+    }
+
+    /// Takes pages from the scan order until `MAX_IN_FLIGHT` are in flight or none is left; a page
+    /// with nothing to search counts as scanned at once.
+    fn issue(&mut self, sources: &dyn Fn(u32) -> PageSource) -> Vec<FindCmd> {
+        let mut out = Vec::new();
+        while self.in_flight.len() < MAX_IN_FLIGHT && self.issued < self.total {
+            let Some(page) = self.order.next() else {
+                // Cannot happen (`total` is at most the order's length); end the scan rather than
+                // report a page forever.
+                self.total = self.issued;
+                break;
+            };
+            self.issued += 1;
+            let cmd = match sources(page) {
+                PageSource::Pdf(pdf_page) => FindCmd::SearchPdf {
+                    page,
+                    pdf_page,
+                    epoch: self.epoch,
+                },
+                PageSource::Text => FindCmd::SearchText {
+                    page,
+                    epoch: self.epoch,
+                },
+                PageSource::None => {
+                    self.scanned += 1;
+                    continue;
+                }
+            };
+            self.in_flight.push(InFlight {
+                page,
+                cmd: cmd.clone(),
+                stamp: None,
+            });
+            out.push(cmd);
+        }
+        out
+    }
+
+    /// The first hit at or after the page the find started on, else the first hit.
+    fn first_from_start(&self) -> Option<(u32, u32)> {
+        self.hits
+            .range(self.start_page..)
+            .next()
+            .or_else(|| self.hits.iter().next())
+            .map(|(page, _)| (*page, 0))
     }
 
     /// The answer for `page` under `epoch`: `hits` matches, `truncated` when the page had more than
@@ -113,8 +178,23 @@ impl FindState {
         epoch: u64,
         sources: &dyn Fn(u32) -> PageSource,
     ) -> Vec<FindCmd> {
-        let _ = (page, hits, truncated, epoch, sources);
-        todo!("E10 step 2")
+        if epoch != self.epoch {
+            return Vec::new();
+        }
+        let Some(at) = self.in_flight.iter().position(|f| f.page == page) else {
+            return Vec::new();
+        };
+        self.in_flight.remove(at);
+        self.scanned += 1;
+        if hits > 0 {
+            self.hits.insert(page, hits);
+            self.hit_total = self.hit_total.saturating_add(hits);
+        }
+        self.truncated |= truncated;
+        if !self.navigated {
+            self.current = self.first_from_start();
+        }
+        self.issue(sources)
     }
 
     /// A `PageError` for `page`: 0 hits when that page is in flight under the current epoch (a
@@ -124,8 +204,11 @@ impl FindState {
         page: u32,
         sources: &dyn Fn(u32) -> PageSource,
     ) -> Vec<FindCmd> {
-        let _ = (page, sources);
-        todo!("E10 step 2")
+        if self.in_flight.iter().any(|f| f.page == page) {
+            self.on_hits(page, 0, false, self.epoch, sources)
+        } else {
+            Vec::new()
+        }
     }
 
     /// The pages in flight to send again, same epoch, in scan order: every one with `all` (the
@@ -133,44 +216,95 @@ impl FindState {
     /// [`STALE_MS`] before `now_ms`. A page is stamped the first time a call sees it and again
     /// whenever it is sent again.
     pub fn reissue(&mut self, now_ms: u64, all: bool) -> Vec<FindCmd> {
-        let _ = (now_ms, all);
-        todo!("E10 step 2")
+        let mut out = Vec::new();
+        for f in &mut self.in_flight {
+            let due = match f.stamp {
+                _ if all => true,
+                None => false,
+                Some(seen) => now_ms.saturating_sub(seen) >= STALE_MS,
+            };
+            if due {
+                out.push(f.cmd.clone());
+            }
+            if due || f.stamp.is_none() {
+                f.stamp = Some(now_ms);
+            }
+        }
+        out
     }
 
     /// Whether any scanned page reported more matches than it kept.
     pub fn truncated(&self) -> bool {
-        todo!("E10 step 2")
+        self.truncated
     }
 
     /// Hits found so far.
     pub fn count(&self) -> u32 {
-        todo!("E10 step 2")
+        self.hit_total
     }
 
     /// The current hit's 1-based position among the hits in page order.
     pub fn index(&self) -> Option<u32> {
-        todo!("E10 step 2")
+        let (page, ordinal) = self.current?;
+        let before = self
+            .hits
+            .range(..page)
+            .fold(0_u32, |sum, (_, n)| sum.saturating_add(*n));
+        Some(before.saturating_add(ordinal).saturating_add(1))
     }
 
     /// Moves to the next hit in page order (after the last, the first): its page.
     pub fn next(&mut self) -> Option<u32> {
-        todo!("E10 step 2")
+        let next = match self.current {
+            None => self.first_from_start()?,
+            Some((page, ordinal)) => {
+                if ordinal.saturating_add(1) < self.hits.get(&page).copied().unwrap_or(0) {
+                    (page, ordinal + 1)
+                } else {
+                    self.hits
+                        .range((Bound::Excluded(page), Bound::Unbounded))
+                        .next()
+                        .or_else(|| self.hits.iter().next())
+                        .map(|(p, _)| (*p, 0))?
+                }
+            }
+        };
+        self.current = Some(next);
+        self.navigated = true;
+        Some(next.0)
     }
 
     /// Moves to the previous hit in page order (before the first, the last): its page.
     pub fn prev(&mut self) -> Option<u32> {
-        todo!("E10 step 2")
+        let prev = match self.current {
+            None => self.first_from_start()?,
+            Some((page, ordinal)) if ordinal > 0 => (page, ordinal - 1),
+            Some((page, _)) => self
+                .hits
+                .range(..page)
+                .next_back()
+                .or_else(|| self.hits.iter().next_back())
+                .map(|(p, n)| (*p, n.saturating_sub(1)))?,
+        };
+        self.current = Some(prev);
+        self.navigated = true;
+        Some(prev.0)
     }
 
     /// While pages are left to scan: the 1-based number of the earliest page in flight (scan
     /// order) and the document's page count ("Searching page x of y").
     pub fn scanning(&self) -> Option<(u32, u32)> {
-        todo!("E10 step 2")
+        if self.scanned >= self.total {
+            return None;
+        }
+        self.in_flight
+            .first()
+            .map(|f| (f.page.saturating_add(1), self.count))
     }
 
     /// The find's epoch.
     pub fn epoch(&self) -> u64 {
-        todo!("E10 step 2")
+        self.epoch
     }
 }
 
@@ -331,5 +465,77 @@ mod tests {
         assert_eq!(issued, 2400);
         assert_eq!(s.count(), 24);
         assert_eq!(s.scanning(), None);
+    }
+
+    // --- Beyond the brief's tests. ---
+
+    #[test]
+    fn an_empty_needle_or_document_scans_nothing() {
+        let (s, cmds) = FindState::start("", false, 0, &pdf, 9, 1);
+        assert!(cmds.is_empty());
+        assert_eq!((s.scanning(), s.count(), s.index()), (None, 0, None));
+        let (mut s, cmds) = FindState::start("word", false, 0, &pdf, 0, 1);
+        assert!(cmds.is_empty());
+        assert_eq!((s.next(), s.prev()), (None, None), "no hit to move to");
+    }
+
+    #[test]
+    fn the_current_hit_follows_the_start_page_until_the_user_moves() {
+        let (mut s, _) = FindState::start("word", false, 2, &pdf, 4, 1);
+        s.on_hits(0, 1, false, 1, &pdf);
+        assert_eq!(
+            s.index(),
+            Some(1),
+            "only page 0 has hits so far: wrap to it"
+        );
+        s.on_hits(3, 1, false, 1, &pdf);
+        assert_eq!(s.index(), Some(2), "page 3 is at or after page 2");
+        assert_eq!(s.prev(), Some(0));
+        s.on_hits(2, 2, false, 1, &pdf);
+        assert_eq!(
+            s.index(),
+            Some(1),
+            "the user moved: new results keep the current hit"
+        );
+        assert_eq!(
+            s.next(),
+            Some(2),
+            "next steps through the hits within page 2"
+        );
+        assert_eq!(s.next(), Some(2));
+        assert_eq!(s.index(), Some(3));
+        assert_eq!(s.next(), Some(3));
+        assert_eq!(s.next(), Some(0), "wraps after the last");
+        assert_eq!(s.prev(), Some(3), "and back");
+    }
+
+    #[test]
+    fn typed_text_pages_are_searched_as_text_and_mixed_sources_keep_eight_in_flight() {
+        let mixed = |p: u32| match p % 3 {
+            0 => PageSource::Pdf(p * 2),
+            1 => PageSource::Text,
+            _ => PageSource::None,
+        };
+        let (s, cmds) = FindState::start("word", false, 0, &mixed, 30, 4);
+        assert_eq!(cmds.len(), MAX_IN_FLIGHT);
+        assert_eq!(
+            cmds[..3],
+            [
+                FindCmd::SearchPdf {
+                    page: 0,
+                    pdf_page: 0,
+                    epoch: 4
+                },
+                FindCmd::SearchText { page: 1, epoch: 4 },
+                FindCmd::SearchPdf {
+                    page: 3,
+                    pdf_page: 6,
+                    epoch: 4
+                },
+            ],
+            "page 2 has nothing to search and counts as scanned at once"
+        );
+        assert_eq!(s.epoch(), 4);
+        assert_eq!(s.scanning(), Some((1, 30)));
     }
 }
