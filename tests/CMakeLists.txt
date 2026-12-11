@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen")
+# NO_PROXY: the product HTTP client honours the system proxy (pl-sync http.rs), so a test's probe of a loopback port
+# must not reach a proxy configured on the build host (E4 fix round 1, review M4).
+set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;NO_PROXY=*;no_proxy=*")
 add_subdirectory(qml/seams)
 
 # paperline_qt_test(<name> [BENCH] [GPU]): a QTest executable from cpp/<name>.cpp, linked against the
@@ -52,6 +54,11 @@ paperline_qt_test(tst_singleinstance_bench BENCH) # E1
 paperline_qt_test(tst_thumbprovider)              # E5
 paperline_qt_test(tst_thumbprovider_bench BENCH)  # E5
 paperline_qt_test(tst_windows)                    # E10
+# Two offscreen screens (1920x1080 primary, 1280x1024 to its right): restored geometry is fitted to them.
+# ENVIRONMENT_MODIFICATION changes only QT_QPA_PLATFORM and keeps the shared PAPERLINE_TEST_ENV (sanctioned
+# E10 touch, controller ruling 2026-12-11).
+set_tests_properties(tst_windows PROPERTIES ENVIRONMENT_MODIFICATION
+  "QT_QPA_PLATFORM=set:offscreen:configfile=${CMAKE_CURRENT_SOURCE_DIR}/cpp/tst_windows-screens.json")
 paperline_qt_test(tst_windows_bench BENCH)        # E10
 paperline_qt_test(tst_inkmaterial GPU)            # E11
 paperline_qt_test(tst_inkmaterial_bench BENCH)    # E11

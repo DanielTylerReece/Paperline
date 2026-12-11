@@ -89,6 +89,20 @@ QtObject {
             return qsTr("Choose a server first.");
         case "pairError":
             return qsTr("Pairing failed. Check the server and try again.");
+        // Why "Trust this CA" refused a file (E4, logic::pairing::ca; one certificate per file, so the fingerprint shown
+        // is everything that is trusted).
+        case "caUnreadable":
+            return qsTr("This file could not be read.");
+        case "caNotAFile":
+            return qsTr("This is not a file. Choose the CA certificate file.");
+        case "caTooLarge":
+            return qsTr("This file is too large to be a CA certificate.");
+        case "caInvalid":
+            return qsTr("This file does not hold a PEM certificate.");
+        case "caMultiple":
+            return qsTr("This file holds more than one certificate or key. Choose a file with the CA certificate alone, so the fingerprint shown is everything that is trusted.");
+        case "caNotStored":
+            return qsTr("The certificate could not be saved on this computer.");
         default:
             return "";
         }
@@ -149,9 +163,18 @@ QtObject {
         // Fixed by the controller before E10 runs (CA57): a download that failed while the keyring cannot be read.
         case "keyringLocked":
             return qsTr("Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.");
+        // A window opened with no account (controller ruling, E10 fix round 2).
+        case "notPaired":
+            return qsTr("Paperline isn't paired with a server yet. Pair it in Settings to open documents.");
         default:
             return "";
         }
+    }
+
+    // The Layers panel's cue for a page with more ink layers than it lists: E10's `more` row, after the first 64, with
+    // the number left out in `count`. Shown as plain text.
+    function moreLayers(count: int): string {
+        return qsTr("%n more layer(s) not listed", "", count);
     }
 
     // Dates and sizes as the library and the inspectors show them (the approved design: "Today", "Yesterday", then the
