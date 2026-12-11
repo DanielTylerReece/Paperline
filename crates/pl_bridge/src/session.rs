@@ -176,24 +176,30 @@ const PAIRED_KEY: &str = "sync.paired";
 struct StoreWait {
     /// From the session's creation until it says why there is no document.
     grace: Duration,
-    /// Whether the keyring has answered and can be read (the app: [`keyring_ready`]).
+    /// Whether the keyring has answered and can be read (the app: [`core_keyring_ready`]).
     keyring_ok: fn(&Core) -> bool,
 }
 
 /// The app's wait: [`STORE_GRACE`], and the keyring as the core knows it.
 const APP_STORE_WAIT: StoreWait = StoreWait {
     grace: STORE_GRACE,
-    keyring_ok: keyring_ready,
+    keyring_ok: core_keyring_ready,
 };
 
-/// The keyring has answered (`SecretsSlot`) and the sync engine does not report it unreadable
-/// (B6f's `KeyringUnreadable`, which SyncStatus shows with the same `keyringLocked` text).
-fn keyring_ready(core: &Core) -> bool {
-    core.secrets.get().is_some()
-        && !core
-            .sync
-            .handle()
-            .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable))
+/// Whether the keyring can give the account's store: it has `answered` (`SecretsSlot`), and the
+/// sync engine's `notice` is not B6f's `KeyringUnreadable` (which SyncStatus shows with the same
+/// `keyringLocked` text).
+fn keyring_ready(answered: bool, notice: Option<&SyncNotice>) -> bool {
+    answered && notice != Some(&SyncNotice::KeyringUnreadable)
+}
+
+/// [`keyring_ready`] for the core: its keyring slot and its sync engine's current notice.
+fn core_keyring_ready(core: &Core) -> bool {
+    let status = core.sync.handle().map(|h| h.status());
+    keyring_ready(
+        core.secrets.get().is_some(),
+        status.as_ref().and_then(|s| s.notice.as_ref()),
+    )
 }
 
 /// What a paired session shows when its grace is over and still no store came: the keyring's
@@ -1246,7 +1252,7 @@ mod tests {
     /// A store wait no test waits out, with the real keyring check.
     const LONG_WAIT: StoreWait = StoreWait {
         grace: Duration::from_secs(3600),
-        keyring_ok: keyring_ready,
+        keyring_ok: core_keyring_ready,
     };
     const PASSWORD: &str = "open-sesame";
 
@@ -1575,12 +1581,28 @@ mod tests {
     fn a_paired_session_whose_store_never_comes_says_so_after_the_grace() {
         // The real check: a test core's memory keyring has answered, and no engine reports it
         // unreadable.
-        paired_without_store(keyring_ready, "unreadable");
+        paired_without_store(core_keyring_ready, "unreadable");
     }
 
     #[test]
     fn a_session_whose_keyring_never_answers_shows_the_keyring_text_then_recovers() {
         paired_without_store(|_| false, "keyringLocked");
+    }
+
+    #[test]
+    fn the_keyring_is_ready_only_once_it_has_answered_and_can_be_read() {
+        // False: not answered (whatever the engine says), or answered but unreadable.
+        assert!(!keyring_ready(false, None), "not answered");
+        assert!(!keyring_ready(false, Some(&SyncNotice::ServerBusy)));
+        assert!(!keyring_ready(false, Some(&SyncNotice::KeyringUnreadable)));
+        assert!(
+            !keyring_ready(true, Some(&SyncNotice::KeyringUnreadable)),
+            "answered, unreadable"
+        );
+        // True: answered, and no notice or another one.
+        assert!(keyring_ready(true, None));
+        assert!(keyring_ready(true, Some(&SyncNotice::ServerBusy)));
+        assert!(keyring_ready(true, Some(&SyncNotice::RePairNeeded)));
     }
 
     #[test]
