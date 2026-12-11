@@ -102,7 +102,25 @@ macro = "cxx_qt::bridge"
 invocation = 1
 reason = "declares the thumbnail request bridge (thumb_request and the C++ ThumbSink); the generated Rust is FFI glue. The behaviour behind it lives in pl_logic::logic::thumbs (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
 # --- pl-logic ---
-# (none: every pub fn of pl_logic::logic and pl_logic::notify has a case in crates/pl-logic/benches/cases.rs)
+[[exempt]]
+path = "pl_logic::logic::pairing::probe_server"
+reason = "one HTTP request; pl-sync's Auth::probe case measures it; the wrapper adds probe_view, which has its own case"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::probe_with"
+reason = "one HTTP request through the client it is given: pl-sync's Auth::probe case measures it; the rest is probe_view, which has its own case"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::ca_bytes"
+reason = "one bounded read of a small local file on the blocking pool: the work is the kernel's stat, open and read, with nothing of Paperline's own to measure"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::ca_fingerprint"
+reason = "a bounded read of a small local file plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::trust_ca_file"
+reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing"
 
 # --- pl-bench ---
 [[exempt]]
