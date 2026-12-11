@@ -25,7 +25,6 @@ pub(crate) fn device_override() -> Option<serde_json::Value> {
 
 /// The `SettingsModel` override (E3 applies `loadError`, `saveError`, `saveErrorReason`; E8's
 /// tests show the settings-file notices with it), if a test set one.
-#[allow(dead_code, reason = "read by SettingsModel (Task E3)")]
 pub(crate) fn settings_override() -> Option<serde_json::Value> {
     SETTINGS.load_full().map(|v| (*v).clone())
 }
@@ -38,10 +37,6 @@ pub(crate) fn canvas_override() -> Option<serde_json::Value> {
 }
 
 /// Calls `f` whenever a test changes an override.
-#[allow(
-    dead_code,
-    reason = "subscribed by SettingsModel, SyncStatus, DeviceController and CanvasBackend (Tasks E3, E4, E9, E11)"
-)]
 pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
     if let Ok(mut l) = LISTENERS.lock() {
         l.push(f);
