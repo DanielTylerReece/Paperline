@@ -458,7 +458,7 @@ fn byte(v: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pens::config::{BUILTIN, PenConfig};
+    use crate::pens::config::{PenConfig, RMC};
     use pl_format::rm::blocks::{Line, Point};
 
     fn pt(x: f32, y: f32, pressure: u8, width: u16, speed: u16, direction: u8) -> Point {
@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn pens() -> Pens {
-        Pens::new(&PenConfig::parse(BUILTIN).unwrap())
+        Pens::new(&PenConfig::parse(RMC).unwrap())
     }
 
     fn alpha(rgba: u32) -> u32 {
@@ -924,9 +924,8 @@ mod tests {
     fn alpha_halves_round_up_despite_f32_error() {
         // 0.21 × 150 = 31.5 exactly in decimal, but 0.21f32 × 150 is 31.499998: plain
         // `(v + 0.5).floor()` gives 31. The documented rounding gives 32.
-        let p = Pens::new(
-            &PenConfig::parse(&BUILTIN.replace("opacity = 0.1", "opacity = 0.21")).unwrap(),
-        );
+        let p =
+            Pens::new(&PenConfig::parse(&RMC.replace("opacity = 0.1", "opacity = 0.21")).unwrap());
         let mut s = line(23, 9, 2.0, vec![pt(0.0, 0.0, 1, 1, 1, 1)]);
         s.argb = Some(0x96FF_0000); // alpha 150
         assert_eq!(alpha(p.geometry(&s).unwrap().segs[0].rgba), 32);

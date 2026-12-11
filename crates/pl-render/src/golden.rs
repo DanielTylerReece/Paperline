@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Render goldens (spec §15.6 "Render regression"): the SSIM score the golden tests compare a
-//! render with its approved PNG by (threshold 0.99), Task C11a; calibration crops and the pen
-//! fit arrive with Task C11b.
+//! render with its approved PNG by (threshold 0.99), Task C11a; and pen calibration
+//! ([`calib`]: the box guide, crops, the scrubber and the fit of each pen's parameters against
+//! the tablet's own rendering), Task C11b.
 //!
-//! Everything here is pure Rust on the caller's thread.
+//! The SSIM is pure Rust on the caller's thread; the calibration fit also renders pages with
+//! MuPDF (see [`calib::fit_pen`]).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,6 +22,8 @@
     )
 )]
 
+pub mod calib;
+mod fit;
 mod ssim;
 
 use crate::export::RgbaImage;
