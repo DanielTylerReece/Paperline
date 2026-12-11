@@ -47,6 +47,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pl_format::ids::{DocId, PageId};
@@ -326,10 +327,6 @@ pub(crate) struct Engine {
     background: VecDeque<DocId>,
     queued: HashSet<DocId>,
     next_progress: Option<Instant>,
-    /// The engine has published: until then `shared.status` holds the placeholder `SyncEngine::start` stored, and the
-    /// first publish replaces it whatever its values (G17 fix round 1: E4's `EngineGate` takes the stored `Arc`
-    /// changing as the engine's first answer).
-    published: bool,
     /// The status published in this step changed: one `Progress` goes at the step's end ([`Engine::end_step`]).
     progress_due: bool,
 }
@@ -523,7 +520,6 @@ impl Engine {
             background: VecDeque::new(),
             queued: HashSet::new(),
             next_progress: None,
-            published: false,
             progress_due: false,
         }
     }
@@ -601,14 +597,23 @@ impl Engine {
     /// the status again on each event sees every change, including those no other event reports (the keyring's
     /// answer, `NotPaired`, an unpair request, `ServerBusy`, a deletion's notice; G17). The same status again stores
     /// and sends nothing. Only the engine stores the status, so the last published one is the one compared.
+    ///
+    /// Until the first publish `shared.status` holds the placeholder `SyncEngine::start` stored; the first publish
+    /// replaces it whatever its values (G17 fix round 1) and then sets `shared.answered` (G21), so a handle that reads
+    /// `answered` and then the status gets this status or a later one, never the placeholder.
     fn publish(&mut self) {
         let mut status = self.status.clone();
         status.unpair_pending = self.unpairing.is_some();
-        if self.published && **self.shared.status.load() == status {
+        // Only the engine writes `answered`: a relaxed load reads its own last write.
+        let answered = self.shared.answered.load(Ordering::Relaxed);
+        if answered && **self.shared.status.load() == status {
             return;
         }
-        self.published = true;
         self.shared.status.store(Arc::new(status));
+        if !answered {
+            // After the store (Release; `SyncHandle::answered` loads with Acquire).
+            self.shared.answered.store(true, Ordering::Release);
+        }
         self.progress_due = true;
     }
 
@@ -1602,6 +1607,7 @@ mod tests {
         let http = Some(Arc::new(Http::new_without_proxy(&cfg.http).unwrap()));
         let shared = Arc::new(Shared {
             status: ArcSwap::from_pointee(SyncStatusSnapshot::default()),
+            answered: std::sync::atomic::AtomicBool::new(false),
             local: ArcSwapOption::empty(),
             http: http.as_ref().map(Arc::downgrade).unwrap_or_default(),
             counts: ArcSwap::from_pointee(crate::http::MethodCounts::default()),
@@ -2769,6 +2775,7 @@ mod tests {
         let _guard = rt.enter();
         let (mut engine, events, _dir) = engine(&rt, MANUAL);
         let placeholder = engine.shared.status.load_full();
+        assert!(!engine.shared.answered.load(Ordering::Acquire));
         engine.publish();
         assert_eq!(
             wakes(&mut engine, &events),
@@ -2778,6 +2785,10 @@ mod tests {
         let first = engine.shared.status.load_full();
         assert!(!Arc::ptr_eq(&placeholder, &first), "and replaces it");
         assert_eq!(*first, *placeholder);
+        assert!(
+            engine.shared.answered.load(Ordering::Acquire),
+            "G21: the engine has answered"
+        );
         engine.publish();
         assert_eq!(
             wakes(&mut engine, &events),
@@ -3020,8 +3031,8 @@ mod tests {
     #[test]
     fn an_unpaired_start_replaces_the_placeholder_and_wakes_the_gui() {
         // G17 fix round 1 (review Important 1): no account file, no device token. Every status this engine publishes
-        // equals the placeholder `SyncEngine::start` stored, and still its first publish replaces it and sends
-        // `Progress`: E4's `EngineGate` takes the stored `Arc` changing as the engine's first answer.
+        // equals the placeholder `SyncEngine::start` stored, and still its first publish replaces it, sets `answered`
+        // (G21: what E4's `EngineGate` waits for) and sends `Progress`.
         let rt = runtime();
         let _guard = rt.enter();
         let (mut engine, events, _dir) = engine(&rt, MANUAL);
@@ -3031,6 +3042,10 @@ mod tests {
         let published = engine.shared.status.load_full();
         assert!(!Arc::ptr_eq(&placeholder, &published));
         assert_eq!(*published, *placeholder, "the same values");
+        assert!(
+            engine.shared.answered.load(Ordering::Acquire),
+            "G21: answered"
+        );
         answer_keyring(&rt, &mut engine, Ok(false));
         assert_eq!(
             wakes(&mut engine, &events),
@@ -3038,6 +3053,10 @@ mod tests {
             "no device token: nothing changed"
         );
         assert!(Arc::ptr_eq(&published, &engine.shared.status.load_full()));
+        assert!(
+            engine.shared.answered.load(Ordering::Acquire),
+            "and stays answered"
+        );
     }
 
     #[test]
