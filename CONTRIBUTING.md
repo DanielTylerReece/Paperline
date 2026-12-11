@@ -62,3 +62,5 @@ cargo xtask bench-coverage && scripts/bench-gate.sh main
 ```
 
 After changing the hook or a script in `scripts/`, also run `scripts/guardrail-selftest.sh` (CI runs it as the `guardrails` job).
+
+After changing the pen models, ink, grain or golden code in `crates/pl-render/src/` (`pens.rs` and `pens/`, `ink.rs` and `ink/`, `vector/grain.rs`, `golden.rs` and `golden/`), also run the release pen-calibration suite (about 40 minutes on two cores): `cargo nextest run --locked -p pl-render --release --test calib --run-ignored all -E 'not test(derive_the_pass_thresholds)'`. CI runs the same command every night and on demand (job `calib` in `.github/workflows/nightly.yml`), never on a pull request.

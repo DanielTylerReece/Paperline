@@ -208,7 +208,7 @@ fn on_pdf(source: &[u8], page: &ExportPage, width: u32) -> RgbaImage {
 }
 
 /// Every golden case.
-const CASES: [&str; 13] = [
+const CASES: [&str; 14] = [
     "pen_matrix",
     "dense_20000",
     "template_lines_medium",
@@ -222,6 +222,7 @@ const CASES: [&str; 13] = [
     "epub_style_annotated",
     "typed_lines",
     "image_page",
+    "calib_guide_highlighter",
 ];
 
 /// The cases whose pages have colour (ink, highlights or an image): every other case is grey.
@@ -258,6 +259,7 @@ fn case_page(case: &str) -> (ExportPage, Option<Vec<u8>>, u32) {
         "dense_20000" => (golden_pages::dense_20000(), None, 702),
         "typed_lines" => (golden_pages::typed_lines(), None, 702),
         "image_page" => (golden_pages::image_page(), None, 702),
+        "calib_guide_highlighter" => (golden_pages::calib_guide_highlighter(), None, 702),
         "pdf_text_annotated" => {
             let (page, source) = first(golden_pages::pdf_text_annotated());
             (page, source, 612)
@@ -325,6 +327,16 @@ fn golden_image_page() {
         .count();
     assert!(blue > 100, "the checkerboard is drawn ({blue} blue pixels)");
     check("image_page", img);
+}
+
+#[test]
+fn golden_calib_guide_highlighter() {
+    let img = render_case("calib_guide_highlighter");
+    // The premise: the page is the highlighter's, with five boxes per row.
+    let (page, _, _) = case_page("calib_guide_highlighter");
+    assert_eq!(page.text[0].text, "Paperline pen calibration · Highlighter");
+    assert_eq!(page.template.as_ref().map(Vec::len), Some(15));
+    check("calib_guide_highlighter", img);
 }
 
 /// `img` with red and blue swapped: RGBA read as BGRA.

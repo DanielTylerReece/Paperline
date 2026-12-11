@@ -402,6 +402,7 @@ pub(crate) fn error_kind(e: &RenderError) -> &'static str {
         RenderError::Format(_) => "format",
         RenderError::Cancelled => "cancelled",
         RenderError::BadPenFile(_) => "pen file",
+        RenderError::Calibration(_) => "calibration",
     }
 }
 

@@ -77,6 +77,104 @@ macro_rules! cases {
             }
             // --- end e1 ---
             // --- e3: settings and shortcuts ---
+            shortcuts_action => pl_logic::logic::shortcuts::action {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::shortcuts::action("tool-area-erase") },
+            }
+            shortcuts_sequences => pl_logic::logic::shortcuts::sequences {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::shortcuts::sequences("Ctrl+Y | Ctrl+Shift+Z") },
+            }
+            shortcuts_normalize => pl_logic::logic::shortcuts::normalize {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::shortcuts::normalize("meta+alt+shift+ctrl+pgup") },
+            }
+            shortcuts_scopes_overlap => pl_logic::logic::shortcuts::scopes_overlap {
+                // All 25 ordered pairs; returns how many overlap.
+                setup: [pl_logic::logic::shortcuts::Scope::Library, pl_logic::logic::shortcuts::Scope::Document, pl_logic::logic::shortcuts::Scope::Global, pl_logic::logic::shortcuts::Scope::Both, pl_logic::logic::shortcuts::Scope::Find],
+                run: |all: &[pl_logic::logic::shortcuts::Scope; 5]| { let mut n = 0_usize; for a in all { for b in all { n += usize::from(pl_logic::logic::shortcuts::scopes_overlap(*a, *b)); } } n },
+            }
+            shortcuts_scope_as_str => pl_logic::logic::shortcuts::Scope::as_str {
+                setup: pl_logic::logic::shortcuts::Scope::Find,
+                run: |s: pl_logic::logic::shortcuts::Scope| pl_logic::logic::shortcuts::Scope::as_str(s),
+            }
+            shortcuts_setting_allowed => pl_logic::logic::shortcuts::setting_allowed {
+                // The eight keys of Task E3's table, each with an accepted value; returns how many pass.
+                setup: [("ui.theme", pl_logic::logic::shortcuts::SettingValue::Str("dark".to_owned())), ("ui.language", pl_logic::logic::shortcuts::SettingValue::Str("en".to_owned())), ("ui.reopen_windows", pl_logic::logic::shortcuts::SettingValue::Bool(false)), ("sync.interval_min", pl_logic::logic::shortcuts::SettingValue::Int(15)), ("sync.at_startup", pl_logic::logic::shortcuts::SettingValue::Bool(true)), ("tablet.address", pl_logic::logic::shortcuts::SettingValue::Str("192.0.2.10".to_owned())), ("tablet.backup_dir", pl_logic::logic::shortcuts::SettingValue::Str("/srv/backups/tablet".to_owned())), ("notebook.page_size", pl_logic::logic::shortcuts::SettingValue::Str("rmpp".to_owned()))],
+                run: |keys: &[(&'static str, pl_logic::logic::shortcuts::SettingValue); 8]| keys.iter().filter(|(k, v)| pl_logic::logic::shortcuts::setting_allowed(k, v)).count(),
+            }
+            shortcuts_whole_number => pl_logic::logic::shortcuts::whole_number {
+                setup: 15.0_f64,
+                run: |x: f64| pl_logic::logic::shortcuts::whole_number(x),
+            }
+            shortcuts_setting_unchanged => pl_logic::logic::shortcuts::setting_unchanged {
+                // No pending write: the value is compared with the settings (the dearer path).
+                setup: (pl_logic::logic::MemorySettings::new(), pl_logic::logic::shortcuts::SettingValue::Str("system".to_owned())),
+                run: |p: &(pl_logic::logic::MemorySettings, pl_logic::logic::shortcuts::SettingValue)| pl_logic::logic::shortcuts::setting_unchanged(&p.0, None, "ui.theme", &p.1),
+            }
+            shortcuts_poll_schedule => pl_logic::logic::shortcuts::poll_schedule {
+                setup: (15_i64, true),
+                run: |p: (i64, bool)| pl_logic::logic::shortcuts::poll_schedule(p.0, p.1),
+            }
+            registry_new => pl_logic::logic::shortcuts::Registry::new {
+                // A Registry borrows its settings, so they live in a static (pl-bench rule).
+                setup: { static S: std::sync::OnceLock<pl_logic::logic::MemorySettings> = std::sync::OnceLock::new(); S.get_or_init(pl_logic::logic::MemorySettings::new) },
+                run: |s: &'static pl_logic::logic::MemorySettings| pl_logic::logic::shortcuts::Registry::new(s),
+            }
+            registry_keys => pl_logic::logic::shortcuts::Registry::keys {
+                // All 52 actions.
+                setup: pl_logic::logic::MemorySettings::new(),
+                run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::ACTIONS.iter().map(|a| pl_logic::logic::shortcuts::Registry::keys(&r, a.id)).collect::<Vec<String>>() },
+            }
+            registry_conflict => pl_logic::logic::shortcuts::Registry::conflict {
+                // search-palette is Global, so every action is a candidate; the scan reads each one's keys up to find (Ctrl+F).
+                setup: pl_logic::logic::MemorySettings::new(),
+                run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::Registry::conflict(&r, "search-palette", "Ctrl+F") },
+            }
+            registry_set => pl_logic::logic::shortcuts::Registry::set {
+                // A free binding: the conflict scan reads every other pressed action's keys, then the override is stored.
+                setup: pl_logic::logic::MemorySettings::new(),
+                run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::Registry::set(&r, "search-palette", "Ctrl+Shift+K") },
+            }
+            registry_reset_all => pl_logic::logic::shortcuts::Registry::reset_all {
+                // One override, so the check finds it and the one write removes all 52 bindings.
+                setup: { let s = pl_logic::logic::MemorySettings::new(); s.set_shortcut("find", Some("Ctrl+Shift+F")); s },
+                run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::Registry::reset_all(&r) },
+            }
+            write_tracker_new => pl_logic::logic::shortcuts::WriteTracker::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::shortcuts::WriteTracker::new() },
+            }
+            write_tracker_track => pl_logic::logic::shortcuts::WriteTracker::track {
+                // `track` consumes the boxed write, so the pair is taken by value (pl-bench rule); the
+                // tracker and the tracked write are returned, so dropping them is not measured.
+                setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_str("ui.theme", "dark")); (pl_logic::logic::shortcuts::WriteTracker::new(), f) },
+                run: |p: (pl_logic::logic::shortcuts::WriteTracker, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (t, f) = p; let tracked = pl_logic::logic::shortcuts::WriteTracker::track(&t, f); (t, tracked) },
+            }
+            write_tracker_publish => pl_logic::logic::shortcuts::WriteTracker::publish {
+                setup: pl_logic::logic::shortcuts::WriteTracker::new(),
+                run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::publish(t),
+            }
+            write_tracker_settled => pl_logic::logic::shortcuts::WriteTracker::settled {
+                setup: pl_logic::logic::shortcuts::WriteTracker::new(),
+                run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::settled(t),
+            }
+            write_tracker_dropped => pl_logic::logic::shortcuts::WriteTracker::dropped {
+                setup: pl_logic::logic::shortcuts::WriteTracker::new(),
+                run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::dropped(t),
+            }
+            shortcuts_shown_str => pl_logic::logic::shortcuts::shown_str {
+                // A stored address the screen shows (the check passes). The result borrows the input,
+                // so the input is a `&'static str` (pl-bench rule).
+                setup: "192.0.2.10",
+                run: |stored: &'static str| pl_logic::logic::shortcuts::shown_str("tablet.address", Some(stored)),
+            }
+            write_tracker_write => pl_logic::logic::shortcuts::WriteTracker::write {
+                // `write` consumes the boxed write, so the triple is taken by value (pl-bench rule); the
+                // tracker and the settings are returned with the answer, so dropping them is not measured.
+                setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_str("ui.theme", "dark")); (pl_logic::logic::shortcuts::WriteTracker::new(), pl_logic::logic::MemorySettings::new(), f) },
+                run: |p: (pl_logic::logic::shortcuts::WriteTracker, pl_logic::logic::MemorySettings, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (t, s, f) = p; let enqueued = pl_logic::logic::shortcuts::WriteTracker::write(&t, &s, f); (t, s, enqueued) },
+            }
             // --- end e3 ---
             // --- e4: sync status and pairing ---
             // --- end e4 ---
@@ -881,6 +979,53 @@ macro_rules! cases {
             }
             // --- end e10 ---
             // --- e11: canvas ---
+            canvas_fit_zoom => pl_logic::logic::canvas::fit_zoom {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::fit_zoom(pl_logic::logic::canvas::Fit::Page, 1404.0, 1872.0, 1100.0, 800.0) },
+            }
+            canvas_zoom_step => pl_logic::logic::canvas::zoom_step {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::zoom_step(0.75, 3) },
+            }
+            canvas_stroke_starts_dense => pl_logic::logic::canvas::stroke_starts {
+                // The dense page's shape (P12): 20,000 points, as 200 ballpoint strokes of 100 points,
+                // each segment a four-corner capsule quad.
+                setup: (0..20_000_u32).filter(|k| k % 100 != 99).flat_map(|k| { let p = |n: u32| [n as f32 * 0.5, (n % 13) as f32]; let (p0, p1) = (p(k), p(k + 1)); (0..4).map(move |corner| pl_render::ink::InkVertex { p0, p1, r0: 1.0, r1: 1.0, rgba: 0x0000_00FF, corner }) }).collect::<Vec<pl_render::ink::InkVertex>>(),
+                run: |v: &Vec<pl_render::ink::InkVertex>| pl_logic::logic::canvas::stroke_starts(v),
+            }
+            canvas_needs_per_stroke => pl_logic::logic::canvas::needs_per_stroke {
+                setup: pl_render::ink::InkMesh { vertices: Vec::new(), indices: Vec::new(), bbox: pl_render::geom::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, class: pl_render::pens::InkClass::Capsule, layer: 0, blend: pl_render::ink::Blend::GrainPencil, epoch: 0 },
+                run: |m: &pl_render::ink::InkMesh| pl_logic::logic::canvas::needs_per_stroke(m),
+            }
+            canvas_template_mesh_lined => pl_logic::logic::canvas::template_mesh {
+                // A lined template: 60 rules across a note page.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_mesh(prims),
+            }
+            canvas_template_vertices_lined => pl_logic::logic::canvas::template_vertices {
+                // The lined template above: counting only, nothing allocated.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_vertices(prims),
+            }
+            canvas_extended_tiles_4k_deep => pl_logic::logic::canvas::extended_tiles {
+                // A 4K view at the deepest level: the ring is shrunk to fit RING_BUDGET.
+                setup: pl_render::geom::Rect { x: -132.0, y: 600.0, w: 264.0, h: 148.5 },
+                run: |view: pl_render::geom::Rect| pl_logic::logic::canvas::extended_tiles(view, 1404.0, 1872.0, 12),
+            }
+            canvas_tile_span_contains => pl_logic::logic::canvas::TileSpan::contains {
+                setup: pl_logic::logic::canvas::TileSpan { c0: 3, c1: 17, r0: 2, r1: 10, count: 135 },
+                run: |span: pl_logic::logic::canvas::TileSpan| pl_logic::logic::canvas::TileSpan::contains(&span, 9, 4),
+            }
+            canvas_tile_rect => pl_logic::logic::canvas::tile_rect {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::tile_rect(1404.0, 3, 2, 1, 512, 300) },
+            }
+            canvas_asset_file_notebook => pl_logic::logic::canvas::asset_file {
+                // A 100-page notebook with 10 image assets: the last asset, found after 109 names.
+                // Input built once in a static (CA38): the run returns the borrowed `Option` itself.
+                setup: { static I: std::sync::OnceLock<(Vec<pl_store::catalogue::FileRow>, uuid::Uuid)> = std::sync::OnceLock::new(); I.get_or_init(|| ((0..110_u32).map(|k| pl_store::catalogue::FileRow { name: if k < 100 { format!("doc/{k:036}.rm") } else { format!("doc/page/{}.png", uuid::Uuid::from_u128(u128::from(k)).hyphenated()) }, hash: pl_format::ids::Hash::of(&k.to_le_bytes()), size: 1, cached: true }).collect::<Vec<pl_store::catalogue::FileRow>>(), uuid::Uuid::from_u128(109))) },
+                run: |input: &'static (Vec<pl_store::catalogue::FileRow>, uuid::Uuid)| pl_logic::logic::canvas::asset_file(&input.0, input.1.as_bytes()),
+            }
             // --- end e11 ---
             // --- e12: typed text ---
             // --- end e12 ---

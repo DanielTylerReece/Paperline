@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Paperline nightly and daily jobs: fuzz (spec §15.1, 30 min per target), the nightly half of `sanitizers`
+# (ThreadSanitizer on the threading tests, miri on pl-format, mupdf-rs's soundness tests under ASan) and `osv`
+# (spec §16.3), plus the optional weekly third-party corpora check (spec §15.2, §20 #28) and the release
+# pen-calibration suite (`calib`, nightly and on demand). A pull request that changes this file, fuzz/, ci/,
+# osv-scanner.toml or the corpora test runs it once with short fuzz durations (every job except `calib`).
+name: Nightly
+
+on:
+  schedule:
+    - cron: "41 3 * * *" # nightly: fuzz, tsan, miri, mupdf-asan, osv, calib
+    - cron: "17 4 * * 0" # weekly: corpora
+  workflow_dispatch:
+    inputs:
+      corpora:
+        description: "Also run the optional third-party corpora job"
+        type: boolean
+        default: false
+  pull_request:
+    paths: [".github/workflows/nightly.yml", "fuzz/**", "ci/**", "osv-scanner.toml", "crates/pl-format/tests/corpora.rs"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  NIGHTLY: nightly-2026-11-26 # A10 / CA11: fuzzing, miri and the sanitizers only; never the product toolchain
+  # The workspace's mupdf rev (Cargo.toml, the index pin). mupdf-rs commits no Cargo.lock, so mupdf-asan runs its tests
+  # --locked against ci/mupdf-rs-<first 7 hex of the rev>.Cargo.lock. Refresh it at every pin update, as fuzz/Cargo.lock
+  # is refreshed: set this rev, clone mupdf-rs at it, run `cargo +nightly-2026-11-26 generate-lockfile` in the clone,
+  # copy the clone's Cargo.lock to ci/mupdf-rs-<rev7>.Cargo.lock and delete the old file (mupdf-asan and osv derive the
+  # path from this rev, and osv fails on a missing lockfile). mupdf-asan and osv fail while
+  # this rev differs from Cargo.toml's, and mupdf-asan while the file for this rev is missing.
+  MUPDF_RS_REV: 80e7792bc1b1b620fa03816fccf02ab4b7db7a1b
+  LANG: C.UTF-8
+
+jobs:
+  # The sanitizer jobs (tsan, mupdf-asan) instrument the C that cargo compiles too: cc reads CFLAGS_<target> and
+  # CXXFLAGS_<target>, and mupdf-sys hands them to MuPDF's make as XCFLAGS and XCXXFLAGS. The CMake sanitizer build
+  # (CMakeLists.txt, ci.yml `sanitizers`) compiles MuPDF's C with -fno-sanitize=null -fno-sanitize=alignment, which turn
+  # off two UBSan checks that MuPDF's drop and display-list idioms trip. ThreadSanitizer and AddressSanitizer have
+  # neither check and these jobs enable no UBSan, so they need no exclusion. llvm provides llvm-symbolizer for reports.
+  fuzz:
+    timeout-minutes: 90 # 30 min of fuzzing, about 10 of setup, and on Sundays up to 20 of cmin
+    if: github.event.schedule != '17 4 * * 0'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [rm_parse, index_parse, template_eval, rmdoc_read]
+    env:
+      SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || '1800' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target\nfuzz -> target"
+      - run: cargo install --locked cargo-fuzz@0.13.2
+      - name: Restore the corpus grown by earlier runs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seed with the synthetic fixtures (A10's seeder)
+        # --update=none, never -n: coreutils 9.2-9.4 (Ubuntu 24.04 has 9.4) make cp -n exit 1 when it skips a file
+        # that exists, and a corpus restored from an earlier run already holds every seed.
+        run: |
+          cargo run --locked -p pl-format --example fuzz_seed -- "$RUNNER_TEMP/seed"
+          mkdir -p "fuzz-corpus/${{ matrix.target }}"
+          cp -R --update=none "$RUNNER_TEMP/seed/${{ matrix.target }}/." "fuzz-corpus/${{ matrix.target }}/"
+      - name: fuzz/Cargo.lock is current (cargo-fuzz has no --locked; A10's contract)
+        run: cargo +"$NIGHTLY" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+      - name: Fuzz ${{ matrix.target }}
+        run: |
+          mkdir -p "fuzz-artifacts/${{ matrix.target }}"
+          cargo +"$NIGHTLY" fuzz run --fuzz-dir fuzz "${{ matrix.target }}" "fuzz-corpus/${{ matrix.target }}" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -timeout=25 \
+            -rss_limit_mb=${{ matrix.target == 'rmdoc_read' && '2560' || '2048' }} \
+            -artifact_prefix="fuzz-artifacts/${{ matrix.target }}/"
+          # libFuzzer exits 0 after writing a slow-unit-*: any file in the artifact directory fails the job (A10).
+          if [ -n "$(ls -A "fuzz-artifacts/${{ matrix.target }}")" ]; then echo "fuzz: artifacts written" >&2; exit 1; fi
+      - name: Minimise the corpus (weekly, Sunday's scheduled run only)
+        # The cached corpus only grows, and every run (a pull request's 120 s included) loads all of it first. libFuzzer's
+        # merge keeps a subset with the same coverage; cargo-fuzz swaps it in only when the merge succeeds, reusing the
+        # fuzz step's build. A failed merge leaves the corpus as it was, but cargo-fuzz 0.13.2 only prints "Failed to
+        # minimize corpus" and exits 0, so the step looks for that line. Runs only after a clean fuzz step, before the save.
+        if: github.event.schedule == '41 3 * * *'
+        timeout-minutes: 20
+        run: |
+          if [ "$(date -u +%u)" != 7 ]; then echo "cmin: Sundays (UTC) only"; exit 0; fi
+          before=$(find "fuzz-corpus/${{ matrix.target }}" -type f | wc -l)
+          cargo +"$NIGHTLY" fuzz cmin --fuzz-dir fuzz "${{ matrix.target }}" "fuzz-corpus/${{ matrix.target }}" -- \
+            -timeout=25 -rss_limit_mb=${{ matrix.target == 'rmdoc_read' && '2560' || '2048' }} 2>&1 | tee "$RUNNER_TEMP/cmin.log"
+          if grep -q 'Failed to minimize corpus' "$RUNNER_TEMP/cmin.log"; then echo "cmin: the merge failed" >&2; exit 1; fi
+          echo "cmin: $before inputs before, $(find "fuzz-corpus/${{ matrix.target }}" -type f | wc -l) after"
+      - name: Keep crash inputs (derived from synthetic fixtures; never committed)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz-artifacts/${{ matrix.target }}
+          retention-days: 14
+      - name: Save the corpus for the next run
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+  tsan:
+    # ThreadSanitizer over the tests that start threads: the catalogue writer (pl-store), the sync engine (pl-sync)
+    # and the MuPDF worker pool and thumbnailer (pl-render), and the Qt-free app logic (pl-logic, index CA53: its
+    # notifier, sessions and rigs). MuPDF's C code is instrumented too (cc reads CFLAGS_<target>), so its locks are
+    # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks.
+    timeout-minutes: 120
+    if: github.event.schedule != '17 4 * * 0'
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      RUSTDOCFLAGS: -Zsanitizer=thread
+      CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
+      CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+      CARGO_TARGET_DIR: target-tsan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libclang (mupdf-sys bindgen) and llvm-symbolizer
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev llvm
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
+      # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
+      # anywhere else (the build host's glibc 2.44 aborts on MuPDF's siglongjmp).
+      - name: ThreadSanitizer, pl-render
+        # --lib and every integration test that starts the worker pool or the thumbnailer
+        # (grep -l 'RenderPool::new\|Thumbnailer::new' crates/pl-render/tests/*.rs).
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-render --lib --test pool --test profiling_zones --test text --test thumbs --test tiles
+      - name: ThreadSanitizer, pl-logic
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-logic --lib --tests
+      - name: ThreadSanitizer, pl-store
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib
+      - name: ThreadSanitizer, pl-sync
+        # --lib and every integration test target except official (next step), read from cargo metadata so a new test
+        # file is included without editing this list.
+        if: ${{ !cancelled() }}
+        run: |
+          meta=$(cargo +"$NIGHTLY" metadata --locked --no-deps --format-version 1)
+          names=$(jq -r '.packages[] | select(.name == "pl-sync") | .targets[] | select(.kind == ["test"] and .name != "official") | .name' <<<"$meta")
+          test -n "$names"
+          tests=()
+          for t in $names; do tests+=(--test "$t"); done
+          cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --lib "${tests[@]}"
+      - name: ThreadSanitizer, pl-sync official.rs (one test at a time until G9)
+        # Its tests capture logs with a thread-local tracing subscriber (tracing::subscriber::set_default) and lose lines
+        # when libtest runs them as parallel threads of one process; CI's nextest runs each test in its own process.
+        # Controller task G9 fixes the capture; then drop --test-threads=1 and fold official back into the step above.
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --test official -- --test-threads=1
+  miri:
+    timeout-minutes: 90 # miri --lib alone runs about 23 minutes under load
+    if: github.event.schedule != '17 4 * * 0'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - run: cargo +"$NIGHTLY" miri setup
+      # A10's two commands, one step each, so a failure in the unit tests never hides the R2 vectors.
+      - name: miri over pl-format's unit tests
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" miri test --locked -p pl-format --lib
+      - name: miri over the R2 vectors
+        if: ${{ !cancelled() }}
+        run: cargo +"$NIGHTLY" miri test --locked -p pl-format --test vectors
+
+  mupdf-asan:
+    # Spec §16.3: mupdf-rs soundness tests under ASan with upstream's LSan suppressions, at the pinned revision and
+    # with Paperline's feature set (default features off, base14-fonts). Unlike upstream's own job, MuPDF's C is
+    # instrumented too, so a Rust-side free followed by a C-side read is caught. --no-fail-fast: a failing unit test
+    # does not hide the integration tests and doctests.
+    timeout-minutes: 120
+    if: github.event.schedule != '17 4 * * 0'
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      RUSTDOCFLAGS: -Zsanitizer=address
+      CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address -fno-omit-frame-pointer
+      CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address -fno-omit-frame-pointer
+      LSAN_OPTIONS: report_objects=1:suppressions=lsan_suppressions.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pin and its lock agree (see MUPDF_RS_REV)
+        run: |
+          grep -qE "^mupdf = .*rev = \"$MUPDF_RS_REV\"" Cargo.toml || { echo "MUPDF_RS_REV is not Cargo.toml's mupdf rev" >&2; exit 1; }
+          test -f "ci/mupdf-rs-${MUPDF_RS_REV::7}.Cargo.lock" || { echo "ci/mupdf-rs-${MUPDF_RS_REV::7}.Cargo.lock is missing" >&2; exit 1; }
+      - name: libclang (mupdf-sys bindgen) and llvm-symbolizer
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev llvm
+      - name: mupdf-rs at the pinned revision with its submodules, and the committed lock
+        run: |
+          git init -q "$RUNNER_TEMP/mupdf-rs"
+          git -C "$RUNNER_TEMP/mupdf-rs" fetch -q --depth 1 https://github.com/messense/mupdf-rs "$MUPDF_RS_REV"
+          git -C "$RUNNER_TEMP/mupdf-rs" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/mupdf-rs" rev-parse HEAD)" = "$MUPDF_RS_REV"
+          git -C "$RUNNER_TEMP/mupdf-rs" submodule update -q --init --recursive
+          cp "ci/mupdf-rs-${MUPDF_RS_REV::7}.Cargo.lock" "$RUNNER_TEMP/mupdf-rs/Cargo.lock"
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - name: Upstream's tests under ASan
+        working-directory: ${{ runner.temp }}/mupdf-rs
+        # --locked against the committed lock: every dependency whose build script and tests run here is pinned, as in
+        # every other job. Each skipped test needs a feature Paperline builds without (Task F1b Step 4, run at the pin).
+        run: |
+          skips=(
+            # html: MuPDF's HTML handler is compiled out, so text/html is neither recognised nor opened
+            --skip document::test::test_document_open_html
+            --skip document::test::test_recognize_document
+            # mupdf-rs's default features (system fonts through font-kit, html, tesseract, js): each builds and runs the
+            # shape_demo example in a nested cargo build with the default features, uninstrumented
+            --skip kitchen_sink::m5::examples::shape_demo_compiles
+            --skip kitchen_sink::m5::examples::shape_demo_outputs_pdf_and_goldens
+            --skip kitchen_sink::cross::determinism::cross_process_repeatable
+          )
+          cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast --no-default-features --features base14-fonts -- "${skips[@]}"
+
+  osv:
+    # Spec §16.3 `osv` (daily): OSV-Scanner over Cargo.lock, fuzz/Cargo.lock and the vendored C tree (MuPDF and its
+    # third-party libraries arrive as git submodules of mupdf-rs; spike #7 records what the scanner resolves there).
+    # A finding not listed in osv-scanner.toml fails the job. Every scan step runs even after an earlier one failed,
+    # so one run shows every finding. OSV-Scanner exits 0 clean, 1 findings, 128 nothing to scan, 127 other errors.
+    timeout-minutes: 30
+    if: github.event.schedule != '17 4 * * 0'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OSV-Scanner 2.7.1 (checksum-verified release binary)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/bin/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/bin/osv-scanner" | sha256sum --check --strict -
+          chmod +x "$RUNNER_TEMP/bin/osv-scanner"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Cargo.lock, fuzz/Cargo.lock and mupdf-asan's pinned lock
+        # The third lock pins the third-party code mupdf-asan executes; its path follows MUPDF_RS_REV, as in mupdf-asan.
+        # "Cargo.lock:" is 2.7.1's parse-as prefix: its Cargo.lock extractor claims only files named exactly Cargo.lock,
+        # and a --lockfile no extractor claims (or a missing one) fails the scan.
+        run: osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile fuzz/Cargo.lock --lockfile "Cargo.lock:ci/mupdf-rs-${MUPDF_RS_REV::7}.Cargo.lock"
+      - name: mupdf-rs at the pinned revision with its submodules
+        if: ${{ !cancelled() }}
+        run: |
+          grep -qE "^mupdf = .*rev = \"$MUPDF_RS_REV\"" Cargo.toml || { echo "MUPDF_RS_REV is not Cargo.toml's mupdf rev" >&2; exit 1; }
+          git init -q "$RUNNER_TEMP/mupdf-rs"
+          git -C "$RUNNER_TEMP/mupdf-rs" fetch -q --depth 1 https://github.com/messense/mupdf-rs "$MUPDF_RS_REV"
+          git -C "$RUNNER_TEMP/mupdf-rs" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/mupdf-rs" rev-parse HEAD)" = "$MUPDF_RS_REV"
+          git -C "$RUNNER_TEMP/mupdf-rs" submodule update -q --init --recursive
+      - name: The vendored C tree (MuPDF's thirdparty/ libraries, identified by file hashes)
+        # 2.7.1's filesystem/vendored extractor hashes the C and C++ files of each directory under a thirdparty/
+        # directory and asks OSV which upstream commit they match; MuPDF itself sits under mupdf-sys/, which is not
+        # such a directory, so the next step covers it. The walk also reads the tree's other manifests (MuPDF's
+        # docs/requirements.txt and wasm package.json, brotli's Go and Maven bindings), none of which Paperline builds.
+        # --no-resolve: no deps.dev resolution of their unpinned and transitive dependencies, whose findings would come
+        # and go with upstream releases. Still scanned: every thirdparty/ library by file hashes, and the versions those
+        # manifests pin directly.
+        if: ${{ !cancelled() }}
+        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/osv-scanner.toml" --recursive --no-resolve "$RUNNER_TEMP/mupdf-rs"
+      - name: The MuPDF submodule commit
+        # vcs/gitrepo runs only with --include-git-root: the HEAD commit of a .git directory and its direct submodules
+        # (mupdf-rs and mupdf-sys/mupdf). Non-recursive, so the thirdparty/ directories are not hashed a second time.
+        if: ${{ !cancelled() }}
+        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/osv-scanner.toml" --include-git-root --no-resolve "$RUNNER_TEMP/mupdf-rs"
+
+  corpora:
+    timeout-minutes: 30
+    if: github.event.schedule == '17 4 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.corpora) || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rmscene and rmc test files at pinned commits (MIT; fetched by commit id, never committed)
+        run: |
+          fetch() {
+            git init -q "$2"
+            git -C "$2" fetch -q --depth 1 "$1" "$3"
+            git -C "$2" checkout -q FETCH_HEAD
+            test "$(git -C "$2" rev-parse HEAD)" = "$3"
+          }
+          fetch https://github.com/ricklupton/rmscene "$RUNNER_TEMP/src/rmscene" d7d86ca3a8ca4965d911886a1660bc8acf654c1a
+          fetch https://github.com/ricklupton/rmc "$RUNNER_TEMP/src/rmc" d140843eca0eed59a1211b26560a01cd530bcd65
+          mkdir -p "$RUNNER_TEMP/corpora/rmscene" "$RUNNER_TEMP/corpora/rmc"
+          cp "$RUNNER_TEMP"/src/rmscene/tests/data/*.rm "$RUNNER_TEMP/corpora/rmscene/"
+          cp "$RUNNER_TEMP"/src/rmc/tests/rm/*.rm "$RUNNER_TEMP/corpora/rmc/"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Every v6 file round-trips; older files are refused
+        env:
+          PAPERLINE_CORPORA_DIR: ${{ runner.temp }}/corpora
+        run: cargo test --locked -p pl-format --test corpora -- --ignored --nocapture
+
+  calib:
+    # The release pen-calibration suite (C11b, index CA61), about 40 minutes on two cores: every pen model against
+    # its synthetic guide pages. CONTRIBUTING asks for it after a change to the pen models, ink, grain or golden
+    # code; this job reruns it every night and on demand. Its release build is a test binary that is never shipped
+    # or uploaded, so it needs none of the packaging rule's --remap-path-prefix flags.
+    timeout-minutes: 120
+    if: github.event.schedule == '41 3 * * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libclang (mupdf-sys bindgen)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - run: rustup toolchain install
+      - name: cargo-nextest 0.9.151 (checksum-verified release binary)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz
+          echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Release pen-calibration suite
+        run: cargo nextest run --locked -p pl-render --release --test calib --run-ignored all -E 'not test(derive_the_pass_thresholds)'

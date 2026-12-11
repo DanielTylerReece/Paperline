@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Benchmark cases for every pub fn in pl-render; included by divan.rs and gungraun.rs.
-// M0 cases first; each M1 task adds cases only between its own two marker lines.
+// Each M1 task adds cases only between its own two marker lines (the M0 test-mesh cases are gone, Task E11).
 macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
-            stroke_polyline => pl_render::mesh::stroke_polyline {
-                setup: (0..64).map(|i| [i as f32 * 10.0, (i % 7) as f32]).collect::<Vec<[f32; 2]>>(),
-                run: |points: &Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(points, 2.0),
-            }
-            test_mesh => pl_render::mesh::test_mesh {
-                setup: (),
-                run: |unit: ()| { let () = unit; pl_render::mesh::test_mesh() },
-            }
             // --- c2: render pool ---
             level_scale => pl_render::pool::level_scale {
                 setup: (-12_i8..=12).collect::<Vec<i8>>(),
@@ -892,11 +884,58 @@ macro_rules! cases {
                 },
                 run: |p: &(pl_render::export::RgbaImage, pl_render::export::RgbaImage)| pl_render::golden::ssim(&p.0, &p.1),
             }
+            // Task C11b: the calibration harness. `fit_pen` has no case (bench-exempt.toml: its
+            // grid search alone renders a full page 81 times).
+            calib_guide_layout => pl_render::golden::calib::guide_layout {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::golden::calib::guide_layout() },
+            }
+            calib_guide_pages => pl_render::golden::calib::guide_pages {
+                // Ten note pages: one grey rectangle and three label lines per box, plus a title.
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::golden::calib::guide_pages() },
+            }
+            calib_crops => pl_render::golden::calib::crops {
+                // The pen matrix (9 pens × 14 colours × 3 presets, 24 points each), grouped
+                // without a guide into one crop per tool and width.
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::crops(rm, None),
+            }
+            calib_crop_image => pl_render::golden::calib::crop_image {
+                // A white 1404 × 1872 page raster built in setup and borrowed; one 200 × 200 crop.
+                setup: pl_render::export::RgbaImage { width: 1404, height: 1872, data: vec![255; 1404 * 1872 * 4], approximated: false },
+                run: |img: &pl_render::export::RgbaImage| pl_render::golden::calib::crop_image(img, pl_render::geom::Rect { x: -100.0, y: 800.0, w: 200.0, h: 200.0 }, 1404.0),
+            }
+            calib_scrub_rm => pl_render::golden::calib::scrub_rm {
+                // The pen matrix page: checked, its author table re-encoded, re-parsed.
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::scrub_rm(rm),
+            }
+            calib_note_page => pl_render::golden::calib::note_page {
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::note_page(rm),
+            }
+            calib_fit_order => pl_render::golden::calib::fit_order {
+                // The bundled pen file and the pen matrix page (nine pens): the tools to fit, one
+                // per pen, erasers last. Devices are not read: an empty raster stands in.
+                setup: (
+                    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pen-models.toml")).unwrap(),
+                    vec![pl_render::golden::calib::CalibPage { rm: pl_format::fixtures::pen_matrix_page(1), device: pl_render::export::RgbaImage { width: 0, height: 0, data: Vec::new(), approximated: false } }],
+                ),
+                run: |p: &(String, Vec<pl_render::golden::calib::CalibPage>)| pl_render::golden::calib::fit_order(&p.0, &p.1),
+            }
             // --- end c11 ---
             // --- c12: spike 2 ---
             // --- end c12 ---
             // --- c13: profiling ---
             // --- end c13 ---
+            // --- e11: canvas image decode ---
+            decode_asset_png => pl_render::export::asset::decode_asset {
+                // A 256 x 256 RGB PNG: the size of a small photo placed on a page.
+                setup: { let mut out = Vec::new(); { let mut e = png::Encoder::new(&mut out, 256, 256); e.set_color(png::ColorType::Rgb); e.set_depth(png::BitDepth::Eight); let mut w = e.write_header().unwrap(); let data: Vec<u8> = (0..256 * 256 * 3).map(|k: u32| (k % 251) as u8).collect(); w.write_image_data(&data).unwrap(); } out },
+                run: |bytes: &Vec<u8>| { let d = pl_render::export::asset::decode_asset(bytes, pl_render::export::asset::MAX_ASSET_PIXELS); assert!(matches!(d, pl_render::export::asset::DecodedAsset::Image(_))); d },
+            }
+            // --- end e11 ---
         }
     };
 }

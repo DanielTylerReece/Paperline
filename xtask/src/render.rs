@@ -445,4 +445,11 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn this_workspace_has_the_calib_scrub_example() {
+        // Task C11b added the scrubber, so `calib-scrub` in this workspace starts it.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert!(root.join(CALIB_SCRUB_EXAMPLE).is_file());
+    }
 }

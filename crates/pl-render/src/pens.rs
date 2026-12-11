@@ -58,13 +58,16 @@ pub struct PenRegistry {
 }
 
 impl PenRegistry {
-    /// The models of the bundled `pen-models.toml`.
+    /// The models of the bundled `pen-models.toml` (embedded at build time and parsed here: the
+    /// file is the only copy of the bundled values).
     pub fn builtin() -> PenRegistry {
         PenRegistry::from_toml(config::BUILTIN).unwrap_or_else(|e| {
-            // Unreachable while a test keeps the file and the literal equal; drawing must go on.
-            tracing::error!(error = %e, "bundled pen-models.toml is invalid");
+            // Unreachable while the bundled file parses, which a unit test checks on every run
+            // (and the calibration fit writes only files `from_toml` accepts). Drawing must not
+            // panic, so an invalid file draws with no pens, and says so.
+            tracing::error!(error = %e, "bundled pen-models.toml is invalid; drawing no ink");
             PenRegistry {
-                pens: Pens::new(&PenConfig::fallback()),
+                pens: Pens::new(&PenConfig::default()),
             }
         })
     }
@@ -121,7 +124,11 @@ mod tests {
     fn the_builtin_registry_knows_every_pen_tool_and_nothing_else() {
         send_sync::<PenRegistry>();
         let r = PenRegistry::builtin();
-        assert_eq!(r.version(), 1);
+        // The version the bundled file states (each calibration raises it).
+        assert_eq!(
+            r.version(),
+            PenConfig::parse(config::BUILTIN).unwrap().version
+        );
         for tool in [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17, 18, 21, 23,
         ] {
@@ -137,7 +144,7 @@ mod tests {
 
     #[test]
     fn from_toml_takes_new_parameters_and_reports_bad_files() {
-        let text = config::BUILTIN
+        let text = config::RMC
             .replace("version = 1", "version = 2")
             .replace("k = 1.8", "k = 2.5");
         let r = PenRegistry::from_toml(&text).unwrap();
@@ -163,7 +170,7 @@ mod tests {
             Some(2.5),
             "fineliner 2.5 × 2.0 wide"
         );
-        let bad = config::BUILTIN.replace("tools = [4, 17]", "tools = [4, 15]");
+        let bad = config::RMC.replace("tools = [4, 17]", "tools = [4, 15]");
         match PenRegistry::from_toml(&bad) {
             Err(RenderError::BadPenFile(m)) => assert!(m.contains("tool 15"), "{m}"),
             other => panic!("expected BadPenFile, got {other:?}"),
