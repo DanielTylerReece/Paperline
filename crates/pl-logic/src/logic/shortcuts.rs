@@ -431,27 +431,41 @@ pub enum SettingValue {
 /// keys change only through `PairingController`). A value of another type is refused, never
 /// converted.
 pub fn setting_allowed(key: &str, value: &SettingValue) -> bool {
-    use SettingValue::{Bool, Int, Str};
     match (key, value) {
-        ("ui.theme", Str(s)) => matches!(s.as_str(), "light" | "dark" | "system"),
-        ("ui.language", Str(s)) => {
+        (_, SettingValue::Str(s)) => str_allowed(key, s),
+        ("ui.reopen_windows" | "sync.at_startup", SettingValue::Bool(_)) => true,
+        ("sync.interval_min", SettingValue::Int(m)) => matches!(m, 0 | 5 | 15),
+        _ => false,
+    }
+}
+
+/// `setting_allowed` for a string value.
+fn str_allowed(key: &str, s: &str) -> bool {
+    match key {
+        "ui.theme" => matches!(s, "light" | "dark" | "system"),
+        "ui.language" => {
             s.len() <= 4 * MAX_LANGUAGE_CHARS && s.chars().count() <= MAX_LANGUAGE_CHARS
         }
-        ("ui.reopen_windows" | "sync.at_startup", Bool(_)) => true,
-        ("sync.interval_min", Int(m)) => matches!(m, 0 | 5 | 15),
-        ("tablet.address", Str(s)) => {
+        "tablet.address" => {
             s.len() <= MAX_ADDRESS_LEN
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
         }
-        ("tablet.backup_dir", Str(s)) => {
+        "tablet.backup_dir" => {
             s.len() <= MAX_SETTING_BYTES
                 && !s.contains('\0')
                 && std::path::Path::new(s).is_absolute()
         }
-        ("notebook.page_size", Str(s)) => matches!(s.as_str(), "rm2" | "rmpp" | "rmppm"),
+        "notebook.page_size" => matches!(s, "rm2" | "rmpp" | "rmppm"),
         _ => false,
     }
+}
+
+/// What the Settings screen shows for the string setting `key` as the settings hold it: the
+/// value when `set` would accept it, else `""` (shown as unset). A hand-edited settings.toml may
+/// hold anything in the free-string keys; A14 already filters the keys with a domain.
+pub fn shown_str<'a>(key: &str, stored: Option<&'a str>) -> &'a str {
+    stored.filter(|s| str_allowed(key, s)).unwrap_or("")
 }
 
 /// `x` as a whole number when it is one (finite, no fraction, inside `i64`): QML may hand a
@@ -575,6 +589,20 @@ impl WriteTracker {
     /// `SettingsAccess::write` tells the caller whether its write was enqueued.
     pub fn dropped(&self) -> u64 {
         self.counts.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Tracks `f` and writes it to `settings`; answers whether it was enqueued (`false` when the
+    /// write was dropped unrun: the settings actor drops a write on its caller's thread, before
+    /// `write` returns, when its queue is full). A caller acts on a write (records it as pending,
+    /// tells the sync engine) only when it was enqueued.
+    pub fn write(
+        &self,
+        settings: &dyn SettingsAccess,
+        f: Box<dyn FnOnce(&mut Settings) + Send>,
+    ) -> bool {
+        let dropped = self.dropped();
+        settings.write(self.track(f));
+        self.dropped() == dropped
     }
 }
 
@@ -1090,6 +1118,58 @@ mod tests {
             s.get_bool("ui.reopen_windows"),
             Some(true),
             "the dropped write never ran"
+        );
+    }
+    // `SettingsModel::set` records a value as pending, and hands it to the sync engine, only when
+    // its write was enqueued (fix round 2: the decision moved here from the QObject).
+    #[test]
+    fn a_tracked_write_reports_whether_it_was_enqueued() {
+        let t = WriteTracker::new();
+        let s = MemorySettings::new();
+        assert!(
+            t.write(&s, Box::new(|v| v.set_str("ui.theme", "dark"))),
+            "enqueued (MemorySettings applies at once)"
+        );
+        assert_eq!(s.get_str("ui.theme").as_deref(), Some("dark"));
+        assert_eq!(t.dropped(), 0);
+        let full = Counting {
+            drop_writes: true,
+            ..Counting::default()
+        };
+        assert!(
+            !t.write(&full, Box::new(|v| v.set_str("ui.theme", "light"))),
+            "dropped by a full queue"
+        );
+        assert_eq!(t.dropped(), 1);
+        assert_eq!(
+            full.get_str("ui.theme").as_deref(),
+            Some("system"),
+            "nothing stored"
+        );
+        t.publish();
+        assert!(t.settled(), "the dropped write does not hold the tracker");
+    }
+
+    // The drain shows a free-string setting from the file only when `set` would accept it (fix
+    // round 2: the decision moved here from the QObject).
+    #[test]
+    fn a_stored_string_is_shown_only_when_set_would_accept_it() {
+        assert_eq!(shown_str("tablet.address", Some("192.0.2.7")), "192.0.2.7");
+        assert_eq!(shown_str("tablet.address", Some("host; rm -rf")), "");
+        assert_eq!(shown_str("tablet.address", None), "", "unset");
+        assert_eq!(shown_str("ui.language", Some("de")), "de");
+        assert_eq!(shown_str("ui.language", Some(&"x".repeat(36))), "");
+        assert_eq!(
+            shown_str("tablet.backup_dir", Some("/srv/backups")),
+            "/srv/backups"
+        );
+        assert_eq!(shown_str("tablet.backup_dir", Some("relative/dir")), "");
+        assert_eq!(shown_str("ui.theme", Some("dark")), "dark");
+        assert_eq!(shown_str("ui.theme", Some("purple")), "");
+        assert_eq!(
+            shown_str("sync.interval_min", Some("5")),
+            "",
+            "not a string setting"
         );
     }
 }

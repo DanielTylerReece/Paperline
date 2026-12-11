@@ -37,10 +37,6 @@ pub(crate) fn canvas_override() -> Option<serde_json::Value> {
 }
 
 /// Calls `f` whenever a test changes an override.
-#[allow(
-    dead_code,
-    reason = "SettingsModel (E3) subscribes; SyncStatus, DeviceController and CanvasBackend (Tasks E4, E9, E11) will subscribe too"
-)]
 pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
     if let Ok(mut l) = LISTENERS.lock() {
         l.push(f);

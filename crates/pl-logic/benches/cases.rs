@@ -163,6 +163,18 @@ macro_rules! cases {
                 setup: pl_logic::logic::shortcuts::WriteTracker::new(),
                 run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::dropped(t),
             }
+            shortcuts_shown_str => pl_logic::logic::shortcuts::shown_str {
+                // A stored address the screen shows (the check passes). The result borrows the input,
+                // so the input is a `&'static str` (pl-bench rule).
+                setup: "192.0.2.10",
+                run: |stored: &'static str| pl_logic::logic::shortcuts::shown_str("tablet.address", Some(stored)),
+            }
+            write_tracker_write => pl_logic::logic::shortcuts::WriteTracker::write {
+                // `write` consumes the boxed write, so the triple is taken by value (pl-bench rule); the
+                // tracker and the settings are returned with the answer, so dropping them is not measured.
+                setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_str("ui.theme", "dark")); (pl_logic::logic::shortcuts::WriteTracker::new(), pl_logic::logic::MemorySettings::new(), f) },
+                run: |p: (pl_logic::logic::shortcuts::WriteTracker, pl_logic::logic::MemorySettings, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (t, s, f) = p; let enqueued = pl_logic::logic::shortcuts::WriteTracker::write(&t, &s, f); (t, s, enqueued) },
+            }
             // --- end e3 ---
             // --- e4: sync status and pairing ---
             // --- end e4 ---

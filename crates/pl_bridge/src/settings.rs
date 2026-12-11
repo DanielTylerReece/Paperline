@@ -177,23 +177,22 @@ impl qobject::SettingsModel {
         if self.writes.settled() {
             self.as_mut().rust_mut().pending.clear();
         }
-        if !shortcuts::setting_unchanged(&core.settings, self.pending.get(&key), &key, &value) {
-            let dropped = self.writes.dropped();
-            core.settings
-                .write(self.writes.track(value_write(key.clone(), value.clone())));
-            if self.writes.dropped() == dropped {
-                let is_sync = matches!(key.as_str(), "sync.interval_min" | "sync.at_startup");
-                self.as_mut().rust_mut().pending.insert(key, value);
-                if is_sync && let Some(handle) = core.sync.handle() {
-                    handle.set_schedule(shortcuts::poll_schedule(
-                        i64::from(self.sync_interval_min),
-                        self.sync_at_startup,
-                    ));
-                }
+        // A write the actor's full queue drops (`write` answers false) stores nothing: the engine
+        // keeps its schedule, the value is not recorded as pending (so a repeat of it is written
+        // again), and the drain queued below shows the stored value.
+        if !shortcuts::setting_unchanged(&core.settings, self.pending.get(&key), &key, &value)
+            && self
+                .writes
+                .write(&core.settings, value_write(key.clone(), value.clone()))
+        {
+            let is_sync = matches!(key.as_str(), "sync.interval_min" | "sync.at_startup");
+            self.as_mut().rust_mut().pending.insert(key, value);
+            if is_sync && let Some(handle) = core.sync.handle() {
+                handle.set_schedule(shortcuts::poll_schedule(
+                    i64::from(self.sync_interval_min),
+                    self.sync_at_startup,
+                ));
             }
-            // Else the actor's full queue dropped the write: nothing was stored, so the engine
-            // keeps its schedule, a repeat of this value is written again, and the drain queued
-            // below shows the stored value.
         }
         self.poke();
     }
@@ -309,15 +308,11 @@ impl qobject::SettingsModel {
             let s = core.settings.snapshot();
             let text = |key: &str| QString::from(s.get_str(key).unwrap_or_default().as_str());
             // The free-string keys: a hand-edited settings.toml may hold anything there, so a value
-            // `set` would refuse shows as unset (A14 already filters the keys with a domain).
+            // `set` would refuse shows as unset (`shortcuts::shown_str`; A14 already filters the keys
+            // with a domain).
             let checked = |key: &str| {
-                let value = SettingValue::Str(s.get_str(key).unwrap_or_default());
-                match &value {
-                    SettingValue::Str(text) if shortcuts::setting_allowed(key, &value) => {
-                        QString::from(text.as_str())
-                    }
-                    _ => QString::default(),
-                }
+                let stored = s.get_str(key);
+                QString::from(shortcuts::shown_str(key, stored.as_deref()))
             };
             let interval = i32::try_from(s.get_i64("sync.interval_min").unwrap_or_default())
                 .unwrap_or_default();
@@ -618,7 +613,9 @@ impl SettingsAccess for View<'_> {
         f(self.snapshot);
     }
     fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
-        self.handle.write(self.writes.track(f));
+        // A dropped write needs no handling here: the caller pokes, and the drain shows what is
+        // stored.
+        let _enqueued = self.writes.write(self.handle, f);
     }
 }
 
@@ -761,6 +758,31 @@ mod tests {
         release.send(()).unwrap();
         assert!(h.barrier(WAIT));
         assert!(t.settled(), "the dropped write does not hold the tracker");
+        assert_eq!(h.get_i64("library.grid_zoom"), Some(100 + zoom(QUEUE - 1)));
+        h.stop(WAIT);
+    }
+
+    /// `WriteTracker::write` (what `set` acts on): `true` while the actor's queue takes the write,
+    /// `false` for the one a full queue drops.
+    #[test]
+    fn a_write_reports_whether_the_actors_queue_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, t) = wired(&dir);
+        let release = park(&h);
+        for i in 0..QUEUE {
+            let v = 100 + zoom(i);
+            assert!(
+                t.write(&h, Box::new(move |s| s.set_i64("library.grid_zoom", v))),
+                "write {i} enqueued"
+            );
+        }
+        assert!(
+            !t.write(&h, Box::new(|s| s.set_i64("library.grid_zoom", 999))),
+            "the full queue dropped it"
+        );
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert!(t.settled());
         assert_eq!(h.get_i64("library.grid_zoom"), Some(100 + zoom(QUEUE - 1)));
         h.stop(WAIT);
     }

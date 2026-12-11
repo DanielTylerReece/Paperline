@@ -143,10 +143,6 @@ impl SettingsHandle {
     }
 
     /// Calls `f` (on the actor thread) after every applied update.
-    #[allow(
-        dead_code,
-        reason = "SettingsModel (E3) listens; SyncStatus (Task E4) will listen too"
-    )]
     pub(crate) fn on_change(&self, f: Box<dyn Fn() + Send + Sync>) {
         lock(&self.shared.listeners).push(f);
     }
