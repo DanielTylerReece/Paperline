@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Benchmark cases for every pub fn in pl-render; included by divan.rs and gungraun.rs.
-// M0 cases first; each M1 task adds cases only between its own two marker lines.
+// Each M1 task adds cases only between its own two marker lines (the M0 test-mesh cases are gone, Task E11).
 macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
-            stroke_polyline => pl_render::mesh::stroke_polyline {
-                setup: (0..64).map(|i| [i as f32 * 10.0, (i % 7) as f32]).collect::<Vec<[f32; 2]>>(),
-                run: |points: &Vec<[f32; 2]>| pl_render::mesh::stroke_polyline(points, 2.0),
-            }
-            test_mesh => pl_render::mesh::test_mesh {
-                setup: (),
-                run: |unit: ()| { let () = unit; pl_render::mesh::test_mesh() },
-            }
             // --- c2: render pool ---
             level_scale => pl_render::pool::level_scale {
                 setup: (-12_i8..=12).collect::<Vec<i8>>(),
@@ -393,7 +385,7 @@ macro_rules! cases {
                     static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new();
                     S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::typed_text_page(3))).as_ref().ok().and_then(|f| f.scene().ok()))
                 },
-                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().and_then(|s| s.text()).map(|t| pl_render::text::find::typed_text_hits(t, "the")),
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().and_then(|s| s.text()).map(|t| pl_render::text::find::typed_text_hits(t, "the", 512)),
             }
             // --- end c4 ---
             // --- c5: pens ---
@@ -937,6 +929,13 @@ macro_rules! cases {
             // --- end c12 ---
             // --- c13: profiling ---
             // --- end c13 ---
+            // --- e11: canvas image decode ---
+            decode_asset_png => pl_render::export::asset::decode_asset {
+                // A 256 x 256 RGB PNG: the size of a small photo placed on a page.
+                setup: { let mut out = Vec::new(); { let mut e = png::Encoder::new(&mut out, 256, 256); e.set_color(png::ColorType::Rgb); e.set_depth(png::BitDepth::Eight); let mut w = e.write_header().unwrap(); let data: Vec<u8> = (0..256 * 256 * 3).map(|k: u32| (k % 251) as u8).collect(); w.write_image_data(&data).unwrap(); } out },
+                run: |bytes: &Vec<u8>| { let d = pl_render::export::asset::decode_asset(bytes, pl_render::export::asset::MAX_ASSET_PIXELS); assert!(matches!(d, pl_render::export::asset::DecodedAsset::Image(_))); d },
+            }
+            // --- end e11 ---
         }
     };
 }

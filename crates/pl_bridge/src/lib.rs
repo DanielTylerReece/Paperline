@@ -12,7 +12,6 @@ pub use pl_logic::{logic, notify};
 mod app_core;
 pub mod app_info;
 mod canvas;
-mod canvas_mesh;
 mod device;
 mod export;
 mod ffi_core;

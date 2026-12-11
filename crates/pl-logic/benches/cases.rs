@@ -748,8 +748,486 @@ macro_rules! cases {
             // --- e9: tablet ---
             // --- end e9 ---
             // --- e10: sessions and find ---
+            find_start_2400 => pl_logic::logic::find::FindState::start {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1) },
+            }
+            find_on_hits_2400 => pl_logic::logic::find::FindState::on_hits {
+                // Step 1's scale test: every page of a 2,400-page PDF answered, each answer issuing the next request.
+                setup: {
+                    let (state, cmds) = pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1);
+                    let pending: std::collections::VecDeque<u32> = cmds.iter().map(|c| match c { pl_logic::logic::find::FindCmd::SearchPdf { page, .. } | pl_logic::logic::find::FindCmd::SearchText { page, .. } => *page }).collect();
+                    (state, pending)
+                },
+                run: |p: &mut (pl_logic::logic::find::FindState, std::collections::VecDeque<u32>)| {
+                    while let Some(page) = p.1.pop_front() {
+                        let more = pl_logic::logic::find::FindState::on_hits(&mut p.0, page, u32::from(page % 100 == 0), false, 1, &pl_logic::logic::find::PageSource::Pdf);
+                        p.1.extend(more.iter().map(|c| match c { pl_logic::logic::find::FindCmd::SearchPdf { page, .. } | pl_logic::logic::find::FindCmd::SearchText { page, .. } => *page }));
+                    }
+                    assert_eq!(p.0.count(), 24);
+                },
+            }
+            find_on_page_error => pl_logic::logic::find::FindState::on_page_error {
+                setup: pl_logic::logic::find::FindState::start("word", false, 3, &pl_logic::logic::find::PageSource::Pdf, 90, 1).0,
+                run: |s: &mut pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::on_page_error(s, 3, &pl_logic::logic::find::PageSource::Pdf),
+            }
+            find_reissue => pl_logic::logic::find::FindState::reissue {
+                setup: { let mut s = pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 90, 1).0; let _ = s.reissue(1_000, false); s },
+                run: |s: &mut pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::reissue(s, 1_000 + pl_logic::logic::find::STALE_MS, false),
+            }
+            find_truncated => pl_logic::logic::find::FindState::truncated {
+                setup: { let (mut s, _) = pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 1, 1); let _ = s.on_hits(0, 512, true, 1, &pl_logic::logic::find::PageSource::Pdf); s },
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::truncated(s),
+            }
+            find_count => pl_logic::logic::find::FindState::count {
+                setup: { let (mut s, _) = pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 4, 1); for page in 0..4 { let _ = s.on_hits(page, page, false, 1, &pl_logic::logic::find::PageSource::Pdf); } s },
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::count(s),
+            }
+            find_index => pl_logic::logic::find::FindState::index {
+                setup: { let (mut s, _) = pl_logic::logic::find::FindState::start("word", false, 600, &pl_logic::logic::find::PageSource::Pdf, 1000, 1); for _ in 0..8 { let _ = s.reissue(0, true); } for page in 600..608 { let _ = s.on_hits(page, 2, false, 1, &pl_logic::logic::find::PageSource::Pdf); } for _ in 0..5 { s.next(); } s },
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::index(s),
+            }
+            find_next => pl_logic::logic::find::FindState::next {
+                setup: { let (mut s, _) = pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 4, 1); for page in 0..4 { let _ = s.on_hits(page, 1, false, 1, &pl_logic::logic::find::PageSource::Pdf); } s },
+                run: |s: &mut pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::next(s),
+            }
+            find_prev => pl_logic::logic::find::FindState::prev {
+                setup: { let (mut s, _) = pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 4, 1); for page in 0..4 { let _ = s.on_hits(page, 1, false, 1, &pl_logic::logic::find::PageSource::Pdf); } s },
+                run: |s: &mut pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::prev(s),
+            }
+            find_scanning => pl_logic::logic::find::FindState::scanning {
+                setup: pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1).0,
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::scanning(s),
+            }
+            find_in_flight => pl_logic::logic::find::FindState::in_flight {
+                // A page not in flight: every one of the (at most 8) searches in flight is looked at.
+                setup: pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1).0,
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::in_flight(s, 0),
+            }
+            find_epoch => pl_logic::logic::find::FindState::epoch {
+                setup: pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 9, 7).0,
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::epoch(s),
+            }
+            session_open_state_as_str => pl_logic::logic::session::OpenState::as_str {
+                setup: pl_logic::logic::session::OpenState::Downloading { done: 1, total: 3 },
+                run: |s: &pl_logic::logic::session::OpenState| pl_logic::logic::session::OpenState::as_str(s),
+            }
+            session_needs => pl_logic::logic::session::needs {
+                setup: { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) },
+                run: |p: &(Vec<pl_store::catalogue::FileRow>, pl_format::ids::PageId)| pl_logic::logic::session::needs(&pl_store::catalogue::DocState::Ready, &p.0, Some(p.1)),
+            }
+            session_open_flow_start => pl_logic::logic::session::OpenFlow::start {
+                setup: { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) },
+                run: |p: &(Vec<pl_store::catalogue::FileRow>, pl_format::ids::PageId)| pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::Ready, pl_format::json::FileType::Pdf, &p.0, Some(p.1)),
+            }
+            session_open_flow_on_payload_ready => pl_logic::logic::session::OpenFlow::on_payload_ready {
+                setup: {
+                    let (mut files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) };
+                    for f in &mut files { f.cached = false; }
+                    let (flow, _) = pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::MetadataOnly, pl_format::json::FileType::Pdf, &files, Some(page));
+                    for f in &mut files { f.cached = true; }
+                    (flow, files)
+                },
+                run: |p: &mut (pl_logic::logic::session::OpenFlow, Vec<pl_store::catalogue::FileRow>)| pl_logic::logic::session::OpenFlow::on_payload_ready(&mut p.0, &p.1),
+            }
+            session_open_flow_on_payload_failed => pl_logic::logic::session::OpenFlow::on_payload_failed {
+                setup: { let (mut files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) }; for f in &mut files { f.cached = false; } pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::MetadataOnly, pl_format::json::FileType::Pdf, &files, Some(page)).0 },
+                run: |f: &mut pl_logic::logic::session::OpenFlow| pl_logic::logic::session::OpenFlow::on_payload_failed(f, true),
+            }
+            session_open_flow_on_info => pl_logic::logic::session::OpenFlow::on_info {
+                setup: {
+                    let (files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) };
+                    let flow = pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::Ready, pl_format::json::FileType::Pdf, &files, Some(page)).0;
+                    (flow, Some(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 100] }))
+                },
+                run: |p: &mut (pl_logic::logic::session::OpenFlow, Option<pl_render::geom::PdfInfo>)| pl_logic::logic::session::OpenFlow::on_info(&mut p.0, Ok(p.1.take().expect("the Info"))),
+            }
+            session_open_flow_on_needs_password => pl_logic::logic::session::OpenFlow::on_needs_password {
+                setup: { let (files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) }; pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::Ready, pl_format::json::FileType::Pdf, &files, Some(page)).0 },
+                run: |f: &mut pl_logic::logic::session::OpenFlow| pl_logic::logic::session::OpenFlow::on_needs_password(f),
+            }
+            session_open_flow_submit_password => pl_logic::logic::session::OpenFlow::submit_password {
+                setup: {
+                    let (files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) };
+                    let mut flow = pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::Ready, pl_format::json::FileType::Pdf, &files, Some(page)).0;
+                    let _ = flow.on_needs_password();
+                    (flow, Some(zeroize::Zeroizing::new("open-sesame".to_owned())))
+                },
+                run: |p: &mut (pl_logic::logic::session::OpenFlow, Option<zeroize::Zeroizing<String>>)| pl_logic::logic::session::OpenFlow::submit_password(&mut p.0, p.1.take().expect("the password")),
+            }
+            session_open_flow_retry => pl_logic::logic::session::OpenFlow::retry {
+                setup: {
+                    let (mut files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) };
+                    for f in &mut files { f.cached = false; }
+                    let (mut flow, _) = pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::MetadataOnly, pl_format::json::FileType::Pdf, &files, Some(page));
+                    let _ = flow.on_payload_failed(false);
+                    (flow, files)
+                },
+                run: |p: &mut (pl_logic::logic::session::OpenFlow, Vec<pl_store::catalogue::FileRow>)| pl_logic::logic::session::OpenFlow::retry(&mut p.0, &p.1),
+            }
+            session_open_flow_state => pl_logic::logic::session::OpenFlow::state {
+                // The result borrows the flow: a static input (pl-bench rule).
+                setup: { static FLOW: std::sync::OnceLock<pl_logic::logic::session::OpenFlow> = std::sync::OnceLock::new(); FLOW.get_or_init(|| { let (files, page) = { let page = pl_format::ids::PageId(uuid::Uuid::from_u128(7)); let file = |name: String| pl_store::catalogue::FileRow { hash: pl_format::ids::Hash::of(name.as_bytes()), name, size: 10, cached: true }; let doc = "11111111-2222-4333-8444-555555555555"; (vec![file(format!("{doc}.content")), file(format!("{doc}.metadata")), file(format!("{doc}.pdf")), file(format!("{doc}/{}.rm", page.0.hyphenated()))], page) }; pl_logic::logic::session::OpenFlow::start(&pl_store::catalogue::DocState::Ready, pl_format::json::FileType::Pdf, &files, Some(page)).0 }) },
+                run: |f: &'static pl_logic::logic::session::OpenFlow| pl_logic::logic::session::OpenFlow::state(f),
+            }
+            session_message_text => pl_logic::logic::session::message_text {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::session::message_text("keyringLocked") },
+            }
+            session_status_text => pl_logic::logic::session::status_text {
+                setup: pl_logic::logic::session::SessionView { state: "ready", message: "searching", find_scanning: Some((1201, 2400)), ..pl_logic::logic::session::SessionView::default() },
+                run: |v: &pl_logic::logic::session::SessionView| pl_logic::logic::session::status_text(v),
+            }
+            session_scanning_text => pl_logic::logic::session::scanning_text {
+                setup: pl_logic::logic::session::SessionView { state: "ready", message: "searching", find_scanning: Some((1201, 2400)), ..pl_logic::logic::session::SessionView::default() },
+                run: |v: &pl_logic::logic::session::SessionView| pl_logic::logic::session::scanning_text(v),
+            }
+            session_page_thumb_url => pl_logic::logic::session::page_thumb_url {
+                setup: (pl_format::ids::DocId(uuid::Uuid::from_u128(0x1111_1111_2222_4333_8444_5555_5555_5555)), pl_format::ids::PageId(uuid::Uuid::from_u128(7))),
+                run: |p: &(pl_format::ids::DocId, pl_format::ids::PageId)| pl_logic::logic::session::page_thumb_url(&p.0, &p.1, 3),
+            }
+            session_page_info => pl_logic::logic::session::page_info {
+                setup: (pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(7)), number: 3, geometry: pl_render::geom::PageGeometry::pdf_backed(2, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: Some(pl_format::ids::Hash::of(b"rm")), template: Some("Blank".to_owned()), background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::of(b"pdf"), page: 2 } }, vec!["work".to_owned(), "ideas".to_owned()]),
+                run: |p: &(pl_render::geom::PageDescriptor, Vec<String>)| pl_logic::logic::session::page_info(&p.0, &p.1, false),
+            }
+            session_doc_info => pl_logic::logic::session::doc_info {
+                setup: {
+                    let row = pl_store::catalogue::DocRow {
+                        id: pl_format::ids::DocId(uuid::Uuid::from_u128(1)), index_hash: pl_format::ids::Hash::of(b"index"), name: pl_format::ids::DocName::new("Synthetic book"),
+                        parent: pl_format::json::Parent::Root, kind: pl_format::json::DocKind::Document, file_type: pl_format::json::FileType::Epub, pinned: false, deleted: false,
+                        page_count: 40, size_bytes: 123_456, created_ms: Some(1), modified_ms: Some(2), last_opened_ms: Some(3), tags: vec!["work".to_owned()], page_tags: vec![],
+                        state: pl_store::catalogue::DocState::Ready, is_new: false, retry: None,
+                    };
+                    let content = pl_format::json::Content::parse(br#"{"fileType":"epub","formatVersion":2,"documentMetadata":{"title":"Synthetic Book","authors":["A. Writer","B. Writer"]},"cPages":{"pages":[]}}"#).expect("a synthetic .content");
+                    (row, content)
+                },
+                run: |p: &(pl_store::catalogue::DocRow, pl_format::json::Content)| pl_logic::logic::session::doc_info(&p.0, Some(&p.1), true),
+            }
+            session_layer_rows => pl_logic::logic::session::layer_rows {
+                setup: (pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(7)), number: 3, geometry: pl_render::geom::PageGeometry::pdf_backed(2, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: Some(pl_format::ids::Hash::of(b"rm")), template: Some("Blank".to_owned()), background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::of(b"pdf"), page: 2 } }, vec![("Layer 1".to_owned(), true), ("Layer 2".to_owned(), false)]),
+                run: |p: &(pl_render::geom::PageDescriptor, Vec<(String, bool)>)| pl_logic::logic::session::layer_rows(&p.0, &p.1, true, true, pl_logic::logic::session::HIDE_TEXT),
+            }
+            session_toggle_layer => pl_logic::logic::session::toggle_layer {
+                setup: pl_logic::logic::session::layer_rows(&pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(7)), number: 3, geometry: pl_render::geom::PageGeometry::pdf_backed(2, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: Some(pl_format::ids::Hash::of(b"rm")), template: Some("Blank".to_owned()), background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::of(b"pdf"), page: 2 } }, &[("Layer 1".to_owned(), true)], true, true, 0),
+                run: |rows: &Vec<pl_logic::logic::session::LayerRow>| pl_logic::logic::session::toggle_layer(rows, 2, false, 0),
+            }
+            session_resolve_methods => pl_logic::logic::session::resolve_methods::<fn(&str) -> Option<pl_format::ids::Hash>> {
+                setup: { let mut desc = pl_render::geom::PageDescriptor { doc: pl_render::geom::DocKey(1), page: pl_format::ids::PageId(uuid::Uuid::from_u128(7)), number: 3, geometry: pl_render::geom::PageGeometry::pdf_backed(2, &pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }), rm: Some(pl_format::ids::Hash::of(b"rm")), template: Some("Blank".to_owned()), background: pl_render::geom::Background::Pdf { source: pl_format::ids::Hash::of(b"pdf"), page: 2 } }; desc.template = Some("0b4bd1d6-5f2b-4b6b-9b1f-7d1c2b3a4e5f:p".to_owned()); (desc, pl_format::ids::Hash::of(b"template")) },
+                run: |p: &(pl_render::geom::PageDescriptor, pl_format::ids::Hash)| pl_logic::logic::session::resolve_methods(&p.0, |_| Some(p.1)),
+            }
+            session_store_still_ours => pl_logic::logic::session::store_still_ours {
+                setup: {
+                    let paths = pl_store::paths::Paths::for_tests(std::path::Path::new("/nonexistent-paperline-bench"));
+                    (paths.account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "reader")), paths.account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "writer")))
+                },
+                run: |p: &(pl_store::paths::AccountPaths, pl_store::paths::AccountPaths)| pl_logic::logic::session::store_still_ours(&p.0, Some(&p.1), true),
+            }
+            session_serial_jobs_new => pl_logic::logic::session::SerialJobs::new {
+                setup: { static POOL: std::sync::OnceLock<std::sync::Arc<rayon::ThreadPool>> = std::sync::OnceLock::new(); std::sync::Arc::clone(POOL.get_or_init(|| std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a pool")))) },
+                run: |pool: std::sync::Arc<rayon::ThreadPool>| pl_logic::logic::session::SerialJobs::new(pool),
+            }
+            session_serial_jobs_submit => pl_logic::logic::session::SerialJobs::submit {
+                // The job runs on the pool's thread: this measures the hand-off (queueing, one rayon spawn) only.
+                setup: {
+                    static POOL: std::sync::OnceLock<std::sync::Arc<rayon::ThreadPool>> = std::sync::OnceLock::new();
+                    let pool = std::sync::Arc::clone(POOL.get_or_init(|| std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a pool"))));
+                    let job: Box<dyn FnOnce() + Send> = Box::new(|| {});
+                    (pl_logic::logic::session::SerialJobs::new(pool), job)
+                },
+                run: |p: (pl_logic::logic::session::SerialJobs, Box<dyn FnOnce() + Send>)| { let (jobs, job) = p; pl_logic::logic::session::SerialJobs::submit(&jobs, job); jobs },
+            }
+            session_describe_2400 => pl_logic::logic::session::SessionDriver::open {
+                // Index "Scale": a 2,400-page notebook described off the GUI thread (describe_job, on the CPU pool, is the
+                // worker). Only its .content, .metadata and first page are cached: opening needs no other page.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("describe-2400", true));
+                    pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| { let cmds = pl_logic::logic::session::SessionDriver::open(d); assert_eq!(d.descriptors().len(), 2400); cmds },
+                worker: "*::logic::session::describe_job",
+            }
+            session_driver_new => pl_logic::logic::session::SessionDriver::new {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("driver-new", false));
+                    (docs[0], store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
+                },
+                run: |p: (pl_format::ids::DocId, pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>)| pl_logic::logic::session::SessionDriver::new(p.0, pl_render::geom::DocKey(1), p.1, p.2, p.3),
+            }
+            session_on_render_info => pl_logic::logic::session::SessionDriver::on_render {
+                // The PDF's Info answers: the pages are described (on the CPU pool) and the local open is asked for
+                // (`DriverCmd::RecordOpen`, which the shell writes; `on_open_recorded` is its own case); this measures the calling thread's
+                // share: the hand-off and the view's state. No catalogue write, so no wait on its writer.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-render-info", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    (d, Some(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }))
+                },
+                run: |p: &mut (pl_logic::logic::session::SessionDriver, Option<pl_render::pool::RenderEvent>)| pl_logic::logic::session::SessionDriver::on_render(&mut p.0, p.1.take().expect("the Info")),
+            }
+            session_on_page_error => pl_logic::logic::session::SessionDriver::on_page_error {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-page-error", false));
+                    let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
+                    let _ = d.find("placeholder", false);
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::on_page_error(d, 0),
+            }
+            session_on_payload => pl_logic::logic::session::SessionDriver::on_payload {
+                // A download that finished with the first page still missing: the files are read again and asked for again.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-payload", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::on_payload(d, true),
+            }
+            session_on_payload_failed => pl_logic::logic::session::SessionDriver::on_payload_failed {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-payload-failed", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::on_payload_failed(d, true),
+            }
+            session_submit_password => pl_logic::logic::session::SessionDriver::submit_password {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("submit-password", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    let _ = d.on_render(pl_render::pool::RenderEvent::NeedsPassword { doc: pl_render::geom::DocKey(1) });
+                    (d, Some(zeroize::Zeroizing::new("open-sesame".to_owned())))
+                },
+                run: |p: &mut (pl_logic::logic::session::SessionDriver, Option<zeroize::Zeroizing<String>>)| pl_logic::logic::session::SessionDriver::submit_password(&mut p.0, p.1.take().expect("the password")),
+            }
+            session_retry => pl_logic::logic::session::SessionDriver::retry {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("retry", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    let _ = d.on_payload_failed(false);
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::retry(d),
+            }
+            session_find => pl_logic::logic::session::SessionDriver::find {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find(d, "synthetic", false),
+            }
+            session_scan_text => pl_logic::logic::session::SessionDriver::scan_text {
+                // The pages are parsed on the CPU pool: this measures the calling thread's share (the batch, the hand-off,
+                // the answers) only.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("scan-text", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    let _ = d.find("synthetic", false);
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::scan_text(d),
+            }
+            session_reissue_find => pl_logic::logic::session::SessionDriver::reissue_find {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("reissue-find", false));
+                    let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
+                    let _ = d.find("placeholder", false);
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::reissue_find(d, 0, true),
+            }
+            session_find_next => pl_logic::logic::session::SessionDriver::find_next {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-next", false));
+                    { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_next(d),
+            }
+            session_find_prev => pl_logic::logic::session::SessionDriver::find_prev {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-prev", false));
+                    { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_prev(d),
+            }
+            session_close_find => pl_logic::logic::session::SessionDriver::close_find {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("close-find", false));
+                    { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::close_find(d),
+            }
+            session_go_to_page => pl_logic::logic::session::SessionDriver::go_to_page {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("go-to-page", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::go_to_page(d, 2),
+            }
+            session_set_hidden => pl_logic::logic::session::SessionDriver::set_hidden {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("set-hidden", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::set_hidden(d, pl_logic::logic::session::HIDE_TEXT),
+            }
+            session_view => pl_logic::logic::session::SessionDriver::view {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("view", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::view(d),
+            }
+            session_descriptors => pl_logic::logic::session::SessionDriver::descriptors {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("descriptors", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::descriptors(d),
+            }
+            session_pdf_info => pl_logic::logic::session::SessionDriver::pdf_info {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("pdf-info", false));
+                    { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d }
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::pdf_info(d),
+            }
+            session_methods => pl_logic::logic::session::SessionDriver::methods {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("methods", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::methods(d),
+            }
+            session_find_quads => pl_logic::logic::session::SessionDriver::find_quads {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-quads", false));
+                    let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
+                    let epoch = d.find("placeholder", false).iter().find_map(|c| match c { pl_logic::logic::session::DriverCmd::Pool(pl_logic::logic::session::PoolCmd::Search { epoch, .. }) => Some(*epoch), _ => None }).expect("a search");
+                    for page in 0..3 { let _ = d.on_render(pl_render::pool::RenderEvent::SearchHits { doc: pl_render::geom::DocKey(1), page, quads: vec![pl_render::text::Quad::default(); 4], truncated: false, epoch }); }
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_quads(d),
+            }
+            session_find_text_hits => pl_logic::logic::session::SessionDriver::find_text_hits {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-text-hits", false));
+                    { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_text_hits(d),
+            }
+            session_on_open_recorded => pl_logic::logic::session::SessionDriver::on_open_recorded {
+                // After the shell wrote the local open record (LIB-16; in setup here, through the catalogue): the row is
+                // read again and the Info tab rebuilt. The write itself is pl-store's (`record_local_open`, its own case).
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-open-recorded", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    store.record_local_open(docs[0], 0, 1_700_000_000_000).expect("the local open record");
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::on_open_recorded(d),
+            }
+            session_find_scanning => pl_logic::logic::session::SessionDriver::find_scanning {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-scanning", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    let _ = d.find("synthetic", false);
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_scanning(d),
+            }
             // --- end e10 ---
             // --- e11: canvas ---
+            canvas_fit_zoom => pl_logic::logic::canvas::fit_zoom {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::fit_zoom(pl_logic::logic::canvas::Fit::Page, 1404.0, 1872.0, 1100.0, 800.0) },
+            }
+            canvas_zoom_step => pl_logic::logic::canvas::zoom_step {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::zoom_step(0.75, 3) },
+            }
+            canvas_stroke_starts_dense => pl_logic::logic::canvas::stroke_starts {
+                // The dense page's shape (P12): 20,000 points, as 200 ballpoint strokes of 100 points,
+                // each segment a four-corner capsule quad.
+                setup: (0..20_000_u32).filter(|k| k % 100 != 99).flat_map(|k| { let p = |n: u32| [n as f32 * 0.5, (n % 13) as f32]; let (p0, p1) = (p(k), p(k + 1)); (0..4).map(move |corner| pl_render::ink::InkVertex { p0, p1, r0: 1.0, r1: 1.0, rgba: 0x0000_00FF, corner }) }).collect::<Vec<pl_render::ink::InkVertex>>(),
+                run: |v: &Vec<pl_render::ink::InkVertex>| pl_logic::logic::canvas::stroke_starts(v),
+            }
+            canvas_needs_per_stroke => pl_logic::logic::canvas::needs_per_stroke {
+                setup: pl_render::ink::InkMesh { vertices: Vec::new(), indices: Vec::new(), bbox: pl_render::geom::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, class: pl_render::pens::InkClass::Capsule, layer: 0, blend: pl_render::ink::Blend::GrainPencil, epoch: 0 },
+                run: |m: &pl_render::ink::InkMesh| pl_logic::logic::canvas::needs_per_stroke(m),
+            }
+            canvas_template_mesh_lined => pl_logic::logic::canvas::template_mesh {
+                // A lined template: 60 rules across a note page.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_mesh(prims),
+            }
+            canvas_template_vertices_lined => pl_logic::logic::canvas::template_vertices {
+                // The lined template above: counting only, nothing allocated.
+                setup: (0..60).map(|k| pl_format::template::TemplatePrim::Line { x0: 0.0, y0: 120.0 + 28.0 * f64::from(k), x1: 1404.0, y1: 120.0 + 28.0 * f64::from(k), width: 2.0, rgba: 0xC3C3_C3FF }).collect::<Vec<pl_format::template::TemplatePrim>>(),
+                run: |prims: &Vec<pl_format::template::TemplatePrim>| pl_logic::logic::canvas::template_vertices(prims),
+            }
+            canvas_extended_tiles_4k_deep => pl_logic::logic::canvas::extended_tiles {
+                // A 4K view at the deepest level: the ring is shrunk to fit RING_BUDGET.
+                setup: pl_render::geom::Rect { x: -132.0, y: 600.0, w: 264.0, h: 148.5 },
+                run: |view: pl_render::geom::Rect| pl_logic::logic::canvas::extended_tiles(view, 1404.0, 1872.0, 12),
+            }
+            canvas_tile_span_contains => pl_logic::logic::canvas::TileSpan::contains {
+                setup: pl_logic::logic::canvas::TileSpan { c0: 3, c1: 17, r0: 2, r1: 10, count: 135 },
+                run: |span: pl_logic::logic::canvas::TileSpan| pl_logic::logic::canvas::TileSpan::contains(&span, 9, 4),
+            }
+            canvas_tile_rect => pl_logic::logic::canvas::tile_rect {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::canvas::tile_rect(1404.0, 3, 2, 1, 512, 300) },
+            }
+            canvas_asset_file_notebook => pl_logic::logic::canvas::asset_file {
+                // A 100-page notebook with 10 image assets: the last asset, found after 109 names.
+                // Input built once in a static (CA38): the run returns the borrowed `Option` itself.
+                setup: { static I: std::sync::OnceLock<(Vec<pl_store::catalogue::FileRow>, uuid::Uuid)> = std::sync::OnceLock::new(); I.get_or_init(|| ((0..110_u32).map(|k| pl_store::catalogue::FileRow { name: if k < 100 { format!("doc/{k:036}.rm") } else { format!("doc/page/{}.png", uuid::Uuid::from_u128(u128::from(k)).hyphenated()) }, hash: pl_format::ids::Hash::of(&k.to_le_bytes()), size: 1, cached: true }).collect::<Vec<pl_store::catalogue::FileRow>>(), uuid::Uuid::from_u128(109))) },
+                run: |input: &'static (Vec<pl_store::catalogue::FileRow>, uuid::Uuid)| pl_logic::logic::canvas::asset_file(&input.0, input.1.as_bytes()),
+            }
             // --- end e11 ---
             // --- e12: typed text ---
             // --- end e12 ---

@@ -52,6 +52,7 @@ mod ffi {
         fn seam_settings(json: &str) -> bool;
         fn seam_canvas(json: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
+        fn seam_encrypted_pdf() -> String;
         fn seam_device_id() -> String;
         fn seam_transport_counts() -> TransportCountsPod;
         fn seam_account_id() -> String;
@@ -218,6 +219,25 @@ fn seam_session(doc_id: &str) -> u64 {
 #[cfg(not(feature = "test-seams"))]
 fn seam_session(_doc_id: &str) -> u64 {
     0
+}
+
+/// Installs a library of one password-protected PDF (`seams::ENCRYPTED_PDF`, password
+/// `seams::SEAM_PDF_PASSWORD`) as the account's store; its document id, `""` on failure. Neither
+/// the id nor the password is logged.
+#[cfg(feature = "test-seams")]
+fn seam_encrypted_pdf() -> String {
+    let Some(core) = app_core::current() else {
+        return String::new();
+    };
+    seams::install_encrypted_pdf(&core).unwrap_or_else(|step| {
+        eprintln!("seam_encrypted_pdf failed at: {step}");
+        String::new()
+    })
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_encrypted_pdf() -> String {
+    String::new()
 }
 
 // Reserved for the scenario driver (index CA34): Task F2c fills these three for test-seams builds. Until then,
