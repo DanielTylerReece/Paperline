@@ -75,17 +75,19 @@ pub struct TextHit {
     pub len: u32,
 }
 
-/// Every hit of `needle` in the typed text of a page, paragraph by paragraph: case-insensitive
-/// and non-overlapping, leftmost first, like MuPDF's matcher. Case is folded one character to one
-/// character (the first character of its lowercase form), so offsets in the folded text are
-/// offsets in the original. A hit never spans two paragraphs; an empty needle finds nothing.
-pub fn typed_text_hits(text: &TextView<'_>, needle: &str) -> Vec<TextHit> {
+/// The first `max_hits` hits of `needle` in the typed text of a page, paragraph by paragraph:
+/// case-insensitive and non-overlapping, leftmost first, like MuPDF's matcher. Case is folded one
+/// character to one character (the first character of its lowercase form), so offsets in the
+/// folded text are offsets in the original. A hit never spans two paragraphs; an empty needle finds
+/// nothing. The second value is true when the page has more hits than were kept: the search stops
+/// at the first hit past the limit, so no more than `max_hits` hits are ever held.
+pub fn typed_text_hits(text: &TextView<'_>, needle: &str, max_hits: usize) -> (Vec<TextHit>, bool) {
     let folded = fold(needle);
     let Ok(len) = u32::try_from(folded.chars().count()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     if len == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut hits = Vec::new();
     for (i, p) in text.paragraphs.iter().enumerate() {
@@ -93,17 +95,18 @@ pub fn typed_text_hits(text: &TextView<'_>, needle: &str) -> Vec<TextHit> {
             break;
         };
         let chars = p.runs.iter().flat_map(|r| r.text().chars());
-        hits.extend(
-            paragraph_hits(chars, &folded)
-                .into_iter()
-                .map(|start| TextHit {
-                    paragraph,
-                    start,
-                    len,
-                }),
-        );
+        let room = max_hits.saturating_sub(hits.len());
+        let (starts, more) = paragraph_hits(chars, &folded, room);
+        hits.extend(starts.into_iter().map(|start| TextHit {
+            paragraph,
+            start,
+            len,
+        }));
+        if more {
+            return (hits, true);
+        }
     }
-    hits
+    (hits, false)
 }
 
 /// One character case-folded: the first character of its lowercase form.
@@ -116,14 +119,18 @@ fn fold(s: &str) -> String {
     s.chars().map(fold_char).collect()
 }
 
-/// The character offsets of the non-overlapping, leftmost-first hits of the already folded,
-/// non-empty `needle` in `hay`. Uses `str::match_indices` (linear time whatever the input) over
-/// the folded text and turns its byte offsets into character offsets in one pass.
-fn paragraph_hits(hay: impl Iterator<Item = char>, needle: &str) -> Vec<u32> {
+/// The character offsets of the first `max` non-overlapping, leftmost-first hits of the already
+/// folded, non-empty `needle` in `hay`, and whether there is another one after them. Uses
+/// `str::match_indices` (linear time whatever the input) over the folded text and turns its byte
+/// offsets into character offsets in one pass.
+fn paragraph_hits(hay: impl Iterator<Item = char>, needle: &str, max: usize) -> (Vec<u32>, bool) {
     let folded: String = hay.map(fold_char).collect();
     let mut offsets = Vec::new();
     let (mut at_byte, mut at_char) = (0_usize, 0_usize);
     for (byte, _) in folded.match_indices(needle) {
+        if offsets.len() == max {
+            return (offsets, true);
+        }
         at_char += folded.get(at_byte..byte).map_or(0, |s| s.chars().count());
         at_byte = byte;
         match u32::try_from(at_char) {
@@ -131,7 +138,7 @@ fn paragraph_hits(hay: impl Iterator<Item = char>, needle: &str) -> Vec<u32> {
             Err(_) => break,
         }
     }
-    offsets
+    (offsets, false)
 }
 
 #[cfg(test)]
@@ -190,7 +197,8 @@ mod tests {
             .map(|r| r.text())
             .collect();
         let needle: String = joined.chars().skip(2).take(4).collect();
-        let hits = typed_text_hits(text, &needle.to_uppercase());
+        let (hits, more) = typed_text_hits(text, &needle.to_uppercase(), usize::MAX);
+        assert!(!more);
         assert!(
             hits.contains(&TextHit {
                 paragraph: first as u32,
@@ -199,13 +207,40 @@ mod tests {
             }),
             "{hits:?}"
         );
-        assert!(typed_text_hits(text, "").is_empty());
-        assert!(typed_text_hits(text, "zzzzzzzzzzqqqqq").is_empty());
+        assert_eq!(typed_text_hits(text, "", usize::MAX), (Vec::new(), false));
+        assert_eq!(
+            typed_text_hits(text, "zzzzzzzzzzqqqqq", usize::MAX),
+            (Vec::new(), false)
+        );
+    }
+
+    #[test]
+    fn typed_text_hits_stop_at_the_limit_and_say_there_are_more() {
+        let bytes = typed_text_page(3);
+        let file = RmFile::parse(&bytes).unwrap();
+        let scene = file.scene().unwrap();
+        let text = scene.text().expect("the fixture has typed text");
+        // Every character of a single-letter needle that occurs often enough: "e".
+        let (all, more) = typed_text_hits(text, "e", usize::MAX);
+        assert!(!more);
+        let n = all.len();
+        assert!(n >= 3, "the fixture has several e's ({n})");
+        let paragraphs: std::collections::BTreeSet<u32> = all.iter().map(|h| h.paragraph).collect();
+        assert!(paragraphs.len() >= 2, "hits in more than one paragraph");
+        // Cut one short: the first n - 1 hits, across paragraphs, and "more".
+        assert_eq!(
+            typed_text_hits(text, "e", n - 1),
+            (all[..n - 1].to_vec(), true)
+        );
+        // Positive control: exactly n kept whole, nothing more.
+        assert_eq!(typed_text_hits(text, "e", n), (all.clone(), false));
+        assert_eq!(typed_text_hits(text, "e", 0), (Vec::new(), true));
     }
 
     #[test]
     fn hits_do_not_overlap_and_count_characters_not_bytes() {
-        let hits = |hay: &str, needle: &str| paragraph_hits(hay.chars(), &fold(needle));
+        let hits =
+            |hay: &str, needle: &str| paragraph_hits(hay.chars(), &fold(needle), usize::MAX).0;
         assert_eq!(hits("aaaa", "aa"), vec![0, 2]);
         assert_eq!(hits("aaa", "aa"), vec![0]);
         assert_eq!(hits("éÉé", "É"), vec![0, 1, 2]);
@@ -217,6 +252,14 @@ mod tests {
         assert_eq!(hits("日本語の本", "本"), vec![1, 4]);
         assert_eq!(hits("ab", "abc"), Vec::<u32>::new());
         assert_eq!(hits("", "a"), Vec::<u32>::new());
+        // The limit: at most `max` offsets are held, and the next hit says there are more.
+        assert_eq!(paragraph_hits("aaaa".chars(), "a", 2), (vec![0, 1], true));
+        assert_eq!(
+            paragraph_hits("aaaa".chars(), "a", 4),
+            (vec![0, 1, 2, 3], false)
+        );
+        assert_eq!(paragraph_hits("ab".chars(), "a", 0), (Vec::new(), true));
+        assert_eq!(paragraph_hits("b".chars(), "a", 0), (Vec::new(), false));
     }
 
     /// The obvious window scan the brief describes, to check the real search against.
@@ -243,7 +286,13 @@ mod tests {
             let lower = |s: &[char]| s.iter().map(|&c| c.to_lowercase().next().unwrap()).collect::<Vec<char>>();
             let needle_s: String = needle.iter().collect();
             let want = naive(&lower(&hay), &lower(&needle));
-            prop_assert_eq!(paragraph_hits(hay.iter().copied(), &fold(&needle_s)), want);
+            prop_assert_eq!(paragraph_hits(hay.iter().copied(), &fold(&needle_s), usize::MAX).0, want.clone());
+            // Cut at every length: a prefix of the full list, and "more" exactly when cut short.
+            for max in 0..=want.len() {
+                let (kept, more) = paragraph_hits(hay.iter().copied(), &fold(&needle_s), max);
+                prop_assert_eq!(&kept[..], &want[..max]);
+                prop_assert_eq!(more, max < want.len());
+            }
         }
     }
 }

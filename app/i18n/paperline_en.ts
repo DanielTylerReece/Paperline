@@ -173,6 +173,30 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>This file could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This is not a file. Choose the CA certificate file.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This file is too large to be a CA certificate.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This file does not hold a PEM certificate.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This file holds more than one certificate or key. Choose a file with the CA certificate alone, so the fingerprint shown is everything that is trusted.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The certificate could not be saved on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Enter the tablet&apos;s address or press Discover.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -257,6 +281,17 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline isn&apos;t paired with a server yet. Pair it in Settings to open documents.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n more layer(s) not listed</source>
+        <translation>
+            <numerusform>%n more layer not listed</numerusform>
+            <numerusform>%n more layers not listed</numerusform>
+        </translation>
+    </message>
+    <message>
         <source>Today</source>
         <translation type="unfinished"></translation>
     </message>
@@ -283,11 +318,11 @@
         </translation>
     </message>
     <message>
-        <source>Sync: up to date</source>
+        <source>Sync: up to date, last sync %1</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Sync: up to date, last sync %1</source>
+        <source>Sync: not synced yet</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

@@ -385,7 +385,7 @@ macro_rules! cases {
                     static S: std::sync::OnceLock<Option<pl_format::rm::scene::SceneView<'static>>> = std::sync::OnceLock::new();
                     S.get_or_init(|| F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::typed_text_page(3))).as_ref().ok().and_then(|f| f.scene().ok()))
                 },
-                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().and_then(|s| s.text()).map(|t| pl_render::text::find::typed_text_hits(t, "the")),
+                run: |s: &'static Option<pl_format::rm::scene::SceneView<'static>>| s.as_ref().and_then(|s| s.text()).map(|t| pl_render::text::find::typed_text_hits(t, "the", 512)),
             }
             // --- end c4 ---
             // --- c5: pens ---
