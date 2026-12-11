@@ -53,8 +53,10 @@ paperline_qt_test(tst_thumbprovider)              # E5
 paperline_qt_test(tst_thumbprovider_bench BENCH)  # E5
 paperline_qt_test(tst_windows)                    # E10
 # Two offscreen screens (1920x1080 primary, 1280x1024 to its right): restored geometry is fitted to them.
-set_tests_properties(tst_windows PROPERTIES ENVIRONMENT
-  "QT_QPA_PLATFORM=offscreen:configfile=${CMAKE_CURRENT_SOURCE_DIR}/cpp/tst_windows-screens.json")
+# ENVIRONMENT_MODIFICATION changes only QT_QPA_PLATFORM and keeps the shared PAPERLINE_TEST_ENV (sanctioned
+# E10 touch, controller ruling 2026-12-11).
+set_tests_properties(tst_windows PROPERTIES ENVIRONMENT_MODIFICATION
+  "QT_QPA_PLATFORM=set:offscreen:configfile=${CMAKE_CURRENT_SOURCE_DIR}/cpp/tst_windows-screens.json")
 paperline_qt_test(tst_windows_bench BENCH)        # E10
 paperline_qt_test(tst_inkmaterial GPU)            # E11
 paperline_qt_test(tst_inkmaterial_bench BENCH)    # E11

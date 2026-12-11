@@ -151,6 +151,23 @@ pub(crate) fn synthetic_pdf(
     out
 }
 
+/// The seam's password-protected PDF (`seam_encrypted_pdf`): two US-letter pages of
+/// pl-testkit's placeholder text, AES-256, user and owner password [`SEAM_PDF_PASSWORD`]. Written
+/// by `pl_testkit::pdf::encrypted_pdf(SEAM_PDF_PASSWORD, SEAM_PDF_SEED)` (the ignored test
+/// `regenerate_the_encrypted_seam_pdf`). MuPDF's AES output is different on every run, so the file
+/// is committed and `the_encrypted_seam_pdf_opens_only_with_its_password` checks its properties
+/// instead of its bytes. pl_bridge cannot build it itself: pl-testkit is a dev-dependency only.
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) const ENCRYPTED_PDF: &[u8] = include_bytes!("../../fixtures/seam-encrypted.pdf");
+
+/// [`ENCRYPTED_PDF`]'s password (synthetic; the QML test types it).
+#[cfg(test)]
+const SEAM_PDF_PASSWORD: &str = "open-sesame";
+
+/// The seed `encrypted_pdf` drew [`ENCRYPTED_PDF`]'s placeholder words with.
+#[cfg(test)]
+const SEAM_PDF_SEED: u64 = 41;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,10 +192,99 @@ mod tests {
         }
         assert!(text.ends_with("%%EOF\n"));
     }
+
+    /// Writes `fixtures/seam-encrypted.pdf` again (then commit it). Ignored: it rewrites the
+    /// committed fixture, whose bytes differ on every run (AES), and every other test reads it.
+    /// `cargo nextest run -p pl_bridge --run-ignored only regenerate_the_encrypted_seam_pdf`.
+    #[test]
+    #[ignore = "rewrites the committed fixture"]
+    fn regenerate_the_encrypted_seam_pdf() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/seam-encrypted.pdf");
+        let pdf = pl_testkit::pdf::encrypted_pdf(SEAM_PDF_PASSWORD, SEAM_PDF_SEED);
+        std::fs::write(path, pdf).unwrap();
+    }
+
+    #[test]
+    fn the_encrypted_seam_pdf_opens_only_with_its_password() {
+        use pl_render::geom::DocKey;
+        use pl_render::pool::{RenderEvent, RenderPool};
+        use std::time::Duration;
+        use zeroize::Zeroizing;
+
+        // Nothing about the host that wrote it (paths, user names): no document information
+        // dictionary (the trailer's /Info) and no XMP metadata. MuPDF leaves one stray /Info in the
+        // catalog holding only its /Producer, one AES block after the IV: at most 15 bytes of
+        // text, its version string. The trailer and the dictionary keys are not encrypted.
+        let raw = String::from_utf8_lossy(ENCRYPTED_PDF);
+        assert!(raw.starts_with("%PDF-"));
+        let trailer = &raw[raw.rfind("trailer").expect("a trailer")..];
+        assert!(
+            trailer.contains("/Encrypt") && trailer.contains("/V 5"),
+            "AES-256"
+        );
+        assert!(
+            !trailer.contains("/Info"),
+            "no document information dictionary"
+        );
+        assert!(!raw.contains("/Metadata"), "no XMP metadata");
+        let infos: Vec<&str> = raw.match_indices("/Info").map(|(i, _)| &raw[i..]).collect();
+        assert_eq!(infos.len(), 1, "one stray /Info");
+        let producer = infos[0]
+            .strip_prefix("/Info<</Producer<")
+            .expect("holding /Producer only");
+        let hex = &producer[..producer.find('>').expect("a hex string")];
+        assert_eq!(hex.len(), 64, "16 bytes of IV and one 16-byte block");
+        assert!(producer[hex.len()..].starts_with(">>>"), "nothing after it");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seam-encrypted.pdf");
+        std::fs::write(&path, ENCRYPTED_PDF).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let pool = RenderPool::new(1, 0, tx);
+        let key = DocKey(1);
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("the pool answers")
+        };
+        // Refused without a password and with a wrong one.
+        for password in [None, Some("not-it")] {
+            pool.open(
+                key,
+                path.clone(),
+                password.map(|p| Zeroizing::new(p.to_owned())),
+            );
+            assert!(
+                matches!(next(), RenderEvent::NeedsPassword { .. }),
+                "{password:?}"
+            );
+        }
+        // Opens with its password: two pages.
+        let password = Zeroizing::new(SEAM_PDF_PASSWORD.to_owned());
+        pool.open(key, path.clone(), Some(password));
+        pool.request_info(key);
+        match next() {
+            RenderEvent::Info { info: Ok(info), .. } => assert_eq!(info.pages.len(), 2),
+            _ => panic!("the Info"),
+        }
+        // Only placeholder text: each page has its heading, and no text that looks like a path,
+        // an address or a home directory.
+        for page in 0..2 {
+            let heading = format!("{} {}", pl_testkit::pdf::PLACEHOLDER, page + 1);
+            for (needle, found) in [(heading.as_str(), true), ("/", false), ("@", false)] {
+                pool.request_search(key, page, needle.to_owned(), u64::MAX);
+                match next() {
+                    RenderEvent::SearchHits { quads, .. } => {
+                        assert_eq!(!quads.is_empty(), found, "page {page}: {needle}");
+                    }
+                    _ => panic!("the search answer"),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "test-seams")]
-pub(crate) use synthetic::{install_library, install_session};
+pub(crate) use synthetic::{install_encrypted_pdf, install_library, install_session};
 
 /// The synthetic library and canvas-only sessions (test seams only).
 #[cfg(feature = "test-seams")]
@@ -204,7 +310,7 @@ mod synthetic {
     use super::super::Core;
     use super::super::render_router::RenderSink;
     use super::super::session_link::SessionLink;
-    use super::synthetic_pdf;
+    use super::{ENCRYPTED_PDF, synthetic_pdf};
 
     /// An empty ZIP archive (only the end-of-central-directory record): the seam's EPUB payload.
     const EMPTY_ZIP: [u8; 22] = [
@@ -233,21 +339,37 @@ mod synthetic {
         } else {
             format!("seam-{n}")
         };
-        let paths = core
-            .paths
-            .account_dir(&AccountKey::derive("seam://library", &account));
-        let store = StoreHandle::open(&paths)
-            .map_err(|e| format!("open the catalogue: {}", store_error_kind(&e)))?;
-        let blobs = BlobCache::open(&paths.blobs)
-            .map_err(|e| format!("open the blob cache: {}", store_error_kind(&e)))?;
         let docs = pl_format::fixtures::library(seed, &shape, &|kind, _seed, pages| match kind {
             PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
             PayloadKind::EpubPdf => synthetic_pdf(pages, 445.0, 594.0, true, false),
             PayloadKind::Epub => EMPTY_ZIP.to_vec(),
         });
+        install_docs(core, &AccountKey::derive("seam://library", &account), &docs)
+    }
+
+    /// Installs a library of one document, the password-protected PDF [`ENCRYPTED_PDF`] (two
+    /// pages), as the account's store, in an account of its own (so no other seam library's
+    /// documents or counts change); its document id. Logs neither the id nor the password.
+    pub(crate) fn install_encrypted_pdf(core: &Core) -> Result<String, String> {
+        let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
+        let doc = pl_format::fixtures::pdf_shell(41, ENCRYPTED_PDF.to_vec(), 2, &[]);
+        let id = doc.id.0.hyphenated().to_string();
+        let account = AccountKey::derive("seam://encrypted", &format!("seam-encrypted-{n}"));
+        install_docs(core, &account, std::slice::from_ref(&doc))?;
+        Ok(id)
+    }
+
+    /// Stores `docs` (one generation, every document `Ready`) in `account`'s catalogue and blob
+    /// cache and installs them as the account's store, as if a mirror had finished.
+    fn install_docs(core: &Core, account: &AccountKey, docs: &[FixtureDoc]) -> Result<(), String> {
+        let paths = core.paths.account_dir(account);
+        let store = StoreHandle::open(&paths)
+            .map_err(|e| format!("open the catalogue: {}", store_error_kind(&e)))?;
+        let blobs = BlobCache::open(&paths.blobs)
+            .map_err(|e| format!("open the blob cache: {}", store_error_kind(&e)))?;
         let mut upserts = Vec::with_capacity(docs.len());
         let mut roots = Vec::with_capacity(docs.len());
-        for doc in &docs {
+        for doc in docs {
             let (upsert, files, size) = document(&blobs, doc)?;
             roots.push((doc.id, upsert.index_hash, files, size));
             upserts.push(upsert);

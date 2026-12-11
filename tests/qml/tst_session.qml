@@ -82,6 +82,8 @@ TestCase {
         compare(session.docInfo["type"], "Notebook");
         compare(session.pageInfo["number"], "1");
         verify(session.layers.length > 0, "the first page's layer rows");
+        // A page with 64 ink layers or fewer has no "more layers" cue, and only the cue carries a count.
+        verify(session.layers.every(row => row.kind !== "more" && row.count === 0));
         WindowManager.openDocument(testCase.notebookId);
         verify(WindowManager.sessionFor(testCase.notebookId) === session, "opening it again raises the same window");
     }
@@ -133,6 +135,12 @@ TestCase {
         session.closeFind();
         tryCompare(session, "findCount", 0, 10000);
         compare(session.findText, "");
+    }
+
+    function test_the_more_layers_cue_reads_as_a_plural() {
+        // The Layers panel shows a `more` row's count with this text (English plural forms from the catalogue).
+        compare(Gates.moreLayers(1), "1 more layer not listed");
+        compare(Gates.moreLayers(36), "36 more layers not listed");
     }
 
     function benchmark_go_to_page() {

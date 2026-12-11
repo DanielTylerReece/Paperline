@@ -256,6 +256,13 @@
         <source>That password did not open the document.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message numerus="yes">
+        <source>%n more layer(s) not listed</source>
+        <translation>
+            <numerusform>%n more layer not listed</numerusform>
+            <numerusform>%n more layers not listed</numerusform>
+        </translation>
+    </message>
     <message>
         <source>Today</source>
         <translation type="unfinished"></translation>

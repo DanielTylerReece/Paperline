@@ -599,7 +599,7 @@ pub fn doc_info(
 /// One row of the Layers panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerRow {
-    /// `layer`, `text`, `highlights`, `template` or `pdf`.
+    /// `layer`, `more`, `text`, `highlights`, `template` or `pdf`.
     pub kind: &'static str,
     /// The layer's name (ink layers only).
     pub name: String,
@@ -607,6 +607,9 @@ pub struct LayerRow {
     pub visible: bool,
     /// Whether `setLayerVisible` changes it.
     pub toggleable: bool,
+    /// `more` only: how many ink layers of the page are not listed (past [`MAX_LAYER_ROWS`]);
+    /// 0 for every other row.
+    pub count: u32,
 }
 
 /// The Layers panel of page `desc` (VIEW-07), in order: its ink layers (`layers`: label and
@@ -626,6 +629,7 @@ pub fn layer_rows(
             name: name.clone(),
             visible: *visible,
             toggleable: false,
+            count: 0,
         })
         .collect();
     let toggle = |kind: &'static str, bit: u8| LayerRow {
@@ -633,6 +637,7 @@ pub fn layer_rows(
         name: String::new(),
         visible: hidden & bit == 0,
         toggleable: true,
+        count: 0,
     };
     if has_text {
         rows.push(toggle("text", HIDE_TEXT));
@@ -649,6 +654,7 @@ pub fn layer_rows(
             name: String::new(),
             visible: true,
             toggleable: false,
+            count: 0,
         });
     }
     rows
@@ -710,9 +716,25 @@ pub enum DriverCmd {
     /// Call [`SessionDriver::scan_text`] again (on the same queue as every driver call), so a
     /// typed-text find scans at most [`MAX_IN_FLIGHT`] pages per call and other calls run between.
     ScanText,
-    /// Call [`SessionDriver::record_open`] as a call of its own: the local open record (LIB-16)
-    /// waits on the catalogue's writer, so the call that made the document ready does not.
-    RecordOpen,
+    /// Write the local open record (LIB-16: never sent to the server) with
+    /// `StoreHandle::record_local_open`, in a call of its own, then call
+    /// [`SessionDriver::on_open_recorded`]: the write waits on the catalogue's writer, so neither
+    /// the call that made the document ready nor the driver itself does.
+    RecordOpen(LocalOpen),
+}
+
+/// The local open record a [`DriverCmd::RecordOpen`] asks for: the session's own catalogue (the
+/// account it was opened for, B6) and what to write in it.
+#[derive(Debug, Clone)]
+pub struct LocalOpen {
+    /// The session's catalogue.
+    pub store: StoreHandle,
+    /// The document opened.
+    pub doc: DocId,
+    /// The page shown (0-based).
+    pub page: u32,
+    /// When, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
 }
 
 /// A render-pool call under the session's key.
@@ -801,6 +823,8 @@ pub struct SessionView {
 #[derive(Default)]
 struct PageFacts {
     layers: Vec<(String, bool)>,
+    /// Ink layers past [`MAX_LAYER_ROWS`], not listed.
+    more_layers: u32,
     has_text: bool,
     has_highlights: bool,
 }
@@ -869,9 +893,8 @@ pub struct SessionDriver {
     newer_page: bool,
     find: Option<FindRun>,
     finds: u64,
-    /// `RecordOpen` was handed out; `recorded`: the record was written (or failed).
+    /// `RecordOpen` was handed out (once per session).
     record_asked: bool,
-    recorded: bool,
     /// The current page's info and layer rows, and the document's info, rebuilt only when what
     /// they show changes.
     page_info: Arc<Vec<(&'static str, String)>>,
@@ -946,7 +969,8 @@ fn has_glyph(items: &[ItemView<'_>]) -> bool {
 }
 
 /// The layer rows and flags of a page's `.rm`; `None` when it is not cached or does not parse.
-/// At most [`MAX_LAYER_ROWS`] layers of at most [`MAX_LABEL_CHARS`] characters each.
+/// At most [`MAX_LAYER_ROWS`] layers of at most [`MAX_LABEL_CHARS`] characters each, and how many
+/// more there are.
 fn page_facts(blobs: &BlobCache, rm: Hash) -> Option<(PageFacts, bool)> {
     let bytes = blobs.get(&rm).ok()??;
     let file = RmFile::parse(&bytes).ok()?;
@@ -954,23 +978,23 @@ fn page_facts(blobs: &BlobCache, rm: Hash) -> Option<(PageFacts, bool)> {
     let Ok(scene) = file.scene() else {
         return Some((PageFacts::default(), newer));
     };
+    let all = scene.layers();
     let facts = PageFacts {
-        layers: scene
-            .layers()
+        layers: all
             .iter()
             .take(MAX_LAYER_ROWS)
             .map(|l| (bounded(l.label, MAX_LABEL_CHARS), l.visible))
             .collect(),
+        more_layers: u32::try_from(all.len().saturating_sub(MAX_LAYER_ROWS)).unwrap_or(u32::MAX),
         has_text: scene.text().is_some_and(text_present),
         has_highlights: scene.layers().iter().any(|l| has_glyph(&l.items)),
     };
     Some((facts, newer))
 }
 
-/// The hits of `needle` in a page's typed text, at most [`MAX_HITS_PER_PAGE`]. A page whose `.rm`
-/// is over [`MAX_TEXT_SCAN_RM_BYTES`], or whose typed text is over [`MAX_TEXT_SCAN_CHARS`], is not
-/// searched and reports `truncated`: the hits `typed_text_hits` builds are bounded by the text it
-/// reads (at most one per character).
+/// The hits of `needle` in a page's typed text, at most [`MAX_HITS_PER_PAGE`] (`typed_text_hits`
+/// stops there, so no more are ever built). A page whose `.rm` is over [`MAX_TEXT_SCAN_RM_BYTES`],
+/// or whose typed text is over [`MAX_TEXT_SCAN_CHARS`], is not searched and reports `truncated`.
 fn scan_text_page(blobs: &BlobCache, rm: Option<Hash>, needle: &str) -> TextScan {
     let Some(bytes) = rm.and_then(|h| blobs.get(&h).ok().flatten()) else {
         return TextScan::default();
@@ -1006,9 +1030,7 @@ fn scan_text_page(blobs: &BlobCache, rm: Option<Hash>, needle: &str) -> TextScan
             ..TextScan::default()
         };
     }
-    let mut hits = typed_text_hits(text, needle);
-    let truncated = hits.len() > MAX_HITS_PER_PAGE;
-    hits.truncate(MAX_HITS_PER_PAGE);
+    let (hits, truncated) = typed_text_hits(text, needle, MAX_HITS_PER_PAGE);
     TextScan {
         hits,
         truncated,
@@ -1188,7 +1210,6 @@ impl SessionDriver {
             find: None,
             finds: 0,
             record_asked: false,
-            recorded: false,
             page_info: Arc::default(),
             layers: Arc::default(),
             doc_info: Arc::default(),
@@ -1284,7 +1305,12 @@ impl SessionDriver {
                     self.describe(info);
                     if self.failure.is_none() && !self.record_asked {
                         self.record_asked = true;
-                        out.push(DriverCmd::RecordOpen);
+                        out.push(DriverCmd::RecordOpen(LocalOpen {
+                            store: self.store.clone(),
+                            doc: self.doc,
+                            page: self.current,
+                            at_ms: wall_ms(),
+                        }));
                     }
                 }
             }
@@ -1441,13 +1467,27 @@ impl SessionDriver {
             .map(|(_, tag)| tag.clone())
             .collect();
         self.page_info = Arc::new(page_info(desc, &tags, self.hidden & HIDE_TEMPLATE != 0));
-        self.layers = Arc::new(layer_rows(
+        let mut rows = layer_rows(
             desc,
             &self.facts.layers,
             self.facts.has_text,
             self.facts.has_highlights,
             self.hidden,
-        ));
+        );
+        // The cue that the page has more ink layers than are listed, right after them.
+        if self.facts.more_layers > 0 {
+            rows.insert(
+                self.facts.layers.len(),
+                LayerRow {
+                    kind: "more",
+                    name: String::new(),
+                    visible: true,
+                    toggleable: false,
+                    count: self.facts.more_layers,
+                },
+            );
+        }
+        self.layers = Arc::new(rows);
     }
 
     /// Rebuilds the document's info (open, the local record, typed text or a newer page found).
@@ -1466,22 +1506,9 @@ impl SessionDriver {
         self.doc_info = Arc::new(info);
     }
 
-    /// Writes the local open record (LIB-16: never sent to the server), once. The driver asks for
-    /// it with `DriverCmd::RecordOpen` when the document becomes ready.
-    pub fn record_open(&mut self) {
-        if self.recorded || !self.ready() {
-            return;
-        }
-        self.recorded = true;
-        if self
-            .store
-            .record_local_open(self.doc, self.current, wall_ms())
-            .is_err()
-        {
-            tracing::warn!("the local open record could not be written");
-            return;
-        }
-        // The row's last-opened time is now the local record.
+    /// The local open record a `DriverCmd::RecordOpen` asked for was written: the row is read
+    /// again, so the Info tab's last-opened time is the local record. Writes nothing.
+    pub fn on_open_recorded(&mut self) {
         if let Some(row) = find_row(&self.store.snapshot(), &self.doc) {
             self.row = Some(row);
             self.refresh_doc_info();

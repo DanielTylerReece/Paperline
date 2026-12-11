@@ -155,7 +155,13 @@ impl Rig {
                 match cmd {
                     DriverCmd::Fetch(pages) => fetches.push(pages),
                     DriverCmd::ScanText => queue.extend(driver.scan_text()),
-                    DriverCmd::RecordOpen => driver.record_open(),
+                    DriverCmd::RecordOpen(open) => {
+                        // What the shell does: the write, then the driver reads the row again.
+                        open.store
+                            .record_local_open(open.doc, open.page, open.at_ms)
+                            .expect("the local open record");
+                        driver.on_open_recorded();
+                    }
                     DriverCmd::Pool(cmd) => self.execute(key, cmd),
                 }
             }
@@ -601,7 +607,7 @@ fn ready_pdf(rig: &mut Rig, doc: DocId, pages: usize) -> (SessionDriver, DocKey)
             pages: vec![letter; pages],
         }),
     });
-    assert!(cmds.iter().any(|c| matches!(c, DriverCmd::RecordOpen)));
+    assert!(cmds.iter().any(|c| matches!(c, DriverCmd::RecordOpen(_))));
     assert_eq!(driver.view().state, "ready");
     (driver, key)
 }
@@ -762,17 +768,32 @@ fn a_typed_text_find_scans_at_most_eight_pages_per_call() {
 #[test]
 fn the_layers_panel_lists_at_most_64_layers() {
     let mut rig = Rig::with(vec![text_notebook(65, 1, 100), text_notebook(66, 1, 64)]);
-    for (doc, expected) in [(rig.docs[5], 64), (rig.docs[6], 64)] {
+    // 100 layers: 64 listed, then a "more" row saying how many are not; 64: all of them, no cue
+    // (positive control).
+    for (doc, more) in [(rig.docs[5], Some(36)), (rig.docs[6], None)] {
         let (mut driver, key) = rig.driver(doc);
         let cmds = driver.open();
         rig.run(&mut driver, key, cmds, |v| v.state == "ready");
-        let layers = driver
-            .view()
+        let view = driver.view();
+        let layers = view.layers.iter().filter(|l| l.kind == "layer").count();
+        assert_eq!(layers, 64);
+        let cue: Vec<(usize, u32, bool)> = view
             .layers
             .iter()
-            .filter(|l| l.kind == "layer")
-            .count();
-        assert_eq!(layers, expected);
+            .enumerate()
+            .filter(|(_, l)| l.kind == "more")
+            .map(|(i, l)| (i, l.count, l.toggleable))
+            .collect();
+        match more {
+            Some(count) => assert_eq!(cue, vec![(64, count, false)], "right after the 64 layers"),
+            None => assert!(cue.is_empty()),
+        }
+        assert!(
+            view.layers
+                .iter()
+                .all(|l| (l.kind == "more") == (l.count > 0)),
+            "only the cue carries a count"
+        );
     }
 }
 

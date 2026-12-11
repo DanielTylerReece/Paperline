@@ -154,6 +154,12 @@ QtObject {
         }
     }
 
+    // The Layers panel's cue for a page with more ink layers than it lists: E10's `more` row, after the first 64, with
+    // the number left out in `count`. Shown as plain text.
+    function moreLayers(count: int): string {
+        return qsTr("%n more layer(s) not listed", "", count);
+    }
+
     // Dates and sizes as the library and the inspectors show them (the approved design: "Today", "Yesterday", then the
     // locale's short date; sizes in the locale's units).
     function relativeDate(ms: real): string {

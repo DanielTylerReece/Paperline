@@ -161,6 +161,16 @@ const _: () = assert!(
 /// "scans pages directly").
 const FIND_RESEND_EVERY: Duration = Duration::from_secs(2);
 
+/// How long a session of a paired account waits for the account's store once the keyring has
+/// answered before it says the document cannot be viewed: the sync hub probes for a new engine's
+/// store for 10 s (`sync_hub::PROBE_FOR`); this adds a margin. A store that comes later still
+/// opens the document.
+const STORE_GRACE: Duration = Duration::from_secs(12);
+
+/// The last known pairing state (CR-E1-11; E4 writes it): with no account known, a session
+/// without a store says at once that the document cannot be viewed.
+const PAIRED_KEY: &str = "sync.paired";
+
 /// What the workers send the GUI thread.
 enum SessMsg {
     /// The driver's view after a call.
@@ -268,7 +278,8 @@ fn string_map(pairs: &[(&'static str, String)]) -> QMap<QMapPair_QString_QVarian
     map
 }
 
-/// The layer rows as `{kind, name, visible, toggleable}` maps.
+/// The layer rows as `{kind, name, visible, toggleable, count}` maps (`count`: how many layers a
+/// `more` row stands for, 0 otherwise).
 fn layer_list(rows: &[LayerRow]) -> QList<QVariant> {
     let mut list = QList::<QVariant>::default();
     for row in rows {
@@ -277,6 +288,7 @@ fn layer_list(rows: &[LayerRow]) -> QList<QVariant> {
         item.insert(qstring("name"), QVariant::from(&qstring(&row.name)));
         item.insert(qstring("visible"), QVariant::from(&row.visible));
         item.insert(qstring("toggleable"), QVariant::from(&row.toggleable));
+        item.insert(qstring("count"), QVariant::from(&to_i32(row.count)));
         list.append(QVariant::from(&item));
     }
     list
@@ -286,13 +298,17 @@ impl Ctx {
     /// Starts a session for `doc`: its canvas link, render routing and subscriptions. The driver
     /// is made on `pool` once the account's store exists: at once when it does, else when it
     /// appears (at start-up the store opens after the keyring answers, so a reopened window
-    /// waits for it instead of failing).
+    /// waits for it instead of failing). Meanwhile the window does not stay `loading` for ever:
+    /// with no account known (`sync.paired` not set) it shows "Unable to view" at once, and with
+    /// one it does so `store_grace` after the keyring has answered if no store came; either way
+    /// a store that appears later still opens the document.
     fn start(
         core: &Arc<Core>,
         pool: Arc<rayon::ThreadPool>,
         session_id: u64,
         doc: DocId,
         sender: GuiSender<SessMsg>,
+        store_grace: Duration,
     ) -> Arc<Ctx> {
         let key = core.render.next_key();
         let link = Arc::new(SessionLink::new(session_id, doc, key));
@@ -357,7 +373,39 @@ impl Ctx {
                 None => false,
             }
         }));
+        if lock(&ctx.captured).is_none() {
+            if core.settings.get_bool(PAIRED_KEY) == Some(true) {
+                let waiting = Arc::downgrade(&ctx);
+                let rt = core.rt.clone();
+                core.secrets.on_ready(Box::new(move |_| {
+                    rt.spawn(async move {
+                        tokio::time::sleep(store_grace).await;
+                        if let Some(ctx) = waiting.upgrade() {
+                            ctx.no_store();
+                        }
+                    });
+                }));
+            } else {
+                ctx.no_store();
+            }
+        }
         ctx
+    }
+
+    /// No store came: the window says the document cannot be viewed, unless a store has come
+    /// meanwhile (checked on the queue, after the job that made the driver from it).
+    fn no_store(self: &Arc<Self>) {
+        let ctx = Arc::clone(self);
+        self.jobs.submit(Box::new(move || {
+            if ctx.closed.load(Ordering::Acquire) || lock(&ctx.captured).is_some() {
+                return;
+            }
+            ctx.sender.send(SessMsg::View(Box::new(SessionView {
+                state: "error",
+                message: "unreadable",
+                ..SessionView::default()
+            })));
+        }));
     }
 
     /// A payload event of this document.
@@ -478,8 +526,16 @@ impl Ctx {
                 }
                 DriverCmd::Pool(cmd) => self.pool(cmd),
                 DriverCmd::ScanText => self.run(SessionDriver::scan_text),
-                DriverCmd::RecordOpen => self.run(|d| {
-                    d.record_open();
+                DriverCmd::RecordOpen(open) => self.run(move |d| {
+                    // The local open record (LIB-16), in a call of its own: it waits on the
+                    // catalogue's writer. Run only while the driver (and so its store) is alive.
+                    match open
+                        .store
+                        .record_local_open(open.doc, open.page, open.at_ms)
+                    {
+                        Ok(()) => d.on_open_recorded(),
+                        Err(_) => tracing::warn!("the local open record could not be written"),
+                    }
                     Vec::new()
                 }),
             }
@@ -750,6 +806,7 @@ impl qobject::DocumentSession {
             self.session_id,
             doc,
             sender,
+            STORE_GRACE,
         );
         self.as_mut().rust_mut().ctx = Some(ctx);
     }
@@ -1148,6 +1205,8 @@ mod tests {
     use pl_store::paths::AccountKey;
 
     const WAIT: Duration = Duration::from_secs(20);
+    /// A store grace no test waits out.
+    const LONG_GRACE: Duration = Duration::from_secs(3600);
     const PASSWORD: &str = "open-sesame";
 
     fn core(root: &std::path::Path) -> Arc<Core> {
@@ -1338,7 +1397,14 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let ctx = Ctx::start(&core, Arc::clone(&pool), 1, pdf.id, notifier.sender());
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&pool),
+            1,
+            pdf.id,
+            notifier.sender(),
+            LONG_GRACE,
+        );
         wait_view(&notifier, &wake, |v| v.state == "needsPassword");
         // The pool is held, an open with the password is queued, and the window closes before
         // the queue moves on.
@@ -1370,6 +1436,12 @@ mod tests {
     fn a_session_opened_before_the_store_exists_waits_for_it() {
         let root = tempfile::tempdir().unwrap();
         let core = core(root.path());
+        // A paired account whose store opens a moment after the window (start-up).
+        core.settings.set_bool(PAIRED_KEY, true);
+        assert!(
+            core.settings.barrier(Duration::from_secs(5)),
+            "the setting is in"
+        );
         let doc = notebook(73, 3);
         let (notifier, wake) = notifier();
         let ctx = Ctx::start(
@@ -1378,6 +1450,7 @@ mod tests {
             2,
             doc.id,
             notifier.sender(),
+            LONG_GRACE,
         );
         settle(&ctx);
         assert!(lock(&ctx.driver).is_none(), "no store: no driver yet");
@@ -1387,6 +1460,66 @@ mod tests {
         let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
         assert_eq!(view.state, "ready");
         assert_eq!(view.page_count, 3);
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn with_no_account_a_session_says_so_and_opens_once_a_store_appears() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        assert_eq!(core.settings.get_bool(PAIRED_KEY), None, "never paired");
+        let doc = notebook(78, 2);
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            7,
+            doc.id,
+            notifier.sender(),
+            LONG_GRACE,
+        );
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
+        assert_eq!(
+            (view.state, view.message),
+            ("error", "unreadable"),
+            "not loading for ever"
+        );
+        // Pairing later brings a store: the same window opens the document.
+        install(&core, "paired-later", std::slice::from_ref(&doc));
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "ready");
+        assert_eq!(view.page_count, 2);
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_paired_session_whose_store_never_comes_says_so_after_the_grace() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        core.settings.set_bool(PAIRED_KEY, true);
+        assert!(
+            core.settings.barrier(Duration::from_secs(5)),
+            "the setting is in"
+        );
+        let doc = notebook(79, 2);
+        let (notifier, wake) = notifier();
+        let started = Instant::now();
+        let grace = Duration::from_millis(300);
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            8,
+            doc.id,
+            notifier.sender(),
+            grace,
+        );
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
+        assert_eq!((view.state, view.message), ("error", "unreadable"));
+        assert!(started.elapsed() >= grace, "not before the grace is over");
+        install(&core, "store-at-last", std::slice::from_ref(&doc));
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "ready");
+        assert_eq!(view.page_count, 2);
         ctx.close();
         core.shutdown(Duration::from_millis(500));
     }
@@ -1404,7 +1537,14 @@ mod tests {
                 .unwrap(),
         );
         let (notifier, wake) = notifier();
-        let ctx = Ctx::start(&core, Arc::clone(&pool), 3, doc.id, notifier.sender());
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&pool),
+            3,
+            doc.id,
+            notifier.sender(),
+            LONG_GRACE,
+        );
         wait_view(&notifier, &wake, |v| v.state == "ready");
         // Hold the pool's one thread, queue the find (160 typed-text pages, 20 batches), then an
         // outside job (a thumbnail, say), and let go.
@@ -1451,6 +1591,7 @@ mod tests {
             4,
             doc.id,
             notifier.sender(),
+            LONG_GRACE,
         );
         wait_view(&notifier, &wake, |v| v.state == "ready");
         assert!(!ctx.link.pages.load().is_empty());
@@ -1483,6 +1624,7 @@ mod tests {
             5,
             pdf.id,
             notifier.sender(),
+            LONG_GRACE,
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state == "needsPassword");
         assert_eq!(view.message, "");
@@ -1521,6 +1663,7 @@ mod tests {
             6,
             doc.id,
             notifier.sender(),
+            LONG_GRACE,
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state == "error");
         assert_eq!(view.message, "downloadFailed");

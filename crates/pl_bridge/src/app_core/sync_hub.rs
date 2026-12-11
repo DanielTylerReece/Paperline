@@ -57,6 +57,9 @@ enum PumpCmd {
     /// The seam store was installed.
     #[cfg(any(test, feature = "test-seams"))]
     Store,
+    /// Delivers an event as if the engine had sent it (unit tests: no engine runs there).
+    #[cfg(test)]
+    Event(SyncEvent),
     /// Stop the pump.
     Stop,
 }
@@ -291,6 +294,13 @@ impl SyncHub {
         }
     }
 
+    /// Delivers `event` to the subscribers as if the engine had sent it (unit tests only: they run
+    /// no engine).
+    #[cfg(test)]
+    pub(crate) fn inject_event(&self, event: SyncEvent) {
+        let _ = self.inner.control.send(PumpCmd::Event(event));
+    }
+
     /// Installs a synthetic store (test seams): it wins over the engine's.
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn install_seam_store(
@@ -516,17 +526,12 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
                 }
                 #[cfg(any(test, feature = "test-seams"))]
                 Ok(PumpCmd::Store) => refresh(shared, &mut state, true),
+                #[cfg(test)]
+                Ok(PumpCmd::Event(event)) => deliver(shared, &mut state, &event),
                 Ok(PumpCmd::Stop) | Err(_) => return,
             },
             recv(state.events) -> event => match event {
-                Ok(event) => {
-                    lock(&shared.events).retain(|sub| sub(&event));
-                    match event {
-                        SyncEvent::Paired(_) | SyncEvent::Unpaired => refresh(shared, &mut state, true),
-                        SyncEvent::MirrorDone(_) | SyncEvent::Online => refresh(shared, &mut state, false),
-                        _ => {}
-                    }
-                }
+                Ok(event) => deliver(shared, &mut state, &event),
                 Err(_) => state.events = crossbeam_channel::never(),
             },
             recv(state.ticks) -> tick => match tick {
@@ -539,6 +544,17 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
             },
             recv(state.probe) -> _ => refresh(shared, &mut state, false),
         }
+    }
+}
+
+/// Hands an engine event to the event subscribers (dropping those that end themselves), then
+/// refreshes the store after a pairing change or a finished mirror.
+fn deliver(shared: &HubShared, state: &mut PumpState, event: &SyncEvent) {
+    lock(&shared.events).retain(|sub| sub(event));
+    match event {
+        SyncEvent::Paired(_) | SyncEvent::Unpaired => refresh(shared, state, true),
+        SyncEvent::MirrorDone(_) | SyncEvent::Online => refresh(shared, state, false),
+        _ => {}
     }
 }
 
@@ -744,6 +760,54 @@ mod tests {
         );
         slot.set(Arc::new(pl_secrets::memory::MemoryStore::new()));
         wait_until(|| core.sync.handle().is_some());
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn an_event_subscriber_that_returns_false_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let base = lock(&core.sync.inner.shared.events).len();
+        // Lives for two events.
+        let twice = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&twice);
+        core.sync.on_event_while(Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst) == 0
+        }));
+        // Ends at its first event.
+        let once = Arc::new(AtomicUsize::new(0));
+        let counted_once = Arc::clone(&once);
+        core.sync.on_event_while(Box::new(move |_| {
+            counted_once.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        // Positive control: one that stays.
+        let kept = Arc::new(AtomicUsize::new(0));
+        let counted_kept = Arc::clone(&kept);
+        core.sync.on_event(Box::new(move |_| {
+            counted_kept.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(lock(&core.sync.inner.shared.events).len(), base + 3);
+        let doc = pl_format::ids::DocId(uuid::Uuid::from_u128(7));
+        for _ in 0..3 {
+            core.sync.inject_event(SyncEvent::PayloadReady(doc));
+        }
+        wait_until(|| kept.load(Ordering::SeqCst) == 3);
+        assert_eq!(
+            twice.load(Ordering::SeqCst),
+            2,
+            "dropped after it said false"
+        );
+        assert_eq!(
+            once.load(Ordering::SeqCst),
+            1,
+            "dropped after its first event"
+        );
+        assert_eq!(
+            lock(&core.sync.inner.shared.events).len(),
+            base + 1,
+            "only the kept one stays"
+        );
         core.shutdown(Duration::from_millis(500));
     }
 

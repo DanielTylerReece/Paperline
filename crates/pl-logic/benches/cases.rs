@@ -657,7 +657,7 @@ macro_rules! cases {
             }
             session_on_render_info => pl_logic::logic::session::SessionDriver::on_render {
                 // The PDF's Info answers: the pages are described (on the CPU pool) and the local open is asked for
-                // (`DriverCmd::RecordOpen`, written by `record_open`, its own case); this measures the calling thread's
+                // (`DriverCmd::RecordOpen`, which the shell writes; `on_open_recorded` is its own case); this measures the calling thread's
                 // share: the hand-off and the view's state. No catalogue write, so no wait on its writer.
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
@@ -855,17 +855,18 @@ macro_rules! cases {
                 },
                 run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_text_hits(d),
             }
-            session_record_open => pl_logic::logic::session::SessionDriver::record_open {
-                // The local open record (LIB-16) of a ready notebook: the write on the catalogue's writer thread (a
-                // round trip this thread waits for) and the document Info rebuilt from the row read back.
+            session_on_open_recorded => pl_logic::logic::session::SessionDriver::on_open_recorded {
+                // After the shell wrote the local open record (LIB-16; in setup here, through the catalogue): the row is
+                // read again and the Info tab rebuilt. The write itself is pl-store's (`record_local_open`, its own case).
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("record-open", false));
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-open-recorded", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
+                    store.record_local_open(docs[0], 0, 1_700_000_000_000).expect("the local open record");
                     d
                 },
-                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::record_open(d),
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::on_open_recorded(d),
             }
             session_find_scanning => pl_logic::logic::session::SessionDriver::find_scanning {
                 setup: {
