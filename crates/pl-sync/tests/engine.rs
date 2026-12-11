@@ -1846,6 +1846,20 @@ fn an_unreadable_keyring_keeps_the_cached_library_says_so_and_sync_now_reads_it_
 }
 
 #[test]
+fn an_unpaired_start_wakes_the_gui() {
+    // G17 fix round 1: with no account file and no device token, every status the engine publishes equals the
+    // placeholder `SyncEngine::start` stored; its first publish still replaces it and sends `Progress`, so the GUI
+    // learns that the engine has answered.
+    let rig = Rig::new(MANUAL);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        *e == SyncEvent::Progress
+    });
+    let status = rig.handle.status();
+    assert!(!status.paired && status.notice.is_none() && !status.unpair_pending);
+    assert_eq!(rig.requests(), 0, "nothing paired, nothing asked");
+}
+
+#[test]
 fn a_start_whose_keyring_read_fails_wakes_the_gui_with_the_notice() {
     // G17 (B6f's start-up banner): a GUI that reads the status again on every event, as E4's `SyncStatus` does, sees
     // `KeyringUnreadable` without waiting for an unrelated wake (a focus change, a settings write).
