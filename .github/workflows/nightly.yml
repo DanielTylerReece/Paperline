@@ -36,7 +36,8 @@ env:
   # The workspace's mupdf rev (Cargo.toml, the index pin). mupdf-rs commits no Cargo.lock, so mupdf-asan runs its tests
   # --locked against ci/mupdf-rs-<first 7 hex of the rev>.Cargo.lock. Refresh it at every pin update, as fuzz/Cargo.lock
   # is refreshed: set this rev, clone mupdf-rs at it, run `cargo +nightly-2026-11-26 generate-lockfile` in the clone,
-  # copy the clone's Cargo.lock to ci/mupdf-rs-<rev7>.Cargo.lock and delete the old file. mupdf-asan and osv fail while
+  # copy the clone's Cargo.lock to ci/mupdf-rs-<rev7>.Cargo.lock, delete the old file and rename the path in osv's
+  # lockfile step (osv fails on a missing lockfile, so a forgotten rename shows). mupdf-asan and osv fail while
   # this rev differs from Cargo.toml's, and mupdf-asan while the file for this rev is missing.
   MUPDF_RS_REV: 80e7792bc1b1b620fa03816fccf02ab4b7db7a1b
   LANG: C.UTF-8
@@ -256,8 +257,11 @@ jobs:
           echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/bin/osv-scanner" | sha256sum --check --strict -
           chmod +x "$RUNNER_TEMP/bin/osv-scanner"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Cargo.lock and fuzz/Cargo.lock
-        run: osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile fuzz/Cargo.lock
+      - name: Cargo.lock, fuzz/Cargo.lock and mupdf-asan's pinned lock
+        # The third lock pins the third-party code mupdf-asan executes. Its path must be renamed together with the lock
+        # at every mupdf-rs pin refresh (see MUPDF_RS_REV). "Cargo.lock:" is 2.7.1's parse-as prefix: its Cargo.lock
+        # extractor claims only files named exactly Cargo.lock, and a --lockfile no extractor claims fails the scan.
+        run: osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile fuzz/Cargo.lock --lockfile Cargo.lock:ci/mupdf-rs-80e7792.Cargo.lock
       - name: mupdf-rs at the pinned revision with its submodules
         if: ${{ !cancelled() }}
         run: |
