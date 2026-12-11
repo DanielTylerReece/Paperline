@@ -664,7 +664,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-driver-new");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -672,7 +673,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -696,7 +697,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-render-info");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -704,7 +706,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -728,7 +730,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-page-error");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -736,7 +739,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -761,7 +764,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-payload");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -769,7 +773,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -793,7 +797,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-payload-failed");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -801,7 +806,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -825,7 +830,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-submit-password");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -833,7 +839,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -858,7 +864,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-retry");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -866,7 +873,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -891,7 +898,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -899,7 +907,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -925,7 +933,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-scan-text");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -933,7 +942,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -958,7 +967,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-reissue-find");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -966,7 +976,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -990,7 +1000,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-next");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -998,7 +1009,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1020,7 +1031,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-prev");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1028,7 +1040,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1050,7 +1062,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-close-find");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1058,7 +1071,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1080,7 +1093,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-go-to-page");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1088,7 +1102,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1112,7 +1126,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-set-hidden");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1120,7 +1135,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1144,7 +1159,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-view");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1152,7 +1168,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1176,7 +1192,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-descriptors");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1184,7 +1201,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1208,7 +1225,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-pdf-info");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1216,7 +1234,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1238,7 +1256,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-methods");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1246,7 +1265,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1270,7 +1289,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-quads");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1278,7 +1298,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
@@ -1303,7 +1323,8 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, cpu, docs) = F.get_or_init(|| {
                         // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page text PDF, [2] a 2-page notebook whose
+                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
+                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
                         // pages are not downloaded.
                         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-text-hits");
                         let _ = std::fs::remove_dir_all(&dir);
@@ -1311,7 +1332,7 @@ macro_rules! cases {
                         let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
                         let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
                         let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, pl_testkit::pdf::text_pdf(3, 612.0, 792.0, 6), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
+                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
                         let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
                             id: d.id,
                             index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
