@@ -137,7 +137,8 @@ macro_rules! cases {
                 run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::Registry::set(&r, "search-palette", "Ctrl+Shift+K") },
             }
             registry_reset_all => pl_logic::logic::shortcuts::Registry::reset_all {
-                setup: pl_logic::logic::MemorySettings::new(),
+                // One override, so the check finds it and the one write removes all 52 bindings.
+                setup: { let s = pl_logic::logic::MemorySettings::new(); s.set_shortcut("find", Some("Ctrl+Shift+F")); s },
                 run: |s: &pl_logic::logic::MemorySettings| { let r = pl_logic::logic::shortcuts::Registry::new(s); pl_logic::logic::shortcuts::Registry::reset_all(&r) },
             }
             write_tracker_new => pl_logic::logic::shortcuts::WriteTracker::new {
@@ -157,6 +158,10 @@ macro_rules! cases {
             write_tracker_settled => pl_logic::logic::shortcuts::WriteTracker::settled {
                 setup: pl_logic::logic::shortcuts::WriteTracker::new(),
                 run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::settled(t),
+            }
+            write_tracker_dropped => pl_logic::logic::shortcuts::WriteTracker::dropped {
+                setup: pl_logic::logic::shortcuts::WriteTracker::new(),
+                run: |t: &pl_logic::logic::shortcuts::WriteTracker| pl_logic::logic::shortcuts::WriteTracker::dropped(t),
             }
             // --- end e3 ---
             // --- e4: sync status and pairing ---

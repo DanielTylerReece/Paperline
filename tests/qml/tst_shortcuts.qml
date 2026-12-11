@@ -2,6 +2,7 @@
 import QtQuick
 import QtTest
 import Paperline.Bridge
+import Paperline.TestSeams
 
 // Single-letter tool keys are inactive while a text field has focus (spec §4.10).
 TestCase {
@@ -46,6 +47,24 @@ TestCase {
 
     function init() {
         testCase.fired = 0;
+    }
+
+    function cleanup() {
+        if (SettingsModel.language !== "")
+            testCase.awaitSettledRefresh("");
+        verify(Seams.settings("{}"));
+    }
+
+    // Waits for a refresh from the actor's snapshot: the settings seam stores `tag` as ui.language the
+    // way another writer would, and the model shows it only through a refresh, which waits until
+    // every write of the model's own is stored (and rebuilds the shortcut cache from the snapshot).
+    function awaitSettledRefresh(tag: string) {
+        verify(Seams.settings(JSON.stringify({
+            store: {
+                "ui.language": tag
+            }
+        })));
+        tryCompare(SettingsModel, "language", tag);
     }
 
     function test_the_tool_key_is_bound_by_default() {
@@ -106,6 +125,7 @@ TestCase {
         compare(SettingsModel.setShortcut("undo", "Ctrl"), "undo");
         compare(SettingsModel.setShortcut("undo", "Ctrl+Z | ".repeat(40)), "undo");
         compare(SettingsModel.setShortcut("does-not-exist", "Ctrl+Q"), "does-not-exist");
+        compare(SettingsModel.setShortcut("", "Ctrl+Q"), "?", "an empty id never reads as stored");
         compare(SettingsModel.shortcut("undo"), "Ctrl+Z");
         compare(SettingsModel.shortcut("does-not-exist"), "");
         compare(SettingsModel.shortcutSequences("does-not-exist"), []);
@@ -113,13 +133,15 @@ TestCase {
         verify(!SettingsModel.requiresNoTextFocus("does-not-exist"));
     }
 
-    // The settings actor stores the binding: the refreshes of the frames that follow keep it.
-    function test_a_rebinding_is_stored_and_survives_later_frames() {
+    // The settings actor stores the binding and the reset: a refresh from its snapshot (which the
+    // model waits for) rebuilds the shortcut cache and shows them. Fails if nothing is stored,
+    // because the refresh would then show the default (or the old binding).
+    function test_a_rebinding_is_stored() {
         compare(SettingsModel.setShortcut("tool-draw", "shift+p"), "");
-        wait(50);
+        testCase.awaitSettledRefresh("s1");
         compare(SettingsModel.shortcut("tool-draw"), "Shift+P");
         SettingsModel.resetShortcuts();
-        wait(50);
+        testCase.awaitSettledRefresh("s2");
         compare(SettingsModel.shortcut("tool-draw"), "P");
     }
 

@@ -178,28 +178,23 @@ impl qobject::SettingsModel {
             self.as_mut().rust_mut().pending.clear();
         }
         if !shortcuts::setting_unchanged(&core.settings, self.pending.get(&key), &key, &value) {
-            self.as_mut()
-                .rust_mut()
-                .pending
-                .insert(key.clone(), value.clone());
-            let stored = key.clone();
-            let write: Box<dyn FnOnce(&mut Settings) + Send> = match value {
-                SettingValue::Str(text) => Box::new(move |s| s.set_str(&stored, &text)),
-                SettingValue::Int(number) => Box::new(move |s| s.set_i64(&stored, number)),
-                SettingValue::Bool(flag) => Box::new(move |s| s.set_bool(&stored, flag)),
-            };
-            core.settings.write(self.writes.track(write));
-            if matches!(key.as_str(), "sync.interval_min" | "sync.at_startup")
-                && let Some(handle) = core.sync.handle()
-            {
-                handle.set_schedule(shortcuts::poll_schedule(
-                    i64::from(self.sync_interval_min),
-                    self.sync_at_startup,
-                ));
+            let dropped = self.writes.dropped();
+            core.settings
+                .write(self.writes.track(value_write(key.clone(), value.clone())));
+            if self.writes.dropped() == dropped {
+                let is_sync = matches!(key.as_str(), "sync.interval_min" | "sync.at_startup");
+                self.as_mut().rust_mut().pending.insert(key, value);
+                if is_sync && let Some(handle) = core.sync.handle() {
+                    handle.set_schedule(shortcuts::poll_schedule(
+                        i64::from(self.sync_interval_min),
+                        self.sync_at_startup,
+                    ));
+                }
             }
+            // Else the actor's full queue dropped the write: nothing was stored, so the engine
+            // keeps its schedule, a repeat of this value is written again, and the drain queued
+            // below shows the stored value.
         }
-        // A write the actor's full queue dropped is settled at once; this drain then shows the
-        // stored value again.
         self.poke();
     }
 
@@ -211,16 +206,18 @@ impl qobject::SettingsModel {
 
     /// Binds `keys` to `action`. Answers "" when stored, the conflicting action's id, or
     /// `action` itself when the binding is not valid (a hold action needs one modifier, other
-    /// actions a key; at most `MAX_KEYS_LEN` bytes) or the action is unknown.
+    /// actions a key; at most `MAX_KEYS_LEN` bytes) or the action is unknown; an empty `action`
+    /// answers [`NO_ACTION`], so no refusal ever reads as "stored".
     fn set_shortcut(mut self: Pin<&mut Self>, action: &QString, keys: &QString) -> QString {
         let (Some(a), Some(core)) = (action_of(action), app_core::current()) else {
-            return action.clone();
+            return own_id(action);
         };
         if qstring_len(keys) > MAX_KEYS_LEN {
             return QString::from(a.id);
         }
         let keys = String::from(keys);
-        let result = Registry::new(&self.view(&core.settings)).set(a.id, &keys);
+        let snapshot = core.settings.snapshot();
+        let result = Registry::new(&self.view(&snapshot, &core.settings)).set(a.id, &keys);
         match result {
             Ok(normal) => {
                 self.as_mut().rust_mut().shortcuts.insert(a.id, normal);
@@ -232,12 +229,14 @@ impl qobject::SettingsModel {
         }
     }
 
-    /// Restores every default binding.
+    /// Restores every default binding: one actor write (all or nothing), none when every binding
+    /// is its default already.
     fn reset_shortcuts(mut self: Pin<&mut Self>) {
         let Some(core) = app_core::current() else {
             return;
         };
-        Registry::new(&self.view(&core.settings)).reset_all();
+        let snapshot = core.settings.snapshot();
+        Registry::new(&self.view(&snapshot, &core.settings)).reset_all();
         self.as_mut().rust_mut().shortcuts = ACTIONS
             .iter()
             .map(|a| (a.id, shortcuts::normalize(a.default)))
@@ -286,13 +285,14 @@ impl qobject::SettingsModel {
             return QString::default();
         }
         let keys = String::from(keys);
-        Registry::new(&self.view(&core.settings))
+        let snapshot = core.settings.snapshot();
+        Registry::new(&self.view(&snapshot, &core.settings))
             .conflict(a.id, &keys)
             .map_or_else(QString::default, QString::from)
     }
 
     /// Applies what changed since the last frame (queued by the notifier's waker; `initialize`
-    /// runs it once).
+    /// runs it once). Every value comes from ONE snapshot of the settings.
     fn drain_gui(mut self: Pin<&mut Self>) {
         let mut woken = Vec::new();
         if let Some(notifier) = self.notifier.as_ref() {
@@ -301,15 +301,30 @@ impl qobject::SettingsModel {
         let Some(core) = app_core::current() else {
             return;
         };
+        let seam = seams::settings_override();
+        if let Some(store) = seam.as_ref().and_then(|o| o.get("store")) {
+            seam_store(&core.settings, store);
+        }
         if self.writes.settled() {
             let s = core.settings.snapshot();
             let text = |key: &str| QString::from(s.get_str(key).unwrap_or_default().as_str());
+            // The free-string keys: a hand-edited settings.toml may hold anything there, so a value
+            // `set` would refuse shows as unset (A14 already filters the keys with a domain).
+            let checked = |key: &str| {
+                let value = SettingValue::Str(s.get_str(key).unwrap_or_default());
+                match &value {
+                    SettingValue::Str(text) if shortcuts::setting_allowed(key, &value) => {
+                        QString::from(text.as_str())
+                    }
+                    _ => QString::default(),
+                }
+            };
             let interval = i32::try_from(s.get_i64("sync.interval_min").unwrap_or_default())
                 .unwrap_or_default();
             self.as_mut()
                 .put(text("ui.theme"), |r| &mut r.theme, Self::theme_changed);
             self.as_mut().put(
-                text("ui.language"),
+                checked("ui.language"),
                 |r| &mut r.language,
                 Self::language_changed,
             );
@@ -324,12 +339,12 @@ impl qobject::SettingsModel {
                 Self::sync_at_startup_changed,
             );
             self.as_mut().put(
-                text("tablet.address"),
+                checked("tablet.address"),
                 |r| &mut r.tablet_address,
                 Self::tablet_address_changed,
             );
             self.as_mut().put(
-                text("tablet.backup_dir"),
+                checked("tablet.backup_dir"),
                 |r| &mut r.backup_dir,
                 Self::backup_dir_changed,
             );
@@ -343,13 +358,13 @@ impl qobject::SettingsModel {
                 |r| &mut r.reopen_windows,
                 Self::reopen_windows_changed,
             );
-            self.as_mut().refresh_shortcuts(&core.settings);
+            self.as_mut().refresh_shortcuts(&s, &core.settings);
         }
         let reason = core.settings.save_error();
         let mut load = QString::from(core.settings.load_error().unwrap_or_default());
         let mut save = QString::from(if reason.is_some() { SAVE_ERROR } else { "" });
         let mut save_reason = QString::from(reason.unwrap_or_default());
-        if let Some(seam) = seams::settings_override() {
+        if let Some(seam) = seam {
             let field = |name: &str| seam.get(name).and_then(|v| v.as_str()).map(QString::from);
             load = field("loadError").unwrap_or(load);
             save = field("saveError").unwrap_or(save);
@@ -366,14 +381,26 @@ impl qobject::SettingsModel {
         );
     }
 
-    /// Rebuilds the shortcut cache from the settings; emits `shortcutsChanged` if a binding moved.
-    fn refresh_shortcuts(mut self: Pin<&mut Self>, settings: &SettingsHandle) {
-        let registry = Registry::new(settings);
+    /// Rebuilds the shortcut cache from `snapshot` (the drain's one snapshot); emits
+    /// `shortcutsChanged` if a binding moved.
+    fn refresh_shortcuts(mut self: Pin<&mut Self>, snapshot: &Settings, handle: &SettingsHandle) {
+        let keys: Vec<(&'static str, String)> = {
+            let view = View {
+                snapshot,
+                handle,
+                shortcuts: None,
+                writes: &self.writes,
+            };
+            let registry = Registry::new(&view);
+            ACTIONS
+                .iter()
+                .map(|a| (a.id, registry.keys(a.id)))
+                .collect()
+        };
         let mut changed = false;
-        for a in ACTIONS {
-            let keys = registry.keys(a.id);
-            if self.shortcuts.get(a.id) != Some(&keys) {
-                self.as_mut().rust_mut().shortcuts.insert(a.id, keys);
+        for (id, keys) in keys {
+            if self.shortcuts.get(id) != Some(&keys) {
+                self.as_mut().rust_mut().shortcuts.insert(id, keys);
                 changed = true;
             }
         }
@@ -439,10 +466,11 @@ impl qobject::SettingsModel {
     }
 
     /// The settings as the registry sees them from this object (see [`View`]).
-    fn view<'a>(&'a self, settings: &'a SettingsHandle) -> View<'a> {
+    fn view<'a>(&'a self, snapshot: &'a Settings, handle: &'a SettingsHandle) -> View<'a> {
         View {
-            settings,
-            shortcuts: &self.shortcuts,
+            snapshot,
+            handle,
+            shortcuts: Some(&self.shortcuts),
             writes: &self.writes,
         }
     }
@@ -469,6 +497,61 @@ fn action_of(action: &QString) -> Option<&'static Action> {
     shortcuts::action(&String::from(action))
 }
 
+/// `setShortcut`'s answer for an empty action id: not an action id (ids are `[A-Za-z0-9_-]`), so
+/// it never reads as "stored" (`""`) or as an action's own id or label.
+const NO_ACTION: &str = "?";
+
+/// `setShortcut`'s refusal for an action it cannot bind: the given id itself ("Not a valid
+/// shortcut", E8), or [`NO_ACTION`] for an empty one.
+fn own_id(action: &QString) -> QString {
+    if qstring_len(action) == 0 {
+        QString::from(NO_ACTION)
+    } else {
+        action.clone()
+    }
+}
+
+/// The settings write that stores `value` at `key`.
+fn value_write(key: String, value: SettingValue) -> Box<dyn FnOnce(&mut Settings) + Send> {
+    match value {
+        SettingValue::Str(text) => Box::new(move |s| s.set_str(&key, &text)),
+        SettingValue::Int(number) => Box::new(move |s| s.set_i64(&key, number)),
+        SettingValue::Bool(flag) => Box::new(move |s| s.set_bool(&key, flag)),
+    }
+}
+
+/// At most this many entries of the settings seam's `"store"` object are read.
+const SEAM_STORE_KEYS: usize = 8;
+
+/// Test seams only (the override exists only when `Seams.settings` set one): the `"store"` object
+/// of the settings override writes each of its keys of Task E3's table (JSON string, whole number
+/// or bool, as `set` accepts them) straight to the settings actor, as another writer would (E4,
+/// E9), never through this object's optimistic path. A QML test can then watch a value this object
+/// did not set arrive through a refresh from the snapshot, which waits until its own writes are
+/// stored. A value the settings already hold is not written again, so the seam's writes stop once
+/// they land.
+fn seam_store(settings: &SettingsHandle, store: &serde_json::Value) {
+    let Some(entries) = store.as_object() else {
+        return;
+    };
+    for (key, json) in entries.iter().take(SEAM_STORE_KEYS) {
+        let value = match json {
+            serde_json::Value::String(text) => SettingValue::Str(text.clone()),
+            serde_json::Value::Bool(flag) => SettingValue::Bool(*flag),
+            serde_json::Value::Number(number) => match number.as_i64() {
+                Some(whole) => SettingValue::Int(whole),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if shortcuts::setting_allowed(key, &value)
+            && !shortcuts::setting_unchanged(settings, None, key, &value)
+        {
+            settings.write(value_write(key.clone(), value));
+        }
+    }
+}
+
 /// The QML value by its own type: no conversion between types (a string is never read as a
 /// number or a flag); a string over `MAX_SETTING_BYTES` is refused before it is copied.
 fn setting_value(value: &QVariant) -> Option<SettingValue> {
@@ -489,24 +572,26 @@ fn setting_value(value: &QVariant) -> Option<SettingValue> {
     }
 }
 
-/// The settings as `SettingsModel`'s registry sees them: shortcut overrides from the GUI-side cache
-/// (which holds this object's rebinding before the actor applies it), everything else from the
-/// snapshot; every write goes through the object's `WriteTracker`.
+/// The settings as `SettingsModel`'s registry sees them: every read from one snapshot, the
+/// shortcut overrides (when `shortcuts` is given) from the GUI-side cache, which holds this
+/// object's rebinding before the actor applies it; every write goes to the actor through the
+/// object's `WriteTracker`.
 struct View<'a> {
-    settings: &'a SettingsHandle,
-    shortcuts: &'a HashMap<&'static str, String>,
+    snapshot: &'a Settings,
+    handle: &'a SettingsHandle,
+    shortcuts: Option<&'a HashMap<&'static str, String>>,
     writes: &'a WriteTracker,
 }
 
 impl SettingsAccess for View<'_> {
     fn get_str(&self, key: &str) -> Option<String> {
-        self.settings.get_str(key)
+        self.snapshot.get_str(key)
     }
     fn get_bool(&self, key: &str) -> Option<bool> {
-        self.settings.get_bool(key)
+        self.snapshot.get_bool(key)
     }
     fn get_i64(&self, key: &str) -> Option<i64> {
-        self.settings.get_i64(key)
+        self.snapshot.get_i64(key)
     }
     fn set_str(&self, key: &str, value: &str) {
         let (k, v) = (key.to_owned(), value.to_owned());
@@ -522,19 +607,18 @@ impl SettingsAccess for View<'_> {
     }
     fn shortcut(&self, action: &str) -> Option<String> {
         self.shortcuts
-            .get(action)
-            .cloned()
-            .or_else(|| self.settings.shortcut(action))
+            .and_then(|cache| cache.get(action).cloned())
+            .or_else(|| self.snapshot.shortcut(action))
     }
     fn set_shortcut(&self, action: &str, keys: Option<&str>) {
         let (a, k) = (action.to_owned(), keys.map(str::to_owned));
         self.write(Box::new(move |s| s.set_shortcut(&a, k.as_deref())));
     }
     fn read(&self, f: &mut dyn FnMut(&Settings)) {
-        self.settings.read(f);
+        f(self.snapshot);
     }
     fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
-        self.settings.write(self.writes.track(f));
+        self.handle.write(self.writes.track(f));
     }
 }
 
@@ -579,5 +663,168 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::SettingsModel {
         seams::on_override(Box::new(move || on_seam.poke()));
         self.as_mut().rust_mut().notifier = Some(notifier);
         self.drain_gui();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `WriteTracker` and `Registry::reset_all` against the real settings actor (E1's
+    //! `SettingsHandle`), wired as `initialize` wires them: `on_change` publishes. The actor is
+    //! parked inside an update to make "queued", "full queue" and "one slot left" exact.
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::app_core::settings_actor::SettingsHandle;
+    use crate::logic::SettingsAccess;
+    use crate::logic::shortcuts::{Registry, WriteTracker};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    /// The actor's command queue (`settings_actor`: bounded 256).
+    const QUEUE: usize = 256;
+
+    /// An actor on `dir/settings.toml` and a tracker published by its listeners.
+    fn wired(dir: &tempfile::TempDir) -> (SettingsHandle, WriteTracker) {
+        let handle = SettingsHandle::start(dir.path().join("settings.toml"));
+        let tracker = WriteTracker::new();
+        let publish = tracker.clone();
+        handle.on_change(Box::new(move || publish.publish()));
+        (handle, tracker)
+    }
+
+    /// Parks the actor inside an update until the returned sender sends (or drops); returns once it
+    /// is parked, so its queue is empty and takes exactly `QUEUE` more commands.
+    fn park(handle: &SettingsHandle) -> mpsc::Sender<()> {
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        handle.update(move |_| {
+            let _ = parked_tx.send(());
+            let _ = release_rx.recv_timeout(WAIT);
+        });
+        parked_rx
+            .recv_timeout(WAIT)
+            .expect("the actor took the parking update");
+        release_tx
+    }
+
+    fn zoom(i: usize) -> i64 {
+        i64::try_from(i).expect("small")
+    }
+
+    #[test]
+    fn a_tracked_write_settles_once_the_actor_has_stored_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, t) = wired(&dir);
+        let release = park(&h);
+        h.write(t.track(Box::new(|s| s.set_str("ui.theme", "dark"))));
+        assert!(!t.settled(), "queued behind the parked update");
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("system"));
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert!(t.settled(), "the actor's listener published it");
+        assert_eq!(
+            h.snapshot().get_str("ui.theme").as_deref(),
+            Some("dark"),
+            "a settled tracker means the snapshot holds the write"
+        );
+        assert!(h.flush(WAIT));
+        assert!(
+            std::fs::read_to_string(dir.path().join("settings.toml"))
+                .unwrap()
+                .contains("theme = \"dark\"")
+        );
+        h.stop(WAIT);
+    }
+
+    #[test]
+    fn a_tracked_write_that_changes_nothing_settles_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, t) = wired(&dir);
+        h.write(t.track(Box::new(|_| {})));
+        assert!(h.barrier(WAIT));
+        assert!(t.settled());
+        h.stop(WAIT);
+    }
+
+    #[test]
+    fn tracked_writes_a_full_queue_drops_are_counted_and_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, t) = wired(&dir);
+        let release = park(&h);
+        for i in 0..QUEUE {
+            let v = 100 + zoom(i);
+            h.write(t.track(Box::new(move |s| s.set_i64("library.grid_zoom", v))));
+        }
+        assert_eq!(t.dropped(), 0, "the queue holds {QUEUE}");
+        h.write(t.track(Box::new(|s| s.set_i64("library.grid_zoom", 999))));
+        assert_eq!(t.dropped(), 1, "dropped on this thread, at once");
+        assert!(!t.settled(), "{QUEUE} writes still queued");
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert!(t.settled(), "the dropped write does not hold the tracker");
+        assert_eq!(h.get_i64("library.grid_zoom"), Some(100 + zoom(QUEUE - 1)));
+        h.stop(WAIT);
+    }
+
+    /// Two overrides, applied and visible in the snapshot.
+    fn overridden(h: &SettingsHandle) {
+        let r = Registry::new(h);
+        assert_eq!(
+            r.set("search-palette", "Ctrl+Shift+K"),
+            Ok("Ctrl+Shift+K".to_owned())
+        );
+        assert!(h.barrier(WAIT));
+        assert_eq!(r.set("find", ""), Ok(String::new()));
+        assert!(h.barrier(WAIT));
+        assert_eq!(h.shortcut("find").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_reset_needs_one_free_slot_and_then_resets_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _t) = wired(&dir);
+        overridden(&h);
+        let release = park(&h);
+        for _ in 0..QUEUE - 1 {
+            h.update(|_| {});
+        }
+        // One slot left: one write per binding would reset one binding and drop the rest.
+        Registry::new(&h).reset_all();
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert_eq!(h.shortcut("search-palette"), None);
+        assert_eq!(h.shortcut("find"), None);
+        h.stop(WAIT);
+    }
+
+    #[test]
+    fn a_reset_the_full_queue_drops_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _t) = wired(&dir);
+        overridden(&h);
+        let release = park(&h);
+        for _ in 0..QUEUE {
+            h.update(|_| {});
+        }
+        Registry::new(&h).reset_all();
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert_eq!(
+            h.shortcut("search-palette").as_deref(),
+            Some("Ctrl+Shift+K"),
+            "all or nothing"
+        );
+        assert_eq!(h.shortcut("find").as_deref(), Some(""));
+        h.stop(WAIT);
+    }
+
+    #[test]
+    fn a_reset_that_changes_nothing_arms_no_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let (h, _t) = wired(&dir);
+        Registry::new(&h).reset_all();
+        assert!(h.flush(WAIT));
+        assert!(!path.exists(), "no write, so nothing was saved");
+        h.stop(WAIT);
     }
 }

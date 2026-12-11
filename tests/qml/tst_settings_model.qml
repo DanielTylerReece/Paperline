@@ -14,7 +14,21 @@ TestCase {
         SettingsModel.set("ui.theme", "system");
         SettingsModel.set("sync.interval_min", 5);
         SettingsModel.set("sync.at_startup", true);
+        if (SettingsModel.language !== "")
+            testCase.awaitSettledRefresh("");
         verify(Seams.settings("{}"));
+    }
+
+    // Waits for a refresh from the actor's snapshot: the settings seam stores `tag` as ui.language the
+    // way another writer would, and the model shows it only through a refresh, which waits until
+    // every write of the model's own is stored.
+    function awaitSettledRefresh(tag: string) {
+        verify(Seams.settings(JSON.stringify({
+            store: {
+                "ui.language": tag
+            }
+        })));
+        tryCompare(SettingsModel, "language", tag);
     }
 
     function test_defaults() {
@@ -70,16 +84,27 @@ TestCase {
         compare(SettingsModel.theme, "system");
     }
 
-    // The settings actor stores the write: the refreshes of the frames that follow keep it, also
-    // after two writes in one frame.
-    function test_a_write_is_stored_and_survives_later_frames() {
+    // The settings actor stores the write: a refresh from its snapshot (which the model waits for)
+    // shows it, also after two writes in one frame. Fails if nothing is stored, because the refresh
+    // would then show the default.
+    function test_a_write_is_stored() {
         SettingsModel.set("ui.theme", "dark");
-        wait(50);
+        testCase.awaitSettledRefresh("t1");
         compare(SettingsModel.theme, "dark");
         SettingsModel.set("ui.theme", "light");
         SettingsModel.set("ui.theme", "dark");
-        wait(50);
+        testCase.awaitSettledRefresh("t2");
         compare(SettingsModel.theme, "dark");
+    }
+
+    // A value the model did not set (another writer's, through the settings seam) arrives only
+    // through a refresh from the snapshot, after the model's own write in flight is stored.
+    function test_a_value_stored_elsewhere_arrives_through_a_settled_refresh() {
+        SettingsModel.set("ui.theme", "dark");
+        verify(Seams.settings('{"store": {"ui.language": "de"}}'));
+        compare(SettingsModel.language, "", "the model did not set it");
+        tryCompare(SettingsModel, "language", "de");
+        compare(SettingsModel.theme, "dark", "the refresh read the model's own write from the snapshot");
     }
 
     function test_the_settings_seam_overrides_the_notices() {

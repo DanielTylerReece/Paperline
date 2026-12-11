@@ -396,10 +396,22 @@ impl<'s> Registry<'s> {
         Ok(normal)
     }
 
-    /// Restores every default binding.
+    /// Restores every default binding in ONE settings write, so it is all or nothing: a full
+    /// settings queue drops the whole reset, never half of it. Writes nothing (and so arms no
+    /// save) when no override differs from its default; an override that `keys` ignores (one `set`
+    /// would refuse) counts as one to remove.
     pub fn reset_all(&self) {
-        for a in ACTIONS {
-            self.settings.set_shortcut(a.id, None);
+        let overridden = ACTIONS.iter().any(|a| {
+            self.settings.shortcut(a.id).is_some_and(|stored| {
+                !binding_valid(a, &stored) || normalize(&stored) != normalize(a.default)
+            })
+        });
+        if overridden {
+            self.settings.write(Box::new(|s| {
+                for a in ACTIONS {
+                    s.set_shortcut(a.id, None);
+                }
+            }));
         }
     }
 }
@@ -502,6 +514,8 @@ struct WriteCounts {
     applied: AtomicU64,
     /// `applied` as of the last update whose snapshot is stored.
     published: AtomicU64,
+    /// Writes dropped without running.
+    dropped: AtomicU64,
 }
 
 /// Lives inside a tracked write: counts it as applied when it ran, and takes it back when the
@@ -515,6 +529,7 @@ impl Drop for Landing {
     fn drop(&mut self) {
         if !self.ran {
             self.counts.issued.fetch_sub(1, Ordering::SeqCst);
+            self.counts.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -554,12 +569,133 @@ impl WriteTracker {
     pub fn settled(&self) -> bool {
         self.counts.published.load(Ordering::SeqCst) >= self.counts.issued.load(Ordering::SeqCst)
     }
+
+    /// How many tracked writes were dropped without running so far. The settings actor drops a
+    /// write on its caller's thread when its queue is full, so comparing this before and after
+    /// `SettingsAccess::write` tells the caller whether its write was enqueued.
+    pub fn dropped(&self) -> u64 {
+        self.counts.dropped.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::logic::MemorySettings;
+    use std::sync::atomic::AtomicUsize;
+
+    /// `MemorySettings` that counts `write` and `set_shortcut` calls and, with `drop_writes`, drops
+    /// every write unrun, as the settings actor's full queue does.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemorySettings,
+        writes: AtomicUsize,
+        set_shortcuts: AtomicUsize,
+        drop_writes: bool,
+    }
+
+    impl Counting {
+        fn writes(&self) -> usize {
+            self.writes.load(Ordering::SeqCst)
+        }
+        fn set_shortcuts(&self) -> usize {
+            self.set_shortcuts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl SettingsAccess for Counting {
+        fn get_str(&self, key: &str) -> Option<String> {
+            self.inner.get_str(key)
+        }
+        fn get_bool(&self, key: &str) -> Option<bool> {
+            self.inner.get_bool(key)
+        }
+        fn get_i64(&self, key: &str) -> Option<i64> {
+            self.inner.get_i64(key)
+        }
+        fn set_str(&self, key: &str, value: &str) {
+            self.inner.set_str(key, value);
+        }
+        fn set_bool(&self, key: &str, value: bool) {
+            self.inner.set_bool(key, value);
+        }
+        fn set_i64(&self, key: &str, value: i64) {
+            self.inner.set_i64(key, value);
+        }
+        fn shortcut(&self, action: &str) -> Option<String> {
+            self.inner.shortcut(action)
+        }
+        fn set_shortcut(&self, action: &str, keys: Option<&str>) {
+            self.set_shortcuts.fetch_add(1, Ordering::SeqCst);
+            self.inner.set_shortcut(action, keys);
+        }
+        fn read(&self, f: &mut dyn FnMut(&Settings)) {
+            self.inner.read(f);
+        }
+        fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if !self.drop_writes {
+                self.inner.write(f);
+            }
+        }
+    }
+
+    #[test]
+    fn reset_all_is_one_write_and_a_reset_that_changes_nothing_writes_nothing() {
+        let s = Counting::default();
+        let r = Registry::new(&s);
+        r.reset_all();
+        assert_eq!(
+            s.writes(),
+            0,
+            "nothing overridden: no write, so no save is armed"
+        );
+        r.set("search-palette", "Ctrl+Shift+K").unwrap();
+        r.set("find", "").unwrap();
+        let per_binding = s.set_shortcuts();
+        r.reset_all();
+        assert_eq!(s.writes(), 1, "one write for all 52 bindings");
+        assert_eq!(s.set_shortcuts(), per_binding, "no write per binding");
+        assert_eq!(r.keys("search-palette"), "Ctrl+K");
+        assert_eq!(r.keys("find"), "Ctrl+F");
+        assert_eq!(s.shortcut("find"), None);
+    }
+
+    #[test]
+    fn a_dropped_reset_leaves_every_binding_as_it_was() {
+        let s = Counting {
+            drop_writes: true,
+            ..Counting::default()
+        };
+        let r = Registry::new(&s);
+        r.set("search-palette", "Ctrl+Shift+K").unwrap();
+        r.set("find", "").unwrap();
+        r.reset_all();
+        assert_eq!(s.writes(), 1);
+        assert_eq!(r.keys("search-palette"), "Ctrl+Shift+K", "all or nothing");
+        assert_eq!(r.keys("find"), "");
+    }
+
+    #[test]
+    fn an_override_equal_to_the_default_needs_no_reset_but_an_ignored_one_does() {
+        let s = Counting::default();
+        s.inner.set_shortcut("search-palette", Some("ctrl+k"));
+        Registry::new(&s).reset_all();
+        assert_eq!(
+            s.writes(),
+            0,
+            "the effective binding is the default already"
+        );
+        s.inner.set_shortcut("suspend-snap", Some("Ctrl+S"));
+        Registry::new(&s).reset_all();
+        assert_eq!(s.writes(), 1, "an override `keys` ignores is still removed");
+        assert_eq!(s.shortcut("suspend-snap"), None);
+        assert_eq!(
+            s.shortcut("search-palette"),
+            None,
+            "the one write removes every override"
+        );
+    }
 
     #[test]
     fn every_spec_row_has_an_action_and_ids_are_unique() {
@@ -936,12 +1072,19 @@ mod tests {
         let t = WriteTracker::new();
         let first = t.track(Box::new(|s| s.set_bool("sync.at_startup", false)));
         let dropped = t.track(Box::new(|s| s.set_bool("ui.reopen_windows", false)));
+        assert_eq!(t.dropped(), 0);
         drop(dropped);
+        assert_eq!(
+            t.dropped(),
+            1,
+            "counted, so a caller can tell its write never reached the queue"
+        );
         assert!(!t.settled(), "the first write still waits");
         let s = MemorySettings::new();
         s.write(first);
         t.publish();
         assert!(t.settled());
+        assert_eq!(t.dropped(), 1, "a write that ran is not counted as dropped");
         assert_eq!(s.get_bool("sync.at_startup"), Some(false));
         assert_eq!(
             s.get_bool("ui.reopen_windows"),
