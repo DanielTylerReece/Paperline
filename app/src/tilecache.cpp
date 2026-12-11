@@ -30,6 +30,12 @@ QSGTexture *TileCache::find(const TileId &id)
     return entry->texture.get();
 }
 
+std::int64_t TileCache::bytesOf(const TileId &id) const
+{
+    const auto it = m_index.constFind(id);
+    return it == m_index.cend() ? -1 : it.value()->bytes;
+}
+
 void TileCache::insert(const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes)
 {
     if (!texture) {

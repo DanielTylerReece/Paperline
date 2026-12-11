@@ -12,8 +12,9 @@
 
 // One GPU texture per (document, page, level, tx, ty) (spec §8.3: 192 MiB, LRU). Textures used in
 // the current frame are pinned and never evicted; the budget halves while the window is hidden.
-// PageCanvas pins only what it draws and the extended view of the current level, which
-// logic::canvas::extended_tiles keeps within three quarters of the budget (review M6).
+// PageCanvas pins the extended view of the current level, which logic::canvas::extended_tiles keeps
+// within three quarters of the budget (review M6), and draws other levels only within what is
+// left (review round 2, minor 5).
 // Used on the render thread only (inside updatePaintNode, or while the scene graph is invalidated).
 struct TileId
 {
@@ -36,6 +37,7 @@ public:
     TileCache(const TileCache &) = delete;
     TileCache &operator=(const TileCache &) = delete;
     QSGTexture *find(const TileId &id); // marks it used this frame (pinned, most recent)
+    std::int64_t bytesOf(const TileId &id) const; // -1 when not cached; pins nothing
     // Takes ownership, replacing a texture cached as `id`; the new texture is pinned for this
     // frame.
     void insert(const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes);

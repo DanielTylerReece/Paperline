@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include <QtCore/QThreadPool>
 #include <QtQuick/QSGGeometryNode>
 #include <QtQuick/QSGNode>
 #include <QtTest/QSignalSpy>
@@ -31,8 +30,8 @@ public:
     using PageCanvas::eraserLayersWithin;
     using PageCanvas::extendedTileSpan;
     using PageCanvas::gpuGeneration;
-    using PageCanvas::imageDecodePool;
     using PageCanvas::itemChange;
+    using PageCanvas::nearestWithin;
     using PageCanvas::releaseResources;
     using PageCanvas::setOverlay;
     using PageCanvas::tileLevel;
@@ -45,39 +44,6 @@ public:
         return dpr;
     }
 };
-
-// A PNG of `w` x `h` declared in its header: signature, IHDR, an empty IDAT and IEND (nothing a
-// decoder could draw).
-QByteArray pngHeader(quint32 w, quint32 h)
-{
-    QByteArray png("\x89PNG\r\n\x1a\n", 8);
-    const auto be = [](QByteArray &out, quint32 v) {
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            out.append(char((v >> shift) & 0xFF));
-        }
-    };
-    const auto chunk = [&](const char *type, const QByteArray &data) {
-        be(png, quint32(data.size()));
-        const QByteArray body = QByteArray(type, 4) + data;
-        png.append(body);
-        quint32 c = 0xFFFFFFFFU; // CRC-32 of the type and data
-        for (const char byte : body) {
-            c ^= quint8(byte);
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) != 0 ? 0xEDB88320U ^ (c >> 1) : c >> 1;
-            }
-        }
-        be(png, ~c);
-    };
-    QByteArray ihdr;
-    be(ihdr, w);
-    be(ihdr, h);
-    ihdr.append("\x08\x06\x00\x00\x00", 5);
-    chunk("IHDR", ihdr);
-    chunk("IDAT", QByteArray());
-    chunk("IEND", QByteArray());
-    return png;
-}
 
 // Vertex counts of the plain (not multiplied) highlight-material nodes: find hits, selection,
 // hover.
@@ -392,34 +358,37 @@ private slots:
             std::size_t(2));
     }
 
-    void image_assets_stay_within_the_page_pixel_budget()
+    void a_level_change_on_a_4k_surface_stays_within_the_tile_budget()
     {
-        // Review I5: assets are reserved in z-order by the size their header declares; one past
-        // 64 Mi pixels on the page, or one past pl-render's per-asset cap, is not decoded.
-        QCOMPARE(ImageBudget::declaredPixels(pngHeader(8192, 8192)), qint64(1) << 26);
-        QCOMPARE(ImageBudget::declaredPixels(pngHeader(8193, 8192)), qint64(-1));
-        QCOMPARE(ImageBudget::declaredPixels(QByteArray("not an image")), qint64(0));
-        ImageBudget budget;
-        const qint64 photo = 4000 * 3000;
-        for (quint64 id = 1; id <= 5; ++id) {
-            QVERIFY(budget.reserve(id, photo)); // positive control: 5 photos fit (60 Mi)
+        // Review round 2, minor 5. A 4K view at a deep level keeps its extended view (at most 144
+        // tiles of 1 MiB, the current level); zooming out shows the finer level it leaves until
+        // the new tiles arrive: 216 visible tiles there. Only what the 192 MiB budget has left is
+        // drawn of it, nearest the view's centre first.
+        constexpr qint64 kTile = qint64(512) * 512 * 4;
+        constexpr qint64 kBudget = qint64(192) << 20;
+        const float s = float(std::pow(1.25, 10));
+        const float w = 3840.0F / s;
+        const float h = 2160.0F / s;
+        const auto ring
+            = ExposedCanvas::extendedTileSpan({-w / 2.0F, 600.0F, w, h}, 1404, 1872, 10);
+        const qint64 pinned = qint64(ring[4]) * kTile;
+        QVERIFY(pinned <= kBudget / 4 * 3);
+        std::vector<double> distance;
+        std::vector<qint64> bytes;
+        for (int k = 0; k < 216; ++k) {
+            distance.push_back(double((k * 37) % 216)); // shuffled distances 0..215
+            bytes.push_back(kTile);
         }
-        QVERIFY(!budget.reserve(6, photo)); // the sixth would pass 64 Mi
-        QVERIFY(budget.isOver(6));
-        QVERIFY(!budget.reserve(7, -1));
-        QCOMPARE(budget.overCount(), qsizetype(2));
-        QCOMPARE(budget.used(), 5 * photo);
-        budget.release(5); // a failed decode
-        QCOMPARE(budget.used(), 4 * photo);
-        budget.keepOnly({1, 6});
-        QCOMPARE(budget.used(), photo);
-        QCOMPARE(budget.overCount(), qsizetype(1));
-        QVERIFY(budget.reserve(2, ImageBudget::kPagePixels - photo)); // exactly the budget
-        QVERIFY(!budget.reserve(3, 1));
-        // Decoding runs on one thread of its own, not on Qt's global pool.
-        QThreadPool *pool = ExposedCanvas::imageDecodePool();
-        QVERIFY(pool != QThreadPool::globalInstance());
-        QCOMPARE(pool->maxThreadCount(), 1);
+        const auto kept = ExposedCanvas::nearestWithin(distance, bytes, kBudget - pinned);
+        QCOMPARE(qint64(kept.size()), (kBudget - pinned) / kTile);
+        QVERIFY(pinned + qint64(kept.size()) * kTile <= kBudget);
+        for (const std::size_t k : kept) {
+            QVERIFY(distance[k] < double(kept.size())); // the nearest ones
+        }
+        // Positive control: with room for every tile, every tile is drawn.
+        QCOMPARE(
+            ExposedCanvas::nearestWithin(distance, bytes, 216 * kTile).size(), std::size_t(216));
+        QVERIFY(ExposedCanvas::nearestWithin(distance, bytes, kTile - 1).empty());
     }
 
     void cleanupTestCase()

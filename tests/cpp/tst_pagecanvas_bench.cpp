@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include <QtCore/QBuffer>
-#include <QtGui/QImage>
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGNode>
 #include <QtTest/QTest>
@@ -11,7 +9,7 @@
 #include "pagecanvas.h"
 #include "test_main.h"
 
-// One QBENCHMARK slot per public method of PageCanvas (spec §16.1) and of ImageBudget, plus
+// One QBENCHMARK slot per public method of PageCanvas (spec §16.1), plus
 // updatePaintNode with nothing to do (the P7 hot path) and a frame that uploads eight tiles. Each
 // slot also asserts that the measured code produced its expected result, so a benchmark cannot pass
 // on a no-op.
@@ -462,94 +460,6 @@ private slots:
         QCOMPARE(canvas->tilesUploaded(), 8);
         QCOMPARE(canvas->maxUploadsInOneFrame(), 8);
         delete canvas;
-    }
-
-    void bench_ImageBudget_declaredPixels()
-    {
-        // A 64 x 48 PNG: QImageReader reads its header only.
-        QImage image(64, 48, QImage::Format_RGBA8888);
-        image.fill(Qt::white);
-        QByteArray png;
-        QBuffer buffer(&png);
-        buffer.open(QIODevice::WriteOnly);
-        image.save(&buffer, "PNG");
-        qint64 pixels = 0;
-        QBENCHMARK {
-            pixels = ImageBudget::declaredPixels(png);
-        }
-        QCOMPARE(pixels, qint64(64 * 48));
-    }
-
-    void bench_ImageBudget_reserve()
-    {
-        ImageBudget budget;
-        quint64 id = 0;
-        bool reserved = false;
-        QBENCHMARK {
-            reserved = budget.reserve(++id, 1);
-        }
-        QVERIFY(reserved);
-    }
-
-    void bench_ImageBudget_release()
-    {
-        ImageBudget budget;
-        quint64 id = 0;
-        QBENCHMARK {
-            budget.reserve(++id, 1000);
-            budget.release(id);
-        }
-        QCOMPARE(budget.used(), qint64(0));
-    }
-
-    void bench_ImageBudget_keepOnly()
-    {
-        ImageBudget budget;
-        QSet<quint64> live;
-        for (quint64 id = 0; id < 64; ++id) {
-            live.insert(id);
-        }
-        QBENCHMARK {
-            for (quint64 id = 0; id < 64; ++id) {
-                budget.reserve(id, 1000);
-            }
-            budget.keepOnly(live);
-        }
-        QCOMPARE(budget.used(), qint64(64000));
-    }
-
-    void bench_ImageBudget_isOver()
-    {
-        ImageBudget budget;
-        budget.reserve(1, ImageBudget::kPagePixels);
-        budget.reserve(2, 1);
-        bool over = false;
-        QBENCHMARK {
-            over = budget.isOver(2);
-        }
-        QVERIFY(over);
-    }
-
-    void bench_ImageBudget_overCount()
-    {
-        ImageBudget budget;
-        budget.reserve(1, -1);
-        qsizetype count = 0;
-        QBENCHMARK {
-            count = budget.overCount();
-        }
-        QCOMPARE(count, qsizetype(1));
-    }
-
-    void bench_ImageBudget_used()
-    {
-        ImageBudget budget;
-        budget.reserve(1, 4096);
-        qint64 used = 0;
-        QBENCHMARK {
-            used = budget.used();
-        }
-        QCOMPARE(used, qint64(4096));
     }
 };
 

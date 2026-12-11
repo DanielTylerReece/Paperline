@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
-#include <QtCore/QByteArray>
 #include <QtCore/QHash>
 #include <QtCore/QMutex>
 #include <QtCore/QPointF>
 #include <QtCore/QPointer>
 #include <QtCore/QRectF>
-#include <QtCore/QSet>
 #include <QtCore/QSizeF>
 #include <QtCore/QTimer>
 #include <QtGui/QColor>
@@ -26,40 +24,12 @@
 
 class InkLayerNode;
 class QQuickWindow;
-class QThreadPool;
 class QSGClipNode;
 class QSGGeometryNode;
 class QSGNode;
 class QSGSimpleRectNode;
 class QSGTexture;
 class QSGTransformNode;
-
-// The decoded pixels of one page's image assets (review I5), within kPagePixels: one asset of the
-// largest size pl-render draws (MAX_IMAGE_PX), or several photos. Assets are reserved in z-order as
-// they are decoded, one at a time; one past the budget, or past the per-asset cap, is not drawn and
-// the page is partial. Not thread-safe: the canvas's image inbox guards it.
-class ImageBudget
-{
-public:
-    static constexpr qint64 kPagePixels = qint64(1) << 26;
-    static constexpr qint64 kAssetPixels = qint64(1) << 26; // pl-render's MAX_IMAGE_PX
-    // The pixels a PNG or JPEG declares in its header (nothing decoded): 0 when it is neither or
-    // declares no size, -1 when it declares more than kAssetPixels.
-    static qint64 declaredPixels(const QByteArray &bytes);
-    // Reserves `pixels` for asset `id`; false, and `id` is over budget, when it would pass
-    // kPagePixels or `pixels` is -1.
-    bool reserve(quint64 id, qint64 pixels);
-    void release(quint64 id); // a decode that failed gives its pixels back
-    void keepOnly(const QSet<quint64> &live); // assets the page no longer shows give theirs back
-    bool isOver(quint64 id) const;
-    qsizetype overCount() const;
-    qint64 used() const;
-
-private:
-    QHash<quint64, qint64> m_pixels;
-    QSet<quint64> m_over;
-    qint64 m_used = 0;
-};
 
 // The page canvas (spec §5.4, §8.1, §8.3, VIEW-01, VIEW-04): one page of a document drawn with the
 // scene graph. Page units are the document's (x from the page's horizontal centre, y from its top).
@@ -179,12 +149,15 @@ protected:
     // logic::canvas::extended_tiles as PageCanvas computes it: c0, c1, r0, r1, count.
     static std::array<std::uint64_t, 5> extendedTileSpan(
         const std::array<float, 4> &view, float pageW, float pageH, int level);
+    // The entries (distance from the view's centre, bytes) that fit `allowance`, nearest first
+    // (stopping at the first that does not fit): the tiles of a level other than the current one
+    // drawn while the current one arrives.
+    static std::vector<std::size_t> nearestWithin(
+        const std::vector<double> &distance, const std::vector<qint64> &bytes, qint64 allowance);
     // How many of `layers` (bottom first; true for a layer with multiply ink) fit the eraser
     // layers' texture budget for a frame of `frame` pixels.
     static std::size_t eraserLayersWithin(
         QSize frame, const std::vector<std::pair<std::uint8_t, bool>> &layers);
-    // The one thread image assets are decoded on.
-    static QThreadPool *imageDecodePool();
 
 private slots:
     // Connected by name: the session is a QObject whose class this file does not include.
@@ -193,7 +166,6 @@ private slots:
 
 private:
     struct Nodes;
-    struct ImageInbox;
     struct MeshNode
     {
         QSGNode *node = nullptr;
@@ -285,7 +257,6 @@ private:
     QHash<std::int32_t, QPointF> m_anchorOffsets; // GUI thread writes, sync reads
     std::atomic<bool> m_anchorsDirty{false};
     std::atomic<bool> m_layersPartial{false};
-    std::atomic<bool> m_imagesPartial{false};
     std::atomic<qint64> m_pinnedBytes{0};
     std::atomic<int> m_tilesUploaded{0};
     std::atomic<int> m_gpuGeneration{0};
@@ -299,11 +270,9 @@ private:
     std::vector<paperline::bridge::QuadF> m_selection;
     std::vector<paperline::bridge::QuadF> m_hover;
     std::atomic<bool> m_overlaysDirty{true};
-    std::atomic<bool> m_imagesReady{false};
     std::atomic<int> m_gpuTileCount{0};
     std::atomic<int> m_maxUploads{0};
     qreal m_hoverZoom = 0;
-    std::shared_ptr<ImageInbox> m_inbox;
     // Guards m_tiles and m_imageTextures against the scene graph's invalidation, which runs on the
     // render thread while the GUI thread may be releasing resources.
     QMutex m_gpuMutex;

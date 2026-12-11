@@ -78,7 +78,9 @@ mod ffi {
         h: f32,
         rgba: u32,
     }
-    /// An image placement: four corners (page units) and the mesh it is drawn before.
+    /// An image placement: four corners (page units) and the mesh it is drawn before; `width` and
+    /// `height` are the decoded asset's, whose premultiplied RGBA pixels `image_bytes(id)` returns
+    /// (E11 fix round 2, sanctioned bridge addition).
     #[namespace = "paperline::bridge"]
     #[derive(Clone, Copy, Debug, Default)]
     struct ImagePod {
@@ -86,6 +88,8 @@ mod ffi {
         quad: [f32; 8],
         layer: u8,
         before_mesh: u32,
+        width: u32,
+        height: u32,
     }
     /// One run of a paragraph.
     #[namespace = "paperline::bridge"]
@@ -235,6 +239,8 @@ use std::time::{Duration, Instant};
 use pl_format::rm::file::RmFile;
 use pl_format::template::TemplatePrim;
 use pl_render::error::RenderError;
+use pl_render::export::RgbaImage;
+use pl_render::export::asset::{DecodedAsset, decode_asset};
 use pl_render::geom::{Background, DocKey, PageDescriptor, PageKind, Rect, TemplateRef};
 use pl_render::ink::cache::{MESH_BUDGET, MeshCache};
 use pl_render::ink::{InkVertex, PageInk, tessellate_page_cancellable};
@@ -414,11 +420,12 @@ impl PageCaches {
     }
 }
 
-/// An image asset of the current page with the bytes C++ decodes (an `Mmap` of the blob or a copy).
+/// An image asset of the current page, decoded by pl-render as the CPU raster decodes it
+/// (premultiplied RGBA).
 struct FrameImage {
     id: u64,
     asset: [u8; 16],
-    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    image: Arc<RgbaImage>,
 }
 
 /// Everything the ink job prepared for one page: the ink, which of its layers show, the template
@@ -438,6 +445,9 @@ struct InkFrame {
     /// Per mesh of `ink`: stroke starts when it is drawn per stroke (CA27), else `None`.
     starts: Vec<Option<Vec<u32>>>,
     images: Vec<FrameImage>,
+    /// An image asset of a shown layer was left out: past the page's decoded-pixel budget or
+    /// pl-render's per-image cap.
+    images_over_budget: bool,
 }
 
 impl InkFrame {
@@ -452,6 +462,7 @@ impl InkFrame {
             anchors: Vec::new(),
             starts: Vec::new(),
             images: Vec::new(),
+            images_over_budget: false,
         }
     }
 
@@ -466,7 +477,7 @@ impl InkFrame {
         self.images
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (*i.bytes).as_ref())
+            .map(|i| i.image.data.as_slice())
     }
 }
 
@@ -1304,6 +1315,8 @@ impl CanvasBackend {
                         self.sent_ink.partition_point(|&i| i < p.before_mesh),
                     )
                     .unwrap_or(u32::MAX),
+                    width: image.image.width,
+                    height: image.image.height,
                 })
             })
             .collect()
@@ -1357,7 +1370,9 @@ impl CanvasBackend {
             .as_ref()
             .filter(|f| f.page == page)
             .is_some_and(|f| {
-                f.template_over_budget || f.ink.as_ref().is_some_and(|i| i.over_budget)
+                f.template_over_budget
+                    || f.images_over_budget
+                    || f.ink.as_ref().is_some_and(|i| i.over_budget)
             });
         over_budget
             || app_core::seams::canvas_override()
@@ -1594,7 +1609,10 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
         && !ink.images.is_empty()
     {
         let previous = lock(&shared.frame).clone();
-        frame.images = resolve_images(&shared, &core, &link, &ink, &frame, previous.as_deref());
+        let (images, over) =
+            resolve_images(&shared, &core, &link, &ink, &frame, previous.as_deref());
+        frame.images = images;
+        frame.images_over_budget = over;
     }
     if let Some(kind) = error {
         tracing::warn!(page, kind = %kind, "a page's ink could not be read");
@@ -1617,9 +1635,11 @@ fn read_rm(
     }
 }
 
-/// The bytes of every image asset `ink` places on a shown layer: the document's file named
-/// `…/<asset uuid>.png` or `.jpg` (the blob mapped, not copied). Assets of the previous frame keep
-/// their id and bytes; an asset that is not downloaded is left out until the next job.
+/// The image assets `ink` places on a shown layer, decoded in z-order by pl-render on this
+/// job's thread (an app_core pool: controller ruling 2026-12-08) within [`PAGE_IMAGE_PIXELS`];
+/// also whether an asset was left out for the budget or pl-render's per-image cap. An asset's file
+/// is `…/<asset uuid>.png` or `.jpg` (the blob mapped, not copied); one that is not downloaded is
+/// left out until the next job. Assets of the previous frame keep their id and pixels.
 fn resolve_images(
     shared: &Shared,
     core: &app_core::Core,
@@ -1627,48 +1647,102 @@ fn resolve_images(
     ink: &PageInk,
     frame: &InkFrame,
     previous: Option<&InkFrame>,
-) -> Vec<FrameImage> {
+) -> (Vec<FrameImage>, bool) {
     let mut wanted: Vec<[u8; 16]> = Vec::new();
     for p in &ink.images {
         if frame.layer_shown(p.layer) && !wanted.contains(&p.asset) {
             wanted.push(p.asset);
         }
     }
-    let mut out = Vec::with_capacity(wanted.len());
     let mut files = None;
-    for asset in wanted {
-        if let Some(old) = previous.and_then(|f| f.images.iter().find(|i| i.asset == asset)) {
-            out.push(FrameImage {
-                id: old.id,
-                asset,
-                bytes: Arc::clone(&old.bytes),
-            });
-            continue;
-        }
-        if files.is_none() {
-            files = Some(
+    admit_images(
+        &wanted,
+        |asset| {
+            previous
+                .and_then(|f| f.images.iter().find(|i| i.asset == *asset))
+                .map(|i| (i.id, Arc::clone(&i.image)))
+        },
+        |asset| {
+            let files = files.get_or_insert_with(|| {
                 core.sync
                     .store()
                     .and_then(|store| store.files_of(link.doc).ok())
-                    .unwrap_or_default(),
-            );
-        }
-        let name = uuid::Uuid::from_bytes(asset).hyphenated().to_string();
-        let found = files.iter().flatten().find(|f| {
-            [".png", ".jpg"]
-                .iter()
-                .any(|ext| f.name.ends_with(&format!("/{name}{ext}")))
-        });
-        let bytes = found.and_then(|f| core.sync.blobs()?.get(&f.hash).ok().flatten());
-        if let Some(bytes) = bytes {
-            out.push(FrameImage {
-                id: shared.next_image.fetch_add(1, Ordering::Relaxed),
-                asset,
-                bytes: Arc::new(bytes),
+                    .unwrap_or_default()
             });
+            let name = uuid::Uuid::from_bytes(*asset).hyphenated().to_string();
+            let found = files.iter().find(|f| {
+                [".png", ".jpg"]
+                    .iter()
+                    .any(|ext| f.name.ends_with(&format!("/{name}{ext}")))
+            })?;
+            core.sync.blobs()?.get(&found.hash).ok().flatten()
+        },
+        decode_asset,
+        || shared.next_image.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+/// The decoded pixels one page's image assets may hold (review I5): one asset of pl-render's
+/// largest size, or several photos. Past it, an asset is left out and the page is partial.
+const PAGE_IMAGE_PIXELS: u64 = 1 << 26;
+
+/// `wanted` (z-order) as frame images within [`PAGE_IMAGE_PIXELS`]: each asset reuses the previous
+/// frame's pixels (`previous`) or is read (`bytes_of`, `None` when not downloaded) and decoded with
+/// the budget left as its bound, so an asset past it is refused from its header, before any
+/// decoding. Returns the images and whether one was left out for the budget or the per-image cap
+/// (an asset that does not decode is left out as the CPU raster leaves it out, not counted). The
+/// budget is spent anew by every ink job, so an asset left out is tried again as soon as a job runs
+/// without what crowded it out (a layer hidden, an earlier asset gone or undecodable).
+fn admit_images<B: AsRef<[u8]>>(
+    wanted: &[[u8; 16]],
+    mut previous: impl FnMut(&[u8; 16]) -> Option<(u64, Arc<RgbaImage>)>,
+    mut bytes_of: impl FnMut(&[u8; 16]) -> Option<B>,
+    mut decode: impl FnMut(&[u8], u64) -> DecodedAsset,
+    mut next_id: impl FnMut() -> u64,
+) -> (Vec<FrameImage>, bool) {
+    let mut out = Vec::with_capacity(wanted.len());
+    let mut used = 0_u64;
+    let mut over = false;
+    let pixels = |image: &RgbaImage| u64::from(image.width) * u64::from(image.height);
+    for asset in wanted {
+        if let Some((id, image)) = previous(asset) {
+            if used + pixels(&image) > PAGE_IMAGE_PIXELS {
+                over = true;
+                continue;
+            }
+            used += pixels(&image);
+            out.push(FrameImage {
+                id,
+                asset: *asset,
+                image,
+            });
+            continue;
+        }
+        let Some(bytes) = bytes_of(asset) else {
+            continue;
+        };
+        match decode(bytes.as_ref(), PAGE_IMAGE_PIXELS - used) {
+            DecodedAsset::Image(image) => {
+                used += pixels(&image);
+                out.push(FrameImage {
+                    id: next_id(),
+                    asset: *asset,
+                    image: Arc::new(image),
+                });
+            }
+            DecodedAsset::TooLarge { width, height } => {
+                tracing::warn!(
+                    width,
+                    height,
+                    budget = PAGE_IMAGE_PIXELS,
+                    "image asset past the page's decoded-pixel budget; not drawn"
+                );
+                over = true;
+            }
+            DecodedAsset::NotAnImage => {}
         }
     }
-    out
+    (out, over)
 }
 
 #[cfg(test)]
@@ -1799,6 +1873,7 @@ mod tests {
             template_over_budget: false,
             anchors: vec![-1; n],
             images: Vec::new(),
+            images_over_budget: false,
         }
     }
 
@@ -2266,6 +2341,176 @@ mod tests {
         assert_eq!(b.shared.ink_epoch.load(Ordering::Acquire), first + 2);
     }
 
+    /// A decoded image of `w × h` whose pixels are not stored (admission reads only the size).
+    fn sized(w: u32, h: u32) -> RgbaImage {
+        RgbaImage {
+            width: w,
+            height: h,
+            data: Vec::new(),
+            approximated: false,
+        }
+    }
+
+    /// Admission with a fake decoder that "decodes" asset k (first byte) to `sizes[k]`, refusing
+    /// it from its size as `decode_asset` does; `undecodable` assets are not images.
+    fn admit(
+        wanted: &[u8],
+        sizes: &[(u32, u32)],
+        undecodable: &[u8],
+        previous: &[(u8, u32, u32)],
+    ) -> (Vec<u8>, bool, usize) {
+        let mut decoded = 0;
+        let wanted: Vec<[u8; 16]> = wanted.iter().map(|&k| [k; 16]).collect();
+        let (images, over) = admit_images(
+            &wanted,
+            |asset| {
+                previous
+                    .iter()
+                    .find(|p| p.0 == asset[0])
+                    .map(|p| (u64::from(p.0), Arc::new(sized(p.1, p.2))))
+            },
+            |asset| Some(vec![asset[0]]),
+            |bytes, max| {
+                decoded += 1;
+                let k = bytes[0];
+                if undecodable.contains(&k) {
+                    return DecodedAsset::NotAnImage;
+                }
+                let (w, h) = sizes[usize::from(k)];
+                if u64::from(w) * u64::from(h) > max {
+                    DecodedAsset::TooLarge {
+                        width: w,
+                        height: h,
+                    }
+                } else {
+                    DecodedAsset::Image(sized(w, h))
+                }
+            },
+            || 0,
+        );
+        (images.iter().map(|i| i.asset[0]).collect(), over, decoded)
+    }
+
+    #[test]
+    fn image_assets_stay_within_the_page_pixel_budget_in_z_order() {
+        // Five 12 MP photos fit 64 Mi pixels (positive control); the sixth does not, the seventh
+        // (small) still fits after it.
+        let photo = (4000, 3000);
+        let sizes = [photo, photo, photo, photo, photo, photo, (100, 100)];
+        let (kept, over, _) = admit(&[0, 1, 2, 3, 4, 5, 6], &sizes, &[], &[]);
+        assert_eq!(kept, vec![0, 1, 2, 3, 4, 6]);
+        assert!(over, "the page is partial");
+        // Exactly the budget fits.
+        let exact = [(8192, 8192)];
+        assert_eq!(admit(&[0], &exact, &[], &[]), (vec![0], false, 1));
+        assert_eq!(admit(&[0, 1], &[(8192, 8192), (1, 1)], &[], &[]).0, vec![0]);
+        // The previous frame's pixels are reused, not decoded again, and still charged.
+        let (kept, over, decoded) =
+            admit(&[0, 1], &[(8192, 8192), (8, 8)], &[], &[(0, 8192, 8192)]);
+        assert_eq!((kept, over, decoded), (vec![0], true, 1));
+    }
+
+    #[test]
+    fn an_image_left_out_is_tried_again_when_the_budget_frees() {
+        // Review round 2, minor 4: A and B, 40 Mi pixels each: B is left out while A shows.
+        let sizes = [(8192, 5120), (8192, 5120)];
+        assert_eq!(admit(&[0, 1], &sizes, &[], &[]), (vec![0], true, 2));
+        // A's layer hidden (a new ink job without A): B is decoded and the page is whole again.
+        assert_eq!(admit(&[1], &sizes, &[], &[]), (vec![1], false, 1));
+        // A that does not decode frees its share in the same job.
+        assert_eq!(admit(&[0, 1], &sizes, &[0], &[]), (vec![1], false, 2));
+    }
+
+    #[test]
+    fn images_hand_over_their_decoded_size_and_premultiplied_pixels() {
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let mut ink = page_ink(vec![mesh(0, InkClass::Capsule, Blend::Normal)]);
+        ink.images = vec![pl_render::ink::ImagePlacement {
+            asset: [7; 16],
+            quad: [[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]],
+            layer: 0,
+            before_mesh: 1,
+        }];
+        let png = gpu_pins::png_rgb(3, 2, [200, 100, 50]);
+        let DecodedAsset::Image(decoded) = decode_asset(&png, PAGE_IMAGE_PIXELS) else {
+            panic!("the PNG decodes");
+        };
+        let mut f = frame(0, ink, vec![true]);
+        f.images = vec![FrameImage {
+            id: 41,
+            asset: [7; 16],
+            image: Arc::new(decoded),
+        }];
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        assert!(b.shared.publish(f, epoch, None));
+        assert_eq!(b.take_ink().len(), 2, "template chunk and mesh");
+        let pods = b.images(0);
+        assert_eq!(pods.len(), 1);
+        assert_eq!((pods[0].id, pods[0].width, pods[0].height), (41, 3, 2));
+        assert_eq!(pods[0].before_mesh, 1);
+        let px = b.image_bytes(41);
+        assert_eq!(px.len(), 3 * 2 * 4, "width x height RGBA");
+        assert_eq!(&px[..4], &[200, 100, 50, 255]);
+        assert!(b.image_bytes(42).is_empty());
+    }
+
+    #[test]
+    fn page_partial_follows_images_left_out() {
+        let link = pdf_link(1);
+        let b = backend(&link);
+        let mut f = frame(0, page_ink(Vec::new()), Vec::new());
+        f.images_over_budget = true;
+        assert!(b.shared.publish(f, 0, None));
+        assert!(b.page_partial(0));
+        assert!(
+            b.shared
+                .publish(frame(0, page_ink(Vec::new()), Vec::new()), 0, None)
+        );
+        assert!(!b.page_partial(0), "positive control");
+    }
+
+    #[test]
+    fn images_decode_on_an_app_core_pool_and_shutdown_is_clean_with_a_decode_in_flight() {
+        // The ink job decodes on core.interactive (canvas_backend's start_ink spawns ink_job
+        // there); nothing else decodes canvas images. A big decode still running while the core
+        // shuts down neither blocks the shutdown nor fails: its thread is the pool's and it
+        // touches nothing the shutdown tears down.
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::app_core::Core::start(crate::app_core::CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        })
+        .unwrap();
+        let big = gpu_pins::png_rgb(4096, 4096, [10, 20, 30]);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        core.interactive.spawn(move || {
+            let thread = std::thread::current().name().map(str::to_owned);
+            started_tx.send(()).unwrap();
+            let decoded = decode_asset(&big, PAGE_IMAGE_PIXELS);
+            let ok = matches!(&decoded, DecodedAsset::Image(i) if i.width == 4096 && i.data.len() == 4096 * 4096 * 4);
+            done_tx.send((thread, ok)).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let t = Instant::now();
+        core.shutdown(Duration::from_millis(500));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "shutdown returned in {:?}",
+            t.elapsed()
+        );
+        drop(core);
+        let (thread, ok) = done_rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        assert!(
+            thread.as_deref().is_some_and(|n| n.starts_with("pl-ui-")),
+            "decoded on {thread:?}"
+        );
+        assert!(ok, "the decode finished cleanly after the shutdown");
+    }
+
     #[test]
     fn the_cpp_canvas_tests_name_the_seam_documents() {
         let ids = |seed: u64, notebooks: u32, pdfs: u32, epubs: u32| {
@@ -2477,6 +2722,11 @@ mod tests {
             (file(&blocks), ids)
         }
 
+        /// An opaque RGB PNG of `w × h` in one colour (stored deflate blocks).
+        pub(super) fn png_rgb(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+            png_solid(w, h, rgb)
+        }
+
         fn png_solid(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
             fn crc32(data: &[u8]) -> u32 {
                 let mut c = 0xFFFF_FFFF_u32;
@@ -2509,11 +2759,16 @@ mod tests {
                 a = (a + u32::from(x)) % 65_521;
                 b = (b + a) % 65_521;
             }
-            let len = u16::try_from(raw.len()).unwrap();
-            let mut zlib = vec![0x78, 0x01, 0x01];
-            zlib.extend_from_slice(&len.to_le_bytes());
-            zlib.extend_from_slice(&(!len).to_le_bytes());
-            zlib.extend_from_slice(&raw);
+            // Stored deflate blocks of at most 65,535 bytes, the last one marked final.
+            let mut zlib = vec![0x78, 0x01];
+            let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+            for (i, block) in blocks.iter().enumerate() {
+                zlib.push(u8::from(i + 1 == blocks.len()));
+                let len = u16::try_from(block.len()).unwrap();
+                zlib.extend_from_slice(&len.to_le_bytes());
+                zlib.extend_from_slice(&(!len).to_le_bytes());
+                zlib.extend_from_slice(block);
+            }
             zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
             let mut ihdr = w.to_be_bytes().to_vec();
             ihdr.extend_from_slice(&h.to_be_bytes());
@@ -2963,35 +3218,101 @@ mod tests {
 
         #[test]
         fn the_cpp_gpu_tests_pin_pl_render_rasters() {
-            let block = format!(
-                "{BEGIN}\n// Written by crates/pl_bridge/src/canvas.rs (gpu_pins): pl-render's meshes \
-                 (tessellate_page) and CPU\n// raster colours (render_page_cpu, one pixel per page \
-                 unit) for two synthetic pages. Do not edit;\n// regenerate with \
-                 PAPERLINE_UPDATE_PINS=1 cargo nextest run -p pl_bridge gpu_pins.\n{}{}{END}",
+            let generated = format!(
+                "// SPDX-License-Identifier: AGPL-3.0-or-later\n\
+                 // Generated: `PAPERLINE_UPDATE_PINS=1 cargo nextest run -p pl_bridge gpu_pins` \
+                 (crates/pl_bridge/src/canvas.rs, gpu_pins)\n\
+                 // writes this file: pl-render's meshes (tessellate_page) and CPU raster colours \
+                 (render_page_cpu, one pixel per\n\
+                 // page unit) for two synthetic pages, included by tst_inkmaterial.cpp. Do not \
+                 edit. The test fails when a mesh\n\
+                 // or a sample point changes, or a sample colour moves by more than \
+                 {SAMPLE_LEVELS} levels in a channel.\n\
+                 // clang-format off\n{BEGIN}\n{}{}{END}\n// clang-format on\n",
                 dense_pencil(),
                 eraser_layer()
             );
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/cpp/tst_inkmaterial.cpp"
+                "/../../tests/cpp/tst_inkmaterial_pins.inc"
             );
-            let text = std::fs::read_to_string(path).unwrap();
-            let (Some(b), Some(e)) = (text.find(BEGIN), text.find(END)) else {
-                panic!("{path} has no pinned block");
+            let stored = std::fs::read_to_string(path).unwrap_or_default();
+            if let Err(why) = same_pins(&stored, &generated) {
+                if std::env::var_os("PAPERLINE_UPDATE_PINS").is_some() {
+                    std::fs::write(path, &generated).unwrap();
+                    return;
+                }
+                panic!(
+                    "{path} is not current ({why}): run with PAPERLINE_UPDATE_PINS=1 and rerun \
+                     the GPU tests\n{generated}"
+                );
+            }
+        }
+
+        /// How far a stored sample colour may be from this host's, per channel: C9's measured noise
+        /// of the CPU raster between hosts and compilers (pl-render tests/thumbs.rs `PIXEL_LEVELS`:
+        /// shifting a page transform by libm/compiler-sized amounts moved no channel by more than 8).
+        /// The GPU tests compare with their own, wider tolerances.
+        const SAMPLE_LEVELS: u8 = 8;
+
+        /// A sample line `{x, y, 0xRRGGBB, tolerance},`: its text without the colour, and the colour.
+        fn sample(line: &str) -> Option<(String, [u8; 3])> {
+            let t = line.trim();
+            let inner = t.strip_prefix('{')?.strip_suffix("},")?;
+            let fields: Vec<&str> = inner.split(", ").collect();
+            let [x, y, rgb, tolerance] = fields.as_slice() else {
+                return None;
             };
-            let current = &text[b..e + END.len()];
-            if current == block {
-                return;
+            let hex = rgb.strip_prefix("0x")?;
+            if hex.len() != 6 {
+                return None;
             }
-            if std::env::var_os("PAPERLINE_UPDATE_PINS").is_some() {
-                let updated = format!("{}{}{}", &text[..b], block, &text[e + END.len()..]);
-                std::fs::write(path, updated).unwrap();
-                return;
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let rgb = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+            Some((format!("{x}, {y}, {tolerance}"), rgb))
+        }
+
+        /// The stored pins against the generated ones: every line equal, except that a sample's
+        /// colour may differ by up to [`SAMPLE_LEVELS`] per channel.
+        fn same_pins(stored: &str, generated: &str) -> Result<(), String> {
+            let (a, b): (Vec<&str>, Vec<&str>) =
+                (stored.lines().collect(), generated.lines().collect());
+            if a.len() != b.len() {
+                return Err(format!("{} lines, {} expected", a.len(), b.len()));
             }
-            panic!(
-                "pl-render's output for the pinned pages changed: run with PAPERLINE_UPDATE_PINS=1 \
-                 and rerun the GPU tests\n{block}"
+            for (n, (s, g)) in a.iter().zip(&b).enumerate() {
+                if s == g {
+                    continue;
+                }
+                match (sample(s), sample(g)) {
+                    (Some((sk, sc)), Some((gk, gc)))
+                        if sk == gk
+                            && sc
+                                .iter()
+                                .zip(gc)
+                                .all(|(&p, q)| p.abs_diff(q) <= SAMPLE_LEVELS) => {}
+                    _ => return Err(format!("line {}: {s:?}, generated {g:?}", n + 1)),
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn pins_hold_within_the_sample_tolerance_and_nowhere_else() {
+            let base = "const X[] = {\n    {1.5F, 2.5F, 0x808080, 25},\n};";
+            assert!(same_pins(base, base).is_ok());
+            let near = base.replace("0x808080", "0x888078");
+            assert!(same_pins(&near, base).is_ok(), "8 levels either way");
+            let far = base.replace("0x808080", "0x898080");
+            assert!(same_pins(&far, base).is_err(), "9 levels");
+            let moved = base.replace("1.5F", "2.5F");
+            assert!(same_pins(&moved, base).is_err(), "a sample point");
+            let mesh = "    \"00ff\"";
+            assert!(
+                same_pins(mesh, "    \"00fe\"").is_err(),
+                "mesh data is exact"
             );
+            assert!(same_pins("", base).is_err());
         }
     }
 }

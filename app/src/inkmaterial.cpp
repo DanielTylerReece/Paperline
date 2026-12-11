@@ -110,6 +110,10 @@ public:
         std::memcpy(data + kPxPerUnitOffset, &px, 4);
         const float mode = float(int(m_mode));
         std::memcpy(data + kModeOffset, &mode, 4);
+        // Every fragment (the interior-only pass is the render nodes'): written every time, not
+        // left to whatever the block held (review round 2, minor 1).
+        const float pass = 0.0F;
+        std::memcpy(data + kPassOffset, &pass, 4);
         return true;
     }
 

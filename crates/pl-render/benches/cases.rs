@@ -889,6 +889,13 @@ macro_rules! cases {
             // --- end c12 ---
             // --- c13: profiling ---
             // --- end c13 ---
+            // --- e11: canvas image decode ---
+            decode_asset_png => pl_render::export::asset::decode_asset {
+                // A 256 x 256 RGB PNG: the size of a small photo placed on a page.
+                setup: { let mut out = Vec::new(); { let mut e = png::Encoder::new(&mut out, 256, 256); e.set_color(png::ColorType::Rgb); e.set_depth(png::BitDepth::Eight); let mut w = e.write_header().unwrap(); let data: Vec<u8> = (0..256 * 256 * 3).map(|k: u32| (k % 251) as u8).collect(); w.write_image_data(&data).unwrap(); } out },
+                run: |bytes: &Vec<u8>| { let d = pl_render::export::asset::decode_asset(bytes, pl_render::export::asset::MAX_ASSET_PIXELS); assert!(matches!(d, pl_render::export::asset::DecodedAsset::Image(_))); d },
+            }
+            // --- end e11 ---
         }
     };
 }
