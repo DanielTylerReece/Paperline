@@ -5,15 +5,18 @@
 //!
 //! ```text
 //! cargo run -p pl-render --example calib_fb -- <in.raw|in.png> <out.png> \
-//!     --format <gray8|gray16le|rgb565le|bgra8888|rgba8888|png> \
-//!     [--width 1404] [--height 1872] [--stride <bytes>] [--rotate 0|90|180|270]
-//! cargo run -p pl-render --example calib_fb -- --probe <in.raw> <out-dir>
+//!     --format <gray8|gray16le|gray16be|rgb565le|bgra8888|rgba8888|png> \
+//!     [--width 1404] [--height 1872] [--stride <bytes>] [--rotate 0|90|180|270] [--offset <bytes>]
+//! cargo run -p pl-render --example calib_fb -- --probe [--offset <bytes>] <in.raw> <out-dir>
 //! ```
 //!
 //! - Route (b), a raw framebuffer from `scripts/calib/fb-capture.sh`: `--width` × `--height`
-//!   pixels of `--format` (`gray16le` keeps the high byte; `rgb565le` expands each channel to 8
-//!   bits; alpha is ignored, the page is opaque), rows `--stride` bytes apart (default: the row's
-//!   own size), turned `--rotate` degrees clockwise. Where the framebuffer sits and its format
+//!   pixels of `--format` (`gray16le` and `gray16be` keep the high byte; `rgb565le` expands each
+//!   channel to 8 bits; alpha is ignored, the page is opaque), rows `--stride` bytes apart (default:
+//!   the row's own size), turned `--rotate` degrees clockwise, starting `--offset` bytes into the
+//!   input (default 0; at most 999,999,999). A capture from `fb-capture.sh` already starts at its
+//!   own `--offset`: give `calib_fb` an offset only to try another start within the same capture,
+//!   as far as its spare bytes at the end allow (a too-short input is refused). Where the framebuffer sits and its format
 //!   depend on the tablet software version `[I]`: `--probe` writes every candidate,
 //!   `<out-dir>/<format>-<w>x<h>-r<rot>.png` for each raw format, 1404 × 1872 and 1872 × 1404,
 //!   rotations 0 and 90 (default stride), skipping those the input is too short for; the one that
@@ -23,13 +26,14 @@
 //!
 //! Every PNG written is RGBA at 8 bits with no ancillary chunk. Anything but a probe image must be
 //! 1404 × 1872, else nothing is written and the size found is named. The input is read only as far
-//! as the conversion needs (a probe at most 1404 × 1872 × 4 bytes), so an endless input such as
-//! `/dev/zero` is fine. Messages name no path. Exit 1 on a refusal, 2 on a usage error.
+//! as the conversion needs (a probe at most 1404 × 1872 × 4 bytes after the offset), so an endless
+//! input such as `/dev/zero` is fine; the bytes before the offset are skipped (sought past in a
+//! file, read and dropped from a device). Messages name no path. Exit 1 on a refusal, 2 on a usage error.
 
 #[path = "../tests/support/calib_tools.rs"]
 mod calib_tools;
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -43,6 +47,8 @@ const MAX_SIDE: u32 = 8192;
 const MAX_RAW: u64 = 256 << 20;
 /// The most bytes read from a PNG input (a 1404 × 1872 page is a few MiB).
 const MAX_PNG_INPUT: u64 = 64 << 20;
+/// The largest `--offset`, as `fb-capture.sh` allows it (nine decimal digits).
+const MAX_OFFSET: u64 = 999_999_999;
 
 /// A raw framebuffer pixel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +57,8 @@ enum Format {
     Gray8,
     /// 16-bit grey, little-endian: the high byte is kept.
     Gray16Le,
+    /// 16-bit grey, big-endian: the high byte (the first) is kept.
+    Gray16Be,
     /// RGB 5-6-5, little-endian.
     Rgb565Le,
     /// Blue, green, red, alpha.
@@ -61,9 +69,10 @@ enum Format {
 
 impl Format {
     /// Every raw format, in probe order.
-    const ALL: [Format; 5] = [
+    const ALL: [Format; 6] = [
         Format::Gray8,
         Format::Gray16Le,
+        Format::Gray16Be,
         Format::Rgb565Le,
         Format::Bgra8888,
         Format::Rgba8888,
@@ -74,6 +83,7 @@ impl Format {
         match self {
             Format::Gray8 => "gray8",
             Format::Gray16Le => "gray16le",
+            Format::Gray16Be => "gray16be",
             Format::Rgb565Le => "rgb565le",
             Format::Bgra8888 => "bgra8888",
             Format::Rgba8888 => "rgba8888",
@@ -83,7 +93,7 @@ impl Format {
     fn bytes_per_pixel(self) -> u32 {
         match self {
             Format::Gray8 => 1,
-            Format::Gray16Le | Format::Rgb565Le => 2,
+            Format::Gray16Le | Format::Gray16Be | Format::Rgb565Le => 2,
             Format::Bgra8888 | Format::Rgba8888 => 4,
         }
     }
@@ -91,7 +101,9 @@ impl Format {
     /// The opaque RGBA of one pixel's bytes (`px` holds exactly [`Format::bytes_per_pixel`]).
     fn rgba(self, px: &[u8]) -> [u8; 4] {
         match (self, px) {
-            (Format::Gray8, &[g]) | (Format::Gray16Le, &[_, g]) => [g, g, g, 255],
+            (Format::Gray8, &[g]) | (Format::Gray16Le, &[_, g]) | (Format::Gray16Be, &[g, _]) => {
+                [g, g, g, 255]
+            }
             (Format::Rgb565Le, &[lo, hi]) => {
                 let v = u16::from_le_bytes([lo, hi]);
                 let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
@@ -265,22 +277,44 @@ fn probe(raw: &[u8], dir: &Path) -> Result<(usize, usize), String> {
     Ok((written, skipped))
 }
 
-/// At most `limit` bytes of the file at `path`.
-fn read_at_most(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read the input ({})", e.kind()))?;
+/// At most `limit` bytes of the file at `path`, starting `offset` bytes in: a regular file is
+/// sought past the offset (refused when it is shorter), anything else (a device such as
+/// `/dev/zero`) is read and the bytes before the offset dropped.
+fn read_at_most(path: &Path, offset: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let read_err = |e: std::io::Error| format!("cannot read the input ({})", e.kind());
+    let mut file = std::fs::File::open(path).map_err(read_err)?;
+    if offset > 0 {
+        let meta = file.metadata().map_err(read_err)?;
+        let skipped = if meta.is_file() {
+            if meta.len() >= offset {
+                file.seek(SeekFrom::Start(offset)).map_err(read_err)?;
+                offset
+            } else {
+                meta.len()
+            }
+        } else {
+            std::io::copy(&mut (&mut file).take(offset), &mut std::io::sink()).map_err(read_err)?
+        };
+        if skipped < offset {
+            return Err(format!(
+                "the input is shorter than the offset ({offset} bytes)"
+            ));
+        }
+    }
     let mut out = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("cannot read the input ({})", e.kind()))?;
+    file.take(limit).read_to_end(&mut out).map_err(read_err)?;
     Ok(out)
 }
 
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    /// `--probe <in.raw> <out-dir>`.
-    Probe { raw: String, dir: String },
+    /// `--probe [--offset <bytes>] <in.raw> <out-dir>`.
+    Probe {
+        raw: String,
+        dir: String,
+        offset: u64,
+    },
     /// `<in> <out.png> --format …`: `format` `None` for `png`.
     Convert {
         input: String,
@@ -290,10 +324,19 @@ enum Command {
         height: u32,
         stride: Option<u32>,
         rotate: u16,
+        offset: u64,
     },
 }
 
-const USAGE: &str = "usage: calib_fb <in.raw|in.png> <out.png> --format <gray8|gray16le|rgb565le|bgra8888|rgba8888|png> [--width 1404] [--height 1872] [--stride <bytes>] [--rotate 0|90|180|270]\n       calib_fb --probe <in.raw> <out-dir>";
+const USAGE: &str = "usage: calib_fb <in.raw|in.png> <out.png> --format <gray8|gray16le|gray16be|rgb565le|bgra8888|rgba8888|png> [--width 1404] [--height 1872] [--stride <bytes>] [--rotate 0|90|180|270] [--offset <bytes>]\n       calib_fb --probe [--offset <bytes>] <in.raw> <out-dir>";
+
+/// An `--offset` value: a whole number of bytes, at most [`MAX_OFFSET`].
+fn offset_value(v: &str) -> Result<u64, String> {
+    v.parse::<u64>()
+        .ok()
+        .filter(|o| *o <= MAX_OFFSET)
+        .ok_or_else(|| format!("--offset takes a byte count, 0 to {MAX_OFFSET}, not {v:?}"))
+}
 
 fn parse(args: &[String]) -> Result<Command, String> {
     if args.first().is_some_and(|a| a == "--probe") {
@@ -301,12 +344,19 @@ fn parse(args: &[String]) -> Result<Command, String> {
             [_, raw, dir] => Ok(Command::Probe {
                 raw: raw.clone(),
                 dir: dir.clone(),
+                offset: 0,
             }),
-            _ => Err("--probe takes <in.raw> <out-dir>".to_owned()),
+            [_, flag, value, raw, dir] if flag == "--offset" => Ok(Command::Probe {
+                raw: raw.clone(),
+                dir: dir.clone(),
+                offset: offset_value(value)?,
+            }),
+            _ => Err("--probe takes [--offset <bytes>] <in.raw> <out-dir>".to_owned()),
         };
     }
     let (mut positional, mut format, mut raw_options) = (Vec::new(), None, false);
     let (mut width, mut height, mut stride, mut rotate) = (PAGE.0, PAGE.1, None, 0_u16);
+    let mut offset = 0;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| {
@@ -342,6 +392,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     .map_err(|_| format!("a rotation of {v} is not 0, 90, 180 or 270"))?;
                 raw_options = true;
             }
+            "--offset" => {
+                (offset, raw_options) = (offset_value(&value("--offset")?)?, true);
+            }
             a if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => positional.push(arg.clone()),
         }
@@ -350,7 +403,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
         return Err("--format is required".to_owned());
     };
     if format.is_none() && raw_options {
-        return Err("--width, --height, --stride and --rotate apply to raw input only".to_owned());
+        return Err(
+            "--width, --height, --stride, --rotate and --offset apply to raw input only".to_owned(),
+        );
     }
     let [input, output] = <[String; 2]>::try_from(positional)
         .map_err(|_| "give one input and one output".to_owned())?;
@@ -362,14 +417,16 @@ fn parse(args: &[String]) -> Result<Command, String> {
         height,
         stride,
         rotate,
+        offset,
     })
 }
 
 /// Runs `command`; the line to print.
 fn run(command: Command) -> Result<String, String> {
     match command {
-        Command::Probe { raw, dir } => {
-            let bytes = read_at_most(Path::new(&raw), u64::from(PAGE.0) * u64::from(PAGE.1) * 4)?;
+        Command::Probe { raw, dir, offset } => {
+            let limit = u64::from(PAGE.0) * u64::from(PAGE.1) * 4;
+            let bytes = read_at_most(Path::new(&raw), offset, limit)?;
             let (written, skipped) = probe(&bytes, Path::new(&dir))?;
             Ok(format!(
                 "calib-fb: probe: {written} candidate images written ({skipped} skipped: the input is too short for them)"
@@ -383,12 +440,16 @@ fn run(command: Command) -> Result<String, String> {
             height,
             stride,
             rotate,
+            offset,
         } => {
             let img = match format {
-                None => calib_tools::decode_rgba(&read_at_most(Path::new(&input), MAX_PNG_INPUT)?)?,
+                None => {
+                    calib_tools::decode_rgba(&read_at_most(Path::new(&input), 0, MAX_PNG_INPUT)?)?
+                }
                 Some(f) => {
                     let raw = read_at_most(
                         Path::new(&input),
+                        offset,
                         layout(f, width, height, stride, rotate)?.needed,
                     )?;
                     convert(&raw, f, width, height, stride, rotate)?
@@ -569,14 +630,14 @@ mod tests {
         let out = dir.path().join("probe");
         // Enough for every 1-byte and 2-byte candidate, not for the 4-byte ones.
         let raw = vec![0x80; 1404 * 1872 * 2];
-        assert_eq!(probe(&raw, &out), Ok((12, 8)));
+        assert_eq!(probe(&raw, &out), Ok((16, 8)));
         let mut names: Vec<String> = std::fs::read_dir(&out)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
         let mut want = Vec::new();
-        for f in ["gray16le", "gray8", "rgb565le"] {
+        for f in ["gray16be", "gray16le", "gray8", "rgb565le"] {
             for size in ["1404x1872", "1872x1404"] {
                 for rot in ["r0", "r90"] {
                     want.push(format!("{f}-{size}-{rot}.png"));
@@ -607,12 +668,13 @@ mod tests {
                 height: 1872,
                 stride: None,
                 rotate: 0,
+                offset: 0,
             })
         );
         assert_eq!(
             parse(&args(&[
                 "--format", "rgb565le", "--width", "1872", "a.raw", "--height", "1404", "--stride",
-                "3840", "--rotate", "270", "a.png"
+                "3840", "--rotate", "270", "a.png", "--offset", "4705256"
             ])),
             Ok(Command::Convert {
                 input: "a.raw".into(),
@@ -622,6 +684,7 @@ mod tests {
                 height: 1404,
                 stride: Some(3840),
                 rotate: 270,
+                offset: 4705256,
             })
         );
         assert!(matches!(
@@ -632,9 +695,33 @@ mod tests {
             parse(&args(&["--probe", "a.raw", "dir"])),
             Ok(Command::Probe {
                 raw: "a.raw".into(),
-                dir: "dir".into()
+                dir: "dir".into(),
+                offset: 0,
             })
         );
+        assert_eq!(
+            parse(&args(&["--probe", "--offset", "8", "a.raw", "dir"])),
+            Ok(Command::Probe {
+                raw: "a.raw".into(),
+                dir: "dir".into(),
+                offset: 8,
+            })
+        );
+        assert!(matches!(
+            parse(&args(&[
+                "a.raw",
+                "a.png",
+                "--format",
+                "gray16be",
+                "--offset",
+                "999999999"
+            ])),
+            Ok(Command::Convert {
+                format: Some(Format::Gray16Be),
+                offset: 999_999_999,
+                ..
+            })
+        ));
         for (bad, why) in [
             (&["a.raw", "a.png"][..], "--format is required"),
             (&["a.raw", "a.png", "--format", "yuv"], "unknown format"),
@@ -662,6 +749,38 @@ mod tests {
             ),
             (&["--probe", "a.raw"], "--probe takes"),
             (&["--probe", "a.raw", "dir", "extra"], "--probe takes"),
+            (&["--probe", "--offset", "8", "a.raw"], "--probe takes"),
+            (
+                &["--probe", "a.raw", "dir", "--offset", "8"],
+                "--probe takes",
+            ),
+            (
+                &["a.raw", "a.png", "--format", "gray8", "--offset"],
+                "--offset needs a value",
+            ),
+            (
+                &["a.raw", "a.png", "--format", "gray8", "--offset", "-1"],
+                "--offset takes",
+            ),
+            (
+                &["a.raw", "a.png", "--format", "gray8", "--offset", "0x10"],
+                "--offset takes",
+            ),
+            (
+                &[
+                    "a.raw",
+                    "a.png",
+                    "--format",
+                    "gray8",
+                    "--offset",
+                    "1000000000",
+                ],
+                "--offset takes",
+            ),
+            (
+                &["t.png", "o.png", "--format", "png", "--offset", "8"],
+                "raw input only",
+            ),
         ] {
             let err = parse(&args(bad)).unwrap_err();
             assert!(err.contains(why), "{bad:?}: {err}");
@@ -769,5 +888,94 @@ mod tests {
             err.starts_with("cannot read the input") && !err.contains("absent"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn gray16be_takes_the_high_byte_first() {
+        let g = convert(&[0xFF, 0x00, 0x80, 0x11], Format::Gray16Be, 2, 1, None, 0).unwrap();
+        assert_eq!(g.data, [0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x80, 0xFF]);
+    }
+
+    #[test]
+    fn an_offset_skips_the_bytes_before_the_framebuffer_in_convert_and_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let greys = |png: &str| -> Vec<u8> {
+            let img = calib_tools::decode_rgba(&std::fs::read(path(png)).unwrap()).unwrap();
+            assert_eq!((img.width, img.height), (1404, 1872), "{png}");
+            img.data.chunks(4).map(|p| p[0]).collect()
+        };
+        // A gray16be page 8 bytes into the capture (a header before it, as on older tablet
+        // software), the low bytes noise: the round trip must give the high bytes exactly.
+        let page: Vec<u8> = (0..1404 * 1872)
+            .map(|i: usize| ((i * 7 + i / 1404) % 251) as u8)
+            .collect();
+        let mut raw = vec![0xAB; 8];
+        for (i, g) in page.iter().enumerate() {
+            raw.extend_from_slice(&[*g, (i % 13) as u8]);
+        }
+        std::fs::write(path("page.raw"), &raw).unwrap();
+        let line = run_args(&[
+            &path("page.raw"),
+            &path("page.png"),
+            "--format",
+            "gray16be",
+            "--offset",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(line, "calib-fb: wrote a 1404 x 1872 calibration page");
+        assert_eq!(greys("page.png"), page, "the round trip is exact");
+        // Without the offset the page comes out shifted by four pixels.
+        run_args(&[
+            &path("page.raw"),
+            &path("shifted.png"),
+            "--format",
+            "gray16be",
+        ])
+        .unwrap();
+        assert_ne!(greys("shifted.png"), page);
+        // The probe takes the same offset. A gray8 page after 8 header bytes holds exactly one
+        // byte a pixel, so only the four gray8 candidates fit (each a debug-mode PNG encode).
+        let mut gray8 = vec![0xCD; 8];
+        gray8.extend_from_slice(&page);
+        std::fs::write(path("gray8.raw"), &gray8).unwrap();
+        let line = run_args(&[
+            "--probe",
+            "--offset",
+            "8",
+            &path("gray8.raw"),
+            &path("probe"),
+        ])
+        .unwrap();
+        assert!(
+            line.starts_with("calib-fb: probe: 4 candidate images written (20 skipped"),
+            "{line}"
+        );
+        assert_eq!(greys("probe/gray8-1404x1872-r0.png"), page);
+        // An offset past the end of a file is refused, nothing written.
+        let err = run_args(&[
+            &path("page.raw"),
+            &path("past.png"),
+            "--format",
+            "gray8",
+            "--offset",
+            "99999999",
+        ])
+        .unwrap_err();
+        assert!(err.contains("shorter than the offset"), "{err}");
+        assert!(!dir.path().join("past.png").exists());
+        // A device input (endless) is read and dropped up to the offset, then read only as far as
+        // the page needs.
+        run_args(&[
+            "/dev/zero",
+            &path("zero.png"),
+            "--format",
+            "gray8",
+            "--offset",
+            "4705256",
+        ])
+        .unwrap();
+        assert!(greys("zero.png").iter().all(|g| *g == 0));
     }
 }

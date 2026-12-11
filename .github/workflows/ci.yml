@@ -109,10 +109,11 @@ jobs:
           key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test-m1
       - name: Arch packages (frozen archive date)
         # dbus: pl-secrets tests start a private dbus-daemon (CA18). xvfb, vulkan-swrast, mesa: the gpu-labelled pixel
-        # tests (spec §15.6: CI renders with a software rasterizer). clang: libclang for mupdf-sys bindgen.
+        # tests (spec §15.6: CI renders with a software rasterizer). clang: libclang for mupdf-sys bindgen. shellcheck:
+        # scripts/tests/fb-capture.test.sh lints the tablet commands it pins (F5a).
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa shellcheck
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -122,6 +123,8 @@ jobs:
         with:
           cache-on-failure: true # a failed or cut-short run still leaves its dependency builds for the next one
       - run: cargo nextest run --workspace --locked
+      - name: Calibration tool unit tests (example targets are outside nextest's default set)
+        run: cargo nextest run --locked -p pl-render --example calib_fb --example calib_collect
       - name: Failpoint tests (compiled out of the default run, CA18)
         run: cargo nextest run --locked -p pl-store -p pl-sync --features pl-store/failpoints,pl-sync/failpoints
       - name: No workspace crate turns Tracy on in a default build (C13a)
@@ -156,6 +159,7 @@ jobs:
       - run: scripts/tests/wt.test.sh
       - run: scripts/tests/backup-crosscheck.test.sh
       - run: scripts/tests/tablet-facts.test.sh
+      - run: scripts/tests/fb-capture.test.sh
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure

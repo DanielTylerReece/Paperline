@@ -9,9 +9,13 @@
 //! rule: the pen's crops that no other pen's strokes reach, ordered by (page, y, x), every fourth
 //! one (index % 4 == 3) held out, the last one when there are fewer than four.
 //!
-//! With no pairs yet it passes with a message; it names the pens of the pen file drawn on no page,
-//! and the M1 exit check (F7c) requires all nine drawing pens. The erasers are scored when the
-//! pages hold their lines (the tablet may remove erased strokes instead, F5b's finding).
+//! With no pairs yet it passes with a message. After the per-pen lines it prints
+//! `calib_device: drawing pens with device goldens: <n> of 9` and, when any pen of the file is
+//! drawn on no page, `calib_device: no device goldens for <pens>`; the M1 exit check (F7c) requires
+//! 9 of 9. The erasers are scored when the pages hold their lines (the tablet may remove erased
+//! strokes instead, F5b's finding). The scoring test renders every page per pen, so it runs in
+//! release builds only (the nightly `calib` job; F5b and F7c run it with `--release`); the scrub
+//! check, the privacy guard, runs in every build.
 //! The listing takes `.gitkeep` and `page-NN` pairs only (NN two or three digits, as
 //! `calib_collect` names them): any other entry, a lone half of a pair, a link or a folder fails
 //! it, so no tablet id or notebook name is ever committed as a file name.
@@ -262,6 +266,38 @@ fn pen_check(pairs: &[Pair], toml: &str) -> Result<PenCheck, String> {
     Ok(check)
 }
 
+/// The pens that draw ink: every table of the pen file but the two erasers.
+fn drawing_pens(toml: &str) -> Vec<String> {
+    pen_tables(toml)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "eraser" && name != "erase area")
+        .collect()
+}
+
+/// The machine-checkable summary of a pen check (F7c's exit check reads the first line):
+/// `calib_device: drawing pens with device goldens: <n> of <m>`, then, when any pen of the file
+/// is drawn on no page, `calib_device: no device goldens for <pens>` (the erasers included: the
+/// tablet may store no lines for them).
+fn summary_lines(check: &PenCheck, toml: &str) -> Vec<String> {
+    let drawing = drawing_pens(toml);
+    let present = drawing
+        .iter()
+        .filter(|p| !check.missing.contains(p))
+        .count();
+    let mut out = vec![format!(
+        "calib_device: drawing pens with device goldens: {present} of {}",
+        drawing.len()
+    )];
+    if !check.missing.is_empty() {
+        out.push(format!(
+            "calib_device: no device goldens for {}",
+            check.missing.join(", ")
+        ));
+    }
+    out
+}
+
 fn calibration_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/calibration")
 }
@@ -274,6 +310,10 @@ fn committed_calibration_pages_are_scrubbed() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release only (renders every page per pen): the nightly calib job runs it; locally cargo nextest run --locked --release -p pl-render --test calib_device --no-capture"
+)]
 fn every_pen_present_meets_the_calibration_threshold() {
     let pairs = committed(&calibration_dir()).unwrap();
     if pairs.is_empty() {
@@ -284,11 +324,8 @@ fn every_pen_present_meets_the_calibration_threshold() {
     for line in &check.lines {
         println!("{line}");
     }
-    if !check.missing.is_empty() {
-        println!(
-            "calib_device: no device goldens for {} (the M1 exit needs every pen)",
-            check.missing.join(", ")
-        );
+    for line in summary_lines(&check, PENS_TOML) {
+        println!("{line}");
     }
     assert!(check.failures.is_empty(), "{:#?}", check.failures);
 }
@@ -537,6 +574,15 @@ fn the_pen_check_passes_a_true_device_and_fails_a_blank_one() {
     assert!(check.failures.is_empty(), "{:?}", check.failures);
     assert_eq!(check.missing.len(), 10, "{:?}", check.missing);
     assert!(!check.missing.iter().any(|m| m == "fineliner"));
+    // The summary F7c's exit check reads: drawing pens only, the erasers listed when absent.
+    assert_eq!(
+        summary_lines(&check, PENS_TOML),
+        [
+            "calib_device: drawing pens with device goldens: 1 of 9",
+            "calib_device: no device goldens for ballpoint, marker, pencil, mechanical pencil, \
+             paintbrush, calligraphy, highlighter, shader, eraser, erase area",
+        ]
+    );
 
     // The same pages against a blank device fail.
     let blank: Vec<Pair> = pairs

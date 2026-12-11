@@ -13,8 +13,9 @@
 //! - A page with no `.rm` (never drawn on) or with no stroke on the page is skipped and counted;
 //!   every other page is copied to `<out-dir>/page-NN.rm`, `NN` its place in the notebook (01,
 //!   02, …), so `page-NN` is the page to open on the tablet for its capture.
-//! - All or nothing: every page is read and checked before the output directory, which must be
-//!   new or empty, is written.
+//! - All or nothing: every page is read and checked first; the pages are then written into a
+//!   staging folder beside the output directory (which must be new or empty) and renamed onto it
+//!   only when every one is written, so a failure partway leaves neither pages nor a used output.
 //!
 //! It reads nothing but `.metadata` files and the chosen document's `.content` and `.rm` files,
 //! and prints only `calib-collect: <n> pages (<m> without strokes skipped)`: never a document
@@ -132,23 +133,49 @@ fn collect(store: &Path, name: &str, out: &Path) -> Result<(usize, usize), Strin
             "no page of the notebook has strokes ({skipped} without strokes)"
         ));
     }
+    publish(out, &copies)?;
+    Ok((copies.len(), skipped))
+}
+
+/// Writes `files` into the folder `out`, which must be new or empty, all at once: into a new
+/// staging folder beside it first (`.<name>.calib-collect-<pid>`), which is renamed onto `out`
+/// only when every file is written. On any failure the staging folder is removed and `out` is
+/// left as it was, so a retry never meets half a run's pages.
+fn publish(out: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let name = out
+        .file_name()
+        .ok_or("the output directory needs a name")?
+        .to_string_lossy()
+        .into_owned();
     match std::fs::read_dir(out) {
         Ok(mut entries) => {
             if entries.next().is_some() {
                 return Err("the output directory is not empty".to_owned());
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(out)
-                .map_err(|e| format!("cannot create the output directory ({})", e.kind()))?;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io("the output directory", &e)),
     }
-    for (file, bytes) in &copies {
-        std::fs::write(out.join(file), bytes)
-            .map_err(|e| format!("cannot write {file} ({})", e.kind()))?;
+    let parent = out.parent().unwrap_or(Path::new(""));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create the output directory ({})", e.kind()))?;
+    let staging = parent.join(format!(".{name}.calib-collect-{}", std::process::id()));
+    std::fs::create_dir(&staging)
+        .map_err(|e| format!("cannot create a staging directory ({})", e.kind()))?;
+    let written = files.iter().try_for_each(|(file, bytes)| {
+        std::fs::write(staging.join(file), bytes)
+            .map_err(|e| format!("cannot write {file} ({})", e.kind()))
+    });
+    let result = written.and_then(|()| {
+        // Onto a missing or empty folder: rename(2) replaces an empty directory.
+        std::fs::rename(&staging, out)
+            .map_err(|e| format!("cannot move the pages into place ({})", e.kind()))
+    });
+    if result.is_err() {
+        // Best effort: the error being reported is the one that matters.
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    Ok((copies.len(), skipped))
+    result
 }
 
 fn main() -> ExitCode {
@@ -394,5 +421,36 @@ mod tests {
         let err = collect(&tmp.path().join("missing"), NAME, &tmp.path().join("d")).unwrap_err();
         assert!(err.starts_with("cannot read the document store"), "{err}");
         assert!(!err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn the_pages_appear_all_at_once_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| (name.to_owned(), b"page".to_vec());
+        // A write that fails partway (the second file cannot be created) leaves no output and
+        // no staging folder.
+        let out = tmp.path().join("pairs");
+        let err = publish(
+            &out,
+            &[file("page-01.rm"), file("no-such-folder/page-02.rm")],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("cannot write"), "{err}");
+        assert!(!out.exists());
+        assert_eq!(
+            names(tmp.path()),
+            Vec::<String>::new(),
+            "nothing left behind"
+        );
+        // An empty output folder is replaced whole; no staging folder is left.
+        std::fs::create_dir(&out).unwrap();
+        publish(&out, &[file("page-01.rm"), file("page-03.rm")]).unwrap();
+        assert_eq!(names(&out), ["page-01.rm", "page-03.rm"]);
+        assert_eq!(names(tmp.path()), ["pairs"]);
+        // An output path with no folder name is refused.
+        assert_eq!(
+            publish(Path::new(""), &[file("page-01.rm")]),
+            Err("the output directory needs a name".to_owned())
+        );
     }
 }
