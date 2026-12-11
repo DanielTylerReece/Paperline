@@ -54,6 +54,13 @@ public:
     // The rectangles (page units, one per covered line, the line's pitch high) of characters
     // `start .. start + length` of paragraph `paragraph`: typed-text find highlights (E13).
     std::vector<QRectF> rects(int paragraph, int start, int length) const;
+    // The strike bars of the struck lines (checked checkboxes), page units, one per run segment:
+    // pl-render's bar (its STRIKE_CENTRE above the baseline, 2 × STRIKE_HALF thick, in units of
+    // the font size) from the segment's start to its end, as export draws it.
+    const std::vector<QRectF> &strikes() const;
+    // Text past the paragraph or line limits (logic::textstyle::{MAX_PARAGRAPHS, MAX_LINES}) was
+    // not laid out by the last layout().
+    bool truncated() const;
     // The font of style `code` (0 Title, 1 Subheading, 2 Subheading 2, 3 Body, 4-6 as Body).
     static QFont font(int code, bool bold, bool italic);
     // Paragraph layouts reused from the cache, and built, since the engine was made.
@@ -71,6 +78,8 @@ private:
     std::vector<std::unique_ptr<QTextLayout>> m_markers;
     std::vector<paperline::bridge::TextLineDesc> m_lines;
     std::vector<paperline::bridge::AnchorPos> m_anchors;
+    std::vector<QRectF> m_strikes;
+    bool m_truncated = false;
     int m_hits = 0;
     int m_misses = 0;
 };

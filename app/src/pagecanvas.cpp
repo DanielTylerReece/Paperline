@@ -417,7 +417,10 @@ void PageCanvas::setSessionId(quint64 id)
     m_lastPageSize = QSizeF();
     m_anchorOffsets.clear();
     m_anchorsDirty = true;
-    polish(); // E12: the typed text of the new session's page
+    // E12: the new session's page is laid out at the next polish, and its anchors set again.
+    m_textKey = TextKey{};
+    m_textStamp = 0;
+    polish();
     emit sessionIdChanged();
     refit();
     refreshStatus();
@@ -438,7 +441,11 @@ void PageCanvas::setPage(int page)
     m_haveCover = false;
     m_anchorOffsets.clear(); // anchor groups are the page's
     m_anchorsDirty = true;
-    polish(); // E12: the new page's typed text
+    // E12: the new page is laid out at the next polish and its anchors set again, even when the
+    // page went A -> B -> A before that polish (E12 review I1).
+    m_textKey = TextKey{};
+    m_textStamp = 0;
+    polish();
     emit pageChanged();
     if (m_fitMode == QLatin1String("none")) {
         // Keep the zoom and start at the page's top.
@@ -786,7 +793,8 @@ void PageCanvas::refreshStatus()
         m_pageError = error;
         emit pageErrorChanged();
     }
-    const bool partial = m_backend->page_partial(quint32(m_page)) || m_layersPartial;
+    const bool partial
+        = m_backend->page_partial(quint32(m_page)) || m_layersPartial || m_text.truncated();
     if (partial != m_pagePartial) {
         m_pagePartial = partial;
         emit pagePartialChanged();
@@ -1137,6 +1145,13 @@ void PageCanvas::updatePolish()
 {
     QQuickItem::updatePolish();
     const quint32 page = quint32(m_page);
+    // Every renderReady polishes: the block crosses the bridge only when its stamp changed.
+    const quint64 stamp = m_backend->text_stamp(page);
+    if (stamp != 0 && stamp == m_textStamp && m_textKey.page == m_page
+        && m_textKey.session == m_sessionId) {
+        return;
+    }
+    m_textStamp = stamp;
     const paperline::bridge::TextBlockDesc block = m_backend->text_block(page);
     TextKey key;
     key.session = m_sessionId;
@@ -1183,11 +1198,22 @@ void PageCanvas::updatePolish()
     }
     m_textDirty = true;
     update();
+    refreshStatus(); // a layout past the paragraph or line limits makes the page partial
 }
 
 const TextLayoutEngine &PageCanvas::textLayout() const
 {
     return m_text;
+}
+
+QHash<std::int32_t, QPointF> PageCanvas::anchorOffsets() const
+{
+    return m_anchorOffsets;
+}
+
+bool PageCanvas::textDrawn() const
+{
+    return m_textBuilt;
 }
 
 void PageCanvas::syncText()
@@ -1222,6 +1248,17 @@ void PageCanvas::syncText()
         node->addTextLayout(marker->position(), marker.get());
     }
     m_nodes->text->appendChildNode(node);
+    // Checked checkboxes: pl-render's strike bars, in the text's colour, above the glyphs.
+    if (!m_text.strikes().empty()) {
+        QSGGeometryNode *bars = colouredNode(false);
+        std::vector<std::array<QPointF, 4>> quads;
+        quads.reserve(m_text.strikes().size());
+        for (const QRectF &r : m_text.strikes()) {
+            quads.push_back({r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()});
+        }
+        fillQuads(bars, quads, rgbaOf(m_paperInk));
+        m_nodes->text->appendChildNode(bars);
+    }
     m_textBuilt = true;
 }
 

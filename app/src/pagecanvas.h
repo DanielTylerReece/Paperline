@@ -140,6 +140,10 @@ protected:
     virtual qreal tileDevicePixelRatio() const;
     // E12: the current page's typed-text layout (GUI thread; tests and E13's typed-text find hits).
     const TextLayoutEngine &textLayout() const;
+    // E12 test hooks: the anchor offsets the text layout set (GUI thread), and whether the last
+    // frame drew the text node (false while hidden or without text).
+    QHash<std::int32_t, QPointF> anchorOffsets() const;
+    bool textDrawn() const;
 
     // Test hooks: tile textures on the GPU after the last frame, the most tiles one frame
     // uploaded, every tile texture ever uploaded, how many times the GPU nodes were dropped and
@@ -315,9 +319,12 @@ private:
     };
     TextLayoutEngine m_text;
     TextKey m_textKey;
+    // CanvasBackend::text_stamp of the block m_textKey describes (0: lay out at the next polish):
+    // an unchanged stamp skips copying the block across the bridge (E12 review M1).
+    quint64 m_textStamp = 0;
     std::atomic<bool> m_textDirty{false};
     QColor m_textColour; // render thread: the colour the text node was built with
-    bool m_textBuilt = false; // render thread: the text container holds the text node
+    std::atomic<bool> m_textBuilt{false}; // render thread: the text container holds the text
     std::atomic<int> m_gpuTileCount{0};
     std::atomic<int> m_maxUploads{0};
     qreal m_hoverZoom = 0;

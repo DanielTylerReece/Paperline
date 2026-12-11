@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QFontInfo>
 #include <QtGui/QFontMetricsF>
 #include <QtGui/QRawFont>
+#include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -13,24 +16,74 @@
 #include <utility>
 
 #include "pagecanvas.h"
+#include "pl_bridge/src/library.cxxqt.h"
 #include "test_main.h"
 #include "textlayout.h"
+#include "windows.h"
 
 using paperline::bridge::ParagraphDesc;
 using paperline::bridge::RunDesc;
 using paperline::bridge::TextBlockDesc;
 
 namespace {
-// The notebook of seam_library(12, 2, 0, 0, 0) whose pages all have typed text
-// (crates/pl_bridge/src/canvas.rs pins it in the_cpp_text_test_names_a_typed_text_seam_notebook).
-constexpr const char *kSeamTypedNotebook = "967dba0b-719c-4f41-bd83-72918b2917c4";
+// The typed-text document a seam library adds with the seed bit kWithTypedText (crates/pl_bridge/
+// src/app_core/seams.rs typed_text_document; crates/pl_bridge/src/canvas.rs pins the id in
+// the_cpp_tests_name_the_typed_text_seam_document): page 1 the typed-text fixture (ten paragraphs,
+// a checked checkbox, a group anchored at x -460 to the bullet paragraph), page 2 a heading and a
+// body paragraph.
+constexpr quint64 kWithTypedText = quint64(1) << 62;
+constexpr const char *kSeamTypedText = "270e9702-2c08-410e-8387-01bd078e2378";
 
 class TextCanvas : public PageCanvas
 {
 public:
+    using PageCanvas::anchorOffsets;
     using PageCanvas::backend;
+    using PageCanvas::textDrawn;
     using PageCanvas::textLayout;
 };
+
+// A window showing a canvas.
+struct CanvasView
+{
+    QQuickWindow window;
+    TextCanvas canvas;
+    bool show()
+    {
+        window.resize(600, 800);
+        canvas.setParentItem(window.contentItem());
+        canvas.setSize(QSizeF(600, 800));
+        window.show();
+        return QTest::qWaitForWindowExposed(&window);
+    }
+    // A seam session has no renderReady signal: the polish it would ask for.
+    bool laidOut(quint32 page, std::size_t paragraphs)
+    {
+        canvas.polish();
+        canvas.update();
+        return canvas.backend()->text_block(page).present
+            && canvas.textLayout().layouts().size() == paragraphs;
+    }
+};
+
+// The canvas's lines are the standalone layout of the backend's block of `page`.
+bool sameLines(const TextCanvas &canvas, const TextBlockDesc &block)
+{
+    TextLayoutEngine engine;
+    engine.layout(block);
+    const auto &got = canvas.textLayout().lines();
+    if (got.size() != engine.lines().size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto &want = engine.lines()[i];
+        if (got[i].x != want.x || got[i].baseline_y != want.baseline_y || got[i].face != want.face
+            || got[i].strike != want.strike || std::string(got[i].text) != std::string(want.text)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 TextBlockDesc block(
     std::initializer_list<std::pair<int, const char *>> paragraphs, float width = 936.0f)
@@ -544,48 +597,266 @@ private slots:
 
     void a_canvas_lays_out_its_pages_typed_text()
     {
-        QVERIFY(paperline::bridge::seam_library(12, 2, 0, 0, 0));
-        const quint64 session = paperline::bridge::seam_session(kSeamTypedNotebook);
+        QVERIFY(paperline::bridge::seam_library(kWithTypedText, 0, 0, 0, 0));
+        const quint64 session = paperline::bridge::seam_session(kSeamTypedText);
         QVERIFY(session != 0);
-        QQuickWindow window;
-        window.resize(600, 800);
-        TextCanvas canvas;
-        canvas.setParentItem(window.contentItem());
-        canvas.setSize(QSizeF(600, 800));
-        canvas.setSessionId(session);
-        window.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&window));
-        // A seam session has no renderReady signal: the test asks for the polish it would.
-        const auto laidOut = [&canvas](quint32 page) {
-            canvas.polish();
-            canvas.update();
-            return canvas.backend()->text_block(page).present
-                && !canvas.textLayout().lines().empty();
-        };
-        QTRY_VERIFY_WITH_TIMEOUT(laidOut(0), 20000);
-        const TextBlockDesc desc = canvas.backend()->text_block(0);
-        QVERIFY(!desc.hidden);
-        QCOMPARE(desc.paragraphs.size(), std::size_t(2));
+        CanvasView view;
+        view.canvas.setSessionId(session);
+        QVERIFY(view.show());
+        QTRY_VERIFY_WITH_TIMEOUT(view.laidOut(0, 10), 20000);
+        const TextBlockDesc first = view.canvas.backend()->text_block(0);
+        QVERIFY(!first.hidden);
+        QCOMPARE(first.paragraphs.size(), std::size_t(10));
         // PageCanvas laid out exactly the backend's block of the page.
-        TextLayoutEngine engine;
-        engine.layout(desc);
-        const auto &got = canvas.textLayout().lines();
-        QCOMPARE(got.size(), engine.lines().size());
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            QCOMPARE(got[i].x, engine.lines()[i].x);
-            QCOMPARE(got[i].baseline_y, engine.lines()[i].baseline_y);
-            QCOMPARE(textOf(got[i]), textOf(engine.lines()[i]));
-            QCOMPARE(got[i].face, engine.lines()[i].face);
-        }
-        QCOMPARE(textOf(got.front()), QStringLiteral("Synthetic heading"));
+        QVERIFY(sameLines(view.canvas, first));
+        const auto &got = view.canvas.textLayout().lines();
+        QCOMPARE(textOf(got.front()), QStringLiteral("Synthetic notebook"));
         QCOMPARE(got.front().face, std::uint8_t(6)); // Title: Source Serif 4 Regular
-        QCOMPARE(textOf(got.back()), QStringLiteral("Synthetic body text."));
-        QCOMPARE(got.back().face, std::uint8_t(0)); // Body: IBM Plex Sans Text
-        QCOMPARE(canvas.textLayout().layouts().size(), std::size_t(2));
-        // Another page: its own block, laid out once its ink job has read it.
-        canvas.setPage(1);
-        QTRY_VERIFY_WITH_TIMEOUT(laidOut(1), 20000);
-        QCOMPARE(canvas.textLayout().lines().size(), engine.lines().size());
+        QVERIFY(got.back().strike); // "Done task", the checked checkbox
+        QVERIFY(!view.canvas.textLayout().strikes().empty());
+        // The anchored group sits at its stored x origin and the top of its line (the bullet
+        // paragraph, the fixture's fifth).
+        const auto offsets = view.canvas.anchorOffsets();
+        QCOMPARE(offsets.size(), 1);
+        const auto bullet = std::find_if(got.begin(), got.end(),
+            [](const auto &l) { return l.paragraph == 4 && l.char_count > 0; });
+        QVERIFY(bullet != got.end());
+        QCOMPARE(offsets.value(0).x(), -460.0);
+        QCOMPARE(qRound((offsets.value(0).y() + ascentOf(3) - bullet->baseline_y) * 100), 0);
+        QVERIFY(!view.canvas.textLayout().truncated());
+        // Page 2: its own block (a heading and a body paragraph), never page 1's layout.
+        view.canvas.setPage(1);
+        QTRY_VERIFY_WITH_TIMEOUT(view.laidOut(1, 2), 20000);
+        const TextBlockDesc second = view.canvas.backend()->text_block(1);
+        QCOMPARE(second.paragraphs.size(), std::size_t(2));
+        QVERIFY(sameLines(view.canvas, second));
+        QCOMPARE(
+            textOf(view.canvas.textLayout().lines().front()), QStringLiteral("Synthetic heading"));
+        QVERIFY(view.canvas.anchorOffsets().isEmpty());
+        QVERIFY(view.canvas.textLayout().strikes().empty());
+    }
+
+    void anchors_are_set_again_after_a_page_round_trip_in_one_frame()
+    {
+        // E12 review I1: A -> B -> A before the next polish cleared the anchor offsets (E11's
+        // setPage) while the text key of page A stayed the same.
+        QVERIFY(paperline::bridge::seam_library(kWithTypedText, 0, 0, 0, 0));
+        CanvasView view;
+        view.canvas.setSessionId(paperline::bridge::seam_session(kSeamTypedText));
+        QVERIFY(view.show());
+        QTRY_VERIFY_WITH_TIMEOUT(
+            view.laidOut(0, 10) && !view.canvas.anchorOffsets().isEmpty(), 20000);
+        const auto before = view.canvas.anchorOffsets();
+        view.canvas.setPage(1);
+        view.canvas.setPage(0); // no event processed in between
+        QVERIFY(view.canvas.anchorOffsets().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(
+            (view.canvas.polish(), view.canvas.update(), view.canvas.anchorOffsets() == before),
+            10000);
+        // The same for a session set again.
+        const quint64 session = view.canvas.sessionId();
+        view.canvas.setSessionId(0);
+        view.canvas.setSessionId(session);
+        QVERIFY(view.canvas.anchorOffsets().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(
+            (view.canvas.polish(), view.canvas.update(), view.canvas.anchorOffsets() == before),
+            10000);
+    }
+
+    void hide_typed_text_through_the_layers_row_of_a_real_session()
+    {
+        // E10's DocumentSession: its renderReady drives the layout (no explicit polish here), and
+        // its "text" layer row sets HIDE_TEXT: no text is drawn, the anchored groups stay put.
+        QQmlApplicationEngine engine;
+        WindowManager windows(&engine, nullptr);
+        QVERIFY(paperline::bridge::seam_library(kWithTypedText, 0, 0, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            paperline::bridge::LibraryModelBase::instance()->rowCount({}) == 1, 10000);
+        const QString doc = QString::fromLatin1(kSeamTypedText);
+        windows.openDocument(doc);
+        QObject *session = windows.sessionFor(doc);
+        QVERIFY(session != nullptr);
+        CanvasView view;
+        view.canvas.setSession(session);
+        QVERIFY(view.show());
+        QTRY_VERIFY_WITH_TIMEOUT(view.canvas.textLayout().layouts().size() == 10
+                && view.canvas.textDrawn() && !view.canvas.anchorOffsets().isEmpty(),
+            20000);
+        const auto anchors = view.canvas.anchorOffsets();
+        const std::size_t lines = view.canvas.textLayout().lines().size();
+        int row = -1;
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                const QVariantList rows = session->property("layers").toList();
+                for (int i = 0; i < rows.size(); ++i) {
+                    if (rows[i].toMap().value(QStringLiteral("kind")).toString()
+                        == QLatin1String("text")) {
+                        row = i;
+                    }
+                }
+                return row >= 0;
+            }(),
+            10000);
+        QVERIFY(QMetaObject::invokeMethod(
+            session, "setLayerVisible", Q_ARG(int, row), Q_ARG(bool, false)));
+        QTRY_VERIFY_WITH_TIMEOUT(!view.canvas.textDrawn(), 10000);
+        QCOMPARE(view.canvas.textLayout().lines().size(), lines); // still laid out
+        QCOMPARE(view.canvas.anchorOffsets(), anchors); // the groups stay at their lines
+        QVERIFY(QMetaObject::invokeMethod(
+            session, "setLayerVisible", Q_ARG(int, row), Q_ARG(bool, true)));
+        QTRY_VERIFY_WITH_TIMEOUT(view.canvas.textDrawn(), 10000);
+        QCOMPARE(view.canvas.anchorOffsets(), anchors);
+        windows.closeAll();
+    }
+
+    void tabs_and_soft_hyphens_are_laid_out_as_the_export_draws_them()
+    {
+        // pl-render (the reference) draws a tab as the face's .notdef and a soft hyphen as the face
+        // maps it: Source Serif 4's hyphen, IBM Plex Sans's empty zero-width glyph (canvas.rs pins
+        // that side). The character after one sits where it sits after the replacement.
+        const auto xOf = [](int style, const char *text, int ch) {
+            TextLayoutEngine engine;
+            engine.layout(blockOf({paragraph(style, {{text, false, false}})}));
+            return engine.rects(0, ch, 1).at(0).x();
+        };
+        const auto textOfLine = [](int style, const char *text) {
+            TextLayoutEngine engine;
+            engine.layout(blockOf({paragraph(style, {{text, false, false}})}));
+            for (const auto &line : engine.lines()) {
+                if (line.char_count > 0) { // not a list marker
+                    return textOf(line);
+                }
+            }
+            return QString();
+        };
+        // A tab is the face's .notdef glyph (no bundled face maps U+0009; pl-render draws gid 0
+        // with its advance): laid out as U+E000 without font fallback, so it advances by .notdef.
+        for (int style : {0, 1, 2, 3}) {
+            QCOMPARE(textOfLine(style, "ab\tcd"), QStringLiteral("ab\uE000cd"));
+            TextLayoutEngine engine;
+            engine.layout(blockOf({paragraph(style, {{"ab\tcd", false, false}})}));
+            const qreal tab = engine.rects(0, 2, 1).at(0).width();
+            const QRawFont raw = QRawFont::fromFont(TextLayoutEngine::font(style, false, false));
+            QVERIFY(raw.glyphIndexesForString(QStringLiteral("\uE000")).value(0) == 0);
+            const qreal notdef = raw.advancesForGlyphIndexes(QList<quint32>{0}).value(0).x();
+            QVERIFY(notdef > 1.0);
+            QCOMPARE(qRound(tab * 100), qRound(notdef * 100));
+            QVERIFY(qRound(tab * 100)
+                != qRound((xOf(style, "ab cd", 3) - xOf(style, "ab cd", 2)) * 100));
+        }
+        for (int style : {0, 1}) {
+            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab-cd"));
+            QCOMPARE(xOf(style, "ab\u00ADcd", 3), xOf(style, "ab-cd", 3));
+        }
+        for (int style : {2, 3, 6}) {
+            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab\u200Bcd"));
+            QCOMPARE(xOf(style, "ab\u00ADcd", 3), xOf(style, "abcd", 2));
+        }
+        // A soft hyphen in Plex text never shows a hyphen at a line break.
+        TextLayoutEngine narrow;
+        TextBlockDesc b = blockOf({paragraph(3, {{"abcdefghij\u00ADklmnopqrst", false, false}})});
+        b.width = 200.0f;
+        narrow.layout(b);
+        QVERIFY(narrow.lines().size() >= 2);
+        for (const auto &line : narrow.lines()) {
+            QVERIFY(!textOf(line).contains(u'-'));
+        }
+    }
+
+    void checked_checkboxes_get_pl_renders_strike_bar()
+    {
+        // The bar export draws (pl-render's STRIKE_CENTRE 0.3 and STRIKE_HALF 0.025 of the size,
+        // the C++ copies pinned by the_cpp_tables_match_this_file), along each struck segment.
+        TextLayoutEngine engine;
+        TextBlockDesc b
+            = blockOf({paragraph(6, {{"Factum ", false, false}, {"dictum", true, false}}),
+                paragraph(6, {{"Apertum", false, false}})});
+        b.paragraphs[0].checked = true;
+        engine.layout(b);
+        const auto &strikes = engine.strikes();
+        QCOMPARE(strikes.size(), std::size_t(2)); // the two runs of the checked item only
+        std::vector<paperline::bridge::TextLineDesc> struck;
+        for (const auto &l : engine.lines()) {
+            if (l.strike) {
+                struck.push_back(l);
+            }
+        }
+        QCOMPARE(struck.size(), std::size_t(2));
+        for (std::size_t i = 0; i < 2; ++i) {
+            const QRectF &r = strikes[i];
+            QCOMPARE(r.x(), qreal(struck[i].x));
+            QCOMPARE(qRound((r.center().y() - (struck[i].baseline_y - 0.3 * 32.0)) * 1000), 0);
+            QCOMPARE(qRound(r.height() * 1000), qRound(0.05 * 32.0 * 1000));
+        }
+        // Each bar spans its segment: they meet where the second run starts.
+        QCOMPARE(qRound((strikes[0].right() - strikes[1].left()) * 100), 0);
+        const auto all = engine.rects(0, 0, 13);
+        QCOMPARE(all.size(), std::size_t(1));
+        QCOMPARE(qRound((strikes[1].right() - all[0].right()) * 100), 0);
+    }
+
+    void the_paragraph_and_line_limits_hold_with_positive_controls()
+    {
+        // At most 4,096 paragraphs (logic::textstyle::MAX_PARAGRAPHS) and 16,384 lines
+        // (MAX_LINES): GUI-thread work per page (E12 review I2).
+        const auto many = [](int count) {
+            TextBlockDesc b = blockOf({});
+            for (int i = 0; i < count; ++i) {
+                b.paragraphs.push_back(paragraph(4, {{"x", false, false}}));
+            }
+            return b;
+        };
+        TextLayoutEngine engine;
+        engine.layout(many(4096));
+        QCOMPARE(engine.layouts().size(), std::size_t(4096));
+        QVERIFY(!engine.truncated());
+        engine.layout(many(4097));
+        QCOMPARE(engine.layouts().size(), std::size_t(4096));
+        QCOMPARE(engine.markerLayouts().size(), std::size_t(4096));
+        QVERIFY(engine.truncated());
+        // One paragraph needing more lines than the limit: cut at the limit.
+        const auto longText = [](int chars) {
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text = rust::String(std::string(std::size_t(chars), 'x'));
+            b.width = 96.0f;
+            return b;
+        };
+        TextLayoutEngine lines;
+        lines.layout(longText(6000));
+        QVERIFY(!lines.truncated());
+        const std::size_t perLine = 6000 / lines.lines().size();
+        QVERIFY(perLine >= 2);
+        lines.layout(longText(int(perLine) * 16384 + 4000));
+        QVERIFY(lines.truncated());
+        QCOMPARE(lines.lines().size(), std::size_t(16384));
+        // Lines past the limit draw nothing and do not count against the next layout.
+        lines.layout(longText(6000));
+        QVERIFY(!lines.truncated());
+        // A word of more than 1,024 characters wraps anywhere (Qt's word-boundary wrapping is
+        // quadratic in a word's length); a shorter one still wraps at the space before it.
+        const auto firstLineEnd = [](int word) {
+            TextLayoutEngine engine;
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text
+                = rust::String("lorem ipsum " + std::string(std::size_t(word), 'x'));
+            engine.layout(b);
+            return engine.lines().at(0).char_count;
+        };
+        QCOMPARE(firstLineEnd(1024), 12u); // "lorem ipsum " then the word on the next line
+        QVERIFY(firstLineEnd(1025) > 12u); // the word starts on the first line
+        QElapsedTimer timer;
+        timer.start();
+        lines.layout(longText(int(perLine) * 16384 + 4000));
+        QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
+        // A tiny width is held to 96 (MIN_WIDTH), never a line per character.
+        TextLayoutEngine tiny;
+        TextBlockDesc t = longText(600);
+        t.width = 1e-30f;
+        tiny.layout(t);
+        TextLayoutEngine at96;
+        at96.layout(longText(600));
+        QCOMPARE(tiny.lines().size(), at96.lines().size());
+        QVERIFY(tiny.lines().size() < 600 / 2);
     }
 
     void break_positions_match_the_committed_corpus();

@@ -11,7 +11,8 @@
 //! [`block_of`] turns a page's [`TextView`] and its anchored ink groups into the [`Block`] the Qt
 //! layout lays out (`TextLayoutEngine`, through `CanvasBackend::text_block` or E15's export queue).
 //! Typed text is hostile input: a block holds at most [`MAX_TEXT_CHARS`] characters and
-//! [`MAX_ANCHORS`] anchor requests, and anchor lookup is `O((runs + anchors) log anchors)`.
+//! [`MAX_PARAGRAPHS`] paragraphs and [`MAX_RUNS`] runs, looks up at most [`MAX_ANCHORS`] anchor
+//! characters, and anchor lookup is `O((runs + anchors) log anchors)`.
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pl_format::crdt::CrdtId;
@@ -103,10 +104,14 @@ pub const STYLES: [Style; 4] = [
     },
 ];
 
-/// Indent and tab width, page units. A list item at `level` is indented `INDENT × (level + 1)`.
+/// Indent, page units. A list item at `level` is indented `INDENT × (level + 1)`. (A tab is laid
+/// out as pl-render's export draws it, as the face's space: controller ruling, E12 review I3.)
 pub const INDENT: f32 = 48.0;
 /// Text width when the file stores none (or one that is not a positive finite number).
 pub const DEFAULT_WIDTH: f32 = 936.0;
+/// The narrowest text block laid out, page units (a narrower stored width is held to this, so a
+/// tiny width cannot make a line per character).
+pub const MIN_WIDTH: f32 = 2.0 * INDENT;
 /// The widest text block laid out, page units (a wider stored width is held to this, so Qt's
 /// fixed-point layout never overflows; a reMarkable page is 1,404 wide).
 pub const MAX_WIDTH: f32 = 65_536.0;
@@ -114,14 +119,29 @@ pub const MAX_WIDTH: f32 = 65_536.0;
 /// limit; a non-finite origin becomes 0).
 pub const MAX_COORD: f32 = 1.0e6;
 /// The most characters one page's block lays out, a paragraph break counting as one (the same
-/// bound as a PDF page's text, C4). The rest is left out and logged.
+/// bound as a PDF page's text, C4). The rest is left out ([`Block::truncated`]).
 pub const MAX_TEXT_CHARS: usize = 262_144;
-/// The most anchored groups one block positions. Further groups keep pl-render's fallback.
-pub const MAX_ANCHORS: usize = 16_384;
+/// The most paragraphs one page's block lays out: each costs the GUI thread a `QTextLayout` (and a
+/// marker's for a list item), so the bound is far below what the character budget alone allows
+/// (E12 review I2). The rest is left out ([`Block::truncated`]).
+pub const MAX_PARAGRAPHS: usize = 4_096;
+/// The most runs one page's block lays out (each a `QTextLayout::FormatRange` and at least one
+/// `TextLine`). The rest is left out ([`Block::truncated`]).
+pub const MAX_RUNS: usize = 65_536;
+/// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
+/// Lines past it are not laid out and the engine reports itself truncated.
+pub const MAX_LINES: usize = 16_384;
+/// The most anchored groups whose character one block looks up. Groups past it get
+/// [`ANCHOR_UNRESOLVED`] requests: placed at `(origin_x, 0)` on screen and in export alike.
+pub const MAX_ANCHORS: usize = 65_536;
 /// [`AnchorRequest::paragraph`] of a group whose anchor character is not in the laid-out text (a
-/// sentinel, a deleted character, or text past [`MAX_TEXT_CHARS`]): the layout places it at
-/// `(origin_x, 0)`, C10a's fallback, and export keeps that fallback.
+/// sentinel, a deleted character, or text past the limits): the layout places it at
+/// `(origin_x, 0)`, C10a's fallback, and export keeps that fallback (nothing is stored for it).
 pub const ANCHOR_NOT_FOUND: u32 = u32::MAX;
+/// [`AnchorRequest::paragraph`] of a group past [`MAX_ANCHORS`], whose character was not looked up:
+/// the layout places it at `(origin_x, 0)` and `set_text_lines` stores that position, so export
+/// draws it there too (pl-render's own fallback could otherwise borrow another group's line).
+pub const ANCHOR_UNRESOLVED: u32 = u32::MAX - 1;
 
 /// A paragraph's style, list level and checkbox state.
 pub fn style_of(p: &ParagraphStyle) -> (StyleCode, u8, bool) {
@@ -206,8 +226,12 @@ pub struct Block {
     pub content_hash: u64,
     /// The paragraphs in reading order.
     pub paragraphs: Vec<ParagraphBlock>,
-    /// One request per anchored group (at most [`MAX_ANCHORS`]), in group order.
+    /// One request per anchored group, in group order (groups past [`MAX_ANCHORS`] are
+    /// [`ANCHOR_UNRESOLVED`]).
     pub anchors: Vec<AnchorRequest>,
+    /// Text past [`MAX_TEXT_CHARS`], [`MAX_PARAGRAPHS`] or [`MAX_RUNS`] was left out: the page is
+    /// shown in part (`pagePartial`).
+    pub truncated: bool,
 }
 
 /// One paragraph of a [`Block`]. No `Debug`: it carries the user's text.
@@ -228,7 +252,7 @@ pub struct ParagraphBlock {
 pub struct AnchorRequest {
     /// Index of the group in the page's `PageInk::anchored` (`InkMeshRef.anchor_group`).
     pub group: u32,
-    /// Paragraph index, or [`ANCHOR_NOT_FOUND`].
+    /// Paragraph index, or [`ANCHOR_NOT_FOUND`] / [`ANCHOR_UNRESOLVED`].
     pub paragraph: u32,
     /// Character offset inside the paragraph (Unicode scalar values, as `TextHit` counts).
     pub offset: u32,
@@ -283,7 +307,12 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
         truncated: false,
     };
     let mut budget = MAX_TEXT_CHARS;
+    let mut runs_left = MAX_RUNS;
     'paragraphs: for (i, p) in text.paragraphs.iter().enumerate() {
+        if i >= MAX_PARAGRAPHS {
+            out.truncated = true;
+            break;
+        }
         if i > 0 {
             // The `\n` that starts the paragraph.
             if budget == 0 {
@@ -307,6 +336,12 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
         let mut runs = Vec::with_capacity(p.runs.len());
         let mut offset: u32 = 0;
         for run in &p.runs {
+            if runs_left == 0 {
+                out.truncated = true;
+                out.paragraphs.push((p.style, runs));
+                break 'paragraphs;
+            }
+            runs_left -= 1;
             let full = run.text();
             let cut = match full.char_indices().nth(budget) {
                 Some((byte, _)) => full.get(..byte).unwrap_or(""),
@@ -347,14 +382,8 @@ fn coord(v: f64) -> f32 {
 /// The block of `text` with one anchor request per group of `groups`.
 pub fn block_of(text: &TextView<'_>, groups: &[AnchoredGroup]) -> Block {
     let kept = kept(text);
-    if kept.truncated {
-        tracing::warn!(
-            limit = MAX_TEXT_CHARS,
-            "typed text past the per-page limit is not laid out"
-        );
-    }
     let width = if text.width.is_finite() && text.width > 0.0 {
-        text.width.min(MAX_WIDTH)
+        text.width.clamp(MIN_WIDTH, MAX_WIDTH)
     } else {
         DEFAULT_WIDTH
     };
@@ -383,15 +412,9 @@ pub fn block_of(text: &TextView<'_>, groups: &[AnchoredGroup]) -> Block {
             (t, bold, italic).hash(&mut hasher);
         }
     }
-    if groups.len() > MAX_ANCHORS {
-        tracing::warn!(
-            groups = groups.len(),
-            limit = MAX_ANCHORS,
-            "anchored groups past the per-page limit are not positioned"
-        );
-    }
-    let groups = groups.get(..MAX_ANCHORS).unwrap_or(groups);
-    let positions = positions(&kept.spans, groups.iter().map(|g| g.anchor_char));
+    let looked_up = groups.get(..MAX_ANCHORS).unwrap_or(groups);
+    let mut positions = positions(&kept.spans, looked_up.iter().map(|g| g.anchor_char));
+    positions.resize(groups.len(), Some((ANCHOR_UNRESOLVED, 0)));
     let anchors = groups
         .iter()
         .zip(positions)
@@ -414,6 +437,7 @@ pub fn block_of(text: &TextView<'_>, groups: &[AnchoredGroup]) -> Block {
         content_hash: hasher.finish(),
         paragraphs,
         anchors,
+        truncated: kept.truncated,
     }
 }
 
@@ -1045,6 +1069,18 @@ mod tests {
         assert_eq!(cpp_float(styles, "kDefaultWidth"), DEFAULT_WIDTH);
         assert_eq!(cpp_float(styles, "kMaxWidth"), MAX_WIDTH);
         assert_eq!(cpp_float(styles, "kMaxCoord"), MAX_COORD);
+        assert_eq!(cpp_float(styles, "kMinWidth"), MIN_WIDTH);
+        assert_eq!(cpp_float(styles, "kMaxParagraphs") as usize, MAX_PARAGRAPHS);
+        assert_eq!(cpp_float(styles, "kMaxLines") as usize, MAX_LINES);
+        // pl-render's strike bar (the export reference, E12 review M7): one source for both.
+        assert_eq!(
+            cpp_float(styles, "kStrikeCentre"),
+            pl_render::vector::STRIKE_CENTRE
+        );
+        assert_eq!(
+            cpp_float(styles, "kStrikeHalf"),
+            pl_render::vector::STRIKE_HALF
+        );
         // The face table: every number after its `=`, in [style][bold][italic] order.
         let faces = between(&src, "// BEGIN FACE TABLE", "// END FACE TABLE");
         let values: Vec<u8> = faces
@@ -1088,7 +1124,8 @@ mod tests {
         let mut spans: Vec<Span> = (0..20_000).map(|p| span(1, 50_000, p)).collect();
         spans.insert(0, span(100, 10, 77));
         spans.push(span(u64::MAX - 1, 5, 9)); // runs past the counter range
-        let ids: Vec<CrdtId> = (0..MAX_ANCHORS as u64)
+        const IDS: usize = 16_384;
+        let ids: Vec<CrdtId> = (0..IDS as u64)
             .map(|k| CrdtId {
                 author: 1,
                 counter: 1 + k * 3,
@@ -1119,13 +1156,9 @@ mod tests {
             "counter 100 is in the first span"
         );
         assert_eq!(placed[0], Some((0, 0)));
-        assert_eq!(
-            placed[MAX_ANCHORS],
-            Some((9, 1)),
-            "a span past the counter range"
-        );
-        assert_eq!(placed[MAX_ANCHORS + 1], None, "another author");
-        assert_eq!(placed[MAX_ANCHORS + 2], None, "a sentinel");
+        assert_eq!(placed[IDS], Some((9, 1)), "a span past the counter range");
+        assert_eq!(placed[IDS + 1], None, "another author");
+        assert_eq!(placed[IDS + 2], None, "a sentinel");
     }
 
     #[test]
@@ -1172,7 +1205,20 @@ mod tests {
             + block.paragraphs.len().saturating_sub(1);
         assert!(kept <= MAX_TEXT_CHARS, "{kept} characters kept");
         assert!(kept >= MAX_TEXT_CHARS - 64, "the limit is used up");
-        assert_eq!(block.anchors.len(), MAX_ANCHORS, "anchor requests bounded");
+        assert!(block.truncated, "the cut is reported");
+        // Every group gets a request; those past the lookup limit are placed at (origin_x, 0).
+        assert_eq!(block.anchors.len(), groups.len());
+        assert!(
+            block.anchors[MAX_ANCHORS..]
+                .iter()
+                .all(|a| a.paragraph == ANCHOR_UNRESOLVED && a.offset == 0)
+        );
+        assert_eq!(block.anchors[MAX_ANCHORS].origin_x, 0.0);
+        assert_eq!(
+            block.anchors[MAX_ANCHORS - 1].paragraph,
+            0,
+            "the last group looked up is found"
+        );
         // The last paragraph lies past the limit: its anchor is not found, as char_position says.
         assert_eq!(block.anchors[0].paragraph, ANCHOR_NOT_FOUND);
         assert_eq!(char_position(text, tail), None);
@@ -1187,9 +1233,87 @@ mod tests {
         assert_eq!(block.width, DEFAULT_WIDTH, "a NaN width");
         assert_eq!(block.x, 0.0, "a non-finite origin");
         assert_eq!(block.y, -MAX_COORD, "held to the coordinate limit");
-        let wide = with_root_text(&typed_text_page(3), |root| root.width = 1.0e30);
-        let file = parse(&wide);
-        let scene = file.scene().unwrap();
-        assert_eq!(block_of(scene.text().unwrap(), &[]).width, MAX_WIDTH);
+        for (stored, used) in [
+            (1.0e30, MAX_WIDTH),
+            (1.0e-30, MIN_WIDTH),
+            (50.0, MIN_WIDTH),
+            (-5.0, DEFAULT_WIDTH),
+            (200.0, 200.0),
+        ] {
+            let page = with_root_text(&typed_text_page(3), |root| root.width = stored);
+            let file = parse(&page);
+            let scene = file.scene().unwrap();
+            assert_eq!(block_of(scene.text().unwrap(), &[]).width, used, "{stored}");
+        }
+        // The fixture itself is whole (positive control).
+        assert!(!block_from(&parse(&typed_text_page(3))).truncated);
+    }
+
+    /// A RootText of one item per run in one paragraph, or of `breaks` paragraph breaks.
+    fn root_of(runs: usize, breaks: usize) -> Vec<u8> {
+        with_root_text(&typed_text_page(3), |root| {
+            root.styles.clear();
+            let mut items: Vec<TextItem> = (0..runs)
+                .map(|k| {
+                    let k = u64::try_from(k).unwrap();
+                    TextItem {
+                        id: CrdtId {
+                            author: 6,
+                            counter: 1 + k,
+                        },
+                        left: if k == 0 {
+                            CrdtId::NULL
+                        } else {
+                            CrdtId {
+                                author: 6,
+                                counter: k,
+                            }
+                        },
+                        right: CrdtId::NULL,
+                        deleted_length: 0,
+                        value: TextValue::Text("a".to_owned()),
+                    }
+                })
+                .collect();
+            if breaks > 0 {
+                items.push(TextItem {
+                    id: CrdtId {
+                        author: 7,
+                        counter: 1,
+                    },
+                    left: CrdtId::NULL,
+                    right: CrdtId::NULL,
+                    deleted_length: 0,
+                    value: TextValue::Text("\n".repeat(breaks)),
+                });
+            }
+            root.items = items;
+        })
+    }
+
+    #[test]
+    fn paragraph_and_run_limits_keep_exactly_their_count() {
+        let count = |bytes: &[u8]| {
+            let file = parse(bytes);
+            let scene = file.scene().unwrap();
+            let block = block_of(scene.text().unwrap(), &[]);
+            let runs: usize = block.paragraphs.iter().map(|p| p.runs.len()).sum();
+            (block.paragraphs.len(), runs, block.truncated)
+        };
+        // Exactly the limit is whole; one more is cut to the limit.
+        assert_eq!(
+            count(&root_of(0, MAX_PARAGRAPHS - 1)),
+            (MAX_PARAGRAPHS, 0, false)
+        );
+        assert_eq!(
+            count(&root_of(0, MAX_PARAGRAPHS)),
+            (MAX_PARAGRAPHS, 0, true)
+        );
+        assert_eq!(
+            count(&root_of(0, 4 * MAX_PARAGRAPHS)),
+            (MAX_PARAGRAPHS, 0, true)
+        );
+        assert_eq!(count(&root_of(MAX_RUNS, 0)), (1, MAX_RUNS, false));
+        assert_eq!(count(&root_of(MAX_RUNS + 1, 0)), (1, MAX_RUNS, true));
     }
 }

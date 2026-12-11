@@ -223,6 +223,9 @@ mod ffi {
         fn find_quads(self: &CanvasBackend, page: u32) -> Vec<QuadF>;
         fn link_at(self: &CanvasBackend, page: u32, x: f32, y: f32) -> LinkHit;
         fn text_block(self: &CanvasBackend, page: u32) -> TextBlockDesc;
+        /// E12: an identity of `page`'s text block and its hidden bit, 0 without a block: while
+        /// it stays the same, so does `text_block(page)` (PageCanvas skips the copy, review M1).
+        fn text_stamp(self: &CanvasBackend, page: u32) -> u64;
         fn set_text_lines(
             self: &mut CanvasBackend,
             page: u32,
@@ -270,7 +273,8 @@ use crate::logic::canvas::{
     template_mesh, template_vertices,
 };
 use crate::logic::textstyle::{
-    ANCHOR_NOT_FOUND, AnchorRequest, Block, DEFAULT_WIDTH, block_of, face_of,
+    ANCHOR_NOT_FOUND, ANCHOR_UNRESOLVED, AnchorRequest, Block, DEFAULT_WIDTH, MAX_ANCHORS,
+    block_of, face_of,
 };
 
 /// Rendered tiles waiting for upload, all canvases together (spec §8.3: raster tiles, CPU, 64 MiB).
@@ -514,6 +518,9 @@ struct InkFrame {
     /// The page's typed text and its anchored groups' requests, for the Qt layout (E12): `None`
     /// for a page with neither.
     text: Option<Arc<Block>>,
+    /// `text`'s identity for `text_stamp`: from [`TEXT_STAMP`], kept while a later job of the page
+    /// builds an equal block (0 without one).
+    text_stamp: u64,
 }
 
 impl InkFrame {
@@ -528,6 +535,7 @@ impl InkFrame {
             anchors: Vec::new(),
             starts: Vec::new(),
             text: None,
+            text_stamp: 0,
         }
     }
 
@@ -556,6 +564,9 @@ impl InkFrame {
 /// window closed and opened on the same session, a recreated item) therefore takes its epochs from
 /// here, above any epoch a canvas set before, instead of starting at 1 again.
 static PAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Identities of text blocks (E12 `text_stamp`), from one rising counter, never 0.
+static TEXT_STAMP: AtomicU64 = AtomicU64::new(0);
 
 /// The part of a canvas the render router, the ink job and the session reach (`CanvasSink`).
 struct Shared {
@@ -658,6 +669,13 @@ impl Shared {
             let mut slot = lock(&self.frame);
             if self.ink_epoch.load(Ordering::Acquire) != epoch {
                 return false;
+            }
+            if frame.text.is_none()
+                && let Some(link) = self.link.upgrade()
+            {
+                // The page has no typed text (any more): export and thumbnails must not keep
+                // drawing an older layout of it (E12 review M2).
+                lock(&link.text_lines).remove(&page);
             }
             *slot = Some(Arc::new(frame));
             self.ink_changed.store(true, Ordering::Release);
@@ -1495,7 +1513,9 @@ impl CanvasBackend {
             .as_ref()
             .filter(|f| f.page == page)
             .is_some_and(|f| {
-                f.template_over_budget || f.ink.as_ref().is_some_and(|i| i.over_budget)
+                f.template_over_budget
+                    || f.ink.as_ref().is_some_and(|i| i.over_budget)
+                    || f.text.as_ref().is_some_and(|t| t.truncated)
             })
             || lock(&self.shared.images)
                 .as_ref()
@@ -1608,6 +1628,17 @@ impl CanvasBackend {
         let mut stored = lock(&link.text_lines);
         stored.insert(page, (Arc::new(laid_out.0), Arc::new(laid_out.1)));
         stored.retain(|p, _| p.abs_diff(page) <= TEXT_WINDOW);
+    }
+
+    fn text_stamp(&self, page: u32) -> u64 {
+        let stamp = lock(&self.shared.frame)
+            .as_ref()
+            .filter(|f| f.page == page && f.text.is_some())
+            .map_or(0, |f| f.text_stamp);
+        if stamp == 0 {
+            return 0;
+        }
+        (stamp << 1) | u64::from(self.hidden() & HIDE_TEXT != 0)
     }
 
     /// The text block of `page`'s published frame, if that frame has one.
@@ -1735,9 +1766,10 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
                         .iter()
                         .map(|m| needs_per_stroke(m).then(|| stroke_starts(&m.vertices)))
                         .collect();
-                    frame.text = text_frame(&scene, &ink);
+                    (frame.text, frame.text_stamp) =
+                        stamped(&shared, page, text_frame(&scene, &ink));
                     if let Some(block) = &frame.text {
-                        log_missing_anchors(&shared, page, block);
+                        log_text_limits(&shared, page, block, ink.anchored.len());
                     }
                     frame.ink = Some(ink);
                 }
@@ -1816,7 +1848,6 @@ fn text_frame(scene: &SceneView<'_>, ink: &PageInk) -> Option<Arc<Block>> {
     let anchors = ink
         .anchored
         .iter()
-        .take(crate::logic::textstyle::MAX_ANCHORS)
         .enumerate()
         .map(|(group, g)| AnchorRequest {
             group: u32::try_from(group).unwrap_or(u32::MAX),
@@ -1833,32 +1864,68 @@ fn text_frame(scene: &SceneView<'_>, ink: &PageInk) -> Option<Arc<Block>> {
         content_hash: 0,
         paragraphs: Vec::new(),
         anchors,
+        truncated: false,
     }))
 }
 
-/// Logs the anchored groups of `page` whose character the text does not have, once per page and
-/// text (ids only: never the text).
-fn log_missing_anchors(shared: &Shared, page: u32, block: &Block) {
+/// `block` with its `text_stamp`: the previous frame's block and stamp when that frame is of the
+/// same page and its block is equal (so an ink job that changed no text, a re-tessellation for
+/// zoom, a hidden layer, keeps the stamp and PageCanvas copies nothing), else a new stamp.
+fn stamped(shared: &Shared, page: u32, block: Option<Arc<Block>>) -> (Option<Arc<Block>>, u64) {
+    let Some(block) = block else {
+        return (None, 0);
+    };
+    if let Some(previous) = lock(&shared.frame).as_ref().filter(|f| f.page == page)
+        && let Some(text) = previous.text.as_ref().filter(|t| ***t == *block)
+    {
+        return (Some(Arc::clone(text)), previous.text_stamp);
+    }
+    (Some(block), TEXT_STAMP.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+/// Logs, once per page and text (E12 review M4; ids and counts only, never the text): the
+/// anchored groups whose character the text does not have (debug), text past the per-page limits
+/// (warning) and groups past [`MAX_ANCHORS`] (warning).
+fn log_text_limits(shared: &Shared, page: u32, block: &Block, groups: usize) {
     let mut missing = block
         .anchors
         .iter()
         .filter(|a| a.paragraph == ANCHOR_NOT_FOUND);
-    let Some(first) = missing.next() else {
+    let first = missing.next();
+    let unresolved = groups > MAX_ANCHORS;
+    if first.is_none() && !block.truncated && !unresolved {
         return;
-    };
+    }
     let mut logged = lock(&shared.text_logged);
     if *logged == Some((page, block.content_hash)) {
         return;
     }
     *logged = Some((page, block.content_hash));
     drop(logged);
-    tracing::debug!(
-        page,
-        missing = missing.count() + 1,
-        first_author = first.char_id.author,
-        first_counter = first.char_id.counter,
-        "typed-text anchor characters not found; their groups sit at their x origin, y 0"
-    );
+    if let Some(first) = first {
+        tracing::debug!(
+            page,
+            missing = missing.count() + 1,
+            first_author = first.char_id.author,
+            first_counter = first.char_id.counter,
+            "typed-text anchor characters not found; their groups sit at their x origin, y 0"
+        );
+    }
+    if block.truncated {
+        tracing::warn!(
+            page,
+            paragraphs = block.paragraphs.len(),
+            "typed text past the per-page limits is not laid out; the page is shown in part"
+        );
+    }
+    if unresolved {
+        tracing::warn!(
+            page,
+            groups,
+            limit = MAX_ANCHORS,
+            "anchored groups past the per-page limit sit at their x origin, y 0"
+        );
+    }
 }
 
 /// `block` as the C++ layout takes it (E15's export queue converts with it too).
@@ -1903,8 +1970,9 @@ pub(crate) fn block_desc(block: &Block) -> TextBlockDesc {
 
 /// The C++ layout's lines and anchor positions as export draws them: each line a `TextLine` (its
 /// face code through `face_of`), each anchor of a found character an `AnchorOffset` with the
-/// request's character and stored x origin (C++'s x is not trusted) and the layout's line top. A
-/// position for a group with no request, a second one for a group, a not-found request or a
+/// request's character and stored x origin (C++'s x is not trusted) and the layout's line top; a
+/// group past the lookup limit (`ANCHOR_UNRESOLVED`) at `(origin_x, 0)`, where the screen puts it.
+/// A position for a group with no request, a second one for a group, a not-found request or a
 /// non-finite top stores nothing; at most [`MAX_TEXT_LINES`] lines are kept (E15's export queue
 /// converts with it too).
 pub(crate) fn lines_from_desc(
@@ -1936,14 +2004,20 @@ pub(crate) fn lines_from_desc(
         if *done || req.group != pos.group || req.paragraph == ANCHOR_NOT_FOUND {
             continue;
         }
-        if !pos.y.is_finite() {
+        // A group past the lookup limit is stored where the screen puts it, (origin_x, 0).
+        let y = if req.paragraph == ANCHOR_UNRESOLVED {
+            0.0
+        } else {
+            pos.y
+        };
+        if !y.is_finite() {
             continue;
         }
         *done = true;
         offsets.push(AnchorOffset {
             char_id: req.char_id,
             x: req.origin_x,
-            y: pos.y,
+            y,
         });
     }
     (lines, offsets)
@@ -2230,6 +2304,7 @@ mod tests {
             template_over_budget: false,
             anchors: vec![-1; n],
             text: None,
+            text_stamp: 0,
         }
     }
 
@@ -3448,51 +3523,49 @@ mod tests {
 
     // --- typed text (E12) ---
 
-    /// The notebook `tests/cpp/tst_textlayout.cpp` opens with `seam_session` to lay out a page of
-    /// typed text through PageCanvas: the notebook of `seam_library(12, 2, 0, 0, 0)` with two pages
-    /// or more, all with typed text (`pl_format::fixtures::library` gives the second notebook text on every
-    /// page). C++ cannot list the seam library, so the test names it; this fails when the fixture
-    /// generator changes it.
-    const SEAM_TYPED_NOTEBOOK: &str = "967dba0b-719c-4f41-bd83-72918b2917c4";
+    /// The typed-text document `tests/cpp/tst_textlayout.cpp` and `tests/cpp/tst_canvas_gpu.cpp`
+    /// open: the one a seam library adds with [`crate::app_core::seams::WITH_TYPED_TEXT`]. C++
+    /// cannot list the seam library, so the tests name it; this fails when the fixture generator
+    /// changes it.
+    const SEAM_TYPED_TEXT: &str = "270e9702-2c08-410e-8387-01bd078e2378";
 
     #[test]
-    fn the_cpp_text_test_names_a_typed_text_seam_notebook() {
-        let shape = LibraryShape {
-            notebooks: 2,
-            pdfs: 0,
-            epubs: 0,
-            folders: 0,
-        };
-        let docs = pl_format::fixtures::library(12, &shape, &|_, _, _| Vec::new());
-        let typed: Vec<String> = docs
+    fn the_cpp_tests_name_the_typed_text_seam_document() {
+        let doc = crate::app_core::seams::typed_text_document().unwrap();
+        assert_eq!(doc.id.0.to_string(), SEAM_TYPED_TEXT);
+        let pages: Vec<RmFile> = doc
+            .files
             .iter()
-            .filter(|d| {
-                let rms: Vec<&(String, Vec<u8>)> =
-                    d.files.iter().filter(|(n, _)| n.ends_with(".rm")).collect();
-                // The C++ test turns to the second page too.
-                rms.len() >= 2
-                    && rms.iter().all(|(_, bytes)| {
-                        RmFile::parse(bytes)
-                            .ok()
-                            .and_then(|f| f.scene().ok().map(|s| s.text().is_some()))
-                            .unwrap_or(false)
-                    })
-            })
-            .map(|d| d.id.0.to_string())
+            .filter(|(n, _)| n.ends_with(".rm"))
+            .map(|(_, bytes)| RmFile::parse(bytes).unwrap())
             .collect();
-        assert!(
-            typed.iter().any(|id| id == SEAM_TYPED_NOTEBOOK),
-            "typed-text notebooks of seam_library(12, 2, 0, 0, 0): {typed:?}"
-        );
-        let cpp = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/cpp/tst_textlayout.cpp"
-        ))
-        .unwrap();
-        assert!(
-            cpp.contains(&format!("\"{SEAM_TYPED_NOTEBOOK}\"")),
-            "tst_textlayout.cpp names the notebook"
-        );
+        assert_eq!(pages.len(), 2);
+        // Page 1: the typed-text fixture (its anchored group and checked checkbox); page 2 a
+        // different text, so a test can tell the two layouts apart.
+        let paragraphs = |f: &RmFile| f.scene().unwrap().text().map(|t| t.paragraphs.len());
+        assert_eq!(paragraphs(&pages[0]), Some(10));
+        assert_eq!(paragraphs(&pages[1]), Some(2));
+        assert_eq!(ink_of_file(&pages[0]).anchored.len(), 1);
+        // The seed bit the C++ tests set (`kWithTypedText`).
+        assert_eq!(crate::app_core::seams::WITH_TYPED_TEXT, 1 << 62);
+        for test in ["tst_textlayout.cpp", "tst_canvas_gpu.cpp"] {
+            let cpp = std::fs::read_to_string(format!(
+                "{}/../../tests/cpp/{test}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            assert!(
+                cpp.contains(&format!("\"{SEAM_TYPED_TEXT}\"")),
+                "{test} names the document"
+            );
+            assert!(cpp.contains("kWithTypedText = "), "{test}");
+            assert!(cpp.contains(") << 62;"), "{test}: the seed bit");
+        }
+    }
+
+    fn ink_of_file(file: &RmFile) -> PageInk {
+        let scene = file.scene().unwrap();
+        pl_render::ink::tessellate_page(&scene, &pl_render::pens::PenRegistry::builtin(), 0.25, 1)
     }
 
     /// The typed-text fixture's file (the scene borrows it).
@@ -3503,18 +3576,13 @@ mod tests {
     /// The fixture's text block, as the ink job builds it.
     fn typed_block(file: &RmFile) -> Arc<Block> {
         let scene = file.scene().unwrap();
-        let ink = pl_render::ink::tessellate_page(
-            &scene,
-            &pl_render::pens::PenRegistry::builtin(),
-            0.25,
-            1,
-        );
-        text_frame(&scene, &ink).expect("a page with typed text has a block")
+        text_frame(&scene, &ink_of_file(file)).expect("a page with typed text has a block")
     }
 
     fn text_frame_of(page: u32, block: Arc<Block>) -> InkFrame {
         let mut f = frame(page, page_ink(Vec::new()), Vec::new());
         f.text = Some(block);
+        f.text_stamp = TEXT_STAMP.fetch_add(1, Ordering::AcqRel) + 1;
         f
     }
 
@@ -3581,6 +3649,47 @@ mod tests {
     }
 
     #[test]
+    fn text_stamps_change_only_with_the_block_or_the_hidden_bit() {
+        let link = pdf_link(3);
+        let b = backend(&link);
+        assert_eq!(b.text_stamp(0), 0, "no frame");
+        let file = typed_file(3);
+        let block = typed_block(&file);
+        let (text, stamp) = stamped(&b.shared, 1, Some(Arc::clone(&block)));
+        assert!(stamp != 0);
+        let mut f = frame(1, page_ink(Vec::new()), Vec::new());
+        (f.text, f.text_stamp) = (text, stamp);
+        assert!(b.shared.publish(f, 0, None));
+        let first = b.text_stamp(1);
+        assert!(first != 0);
+        assert_eq!(b.text_stamp(0), 0, "another page");
+        // A later job of the page that built an equal block (a zoom, a layer toggle) keeps it.
+        let (again, same) = stamped(&b.shared, 1, Some(Arc::new((*block).clone())));
+        assert_eq!(same, stamp);
+        assert!(
+            Arc::ptr_eq(again.as_ref().unwrap(), &block),
+            "the kept block"
+        );
+        // The hidden bit is part of the stamp; another bit is not.
+        link.hidden.store(HIDE_TEXT, Ordering::Release);
+        assert_eq!(b.text_stamp(1), first | 1);
+        link.hidden.store(HIDE_TEMPLATE, Ordering::Release);
+        assert_eq!(b.text_stamp(1), first);
+        // Changed text: a new stamp; another page or no block: none kept.
+        let edited = typed_block(&typed_file(3));
+        let mut other = (*edited).clone();
+        other.paragraphs[0].runs[0].0.push('!');
+        let (_, changed) = stamped(&b.shared, 1, Some(Arc::new(other)));
+        assert!(changed != stamp && changed != 0);
+        let (_, elsewhere) = stamped(&b.shared, 2, Some(edited));
+        assert!(elsewhere != stamp);
+        assert!(matches!(stamped(&b.shared, 1, None), (None, 0)));
+        // A page without a block has no stamp.
+        assert!(b.shared.publish(InkFrame::empty(1), 0, None));
+        assert_eq!(b.text_stamp(1), 0);
+    }
+
+    #[test]
     fn text_frames_cover_text_pages_and_pages_of_anchors_only() {
         let file = typed_file(3);
         let scene = file.scene().unwrap();
@@ -3594,7 +3703,7 @@ mod tests {
         // Groups hanging off text the page does not have: requests only, each not found.
         ink.anchored = vec![anchor_group(5, -460.0), anchor_group(6, 12.0)];
         let block = text_frame(&pen_scene, &ink).expect("anchored groups alone");
-        assert!(block.paragraphs.is_empty());
+        assert!(block.paragraphs.is_empty() && !block.truncated);
         let reqs: Vec<(u32, u32, f32)> = block
             .anchors
             .iter()
@@ -3612,7 +3721,7 @@ mod tests {
         let mut b = backend(&link);
         let file = typed_file(3);
         let mut block = (*typed_block(&file)).clone();
-        // A second group the text does not have, and a third.
+        // A group the text does not have, a third, and one past the lookup limit.
         block.anchors.push(AnchorRequest {
             group: 1,
             paragraph: ANCHOR_NOT_FOUND,
@@ -3629,6 +3738,16 @@ mod tests {
                 counter: 77,
             },
             origin_x: -3.5,
+        });
+        block.anchors.push(AnchorRequest {
+            group: 3,
+            paragraph: ANCHOR_UNRESOLVED,
+            offset: 0,
+            char_id: pl_format::crdt::CrdtId {
+                author: 1,
+                counter: 78,
+            },
+            origin_x: 21.0,
         });
         let block = Arc::new(block);
         // No frame for the page: nothing is stored.
@@ -3662,8 +3781,11 @@ mod tests {
                 pos(0, 999.0, 1234.5),
                 // A group whose character the text does not have keeps the fallback.
                 pos(1, 7.0, 0.0),
-                // A second answer for group 0, and one for no group, are ignored.
+                // A second answer for group 0 is ignored.
                 pos(0, 0.0, 1.0),
+                // A group past the lookup limit is stored where the screen puts it.
+                pos(3, 21.0, 555.0),
+                // One for no group is ignored.
                 pos(9, 0.0, 1.0),
             ],
         );
@@ -3692,11 +3814,18 @@ mod tests {
         );
         assert_eq!(
             *stored.1,
-            vec![AnchorOffset {
-                char_id: block.anchors[0].char_id,
-                x: -460.0,
-                y: 1234.5,
-            }]
+            vec![
+                AnchorOffset {
+                    char_id: block.anchors[0].char_id,
+                    x: -460.0,
+                    y: 1234.5,
+                },
+                AnchorOffset {
+                    char_id: block.anchors[3].char_id,
+                    x: 21.0,
+                    y: 0.0,
+                },
+            ]
         );
         // A non-finite top stores nothing; anchors arrive only for the requests there are.
         b.set_text_lines(
@@ -3719,6 +3848,29 @@ mod tests {
         let mut kept: Vec<u32> = lock(&link.text_lines).keys().copied().collect();
         kept.sort_unstable();
         assert_eq!(kept, [5, 6, 7], "page 7 laid out last: 5..=9 kept");
+        // A page that loses its block (a newer version without typed text) drops its lines, so
+        // export and thumbnails stop drawing them (review M2); the others stay.
+        assert!(b.shared.publish(InkFrame::empty(6), 0, None));
+        let mut kept: Vec<u32> = lock(&link.text_lines).keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [5, 7]);
+    }
+
+    #[test]
+    fn a_truncated_block_makes_the_page_partial() {
+        let link = pdf_link(3);
+        let b = backend(&link);
+        let file = typed_file(3);
+        let mut block = (*typed_block(&file)).clone();
+        assert!(
+            b.shared
+                .publish(text_frame_of(1, Arc::new(block.clone())), 0, None)
+        );
+        assert!(!b.page_partial(1), "a whole block (positive control)");
+        block.truncated = true;
+        assert!(b.shared.publish(text_frame_of(1, Arc::new(block)), 0, None));
+        assert!(b.page_partial(1));
+        assert!(!b.page_partial(0), "another page");
     }
 
     #[test]
@@ -3731,8 +3883,20 @@ mod tests {
         assert!(anchors.is_empty());
     }
 
+    fn logs_of(f: impl FnOnce()) -> String {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(lock(&capture.0).clone()).unwrap()
+    }
+
     #[test]
-    fn anchors_not_found_are_logged_once_per_page_with_ids_only() {
+    fn text_limits_are_logged_once_per_page_with_ids_and_counts_only() {
         let link = pdf_link(3);
         let b = backend(&link);
         let file = typed_file(3);
@@ -3743,35 +3907,132 @@ mod tests {
             anchor_group(4242, 1.0),
         ];
         let block = text_frame(&scene, &ink).unwrap();
-        let capture = Capture::default();
-        let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_missing_anchors(&b.shared, 1, &block);
-            log_missing_anchors(&b.shared, 1, &block);
-            log_missing_anchors(&b.shared, 2, &block);
+        let logged = logs_of(|| {
+            log_text_limits(&b.shared, 1, &block, 2);
+            log_text_limits(&b.shared, 1, &block, 2);
+            log_text_limits(&b.shared, 2, &block, 2);
         });
-        let logged = String::from_utf8(lock(&capture.0).clone()).unwrap();
         assert_eq!(logged.lines().count(), 2, "once per page: {logged}");
         assert!(logged.contains("missing=2"), "{logged}");
         assert!(logged.contains("first_counter=281474976710654"), "{logged}");
-        for word in ["Synthetic", "notebook", "Plain", "task"] {
-            assert!(!logged.contains(word), "no text in the log: {logged}");
+        // A cut block and groups past the lookup limit: one warning each, once per page and text.
+        let mut cut = (*typed_block(&file)).clone();
+        cut.truncated = true;
+        let logged = logs_of(|| {
+            for _ in 0..3 {
+                log_text_limits(&b.shared, 3, &cut, MAX_ANCHORS + 1);
+            }
+        });
+        assert_eq!(logged.lines().count(), 2, "{logged}");
+        assert!(
+            logged.contains("paragraphs=10") && logged.contains("groups=65537"),
+            "{logged}"
+        );
+        for logged in [&logged] {
+            for word in ["Synthetic", "notebook", "Plain", "task"] {
+                assert!(!logged.contains(word), "no text in the log: {logged}");
+            }
         }
-        // A page whose anchors are all found logs nothing.
+        // A whole page whose anchors are all found logs nothing.
         let quiet = typed_block(&file);
-        let capture = Capture::default();
-        let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || log_missing_anchors(&b.shared, 0, &quiet));
-        assert!(lock(&capture.0).is_empty());
+        assert!(logs_of(|| log_text_limits(&b.shared, 0, &quiet, 1)).is_empty());
+    }
+
+    /// pl-render's export is the reference for typed text (controller ruling, E12 review I3 and
+    /// M7): the screen lays a tab out as the face's .notdef glyph (as U+E000, which no bundled face
+    /// maps) and a soft hyphen as Source Serif 4's hyphen or, in IBM Plex Sans, as U+200B, because
+    /// pl-render draws them so. This pins pl-render's side with the bundled fonts: each pair of
+    /// lines rasterises to the same pixels.
+    #[test]
+    fn the_export_draws_tabs_and_soft_hyphens_as_the_screen_lays_them_out() {
+        use pl_render::export::{ExportPage, render_page_cpu};
+        use pl_render::geom::{NOTE_H, NOTE_W, PageGeometry};
+        use pl_render::vector::FontFace;
+        let fonts = crate::app_core::fonts::font_set(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/fonts"
+        )));
+        assert_eq!(fonts.files.len(), 10, "every typed-text face bundled");
+        let pens = pl_render::pens::PenRegistry::builtin();
+        let raster = |face: FontFace, text: &str| {
+            let page = ExportPage {
+                desc: PageDescriptor {
+                    doc: DocKey(1),
+                    page: PageId(uuid::Uuid::nil()),
+                    number: 1,
+                    geometry: PageGeometry::note(NOTE_W, NOTE_H),
+                    rm: None,
+                    template: None,
+                    background: Background::None,
+                },
+                rm_bytes: None,
+                template: None,
+                text: vec![TextLine {
+                    x: -400.0,
+                    baseline_y: 200.0,
+                    size_px: 64.0,
+                    font: face,
+                    text: text.to_owned(),
+                    strike: false,
+                }],
+                hide_template: false,
+                anchors: Vec::new(),
+                images: Vec::new(),
+            };
+            render_page_cpu(&page, &pens, &fonts, None, 702)
+                .unwrap()
+                .data
+        };
+        let plex = [
+            FontFace::PlexRegular,
+            FontFace::PlexBold,
+            FontFace::PlexItalic,
+            FontFace::PlexBoldItalic,
+            FontFace::PlexMedium,
+            FontFace::PlexMediumItalic,
+        ];
+        let serif = [
+            FontFace::SerifRegular,
+            FontFace::SerifBold,
+            FontFace::SerifItalic,
+            FontFace::SerifBoldItalic,
+        ];
+        for face in plex.iter().chain(&serif) {
+            // No bundled face maps U+0009 (nor U+E000): pl-render draws its .notdef glyph, with
+            // that glyph's advance, which is what the screen draws for both.
+            assert!(
+                raster(*face, "ab\tcd") == raster(*face, "ab\u{E000}cd"),
+                "{face:?}: a tab is the face's .notdef"
+            );
+            assert!(
+                raster(*face, "ab\tcd") != raster(*face, "ab cd"),
+                "{face:?}: not a space (positive control)"
+            );
+            assert!(
+                raster(*face, "ab\tcd") != raster(*face, "abcd"),
+                "{face:?}: positive control"
+            );
+        }
+        for face in plex {
+            assert!(
+                raster(face, "ab\u{AD}cd") == raster(face, "ab\u{200B}cd"),
+                "{face:?}: a soft hyphen is zero-width and empty"
+            );
+            assert!(
+                raster(face, "ab\u{AD}cd") == raster(face, "abcd"),
+                "{face:?}"
+            );
+        }
+        for face in serif {
+            assert!(
+                raster(face, "ab\u{AD}cd") == raster(face, "ab-cd"),
+                "{face:?}: a soft hyphen is the hyphen"
+            );
+            assert!(
+                raster(face, "ab\u{AD}cd") != raster(face, "abcd"),
+                "{face:?}"
+            );
+        }
     }
 
     /// The pages the C++ GPU tests draw on the GPU and compare with pl-render's CPU raster

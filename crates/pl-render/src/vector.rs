@@ -37,6 +37,8 @@ mod scene;
 pub(crate) mod text;
 
 pub(crate) use scene::build;
+/// The strike bar of a struck typed-text line (E12 draws the screen's from the same numbers).
+pub use text::{STRIKE_CENTRE, STRIKE_HALF};
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::ops::Range;

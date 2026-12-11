@@ -3,6 +3,7 @@
 
 #include <QtCore/QHashFunctions>
 #include <QtCore/QList>
+#include <QtCore/QTextBoundaryFinder>
 #include <QtGui/QFontMetricsF>
 #include <QtGui/QTextCharFormat>
 #include <QtGui/QTextOption>
@@ -29,7 +30,8 @@ struct StyleRow
 // the_cpp_tables_match_this_file reads the two blocks below and fails when they differ.
 // clang-format off
 // BEGIN STYLE TABLE: code, family, weight, bold weight, size, top margin, pitch (STYLES); INDENT,
-// DEFAULT_WIDTH, MAX_WIDTH, MAX_COORD.
+// DEFAULT_WIDTH, MAX_WIDTH, MAX_COORD, MIN_WIDTH, MAX_PARAGRAPHS, MAX_LINES; pl-render's
+// vector::{STRIKE_CENTRE, STRIKE_HALF} (the export's strike bar, which the screen draws too).
 constexpr StyleRow kStyles[4] = {
     {0, "Source Serif 4", 400, 700, 64.0F, 88.0F, 75.50F},
     {1, "Source Serif 4", 400, 700, 46.0F, 56.0F, 54.27F},
@@ -40,6 +42,11 @@ constexpr float kIndent = 48.0F;
 constexpr float kDefaultWidth = 936.0F;
 constexpr float kMaxWidth = 65536.0F;
 constexpr float kMaxCoord = 1.0e6F;
+constexpr float kMinWidth = 96.0F;
+constexpr std::size_t kMaxParagraphs = 4096;
+constexpr std::size_t kMaxLines = 16384;
+constexpr float kStrikeCentre = 0.3F;
+constexpr float kStrikeHalf = 0.025F;
 // END STYLE TABLE
 // BEGIN FACE TABLE: face_code by [style code 0-6][bold][italic], codes in FontFace order.
 constexpr std::uint8_t kFaces[7][2][2] = {
@@ -95,16 +102,52 @@ QFont markerFont(int code)
     return TextLayoutEngine::font(kBody, false, false);
 }
 
-// Typed text as plain text: line and paragraph separators and other control characters (which Qt
-// would break a line at, or draw as nothing) become spaces, one UTF-16 unit for one, so every
-// offset stays; a tab stays a tab (stops every 48 px).
-QString plainText(const rust::String &s)
+// The character a tab is laid out as: no bundled face maps U+E000 (nor U+0009), so both draw the
+// face's own .notdef glyph with its advance, as pl-render does for a tab. Qt is kept from falling
+// back to another font for it (build()).
+constexpr char16_t kNotdef = 0xE000;
+// The longest stretch without a line-break opportunity laid out word by word. Qt's
+// WrapAtWordBoundaryOrAnywhere scans to the end of a word for every line it breaks inside it, so a
+// hostile 131,072-character word took 6.6 s on the GUI thread (measured); a paragraph holding a
+// longer stretch wraps anywhere instead (as Qt does inside such a word anyway).
+constexpr int kMaxWord = 1024;
+
+// The longest stretch of `text` between two line-break opportunities (Qt's own line breaking,
+// UAX #14), in UTF-16 units.
+int longestWord(const QString &text)
+{
+    QTextBoundaryFinder breaks(QTextBoundaryFinder::Line, text);
+    int longest = 0;
+    int last = 0;
+    for (qsizetype at = breaks.toNextBoundary(); at != -1; at = breaks.toNextBoundary()) {
+        longest = std::max(longest, int(at) - last);
+        last = int(at);
+    }
+    return std::max(longest, int(text.size()) - last);
+}
+
+// Typed text as plain text, laid out as pl-render's export draws it (the reference, controller
+// ruling on E12 review I3), one UTF-16 unit for one so every offset stays:
+// - a tab is the face's .notdef glyph with that glyph's advance (no bundled face maps U+0009, and
+//   pl-render draws what the face maps): laid out as kNotdef, without font fallback;
+// - a soft hyphen is what the face maps U+00AD to: Source Serif 4 its hyphen glyph (the same glyph
+//   as U+002D, drawn everywhere), IBM Plex Sans a zero-width empty glyph, laid out here as U+200B
+//   (zero width, empty in Plex too, and never a hyphen at a line end);
+// - line and paragraph separators and other control characters (which Qt would break a line at)
+//   are spaces.
+// crates/pl_bridge/src/canvas.rs pins pl-render's side (the_export_draws_tabs_and_soft_hyphens_as_
+// the_screen_lays_them_out).
+QString plainText(const rust::String &s, bool serif)
 {
     QString t = QString::fromUtf8(s.data(), qsizetype(s.size()));
     for (QChar &c : t) {
         const char16_t u = c.unicode();
-        if ((u < 0x20 && u != u'\t') || u == 0x7F || u == 0x85 || u == 0x2028 || u == 0x2029) {
+        if (u == u'\t') {
+            c = QChar(kNotdef);
+        } else if (u < 0x20 || u == 0x7F || u == 0x85 || u == 0x2028 || u == 0x2029) {
             c = QLatin1Char(' ');
+        } else if (u == 0xAD) {
+            c = serif ? QChar(u'-') : QChar(u'\u200B');
         }
     }
     return t;
@@ -121,14 +164,24 @@ float finiteOr(float v, float fallback)
     return std::isfinite(v) ? v : fallback;
 }
 
-// QTextLine::lineForTextPosition, with the last line for the end of the text.
+// The line holding UTF-16 position `pos`: the last line starting at or before it (a binary search,
+// so an anchor costs O(log lines)); the last laid-out line for text past it; invalid without lines.
 QTextLine lineAt(const QTextLayout &layout, int pos)
 {
-    QTextLine line = layout.lineForTextPosition(pos);
-    if (!line.isValid() && layout.lineCount() > 0) {
-        line = layout.lineAt(pos <= 0 ? 0 : layout.lineCount() - 1);
+    int lo = 0;
+    int hi = layout.lineCount() - 1;
+    if (hi < 0) {
+        return {};
     }
-    return line;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (layout.lineAt(mid).textStart() <= pos) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return layout.lineAt(lo);
 }
 
 } // namespace
@@ -156,7 +209,9 @@ struct TextLayoutEngine::Paragraph
     // The UTF-16 start of each character plus the end; empty when every character is one unit.
     std::vector<int> charStart;
     float indent = 0.0F;
-    int lineCount = 1;
+    int lineCount = 1; // lines it takes (an empty paragraph takes one)
+    int linesMade = 0; // lines Qt laid out (counted against kMaxLines)
+    bool complete = true; // every character laid out (false past kMaxLines)
     float top = 0.0F; // the first line's top, page units
 
     bool sameLayout(const Paragraph &o) const
@@ -197,8 +252,9 @@ Paragraph describe(const paperline::bridge::ParagraphDesc &desc, float width)
     p.level = desc.level;
     p.checked = p.style == kCheckbox && desc.checked;
     p.width = width;
+    const bool serif = p.style <= 1;
     for (const paperline::bridge::RunDesc &run : desc.runs) {
-        const QString t = plainText(run.text);
+        const QString t = plainText(run.text, serif);
         if (t.isEmpty()) {
             continue;
         }
@@ -232,36 +288,63 @@ Paragraph describe(const paperline::bridge::ParagraphDesc &desc, float width)
     return p;
 }
 
-std::unique_ptr<QTextLayout> build(Paragraph &p)
+// Lays out `p` in at most `maxLines` lines (the rest of its text is left out: `p.complete` false).
+std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines)
 {
     auto layout
         = std::make_unique<QTextLayout>(p.text, TextLayoutEngine::font(p.style, false, false));
     QList<QTextLayout::FormatRange> formats;
     formats.reserve(qsizetype(p.runs.size()));
     for (const auto &run : p.runs) {
-        QTextLayout::FormatRange range;
-        range.start = run.start;
-        range.length = run.length;
-        range.format.setFont(TextLayoutEngine::font(p.style, run.bold, run.italic));
-        if (p.struck()) {
-            range.format.setFontStrikeOut(true);
+        const QFont font = TextLayoutEngine::font(p.style, run.bold, run.italic);
+        // Each kNotdef (a tab) gets a range of its own whose font never falls back, so Qt draws
+        // the face's .notdef as pl-render does; the rest of the run keeps Qt's fallback (§8.9).
+        QFont notdef = font;
+        notdef.setStyleStrategy(QFont::NoFontMerging);
+        int from = run.start;
+        const int end = run.start + run.length;
+        const auto add = [&formats](int start, int length, const QFont &f) {
+            if (length > 0) {
+                QTextLayout::FormatRange range;
+                range.start = start;
+                range.length = length;
+                range.format.setFont(f);
+                formats.append(range);
+            }
+        };
+        for (int i = run.start; i < end; ++i) {
+            if (p.text.at(i) == QChar(kNotdef)) {
+                add(from, i - from, font);
+                add(i, 1, notdef);
+                from = i + 1;
+            }
         }
-        formats.append(range);
+        add(from, end - from, font);
     }
     layout->setFormats(formats);
     QTextOption option;
-    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-    option.setTabStopDistance(kIndent);
+    option.setWrapMode(longestWord(p.text) > kMaxWord ? QTextOption::WrapAnywhere
+                                                      : QTextOption::WrapAtWordBoundaryOrAnywhere);
     // Unhinted, unrounded advances: the layout is in page units and only scaled for the screen,
     // and pl-render's export draws the fonts' design advances too.
     option.setUseDesignMetrics(true);
     layout->setTextOption(option);
     layout->setCacheEnabled(true);
     const qreal pitch = styleRow(p.style).pitch;
-    const qreal lineWidth = std::max(qreal(p.width - p.indent), qreal(1.0));
+    const qreal lineWidth = std::max(qreal(p.width - p.indent), qreal(kIndent));
     int k = 0;
+    p.complete = true;
     layout->beginLayout();
     for (;;) {
+        if (std::size_t(k) >= maxLines) {
+            // The line budget is spent: the rest of this paragraph is not laid out.
+            const int n = layout->lineCount();
+            p.complete = p.text.isEmpty()
+                || (n > 0
+                    && layout->lineAt(n - 1).textStart() + layout->lineAt(n - 1).textLength()
+                        >= p.text.size());
+            break;
+        }
         QTextLine line = layout->createLine();
         if (!line.isValid()) {
             break;
@@ -271,6 +354,7 @@ std::unique_ptr<QTextLayout> build(Paragraph &p)
         ++k;
     }
     layout->endLayout();
+    p.linesMade = k;
     // An empty paragraph (a blank line) still takes one line.
     p.lineCount = std::max(k, 1);
     return layout;
@@ -294,6 +378,8 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
     m_markers.clear();
     m_lines.clear();
     m_anchors.clear();
+    m_strikes.clear();
+    m_truncated = false;
     std::unordered_multimap<std::size_t, std::size_t> cached;
     cached.reserve(oldParagraphs.size());
     for (std::size_t i = 0; i < oldParagraphs.size(); ++i) {
@@ -301,34 +387,47 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
     }
 
     const float width = std::isfinite(block.width) && block.width > 0.0F
-        ? std::min(block.width, kMaxWidth)
+        ? std::clamp(block.width, kMinWidth, kMaxWidth)
         : kDefaultWidth;
     const float x = std::clamp(finiteOr(block.x, 0.0F), -kMaxCoord, kMaxCoord);
     const float y = std::clamp(finiteOr(block.y, 0.0F), -kMaxCoord, kMaxCoord);
 
     // Paragraphs: the first line of each sits at the running y plus its block top margin; the
-    // paragraph advances y by lines × pitch.
-    m_layouts.reserve(block.paragraphs.size());
-    m_paragraphs.reserve(block.paragraphs.size());
+    // paragraph advances y by lines × pitch. At most kMaxParagraphs paragraphs and kMaxLines lines
+    // (logic::textstyle's bounds: GUI-thread work per page): past either, the rest is not laid out.
+    const std::size_t paragraphs = std::min(block.paragraphs.size(), kMaxParagraphs);
+    m_truncated = block.paragraphs.size() > paragraphs;
+    m_layouts.reserve(paragraphs);
+    m_paragraphs.reserve(paragraphs);
+    std::size_t linesLeft = kMaxLines;
     float running = y;
-    for (const paperline::bridge::ParagraphDesc &desc : block.paragraphs) {
-        Paragraph p = describe(desc, width);
+    for (std::size_t i = 0; i < paragraphs; ++i) {
+        if (linesLeft == 0) {
+            m_truncated = true;
+            break;
+        }
+        Paragraph p = describe(block.paragraphs[i], width);
         std::unique_ptr<QTextLayout> layout;
         const auto [first, last] = cached.equal_range(p.hash);
         for (auto it = first; it != last; ++it) {
             const Paragraph &old = oldParagraphs[it->second];
-            if (oldLayouts[it->second] && old.sameLayout(p)) {
+            // A cached layout is reused whole: only a complete one that fits the line budget.
+            if (oldLayouts[it->second] && old.complete && std::size_t(old.linesMade) <= linesLeft
+                && old.sameLayout(p)) {
                 layout = std::move(oldLayouts[it->second]);
                 p.lineCount = old.lineCount;
+                p.linesMade = old.linesMade;
                 break;
             }
         }
         if (layout) {
             ++m_hits;
         } else {
-            layout = build(p);
+            layout = build(p, linesLeft);
             ++m_misses;
         }
+        linesLeft -= std::min(linesLeft, std::size_t(p.linesMade));
+        m_truncated = m_truncated || !p.complete;
         const StyleRow &s = styleRow(p.style);
         p.top = running + s.topMargin;
         layout->setPosition(QPointF(x, p.top));
@@ -426,6 +525,13 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
                 d.face = kFaces[p.style][seg.bold ? 1 : 0][seg.italic ? 1 : 0];
                 d.text = toRust(QStringView(p.text).sliced(a, b - a));
                 d.strike = p.struck();
+                if (d.strike && x1 != x0) {
+                    // pl-render's bar: STRIKE_CENTRE × size above the baseline, 2 × STRIKE_HALF
+                    // × size thick, along the segment.
+                    const qreal half = qreal(kStrikeHalf * s.sizePx);
+                    const qreal mid = qreal(baseline) - qreal(kStrikeCentre * s.sizePx);
+                    m_strikes.emplace_back(d.x, mid - half, std::abs(x1 - x0), 2.0 * half);
+                }
                 m_lines.push_back(std::move(d));
             }
         }
@@ -467,6 +573,16 @@ const std::vector<std::unique_ptr<QTextLayout>> &TextLayoutEngine::layouts() con
 const std::vector<std::unique_ptr<QTextLayout>> &TextLayoutEngine::markerLayouts() const
 {
     return m_markers;
+}
+
+const std::vector<QRectF> &TextLayoutEngine::strikes() const
+{
+    return m_strikes;
+}
+
+bool TextLayoutEngine::truncated() const
+{
+    return m_truncated;
 }
 
 std::vector<QRectF> TextLayoutEngine::rects(int paragraph, int start, int length) const
@@ -513,4 +629,6 @@ void TextLayoutEngine::clear()
     m_markers.clear();
     m_lines.clear();
     m_anchors.clear();
+    m_strikes.clear();
+    m_truncated = false;
 }

@@ -192,6 +192,76 @@ private slots:
         QCOMPARE(misses, 12);
     }
 
+    void bench_strikes()
+    {
+        const auto engine = laidOut();
+        std::size_t n = 0;
+        QBENCHMARK {
+            n = engine->strikes().size();
+        }
+        QVERIFY(n >= 3); // the checked checkbox's three runs, over one line or more
+    }
+
+    void bench_truncated()
+    {
+        const auto engine = laidOut();
+        bool truncated = true;
+        QBENCHMARK {
+            truncated = engine->truncated();
+        }
+        QVERIFY(!truncated);
+    }
+
+    void bench_layout_at_the_paragraph_limit()
+    {
+        // The worst case per page the limits allow (E12 review I2): 4,096 list items, each a
+        // layout and a marker layout. Measured cold, as a page's first layout is.
+        TextBlockDesc b;
+        b.present = true;
+        b.x = -468.0f;
+        b.y = 234.0f;
+        b.width = 936.0f;
+        for (int i = 0; i < 4096; ++i) {
+            ParagraphDesc p;
+            p.style = 5;
+            RunDesc run;
+            run.text = rust::String(words(quint32(i + 1), 8).toStdString());
+            p.runs.push_back(std::move(run));
+            b.paragraphs.push_back(std::move(p));
+        }
+        std::size_t layouts = 0;
+        bool truncated = true;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            layouts = engine.layouts().size();
+            truncated = engine.truncated();
+        }
+        QCOMPARE(layouts, std::size_t(4096));
+        QVERIFY(!truncated);
+    }
+
+    void bench_layout_at_the_line_limit()
+    {
+        // One paragraph cut at 16,384 lines (MAX_LINES) at the narrowest width (MIN_WIDTH).
+        TextBlockDesc b;
+        b.present = true;
+        b.width = 96.0f;
+        ParagraphDesc p;
+        p.style = 3;
+        RunDesc run;
+        run.text = rust::String(std::string(std::size_t(16384) * 8, 'x'));
+        p.runs.push_back(std::move(run));
+        b.paragraphs.push_back(std::move(p));
+        std::size_t lines = 0;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            lines = engine.lines().size();
+        }
+        QCOMPARE(lines, std::size_t(16384));
+    }
+
     void bench_clear()
     {
         const TextBlockDesc block = corpusBlock();
