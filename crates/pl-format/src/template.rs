@@ -859,6 +859,31 @@ mod tests {
         );
     }
 
+    /// RUSTSEC-2026-0650 (`raw_value_trigger`): the advisory's 400 layers are over `MAX_TEMPLATE_BYTES`,
+    /// but the deepest input under it (310 layers at 1 MiB) is far deeper than a 2 MiB stack survived with
+    /// serde_json 1.0.154 and `raw_value` (76 layers optimised), so the bound alone would not have stopped
+    /// it. Parsed on a product thread's stack: the key is plain data here, a template without items; with
+    /// `raw_value` on, 1.0.157 refuses it.
+    #[test]
+    #[cfg_attr(miri, ignore = "starts a child process")]
+    fn rustsec_2026_0650_nested_raw_values_return_cleanly() {
+        use crate::raw_value_trigger::{by_feature, deepest, on_parse_stack, ran_in_child, wrap};
+        if ran_in_child("template::tests::rustsec_2026_0650_nested_raw_values_return_cleanly") {
+            return;
+        }
+        let (layers, input) = deepest(|t| t.len() <= MAX_TEMPLATE_BYTES);
+        println!("template: {layers} layers, {} bytes", input.len());
+        assert_eq!(
+            Template::parse(wrap(&input).as_bytes()).err(),
+            Some(FormatError::TooLarge),
+            "one more layer is over the bound"
+        );
+        let prims = on_parse_stack(move || -> Result<usize, FormatError> {
+            Ok(Template::parse(input.as_bytes())?.evaluate(&RM2)?.len())
+        });
+        assert_eq!(prims, by_feature(Ok(0), Err(FormatError::Json)));
+    }
+
     // Fix round 1.
 
     /// Every expression a parsed template holds.

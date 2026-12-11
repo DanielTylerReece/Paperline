@@ -884,6 +884,46 @@ macro_rules! cases {
                 },
                 run: |p: &(pl_render::export::RgbaImage, pl_render::export::RgbaImage)| pl_render::golden::ssim(&p.0, &p.1),
             }
+            // Task C11b: the calibration harness. `fit_pen` has no case (bench-exempt.toml: its
+            // grid search alone renders a full page 81 times).
+            calib_guide_layout => pl_render::golden::calib::guide_layout {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::golden::calib::guide_layout() },
+            }
+            calib_guide_pages => pl_render::golden::calib::guide_pages {
+                // Ten note pages: one grey rectangle and three label lines per box, plus a title.
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::golden::calib::guide_pages() },
+            }
+            calib_crops => pl_render::golden::calib::crops {
+                // The pen matrix (9 pens × 14 colours × 3 presets, 24 points each), grouped
+                // without a guide into one crop per tool and width.
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::crops(rm, None),
+            }
+            calib_crop_image => pl_render::golden::calib::crop_image {
+                // A white 1404 × 1872 page raster built in setup and borrowed; one 200 × 200 crop.
+                setup: pl_render::export::RgbaImage { width: 1404, height: 1872, data: vec![255; 1404 * 1872 * 4], approximated: false },
+                run: |img: &pl_render::export::RgbaImage| pl_render::golden::calib::crop_image(img, pl_render::geom::Rect { x: -100.0, y: 800.0, w: 200.0, h: 200.0 }, 1404.0),
+            }
+            calib_scrub_rm => pl_render::golden::calib::scrub_rm {
+                // The pen matrix page: checked, its author table re-encoded, re-parsed.
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::scrub_rm(rm),
+            }
+            calib_note_page => pl_render::golden::calib::note_page {
+                setup: pl_format::fixtures::pen_matrix_page(1),
+                run: |rm: &Vec<u8>| pl_render::golden::calib::note_page(rm),
+            }
+            calib_fit_order => pl_render::golden::calib::fit_order {
+                // The bundled pen file and the pen matrix page (nine pens): the tools to fit, one
+                // per pen, erasers last. Devices are not read: an empty raster stands in.
+                setup: (
+                    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pen-models.toml")).unwrap(),
+                    vec![pl_render::golden::calib::CalibPage { rm: pl_format::fixtures::pen_matrix_page(1), device: pl_render::export::RgbaImage { width: 0, height: 0, data: Vec::new(), approximated: false } }],
+                ),
+                run: |p: &(String, Vec<pl_render::golden::calib::CalibPage>)| pl_render::golden::calib::fit_order(&p.0, &p.1),
+            }
             // --- end c11 ---
             // --- c12: spike 2 ---
             // --- end c12 ---

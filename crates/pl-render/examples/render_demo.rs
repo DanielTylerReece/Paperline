@@ -90,6 +90,10 @@ fn fixtures() -> Vec<Fixture> {
             links: false,
         },
         notes("image_page", vec![golden_pages::image_page()]),
+        notes(
+            "calib_guide_highlighter",
+            vec![golden_pages::calib_guide_highlighter()],
+        ),
     ]
 }
 

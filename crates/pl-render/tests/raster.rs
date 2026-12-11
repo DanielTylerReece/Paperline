@@ -502,7 +502,9 @@ fn an_eraser_line_reveals_the_template_below_its_layer_and_a_hidden_layer_draws_
         stroke: None,
         fill: Some(0x0000_FFFF),
     }]);
-    let pens = PenRegistry::builtin();
+    // rmc's pinned values (highlighter opacity 0.3, the numbers below): a calibration of the
+    // bundled file must not break this test (Task C11b).
+    let pens = PenRegistry::from_toml(include_str!("data/pen-models-rmc.toml")).unwrap();
     let img = render_page_cpu(&page, &pens, &FontSet::default(), None, 1404).unwrap();
     assert_eq!((img.width, img.height), (1404, 1872));
     assert_eq!(

@@ -3,12 +3,15 @@
 #include <QtCore/QCommandLineParser>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QLocale>
 #include <QtCore/QMetaObject>
 #include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QTranslator>
 #include <QtCore/QUrl>
 #include <QtCore/QtLogging>
 #include <QtGui/QFontDatabase>
@@ -26,6 +29,7 @@
 #include "bridgeinstances.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "pl_bridge/src/library.cxxqt.h"
+#include "pl_bridge/src/settings.cxxqt.h"
 #include "singleinstance.h"
 #include "thumbprovider.h"
 #include "windows.h"
@@ -243,6 +247,22 @@ int main(int argc, char *argv[])
         // Declaration order is destruction order in reverse: windows, then the engine, then the
         // singletons, so no QObject outlives its engine's use and QML deletes none of them.
         BridgeInstances instances;
+        // SET-02: the UI follows the system locale unless the Appearance setting names a language.
+        // English is the source language; its catalogue carries the plural forms, so it must always
+        // be in the resources, and it is the fallback for a language without a catalogue (else
+        // plurals would show as "3 page(s)").
+        const QString english = QStringLiteral(":/i18n/paperline_en.qm");
+        if (!QFile::exists(english)) {
+            qWarning("paperline: the English catalogue is missing from the resources");
+        }
+        QTranslator translator;
+        const QString language = instances.settings()->property("language").toString();
+        const QLocale locale = language.isEmpty() ? QLocale::system() : QLocale(language);
+        if (translator.load(
+                locale, QStringLiteral("paperline"), QStringLiteral("_"), QStringLiteral(":/i18n"))
+            || translator.load(english)) {
+            QCoreApplication::installTranslator(&translator);
+        }
         QQmlApplicationEngine engine;
         engine.addImageProvider(QStringLiteral("thumb"), new ThumbnailProvider);
         WindowManager windows(&engine, &instances);

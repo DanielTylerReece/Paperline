@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QStringList>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QTranslator>
+#include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
 #include <QtQml/qqmlextensionplugin.h>
 #include <QtTest/QTest>
@@ -41,6 +45,25 @@ public:
         if (withInstances) {
             m_instances = std::make_unique<BridgeInstances>();
         }
+        // The bundled fonts (E1 Step 8), so QML tests and goldens see the same families as the app
+        // (Task E2).
+        const QDir fonts(QString::fromUtf8(PAPERLINE_DEV_FONT_DIR));
+        const QStringList fontFiles
+            = fonts.entryList({QStringLiteral("*.ttf"), QStringLiteral("*.otf")}, QDir::Files);
+        if (fontFiles.isEmpty()) {
+            qFatal("TestCore: no bundled font in %s", PAPERLINE_DEV_FONT_DIR);
+        }
+        for (const QString &file : fontFiles) {
+            if (QFontDatabase::addApplicationFont(fonts.filePath(file)) < 0) {
+                qFatal("TestCore: could not load %s", qPrintable(file));
+            }
+        }
+        // The English catalogue (plural forms), as main.cpp installs it, so tests see "3 pages",
+        // not "3 page(s)".
+        if (!m_translator.load(QStringLiteral(":/i18n/paperline_en.qm"))) {
+            qFatal("TestCore: the English catalogue is missing from the resources");
+        }
+        QCoreApplication::installTranslator(&m_translator);
     }
     ~TestCore()
     {
@@ -59,6 +82,7 @@ public:
     }
 
 private:
+    QTranslator m_translator; // declared first, destroyed last
     QTemporaryDir m_root;
     std::unique_ptr<BridgeInstances> m_instances;
 };
