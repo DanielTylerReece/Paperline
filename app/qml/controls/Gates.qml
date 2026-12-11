@@ -89,6 +89,20 @@ QtObject {
             return qsTr("Choose a server first.");
         case "pairError":
             return qsTr("Pairing failed. Check the server and try again.");
+        // Why "Trust this CA" refused a file (E4, logic::pairing::ca; one certificate per file, so the fingerprint shown
+        // is everything that is trusted).
+        case "caUnreadable":
+            return qsTr("This file could not be read.");
+        case "caNotAFile":
+            return qsTr("This is not a file. Choose the CA certificate file.");
+        case "caTooLarge":
+            return qsTr("This file is too large to be a CA certificate.");
+        case "caInvalid":
+            return qsTr("This file does not hold a PEM certificate.");
+        case "caMultiple":
+            return qsTr("This file holds more than one certificate or key. Choose a file with the CA certificate alone, so the fingerprint shown is everything that is trusted.");
+        case "caNotStored":
+            return qsTr("The certificate could not be saved on this computer.");
         default:
             return "";
         }

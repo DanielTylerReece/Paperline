@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen")
+# NO_PROXY: the product HTTP client honours the system proxy (pl-sync http.rs), so a test's probe of a loopback port
+# must not reach a proxy configured on the build host (E4 fix round 1, review M4).
+set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;NO_PROXY=*;no_proxy=*")
 add_subdirectory(qml/seams)
 
 # paperline_qt_test(<name> [BENCH] [GPU]): a QTest executable from cpp/<name>.cpp, linked against the
