@@ -442,6 +442,7 @@ mod synthetic {
             RenderError::Format(_) => "Format",
             RenderError::Cancelled => "Cancelled",
             RenderError::BadPenFile(_) => "BadPenFile",
+            RenderError::Calibration(_) => "Calibration",
         }
     }
 

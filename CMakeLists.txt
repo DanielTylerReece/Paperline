@@ -84,11 +84,14 @@ if(PAPERLINE_SANITIZE)
   # one of its members to fz_drop_imp, which checks for null (fz_drop_font: fz_drop_imp(ctx, font, &font->refs)).
   # UBSan reports that address computation as "member access within null pointer", and with
   # -fno-sanitize-recover=all every process that drops a MuPDF context aborts at exit (fz_drop_font_context drops
-  # the unused base14 slots). The idiom runs through MuPDF's fz_drop_* functions. ASan and every other UBSan check
-  # stay on for the C, and the C++ keeps the null check.
+  # the unused base14 slots). The idiom runs through MuPDF's fz_drop_* functions.
+  # -fno-sanitize=alignment for the C only: a display list stores packed paths at the 4-byte alignment of its nodes,
+  # and MuPDF reads their flag and refcount bytes through an `fz_path *`, whose type needs 8-byte alignment
+  # (fz_keep_path, path.c, reached from list-device.c when a recorded page is replayed: thumbnails, export).
+  # ASan and every other UBSan check stay on for the C, and the C++ keeps both checks.
   corrosion_set_env_vars(pl_bridge
     "CXXFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=-Wall -Wextra ${PAPERLINE_SANITIZE_CXXFLAGS}"
-    "CFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=${PAPERLINE_SANITIZE_CXXFLAGS} -fno-sanitize=null")
+    "CFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=${PAPERLINE_SANITIZE_CXXFLAGS} -fno-sanitize=null -fno-sanitize=alignment")
 endif()
 cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
 # The QML import root of the cxx-qt modules (Paperline.Bridge), from the export directory cxx_qt_import_crate chose.
