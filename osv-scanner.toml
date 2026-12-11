@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# OSV-Scanner configuration for the daily `osv` job (spec §16.3). A finding fails the job unless it is listed here
+# with a reason a reviewer can check and an effectiveUntil date at most 90 days ahead, so every accepted finding comes
+# back for review. Entries are added only with the maintainer's approval (open decision OD-F4). Format (OSV-Scanner
+# 2.7.1 spells the date effectiveUntil; the older ignoreUntil still works but warns as deprecated):
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# effectiveUntil = 2027-03-01
+# reason = "Only reachable through <feature>, which Paperline builds without; recheck at the next mupdf-rs pin."
