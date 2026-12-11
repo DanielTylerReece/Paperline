@@ -106,7 +106,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /var/cache/pacman/pkg
-          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test-m1
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test-m1b # -m1b: saves shellcheck (F5a); a key is never re-saved
       - name: Arch packages (frozen archive date)
         # dbus: pl-secrets tests start a private dbus-daemon (CA18). xvfb, vulkan-swrast, mesa: the gpu-labelled pixel
         # tests (spec §15.6: CI renders with a software rasterizer). clang: libclang for mupdf-sys bindgen. shellcheck:

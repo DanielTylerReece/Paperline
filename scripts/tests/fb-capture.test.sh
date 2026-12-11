@@ -248,7 +248,9 @@ run capture-again 0 "fb-capture: $size bytes" "records in" capture "$c" -- "$add
 # An offset (I1): the remote read starts at the block holding the offset; the local file starts exactly at it.
 off_out=$work/page-02.raw
 off_size=$((2568 * 4096 - 3048))
-run capture-offset 0 "fb-capture: $off_size bytes from offset 4705256" "records in" \
+run capture-offset 0 \
+  "fb-capture: $off_size bytes from offset 4705256; the file starts at the offset, so give calib_fb no --offset" \
+  "records in" \
   capture "$c" -- --offset 4705256 "$addr" "$off_out"
 expect capture-offset-ran-the-pinned-command [ "$(<"$c/ssh.cmd")" == "$capture_offset_cmd" ]
 expect capture-offset-starts-at-the-offset same <(head -c 4096 "$off_out") "$work/first-4705256"
@@ -272,6 +274,14 @@ expect no-xochitl-leaves-no-file gone
 run two-xochitl 1 "" "more than one xochitl process" capture "$c" STUB_TWO_XOCHITL=1 -- "$addr" "$out"
 expect two-xochitl-leaves-no-file gone
 run two-xochitl-probe 1 "" "more than one xochitl process" capture "$c" STUB_TWO_XOCHITL=1 -- --probe "$addr"
+# The process gone between pidof and awk (R2-1): its map cannot be read, exit 4. (A directory in its place would not
+# do: gawk skips a directory argument with exit 0, which reads as "no /dev/fb0".)
+c=$work/nomap
+tablet "$c/tablet"
+rm "$c/tablet/proc/4242/maps"
+run map-unreadable 1 "" "the UI process's memory map could not be read" capture "$c" -- "$addr" "$out"
+expect map-unreadable-leaves-no-file gone
+c=$work/fail
 run remote-dd-fails 1 "" "the remote command failed (exit 9" capture "$c" STUB_SSH_EXIT=9 -- "$addr" "$out"
 expect remote-dd-fails-leaves-no-file gone
 run short-answer 1 "" "got 5 bytes, not $size" capture "$c" STUB_SSH_ANSWER=short -- "$addr" "$out"

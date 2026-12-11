@@ -330,12 +330,22 @@ enum Command {
 
 const USAGE: &str = "usage: calib_fb <in.raw|in.png> <out.png> --format <gray8|gray16le|gray16be|rgb565le|bgra8888|rgba8888|png> [--width 1404] [--height 1872] [--stride <bytes>] [--rotate 0|90|180|270] [--offset <bytes>]\n       calib_fb --probe [--offset <bytes>] <in.raw> <out-dir>";
 
-/// An `--offset` value: a whole number of bytes, at most [`MAX_OFFSET`].
+/// An `--offset` value, read exactly as `fb-capture.sh` reads it: ASCII digits only, no sign, no
+/// leading zero, at most nine digits (0 to [`MAX_OFFSET`]).
 fn offset_value(v: &str) -> Result<u64, String> {
-    v.parse::<u64>()
-        .ok()
+    let plain = (1..=9).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && (v == "0" || !v.starts_with('0'));
+    plain
+        .then(|| v.parse::<u64>().ok())
+        .flatten()
         .filter(|o| *o <= MAX_OFFSET)
-        .ok_or_else(|| format!("--offset takes a byte count, 0 to {MAX_OFFSET}, not {v:?}"))
+        .ok_or_else(|| {
+            format!(
+                "--offset takes a byte count, 0 to {MAX_OFFSET} in decimal (no sign, no leading \
+                 zero), not {v:?}"
+            )
+        })
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -977,5 +987,37 @@ mod tests {
         ])
         .unwrap();
         assert!(greys("zero.png").iter().all(|g| *g == 0));
+    }
+
+    #[test]
+    fn offsets_are_read_exactly_as_fb_capture_takes_them() {
+        // fb-capture.sh's rule: ASCII digits, no sign, no leading zero, at most nine digits.
+        for (good, value) in [
+            ("0", 0),
+            ("8", 8),
+            ("4705256", 4_705_256),
+            ("999999999", 999_999_999),
+        ] {
+            assert_eq!(offset_value(good), Ok(value), "{good}");
+        }
+        for bad in [
+            "",
+            "+8",
+            "008",
+            "08",
+            "00",
+            "-1",
+            "0x10",
+            " 8",
+            "8 ",
+            "1e3",
+            "8.0",
+            "1000000000",
+            "\u{0668}",
+            "99999999999999999999999",
+        ] {
+            let err = offset_value(bad).unwrap_err();
+            assert!(err.starts_with("--offset takes"), "{bad:?}: {err}");
+        }
     }
 }

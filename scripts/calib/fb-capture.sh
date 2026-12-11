@@ -131,7 +131,8 @@ if ((lead > 0)); then
 fi
 mv -f -- "$part" "$out"
 if ((offset > 0)); then
-  echo "fb-capture: $((want - lead)) bytes from offset $offset"
+  echo "fb-capture: $((want - lead)) bytes from offset $offset; the file starts at the offset, so give calib_fb" \
+    "no --offset"
 else
   echo "fb-capture: $want bytes"
 fi
