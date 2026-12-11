@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "pl_bridge/src/canvas.cxxqt.h"
+#include "textlayout.h"
 #include "tilecache.h"
 
 class InkLayerNode;
@@ -120,6 +121,9 @@ signals:
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+    // E12 (GUI thread, before sync): lays out the page's typed text when its block changed, hands
+    // the lines to the backend and moves the anchored groups.
+    void updatePolish() override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
     void releaseResources() override;
@@ -134,6 +138,8 @@ protected:
     void setAnchorOffset(std::int32_t group, QPointF offset);
     // The device pixel ratio the tile level is chosen for (the window's; tests override it).
     virtual qreal tileDevicePixelRatio() const;
+    // E12: the current page's typed-text layout (GUI thread; tests and E13's typed-text find hits).
+    const TextLayoutEngine &textLayout() const;
 
     // Test hooks: tile textures on the GPU after the last frame, the most tiles one frame
     // uploaded, every tile texture ever uploaded, how many times the GPU nodes were dropped and
@@ -207,6 +213,7 @@ private:
     void syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods);
     void syncHighlights();
     void syncOverlays();
+    void syncText();
     QSGNode *createMeshNode(const paperline::bridge::InkMeshRef &ref);
     QSGNode *meshParent(std::uint8_t layer, std::int32_t anchor);
     QSGNode *layerNode(std::uint8_t layer);
@@ -280,6 +287,37 @@ private:
     std::vector<paperline::bridge::QuadF> m_selection;
     std::vector<paperline::bridge::QuadF> m_hover;
     std::atomic<bool> m_overlaysDirty{true};
+    // Typed text (E12): the layout of the current page's block (GUI thread; the render thread reads
+    // its layouts inside updatePaintNode), what it was laid out from, and whether the text nodes
+    // must be built again. One QSGTextNode draws every paragraph and marker.
+    struct TextKey
+    {
+        quint64 session = 0;
+        int page = -1;
+        bool present = false;
+        bool hidden = false;
+        quint64 hash = 0;
+        // Floats as their bits, so a NaN compares equal to itself.
+        quint32 x = 0;
+        quint32 y = 0;
+        quint32 width = 0;
+        std::size_t paragraphs = 0;
+        struct Anchor
+        {
+            quint32 group = 0;
+            quint32 paragraph = 0;
+            quint32 offset = 0;
+            quint32 originX = 0;
+            bool operator==(const Anchor &) const = default;
+        };
+        std::vector<Anchor> anchors;
+        bool operator==(const TextKey &) const = default;
+    };
+    TextLayoutEngine m_text;
+    TextKey m_textKey;
+    std::atomic<bool> m_textDirty{false};
+    QColor m_textColour; // render thread: the colour the text node was built with
+    bool m_textBuilt = false; // render thread: the text container holds the text node
     std::atomic<int> m_gpuTileCount{0};
     std::atomic<int> m_maxUploads{0};
     qreal m_hoverZoom = 0;

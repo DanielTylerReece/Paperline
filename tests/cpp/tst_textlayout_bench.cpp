@@ -1,15 +1,207 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "test_main.h"
+#include <QtGui/QFontInfo>
 
-// Scaffold from Task E1; Task E12 replaces this file.
+#include <memory>
+
+#include "test_main.h"
+#include "textlayout.h"
+
+// One QBENCHMARK slot per public method of TextLayoutEngine, each asserting its result (M0 N5).
+// The fonts are the bundled ones (TestCore loads them).
+namespace {
+using paperline::bridge::ParagraphDesc;
+using paperline::bridge::RunDesc;
+using paperline::bridge::TextBlockDesc;
+
+// Invented syllables, as the committed break corpus (never real text).
+QString words(quint32 seed, int count)
+{
+    static const char *const syllables[]
+        = {"ka", "lo", "mi", "ren", "sut", "va", "pe", "dor", "lin", "qua", "te", "brum"};
+    QString out;
+    for (int w = 0; w < count; ++w) {
+        seed = seed * 1664525u + 1013904223u;
+        if (w > 0) {
+            out += u' ';
+        }
+        for (int s = 0; s <= int((seed >> 16) % 3u); ++s) {
+            seed = seed * 1664525u + 1013904223u;
+            out += QLatin1String(syllables[(seed >> 16) % 12u]);
+        }
+    }
+    return out;
+}
+
+// A 12-paragraph block of every style (a title, headings, body paragraphs with bold and italic
+// runs, lists and checkboxes) with three anchor requests.
+TextBlockDesc corpusBlock()
+{
+    TextBlockDesc b;
+    b.present = true;
+    b.x = -468.0f;
+    b.y = 234.0f;
+    b.width = 936.0f;
+    const int styles[12] = {0, 1, 3, 3, 2, 3, 4, 4, 5, 5, 6, 6};
+    for (int i = 0; i < 12; ++i) {
+        ParagraphDesc p;
+        p.style = std::uint8_t(styles[i]);
+        p.level = std::uint8_t(i == 7 || i == 9 ? 1 : 0);
+        p.checked = i == 11;
+        for (int r = 0; r < 3; ++r) {
+            RunDesc run;
+            run.text = rust::String(
+                words(quint32(i * 3 + r + 1), styles[i] < 3 ? 4 : 14).toStdString() + " ");
+            run.bold = r == 1;
+            run.italic = r == 2;
+            p.runs.push_back(std::move(run));
+        }
+        b.paragraphs.push_back(std::move(p));
+    }
+    for (std::uint32_t g = 0; g < 3; ++g) {
+        paperline::bridge::AnchorReq req;
+        req.group = g;
+        req.paragraph = 2 + 3 * g;
+        req.offset = 10;
+        req.origin_x = -460.0f;
+        b.anchors.push_back(req);
+    }
+    return b;
+}
+
+std::unique_ptr<TextLayoutEngine> laidOut()
+{
+    auto engine = std::make_unique<TextLayoutEngine>();
+    engine->layout(corpusBlock());
+    return engine;
+}
+} // namespace
+
 class BenchTextLayout : public QObject
 {
     Q_OBJECT
 
 private slots:
-    void scaffold_core_runs_with_seams()
+    void bench_layout_cold()
     {
-        QVERIFY(paperline::bridge::seam_enabled());
+        const TextBlockDesc block = corpusBlock();
+        std::size_t lines = 0;
+        int misses = 0;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(block);
+            lines = engine.lines().size();
+            misses = engine.cacheMisses();
+        }
+        QCOMPARE(misses, 12);
+        QVERIFY(lines > 24); // every paragraph, its markers and its run segments
+    }
+
+    void bench_layout_warm()
+    {
+        const TextBlockDesc block = corpusBlock();
+        TextLayoutEngine engine;
+        engine.layout(block);
+        const int misses = engine.cacheMisses();
+        QBENCHMARK {
+            engine.layout(block);
+        }
+        QCOMPARE(engine.cacheMisses(), misses); // all cache hits
+        QVERIFY(engine.cacheHits() >= 12);
+    }
+
+    void bench_lines()
+    {
+        const auto engine = laidOut();
+        std::size_t n = 0;
+        QBENCHMARK {
+            n = engine->lines().size();
+        }
+        QVERIFY(n > 24);
+    }
+
+    void bench_anchors()
+    {
+        const auto engine = laidOut();
+        std::size_t n = 0;
+        QBENCHMARK {
+            n = engine->anchors().size();
+        }
+        QCOMPARE(n, std::size_t(3));
+        QVERIFY(engine->anchors()[1].y > engine->anchors()[0].y);
+    }
+
+    void bench_layouts()
+    {
+        const auto engine = laidOut();
+        std::size_t n = 0;
+        QBENCHMARK {
+            n = engine->layouts().size();
+        }
+        QCOMPARE(n, std::size_t(12));
+    }
+
+    void bench_markerLayouts()
+    {
+        const auto engine = laidOut();
+        std::size_t n = 0;
+        QBENCHMARK {
+            n = engine->markerLayouts().size();
+        }
+        QCOMPARE(n, std::size_t(6)); // two bullets, two numbered items, two checkboxes
+    }
+
+    void bench_rects()
+    {
+        const auto engine = laidOut();
+        std::vector<QRectF> rects;
+        QBENCHMARK {
+            rects = engine->rects(3, 5, 60);
+        }
+        QVERIFY(!rects.empty());
+        QVERIFY(rects.front().width() > 0.0);
+    }
+
+    void bench_font()
+    {
+        QFont f;
+        QBENCHMARK {
+            f = TextLayoutEngine::font(2, false, true);
+        }
+        QCOMPARE(f.pixelSize(), 36);
+        QCOMPARE(QFontInfo(f).styleName(), QStringLiteral("Medium Italic"));
+    }
+
+    void bench_cacheHits()
+    {
+        auto engine = laidOut();
+        engine->layout(corpusBlock());
+        int hits = 0;
+        QBENCHMARK {
+            hits = engine->cacheHits();
+        }
+        QCOMPARE(hits, 12);
+    }
+
+    void bench_cacheMisses()
+    {
+        const auto engine = laidOut();
+        int misses = 0;
+        QBENCHMARK {
+            misses = engine->cacheMisses();
+        }
+        QCOMPARE(misses, 12);
+    }
+
+    void bench_clear()
+    {
+        const TextBlockDesc block = corpusBlock();
+        TextLayoutEngine engine;
+        QBENCHMARK {
+            engine.layout(block);
+            engine.clear();
+        }
+        QVERIFY(engine.lines().empty());
+        QVERIFY(engine.layouts().empty());
     }
 };
 

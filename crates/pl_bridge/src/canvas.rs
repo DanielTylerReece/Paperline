@@ -5,8 +5,9 @@
 //!
 //! Work never happens on either of those threads: tiles come from the render pool (one `memcpy`
 //! per tile, CA23), ink is tessellated on the interactive pool (one job per page, cancelled by an
-//! epoch), and `updatePaintNode` only takes what is ready. `text_block` and `set_text_lines` are
-//! Task E12's.
+//! epoch), and `updatePaintNode` only takes what is ready. Typed text (Task E12): the ink job also
+//! builds the page's text block (`logic::textstyle::block_of`), `text_block` hands it to the Qt
+//! layout and `set_text_lines` keeps the layout's lines and anchor positions for export.
 #[cxx_qt::bridge]
 mod ffi {
     /// A tile ready to upload. `handle` names its pixels for `take_tile_buffer`.
@@ -108,19 +109,26 @@ mod ffi {
         checked: bool,
         runs: Vec<RunDesc>,
     }
-    /// An anchor character whose layout position Rust needs: paragraph and character offset.
+    /// An anchor character whose layout position Rust needs: paragraph and character offset
+    /// (Unicode scalar values; `paragraph` is `logic::textstyle::ANCHOR_NOT_FOUND` for a
+    /// character the text does not have), and its group's stored x origin, which the layout
+    /// reports back as `AnchorPos.x` (E12).
     #[namespace = "paperline::bridge"]
     #[derive(Clone, Copy, Debug, Default)]
     struct AnchorReq {
         group: u32,
         paragraph: u32,
         offset: u32,
+        origin_x: f32,
     }
-    /// The typed-text block of a page (E12).
+    /// The typed-text block of a page (E12). `present` is false while the page's ink job has not
+    /// read it, and for a page with neither typed text nor anchored groups; `hidden` is the
+    /// session's "hide typed text" toggle (the layout still positions the anchored groups).
     #[namespace = "paperline::bridge"]
     #[derive(Clone, Debug, Default)]
     struct TextBlockDesc {
         present: bool,
+        hidden: bool,
         x: f32,
         y: f32,
         width: f32,
@@ -227,8 +235,8 @@ mod ffi {
 }
 
 use ffi::{
-    AnchorPos, HighlightPod, ImagePod, InkMeshRef, InkVertexPod, LinkHit, PageGeom, QuadF,
-    ReadyTile, TextBlockDesc, TextLineDesc, ViewportStatePod,
+    AnchorPos, AnchorReq, HighlightPod, ImagePod, InkMeshRef, InkVertexPod, LinkHit, PageGeom,
+    ParagraphDesc, QuadF, ReadyTile, RunDesc, TextBlockDesc, TextLineDesc, ViewportStatePod,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -237,10 +245,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pl_format::rm::file::RmFile;
+use pl_format::rm::scene::SceneView;
 use pl_format::template::TemplatePrim;
 use pl_render::error::RenderError;
-use pl_render::export::RgbaImage;
 use pl_render::export::asset::{DecodedAsset, decode_asset};
+use pl_render::export::{AnchorOffset, RgbaImage};
 use pl_render::geom::{Background, DocKey, PageDescriptor, PageKind, Rect, TemplateRef};
 use pl_render::ink::cache::{MESH_BUDGET, MeshCache};
 use pl_render::ink::{InkVertex, PageInk, tessellate_page_cancellable};
@@ -250,12 +259,18 @@ use pl_render::pool::{
 };
 use pl_render::template_draw::builtin_template;
 use pl_render::text::{LinkTarget, PageLink, PageText, Quad};
+use pl_render::vector::TextLine;
 
 use crate::app_core;
-use crate::app_core::session_link::{CanvasSink, HIDE_HIGHLIGHTS, HIDE_TEMPLATE, SessionLink};
+use crate::app_core::session_link::{
+    CanvasSink, HIDE_HIGHLIGHTS, HIDE_TEMPLATE, HIDE_TEXT, SessionLink,
+};
 use crate::logic::canvas::{
     TEMPLATE_VERTEX_BUDGET, asset_file, extended_tiles, needs_per_stroke, stroke_starts,
     template_mesh, template_vertices,
+};
+use crate::logic::textstyle::{
+    ANCHOR_NOT_FOUND, AnchorRequest, Block, DEFAULT_WIDTH, block_of, face_of,
 };
 
 /// Rendered tiles waiting for upload, all canvases together (spec §8.3: raster tiles, CPU, 64 MiB).
@@ -496,6 +511,9 @@ struct InkFrame {
     anchors: Vec<i32>,
     /// Per mesh of `ink`: stroke starts when it is drawn per stroke (CA27), else `None`.
     starts: Vec<Option<Vec<u32>>>,
+    /// The page's typed text and its anchored groups' requests, for the Qt layout (E12): `None`
+    /// for a page with neither.
+    text: Option<Arc<Block>>,
 }
 
 impl InkFrame {
@@ -509,6 +527,7 @@ impl InkFrame {
             template_over_budget: false,
             anchors: Vec::new(),
             starts: Vec::new(),
+            text: None,
         }
     }
 
@@ -569,6 +588,8 @@ struct Shared {
     /// The GPU lost every texture (`invalidate_gpu`): the next ink job decodes its images again
     /// instead of reusing ones whose pixels C++ already took.
     images_lost: AtomicBool,
+    /// The page and text hash whose anchors not found were last logged (once per page, ids only).
+    text_logged: Mutex<Option<(u32, u64)>>,
 }
 
 impl Shared {
@@ -595,6 +616,7 @@ impl Shared {
             next_image: AtomicU64::new(IMAGE_HANDLE | 1),
             images: Mutex::new(None),
             images_lost: AtomicBool::new(false),
+            text_logged: Mutex::new(None),
         })
     }
 
@@ -1560,11 +1582,41 @@ impl CanvasBackend {
             })
     }
 
-    fn text_block(&self, _page: u32) -> TextBlockDesc {
-        TextBlockDesc::default()
+    /// The typed-text block of `page` as its ink job read it (the job's own parse; nothing is
+    /// parsed here, on the GUI thread): not `present` until that job published, or for a page with
+    /// neither typed text nor anchored groups.
+    fn text_block(&self, page: u32) -> TextBlockDesc {
+        let Some(block) = self.text_of_page(page) else {
+            return TextBlockDesc::default();
+        };
+        let mut desc = block_desc(&block);
+        desc.hidden = self.hidden() & HIDE_TEXT != 0;
+        desc
     }
 
-    fn set_text_lines(&mut self, _page: u32, _lines: Vec<TextLineDesc>, _anchors: Vec<AnchorPos>) {}
+    /// Stores the Qt layout of `page` (lines and anchor positions) in the session link, where
+    /// export, thumbnails of open documents and find read it, for the current page and
+    /// [`TEXT_WINDOW`] pages either side. Anchor x is the group's stored origin, never C++'s value;
+    /// a group whose character the text does not have stores nothing (C10a's fallback). The
+    /// anchored meshes are moved by PageCanvas itself (`setAnchorOffset`, E11): nothing is
+    /// tessellated again.
+    fn set_text_lines(&mut self, page: u32, lines: Vec<TextLineDesc>, anchors: Vec<AnchorPos>) {
+        let (Some(link), Some(block)) = (self.link.as_ref(), self.text_of_page(page)) else {
+            return;
+        };
+        let laid_out = lines_from_desc(lines, anchors, &block.anchors);
+        let mut stored = lock(&link.text_lines);
+        stored.insert(page, (Arc::new(laid_out.0), Arc::new(laid_out.1)));
+        stored.retain(|p, _| p.abs_diff(page) <= TEXT_WINDOW);
+    }
+
+    /// The text block of `page`'s published frame, if that frame has one.
+    fn text_of_page(&self, page: u32) -> Option<Arc<Block>> {
+        lock(&self.shared.frame)
+            .as_ref()
+            .filter(|f| f.page == page)
+            .and_then(|f| f.text.clone())
+    }
 
     fn invalidate_gpu(&mut self) {
         // Every texture and node is gone (spec §13.1 device loss): hand everything over again.
@@ -1683,6 +1735,10 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
                         .iter()
                         .map(|m| needs_per_stroke(m).then(|| stroke_starts(&m.vertices)))
                         .collect();
+                    frame.text = text_frame(&scene, &ink);
+                    if let Some(block) = &frame.text {
+                        log_missing_anchors(&shared, page, block);
+                    }
                     frame.ink = Some(ink);
                 }
                 Err(_) => error = Some("Format"),
@@ -1740,6 +1796,157 @@ fn read_rm(
         Ok(None) => Ok(None),
         Err(_) => Err("Io"),
     }
+}
+
+/// Most lines `set_text_lines` keeps: a run segment holds at least one character and each
+/// paragraph adds at most one marker, so a block of `MAX_TEXT_CHARS` characters never needs more.
+const MAX_TEXT_LINES: usize = 2 * crate::logic::textstyle::MAX_TEXT_CHARS + 1;
+
+/// The ink job's text block of a page (E12): its typed text with one anchor request per anchored
+/// group, or, for a page whose groups hang off text it does not have, those requests alone (each
+/// not found: the layout places them at `(origin_x, 0)`, as export does). `None` for a page with
+/// neither.
+fn text_frame(scene: &SceneView<'_>, ink: &PageInk) -> Option<Arc<Block>> {
+    if let Some(text) = scene.text() {
+        return Some(Arc::new(block_of(text, &ink.anchored)));
+    }
+    if ink.anchored.is_empty() {
+        return None;
+    }
+    let anchors = ink
+        .anchored
+        .iter()
+        .take(crate::logic::textstyle::MAX_ANCHORS)
+        .enumerate()
+        .map(|(group, g)| AnchorRequest {
+            group: u32::try_from(group).unwrap_or(u32::MAX),
+            paragraph: ANCHOR_NOT_FOUND,
+            offset: 0,
+            char_id: g.anchor_char,
+            origin_x: g.origin_x,
+        })
+        .collect();
+    Some(Arc::new(Block {
+        x: 0.0,
+        y: 0.0,
+        width: DEFAULT_WIDTH,
+        content_hash: 0,
+        paragraphs: Vec::new(),
+        anchors,
+    }))
+}
+
+/// Logs the anchored groups of `page` whose character the text does not have, once per page and
+/// text (ids only: never the text).
+fn log_missing_anchors(shared: &Shared, page: u32, block: &Block) {
+    let mut missing = block
+        .anchors
+        .iter()
+        .filter(|a| a.paragraph == ANCHOR_NOT_FOUND);
+    let Some(first) = missing.next() else {
+        return;
+    };
+    let mut logged = lock(&shared.text_logged);
+    if *logged == Some((page, block.content_hash)) {
+        return;
+    }
+    *logged = Some((page, block.content_hash));
+    drop(logged);
+    tracing::debug!(
+        page,
+        missing = missing.count() + 1,
+        first_author = first.char_id.author,
+        first_counter = first.char_id.counter,
+        "typed-text anchor characters not found; their groups sit at their x origin, y 0"
+    );
+}
+
+/// `block` as the C++ layout takes it (E15's export queue converts with it too).
+pub(crate) fn block_desc(block: &Block) -> TextBlockDesc {
+    TextBlockDesc {
+        present: true,
+        hidden: false,
+        x: block.x,
+        y: block.y,
+        width: block.width,
+        content_hash: block.content_hash,
+        paragraphs: block
+            .paragraphs
+            .iter()
+            .map(|p| ParagraphDesc {
+                style: p.code as u8,
+                level: p.level,
+                checked: p.checked,
+                runs: p
+                    .runs
+                    .iter()
+                    .map(|(text, bold, italic)| RunDesc {
+                        text: text.clone(),
+                        bold: *bold,
+                        italic: *italic,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        anchors: block
+            .anchors
+            .iter()
+            .map(|a| AnchorReq {
+                group: a.group,
+                paragraph: a.paragraph,
+                offset: a.offset,
+                origin_x: a.origin_x,
+            })
+            .collect(),
+    }
+}
+
+/// The C++ layout's lines and anchor positions as export draws them: each line a `TextLine` (its
+/// face code through `face_of`), each anchor of a found character an `AnchorOffset` with the
+/// request's character and stored x origin (C++'s x is not trusted) and the layout's line top. A
+/// position for a group with no request, a second one for a group, a not-found request or a
+/// non-finite top stores nothing; at most [`MAX_TEXT_LINES`] lines are kept (E15's export queue
+/// converts with it too).
+pub(crate) fn lines_from_desc(
+    lines: Vec<TextLineDesc>,
+    anchors: Vec<AnchorPos>,
+    requests: &[AnchorRequest],
+) -> (Vec<TextLine>, Vec<AnchorOffset>) {
+    let lines = lines
+        .into_iter()
+        .take(MAX_TEXT_LINES)
+        .map(|l| TextLine {
+            x: l.x,
+            baseline_y: l.baseline_y,
+            size_px: l.size_px,
+            font: face_of(l.face),
+            text: l.text,
+            strike: l.strike,
+        })
+        .collect();
+    let mut placed = vec![false; requests.len()];
+    let mut offsets = Vec::new();
+    for pos in anchors.into_iter().take(requests.len()) {
+        let Ok(i) = usize::try_from(pos.group) else {
+            continue;
+        };
+        let (Some(req), Some(done)) = (requests.get(i), placed.get_mut(i)) else {
+            continue;
+        };
+        if *done || req.group != pos.group || req.paragraph == ANCHOR_NOT_FOUND {
+            continue;
+        }
+        if !pos.y.is_finite() {
+            continue;
+        }
+        *done = true;
+        offsets.push(AnchorOffset {
+            char_id: req.char_id,
+            x: req.origin_x,
+            y: pos.y,
+        });
+    }
+    (lines, offsets)
 }
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread
@@ -2022,6 +2229,7 @@ mod tests {
             template: vec![(quad(0xC3C3_C3FF, 0.0), vec![0, 1, 2, 2, 1, 3])],
             template_over_budget: false,
             anchors: vec![-1; n],
+            text: None,
         }
     }
 
@@ -3236,6 +3444,334 @@ mod tests {
                 .to_string(),
             SEAM_IMAGES
         );
+    }
+
+    // --- typed text (E12) ---
+
+    /// The notebook `tests/cpp/tst_textlayout.cpp` opens with `seam_session` to lay out a page of
+    /// typed text through PageCanvas: the notebook of `seam_library(12, 2, 0, 0, 0)` with two pages
+    /// or more, all with typed text (`pl_format::fixtures::library` gives the second notebook text on every
+    /// page). C++ cannot list the seam library, so the test names it; this fails when the fixture
+    /// generator changes it.
+    const SEAM_TYPED_NOTEBOOK: &str = "967dba0b-719c-4f41-bd83-72918b2917c4";
+
+    #[test]
+    fn the_cpp_text_test_names_a_typed_text_seam_notebook() {
+        let shape = LibraryShape {
+            notebooks: 2,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        };
+        let docs = pl_format::fixtures::library(12, &shape, &|_, _, _| Vec::new());
+        let typed: Vec<String> = docs
+            .iter()
+            .filter(|d| {
+                let rms: Vec<&(String, Vec<u8>)> =
+                    d.files.iter().filter(|(n, _)| n.ends_with(".rm")).collect();
+                // The C++ test turns to the second page too.
+                rms.len() >= 2
+                    && rms.iter().all(|(_, bytes)| {
+                        RmFile::parse(bytes)
+                            .ok()
+                            .and_then(|f| f.scene().ok().map(|s| s.text().is_some()))
+                            .unwrap_or(false)
+                    })
+            })
+            .map(|d| d.id.0.to_string())
+            .collect();
+        assert!(
+            typed.iter().any(|id| id == SEAM_TYPED_NOTEBOOK),
+            "typed-text notebooks of seam_library(12, 2, 0, 0, 0): {typed:?}"
+        );
+        let cpp = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cpp/tst_textlayout.cpp"
+        ))
+        .unwrap();
+        assert!(
+            cpp.contains(&format!("\"{SEAM_TYPED_NOTEBOOK}\"")),
+            "tst_textlayout.cpp names the notebook"
+        );
+    }
+
+    /// The typed-text fixture's file (the scene borrows it).
+    fn typed_file(seed: u64) -> RmFile {
+        RmFile::parse(&pl_format::fixtures::typed_text_page(seed)).unwrap()
+    }
+
+    /// The fixture's text block, as the ink job builds it.
+    fn typed_block(file: &RmFile) -> Arc<Block> {
+        let scene = file.scene().unwrap();
+        let ink = pl_render::ink::tessellate_page(
+            &scene,
+            &pl_render::pens::PenRegistry::builtin(),
+            0.25,
+            1,
+        );
+        text_frame(&scene, &ink).expect("a page with typed text has a block")
+    }
+
+    fn text_frame_of(page: u32, block: Arc<Block>) -> InkFrame {
+        let mut f = frame(page, page_ink(Vec::new()), Vec::new());
+        f.text = Some(block);
+        f
+    }
+
+    fn anchor_group(counter: u64, origin_x: f32) -> pl_render::ink::AnchoredGroup {
+        pl_render::ink::AnchoredGroup {
+            anchor_char: pl_format::crdt::CrdtId { author: 0, counter },
+            origin_x,
+            mesh_range: 0..0,
+        }
+    }
+
+    #[test]
+    fn text_block_is_the_ink_jobs_block_and_follows_hide_text() {
+        let link = pdf_link(3);
+        let b = backend(&link);
+        assert!(
+            !b.text_block(0).present,
+            "nothing until the ink job published"
+        );
+        let file = typed_file(3);
+        let block = typed_block(&file);
+        assert!(
+            b.shared
+                .publish(text_frame_of(1, Arc::clone(&block)), 0, None)
+        );
+        assert!(!b.text_block(0).present, "another page's frame");
+        let desc = b.text_block(1);
+        assert!(desc.present && !desc.hidden);
+        assert_eq!(
+            (desc.x, desc.y, desc.width, desc.content_hash),
+            (block.x, block.y, block.width, block.content_hash)
+        );
+        assert_eq!(desc.paragraphs.len(), block.paragraphs.len());
+        for (d, p) in desc.paragraphs.iter().zip(&block.paragraphs) {
+            assert_eq!(
+                (d.style, d.level, d.checked),
+                (p.code as u8, p.level, p.checked)
+            );
+            let runs: Vec<(String, bool, bool)> = d
+                .runs
+                .iter()
+                .map(|r| (r.text.clone(), r.bold, r.italic))
+                .collect();
+            assert!(runs == p.runs, "every run with its flags");
+        }
+        assert_eq!(desc.anchors.len(), 1);
+        let (req, want) = (desc.anchors[0], block.anchors[0]);
+        assert_eq!(
+            (req.group, req.paragraph, req.offset, req.origin_x),
+            (want.group, want.paragraph, want.offset, want.origin_x)
+        );
+        assert_eq!(
+            (req.paragraph, req.origin_x),
+            (4, -460.0),
+            "the fixture's anchor"
+        );
+        // "Hide typed text" keeps the block (the anchored groups still need their positions).
+        link.hidden.store(HIDE_TEXT, Ordering::Release);
+        let hidden = b.text_block(1);
+        assert!(hidden.present && hidden.hidden);
+        assert_eq!(hidden.paragraphs.len(), desc.paragraphs.len());
+        link.hidden.store(HIDE_TEMPLATE, Ordering::Release);
+        assert!(!b.text_block(1).hidden, "another hidden bit");
+    }
+
+    #[test]
+    fn text_frames_cover_text_pages_and_pages_of_anchors_only() {
+        let file = typed_file(3);
+        let scene = file.scene().unwrap();
+        let mut ink = page_ink(Vec::new());
+        assert!(text_frame(&scene, &ink).is_some(), "typed text alone");
+        // A page with neither typed text nor anchored groups has no block.
+        let pen = RmFile::parse(&pl_format::fixtures::pen_page(3, 15, 2, 8)).unwrap();
+        let pen_scene = pen.scene().unwrap();
+        assert!(pen_scene.text().is_none());
+        assert!(text_frame(&pen_scene, &ink).is_none());
+        // Groups hanging off text the page does not have: requests only, each not found.
+        ink.anchored = vec![anchor_group(5, -460.0), anchor_group(6, 12.0)];
+        let block = text_frame(&pen_scene, &ink).expect("anchored groups alone");
+        assert!(block.paragraphs.is_empty());
+        let reqs: Vec<(u32, u32, f32)> = block
+            .anchors
+            .iter()
+            .map(|a| (a.group, a.paragraph, a.origin_x))
+            .collect();
+        assert_eq!(
+            reqs,
+            [(0, ANCHOR_NOT_FOUND, -460.0), (1, ANCHOR_NOT_FOUND, 12.0)]
+        );
+    }
+
+    #[test]
+    fn set_text_lines_stores_export_lines_and_trusted_anchor_offsets() {
+        let link = pdf_link(8);
+        let mut b = backend(&link);
+        let file = typed_file(3);
+        let mut block = (*typed_block(&file)).clone();
+        // A second group the text does not have, and a third.
+        block.anchors.push(AnchorRequest {
+            group: 1,
+            paragraph: ANCHOR_NOT_FOUND,
+            offset: 0,
+            char_id: pl_format::crdt::CrdtId::ANCHOR_TOP,
+            origin_x: 7.0,
+        });
+        block.anchors.push(AnchorRequest {
+            group: 2,
+            paragraph: 1,
+            offset: 2,
+            char_id: pl_format::crdt::CrdtId {
+                author: 1,
+                counter: 77,
+            },
+            origin_x: -3.5,
+        });
+        let block = Arc::new(block);
+        // No frame for the page: nothing is stored.
+        b.set_text_lines(4, Vec::new(), Vec::new());
+        assert!(lock(&link.text_lines).is_empty());
+        assert!(
+            b.shared
+                .publish(text_frame_of(4, Arc::clone(&block)), 0, None)
+        );
+        let line = |face: u8, text: &str, strike: bool| TextLineDesc {
+            paragraph: 0,
+            first_char: 0,
+            char_count: u32::try_from(text.chars().count()).unwrap(),
+            x: -468.0,
+            baseline_y: 300.0,
+            size_px: 64.0,
+            face,
+            text: text.to_owned(),
+            strike,
+        };
+        let pos = |group: u32, x: f32, y: f32| AnchorPos { group, x, y };
+        b.set_text_lines(
+            4,
+            vec![
+                line(6, "Synthetic", false),
+                line(5, "medium italic", false),
+                line(0, "done", true),
+            ],
+            vec![
+                // C++'s x is not trusted: the request's origin_x is stored.
+                pos(0, 999.0, 1234.5),
+                // A group whose character the text does not have keeps the fallback.
+                pos(1, 7.0, 0.0),
+                // A second answer for group 0, and one for no group, are ignored.
+                pos(0, 0.0, 1.0),
+                pos(9, 0.0, 1.0),
+            ],
+        );
+        let stored = lock(&link.text_lines)
+            .get(&4)
+            .cloned()
+            .expect("page 4 stored");
+        let fonts: Vec<pl_render::vector::FontFace> = stored.0.iter().map(|l| l.font).collect();
+        assert_eq!(
+            fonts,
+            [
+                pl_render::vector::FontFace::SerifRegular,
+                pl_render::vector::FontFace::PlexMediumItalic,
+                pl_render::vector::FontFace::PlexRegular,
+            ]
+        );
+        assert!(stored.0.iter().map(|l| l.text.as_str()).eq([
+            "Synthetic",
+            "medium italic",
+            "done"
+        ]));
+        assert!(stored.0[2].strike && !stored.0[0].strike);
+        assert_eq!(
+            (stored.0[0].x, stored.0[0].baseline_y, stored.0[0].size_px),
+            (-468.0, 300.0, 64.0)
+        );
+        assert_eq!(
+            *stored.1,
+            vec![AnchorOffset {
+                char_id: block.anchors[0].char_id,
+                x: -460.0,
+                y: 1234.5,
+            }]
+        );
+        // A non-finite top stores nothing; anchors arrive only for the requests there are.
+        b.set_text_lines(
+            4,
+            Vec::new(),
+            vec![pos(2, 0.0, f32::NAN), pos(0, 0.0, 10.0)],
+        );
+        let stored = lock(&link.text_lines).get(&4).cloned().unwrap();
+        assert!(stored.0.is_empty());
+        assert_eq!(stored.1.len(), 1);
+        assert_eq!((stored.1[0].x, stored.1[0].y), (-460.0, 10.0));
+        // Only the laid-out page and TEXT_WINDOW pages either side are kept.
+        for page in [0, 1, 2, 3, 5, 6, 7] {
+            assert!(
+                b.shared
+                    .publish(text_frame_of(page, Arc::clone(&block)), 0, None)
+            );
+            b.set_text_lines(page, vec![line(0, "x", false)], Vec::new());
+        }
+        let mut kept: Vec<u32> = lock(&link.text_lines).keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [5, 6, 7], "page 7 laid out last: 5..=9 kept");
+    }
+
+    #[test]
+    fn lines_from_desc_bounds_the_lines_kept() {
+        let many: Vec<TextLineDesc> = (0..MAX_TEXT_LINES + 3)
+            .map(|_| TextLineDesc::default())
+            .collect();
+        let (lines, anchors) = lines_from_desc(many, Vec::new(), &[]);
+        assert_eq!(lines.len(), MAX_TEXT_LINES);
+        assert!(anchors.is_empty());
+    }
+
+    #[test]
+    fn anchors_not_found_are_logged_once_per_page_with_ids_only() {
+        let link = pdf_link(3);
+        let b = backend(&link);
+        let file = typed_file(3);
+        let scene = file.scene().unwrap();
+        let mut ink = page_ink(Vec::new());
+        ink.anchored = vec![
+            anchor_group(0xFFFF_FFFF_FFFE, -460.0),
+            anchor_group(4242, 1.0),
+        ];
+        let block = text_frame(&scene, &ink).unwrap();
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_missing_anchors(&b.shared, 1, &block);
+            log_missing_anchors(&b.shared, 1, &block);
+            log_missing_anchors(&b.shared, 2, &block);
+        });
+        let logged = String::from_utf8(lock(&capture.0).clone()).unwrap();
+        assert_eq!(logged.lines().count(), 2, "once per page: {logged}");
+        assert!(logged.contains("missing=2"), "{logged}");
+        assert!(logged.contains("first_counter=281474976710654"), "{logged}");
+        for word in ["Synthetic", "notebook", "Plain", "task"] {
+            assert!(!logged.contains(word), "no text in the log: {logged}");
+        }
+        // A page whose anchors are all found logs nothing.
+        let quiet = typed_block(&file);
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_missing_anchors(&b.shared, 0, &quiet));
+        assert!(lock(&capture.0).is_empty());
     }
 
     /// The pages the C++ GPU tests draw on the GPU and compare with pl-render's CPU raster
