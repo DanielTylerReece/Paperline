@@ -591,8 +591,9 @@ macro_rules! cases {
             }
             canvas_asset_file_notebook => pl_logic::logic::canvas::asset_file {
                 // A 100-page notebook with 10 image assets: the last asset, found after 109 names.
-                setup: (0..110_u32).map(|k| pl_store::catalogue::FileRow { name: if k < 100 { format!("doc/{k:036}.rm") } else { format!("doc/page/{}.png", uuid::Uuid::from_u128(u128::from(k)).hyphenated()) }, hash: pl_format::ids::Hash::of(&k.to_le_bytes()), size: 1, cached: true }).collect::<Vec<pl_store::catalogue::FileRow>>(),
-                run: |files: &Vec<pl_store::catalogue::FileRow>| pl_logic::logic::canvas::asset_file(files, uuid::Uuid::from_u128(109).as_bytes()).is_some(),
+                // Input built once in a static (CA38): the run returns the borrowed `Option` itself.
+                setup: { static I: std::sync::OnceLock<(Vec<pl_store::catalogue::FileRow>, uuid::Uuid)> = std::sync::OnceLock::new(); I.get_or_init(|| ((0..110_u32).map(|k| pl_store::catalogue::FileRow { name: if k < 100 { format!("doc/{k:036}.rm") } else { format!("doc/page/{}.png", uuid::Uuid::from_u128(u128::from(k)).hyphenated()) }, hash: pl_format::ids::Hash::of(&k.to_le_bytes()), size: 1, cached: true }).collect::<Vec<pl_store::catalogue::FileRow>>(), uuid::Uuid::from_u128(109))) },
+                run: |input: &'static (Vec<pl_store::catalogue::FileRow>, uuid::Uuid)| pl_logic::logic::canvas::asset_file(&input.0, input.1.as_bytes()),
             }
             // --- end e11 ---
             // --- e12: typed text ---
