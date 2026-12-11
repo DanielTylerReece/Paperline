@@ -1846,6 +1846,43 @@ fn an_unreadable_keyring_keeps_the_cached_library_says_so_and_sync_now_reads_it_
 }
 
 #[test]
+fn a_start_whose_keyring_read_fails_wakes_the_gui_with_the_notice() {
+    // G17 (B6f's start-up banner): a GUI that reads the status again on every event, as E4's `SyncStatus` does, sees
+    // `KeyringUnreadable` without waiting for an unrelated wake (a focus change, a settings write).
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    keyring.refuse_reads(true);
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            MANUAL,
+        ),
+    );
+    let events = handle.events();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("no event showed the keyring notice; saw {seen:?}"));
+        let Ok(event) = events.recv_timeout(left) else {
+            panic!("no event showed the keyring notice; saw {seen:?}");
+        };
+        seen.push(event);
+        if handle.status().notice == Some(SyncNotice::KeyringUnreadable) {
+            break;
+        }
+    }
+    assert!(seen.contains(&SyncEvent::Progress), "{seen:?}");
+    assert!(!handle.status().paired, "pairing is not known");
+    assert_eq!(keyring.reads(), 1);
+}
+
+#[test]
 fn a_pairing_ends_keyring_unreadable() {
     let rig = Rig::paired(MANUAL);
     let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);

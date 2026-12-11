@@ -584,10 +584,19 @@ impl Engine {
         self.status.notice = self.notices.iter().min_by_key(|n| precedence(n)).cloned();
     }
 
+    /// Publishes the status the GUI reads. When it differs from the last one published, one `Progress` follows the
+    /// store, so a GUI that reads the status again on each event sees every change, including those no other event
+    /// reports (the keyring's answer, `NotPaired`, an unpair request, `ServerBusy`, a deletion's notice; G17). The
+    /// same status again stores and sends nothing. Only the engine stores the status, so the last published one is the
+    /// one compared.
     fn publish(&self) {
         let mut status = self.status.clone();
         status.unpair_pending = self.unpairing.is_some();
+        if **self.shared.status.load() == status {
+            return;
+        }
         self.shared.status.store(Arc::new(status));
+        self.emit(SyncEvent::Progress);
     }
 
     fn emit(&self, event: SyncEvent) {
@@ -943,7 +952,8 @@ impl Engine {
         });
     }
 
-    /// Publishes `fetching` and `downloads` when they changed (the tick calls it at most every 100 ms).
+    /// Publishes `fetching` and `downloads` when they changed (the tick calls it at most every 100 ms); `publish` sends
+    /// the one `Progress` for the change.
     fn publish_progress(&mut self) {
         let fetching = self.mirror().and_then(|mirror| mirror.progress());
         let docs: BTreeSet<DocId> = self
@@ -968,7 +978,6 @@ impl Engine {
             self.status.fetching = fetching;
             self.status.downloads = downloads;
             self.publish();
-            self.emit(SyncEvent::Progress);
         }
     }
 
@@ -1727,11 +1736,19 @@ mod tests {
             })
         );
         assert!(engine.halted && !engine.status.connected && engine.retry_at.is_none());
+        assert_eq!(
+            events.try_recv(),
+            Ok(SyncEvent::Progress),
+            "the status is published before the event (G17)"
+        );
         assert_eq!(events.try_recv(), Ok(SyncEvent::Offline));
         engine.poll_failed(SyncError::Tls {
             fingerprint_sha256: "ab".to_owned(),
         });
-        assert!(events.try_recv().is_err(), "Offline is announced once");
+        assert!(
+            events.try_recv().is_err(),
+            "Offline is announced once (and the status did not change)"
+        );
         engine.start_poll(Trigger::Strong);
         assert!(
             engine.running.is_empty(),
@@ -1755,6 +1772,11 @@ mod tests {
         let before = Instant::now();
         engine.poll_failed(SyncError::Unauthorized);
         assert_eq!(engine.status.notice, Some(SyncNotice::RePairNeeded));
+        assert_eq!(
+            events.try_recv(),
+            Ok(SyncEvent::Progress),
+            "the status is published before the event (G17)"
+        );
         assert_eq!(
             events.try_recv(),
             Ok(SyncEvent::AuthNeeded {
@@ -1792,6 +1814,11 @@ mod tests {
         engine.poll_failed(SyncError::Sync10);
         assert!(engine.halted && engine.retry_at.is_none() && engine.repair_at.is_none());
         assert_eq!(engine.status.notice, Some(SyncNotice::Sync10));
+        assert_eq!(
+            events.try_recv(),
+            Ok(SyncEvent::Progress),
+            "the status is published before the event (G17)"
+        );
         assert_eq!(events.try_recv(), Ok(SyncEvent::Sync10Refused));
         engine.notified(NotifyEvent::RemoteChanged);
         assert!(engine.running.is_empty());
@@ -2182,6 +2209,27 @@ mod tests {
         engine.after_jobs_changed();
     }
 
+    /// The next event other than `Progress`, as `try_recv` gives it. These tests follow requests and their answers;
+    /// the `Progress` a published change sends (G17) is tested on its own below.
+    fn next_answer(
+        events: &crossbeam_channel::Receiver<SyncEvent>,
+    ) -> Result<SyncEvent, crossbeam_channel::TryRecvError> {
+        loop {
+            match events.try_recv() {
+                Ok(SyncEvent::Progress) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// The events so far other than `Progress`, in order.
+    fn answers(events: &crossbeam_channel::Receiver<SyncEvent>) -> Vec<SyncEvent> {
+        events
+            .try_iter()
+            .filter(|event| *event != SyncEvent::Progress)
+            .collect()
+    }
+
     /// A download of `doc` and a verify are asked for and wait (nothing answered, nothing started for them).
     fn requests_wait(
         rt: &tokio::runtime::Runtime,
@@ -2191,14 +2239,14 @@ mod tests {
     ) {
         fetch(rt, engine, doc);
         rt.block_on(engine.command(Command::Verify));
-        assert!(events.try_recv().is_err(), "nothing is answered yet");
+        assert!(next_answer(events).is_err(), "nothing is answered yet");
         assert!(engine.fetch_again.contains_key(&doc) && engine.verify_waiting);
         assert!(!engine.is_running(|job| job.doc().is_some() || job == Job::Verify));
     }
 
-    /// The events so far: exactly `expected`, in any order.
+    /// The events so far other than `Progress`: exactly `expected`, in any order.
     fn ended(events: &crossbeam_channel::Receiver<SyncEvent>, expected: &[SyncEvent]) {
-        let ended: Vec<SyncEvent> = events.try_iter().collect();
+        let ended = answers(events);
         assert_eq!(ended.len(), expected.len(), "{ended:?}");
         for event in expected {
             assert!(ended.contains(event), "{event:?} in {ended:?}");
@@ -2232,7 +2280,7 @@ mod tests {
         fetch(&rt, &mut engine, doc);
         rt.block_on(engine.command(Command::Verify));
         assert_eq!(
-            events.try_iter().collect::<Vec<_>>(),
+            answers(&events),
             [SyncEvent::PayloadFailed(doc), SyncEvent::VerifyFailed]
         );
         assert!(engine.running.is_empty() && engine.fetch_again.is_empty());
@@ -2245,7 +2293,7 @@ mod tests {
         rt.block_on(engine.command(Command::Retry(other)));
         rt.block_on(engine.command(Command::Verify));
         assert!(
-            events.try_recv().is_err(),
+            next_answer(&events).is_err(),
             "nothing is answered before the keyring is"
         );
         assert_eq!(engine.running.len(), 1, "only the keyring read runs");
@@ -2273,7 +2321,7 @@ mod tests {
             Some(Trigger::Strong),
             "Sync now is answered by that read"
         );
-        assert!(events.try_recv().is_err());
+        assert!(next_answer(&events).is_err());
         // It finds no device token: answered (the notice goes, not paired), and they fail.
         answer_keyring(&rt, &mut engine, Ok(false));
         ended(&events, &three);
@@ -2296,15 +2344,15 @@ mod tests {
         engine.after_jobs_changed();
         for &doc in &docs[..5] {
             fetch(&rt, &mut engine, doc);
-            assert_eq!(events.try_recv(), Ok(SyncEvent::PayloadFailed(doc)));
+            assert_eq!(next_answer(&events), Ok(SyncEvent::PayloadFailed(doc)));
         }
         rt.block_on(engine.command(Command::Retry(docs[5])));
-        assert_eq!(events.try_recv(), Ok(SyncEvent::PayloadFailed(docs[5])));
+        assert_eq!(next_answer(&events), Ok(SyncEvent::PayloadFailed(docs[5])));
         rt.block_on(engine.command(Command::Verify));
-        assert_eq!(events.try_recv(), Ok(SyncEvent::VerifyFailed));
+        assert_eq!(next_answer(&events), Ok(SyncEvent::VerifyFailed));
         advance(FAILED_REFRESH_MS - 1);
         fetch(&rt, &mut engine, docs[0]);
-        assert_eq!(events.try_recv(), Ok(SyncEvent::PayloadFailed(docs[0])));
+        assert_eq!(next_answer(&events), Ok(SyncEvent::PayloadFailed(docs[0])));
         assert!(
             engine.running.is_empty() && engine.fetch_again.is_empty() && !engine.verify_waiting,
             "within 30 s nothing reads the keyring and nothing waits"
@@ -2314,7 +2362,7 @@ mod tests {
         fetch(&rt, &mut engine, docs[0]);
         fetch(&rt, &mut engine, docs[1]);
         assert_eq!(reads(&engine), 1);
-        assert!(events.try_recv().is_err(), "they wait for that read");
+        assert!(next_answer(&events).is_err(), "they wait for that read");
         // It fails too: they fail with it, and the memory starts again from its end.
         answer_keyring(&rt, &mut engine, locked());
         ended(
@@ -2325,7 +2373,7 @@ mod tests {
             ],
         );
         fetch(&rt, &mut engine, docs[0]);
-        assert_eq!(events.try_recv(), Ok(SyncEvent::PayloadFailed(docs[0])));
+        assert_eq!(next_answer(&events), Ok(SyncEvent::PayloadFailed(docs[0])));
         assert_eq!(reads(&engine), 0);
         // Sync now reads at once whatever the memory says, and forgets it.
         rt.block_on(engine.command(Command::SyncNow));
@@ -2439,10 +2487,7 @@ mod tests {
                     engine.unpair_answered(Err(SyncError::Secret(SecretError::Locked)), generation),
                 );
                 engine.after_jobs_changed();
-                assert_eq!(
-                    events.try_iter().collect::<Vec<_>>(),
-                    [SyncEvent::UnpairFailed]
-                );
+                assert_eq!(answers(&events), [SyncEvent::UnpairFailed]);
                 assert_eq!(reads(&engine), 1);
                 answer_keyring(&rt, &mut engine, Ok(true));
                 assert!(engine.is_running(|job| job
@@ -2456,7 +2501,7 @@ mod tests {
                 rt.block_on(engine.unpair_answered(Ok(()), generation));
                 engine.after_jobs_changed();
                 assert_eq!(
-                    events.try_iter().collect::<Vec<_>>(),
+                    answers(&events),
                     [
                         SyncEvent::PayloadFailed(doc),
                         SyncEvent::Unpaired,
@@ -2509,7 +2554,7 @@ mod tests {
                     };
                     answer_keyring(&rt, &mut engine, answer);
                     assert!(
-                        events.try_recv().is_err(),
+                        next_answer(&events).is_err(),
                         "{case:?}: the pairing decides for them"
                     );
                     assert!(engine.fetch_again.contains_key(&doc) && engine.verify_waiting);
@@ -2524,7 +2569,7 @@ mod tests {
                         Err(PairFailure::Refused(PairError::CodeRejected)),
                     );
                     assert_eq!(
-                        events.try_iter().collect::<Vec<_>>(),
+                        answers(&events),
                         [SyncEvent::PairFailed(PairError::CodeRejected)],
                         "the read that runs decides for them"
                     );
@@ -2656,5 +2701,259 @@ mod tests {
             );
             drop(events);
         }
+    }
+
+    // --- G17: every published change wakes the GUI (E4's `SyncStatus` reads the status again on each event) ---
+
+    /// Drains the events so far: how many were `Progress`, and every other one.
+    fn wakes(events: &crossbeam_channel::Receiver<SyncEvent>) -> (usize, Vec<SyncEvent>) {
+        let mut progress = 0;
+        let mut rest = Vec::new();
+        for event in events.try_iter() {
+            if event == SyncEvent::Progress {
+                progress += 1;
+            } else {
+                rest.push(event);
+            }
+        }
+        (progress, rest)
+    }
+
+    /// Paired as the account file says (as the startup publishes it before the keyring answers), with no event left.
+    fn paired_as_the_account_file_says(
+        engine: &mut Engine,
+        events: &crossbeam_channel::Receiver<SyncEvent>,
+    ) {
+        engine.status.paired = true;
+        engine.publish();
+        assert!(engine.shared.status.load().paired);
+        drop(wakes(events));
+    }
+
+    #[test]
+    fn a_published_change_sends_one_progress_and_an_unchanged_publish_sends_none() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        engine.publish();
+        assert_eq!(
+            wakes(&events),
+            (0, vec![]),
+            "nothing changed since the engine started"
+        );
+        engine.status.connected = true;
+        engine.publish();
+        assert_eq!(wakes(&events), (1, vec![]), "one change, one Progress");
+        assert!(engine.shared.status.load().connected);
+        engine.publish();
+        engine.publish_progress();
+        assert_eq!(
+            wakes(&events),
+            (0, vec![]),
+            "the same status again sends nothing"
+        );
+        engine.unpairing = Some(false);
+        engine.publish();
+        assert_eq!(
+            wakes(&events),
+            (1, vec![]),
+            "`unpair_pending` is part of what is compared"
+        );
+        assert!(engine.shared.status.load().unpair_pending);
+    }
+
+    #[test]
+    fn a_failed_keyring_read_wakes_the_gui() {
+        // B6f's start-up banner: the account file said paired, then the keyring read fails.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        rt.block_on(engine.finished(Done::Keyring(locked())));
+        assert_eq!(wakes(&events), (1, vec![]));
+        let published = engine.shared.status.load_full();
+        assert_eq!(published.notice, Some(SyncNotice::KeyringUnreadable));
+        assert!(!published.paired);
+        rt.block_on(engine.finished(Done::Keyring(Ok(true))));
+        assert_eq!(
+            wakes(&events),
+            (1, vec![]),
+            "a read that answers lowers the notice, also with an event"
+        );
+        let published = engine.shared.status.load_full();
+        assert_eq!(published.notice, None);
+        assert!(published.paired);
+    }
+
+    #[test]
+    fn a_keyring_read_without_a_device_token_wakes_the_gui() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        rt.block_on(engine.finished(Done::Keyring(Ok(false))));
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert!(!engine.shared.status.load().paired);
+    }
+
+    #[test]
+    fn a_poll_without_a_device_token_wakes_the_gui() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        engine.poll_failed(SyncError::NotPaired);
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert!(!engine.shared.status.load().paired);
+    }
+
+    #[test]
+    fn an_unpair_request_wakes_the_gui() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        rt.block_on(engine.unpair(false));
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert!(engine.shared.status.load().unpair_pending);
+    }
+
+    #[test]
+    fn an_unpair_recorded_by_an_earlier_run_wakes_the_gui_at_start() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        let marker = account::unpair_marker(&engine.paths, &engine.token_key.scope);
+        account::write_unpair_marker(&marker, false).unwrap();
+        rt.block_on(engine.startup());
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert!(engine.shared.status.load().unpair_pending);
+    }
+
+    #[test]
+    fn a_deletion_that_does_not_complete_wakes_the_gui() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        let key = AccountKey::derive(&engine.server.origin(), SOMEONE);
+        engine.wipes.insert(
+            key.clone(),
+            Wiping {
+                since: Instant::now(),
+                marked: true,
+                failed: false,
+            },
+        );
+        engine.wiped(vec![(key.clone(), Ok(false))]);
+        assert_eq!(
+            wakes(&events),
+            (0, vec![]),
+            "held elsewhere for a moment: no notice, nothing changed"
+        );
+        // The GUI still holds the catalogue after `OPEN_WAIT`.
+        engine.wipes.get_mut(&key).unwrap().since = Instant::now()
+            .checked_sub(OPEN_WAIT)
+            .expect("the monotonic clock runs longer than OPEN_WAIT");
+        engine.wiped(vec![(key.clone(), Ok(false))]);
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert_eq!(
+            engine.shared.status.load().notice,
+            Some(SyncNotice::CacheNotDeleted)
+        );
+        engine.wiped(vec![(key, Ok(true))]);
+        assert_eq!(
+            wakes(&events),
+            (1, vec![]),
+            "the deletion completed: the notice goes, also with an event"
+        );
+        assert_eq!(engine.shared.status.load().notice, None);
+    }
+
+    #[test]
+    fn a_failed_deletion_wakes_the_gui() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        let key = AccountKey::derive(&engine.server.origin(), SOMEONE);
+        engine.wipes.insert(
+            key.clone(),
+            Wiping {
+                since: Instant::now(),
+                marked: true,
+                failed: false,
+            },
+        );
+        engine.wiped(vec![(
+            key,
+            Err(SyncError::Store(StoreError::Corrupt("a test deletion"))),
+        )]);
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert_eq!(
+            engine.shared.status.load().notice,
+            Some(SyncNotice::CacheNotDeleted)
+        );
+    }
+
+    #[test]
+    fn a_busy_server_wakes_the_gui_when_its_notice_shows() {
+        // The 403/429/5xx arm of `poll_failed`.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        engine.poll_failed(SyncError::Status(503));
+        engine.poll_failed(SyncError::TooManyRequests {
+            retry_after_s: None,
+        });
+        assert_eq!(
+            wakes(&events),
+            (0, vec![]),
+            "two busy answers change nothing shown"
+        );
+        engine.poll_failed(SyncError::Status(403));
+        assert_eq!(wakes(&events), (1, vec![]));
+        assert_eq!(
+            engine.shared.status.load().notice,
+            Some(SyncNotice::ServerBusy)
+        );
+        engine.poll_failed(SyncError::Status(500));
+        assert_eq!(wakes(&events), (0, vec![]), "shown already: no new event");
+    }
+
+    /// The account file's catalogue fails to open with `error`: what was sent, and the published notice.
+    fn open_fails(error: StoreError) -> ((usize, Vec<SyncEvent>), Option<SyncNotice>) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        paired_as_the_account_file_says(&mut engine, &events);
+        let key = AccountKey::derive(&engine.server.origin(), SOMEONE);
+        engine.opening = Some(key.clone());
+        rt.block_on(engine.opened(key, false, Err(OpenError::Store(error))));
+        (wakes(&events), engine.shared.status.load().notice.clone())
+    }
+
+    #[test]
+    fn local_data_from_a_newer_paperline_wakes_the_gui() {
+        assert_eq!(
+            open_fails(StoreError::NewerSchema {
+                found: 9,
+                supported: 1,
+            }),
+            (
+                (1, vec![]),
+                Some(SyncNotice::LocalDataNewer {
+                    found: 9,
+                    supported: 1,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn local_data_that_cannot_be_opened_wakes_the_gui() {
+        assert_eq!(
+            open_fails(StoreError::Corrupt("a test catalogue")),
+            ((1, vec![]), Some(SyncNotice::LocalDataUnavailable))
+        );
     }
 }

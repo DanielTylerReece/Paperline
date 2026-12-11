@@ -111,7 +111,11 @@ pub enum SyncEvent {
     /// "Verify library" ended without a report: no account that can sync, a pairing in progress, a failure (the
     /// status says which), or the device token named another account (the engine switched to it).
     VerifyFailed,
-    /// `fetching` or `downloads` changed (at most every 100 ms; CR-B4).
+    /// The published status changed (read it again with `SyncHandle::status`): one per change, sent after the new
+    /// status is stored, and none for a status published unchanged. It covers changes no other event reports (whether
+    /// the keyring holds a device token, `KeyringUnreadable`, `unpair_pending`, `ServerBusy`, `CacheNotDeleted`, local
+    /// data that did not open) and `fetching` and `downloads`, which change at most every 100 ms (CR-B4). The status is
+    /// published before an event that reports the same change, so that event follows its `Progress`.
     Progress,
 }
 
