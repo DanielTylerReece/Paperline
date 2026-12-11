@@ -88,10 +88,13 @@ if(PAPERLINE_SANITIZE)
   # -fno-sanitize=alignment for the C only: a display list stores packed paths at the 4-byte alignment of its nodes,
   # and MuPDF reads their flag and refcount bytes through an `fz_path *`, whose type needs 8-byte alignment
   # (fz_keep_path, path.c, reached from list-device.c when a recorded page is replayed: thumbnails, export).
-  # ASan and every other UBSan check stay on for the C, and the C++ keeps both checks.
+  # -fno-sanitize=shift-base for the C only: MuPDF's AES key schedule shifts table bytes promoted to `int` left by
+  # 24 (`FSb[...] << 24`, crypt-aes.c fz_aes_setkey_enc, reached when an encrypted PDF is opened) and stores the
+  # result in a 32-bit word; UBSan reports the signed overflow. Shift exponents stay checked (shift-exponent).
+  # ASan and every other UBSan check stay on for the C, and the C++ keeps all three checks.
   corrosion_set_env_vars(pl_bridge
     "CXXFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=-Wall -Wextra ${PAPERLINE_SANITIZE_CXXFLAGS}"
-    "CFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=${PAPERLINE_SANITIZE_CXXFLAGS} -fno-sanitize=null -fno-sanitize=alignment")
+    "CFLAGS_${PAPERLINE_CARGO_TARGET_VAR}=${PAPERLINE_SANITIZE_CXXFLAGS} -fno-sanitize=null -fno-sanitize=alignment -fno-sanitize=shift-base")
 endif()
 cxx_qt_import_qml_module(paperline_bridge_qml URI Paperline.Bridge SOURCE_CRATE pl_bridge)
 # The QML import root of the cxx-qt modules (Paperline.Bridge), from the export directory cxx_qt_import_crate chose.

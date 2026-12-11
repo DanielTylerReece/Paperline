@@ -21,6 +21,13 @@
 //! literals, macro invocations (`stringify!(..)`, `format!(..)`) and paths that are only named do
 //! not count.
 //!
+//! A setup may pull an expression in from a file next to `cases.rs` with `include!("<file>")` (a
+//! name in the same directory, no path separator): read through [`cases_in`], the setup checks
+//! below see that file's code as the compiler does (included files may include others, at most
+//! [`MAX_INCLUDE_DEPTH`] deep), and the file must parse as one expression. Without a directory
+//! (`cases`, for tests) a setup with `include!` is refused. A run body may not use `include!` at all: its calls
+//! must be read where they are written.
+//!
 //! Residuals a token check cannot catch: a call that never runs, in a branch never taken
 //! (`if false { pl_x::f() }`) or in a closure never called (`let _ = || pl_x::f();`). Nested
 //! functions, which might never be called either, are rejected as items. A glob `use` in a harness
@@ -51,7 +58,14 @@ pub struct Case {
 const SHAPE: &str = "cases.rs: `macro_rules! cases` must be exactly `($h:ident) => { pl_bench::benches! { $h; .. } }`";
 
 /// The cases of a `cases.rs`, in file order.
+#[cfg(test)]
 pub fn cases(source: &str) -> Result<Vec<Case>, String> {
+    cases_in(source, None)
+}
+
+/// [`cases`] for a `cases.rs` read from directory `dir`: an `include!("<file>")` in a setup is read
+/// from `dir` and checked with the setup (see the module documentation).
+pub fn cases_in(source: &str, dir: Option<&std::path::Path>) -> Result<Vec<Case>, String> {
     let file = syn::parse_file(source).map_err(|e| format!("parsing cases.rs: {e}"))?;
     if has_cfg(&file.attrs) {
         return Err("cases.rs: `cfg`/`cfg_attr` on the file is not allowed".to_owned());
@@ -84,7 +98,101 @@ pub fn cases(source: &str) -> Result<Vec<Case>, String> {
             list.harness
         ));
     }
+    let mut setups = Vec::with_capacity(list.setups.len());
+    for (id, setup) in list.setups {
+        let setup = expand_includes(setup, dir, 0).map_err(|e| format!("case {id}: {e}"))?;
+        setups.push((id, setup));
+    }
+    check_worker_setups(&list.cases, &setups).map_err(|e| e.to_string())?;
     Ok(list.cases)
+}
+
+/// How deep included files may include others.
+pub const MAX_INCLUDE_DEPTH: u8 = 4;
+
+/// The file an `include!(..)` at `trees[i]` names (`include`, `!`, then a group holding one string
+/// literal), if one starts there.
+fn include_at(trees: &[TokenTree], i: usize) -> Option<Result<String, String>> {
+    let TokenTree::Ident(id) = trees.get(i)? else {
+        return None;
+    };
+    let bang = matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+    let Some(TokenTree::Group(args)) = trees.get(i + 2) else {
+        return None;
+    };
+    if id != "include" || !bang {
+        return None;
+    }
+    Some(
+        syn::parse2::<syn::LitStr>(args.stream())
+            .map(|lit| lit.value())
+            .map_err(|_| "`include!` must name its file with one string literal".to_owned()),
+    )
+}
+
+/// True when `tokens` hold an `include!(..)` at any depth.
+fn has_include(tokens: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    (0..trees.len()).any(|i| {
+        include_at(&trees, i).is_some()
+            || matches!(&trees[i], TokenTree::Group(g) if has_include(g.stream()))
+    })
+}
+
+/// `tokens` with every `include!("<file>")` replaced by the file's code in parentheses (read from
+/// `dir`, which `cases` does not have: then an `include!` is an error). The name must be a plain
+/// file name in `dir`, and the file must parse as one expression.
+fn expand_includes(
+    tokens: TokenStream,
+    dir: Option<&std::path::Path>,
+    depth: u8,
+) -> Result<TokenStream, String> {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut i = 0;
+    while i < trees.len() {
+        if let Some(name) = include_at(&trees, i) {
+            let name = name?;
+            let Some(dir) = dir else {
+                return Err(format!(
+                    "`include!(\"{name}\")` in a setup: read cases.rs with its directory (cases_in)"
+                ));
+            };
+            if depth >= MAX_INCLUDE_DEPTH {
+                return Err(format!(
+                    "`include!(\"{name}\")`: includes nest more than {MAX_INCLUDE_DEPTH} deep"
+                ));
+            }
+            if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+                return Err(format!(
+                    "`include!(\"{name}\")`: name a file next to cases.rs (no path separator)"
+                ));
+            }
+            let path = dir.join(&name);
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("`include!(\"{name}\")`: {}: {e}", path.display()))?;
+            let code: TokenStream = text
+                .parse()
+                .map_err(|e| format!("`include!(\"{name}\")`: {e}"))?;
+            let code = expand_includes(code, Some(dir), depth + 1)?;
+            syn::parse2::<syn::Expr>(code.clone()).map_err(|e| {
+                format!("`include!(\"{name}\")`: the file must be one expression: {e}")
+            })?;
+            out.extend([TokenTree::Group(Group::new(Delimiter::Parenthesis, code))]);
+            i += 3;
+            continue;
+        }
+        match &trees[i] {
+            TokenTree::Group(g) => {
+                let mut inner = Group::new(g.delimiter(), expand_includes(g.stream(), dir, depth)?);
+                inner.set_span(g.span());
+                out.extend([TokenTree::Group(inner)]);
+            }
+            other => out.extend([other.clone()]),
+        }
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// The benchmark ids gungraun prints for the cases of a `cases.rs`, in file order:
@@ -93,8 +201,8 @@ pub fn cases(source: &str) -> Result<Vec<Case>, String> {
 /// and the harness is the bench target `gungraun` (`benches/gungraun.rs`), so a case `id` prints
 /// as `gungraun::benches::id case`. `scripts/bench-gate.sh` compares these with the headers each
 /// run prints.
-pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
-    Ok(cases(source)?
+pub fn gungraun_ids(source: &str, dir: Option<&std::path::Path>) -> Result<Vec<String>, String> {
+    Ok(cases_in(source, dir)?
         .into_iter()
         .map(|case| format!("gungraun::benches::{} case", case.id))
         .collect())
@@ -110,6 +218,7 @@ pub fn gungraun_ids(source: &str) -> Result<Vec<String>, String> {
 /// an error.
 pub fn worker_calls(
     source: &str,
+    source_dir: Option<&std::path::Path>,
     benches_dir: &std::path::Path,
     saved_baseline: Option<&str>,
 ) -> Result<Vec<(String, String, u64)>, String> {
@@ -118,7 +227,7 @@ pub fn worker_calls(
         None => ".out".to_owned(),
     };
     let mut out = Vec::new();
-    for case in cases(source)? {
+    for case in cases_in(source, source_dir)? {
         let Some(glob) = case.worker else { continue };
         let dir = benches_dir.join(format!("{}.case", case.id));
         let prefix = format!("callgrind.{}.case", case.id);
@@ -337,6 +446,8 @@ fn rule(input: ParseStream) -> syn::Result<(Ident, TokenStream)> {
 struct CaseList {
     harness: Ident,
     cases: Vec<Case>,
+    /// Each case's setup, checked by `cases_in` once its `include!`s are read.
+    setups: Vec<(Ident, TokenStream)>,
 }
 
 impl Parse for CaseList {
@@ -353,6 +464,14 @@ impl Parse for CaseList {
             let content;
             syn::braced!(content in input);
             let Parts { setup, run, worker } = run_body(&content)?;
+            if has_include(run.clone()) {
+                return Err(syn::Error::new(
+                    id.span(),
+                    format!(
+                        "case {id}: the run body may not use `include!` (its calls must be read where they are written)"
+                    ),
+                ));
+            }
             if defines_items(run.clone()) {
                 return Err(syn::Error::new(
                     id.span(),
@@ -374,8 +493,11 @@ impl Parse for CaseList {
             });
             setups.push((id, setup));
         }
-        check_worker_setups(&cases, &setups)?;
-        Ok(CaseList { harness, cases })
+        Ok(CaseList {
+            harness,
+            cases,
+            setups,
+        })
     }
 }
 
@@ -390,7 +512,8 @@ struct Parts {
 /// macro arguments included) a function that a `worker:` case of the file benchmarks (the last
 /// segment of its path). `pl_bench::benches!` counts every call of the worker function, so a
 /// setup that runs one (typically copied from a case without `worker:`) inflates the case.
-/// A call made through a helper function is not seen; the bench gate's `calls=` check is.
+/// A call made through a helper function is not seen; the bench gate's `calls=` check is. The
+/// setups come with their `include!`s read (`expand_includes`).
 fn check_worker_setups(cases: &[Case], setups: &[(Ident, TokenStream)]) -> syn::Result<()> {
     let worked: Vec<&str> = cases
         .iter()
@@ -784,14 +907,14 @@ mod tests {
             7,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap(),
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap(),
             vec![("w".to_owned(), "*::pl_x::job".to_owned(), 1)],
             "one call; an earlier run's .old file and a case without worker: are not read"
         );
         // A setup that ran the job on another thread, as a second store's writer would.
         callgrind(&case, "callgrind.w.case.t3.p1.out", "crate_x::pl_x::job", 1);
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap()[0].2,
             2
         );
     }
@@ -815,22 +938,22 @@ mod tests {
             5,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), Some("base")).unwrap()[0].2,
             1,
             "only that baseline's files"
         );
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap_err();
         assert!(
             err.contains("no Callgrind output"),
             "a plain run's files are *.out: {err}"
         );
         callgrind(&case, "callgrind.w.case.t2.p1.out", "crate_x::pl_x::job", 2);
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap()[0].2,
             2
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), Some("base")).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), Some("base")).unwrap()[0].2,
             1
         );
     }
@@ -852,7 +975,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap()[0].2,
             0
         );
         callgrind(
@@ -862,7 +985,7 @@ mod tests {
             3,
         );
         assert_eq!(
-            worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap()[0].2,
+            worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap()[0].2,
             3
         );
     }
@@ -870,18 +993,18 @@ mod tests {
     #[test]
     fn worker_calls_refuses_a_case_without_output_and_an_unreadable_count() {
         let dir = tempfile::tempdir().unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap_err();
         assert!(err.starts_with("case w: "), "{err}");
         let case = dir.path().join("w.case");
         std::fs::create_dir_all(&case).unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap_err();
         assert!(err.contains("no Callgrind output"), "{err}");
         std::fs::write(
             case.join("callgrind.w.case.t1.p1.out"),
             "cfn=crate_x::pl_x::job\ncalls=x 0\n",
         )
         .unwrap();
-        let err = worker_calls(&wrap(WORKER_CASES), dir.path(), None).unwrap_err();
+        let err = worker_calls(&wrap(WORKER_CASES), None, dir.path(), None).unwrap_err();
         assert!(err.contains("unreadable `calls=x 0`"), "{err}");
     }
 
@@ -1113,5 +1236,75 @@ mod tests {
                 "{item}"
             );
         }
+    }
+
+    /// A `worker:` case benchmarking `pl_x::T::run` whose setup is `setup`.
+    fn worker_case(setup: &str) -> String {
+        wrap(&format!(
+            "w => pl_x::T::run {{ setup: {setup}, run: |t: &mut pl_x::T| pl_x::T::run(t), worker: \"*::pl_x::job\" }}"
+        ))
+    }
+
+    #[test]
+    fn an_included_setup_is_read_and_checked_like_one_written_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        file("calls.rs.in", "{ let t = pl_x::T::new(); t.run(); t }");
+        file(
+            "clean.rs.in",
+            "{ let make: fn() -> pl_x::T = pl_x::T::new; make() }",
+        );
+        file("outer.rs.in", "(include!(\"clean.rs.in\"))");
+        file("outer_calls.rs.in", "include!(\"calls.rs.in\")");
+        // The included file calls the function the worker case benchmarks: refused, as inline.
+        let err = cases_in(
+            &worker_case("(include!(\"calls.rs.in\"))(0)"),
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.contains("its setup calls `run`"), "{err}");
+        let err = cases_in(
+            &worker_case("include!(\"outer_calls.rs.in\")"),
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.contains("its setup calls `run`"), "nested: {err}");
+        // Positive controls: an included file without that call, directly and nested.
+        for setup in ["include!(\"clean.rs.in\")", "include!(\"outer.rs.in\")"] {
+            let found = cases_in(&worker_case(setup), Some(dir.path())).unwrap();
+            assert_eq!(found[0].id, "w", "{setup}");
+        }
+    }
+
+    #[test]
+    fn a_setup_include_must_be_a_readable_expression_file_next_to_cases_rs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        file("item.rs.in", "fn helper() {}");
+        file("self.rs.in", "include!(\"self.rs.in\")");
+        let refused = |setup: &str, why: &str| {
+            let err = cases_in(&worker_case(setup), Some(dir.path())).unwrap_err();
+            assert!(err.contains(why), "{setup}: {err}");
+        };
+        refused("include!(\"item.rs.in\")", "must be one expression");
+        refused("include!(\"missing.rs.in\")", "missing.rs.in");
+        refused("include!(\"../escape.rs.in\")", "no path separator");
+        refused("include!(concat!(\"a\", \"b\"))", "one string literal");
+        refused("include!(\"self.rs.in\")", "nest more than");
+        // Without a directory (`cases`), an include cannot be checked: refused.
+        let err = cases(&worker_case("include!(\"item.rs.in\")")).unwrap_err();
+        assert!(err.contains("with its directory"), "{err}");
+    }
+
+    #[test]
+    fn a_run_body_may_not_include_code() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.rs.in"), "pl_x::a()").unwrap();
+        let err = cases_in(
+            &wrap("a => pl_x::a { setup: (), run: |u: ()| include!(\"run.rs.in\") }"),
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.contains("may not use `include!`"), "{err}");
     }
 }

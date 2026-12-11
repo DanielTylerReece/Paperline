@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Export to PDF, PNG, SVG and `.rmdoc` (spec §8.10), and the shared CPU render path of thumbnails
 //! and goldens. Every format draws a page through one vector page (`crate::vector`). PNG, SVG and
-//! `render_page_cpu`: Task C10a; PDF and `.rmdoc`: Task C10b.
+//! `render_page_cpu`: Task C10a; PDF and `.rmdoc`: Task C10b; image assets decoded for the screen
+//! ([`asset`]): Task E11.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,6 +19,7 @@
     )
 )]
 
+pub mod asset;
 mod pdf;
 mod pdf_annots;
 mod pdf_content;
