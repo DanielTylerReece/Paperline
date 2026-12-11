@@ -652,9 +652,9 @@ pub fn toggle_layer(rows: &[LayerRow], index: i32, visible: bool, hidden: u8) ->
 
 /// The `.template` blob of a page whose template is a Methods reference (`<uuid>:p`, a 36-character
 /// UUID): `template_doc(uuid)` looks the template document up; any other page has none.
-pub fn resolve_methods(
+pub fn resolve_methods<F: Fn(&str) -> Option<Hash>>(
     desc: &PageDescriptor,
-    template_doc: impl Fn(&str) -> Option<Hash>,
+    template_doc: F,
 ) -> Option<Hash> {
     let id = desc.template.as_deref()?.strip_suffix(":p")?;
     if id.len() != uuid::fmt::Hyphenated::LENGTH || uuid::Uuid::try_parse(id).is_err() {
@@ -1146,7 +1146,7 @@ impl SessionDriver {
         let mut parsed: HashMap<Hash, Option<Arc<Template>>> = HashMap::new();
         let mut prims: HashMap<(Hash, u32, u32), Arc<Vec<TemplatePrim>>> = HashMap::new();
         for (i, desc) in pages.iter_mut().enumerate() {
-            let Some(hash) = resolve_methods(desc, &lookup) else {
+            let Some(hash) = resolve_methods(desc, lookup) else {
                 continue;
             };
             let Ok(page) = u32::try_from(i) else {
@@ -2015,18 +2015,22 @@ mod tests {
     fn the_open_table_edges() {
         let content = file(&format!("{DOC}.content"), true);
         // A PDF document without its PDF cannot be shown.
-        let (flow, cmds) =
-            OpenFlow::start(&DocState::Ready, FileType::Pdf, &[content.clone()], None);
+        let (flow, cmds) = OpenFlow::start(
+            &DocState::Ready,
+            FileType::Pdf,
+            std::slice::from_ref(&content),
+            None,
+        );
         assert_eq!(flow.state(), &OpenState::Error("unreadable"));
         assert!(cmds.is_empty());
         // Retry only follows a failed download.
         let (mut ready, _) = OpenFlow::start(
             &DocState::Ready,
             FileType::Notebook,
-            &[content.clone()],
+            std::slice::from_ref(&content),
             None,
         );
-        assert!(ready.retry(&[content.clone()]).is_empty());
+        assert!(ready.retry(std::slice::from_ref(&content)).is_empty());
         assert!(
             ready
                 .on_info(Ok(pl_render::geom::PdfInfo { pages: vec![] }))

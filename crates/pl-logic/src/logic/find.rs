@@ -70,7 +70,7 @@ pub struct FindState {
     /// Pages answered (or counted at once).
     scanned: u32,
     /// The document's page count (`scanning`'s second number).
-    count: u32,
+    doc_pages: u32,
     /// The pages asked for and not answered, in scan order (at most `MAX_IN_FLIGHT`).
     in_flight: Vec<InFlight>,
     /// Hits by page, pages with at least one hit only.
@@ -108,7 +108,7 @@ impl FindState {
             total,
             issued: 0,
             scanned: 0,
-            count,
+            doc_pages: count,
             in_flight: Vec::with_capacity(MAX_IN_FLIGHT),
             hits: BTreeMap::new(),
             hit_total: 0,
@@ -254,6 +254,10 @@ impl FindState {
     }
 
     /// Moves to the next hit in page order (after the last, the first): its page.
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "the contract's name (E10 brief); a find is not an iterator: it wraps around and never ends"
+    )]
     pub fn next(&mut self) -> Option<u32> {
         let next = match self.current {
             None => self.first_from_start()?,
@@ -299,7 +303,7 @@ impl FindState {
         }
         self.in_flight
             .first()
-            .map(|f| (f.page.saturating_add(1), self.count))
+            .map(|f| (f.page.saturating_add(1), self.doc_pages))
     }
 
     /// The find's epoch.
