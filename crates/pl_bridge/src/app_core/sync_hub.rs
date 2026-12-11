@@ -41,6 +41,10 @@ const MAX_CA_BYTES: u64 = 1 << 20;
 pub(crate) type EventSub = Box<dyn Fn(&SyncEvent) + Send + Sync>;
 /// A subscriber to the account's store (`None` while no account is open).
 pub(crate) type StoreSub = Box<dyn Fn(Option<StoreHandle>) + Send + Sync>;
+/// An event subscriber that ends itself: it is dropped once it returns `false` (a closed session).
+pub(crate) type EventWhile = Box<dyn Fn(&SyncEvent) -> bool + Send + Sync>;
+/// A store subscriber that ends itself: it is dropped once it returns `false`.
+pub(crate) type StoreWhile = Box<dyn Fn(Option<StoreHandle>) -> bool + Send + Sync>;
 /// A subscriber to catalogue snapshots (one call per published snapshot).
 pub(crate) type TickSub = Box<dyn Fn() + Send + Sync>;
 
@@ -53,6 +57,9 @@ enum PumpCmd {
     /// The seam store was installed.
     #[cfg(any(test, feature = "test-seams"))]
     Store,
+    /// Delivers an event as if the engine had sent it (unit tests: no engine runs there).
+    #[cfg(test)]
+    Event(SyncEvent),
     /// Stop the pump.
     Stop,
 }
@@ -61,8 +68,8 @@ enum PumpCmd {
 struct HubShared {
     handle: ArcSwapOption<SyncHandle>,
     seam: ArcSwapOption<SeamStore>,
-    events: Mutex<Vec<EventSub>>,
-    stores: Mutex<Vec<StoreSub>>,
+    events: Mutex<Vec<EventWhile>>,
+    stores: Mutex<Vec<StoreWhile>>,
     ticks: Mutex<Vec<TickSub>>,
     has_store: AtomicBool,
 }
@@ -220,17 +227,36 @@ impl SyncHub {
         reason = "subscribed by SyncStatus and PairingController (Task E4)"
     )]
     pub(crate) fn on_event(&self, f: EventSub) {
+        self.on_event_while(Box::new(move |event| {
+            f(event);
+            true
+        }));
+    }
+
+    /// Calls `f` with every `SyncEvent` (pump thread) until it returns `false`; it is then dropped
+    /// (a closed document session leaves nothing behind).
+    pub(crate) fn on_event_while(&self, f: EventWhile) {
         lock(&self.inner.shared.events).push(f);
     }
 
     /// Calls `f` with the current store at once, then whenever the store appears, goes or the
     /// account changes (pump thread). `f` must not subscribe again from inside the call.
     pub(crate) fn on_store(&self, f: StoreSub) {
+        self.on_store_while(Box::new(move |store| {
+            f(store);
+            true
+        }));
+    }
+
+    /// `on_store` for a subscriber that ends itself: it is dropped once it returns `false` (also
+    /// from the first call).
+    pub(crate) fn on_store_while(&self, f: StoreWhile) {
         // Under the list's lock, so a refresh on the pump cannot slip between the first call and
         // the subscription (it would only repeat the current value, which subscribers accept).
         let mut stores = lock(&self.inner.shared.stores);
-        f(self.inner.shared.store());
-        stores.push(f);
+        if f(self.inner.shared.store()) {
+            stores.push(f);
+        }
     }
 
     /// Calls `f` once per published catalogue snapshot, and once whenever the store changes (pump
@@ -266,6 +292,13 @@ impl SyncHub {
                 }));
             }
         }
+    }
+
+    /// Delivers `event` to the subscribers as if the engine had sent it (unit tests only: they run
+    /// no engine).
+    #[cfg(test)]
+    pub(crate) fn inject_event(&self, event: SyncEvent) {
+        let _ = self.inner.control.send(PumpCmd::Event(event));
     }
 
     /// Installs a synthetic store (test seams): it wins over the engine's.
@@ -493,19 +526,12 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
                 }
                 #[cfg(any(test, feature = "test-seams"))]
                 Ok(PumpCmd::Store) => refresh(shared, &mut state, true),
+                #[cfg(test)]
+                Ok(PumpCmd::Event(event)) => deliver(shared, &mut state, &event),
                 Ok(PumpCmd::Stop) | Err(_) => return,
             },
             recv(state.events) -> event => match event {
-                Ok(event) => {
-                    for sub in lock(&shared.events).iter() {
-                        sub(&event);
-                    }
-                    match event {
-                        SyncEvent::Paired(_) | SyncEvent::Unpaired => refresh(shared, &mut state, true),
-                        SyncEvent::MirrorDone(_) | SyncEvent::Online => refresh(shared, &mut state, false),
-                        _ => {}
-                    }
-                }
+                Ok(event) => deliver(shared, &mut state, &event),
                 Err(_) => state.events = crossbeam_channel::never(),
             },
             recv(state.ticks) -> tick => match tick {
@@ -521,6 +547,17 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
     }
 }
 
+/// Hands an engine event to the event subscribers (dropping those that end themselves), then
+/// refreshes the store after a pairing change or a finished mirror.
+fn deliver(shared: &HubShared, state: &mut PumpState, event: &SyncEvent) {
+    lock(&shared.events).retain(|sub| sub(event));
+    match event {
+        SyncEvent::Paired(_) | SyncEvent::Unpaired => refresh(shared, state, true),
+        SyncEvent::MirrorDone(_) | SyncEvent::Online => refresh(shared, state, false),
+        _ => {}
+    }
+}
+
 /// Tells the store and catalogue subscribers when the store appeared, went, or (`force`) may have
 /// changed account; ends the probe once a store is present or the probe time is over.
 fn refresh(shared: &HubShared, state: &mut PumpState, force: bool) {
@@ -531,9 +568,7 @@ fn refresh(shared: &HubShared, state: &mut PumpState, force: bool) {
         state.ticks = store
             .as_ref()
             .map_or_else(crossbeam_channel::never, StoreHandle::subscribe);
-        for sub in lock(&shared.stores).iter() {
-            sub(store.clone());
-        }
+        lock(&shared.stores).retain(|sub| sub(store.clone()));
         // The first snapshot of a store is a tick too.
         for sub in lock(&shared.ticks).iter() {
             sub();
@@ -728,6 +763,104 @@ mod tests {
         core.shutdown(Duration::from_millis(500));
     }
 
+    #[test]
+    fn an_event_subscriber_that_returns_false_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let base = lock(&core.sync.inner.shared.events).len();
+        // Lives for two events.
+        let twice = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&twice);
+        core.sync.on_event_while(Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst) == 0
+        }));
+        // Ends at its first event.
+        let once = Arc::new(AtomicUsize::new(0));
+        let counted_once = Arc::clone(&once);
+        core.sync.on_event_while(Box::new(move |_| {
+            counted_once.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        // Positive control: one that stays.
+        let kept = Arc::new(AtomicUsize::new(0));
+        let counted_kept = Arc::clone(&kept);
+        core.sync.on_event(Box::new(move |_| {
+            counted_kept.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(lock(&core.sync.inner.shared.events).len(), base + 3);
+        let doc = pl_format::ids::DocId(uuid::Uuid::from_u128(7));
+        for _ in 0..3 {
+            core.sync.inject_event(SyncEvent::PayloadReady(doc));
+        }
+        wait_until(|| kept.load(Ordering::SeqCst) == 3);
+        assert_eq!(
+            twice.load(Ordering::SeqCst),
+            2,
+            "dropped after it said false"
+        );
+        assert_eq!(
+            once.load(Ordering::SeqCst),
+            1,
+            "dropped after its first event"
+        );
+        assert_eq!(
+            lock(&core.sync.inner.shared.events).len(),
+            base + 1,
+            "only the kept one stays"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_subscriber_that_returns_false_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let base = lock(&core.sync.inner.shared.stores).len();
+        // Lives for two calls: the first at once (no store), the second for the seam store.
+        let stores = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&stores);
+        core.sync.on_store_while(Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst) == 0
+        }));
+        // Ends at once: never kept.
+        let never = Arc::new(AtomicUsize::new(0));
+        let counted_never = Arc::clone(&never);
+        core.sync.on_store_while(Box::new(move |_| {
+            counted_never.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        // Positive control: one that stays.
+        let kept = Arc::new(AtomicUsize::new(0));
+        let counted_kept = Arc::clone(&kept);
+        core.sync.on_store(Box::new(move |_| {
+            counted_kept.fetch_add(1, Ordering::SeqCst);
+        }));
+        let paths = core
+            .paths
+            .account_dir(&AccountKey::derive("seam://hub", "prune"));
+        let store = StoreHandle::open(&paths).unwrap();
+        let blobs = Arc::new(BlobCache::open(&paths.blobs).unwrap());
+        for _ in 0..2 {
+            core.sync.install_seam_store(
+                store.clone(),
+                Arc::clone(&blobs),
+                core.sync.account_paths().unwrap_or_else(|| paths.clone()),
+            );
+        }
+        wait_until(|| kept.load(Ordering::SeqCst) == 3);
+        assert_eq!(
+            stores.load(Ordering::SeqCst),
+            2,
+            "dropped after it said false"
+        );
+        assert_eq!(never.load(Ordering::SeqCst), 1, "only the first call");
+        assert_eq!(
+            lock(&core.sync.inner.shared.stores).len(),
+            base + 1,
+            "only the kept one stays"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
     #[test]
     fn store_and_catalogue_subscribers_hear_a_new_store_and_each_snapshot() {
         let root = tempfile::tempdir().unwrap();

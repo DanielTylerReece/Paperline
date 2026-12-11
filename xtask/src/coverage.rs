@@ -220,7 +220,8 @@ fn load_cases(krate: &LibCrate, errors: &mut Vec<String>) -> Vec<Case> {
     if !cases_rs.is_file() {
         return Vec::new();
     }
-    let cases = match read(&cases_rs).and_then(|source| bench_cases::cases(&source)) {
+    let cases = match read(&cases_rs).and_then(|source| bench_cases::cases_in(&source, Some(&dir)))
+    {
         Ok(cases) => cases,
         Err(e) => {
             errors.push(format!("{}: {e}", cases_rs.display()));

@@ -120,9 +120,10 @@ fn bench_coverage(cwd: &Path) -> (u8, String, String) {
 /// line. The path is read as given (relative to `cwd`), so `scripts/bench-gate.sh` can read the
 /// base revision's file with the working tree's xtask, without building in the base checkout.
 fn bench_cases(cwd: &Path, file: &str) -> (u8, String, String) {
-    let ids = std::fs::read_to_string(cwd.join(file))
+    let path = cwd.join(file);
+    let ids = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
-        .and_then(|source| bench_cases::gungraun_ids(&source));
+        .and_then(|source| bench_cases::gungraun_ids(&source, path.parent()));
     match ids {
         Ok(ids) => (
             0,
@@ -145,10 +146,16 @@ fn worker_calls(
     dir: &str,
     saved_baseline: Option<&String>,
 ) -> (u8, String, String) {
-    let found = std::fs::read_to_string(cwd.join(file))
+    let path = cwd.join(file);
+    let found = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|source| {
-            bench_cases::worker_calls(&source, &cwd.join(dir), saved_baseline.map(String::as_str))
+            bench_cases::worker_calls(
+                &source,
+                path.parent(),
+                &cwd.join(dir),
+                saved_baseline.map(String::as_str),
+            )
         });
     match found {
         Ok(cases) => {
