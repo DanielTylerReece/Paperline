@@ -118,29 +118,79 @@ pub fn ca_fingerprint(path: &Path, open_flags: i32) -> Result<String, &'static s
     single_certificate(&pem)
 }
 
+/// A CA file `trust_ca_file` trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedCa {
+    /// The certificate's SHA-256, lower-case hex: what the screens show.
+    pub fingerprint: String,
+    /// The copy, `<ca_dir>/<fingerprint>.pem`.
+    pub path: PathBuf,
+    /// The copy's bytes were written by this call (a new copy, or one replaced in place under the
+    /// same name): the engine has to load the file again even though `server.ca_path` is unchanged.
+    pub written: bool,
+}
+
 /// Trusts the CA file at `source`: reads it (at most `MAX_TRUSTED_CA_BYTES`), requires one
 /// certificate the HTTP client accepts and keeps a copy as `<ca_dir>/<fingerprint>.pem`. Returns
-/// the fingerprint and the copy's path, or a message id: `caUnreadable`, `caNotAFile`,
-/// `caTooLarge`, `caMultiple`, `caInvalid`, `caNotStored`. A copy of that name with the same bytes
-/// and mode 0600 is kept; any other is replaced atomically.
+/// the copy, or a message id: `caUnreadable`, `caNotAFile`, `caTooLarge`, `caMultiple`,
+/// `caInvalid`, `caNotStored`. A copy of that name with the same bytes and mode 0600 is kept; any
+/// other is replaced atomically.
 pub fn trust_ca_file(
     source: &Path,
     ca_dir: &Path,
     open_flags: i32,
-) -> Result<(String, PathBuf), &'static str> {
+) -> Result<TrustedCa, &'static str> {
     let pem = read_bounded(source, MAX_TRUSTED_CA_BYTES, open_flags).map_err(ReadError::id)?;
     let fingerprint = single_certificate(&pem)?;
-    let stored = store_ca(ca_dir, &fingerprint, &pem, open_flags).map_err(|_| "caNotStored")?;
-    Ok((fingerprint, stored))
+    let (path, written) =
+        store_ca(ca_dir, &fingerprint, &pem, open_flags).map_err(|_| "caNotStored")?;
+    Ok(TrustedCa {
+        fingerprint,
+        path,
+        written,
+    })
 }
 
-/// Writes `pem` as `<dir>/<fingerprint>.pem` (see [`trust_ca_file`]).
+/// The most directory entries [`remove_stale_temporaries`] looks at (the directory holds one copy
+/// per trusted certificate).
+const MAX_SCANNED: usize = 1024;
+
+/// Removes temporary copies another process left behind (`.<fingerprint>.pem.<pid>.<n>.tmp` with a
+/// pid not this process's: a run that stopped mid-copy). This process's own temporaries belong to
+/// copies in progress, which remove their own on failure.
+fn remove_stale_temporaries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let ours = std::process::id().to_string();
+    for entry in entries.flatten().take(MAX_SCANNED) {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix('.')) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('.').collect();
+        let stale = matches!(parts.as_slice(), [fp, "pem", pid, n, "tmp"]
+            if fp.len() == 64
+                && fp.bytes().all(|b| b.is_ascii_hexdigit())
+                && !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && *pid != ours);
+        if stale {
+            // `remove_file` removes a link itself, never what it points at.
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes `pem` as `<dir>/<fingerprint>.pem` (see [`trust_ca_file`]); the copy's path and whether
+/// its bytes were written now.
 fn store_ca(
     dir: &Path,
     fingerprint: &str,
     pem: &[u8],
     open_flags: i32,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, bool)> {
     use std::io::{Error, ErrorKind};
     let hex = fingerprint.len() == 64
         && fingerprint
@@ -163,7 +213,7 @@ fn store_ca(
                 && read_bounded(&target, MAX_TRUSTED_CA_BYTES, open_flags)
                     .is_ok_and(|kept| kept == pem)
             {
-                return Ok(target);
+                return Ok((target, false));
             }
         }
         // A link or a directory where the copy goes is not ours to replace.
@@ -171,13 +221,14 @@ fn store_ca(
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    remove_stale_temporaries(dir);
     let n = TEMPORARIES.fetch_add(1, Ordering::Relaxed);
     let temporary = dir.join(format!(".{fingerprint}.pem.{}.{n}.tmp", std::process::id()));
     let written = write_then_rename(dir, &temporary, &target, pem);
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    written.map(|()| target)
+    written.map(|()| (target, true))
 }
 
 /// Writes `bytes` to the new file `temporary` (0600), syncs it, renames it to `target` and syncs
@@ -280,16 +331,21 @@ uFuRP+6aC2uwXj8WJg==
         let source = dir.path().join("picked.crt");
         std::fs::write(&source, TEST_CA_PEM).unwrap();
         let ca_dir = dir.path().join("config").join("ca");
-        let (fingerprint, stored) = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
-        assert_eq!(fingerprint, TEST_CA_FINGERPRINT);
+        let first = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        assert_eq!(first.fingerprint, TEST_CA_FINGERPRINT);
+        assert!(first.written, "a new copy");
+        let stored = first.path.clone();
         assert_eq!(stored, ca_dir.join(format!("{TEST_CA_FINGERPRINT}.pem")));
         assert_eq!(std::fs::read(&stored).unwrap(), TEST_CA_PEM.as_bytes());
         assert_eq!(mode(&ca_dir), 0o700);
         assert_eq!(mode(&stored), 0o600);
         assert_eq!(
             trust_ca_file(&source, &ca_dir, FLAGS).unwrap(),
-            (fingerprint, stored.clone()),
-            "the same certificate again"
+            TrustedCa {
+                written: false,
+                ..first
+            },
+            "the same certificate again: the copy is kept, nothing to reload"
         );
         assert_eq!(names(&ca_dir).len(), 1, "no temporary file left");
         assert_eq!(
@@ -308,7 +364,7 @@ uFuRP+6aC2uwXj8WJg==
         let ca_dir = dir.path().join("ca");
         let source = dir.path().join("picked.pem");
         std::fs::write(&source, TEST_CA_PEM).unwrap();
-        let (_, stored) = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        let stored = trust_ca_file(&source, &ca_dir, FLAGS).unwrap().path;
         // The trusted certificate first, then another anchor: same first fingerprint, more trust.
         std::fs::write(&source, format!("{TEST_CA_PEM}{OTHER_CA_PEM}")).unwrap();
         assert_eq!(trust_ca_file(&source, &ca_dir, FLAGS), Err("caMultiple"));
@@ -340,13 +396,14 @@ uFuRP+6aC2uwXj8WJg==
         let ca_dir = dir.path().join("ca");
         let source = dir.path().join("picked.pem");
         std::fs::write(&source, TEST_CA_PEM).unwrap();
-        let (first, first_copy) = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        let first = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
         std::fs::write(&source, OTHER_CA_PEM).unwrap();
-        let (second, second_copy) = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        let second = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
         assert_eq!(
-            (first.as_str(), second.as_str()),
+            (first.fingerprint.as_str(), second.fingerprint.as_str()),
             (TEST_CA_FINGERPRINT, OTHER_CA_FINGERPRINT)
         );
+        let (first_copy, second_copy) = (first.path, second.path);
         assert_ne!(first_copy, second_copy, "each certificate has its own copy");
         assert_eq!(std::fs::read(&first_copy).unwrap(), TEST_CA_PEM.as_bytes());
         assert_eq!(
@@ -361,9 +418,14 @@ uFuRP+6aC2uwXj8WJg==
         let ca_dir = dir.path().join("ca");
         let source = dir.path().join("picked.pem");
         std::fs::write(&source, TEST_CA_PEM).unwrap();
-        let (_, stored) = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        let stored = trust_ca_file(&source, &ca_dir, FLAGS).unwrap().path;
         std::fs::set_permissions(&stored, Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(trust_ca_file(&source, &ca_dir, FLAGS).unwrap().1, stored);
+        let again = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        assert_eq!(again.path, stored);
+        assert!(
+            again.written,
+            "rewritten under the same name: the engine must reload it"
+        );
         assert_eq!(
             mode(&stored),
             0o600,
@@ -371,7 +433,12 @@ uFuRP+6aC2uwXj8WJg==
         );
         std::fs::write(&stored, b"tampered").unwrap();
         std::fs::set_permissions(&stored, Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(trust_ca_file(&source, &ca_dir, FLAGS).unwrap().1, stored);
+        let again = trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        assert_eq!(again.path, stored);
+        assert!(
+            again.written,
+            "tampered bytes replaced: the engine must reload them"
+        );
         assert_eq!(std::fs::read(&stored).unwrap(), TEST_CA_PEM.as_bytes());
         assert_eq!(names(&ca_dir).len(), 1);
     }
@@ -393,7 +460,7 @@ uFuRP+6aC2uwXj8WJg==
             })
             .collect();
         for t in threads {
-            assert_eq!(t.join().unwrap().unwrap().0, TEST_CA_FINGERPRINT);
+            assert_eq!(t.join().unwrap().unwrap().fingerprint, TEST_CA_FINGERPRINT);
         }
         assert_eq!(
             names(&ca_dir),
@@ -404,6 +471,37 @@ uFuRP+6aC2uwXj8WJg==
             std::fs::read(ca_dir.join(format!("{TEST_CA_FINGERPRINT}.pem"))).unwrap(),
             TEST_CA_PEM.as_bytes()
         );
+    }
+
+    #[test]
+    fn temporaries_another_run_left_behind_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_dir = dir.path().join("ca");
+        std::fs::create_dir(&ca_dir).unwrap();
+        // Runs with other pids (1 and 2 are never a user process) stopped mid-copy, of this
+        // certificate and of another.
+        let stale = [
+            format!(".{TEST_CA_FINGERPRINT}.pem.1.0.tmp"),
+            format!(".{OTHER_CA_FINGERPRINT}.pem.2.7.tmp"),
+        ];
+        for name in &stale {
+            std::fs::write(ca_dir.join(name), b"partial").unwrap();
+        }
+        // Not temporaries of this module: left alone.
+        let kept = [
+            "notes.txt".to_owned(),
+            format!(".{TEST_CA_FINGERPRINT}.pem.x.0.tmp"),
+        ];
+        for name in &kept {
+            std::fs::write(ca_dir.join(name), b"x").unwrap();
+        }
+        let source = dir.path().join("picked.pem");
+        std::fs::write(&source, TEST_CA_PEM).unwrap();
+        trust_ca_file(&source, &ca_dir, FLAGS).unwrap();
+        let mut expected = vec![format!("{TEST_CA_FINGERPRINT}.pem")];
+        expected.extend(kept.iter().cloned());
+        expected.sort();
+        assert_eq!(names(&ca_dir), expected);
     }
 
     #[test]

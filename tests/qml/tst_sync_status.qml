@@ -5,9 +5,10 @@ import Paperline
 import Paperline.Bridge
 import Paperline.TestSeams
 
-// SyncStatus (Task E4): notice ids and their texts, progress and account through the sync seam, and
-// invokables that are no-ops without an engine (tst_pairing, which runs first, may leave an unpaired
-// engine for the official cloud running: it sends no request while unpaired, B6).
+// SyncStatus (Task E4): notice ids and their texts (against E2's Gates), progress and account through
+// the sync seam, the rail's offline state, and invokables that change nothing shown on an unpaired
+// core (tst_pairing, which runs first, may leave an unpaired engine for the official cloud running: it
+// sends no request while unpaired, B6).
 TestCase {
     id: testCase
     name: "SyncStatus"
@@ -50,6 +51,7 @@ TestCase {
     // One text per id (controller ruling, E4 fix round 1): the Rust table (noticeText) and E2's Gates never drift. The
     // seam maps any id of the one table, so the pairing ids are compared the same way.
     function test_every_notice_text_is_the_gates_text() {
+        // pl_logic::logic::pairing::NOTICE_IDS, in its order (a Rust test pins that list to the table).
         const ids = ["offline", "serverBusy", "rePairNeeded", "rePairNeededRestart", "tlsUntrusted", "emptyAccount", "localDataNewer", "keyringLocked", "noKeyring", "sync10", "cacheNotDeleted", "unpairFailed", "unpairRecordStuck", "localDataUnavailable"];
         for (const id of ids) {
             verify(Seams.syncStatus(JSON.stringify({
@@ -62,6 +64,7 @@ TestCase {
     }
 
     function test_every_pairing_text_is_the_gates_text() {
+        // pl_logic::logic::pairing::PAIRING_IDS, in its order (a Rust test pins that list to the table).
         const ids = ["probeOk", "probeUnreachable", "probeTls", "probeNotRmfakecloud", "plainHttp", "codeIncomplete", "codeRejected", "sync10", "noServer", "pairError", "caUnreadable", "caNotAFile", "caTooLarge", "caInvalid", "caMultiple", "caNotStored"];
         for (const id of ids) {
             verify(Seams.syncStatus(JSON.stringify({

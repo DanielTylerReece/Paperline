@@ -133,10 +133,66 @@ pub fn stored_server(kind: Option<&str>, url: Option<&str>) -> ServerChoice {
     })
 }
 
-/// Whether `a` and `b` name the same server (the official cloud has no address of its own). A
-/// choice the same as the one `PairingController` last issued changes nothing.
+/// Whether `a` and `b` name the same server, as the sync hub decides it: the parsed addresses are
+/// compared (scheme and host case, a default port and a trailing slash do not matter); the official
+/// cloud has no address of its own. Addresses pl-sync refuses are compared as written.
 pub fn same_server(a: &ServerChoice, b: &ServerChoice) -> bool {
-    a.kind == b.kind && (a.kind == "official" || a.url == b.url)
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == "official" {
+        return true;
+    }
+    match (
+        ServerKind::rmfakecloud(&a.url),
+        ServerKind::rmfakecloud(&b.url),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.url == b.url,
+    }
+}
+
+/// The server the settings store (`server.kind` set), as [`stored_server`] shows it; `None` when
+/// no server is stored (a first run).
+pub fn stored_choice(settings: &Settings) -> Option<ServerChoice> {
+    let kind = settings.get_str(KIND_KEY)?;
+    Some(stored_server(
+        Some(&kind),
+        settings.get_str(URL_KEY).as_deref(),
+    ))
+}
+
+/// Whether storing `choice` can be skipped: it is the server `PairingController` stored last
+/// (`issued`) and the settings name it too. A choice that only `issued` names is written again: the
+/// settings were changed by another writer, or have not applied the last write yet (then the second
+/// write is harmless).
+pub fn server_stored(
+    issued: Option<&ServerChoice>,
+    choice: &ServerChoice,
+    settings: &Settings,
+) -> bool {
+    issued.is_some_and(|last| same_server(last, choice))
+        && stored_choice(settings).is_some_and(|stored| same_server(&stored, choice))
+}
+
+/// The server to show instead of `issued` when the settings name another one, read once every write
+/// of `PairingController` is in the snapshot: then the difference is another writer's change (a
+/// hand-edited file, a test seam), which the controller follows rather than ignores. `None` when the
+/// settings agree with `issued`, or store no server.
+pub fn reseed_server(issued: Option<&ServerChoice>, settings: &Settings) -> Option<ServerChoice> {
+    let stored = stored_choice(settings)?;
+    match issued {
+        Some(last) if same_server(last, &stored) => None,
+        _ => Some(stored),
+    }
+}
+
+/// The CA file the settings name (`server.ca_path`, empty reads as none) when it differs from
+/// `known`, the one `PairingController` stored last: another writer's change, read once every write
+/// of the controller is in the snapshot. `None` when they agree.
+pub fn reseed_ca_path(known: Option<&str>, settings: &Settings) -> Option<Option<String>> {
+    let stored = settings.get_str(CA_PATH_KEY).filter(|p| !p.is_empty());
+    (stored.as_deref() != known).then_some(stored)
 }
 
 /// Stores `choice`: `server.kind`, and `server.url` for a self-hosted server. Choosing the official
@@ -346,6 +402,46 @@ const MESSAGES: &[(&str, &str)] = &[
         "localDataUnavailable",
         "The library on this computer could not be opened. A library on a network file system (NFS) is not supported.",
     ),
+];
+
+/// Every notice id `SyncStatus` can show (`notice_id`, plus `noKeyring` and `rePairNeededRestart`).
+/// `tst_sync_status.qml` compares each one's text with `Gates.notice` and mirrors this list.
+pub const NOTICE_IDS: &[&str] = &[
+    "offline",
+    "serverBusy",
+    "rePairNeeded",
+    "rePairNeededRestart",
+    "tlsUntrusted",
+    "emptyAccount",
+    "localDataNewer",
+    "keyringLocked",
+    "noKeyring",
+    "sync10",
+    "cacheNotDeleted",
+    "unpairFailed",
+    "unpairRecordStuck",
+    "localDataUnavailable",
+];
+
+/// Every message id `PairingController` can show (`probeMessage`, `pairMessage`).
+/// `tst_sync_status.qml` compares each one's text with `Gates.pairing` and mirrors this list.
+pub const PAIRING_IDS: &[&str] = &[
+    "probeOk",
+    "probeUnreachable",
+    "probeTls",
+    "probeNotRmfakecloud",
+    "plainHttp",
+    "codeIncomplete",
+    "codeRejected",
+    "sync10",
+    "noServer",
+    "pairError",
+    "caUnreadable",
+    "caNotAFile",
+    "caTooLarge",
+    "caInvalid",
+    "caMultiple",
+    "caNotStored",
 ];
 
 /// The table's own copy of `id`, if `id` is a message id.
@@ -1086,13 +1182,147 @@ mod tests {
             &official,
             &stored_server(Some("official"), Some("https://x.test"))
         ));
+        for equivalent in [
+            "https://192.0.2.10",
+            "HTTPS://192.0.2.10/",
+            "https://192.0.2.10:443/",
+            "  https://192.0.2.10  ",
+        ] {
+            assert!(
+                same_server(&rm, &choose_server("rmfakecloud", equivalent).unwrap()),
+                "{equivalent}: the hub's parsed server is the same"
+            );
+        }
+        let named = choose_server("rmfakecloud", "http://Sync.Example.Test:80").unwrap();
+        assert!(same_server(
+            &named,
+            &choose_server("rmfakecloud", "http://sync.example.test/").unwrap()
+        ));
+        for different in [
+            "http://192.0.2.10/",
+            "https://192.0.2.10:8443/",
+            "https://192.0.2.10/base/",
+        ] {
+            assert!(
+                !same_server(&rm, &choose_server("rmfakecloud", different).unwrap()),
+                "{different}"
+            );
+        }
+        let refused = stored_server(Some("rmfakecloud"), Some("https://user:pw@192.0.2.10"));
         assert!(
-            !same_server(
-                &rm,
-                &choose_server("rmfakecloud", "https://192.0.2.10").unwrap()
-            ),
-            "addresses as entered: the engine restart decides whether they are one server"
+            same_server(&refused, &refused.clone()),
+            "compared as written"
         );
+        assert!(!same_server(&refused, &rm));
+    }
+
+    #[test]
+    fn a_choice_is_skipped_only_when_both_the_last_write_and_the_settings_name_it() {
+        let rm = choose_server("rmfakecloud", "https://192.0.2.10/").unwrap();
+        let other = choose_server("rmfakecloud", "https://198.51.100.7/").unwrap();
+        let mut s = Settings::default();
+        assert_eq!(stored_choice(&s), None, "a first run stores no server");
+        assert!(
+            !server_stored(Some(&rm), &rm, &s),
+            "the settings do not name it yet"
+        );
+        apply_server(&mut s, &rm);
+        assert_eq!(stored_choice(&s), Some(rm.clone()));
+        assert!(server_stored(Some(&rm), &rm, &s));
+        assert!(
+            server_stored(
+                Some(&rm),
+                &choose_server("rmfakecloud", "https://192.0.2.10").unwrap(),
+                &s
+            ),
+            "an equivalent spelling"
+        );
+        assert!(
+            !server_stored(None, &rm, &s),
+            "nothing written by this object"
+        );
+        // Another writer stored another server: going back to the last choice is written again.
+        apply_server(&mut s, &other);
+        assert!(!server_stored(Some(&rm), &rm, &s));
+    }
+
+    #[test]
+    fn another_writers_server_change_reseeds_the_choice_shown() {
+        let rm = choose_server("rmfakecloud", "https://192.0.2.10/").unwrap();
+        let other = choose_server("rmfakecloud", "https://198.51.100.7/").unwrap();
+        let mut s = Settings::default();
+        assert_eq!(reseed_server(Some(&rm), &s), None, "no server stored");
+        apply_server(&mut s, &rm);
+        assert_eq!(reseed_server(Some(&rm), &s), None, "the settings agree");
+        assert_eq!(
+            reseed_server(None, &s),
+            Some(rm.clone()),
+            "nothing issued yet"
+        );
+        apply_server(&mut s, &other);
+        assert_eq!(reseed_server(Some(&rm), &s), Some(other));
+        s.set_str(KIND_KEY, "official");
+        assert_eq!(reseed_server(Some(&rm), &s), Some(official()));
+    }
+
+    #[test]
+    fn another_writers_ca_change_reseeds_the_ca_path() {
+        let mut s = Settings::default();
+        assert_eq!(reseed_ca_path(None, &s), None);
+        s.set_str(CA_PATH_KEY, "");
+        assert_eq!(reseed_ca_path(None, &s), None, "empty reads as none");
+        s.set_str(CA_PATH_KEY, "/config/ca/a.pem");
+        assert_eq!(reseed_ca_path(Some("/config/ca/a.pem"), &s), None);
+        assert_eq!(
+            reseed_ca_path(Some("/config/ca/b.pem"), &s),
+            Some(Some("/config/ca/a.pem".to_owned()))
+        );
+        s.set_str(CA_PATH_KEY, "");
+        assert_eq!(
+            reseed_ca_path(Some("/config/ca/a.pem"), &s),
+            Some(None),
+            "removed"
+        );
+    }
+
+    #[test]
+    fn the_id_lists_are_exactly_the_message_table() {
+        let mut listed: Vec<&str> = NOTICE_IDS.iter().chain(PAIRING_IDS).copied().collect();
+        listed.sort_unstable();
+        listed.dedup();
+        let mut table: Vec<&str> = MESSAGES.iter().map(|(id, _)| *id).collect();
+        table.sort_unstable();
+        assert_eq!(
+            listed, table,
+            "a new id goes into a list, and the QML drift tests mirror both"
+        );
+        for id in NOTICE_IDS {
+            assert!(!message_text(id).is_empty(), "{id}");
+        }
+        let notices = [
+            SyncNotice::ServerBusy,
+            SyncNotice::RePairNeeded,
+            SyncNotice::Sync10,
+            SyncNotice::EmptyAccount,
+            SyncNotice::TlsUntrusted {
+                fingerprint_sha256: String::new(),
+            },
+            SyncNotice::CacheNotDeleted,
+            SyncNotice::UnpairFailed,
+            SyncNotice::UnpairRecordStuck,
+            SyncNotice::LocalDataUnavailable,
+            SyncNotice::LocalDataNewer {
+                found: 9,
+                supported: 3,
+            },
+            SyncNotice::KeyringUnreadable,
+        ];
+        for n in &notices {
+            assert!(
+                NOTICE_IDS.contains(&notice_id(Some(n), true, true)),
+                "{n:?}"
+            );
+        }
     }
 
     #[test]

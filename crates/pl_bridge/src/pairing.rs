@@ -10,6 +10,12 @@
 //! is read and copied on the pool; its settings write comes back here. The probe runs on the
 //! runtime. A probe answer older than the last `setServer`/`probe` is dropped; a pairing ends on
 //! every path (`logic::pairing::flow`).
+//!
+//! **Invariant.** The server and the CA change through this object (E8 included). Another writer
+//! (a hand-edited file, a test seam) is followed, not ignored: once every write of this object is in
+//! the settings snapshot (its `WriteTracker` settled), a server or CA path the settings name that
+//! differs from the one this object stored is shown instead and logged; and a choice is skipped as
+//! unchanged only when both this object's last write and the settings name it.
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,8 +110,13 @@ enum PairMsg {
         message: &'static str,
         fingerprint: String,
     },
-    /// `trustCa` copied the certificate: its fingerprint and the copy's path.
-    CaStored { fingerprint: String, path: String },
+    /// `trustCa` copied the certificate: its fingerprint, the copy's path, and whether the copy's
+    /// bytes were written now (then the engine reloads it even under an unchanged path).
+    CaStored {
+        fingerprint: String,
+        path: String,
+        written: bool,
+    },
     /// `trustCa` refused the file: a message id (`ca::trust_ca_file`).
     CaRefused(&'static str),
     /// The configured CA's fingerprint, read at start.
@@ -134,10 +145,14 @@ pub struct PairingControllerRust {
     notifier: Option<GuiNotifier<PairMsg>>,
     /// Counts `setServer`, `probe` and CA refusals; a probe answer of an older epoch is dropped.
     probe_epoch: u64,
-    /// The server this object last stored (or found stored at start): what is shown.
+    /// The server this object last stored, found stored at start, or followed from another writer
+    /// (module doc, "Invariant"): what is shown.
     issued: Option<ServerChoice>,
-    /// The CA file this object last stored in `server.ca_path` (or found there at start).
+    /// The CA file this object last stored in `server.ca_path` (or found or followed there).
     ca_path: Option<String>,
+    /// This object's settings writes, published by the settings actor's listener: settled once all
+    /// of them are in the snapshot, which is when another writer's change can be told apart.
+    writes: WriteTracker,
     /// Engine restarts this object asked for that have not finished (a code waits for them).
     restarts: Arc<AtomicUsize>,
     /// The pairing this object asked for.
@@ -173,14 +188,24 @@ impl qobject::PairingController {
             self.as_mut().refuse_server();
             return;
         };
+        // The server shown changes (and a pairing with the previous one is dropped) only for another
+        // server; the same one is written again when the settings do not name it yet or any more.
+        let other = !self
+            .issued
+            .as_ref()
+            .is_some_and(|last| pairing::same_server(last, &choice));
         let mut issued = self.issued.clone();
-        match store_server(&core.settings, &mut issued, &choice) {
+        match store_server(&core.settings, &self.writes, &mut issued, &choice) {
             Stored::Unchanged => return,
             Stored::Dropped => {
                 tracing::warn!("the server choice was not stored: the settings queue is full");
                 return;
             }
             Stored::Written => {}
+        }
+        if !other {
+            self.restart_engine(&core);
+            return;
         }
         self.as_mut().rust_mut().issued = issued;
         self.as_mut().rust_mut().flow.cancel();
@@ -263,15 +288,17 @@ impl qobject::PairingController {
         let source = PathBuf::from(String::from(path));
         let ca_dir = core.paths.config.join("ca");
         core.background.spawn(move || {
-            let answer = ca::trust_ca_file(&source, &ca_dir, CA_OPEN_FLAGS).and_then(
-                |(fingerprint, stored)| match stored.to_str() {
-                    Some(path) => Ok(PairMsg::CaStored {
-                        fingerprint,
-                        path: path.to_owned(),
-                    }),
-                    None => Err("caNotStored"),
-                },
-            );
+            let answer =
+                ca::trust_ca_file(&source, &ca_dir, CA_OPEN_FLAGS).and_then(
+                    |trusted| match trusted.path.to_str() {
+                        Some(path) => Ok(PairMsg::CaStored {
+                            fingerprint: trusted.fingerprint,
+                            path: path.to_owned(),
+                            written: trusted.written,
+                        }),
+                        None => Err("caNotStored"),
+                    },
+                );
             sender.send(answer.unwrap_or_else(|kind| {
                 tracing::warn!(kind, "the CA certificate was not trusted");
                 PairMsg::CaRefused(kind)
@@ -336,22 +363,21 @@ impl qobject::PairingController {
                     self.as_mut()
                         .set_text(&fingerprint, Self::tls_fingerprint_field());
                 }
-                PairMsg::CaStored { fingerprint, path } => {
+                PairMsg::CaStored {
+                    fingerprint,
+                    path,
+                    written,
+                } => {
                     let mut known = self.ca_path.clone();
-                    match store_ca_path(&core.settings, &mut known, path) {
-                        Stored::Dropped => {
-                            tracing::warn!(
-                                kind = "caNotStored",
-                                "the CA certificate was not trusted"
-                            );
-                            self.as_mut().ca_refused("caNotStored");
-                            continue;
-                        }
-                        Stored::Written => {
-                            self.as_mut().rust_mut().ca_path = known;
-                            self.restart_engine(&core);
-                        }
-                        Stored::Unchanged => {}
+                    let stored = store_ca_path(&core.settings, &self.writes, &mut known, path);
+                    if stored == Stored::Dropped {
+                        tracing::warn!(kind = "caNotStored", "the CA certificate was not trusted");
+                        self.as_mut().ca_refused("caNotStored");
+                        continue;
+                    }
+                    self.as_mut().rust_mut().ca_path = known;
+                    if ca_reload(&stored, written) {
+                        self.restart_engine(&core);
                     }
                     self.as_mut()
                         .set_text(&fingerprint, Self::ca_fingerprint_field());
@@ -385,9 +411,63 @@ impl qobject::PairingController {
                 }
             }
         }
+        if self.writes.settled() {
+            self.as_mut().follow_settings(&core);
+        }
         let engine = core.sync.handle().map(|h| h.events());
         let shown = self.as_mut().rust_mut().flow.engine_now(engine.as_ref());
         self.as_mut().show_outcome(shown);
+    }
+
+    /// Follows another writer's change of the server or the CA path (module doc, "Invariant"):
+    /// called only when every write of this object is in the snapshot.
+    fn follow_settings(mut self: Pin<&mut Self>, core: &Arc<Core>) {
+        let snapshot = core.settings.snapshot();
+        if let Some(stored) = pairing::reseed_server(self.issued.as_ref(), &snapshot) {
+            tracing::warn!(
+                "the server was changed outside PairingController; showing the stored one"
+            );
+            self.as_mut().rust_mut().flow.cancel();
+            self.as_mut().next_probe_epoch();
+            self.as_mut()
+                .set_text(stored.kind, Self::server_kind_field());
+            self.as_mut()
+                .set_text(&stored.url, Self::server_url_field());
+            self.as_mut().put(
+                stored.plain_http,
+                |r| &mut r.plain_http,
+                Self::plain_http_changed,
+            );
+            self.as_mut().set_text("idle", Self::probe_state_field());
+            self.as_mut().set_text("", Self::probe_message_field());
+            self.as_mut().set_text("", Self::tls_fingerprint_field());
+            self.as_mut().set_text("idle", Self::pair_state_field());
+            self.as_mut().set_text("", Self::pair_message_field());
+            self.as_mut().rust_mut().issued = Some(stored);
+        }
+        if let Some(stored) = pairing::reseed_ca_path(self.ca_path.as_deref(), &snapshot) {
+            tracing::warn!(
+                "the CA file was changed outside PairingController; showing the stored one"
+            );
+            self.as_mut().set_text("", Self::ca_fingerprint_field());
+            if let Some(path) = stored.clone() {
+                self.load_ca_fingerprint(core, path);
+            }
+            self.as_mut().rust_mut().ca_path = stored;
+        }
+    }
+
+    /// Reads the fingerprint of the CA file at `path` on the background pool (`CaLoaded`).
+    fn load_ca_fingerprint(&self, core: &Arc<Core>, path: String) {
+        let Some(on_ca) = self.notifier.as_ref().map(GuiNotifier::sender) else {
+            return;
+        };
+        core.background.spawn(
+            move || match ca::ca_fingerprint(Path::new(&path), CA_OPEN_FLAGS) {
+                Ok(fingerprint) => on_ca.send(PairMsg::CaLoaded(fingerprint)),
+                Err(kind) => tracing::warn!(kind, "the configured CA certificate is not shown"),
+            },
+        );
     }
 
     /// Carries out a pairing step: sends the code (with its timeout), shows that it waits, or shows
@@ -573,21 +653,22 @@ enum Stored {
     Dropped,
 }
 
-/// Stores `choice` when it differs from `issued` (the server this object stored last; updated on
-/// a write). One settings update: `server.kind`, and `server.url` for a self-hosted server.
+/// Stores `choice` unless both `issued` (the server this object stored last; updated on a write)
+/// and the settings name it already (`logic::pairing::server_stored`). One settings update:
+/// `server.kind`, and `server.url` for a self-hosted server; tracked by `writes`.
 fn store_server(
     settings: &dyn SettingsAccess,
+    writes: &WriteTracker,
     issued: &mut Option<ServerChoice>,
     choice: &ServerChoice,
 ) -> Stored {
-    if issued
-        .as_ref()
-        .is_some_and(|last| pairing::same_server(last, choice))
-    {
+    let mut stored = false;
+    settings.read(&mut |s| stored = pairing::server_stored(issued.as_ref(), choice, s));
+    if stored {
         return Stored::Unchanged;
     }
     let written = choice.clone();
-    if !WriteTracker::new().write(
+    if !writes.write(
         settings,
         Box::new(move |s| pairing::apply_server(s, &written)),
     ) {
@@ -597,18 +678,20 @@ fn store_server(
     Stored::Written
 }
 
-/// Stores `path` as `server.ca_path` when it differs from `known` (the CA file this object stored
-/// last; updated on a write).
+/// Stores `path` as `server.ca_path` unless both `known` (the CA file this object stored last;
+/// updated on a write) and the settings name it already; tracked by `writes`.
 fn store_ca_path(
     settings: &dyn SettingsAccess,
+    writes: &WriteTracker,
     known: &mut Option<String>,
     path: String,
 ) -> Stored {
-    if known.as_deref() == Some(path.as_str()) {
+    let stored = settings.get_str(pairing::CA_PATH_KEY);
+    if known.as_deref() == Some(path.as_str()) && stored.as_deref() == Some(path.as_str()) {
         return Stored::Unchanged;
     }
     let written = path.clone();
-    if !WriteTracker::new().write(
+    if !writes.write(
         settings,
         Box::new(move |s| s.set_str(pairing::CA_PATH_KEY, &written)),
     ) {
@@ -616,6 +699,12 @@ fn store_ca_path(
     }
     *known = Some(path);
     Stored::Written
+}
+
+/// Whether the engine must load the CA again after a trust: the path changed, or the copy's bytes
+/// were rewritten under the same path (a copy that was not private or was altered).
+fn ca_reload(stored: &Stored, written: bool) -> bool {
+    *stored == Stored::Written || written
 }
 
 impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
@@ -681,18 +770,17 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
         }));
         let on_store = notifier.sender();
         core.sync.on_store(Box::new(move |_store| on_store.poke()));
-        if let Some(path) = ca_path {
-            let on_ca = notifier.sender();
-            core.background.spawn(move || {
-                match ca::ca_fingerprint(Path::new(&path), CA_OPEN_FLAGS) {
-                    Ok(fingerprint) => on_ca.send(PairMsg::CaLoaded(fingerprint)),
-                    Err(kind) => {
-                        tracing::warn!(kind, "the configured CA certificate is not shown")
-                    }
-                }
-            });
-        }
+        let on_settings = notifier.sender();
+        let writes = self.writes.clone();
+        core.settings.on_change(Box::new(move || {
+            // On the settings actor, after the update is in the snapshot.
+            writes.publish();
+            on_settings.poke();
+        }));
         self.as_mut().rust_mut().notifier = Some(notifier);
+        if let Some(path) = ca_path {
+            self.load_ca_fingerprint(&core, path);
+        }
     }
 }
 
@@ -704,10 +792,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{Stored, store_ca_path, store_server};
+    use super::{Stored, ca_reload, store_ca_path, store_server};
     use crate::app_core::{Core, CoreConfig};
     use crate::logic::SettingsAccess;
     use crate::logic::pairing::{self, ServerChoice};
+    use crate::logic::shortcuts::WriteTracker;
 
     fn core(root: &std::path::Path) -> Arc<Core> {
         let core = Core::start(CoreConfig {
@@ -738,12 +827,13 @@ mod tests {
             .unwrap();
         let (done, finished) = crossbeam_channel::unbounded();
         let ports = [9, 7, 9, 7, 7, 9, 5, 9, 7, 5, 5, 9];
+        let writes = WriteTracker::new();
         let mut issued = None;
         let mut restarts = 0;
         for round in 0..4 {
             for (i, port) in ports.iter().enumerate() {
                 let url = format!("http://127.0.0.1:{port}");
-                match store_server(&core.settings, &mut issued, &choice(&url)) {
+                match store_server(&core.settings, &writes, &mut issued, &choice(&url)) {
                     Stored::Written => {
                         restarts += 1;
                         let (job, done) = (Arc::clone(&core), done.clone());
@@ -785,32 +875,110 @@ mod tests {
     fn the_same_choice_again_writes_nothing_and_a_first_run_choice_is_written() {
         let root = tempfile::tempdir().unwrap();
         let core = core(root.path());
+        let writes = WriteTracker::new();
         let mut issued = None;
         let official = pairing::choose_server("official", "").unwrap();
         assert_eq!(
-            store_server(&core.settings, &mut issued, &official),
+            store_server(&core.settings, &writes, &mut issued, &official),
             Stored::Written
         );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
         assert_eq!(
-            store_server(&core.settings, &mut issued, &official),
-            Stored::Unchanged
+            store_server(&core.settings, &writes, &mut issued, &official),
+            Stored::Unchanged,
+            "this object and the settings both name it"
         );
         let mut known = None;
         let path = root.path().join("ca").join("x.pem").display().to_string();
         assert_eq!(
-            store_ca_path(&core.settings, &mut known, path.clone()),
+            store_ca_path(&core.settings, &writes, &mut known, path.clone()),
             Stored::Written
         );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
         assert_eq!(
-            store_ca_path(&core.settings, &mut known, path.clone()),
+            store_ca_path(&core.settings, &writes, &mut known, path.clone()),
             Stored::Unchanged
         );
-        assert!(core.settings.barrier(Duration::from_secs(2)));
         assert_eq!(
             core.settings.get_str(pairing::KIND_KEY).as_deref(),
             Some("official")
         );
         assert_eq!(core.settings.get_str(pairing::CA_PATH_KEY), Some(path));
         core.shutdown(Duration::from_millis(500));
+    }
+
+    /// Another writer (a hand-edited file, a test seam) changed the server or the CA path: going
+    /// back to what this object stored last is written again, not skipped.
+    #[test]
+    fn a_choice_another_writer_replaced_is_written_again() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let writes = WriteTracker::new();
+        let mut issued = None;
+        let mine = choice("http://127.0.0.1:9");
+        assert_eq!(
+            store_server(&core.settings, &writes, &mut issued, &mine),
+            Stored::Written
+        );
+        core.settings
+            .set_str(pairing::URL_KEY, "http://127.0.0.1:7");
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        assert_eq!(
+            store_server(&core.settings, &writes, &mut issued, &mine),
+            Stored::Written
+        );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        assert_eq!(
+            core.settings.get_str(pairing::URL_KEY).as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+        let mut known = None;
+        let path = root.path().join("ca").join("x.pem").display().to_string();
+        store_ca_path(&core.settings, &writes, &mut known, path.clone());
+        core.settings.set_str(pairing::CA_PATH_KEY, "");
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        assert_eq!(
+            store_ca_path(&core.settings, &writes, &mut known, path.clone()),
+            Stored::Written
+        );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        assert_eq!(core.settings.get_str(pairing::CA_PATH_KEY), Some(path));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// The equivalent spelling of the server shown is the same server: nothing is written, so a
+    /// running pairing is not cancelled.
+    #[test]
+    fn an_equivalent_spelling_of_the_stored_server_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let writes = WriteTracker::new();
+        let mut issued = None;
+        store_server(
+            &core.settings,
+            &writes,
+            &mut issued,
+            &choice("http://127.0.0.1:9/"),
+        );
+        assert!(core.settings.barrier(Duration::from_secs(2)));
+        for spelling in [
+            "http://127.0.0.1:9",
+            "HTTP://127.0.0.1:9/",
+            " http://127.0.0.1:9 ",
+        ] {
+            assert_eq!(
+                store_server(&core.settings, &writes, &mut issued, &choice(spelling)),
+                Stored::Unchanged,
+                "{spelling}"
+            );
+        }
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_ca_rewritten_under_the_same_path_is_reloaded() {
+        assert!(ca_reload(&Stored::Written, false), "a new path");
+        assert!(ca_reload(&Stored::Unchanged, true), "same path, new bytes");
+        assert!(!ca_reload(&Stored::Unchanged, false), "nothing changed");
     }
 }

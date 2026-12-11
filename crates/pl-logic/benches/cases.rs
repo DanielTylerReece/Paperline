@@ -296,6 +296,35 @@ macro_rules! cases {
                 setup: (pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address"), pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3001").expect("an accepted address")),
                 run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_logic::logic::pairing::ServerChoice)| pl_logic::logic::pairing::same_server(&p.0, &p.1),
             }
+            pairing_stored_choice => pl_logic::logic::pairing::stored_choice {
+                setup: { let mut s = pl_store::settings::Settings::default(); s.set_str("server.kind", "rmfakecloud"); s.set_str("server.url", "http://192.0.2.10:3000"); s },
+                run: |s: &pl_store::settings::Settings| pl_logic::logic::pairing::stored_choice(s),
+            }
+            pairing_server_stored => pl_logic::logic::pairing::server_stored {
+                // The choice this object stored and the settings name: both are compared, parsed.
+                setup: {
+                    let choice = pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address");
+                    let mut settings = pl_store::settings::Settings::default();
+                    pl_logic::logic::pairing::apply_server(&mut settings, &choice);
+                    (choice, settings)
+                },
+                run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_store::settings::Settings)| pl_logic::logic::pairing::server_stored(Some(&p.0), &p.0, &p.1),
+            }
+            pairing_reseed_server => pl_logic::logic::pairing::reseed_server {
+                // Another writer stored another server.
+                setup: {
+                    let mine = pl_logic::logic::pairing::choose_server("rmfakecloud", "http://192.0.2.10:3000").expect("an accepted address");
+                    let mut settings = pl_store::settings::Settings::default();
+                    settings.set_str("server.kind", "rmfakecloud");
+                    settings.set_str("server.url", "http://198.51.100.7:3000");
+                    (mine, settings)
+                },
+                run: |p: &(pl_logic::logic::pairing::ServerChoice, pl_store::settings::Settings)| pl_logic::logic::pairing::reseed_server(Some(&p.0), &p.1),
+            }
+            pairing_reseed_ca_path => pl_logic::logic::pairing::reseed_ca_path {
+                setup: { let mut s = pl_store::settings::Settings::default(); s.set_str("server.ca_path", "/config/ca/a.pem"); s },
+                run: |s: &pl_store::settings::Settings| pl_logic::logic::pairing::reseed_ca_path(Some("/config/ca/b.pem"), s),
+            }
             pairing_flow_pair_outcome => pl_logic::logic::pairing::flow::pair_outcome {
                 // A TLS failure: its fingerprint is copied into the outcome.
                 setup: pl_sync::engine::SyncEvent::PairFailed(pl_sync::engine::PairError::TlsUntrusted { fingerprint_sha256: "ab".repeat(32) }),
