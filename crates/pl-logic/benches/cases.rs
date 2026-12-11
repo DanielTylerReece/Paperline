@@ -499,6 +499,11 @@ macro_rules! cases {
                 setup: pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1).0,
                 run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::scanning(s),
             }
+            find_in_flight => pl_logic::logic::find::FindState::in_flight {
+                // A page not in flight: every one of the (at most 8) searches in flight is looked at.
+                setup: pl_logic::logic::find::FindState::start("word", false, 1200, &pl_logic::logic::find::PageSource::Pdf, 2400, 1).0,
+                run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::in_flight(s, 0),
+            }
             find_epoch => pl_logic::logic::find::FindState::epoch {
                 setup: pl_logic::logic::find::FindState::start("word", false, 0, &pl_logic::logic::find::PageSource::Pdf, 9, 7).0,
                 run: |s: &pl_logic::logic::find::FindState| pl_logic::logic::find::FindState::epoch(s),
@@ -635,26 +640,9 @@ macro_rules! cases {
                 // Index "Scale": a 2,400-page notebook described off the GUI thread (describe_job, on the CPU pool, is the
                 // worker). Only its .content, .metadata and first page are cached: opening needs no other page.
                 setup: {
-                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, pl_format::ids::DocId)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, doc) = F.get_or_init(|| {
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-describe-2400");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        // Through bindings: `cargo xtask bench-cases` refuses a worker case whose setup calls a function named like the
-                        // case's (`open`), and these `open`s are the catalogue's and the blob cache's, not the driver's.
-                        let (open_store, open_blobs): (fn(&pl_store::paths::AccountPaths) -> Result<pl_store::catalogue::StoreHandle, pl_store::error::StoreError>, fn(&std::path::Path) -> Result<pl_store::blobs::BlobCache, pl_store::error::StoreError>) = (pl_store::catalogue::StoreHandle::open, pl_store::blobs::BlobCache::open);
-                        let store = open_store(&paths).expect("a catalogue");
-                        let blobs = open_blobs(&paths.blobs).expect("a blob cache");
-                        let d = pl_format::fixtures::notebook(47, 2400, &pl_format::fixtures::PageSpec { strokes: 1, points_per_stroke: 4, layers: 1, text: false, template: "P Lines medium" });
-                        let content = d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_format::json::Content::parse(b).expect("a .content")).expect("a .content file");
-                        let first = format!("/{}.rm", content.pages().first().expect("a first page").id.0.hyphenated());
-                        let metadata = d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata")));
-                        let files = d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if !n.ends_with(".rm") || n.ends_with(&first) { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect();
-                        let upsert = pl_store::catalogue::DocUpsert { id: d.id, index_hash: pl_format::fixtures::doc_index(&d, pl_format::index::Schema::V3).0, files, metadata, content: Some(pl_store::catalogue::ContentRows::from(&content)), state: pl_store::catalogue::DocState::Ready, retry: None };
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts: vec![upsert], removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), d.id)
-                    });
-                    pl_logic::logic::session::SessionDriver::new(*doc, pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("describe-2400", true));
+                    pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
                 },
                 run: |d: &mut pl_logic::logic::session::SessionDriver| { let cmds = pl_logic::logic::session::SessionDriver::open(d); assert_eq!(d.descriptors().len(), 2400); cmds },
                 worker: "*::logic::session::describe_job",
@@ -662,63 +650,18 @@ macro_rules! cases {
             session_driver_new => pl_logic::logic::session::SessionDriver::new {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-driver-new");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("driver-new", false));
                     (docs[0], store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
                 },
                 run: |p: (pl_format::ids::DocId, pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>)| pl_logic::logic::session::SessionDriver::new(p.0, pl_render::geom::DocKey(1), p.1, p.2, p.3),
             }
             session_on_render_info => pl_logic::logic::session::SessionDriver::on_render {
-                // The PDF's Info answers: the pages are described (on the CPU pool) and the local open recorded (on the
-                // catalogue's writer); this measures the calling thread's share: the hand-off to both and the view's state.
+                // The PDF's Info answers: the pages are described (on the CPU pool) and the local open is asked for
+                // (`DriverCmd::RecordOpen`, written by `record_open`, its own case); this measures the calling thread's
+                // share: the hand-off and the view's state. No catalogue write, so no wait on its writer.
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-render-info");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-render-info", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     (d, Some(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }))
@@ -728,30 +671,7 @@ macro_rules! cases {
             session_on_page_error => pl_logic::logic::session::SessionDriver::on_page_error {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-page-error");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-page-error", false));
                     let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
                     let _ = d.find("placeholder", false);
                     d
@@ -762,30 +682,7 @@ macro_rules! cases {
                 // A download that finished with the first page still missing: the files are read again and asked for again.
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-payload");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-payload", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -795,30 +692,7 @@ macro_rules! cases {
             session_on_payload_failed => pl_logic::logic::session::SessionDriver::on_payload_failed {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-on-payload-failed");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("on-payload-failed", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -828,30 +702,7 @@ macro_rules! cases {
             session_submit_password => pl_logic::logic::session::SessionDriver::submit_password {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-submit-password");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("submit-password", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     let _ = d.on_render(pl_render::pool::RenderEvent::NeedsPassword { doc: pl_render::geom::DocKey(1) });
@@ -862,30 +713,7 @@ macro_rules! cases {
             session_retry => pl_logic::logic::session::SessionDriver::retry {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-retry");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("retry", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[2], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     let _ = d.on_payload_failed(false);
@@ -896,30 +724,7 @@ macro_rules! cases {
             session_find => pl_logic::logic::session::SessionDriver::find {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -931,30 +736,7 @@ macro_rules! cases {
                 // the answers) only.
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-scan-text");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("scan-text", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     let _ = d.find("synthetic", false);
@@ -965,30 +747,7 @@ macro_rules! cases {
             session_reissue_find => pl_logic::logic::session::SessionDriver::reissue_find {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-reissue-find");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("reissue-find", false));
                     let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
                     let _ = d.find("placeholder", false);
                     d
@@ -998,30 +757,7 @@ macro_rules! cases {
             session_find_next => pl_logic::logic::session::SessionDriver::find_next {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-next");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-next", false));
                     { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
                 },
                 run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_next(d),
@@ -1029,30 +765,7 @@ macro_rules! cases {
             session_find_prev => pl_logic::logic::session::SessionDriver::find_prev {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-prev");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-prev", false));
                     { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
                 },
                 run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_prev(d),
@@ -1060,30 +773,7 @@ macro_rules! cases {
             session_close_find => pl_logic::logic::session::SessionDriver::close_find {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-close-find");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("close-find", false));
                     { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
                 },
                 run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::close_find(d),
@@ -1091,30 +781,7 @@ macro_rules! cases {
             session_go_to_page => pl_logic::logic::session::SessionDriver::go_to_page {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-go-to-page");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("go-to-page", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -1124,30 +791,7 @@ macro_rules! cases {
             session_set_hidden => pl_logic::logic::session::SessionDriver::set_hidden {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-set-hidden");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("set-hidden", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -1157,30 +801,7 @@ macro_rules! cases {
             session_view => pl_logic::logic::session::SessionDriver::view {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-view");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("view", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -1190,30 +811,7 @@ macro_rules! cases {
             session_descriptors => pl_logic::logic::session::SessionDriver::descriptors {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-descriptors");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("descriptors", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -1223,30 +821,7 @@ macro_rules! cases {
             session_pdf_info => pl_logic::logic::session::SessionDriver::pdf_info {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-pdf-info");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("pdf-info", false));
                     { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d }
                 },
                 run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::pdf_info(d),
@@ -1254,30 +829,7 @@ macro_rules! cases {
             session_methods => pl_logic::logic::session::SessionDriver::methods {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-methods");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("methods", false));
                     let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
                     let _ = d.open();
                     d
@@ -1287,30 +839,7 @@ macro_rules! cases {
             session_find_quads => pl_logic::logic::session::SessionDriver::find_quads {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-quads");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-quads", false));
                     let mut d = { let mut d = pl_logic::logic::session::SessionDriver::new(docs[1], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let _ = d.on_render(pl_render::pool::RenderEvent::Info { doc: pl_render::geom::DocKey(1), info: Ok(pl_render::geom::PdfInfo { pages: vec![pl_render::geom::PdfPageBox { crop_w_pt: 612.0, crop_h_pt: 792.0, rotate: 0 }; 3] }) }); d };
                     let epoch = d.find("placeholder", false).iter().find_map(|c| match c { pl_logic::logic::session::DriverCmd::Pool(pl_logic::logic::session::PoolCmd::Search { epoch, .. }) => Some(*epoch), _ => None }).expect("a search");
                     for page in 0..3 { let _ = d.on_render(pl_render::pool::RenderEvent::SearchHits { doc: pl_render::geom::DocKey(1), page, quads: vec![pl_render::text::Quad::default(); 4], truncated: false, epoch }); }
@@ -1321,33 +850,33 @@ macro_rules! cases {
             session_find_text_hits => pl_logic::logic::session::SessionDriver::find_text_hits {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, cpu, docs) = F.get_or_init(|| {
-                        // A catalogue under the target directory (removed first, so a run never reads an earlier one's files):
-                        // [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document (its PDF bytes are a placeholder:
-                        // no case opens them in MuPDF; its Info is synthetic), [2] a 2-page notebook whose
-                        // pages are not downloaded.
-                        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pl-logic-e10-find-text-hits");
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let paths = pl_store::paths::Paths::for_tests(&dir).account_dir(&pl_store::paths::AccountKey::derive("https://sync.example.test", "bench"));
-                        let store = pl_store::catalogue::StoreHandle::open(&paths).expect("a catalogue");
-                        let blobs = pl_store::blobs::BlobCache::open(&paths.blobs).expect("a blob cache");
-                        let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
-                        let docs = vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)];
-                        let upserts = docs.iter().enumerate().map(|(i, d)| pl_store::catalogue::DocUpsert {
-                            id: d.id,
-                            index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
-                            files: d.files.iter().map(|(n, b)| { let h = pl_format::ids::Hash::of(b); if i != 2 || !n.ends_with(".rm") { blobs.put_verified(&h, b).expect("a blob"); } pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true } }).collect(),
-                            metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
-                            content: d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_store::catalogue::ContentRows::from(&pl_format::json::Content::parse(b).expect("a .content"))),
-                            state: pl_store::catalogue::DocState::Ready, retry: None,
-                        }).collect();
-                        store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
-                        (store, std::sync::Arc::new(blobs), std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool")), docs.iter().map(|d| d.id).collect())
-                    });
-
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-text-hits", false));
                     { let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu)); let _ = d.open(); let mut cmds = d.find("synthetic", false); while cmds.iter().any(|c| matches!(c, pl_logic::logic::session::DriverCmd::ScanText)) { cmds = d.scan_text(); } d }
                 },
                 run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_text_hits(d),
+            }
+            session_record_open => pl_logic::logic::session::SessionDriver::record_open {
+                // The local open record (LIB-16) of a ready notebook: the write on the catalogue's writer thread (a
+                // round trip this thread waits for) and the document Info rebuilt from the row read back.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("record-open", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    d
+                },
+                run: |d: &mut pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::record_open(d),
+            }
+            session_find_scanning => pl_logic::logic::session::SessionDriver::find_scanning {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("find-scanning", false));
+                    let mut d = pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu));
+                    let _ = d.open();
+                    let _ = d.find("synthetic", false);
+                    d
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::find_scanning(d),
             }
             // --- end e10 ---
             // --- e11: canvas ---

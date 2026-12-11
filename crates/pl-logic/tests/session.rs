@@ -49,6 +49,25 @@ struct Rig {
 
 impl Rig {
     fn new(with_big: bool) -> Rig {
+        let mut extra = Vec::new();
+        if with_big {
+            extra.push(pl_format::fixtures::notebook(
+                47,
+                2400,
+                &PageSpec {
+                    strokes: 1,
+                    points_per_stroke: 4,
+                    layers: 1,
+                    text: false,
+                    template: "P Lines medium",
+                },
+            ));
+        }
+        Rig::with(extra)
+    }
+
+    /// The library, then `extra` (`docs[5..]`).
+    fn with(extra: Vec<FixtureDoc>) -> Rig {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::for_tests(root.path())
             .account_dir(&AccountKey::derive("https://sync.example.test", "reader"));
@@ -76,19 +95,7 @@ impl Rig {
                 PayloadKind::Epub => EMPTY_ZIP.to_vec(),
             },
         );
-        if with_big {
-            docs.push(pl_format::fixtures::notebook(
-                47,
-                2400,
-                &PageSpec {
-                    strokes: 1,
-                    points_per_stroke: 4,
-                    layers: 1,
-                    text: false,
-                    template: "P Lines medium",
-                },
-            ));
-        }
+        docs.extend(extra);
         install(&store, &blobs, &docs);
         let (tx, events) = crossbeam_channel::unbounded();
         let cpu = rayon::ThreadPoolBuilder::new()
@@ -148,6 +155,7 @@ impl Rig {
                 match cmd {
                     DriverCmd::Fetch(pages) => fetches.push(pages),
                     DriverCmd::ScanText => queue.extend(driver.scan_text()),
+                    DriverCmd::RecordOpen => driver.record_open(),
                     DriverCmd::Pool(cmd) => self.execute(key, cmd),
                 }
             }
@@ -494,4 +502,380 @@ fn a_find_after_page_changes_is_not_dropped_as_stale() {
         driver.descriptors().len() as u32,
         "every page answered"
     );
+}
+
+// --- Fix round 1: publication policy, batching and every limit, each with a positive control. ---
+
+/// A `pages`-page PDF document (real PDF bytes; the tests answer its Info and searches themselves).
+fn pdf_doc(seed: u64, pages: u32) -> FixtureDoc {
+    pl_format::fixtures::pdf_shell(
+        seed,
+        pl_testkit::pdf::text_pdf(pages, 612.0, 792.0, seed),
+        pages,
+        &[],
+    )
+}
+
+/// A notebook of `pages` pages, every page with typed text ("Synthetic heading", "Synthetic body
+/// text.") and `layers` layers.
+fn text_notebook(seed: u64, pages: u32, layers: u8) -> FixtureDoc {
+    pl_format::fixtures::notebook(
+        seed,
+        pages,
+        &PageSpec {
+            strokes: 1,
+            points_per_stroke: 4,
+            layers,
+            text: true,
+            template: "P Lines medium",
+        },
+    )
+}
+
+/// A `.rm` holding only typed text `text` (one RootText block).
+fn text_rm(text: &str) -> Vec<u8> {
+    use pl_format::crdt::CrdtId;
+    use pl_format::rm::blocks::{
+        BlockView, RootText, TextItem, TextStyle, TextValue, encode_block,
+    };
+    let zero = CrdtId {
+        author: 0,
+        counter: 0,
+    };
+    let block = RootText {
+        block_id: zero,
+        items: vec![TextItem {
+            id: CrdtId {
+                author: 1,
+                counter: 16,
+            },
+            left: zero,
+            right: zero,
+            deleted_length: 0,
+            value: TextValue::Text(text.to_owned()),
+        }],
+        styles: vec![TextStyle {
+            char_id: zero,
+            ts: CrdtId {
+                author: 1,
+                counter: 1,
+            },
+            style: 1,
+            f2: None,
+            f3: None,
+        }],
+        pos_x: -468.0,
+        pos_y: 234.0,
+        width: 936.0,
+    };
+    let mut out = pl_format::rm::file::HEADER.to_vec();
+    out.extend(encode_block(&BlockView::RootText(block), 0x07, 1, 1).unwrap());
+    out
+}
+
+/// A notebook whose pages' `.rm` files are `rms`, in page order.
+fn notebook_with_rms(seed: u64, rms: Vec<Vec<u8>>) -> FixtureDoc {
+    let mut doc = text_notebook(seed, u32::try_from(rms.len()).unwrap(), 1);
+    let mut rms = rms.into_iter();
+    for (name, bytes) in &mut doc.files {
+        if name.ends_with(".rm") {
+            *bytes = rms.next().unwrap();
+        }
+    }
+    doc
+}
+
+/// A driver over PDF document `doc`, made ready with a synthetic Info of `pages` US-letter pages
+/// (the pool is not used: every answer comes from the test).
+fn ready_pdf(rig: &mut Rig, doc: DocId, pages: usize) -> (SessionDriver, DocKey) {
+    let (mut driver, key) = rig.driver(doc);
+    let _ = driver.open();
+    let letter = pl_render::geom::PdfPageBox {
+        crop_w_pt: 612.0,
+        crop_h_pt: 792.0,
+        rotate: 0,
+    };
+    let cmds = driver.on_render(RenderEvent::Info {
+        doc: key,
+        info: Ok(pl_render::geom::PdfInfo {
+            pages: vec![letter; pages],
+        }),
+    });
+    assert!(cmds.iter().any(|c| matches!(c, DriverCmd::RecordOpen)));
+    assert_eq!(driver.view().state, "ready");
+    (driver, key)
+}
+
+/// The PDF pages a driver asked to search, and the find's epoch.
+fn searches(cmds: &[DriverCmd]) -> (Vec<u32>, u64) {
+    let mut epoch = 0;
+    let pages = cmds
+        .iter()
+        .filter_map(|c| match c {
+            DriverCmd::Pool(PoolCmd::Search { page, epoch: e, .. }) => {
+                epoch = *e;
+                Some(*page)
+            }
+            _ => None,
+        })
+        .collect();
+    (pages, epoch)
+}
+
+/// Answers every search of the find with `quads(page)` quads until it ends.
+fn answer_all(
+    driver: &mut SessionDriver,
+    key: DocKey,
+    cmds: Vec<DriverCmd>,
+    quads: impl Fn(u32) -> usize,
+) {
+    let (mut pending, epoch) = searches(&cmds);
+    while let Some(page) = pending.pop() {
+        let more = driver.on_render(RenderEvent::SearchHits {
+            doc: key,
+            page,
+            quads: vec![pl_render::text::Quad::default(); quads(page)],
+            truncated: false,
+            epoch,
+        });
+        pending.extend(searches(&more).0);
+    }
+    assert_eq!(driver.view().find_scanning, None, "the find ended");
+}
+
+fn kept(driver: &SessionDriver) -> usize {
+    driver.find_quads().values().map(Vec::len).sum()
+}
+
+#[test]
+fn hits_near_the_current_page_show_at_once_and_the_rest_when_the_scan_ends() {
+    let mut rig = Rig::with(vec![pdf_doc(61, 30)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 30);
+    let cmds = driver.find("x", false);
+    let (first, epoch) = searches(&cmds);
+    assert_eq!(first, (0..8).collect::<Vec<u32>>(), "eight in flight");
+    let hits = |page: u32, n: usize| RenderEvent::SearchHits {
+        doc: key,
+        page,
+        quads: vec![pl_render::text::Quad::default(); n],
+        truncated: false,
+        epoch,
+    };
+    let mut pending = Vec::new();
+    pending.extend(searches(&driver.on_render(hits(6, 3))).0);
+    assert!(
+        driver.find_quads().is_empty(),
+        "page 6 is not near page 0: not shown until the scan ends"
+    );
+    pending.extend(searches(&driver.on_render(hits(1, 2))).0);
+    let shown = driver.find_quads();
+    assert_eq!(shown.len(), 1, "only the near page");
+    assert_eq!(shown.get(&1).map(Vec::len), Some(2));
+    driver.go_to_page(6);
+    let shown = driver.find_quads();
+    assert!(
+        shown.contains_key(&6) && !shown.contains_key(&1),
+        "a page change shows the hits near the new page"
+    );
+    // The other pages answer with nothing: the scan ends and every hit is shown.
+    pending.extend([0, 2, 3, 4, 5, 7]);
+    while let Some(page) = pending.pop() {
+        pending.extend(searches(&driver.on_render(hits(page, 0))).0);
+    }
+    assert_eq!(driver.view().find_scanning, None);
+    let all = driver.find_quads();
+    assert_eq!(
+        (all.get(&1).map(Vec::len), all.get(&6).map(Vec::len)),
+        (Some(2), Some(3))
+    );
+    assert_eq!(driver.view().find_count, 5);
+}
+
+#[test]
+fn the_hits_kept_are_bounded_per_page_and_across_the_document() {
+    let mut rig = Rig::with(vec![pdf_doc(62, 30)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 30);
+    // Over both limits: 600 quads on each of 30 pages.
+    let cmds = driver.find("x", false);
+    answer_all(&mut driver, key, cmds, |_| 600);
+    let view = driver.view();
+    assert_eq!(view.find_count, 30 * 512, "a page counts at most 512");
+    assert!(driver.find_quads().values().all(|q| q.len() <= 512));
+    assert_eq!(kept(&driver), 10_000, "the total kept across the document");
+    assert!(view.find_truncated);
+    // Positive control: exactly 512 on 19 pages (9,728 in all) is kept whole.
+    let cmds = driver.find("x", false);
+    answer_all(
+        &mut driver,
+        key,
+        cmds,
+        |page| if page < 19 { 512 } else { 0 },
+    );
+    assert_eq!(kept(&driver), 19 * 512);
+    assert_eq!(driver.view().find_count, 19 * 512);
+    assert!(!driver.view().find_truncated);
+}
+
+#[test]
+fn the_needle_is_cut_to_1024_characters() {
+    let mut rig = Rig::with(vec![pdf_doc(63, 3)]);
+    let doc = rig.docs[5];
+    let (mut driver, _) = ready_pdf(&mut rig, doc, 3);
+    let needle_of = |cmds: &[DriverCmd]| {
+        cmds.iter()
+            .find_map(|c| match c {
+                DriverCmd::Pool(PoolCmd::Search { needle, .. }) => Some(needle.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let long = "é".repeat(1500);
+    assert_eq!(needle_of(&driver.find(&long, false)).chars().count(), 1024);
+    let exact = "é".repeat(1024);
+    assert_eq!(needle_of(&driver.find(&exact, false)), exact, "kept whole");
+}
+
+#[test]
+fn a_typed_text_find_scans_at_most_eight_pages_per_call() {
+    let mut rig = Rig::with(vec![text_notebook(64, 20, 1)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = rig.driver(doc);
+    let cmds = driver.open();
+    rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+    let mut cmds = driver.find("synthetic", false);
+    assert!(matches!(cmds[..], [DriverCmd::ScanText]), "{cmds:?}");
+    let mut calls = 0;
+    while cmds.iter().any(|c| matches!(c, DriverCmd::ScanText)) {
+        let before = driver.view().find_count;
+        cmds = driver.scan_text();
+        calls += 1;
+        let scanned = (driver.view().find_count - before) / 2;
+        assert!(scanned <= 8, "call {calls} scanned {scanned} pages");
+    }
+    assert_eq!(calls, 3, "8 + 8 + 4 pages");
+    assert_eq!(driver.view().find_count, 40, "two hits on each of 20 pages");
+    assert_eq!(driver.find_text_hits().len(), 20);
+}
+
+#[test]
+fn the_layers_panel_lists_at_most_64_layers() {
+    let mut rig = Rig::with(vec![text_notebook(65, 1, 100), text_notebook(66, 1, 64)]);
+    for (doc, expected) in [(rig.docs[5], 64), (rig.docs[6], 64)] {
+        let (mut driver, key) = rig.driver(doc);
+        let cmds = driver.open();
+        rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+        let layers = driver
+            .view()
+            .layers
+            .iter()
+            .filter(|l| l.kind == "layer")
+            .count();
+        assert_eq!(layers, expected);
+    }
+}
+
+/// `rm` with every layer's name (a non-empty TreeNode label) replaced by `label`; the other
+/// blocks are copied as they are.
+fn relabel(rm: &[u8], label: &str) -> Vec<u8> {
+    use pl_format::rm::blocks::{BlockView, encode_block};
+    let file = pl_format::rm::file::RmFile::parse(rm).unwrap();
+    let mut out = pl_format::rm::file::HEADER.to_vec();
+    for block in file.blocks() {
+        let h = block.header();
+        match block.view() {
+            Some(BlockView::TreeNode(node))
+                if node.label.as_ref().is_some_and(|l| !l.value.is_empty()) =>
+            {
+                let mut node = node.clone();
+                if let Some(name) = node.label.as_mut() {
+                    name.value = label.to_owned();
+                }
+                let view = BlockView::TreeNode(node);
+                out.extend(encode_block(&view, h.kind, h.min_version, h.cur_version).unwrap());
+            }
+            _ => {
+                out.extend_from_slice(&h.len.to_le_bytes());
+                out.extend_from_slice(&[0, h.min_version, h.cur_version, h.kind]);
+                out.extend_from_slice(block.raw());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn layer_names_are_cut_to_256_characters() {
+    let named = |seed: u64, label: &str| {
+        let base = text_notebook(seed, 1, 2);
+        let rm = base
+            .files
+            .iter()
+            .find(|(n, _)| n.ends_with(".rm"))
+            .map(|(_, b)| relabel(b, label))
+            .unwrap();
+        notebook_with_rms(seed, vec![rm])
+    };
+    let long = "L".repeat(300);
+    let exact = "E".repeat(256);
+    let mut rig = Rig::with(vec![named(69, &long), named(70, &exact)]);
+    for (doc, expected) in [(rig.docs[5], "L".repeat(256)), (rig.docs[6], exact.clone())] {
+        let (mut driver, key) = rig.driver(doc);
+        let cmds = driver.open();
+        rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+        let names: Vec<String> = driver
+            .view()
+            .layers
+            .iter()
+            .filter(|l| l.kind == "layer")
+            .map(|l| l.name.clone())
+            .collect();
+        // Positive control (the second document): a name of exactly 256 characters is kept whole.
+        assert_eq!(names, vec![expected.clone(); 2]);
+    }
+}
+
+#[test]
+fn typed_text_over_the_scan_limits_is_not_searched_and_says_so() {
+    let junk = vec![b'#'; (16 << 20) + 1];
+    let mut rig = Rig::with(vec![
+        // Each limit alone: a .rm of 16 MiB + 1 byte, then 262,145 characters of typed text.
+        notebook_with_rms(67, vec![junk]),
+        notebook_with_rms(68, vec![text_rm(&"x".repeat(262_145))]),
+        // Positive control: 262,144 characters are searched.
+        notebook_with_rms(69, vec![text_rm(&format!("{}q", "x".repeat(262_143)))]),
+        // Hits per page: 600 found, 512 kept; positive control: 512 kept whole.
+        notebook_with_rms(70, vec![text_rm(&"q".repeat(600))]),
+        notebook_with_rms(71, vec![text_rm(&"q".repeat(512))]),
+    ]);
+    let scan = |rig: &mut Rig, doc: DocId| {
+        let (mut driver, key) = rig.driver(doc);
+        let cmds = driver.open();
+        rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+        let cmds = driver.find("q", false);
+        rig.run(&mut driver, key, cmds, |v| v.find_scanning.is_none());
+        let view = driver.view();
+        let kept: usize = driver.find_text_hits().values().map(Vec::len).sum();
+        (view, kept)
+    };
+    for (n, what) in [(5, "a .rm of 16 MiB + 1 byte"), (6, "262,145 characters")] {
+        let doc = rig.docs[n];
+        let (view, _) = scan(&mut rig, doc);
+        assert_eq!(view.find_count, 0, "{what} is not searched");
+        assert!(view.find_truncated, "{what}: the find says so");
+    }
+    let doc = rig.docs[7];
+    let (view, _) = scan(&mut rig, doc);
+    assert_eq!(view.find_count, 1);
+    assert!(!view.find_truncated);
+    assert!(view.has_typed_text);
+    let doc = rig.docs[8];
+    let (view, kept) = scan(&mut rig, doc);
+    assert_eq!((view.find_count, kept), (512, 512));
+    assert!(view.find_truncated, "600 hits on one page: 512 kept");
+    let doc = rig.docs[9];
+    let (view, kept) = scan(&mut rig, doc);
+    assert_eq!((view.find_count, kept), (512, 512));
+    assert!(!view.find_truncated, "512 hits: all kept");
 }

@@ -129,6 +129,16 @@ private slots:
         QCOMPARE(m_windows->openCount(), 2);
     }
 
+    void bench_fit_to_screens_of_a_window_whose_monitor_went_away()
+    {
+        const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(1920, 0, 1280, 1024)};
+        QRect fitted;
+        QBENCHMARK {
+            fitted = WindowManager::fitToScreens(QRect(5000, 3000, 1000, 900), screens);
+        }
+        QCOMPARE(fitted, QRect(920, 180, 1000, 900));
+    }
+
     void bench_close_all()
     {
         const QString doc = docAt(2);

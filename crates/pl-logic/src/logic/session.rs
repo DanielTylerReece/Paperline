@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use pl_format::ids::{DocId, Hash, PageId};
 use pl_format::json::{Content, DocKind, FileType, Parent};
@@ -29,7 +29,6 @@ use pl_render::text::find::{TextHit, typed_text_hits};
 use pl_store::blobs::BlobCache;
 use pl_store::catalogue::{CatalogueSnapshot, DocRow, DocState, FileRow, StoreHandle};
 use pl_store::paths::AccountPaths;
-use rayon::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::logic::find::{FindCmd, FindState, MAX_IN_FLIGHT, PageSource};
@@ -54,13 +53,24 @@ const MAX_NEEDLE_CHARS: usize = 1024;
 /// Hits kept per page (pl-render's per-page search cap): more set `truncated`.
 const MAX_HITS_PER_PAGE: usize = 512;
 /// Layer rows listed per page; a page with more lists the first ones.
-const MAX_LAYER_ROWS: usize = 256;
+const MAX_LAYER_ROWS: usize = 64;
 /// Characters kept of a layer label.
 const MAX_LABEL_CHARS: usize = 256;
 /// Characters kept of a name, title or author shown in the inspector.
 const MAX_TEXT_CHARS: usize = 1024;
 /// EPUB authors listed.
 const MAX_AUTHORS: usize = 64;
+/// Hit geometry kept across a document (PDF quads and typed-text hits): past it hits are still
+/// counted, but their geometry is dropped and the find says there are more matches than shown.
+const MAX_HITS_TOTAL: usize = 10_000;
+/// Typed text is searched only on pages whose `.rm` is at most this large...
+const MAX_TEXT_SCAN_RM_BYTES: usize = 16 << 20;
+/// ...and whose typed text has at most this many characters (pl-render's per-page text cap).
+const MAX_TEXT_SCAN_CHARS: usize = 262_144;
+/// Tags listed for a document or a page, and characters kept of each (and of a template name).
+const MAX_TAGS: usize = 64;
+/// See [`MAX_TAGS`].
+const MAX_TAG_CHARS: usize = 256;
 /// A find's hits are published at once when they land this close to the current page.
 const NEAR_PAGES: u32 = 2;
 /// Payload fetches asked again when a finished download still left a needed file uncached.
@@ -469,6 +479,15 @@ fn bounded(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// The first [`MAX_TAGS`] tags, each cut to [`MAX_TAG_CHARS`] characters, comma-separated.
+fn tag_list(tags: &[String]) -> String {
+    tags.iter()
+        .take(MAX_TAGS)
+        .map(|t| bounded(t, MAX_TAG_CHARS))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The Page tab's values (§4.4.5): `number` (1-based), `pageId`, `kind` (`note|pdf|epubPending`),
 /// `pdfPage` (1-based, PDF-backed pages only), `template` (the stored name or `""`),
 /// `templateHidden`, `size` in page units, `sizeMm` (units × 25.4 / 226, spec §8.6) and `tags`.
@@ -491,7 +510,13 @@ pub fn page_info(
     if let PageKind::PdfBacked { pdf_page, .. } = geometry.kind {
         out.push(("pdfPage", pdf_page.saturating_add(1).to_string()));
     }
-    out.push(("template", desc.template.clone().unwrap_or_default()));
+    out.push((
+        "template",
+        desc.template
+            .as_deref()
+            .map(|t| bounded(t, MAX_TAG_CHARS))
+            .unwrap_or_default(),
+    ));
     out.push(("templateHidden", flag(template_hidden)));
     out.push((
         "size",
@@ -501,7 +526,7 @@ pub fn page_info(
         "sizeMm",
         format!("{:.1} × {:.1} mm", mm(geometry.width), mm(geometry.height)),
     ));
-    out.push(("tags", tags.join(", ")));
+    out.push(("tags", tag_list(tags)));
     out
 }
 
@@ -548,7 +573,7 @@ pub fn doc_info(
         ("created", ms(row.created_ms)),
         ("modified", ms(row.modified_ms)),
         ("lastOpened", ms(row.last_opened_ms)),
-        ("tags", row.tags.join(", ")),
+        ("tags", tag_list(&row.tags)),
         ("title", title),
         ("authors", authors),
         ("approximateTextLayout", flag(has_typed_text)),
@@ -685,6 +710,9 @@ pub enum DriverCmd {
     /// Call [`SessionDriver::scan_text`] again (on the same queue as every driver call), so a
     /// typed-text find scans at most [`MAX_IN_FLIGHT`] pages per call and other calls run between.
     ScanText,
+    /// Call [`SessionDriver::record_open`] as a call of its own: the local open record (LIB-16)
+    /// waits on the catalogue's writer, so the call that made the document ready does not.
+    RecordOpen,
 }
 
 /// A render-pool call under the session's key.
@@ -731,7 +759,9 @@ impl std::fmt::Debug for PoolCmd {
 }
 
 /// What `DocumentSession` shows: counts and the current page's values, never a list per page.
-/// No `Debug`: it holds names.
+/// The info maps and the layer rows are shared (`Arc`): the driver rebuilds them only when what
+/// they show changes, so sending a view after every driver call copies none of them, and the GUI
+/// compares them by pointer. No `Debug`: it holds names.
 #[derive(Clone, Default)]
 pub struct SessionView {
     /// `OpenState::as_str` (`""` before the first view).
@@ -754,16 +784,17 @@ pub struct SessionView {
     pub find_index: Option<u32>,
     /// `(page being searched, 1-based; page count)` while a find scans.
     pub find_scanning: Option<(u32, u32)>,
-    /// A page had more hits than were kept.
+    /// More matches than shown: a page had more than were kept, or the document passed the
+    /// total kept across it.
     pub find_truncated: bool,
     /// A page of the document has typed text (sticky once a parsed page had some).
     pub has_typed_text: bool,
     /// `page_info` of the current page.
-    pub page_info: Vec<(&'static str, String)>,
+    pub page_info: Arc<Vec<(&'static str, String)>>,
     /// `doc_info`.
-    pub doc_info: Vec<(&'static str, String)>,
+    pub doc_info: Arc<Vec<(&'static str, String)>>,
     /// `layer_rows` of the current page.
-    pub layers: Vec<LayerRow>,
+    pub layers: Arc<Vec<LayerRow>>,
 }
 
 /// What a parsed page tells the Layers panel.
@@ -783,26 +814,35 @@ struct TextScan {
     newer: bool,
 }
 
-/// One find in progress or done.
+/// One find in progress or done. Hits arrive per page; past [`MAX_HITS_TOTAL`] kept hits they
+/// are still counted, but their geometry is dropped (`dropped`, shown as "more matches than
+/// shown").
 struct FindRun {
     needle: String,
     state: FindState,
     quads: HashMap<u32, Vec<Quad>>,
     text_hits: HashMap<u32, Vec<TextHit>>,
+    /// Hit geometry kept so far (quads and typed-text hits).
+    kept: usize,
+    dropped: bool,
     /// Typed-text pages asked for and not scanned yet (at most `MAX_IN_FLIGHT`).
     text_queue: VecDeque<u32>,
     /// A `ScanText` was handed out and has not run yet.
     scan_pending: bool,
     published_quads: Arc<HashMap<u32, Vec<Quad>>>,
     published_text: Arc<HashMap<u32, Vec<TextHit>>>,
-    /// Hits arrived since the last publication (`near`: some on a page close to the current one).
-    dirty: bool,
-    near: bool,
+    /// The scan ended and the hit maps moved into the published ones (no copy).
+    finished: bool,
+    /// Hits arrived on a page within `NEAR_PAGES` of the current one since the last publication.
+    near_dirty: bool,
 }
 
 /// One open document: the open flow, the page descriptions, the current page's info and layers
 /// and the find. Every call may block on pl-store and parse blobs: callers run it on a pool, one
-/// call at a time ([`SerialJobs`]), never on the GUI thread.
+/// call at a time ([`SerialJobs`]), never on the GUI thread. Work that belongs to the CPU pool
+/// (the page descriptions, typed-text scans) is handed to it with `spawn` and awaited without
+/// running anything else on the calling thread (never `install`, which runs other work while it
+/// waits); never call a driver from a thread of its own CPU pool.
 pub struct SessionDriver {
     doc: DocId,
     key: DocKey,
@@ -829,7 +869,14 @@ pub struct SessionDriver {
     newer_page: bool,
     find: Option<FindRun>,
     finds: u64,
+    /// `RecordOpen` was handed out; `recorded`: the record was written (or failed).
+    record_asked: bool,
     recorded: bool,
+    /// The current page's info and layer rows, and the document's info, rebuilt only when what
+    /// they show changes.
+    page_info: Arc<Vec<(&'static str, String)>>,
+    layers: Arc<Vec<LayerRow>>,
+    doc_info: Arc<Vec<(&'static str, String)>>,
     no_quads: Arc<HashMap<u32, Vec<Quad>>>,
     no_text: Arc<HashMap<u32, Vec<TextHit>>>,
 }
@@ -870,6 +917,18 @@ fn text_present(text: &TextView<'_>) -> bool {
         .any(|p| p.runs.iter().any(|r| !r.text().is_empty()))
 }
 
+/// The characters of typed text, counting stops past `limit`.
+fn text_chars(text: &TextView<'_>, limit: usize) -> usize {
+    let mut total = 0usize;
+    for run in text.paragraphs.iter().flat_map(|p| p.runs.iter()) {
+        total = total.saturating_add(run.text().chars().count());
+        if total > limit {
+            break;
+        }
+    }
+    total
+}
+
 /// Whether `items` (or a group below them) place a highlight.
 fn has_glyph(items: &[ItemView<'_>]) -> bool {
     // An explicit stack: the scene already bounds group nesting, and this never recurses.
@@ -887,6 +946,7 @@ fn has_glyph(items: &[ItemView<'_>]) -> bool {
 }
 
 /// The layer rows and flags of a page's `.rm`; `None` when it is not cached or does not parse.
+/// At most [`MAX_LAYER_ROWS`] layers of at most [`MAX_LABEL_CHARS`] characters each.
 fn page_facts(blobs: &BlobCache, rm: Hash) -> Option<(PageFacts, bool)> {
     let bytes = blobs.get(&rm).ok()??;
     let file = RmFile::parse(&bytes).ok()?;
@@ -907,25 +967,46 @@ fn page_facts(blobs: &BlobCache, rm: Hash) -> Option<(PageFacts, bool)> {
     Some((facts, newer))
 }
 
-/// The hits of `needle` in a page's typed text (at most `MAX_HITS_PER_PAGE`).
+/// The hits of `needle` in a page's typed text, at most [`MAX_HITS_PER_PAGE`]. A page whose `.rm`
+/// is over [`MAX_TEXT_SCAN_RM_BYTES`], or whose typed text is over [`MAX_TEXT_SCAN_CHARS`], is not
+/// searched and reports `truncated`: the hits `typed_text_hits` builds are bounded by the text it
+/// reads (at most one per character).
 fn scan_text_page(blobs: &BlobCache, rm: Option<Hash>, needle: &str) -> TextScan {
     let Some(bytes) = rm.and_then(|h| blobs.get(&h).ok().flatten()) else {
         return TextScan::default();
     };
+    if bytes.len() > MAX_TEXT_SCAN_RM_BYTES {
+        return TextScan {
+            truncated: true,
+            ..TextScan::default()
+        };
+    }
     let Ok(file) = RmFile::parse(&bytes) else {
         return TextScan::default();
     };
     let newer = file.is_newer_than_catalogue();
-    let Some(text) = file.scene().ok().and_then(|s| {
-        s.text()
-            .map(|t| (typed_text_hits(t, needle), text_present(t)))
-    }) else {
+    let Ok(scene) = file.scene() else {
         return TextScan {
             newer,
             ..TextScan::default()
         };
     };
-    let (mut hits, has_text) = text;
+    let Some(text) = scene.text() else {
+        return TextScan {
+            newer,
+            ..TextScan::default()
+        };
+    };
+    let has_text = text_present(text);
+    if text_chars(text, MAX_TEXT_SCAN_CHARS) > MAX_TEXT_SCAN_CHARS {
+        return TextScan {
+            truncated: true,
+            has_text,
+            newer,
+            ..TextScan::default()
+        };
+    }
+    let mut hits = typed_text_hits(text, needle);
     let truncated = hits.len() > MAX_HITS_PER_PAGE;
     hits.truncate(MAX_HITS_PER_PAGE);
     TextScan {
@@ -946,6 +1027,123 @@ fn describe_job(
     info: Option<&PdfInfo>,
 ) -> Vec<PageDescriptor> {
     describe_pages(key, content, files, info)
+}
+
+/// Answers of jobs sent to another pool, one slot per job, waited for with a mutex and a
+/// condition variable. Unlike a channel, whose receiver registers a waker when it blocks, waiting
+/// allocates nothing, so what a call allocates does not depend on whether the answers came before
+/// the wait (exact DHAT counts). A job the pool drops, or one that panics, answers `None`: its
+/// [`Reply`] is dropped unsent.
+struct Gather<T> {
+    /// The slots and how many have answered.
+    slots: Mutex<(Vec<Option<T>>, usize)>,
+    ready: Condvar,
+}
+
+impl<T> Gather<T> {
+    fn new(n: usize) -> Arc<Gather<T>> {
+        Arc::new(Gather {
+            slots: Mutex::new(((0..n).map(|_| None).collect(), 0)),
+            ready: Condvar::new(),
+        })
+    }
+
+    /// The reply of slot `index`.
+    fn reply(self: &Arc<Self>, index: usize) -> Reply<T> {
+        Reply {
+            gather: Arc::clone(self),
+            index,
+            value: None,
+        }
+    }
+
+    /// Blocks until every slot answered (a plain wait: nothing else runs on this thread).
+    fn wait(&self) -> Vec<Option<T>> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        while slots.1 < slots.0.len() {
+            slots = self
+                .ready
+                .wait(slots)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        std::mem::take(&mut slots.0)
+    }
+}
+
+/// One job's answer to a [`Gather`]; dropping it unsent answers `None`.
+struct Reply<T> {
+    gather: Arc<Gather<T>>,
+    index: usize,
+    value: Option<T>,
+}
+
+impl<T> Reply<T> {
+    fn send(mut self, value: T) {
+        self.value = Some(value);
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        let mut slots = self
+            .gather
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.0.get_mut(self.index) {
+            *slot = self.value.take();
+        }
+        slots.1 += 1;
+        drop(slots);
+        self.gather.ready.notify_all();
+    }
+}
+
+/// Runs `job` on `cpu` and waits for its answer without running anything else on this thread (a
+/// plain blocking wait, never `install`). On a thread of `cpu` itself it runs inline. `None` when
+/// the job panicked or the pool dropped it.
+fn on_cpu<T: Send + 'static>(
+    cpu: &rayon::ThreadPool,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if cpu.current_thread_index().is_some() {
+        return std::panic::catch_unwind(AssertUnwindSafe(job)).ok();
+    }
+    let gather = Gather::new(1);
+    let reply = gather.reply(0);
+    cpu.spawn(move || {
+        if let Ok(value) = std::panic::catch_unwind(AssertUnwindSafe(job)) {
+            reply.send(value);
+        }
+    });
+    gather.wait().pop().flatten()
+}
+
+/// Keeps `items` for `page` within the total of [`MAX_HITS_TOTAL`]: what does not fit is
+/// dropped and recorded.
+fn keep_hits<T>(
+    map: &mut HashMap<u32, Vec<T>>,
+    page: u32,
+    mut items: Vec<T>,
+    kept: &mut usize,
+    dropped: &mut bool,
+) {
+    let room = MAX_HITS_TOTAL.saturating_sub(*kept);
+    if items.len() > room {
+        items.truncate(room);
+        *dropped = true;
+    }
+    if !items.is_empty() {
+        *kept += items.len();
+        map.insert(page, items);
+    }
+}
+
+/// The entries of `map` for the pages within `NEAR_PAGES` of `current` (at most five pages).
+fn near<T: Clone>(map: &HashMap<u32, Vec<T>>, current: u32) -> HashMap<u32, Vec<T>> {
+    (current.saturating_sub(NEAR_PAGES)..=current.saturating_add(NEAR_PAGES))
+        .filter_map(|p| map.get(&p).map(|v| (p, v.clone())))
+        .collect()
 }
 
 /// Milliseconds since the epoch, for the local open record.
@@ -989,7 +1187,11 @@ impl SessionDriver {
             newer_page: false,
             find: None,
             finds: 0,
+            record_asked: false,
             recorded: false,
+            page_info: Arc::default(),
+            layers: Arc::default(),
+            doc_info: Arc::default(),
             no_quads: Arc::new(HashMap::new()),
             no_text: Arc::new(HashMap::new()),
         }
@@ -1024,6 +1226,7 @@ impl SessionDriver {
         let failed = matches!(flow.state(), OpenState::Error(_));
         self.row = Some(row);
         self.flow = Some(flow);
+        self.refresh_doc_info();
         if !content_ok && !failed {
             self.failure = Some("unreadable");
             return Vec::new();
@@ -1077,36 +1280,48 @@ impl SessionDriver {
                     password,
                 })),
                 OpenCmd::RequestInfo => out.push(DriverCmd::Pool(PoolCmd::Info)),
-                OpenCmd::Describe { info } => self.describe(info),
+                OpenCmd::Describe { info } => {
+                    self.describe(info);
+                    if self.failure.is_none() && !self.record_asked {
+                        self.record_asked = true;
+                        out.push(DriverCmd::RecordOpen);
+                    }
+                }
             }
         }
         out
     }
 
-    /// Describes the pages (on the CPU pool), resolves Methods templates, loads the first page and
-    /// records the local open (LIB-16).
+    /// Describes the pages (on the CPU pool), resolves Methods templates and loads the first page.
     fn describe(&mut self, info: Option<PdfInfo>) {
         if !self.load_content() {
             self.failure = Some("unreadable");
             return;
         }
-        let Some(content) = self.content.as_ref() else {
+        let Some(content) = self.content.take() else {
             self.failure = Some("unreadable");
             return;
         };
-        let refs: Vec<FileRef<'_>> = self
+        let files: Vec<(String, Hash)> = self
             .files
             .iter()
-            .map(|f| FileRef {
-                name: &f.name,
-                hash: f.hash,
-            })
+            .map(|f| (f.name.clone(), f.hash))
             .collect();
         let key = self.key;
-        let mut pages = self
-            .cpu
-            .install(|| describe_job(key, content, &refs, info.as_ref()));
-        drop(refs);
+        let described = on_cpu(&self.cpu, move || {
+            let refs: Vec<FileRef<'_>> = files
+                .iter()
+                .map(|(name, hash)| FileRef { name, hash: *hash })
+                .collect();
+            let pages = describe_job(key, &content, &refs, info.as_ref());
+            (pages, content, info)
+        });
+        let Some((mut pages, content, info)) = described else {
+            tracing::warn!("a document's pages could not be described");
+            self.failure = Some("unreadable");
+            return;
+        };
+        self.content = Some(content);
         let methods = self.resolve_templates(&mut pages);
         let mut by_pdf_page: HashMap<u32, Vec<u32>> = HashMap::new();
         for (i, desc) in pages.iter().enumerate() {
@@ -1122,7 +1337,6 @@ impl SessionDriver {
         self.pages = Arc::new(pages);
         self.current = 0;
         self.load_page();
-        self.record_open();
     }
 
     /// Points every page whose template is a Methods reference at the template document's
@@ -1191,7 +1405,8 @@ impl SessionDriver {
         }
     }
 
-    /// Parses the current page's `.rm` for its layers, typed text and highlights.
+    /// Parses the current page's `.rm` for its layers, typed text and highlights, and rebuilds the
+    /// page's info and layer rows.
     fn load_page(&mut self) {
         let rm = self
             .pages
@@ -1200,14 +1415,61 @@ impl SessionDriver {
         let (facts, newer) = rm
             .and_then(|hash| page_facts(&self.blobs, hash))
             .unwrap_or_default();
+        let doc_changed = (facts.has_text && !self.has_typed_text) || (newer && !self.newer_page);
         self.has_typed_text |= facts.has_text;
         self.newer_page |= newer;
         self.facts = facts;
+        self.refresh_page_view();
+        if doc_changed {
+            self.refresh_doc_info();
+        }
     }
 
-    /// Records the local open once (LIB-16: never sent to the server).
-    fn record_open(&mut self) {
-        if self.recorded {
+    /// Rebuilds the current page's info and layer rows (a page change, new `HIDE_*` bits).
+    fn refresh_page_view(&mut self) {
+        let Some(desc) = self.pages.get(self.current as usize) else {
+            self.page_info = Arc::default();
+            self.layers = Arc::default();
+            return;
+        };
+        let tags: Vec<String> = self
+            .row
+            .iter()
+            .flat_map(|r| r.page_tags.iter())
+            .filter(|(page, _)| *page == desc.page)
+            .take(MAX_TAGS)
+            .map(|(_, tag)| tag.clone())
+            .collect();
+        self.page_info = Arc::new(page_info(desc, &tags, self.hidden & HIDE_TEMPLATE != 0));
+        self.layers = Arc::new(layer_rows(
+            desc,
+            &self.facts.layers,
+            self.facts.has_text,
+            self.facts.has_highlights,
+            self.hidden,
+        ));
+    }
+
+    /// Rebuilds the document's info (open, the local record, typed text or a newer page found).
+    fn refresh_doc_info(&mut self) {
+        let Some(row) = self.row.as_ref() else {
+            return;
+        };
+        let mut info = doc_info(row, self.content.as_ref(), self.has_typed_text);
+        if self.newer_page {
+            for (key, value) in &mut info {
+                if *key == "formatNote" {
+                    "newerFormat".clone_into(value);
+                }
+            }
+        }
+        self.doc_info = Arc::new(info);
+    }
+
+    /// Writes the local open record (LIB-16: never sent to the server), once. The driver asks for
+    /// it with `DriverCmd::RecordOpen` when the document becomes ready.
+    pub fn record_open(&mut self) {
+        if self.recorded || !self.ready() {
             return;
         }
         self.recorded = true;
@@ -1222,6 +1484,7 @@ impl SessionDriver {
         // The row's last-opened time is now the local record.
         if let Some(row) = find_row(&self.store.snapshot(), &self.doc) {
             self.row = Some(row);
+            self.refresh_doc_info();
         }
     }
 
@@ -1307,14 +1570,23 @@ impl SessionDriver {
         let sources = move |p: u32| source_of(&pages, p);
         let mut cmds = Vec::new();
         for doc_page in self.by_pdf_page.get(&pdf_page).into_iter().flatten() {
+            // Only an answer for a page still in flight (not a late duplicate after a re-send).
+            if !run.state.in_flight(*doc_page) {
+                continue;
+            }
             cmds.extend(
                 run.state
                     .on_hits(*doc_page, hits, truncated || over, epoch, &sources),
             );
             if hits > 0 {
-                run.quads.insert(*doc_page, quads.clone());
-                run.dirty = true;
-                run.near |= doc_page.abs_diff(current) <= NEAR_PAGES;
+                keep_hits(
+                    &mut run.quads,
+                    *doc_page,
+                    quads.clone(),
+                    &mut run.kept,
+                    &mut run.dropped,
+                );
+                run.near_dirty |= doc_page.abs_diff(current) <= NEAR_PAGES;
             }
         }
         let out = self.find_cmds(cmds);
@@ -1342,6 +1614,7 @@ impl SessionDriver {
             self.failure = Some("unreadable");
             return Vec::new();
         }
+        self.refresh_doc_info();
         let files = &self.files;
         let cmds = self
             .flow
@@ -1403,7 +1676,8 @@ impl SessionDriver {
                 .is_some_and(|f| *f.state() == OpenState::Ready)
     }
 
-    /// Starts a find (`page_only`: the current page alone); replaces any earlier one.
+    /// Starts a find (`page_only`: the current page alone); replaces any earlier one. The needle is
+    /// cut to [`MAX_NEEDLE_CHARS`] characters.
     pub fn find(&mut self, needle: &str, page_only: bool) -> Vec<DriverCmd> {
         self.find = None;
         if !self.ready() {
@@ -1422,14 +1696,18 @@ impl SessionDriver {
             state,
             quads: HashMap::new(),
             text_hits: HashMap::new(),
+            kept: 0,
+            dropped: false,
             text_queue: VecDeque::new(),
             scan_pending: false,
             published_quads: Arc::clone(&self.no_quads),
             published_text: Arc::clone(&self.no_text),
-            dirty: false,
-            near: false,
+            finished: false,
+            near_dirty: false,
         });
-        self.find_cmds(cmds)
+        let out = self.find_cmds(cmds);
+        self.publish_find(false);
+        out
     }
 
     /// The find's commands as the driver's: PDF searches go to the pool, typed-text pages to the
@@ -1463,7 +1741,8 @@ impl SessionDriver {
     }
 
     /// Scans the queued typed-text pages of the find, at most [`MAX_IN_FLIGHT`], in parallel on
-    /// the CPU pool; `ScanText` again while pages are left.
+    /// the CPU pool (`spawn` and a blocking receive: nothing else runs on this thread meanwhile);
+    /// `ScanText` again while pages are left.
     pub fn scan_text(&mut self) -> Vec<DriverCmd> {
         let current = self.current;
         let Some(run) = self.find.as_mut() else {
@@ -1477,14 +1756,34 @@ impl SessionDriver {
         if batch.is_empty() {
             return Vec::new();
         }
-        let blobs = &self.blobs;
-        let needle = run.needle.as_str();
-        let scans: Vec<(u32, TextScan)> = self.cpu.install(|| {
-            batch
-                .par_iter()
-                .map(|(page, rm)| (*page, scan_text_page(blobs, *rm, needle)))
-                .collect()
-        });
+        let gather = Gather::new(batch.len());
+        for (index, &(_, rm)) in batch.iter().enumerate() {
+            let (reply, blobs, needle) = (
+                gather.reply(index),
+                Arc::clone(&self.blobs),
+                run.needle.clone(),
+            );
+            let job = move || {
+                let scan = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    scan_text_page(&blobs, rm, &needle)
+                }))
+                .unwrap_or_default();
+                reply.send(scan);
+            };
+            if self.cpu.current_thread_index().is_some() {
+                job();
+            } else {
+                self.cpu.spawn(job);
+            }
+        }
+        // In batch order, whatever order the answers came in. A job the pool dropped answers
+        // nothing: its page counts as scanned, with no hits.
+        let scans: Vec<(u32, TextScan)> = gather
+            .wait()
+            .into_iter()
+            .zip(&batch)
+            .map(|(scan, &(page, _))| (page, scan.unwrap_or_default()))
+            .collect();
         let epoch = run.state.epoch();
         let pages = Arc::clone(&self.pages);
         let sources = move |p: u32| source_of(&pages, p);
@@ -1499,13 +1798,22 @@ impl SessionDriver {
                     .on_hits(page, hits, scan.truncated, epoch, &sources),
             );
             if hits > 0 {
-                run.text_hits.insert(page, scan.hits);
-                run.dirty = true;
-                run.near |= page.abs_diff(current) <= NEAR_PAGES;
+                keep_hits(
+                    &mut run.text_hits,
+                    page,
+                    scan.hits,
+                    &mut run.kept,
+                    &mut run.dropped,
+                );
+                run.near_dirty |= page.abs_diff(current) <= NEAR_PAGES;
             }
         }
+        let doc_changed = (has_text && !self.has_typed_text) || (newer && !self.newer_page);
         self.has_typed_text |= has_text;
         self.newer_page |= newer;
+        if doc_changed {
+            self.refresh_doc_info();
+        }
         let out = self.find_cmds(cmds);
         self.publish_find(false);
         out
@@ -1520,19 +1828,33 @@ impl SessionDriver {
         self.find_cmds(cmds)
     }
 
-    /// Makes the hits found so far visible: at once when some are near the current page or the
-    /// scan is done (`force`: always), so a long scan does not copy the hit maps per answer.
-    fn publish_find(&mut self, force: bool) {
+    /// While a find scans: the page being searched (1-based) and the page count. The shell's
+    /// re-send interval stops once this is `None`.
+    pub fn find_scanning(&self) -> Option<(u32, u32)> {
+        self.find.as_ref().and_then(|f| f.state.scanning())
+    }
+
+    /// Makes the hits found so far visible without copying the whole maps: while the scan runs,
+    /// the pages within `NEAR_PAGES` of the current one (when hits land there, or the page
+    /// changed); once it ends, the maps themselves move into the published ones.
+    fn publish_find(&mut self, page_changed: bool) {
+        let current = self.current;
         let Some(run) = self.find.as_mut() else {
             return;
         };
-        if !run.dirty || !(force || run.near || run.state.scanning().is_none()) {
+        if run.finished {
             return;
         }
-        run.published_quads = Arc::new(run.quads.clone());
-        run.published_text = Arc::new(run.text_hits.clone());
-        run.dirty = false;
-        run.near = false;
+        if run.state.scanning().is_none() {
+            run.published_quads = Arc::new(std::mem::take(&mut run.quads));
+            run.published_text = Arc::new(std::mem::take(&mut run.text_hits));
+            run.finished = true;
+            run.near_dirty = false;
+        } else if run.near_dirty || page_changed {
+            run.published_quads = Arc::new(near(&run.quads, current));
+            run.published_text = Arc::new(near(&run.text_hits, current));
+            run.near_dirty = false;
+        }
     }
 
     /// Moves to the next hit and shows its page.
@@ -1568,17 +1890,20 @@ impl SessionDriver {
 
     /// The view-local `HIDE_*` bits (VIEW-07, VIEW-08).
     pub fn set_hidden(&mut self, hidden: u8) {
-        self.hidden = hidden;
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            self.refresh_page_view();
+        }
     }
 
-    /// What `DocumentSession` shows now.
+    /// What `DocumentSession` shows now. Cheap: the info maps and the layer rows are shared.
     pub fn view(&self) -> SessionView {
         let state = match (self.failure, &self.flow) {
             (Some(id), _) => OpenState::Error(id),
             (None, Some(flow)) => flow.state().clone(),
             (None, None) => OpenState::Loading,
         };
-        let scanning = self.find.as_ref().and_then(|f| f.state.scanning());
+        let scanning = self.find_scanning();
         let message = match &state {
             OpenState::Error(id) => *id,
             OpenState::NeedsPassword { rejected: true } => "passwordRejected",
@@ -1590,42 +1915,6 @@ impl SessionDriver {
             OpenState::Downloading { done, total } => (done, total),
             _ => (0, 0),
         };
-        let desc = self.pages.get(self.current as usize);
-        let page_info = desc
-            .map(|d| {
-                let tags: Vec<String> = self
-                    .row
-                    .iter()
-                    .flat_map(|r| r.page_tags.iter())
-                    .filter(|(page, _)| *page == d.page)
-                    .map(|(_, tag)| tag.clone())
-                    .collect();
-                page_info(d, &tags, self.hidden & HIDE_TEMPLATE != 0)
-            })
-            .unwrap_or_default();
-        let layers = desc
-            .map(|d| {
-                layer_rows(
-                    d,
-                    &self.facts.layers,
-                    self.facts.has_text,
-                    self.facts.has_highlights,
-                    self.hidden,
-                )
-            })
-            .unwrap_or_default();
-        let mut doc_info = self
-            .row
-            .as_ref()
-            .map(|r| doc_info(r, self.content.as_ref(), self.has_typed_text))
-            .unwrap_or_default();
-        if self.newer_page {
-            for (key, value) in &mut doc_info {
-                if *key == "formatNote" {
-                    "newerFormat".clone_into(value);
-                }
-            }
-        }
         SessionView {
             state: state.as_str(),
             message,
@@ -1641,11 +1930,14 @@ impl SessionDriver {
             find_count: self.find.as_ref().map_or(0, |f| f.state.count()),
             find_index: self.find.as_ref().and_then(|f| f.state.index()),
             find_scanning: scanning,
-            find_truncated: self.find.as_ref().is_some_and(|f| f.state.truncated()),
+            find_truncated: self
+                .find
+                .as_ref()
+                .is_some_and(|f| f.state.truncated() || f.dropped),
             has_typed_text: self.has_typed_text,
-            page_info,
-            doc_info,
-            layers,
+            page_info: Arc::clone(&self.page_info),
+            doc_info: Arc::clone(&self.doc_info),
+            layers: Arc::clone(&self.layers),
         }
     }
 
@@ -1700,10 +1992,16 @@ fn lock(m: &Mutex<SerialQueue>) -> MutexGuard<'_, SerialQueue> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Jobs one drain turn runs before it hands the pool back.
+const SERIAL_BATCH: usize = 4;
+
 /// Runs jobs on a rayon pool one at a time, in the order they were submitted: a session's driver
 /// calls come from the GUI, the render router, the sync pump and the find timer, and a pool of two
-/// threads would otherwise run two of them in either order. A job that panics is logged and the
-/// next one runs.
+/// threads would otherwise run two of them in either order. It never holds the pool: a drain turn
+/// runs at most [`SERIAL_BATCH`] jobs, lets the pool run one other job between two of them
+/// (`rayon::yield_now`, as the thumbnail drain does), and queues a new turn while jobs are left,
+/// so a long typed-text find shares a 1-thread background pool with thumbnails and other
+/// sessions. A job that panics is logged and the next one runs.
 #[derive(Clone)]
 pub struct SerialJobs {
     shared: Arc<SerialShared>,
@@ -1735,9 +2033,10 @@ impl SerialJobs {
     }
 }
 
-/// Runs the queued jobs until none is left.
-fn drain(shared: &SerialShared) {
-    loop {
+/// One drain turn: at most `SERIAL_BATCH` jobs, one other pool job between two of them, then a
+/// new turn if jobs are left.
+fn drain(shared: &Arc<SerialShared>) {
+    for turn in 0..SERIAL_BATCH {
         let job = {
             let mut queue = lock(&shared.queue);
             match queue.jobs.pop_front() {
@@ -1751,6 +2050,20 @@ fn drain(shared: &SerialShared) {
         if std::panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
             tracing::error!("a document session job panicked; the session continues");
         }
+        if turn + 1 < SERIAL_BATCH {
+            // No lock is held here: another job of the pool may run on this thread.
+            let _ = rayon::yield_now();
+        }
+    }
+    // Jobs may be left: let the pool run another job first, then take a new turn.
+    let _ = rayon::yield_now();
+    let mut queue = lock(&shared.queue);
+    if queue.jobs.is_empty() {
+        queue.running = false;
+    } else {
+        drop(queue);
+        let next = Arc::clone(shared);
+        shared.pool.spawn(move || drain(&next));
     }
 }
 
@@ -2320,5 +2633,106 @@ mod tests {
             .unwrap();
         let expected: Vec<u32> = (0..200).filter(|i| *i != 77).collect();
         assert_eq!(*seen.lock().unwrap(), expected);
+    }
+
+    // --- Fix round 1: every Info limit with a positive control. ---
+
+    #[test]
+    fn gathered_answers_keep_their_order_and_a_dropped_or_failed_job_answers_none() {
+        let gather = Gather::new(3);
+        let (first, second, third) = (gather.reply(0), gather.reply(1), gather.reply(2));
+        std::thread::spawn(move || third.send(3)).join().unwrap();
+        // A job the pool dropped without running it.
+        drop(second);
+        let late = std::thread::spawn(move || first.send(1));
+        assert_eq!(gather.wait(), vec![Some(1), None, Some(3)]);
+        late.join().unwrap();
+        let cpu = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert_eq!(on_cpu(&cpu, || 7), Some(7));
+        assert_eq!(on_cpu(&cpu, || -> u8 { panic!("a failing job") }), None);
+        // On a thread of the pool itself: inline.
+        assert_eq!(cpu.install(|| on_cpu(&cpu, || 8)), Some(8));
+    }
+
+    #[test]
+    fn info_fields_are_bounded_and_values_at_the_limit_are_kept_whole() {
+        let over: Vec<String> = (0..100)
+            .map(|i| format!("{i:03}{}", "t".repeat(300)))
+            .collect();
+        let exact: Vec<String> = (0..64)
+            .map(|i| format!("{i:03}{}", "e".repeat(253)))
+            .collect();
+        let get = |info: &[(&str, String)], key: &str| {
+            info.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        // Page tab: the template name and the page tags.
+        let info = page_info(&note_desc(Some(&"m".repeat(300))), &over, false);
+        assert_eq!(get(&info, "template").chars().count(), 256);
+        let tags = get(&info, "tags");
+        assert_eq!(tags.split(", ").count(), 64);
+        assert!(tags.split(", ").all(|t| t.chars().count() == 256));
+        let info = page_info(&note_desc(Some(&"m".repeat(256))), &exact, false);
+        assert_eq!(get(&info, "template"), "m".repeat(256), "kept whole");
+        assert_eq!(get(&info, "tags"), exact.join(", "), "kept whole");
+        // Info tab: document tags, title and authors.
+        let mut row = DocRow {
+            id: DocId(uuid::Uuid::from_u128(1)),
+            index_hash: Hash::of(b"index"),
+            name: pl_format::ids::DocName::new("n".repeat(1024)),
+            parent: Parent::Root,
+            kind: DocKind::Document,
+            file_type: FileType::Notebook,
+            pinned: false,
+            deleted: false,
+            page_count: 1,
+            size_bytes: 1,
+            created_ms: None,
+            modified_ms: None,
+            last_opened_ms: None,
+            tags: over.clone(),
+            page_tags: vec![],
+            state: DocState::Ready,
+            is_new: false,
+            retry: None,
+        };
+        let info = doc_info(&row, None, false);
+        assert_eq!(get(&info, "tags").split(", ").count(), 64);
+        assert!(
+            get(&info, "tags")
+                .split(", ")
+                .all(|t| t.chars().count() == 256)
+        );
+        assert_eq!(
+            get(&info, "name"),
+            "n".repeat(1024),
+            "a 1,024-character name is kept whole"
+        );
+        row.tags = exact.clone();
+        assert_eq!(get(&doc_info(&row, None, false), "tags"), exact.join(", "));
+        let content = Content::parse(
+            format!(
+                r#"{{"fileType":"epub","documentMetadata":{{"title":"{}","authors":[{}]}},"cPages":{{"pages":[]}}}}"#,
+                "t".repeat(1024),
+                (0..64).map(|i| format!("\"Author {i}\"")).collect::<Vec<_>>().join(",")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let info = doc_info(&row, Some(&content), false);
+        assert_eq!(get(&info, "title"), "t".repeat(1024), "kept whole");
+        assert_eq!(get(&info, "authors").split(", ").count(), 64, "kept whole");
+    }
+
+    #[test]
+    fn bounded_cuts_at_the_limit_in_characters_and_keeps_shorter_text_whole() {
+        assert_eq!(bounded(&"é".repeat(300), 256), "é".repeat(256));
+        assert_eq!(bounded(&"é".repeat(256), 256), "é".repeat(256));
+        assert_eq!(bounded("Layer 1", 256), "Layer 1");
     }
 }

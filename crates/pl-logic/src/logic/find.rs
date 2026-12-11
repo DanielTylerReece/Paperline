@@ -233,6 +233,12 @@ impl FindState {
         out
     }
 
+    /// Whether `page` was asked for and has not answered under this find (a late duplicate after a
+    /// re-send is not).
+    pub fn in_flight(&self, page: u32) -> bool {
+        self.in_flight.iter().any(|f| f.page == page)
+    }
+
     /// Whether any scanned page reported more matches than it kept.
     pub fn truncated(&self) -> bool {
         self.truncated
@@ -422,6 +428,15 @@ mod tests {
             2,
             "a mode change re-sends every page in flight"
         );
+    }
+
+    #[test]
+    fn in_flight_names_the_pages_still_waiting() {
+        let (mut s, _) = FindState::start("word", false, 0, &pdf, 3, 1);
+        assert!(s.in_flight(0) && s.in_flight(2));
+        s.on_hits(0, 1, false, 1, &pdf);
+        assert!(!s.in_flight(0), "answered");
+        assert!(!s.in_flight(7), "never asked for");
     }
 
     #[test]

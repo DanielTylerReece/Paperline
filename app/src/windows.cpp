@@ -6,10 +6,13 @@
 #include <QtCore/QStringView>
 #include <QtCore/QUuid>
 #include <QtCore/QVariantMap>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtQml/QJSEngine>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/QQmlError>
 
+#include <algorithm>
 #include <string>
 
 #include "bridgeinstances.h"
@@ -33,6 +36,17 @@ bool isDocId(const QString &id)
 rust::Str rustStr(const std::string &text)
 {
     return rust::Str(text.data(), text.size());
+}
+
+// Shows a window and brings it to the front. The offscreen platform (tests, `--smoke`) stacks no
+// windows and warns on every raise(), so it is only activated there.
+void bringToFront(QWindow *window)
+{
+    window->show();
+    if (QGuiApplication::platformName() != QLatin1String("offscreen")) {
+        window->raise();
+    }
+    window->requestActivate();
 }
 } // namespace
 
@@ -84,9 +98,7 @@ QQmlComponent *WindowManager::component()
 void WindowManager::openDocument(const QString &docId)
 {
     if (QQuickWindow *open = windowFor(docId)) {
-        open->show();
-        open->raise();
-        open->requestActivate();
+        bringToFront(open);
         return;
     }
     if (!isDocId(docId)) {
@@ -158,9 +170,7 @@ void WindowManager::showLibrary()
         return;
     }
     if (auto *window = qobject_cast<QWindow *>(app->rootObjects().value(0))) {
-        window->show();
-        window->raise();
-        window->requestActivate();
+        bringToFront(window);
     }
 }
 
@@ -248,7 +258,43 @@ void WindowManager::restoreGeometry(const QString &docId, QQuickWindow *window)
     if (values[2] < kMinimumWidth || values[3] < kMinimumHeight) {
         return;
     }
-    window->setGeometry(values[0], values[1], values[2], values[3]);
+    // The screens as they are now (a monitor may have gone since): the primary screen first.
+    QList<QRect> screens;
+    if (const QScreen *primary = QGuiApplication::primaryScreen()) {
+        screens.append(primary->availableGeometry());
+    }
+    const QList<QScreen *> all = QGuiApplication::screens();
+    for (const QScreen *screen : all) {
+        if (screen != QGuiApplication::primaryScreen()) {
+            screens.append(screen->availableGeometry());
+        }
+    }
+    window->setGeometry(fitToScreens(QRect(values[0], values[1], values[2], values[3]), screens));
+}
+
+QRect WindowManager::fitToScreens(const QRect &saved, const QList<QRect> &screens)
+{
+    if (screens.isEmpty()) {
+        return saved;
+    }
+    // The screen the window overlaps most; the first (primary) when it overlaps none.
+    QRect area = screens.first();
+    qint64 best = 0;
+    for (const QRect &screen : screens) {
+        const QRect common = screen.intersected(saved);
+        const qint64 overlap = qint64(common.width()) * common.height();
+        if (overlap > best) {
+            best = overlap;
+            area = screen;
+        }
+    }
+    // No larger than the screen, never below the minimum; inside the screen, and a window larger
+    // than the screen keeps its top-left corner (its title bar) on it.
+    const int width = std::max(std::min(saved.width(), area.width()), int(kMinimumWidth));
+    const int height = std::max(std::min(saved.height(), area.height()), int(kMinimumHeight));
+    const int x = std::max(area.left(), std::min(saved.x(), area.x() + area.width() - width));
+    const int y = std::max(area.top(), std::min(saved.y(), area.y() + area.height() - height));
+    return {x, y, width, height};
 }
 
 void WindowManager::saveGeometry(const QString &docId, const QQuickWindow *window)

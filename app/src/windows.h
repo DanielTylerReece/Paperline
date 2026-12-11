@@ -2,8 +2,10 @@
 #pragma once
 
 #include <QtCore/QHash>
+#include <QtCore/QList>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
+#include <QtCore/QRect>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtQml/QQmlComponent>
@@ -60,13 +62,19 @@ public:
     // Saves every window's geometry and the open documents (at quit).
     void saveAll();
 
+    // A saved geometry fitted to the screens' available areas (the primary's first): moved onto the
+    // screen it overlaps most (the primary when none: its monitor went away), no larger than that
+    // screen and never smaller than the minimum (public for tst_windows).
+    static QRect fitToScreens(const QRect &saved, const QList<QRect> &screens);
+
 private:
     // The editor window component, created on first use as a child of the engine (so it never
     // outlives the engine it was compiled for).
     QQmlComponent *component();
     // Forgets a window that closed: saves its geometry, removes it and deletes it later.
     void retire(const QString &docId, QQuickWindow *window);
-    // Restores "x,y,w,h" (four integers, the size at least the minimum) saved for a document.
+    // Restores "x,y,w,h" (four integers, the size at least the minimum) saved for a document,
+    // fitted to the screens there are now (`fitToScreens`).
     static void restoreGeometry(const QString &docId, QQuickWindow *window);
     static void saveGeometry(const QString &docId, const QQuickWindow *window);
 

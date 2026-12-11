@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QRegularExpression>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
 
@@ -32,6 +35,8 @@ private slots:
 
     void opening_twice_focuses_the_same_window()
     {
+        // The offscreen platform warns on raise(); the manager does not call it there.
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("raise")));
         m_windows->openDocument(docAt(0));
         m_windows->openDocument(docAt(0));
         QCOMPARE(m_windows->openCount(), 1);
@@ -70,6 +75,58 @@ private slots:
         QTRY_VERIFY(m_windows->windowFor(doc) == nullptr);
         m_windows->openDocument(doc);
         QCOMPARE(m_windows->windowFor(doc)->size(), QSize(1000, 900));
+    }
+
+    void a_saved_geometry_is_fitted_to_the_screens()
+    {
+        const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(1920, 0, 1280, 1024)};
+        const auto fit = [&screens](const QRect &saved) {
+            return WindowManager::fitToScreens(saved, screens);
+        };
+        // On a screen: kept, on either screen.
+        QCOMPARE(fit(QRect(100, 120, 1000, 900)), QRect(100, 120, 1000, 900));
+        QCOMPARE(fit(QRect(2000, 50, 900, 700)), QRect(2000, 50, 900, 700));
+        // Its monitor went away: onto the primary screen, with its size.
+        QCOMPARE(fit(QRect(5000, 3000, 1000, 900)), QRect(920, 180, 1000, 900));
+        QCOMPARE(fit(QRect(-3000, -2000, 1000, 900)), QRect(0, 0, 1000, 900));
+        // Partly off the screen it is mostly on: pulled inside that screen.
+        QCOMPARE(fit(QRect(2800, 100, 900, 700)), QRect(2300, 100, 900, 700));
+        // Larger than its screen: no larger than the screen.
+        QCOMPARE(fit(QRect(10, 10, 2500, 1500)), QRect(0, 0, 1920, 1080));
+        // A screen smaller than the minimum: the minimum, the top-left corner on the screen.
+        QCOMPARE(WindowManager::fitToScreens(QRect(0, 0, 900, 700), {QRect(0, 0, 800, 600)}),
+            QRect(0, 0, WindowManager::kMinimumWidth, WindowManager::kMinimumHeight));
+        // No screen at all: as saved.
+        QCOMPARE(WindowManager::fitToScreens(QRect(5, 6, 900, 700), {}), QRect(5, 6, 900, 700));
+    }
+
+    void a_window_whose_monitor_went_away_opens_on_a_screen()
+    {
+        // The test's two screens (tst_windows-screens.json).
+        QCOMPARE(QGuiApplication::screens().size(), 2);
+        QCOMPARE(QGuiApplication::primaryScreen()->availableGeometry(), QRect(0, 0, 1920, 1080));
+        const QString doc = docAt(1);
+        if (QQuickWindow *open = m_windows->windowFor(doc)) {
+            open->close();
+            QTRY_VERIFY(m_windows->windowFor(doc) == nullptr);
+        }
+        const std::string id = doc.toStdString();
+        const auto saved = [&id] {
+            return QString::fromStdString(
+                std::string(paperline::bridge::core_window_geometry(rust::Str(id))));
+        };
+        // Saved on a monitor to the right of the second screen, which is gone now.
+        paperline::bridge::core_set_window_geometry(rust::Str(id), rust::Str("5000,3000,1000,900"));
+        QTRY_COMPARE(saved(), QStringLiteral("5000,3000,1000,900"));
+        m_windows->openDocument(doc);
+        QCOMPARE(m_windows->windowFor(doc)->geometry(), QRect(920, 180, 1000, 900));
+        // Positive control: one saved on the second screen opens there.
+        m_windows->windowFor(doc)->close();
+        QTRY_VERIFY(m_windows->windowFor(doc) == nullptr);
+        paperline::bridge::core_set_window_geometry(rust::Str(id), rust::Str("2000,50,900,700"));
+        QTRY_COMPARE(saved(), QStringLiteral("2000,50,900,700"));
+        m_windows->openDocument(doc);
+        QCOMPARE(m_windows->windowFor(doc)->geometry(), QRect(2000, 50, 900, 700));
     }
 
     void the_open_set_is_saved_for_reopen()

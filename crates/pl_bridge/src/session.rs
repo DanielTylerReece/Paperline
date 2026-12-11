@@ -16,6 +16,7 @@ use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QVariant};
 use pl_format::ids::DocId;
 use pl_render::geom::DocKey;
 use pl_render::pool::RenderEvent;
+use pl_store::paths::AccountPaths;
 use pl_sync::engine::{SyncEvent, SyncNotice};
 use zeroize::Zeroizing;
 
@@ -205,14 +206,10 @@ pub struct DocumentSessionRust {
     // --- private ---
     core: Weak<Core>,
     notifier: Option<GuiNotifier<SessMsg>>,
-    /// The session's shared state with the canvas.
-    link: Option<Arc<SessionLink>>,
-    /// The driver; only pool jobs lock it (they hold a `Weak`).
-    driver: Arc<Mutex<Option<SessionDriver>>>,
+    /// The session's shared state (its driver, its canvas link, its job queue); `None` until
+    /// `open`.
     ctx: Option<Arc<Ctx>>,
-    /// Kept alive here; the render router holds a `Weak`.
-    sink: Option<Arc<dyn RenderSink>>,
-    /// The view last applied (its rows and maps, compared before they are rebuilt).
+    /// The view last applied (its rows and maps are compared by pointer before they are rebuilt).
     view: SessionView,
     /// The running find's re-send interval and its stop flag.
     find_timer: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>,
@@ -221,15 +218,27 @@ pub struct DocumentSessionRust {
     page_seq: u64,
 }
 
-/// What the pool jobs, the render sink and the subscriptions of one session share.
+/// One session's shared state: what its pool jobs, its render sink and its subscriptions use.
+/// Every driver call runs on the session's own [`SerialJobs`] queue, so the teardown that
+/// `close` queues runs after every call queued before it.
 struct Ctx {
     core: Weak<Core>,
+    session_id: u64,
     doc: DocId,
     key: DocKey,
     link: Arc<SessionLink>,
-    driver: Weak<Mutex<Option<SessionDriver>>>,
+    /// The driver: made once the account's store exists, dropped by the teardown or a store loss.
+    driver: Mutex<Option<SessionDriver>>,
     sender: GuiSender<SessMsg>,
     jobs: SerialJobs,
+    /// Set by `close`: a call still queued does nothing, and nothing reaches the render pool.
+    closed: AtomicBool,
+    /// The driver is gone (closed, or the store went): the find's re-send interval stops.
+    driver_gone: AtomicBool,
+    /// The account the driver was made for; `None` while the session waits for a store.
+    captured: Mutex<Option<AccountPaths>>,
+    /// The render sink, kept alive here (the router holds a `Weak`).
+    sink: Mutex<Option<Arc<dyn RenderSink>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -274,29 +283,185 @@ fn layer_list(rows: &[LayerRow]) -> QList<QVariant> {
 }
 
 impl Ctx {
-    /// Runs `f` on the driver: on the background pool, after every call submitted before it.
+    /// Starts a session for `doc`: its canvas link, render routing and subscriptions. The driver
+    /// is made on `pool` once the account's store exists: at once when it does, else when it
+    /// appears (at start-up the store opens after the keyring answers, so a reopened window
+    /// waits for it instead of failing).
+    fn start(
+        core: &Arc<Core>,
+        pool: Arc<rayon::ThreadPool>,
+        session_id: u64,
+        doc: DocId,
+        sender: GuiSender<SessMsg>,
+    ) -> Arc<Ctx> {
+        let key = core.render.next_key();
+        let link = Arc::new(SessionLink::new(session_id, doc, key));
+        core.sessions.register(session_id, &link);
+        {
+            let wake = sender.clone();
+            *lock(&link.wake_canvas) = Some(Box::new(move || wake.send(SessMsg::RenderReady)));
+        }
+        let ctx = Arc::new(Ctx {
+            core: Arc::downgrade(core),
+            session_id,
+            doc,
+            key,
+            link,
+            driver: Mutex::new(None),
+            sender,
+            jobs: SerialJobs::new(pool),
+            closed: AtomicBool::new(false),
+            driver_gone: AtomicBool::new(false),
+            captured: Mutex::new(None),
+            sink: Mutex::new(None),
+        });
+        let sink: Arc<dyn RenderSink> = Arc::new(Sink(Arc::downgrade(&ctx)));
+        core.render.route(key, Arc::downgrade(&sink));
+        *lock(&ctx.sink) = Some(sink);
+        // Payload answers for this document (B6f: a failure while the keyring cannot be read is
+        // named, CA57). Each subscription ends itself once the session is closed (M4).
+        let events = Arc::downgrade(&ctx);
+        core.sync.on_event_while(Box::new(move |event| {
+            let Some(ctx) = events
+                .upgrade()
+                .filter(|c| !c.closed.load(Ordering::Acquire))
+            else {
+                return false;
+            };
+            ctx.on_sync_event(event);
+            true
+        }));
+        let stores = Arc::downgrade(&ctx);
+        core.sync.on_store_while(Box::new(move |store| {
+            let Some(ctx) = stores
+                .upgrade()
+                .filter(|c| !c.closed.load(Ordering::Acquire))
+            else {
+                return false;
+            };
+            ctx.on_store(store.is_some());
+            true
+        }));
+        // CA57: page thumbnails that waited are requested again with a new revision.
+        crate::thumbs::start(core);
+        let alive = Arc::downgrade(&ctx);
+        crate::thumbs::on_revision(Box::new(move || {
+            match alive
+                .upgrade()
+                .filter(|c| !c.closed.load(Ordering::Acquire))
+            {
+                Some(ctx) => {
+                    ctx.sender.send(SessMsg::Thumbs);
+                    true
+                }
+                None => false,
+            }
+        }));
+        ctx
+    }
+
+    /// A payload event of this document.
+    fn on_sync_event(self: &Arc<Self>, event: &SyncEvent) {
+        match event {
+            SyncEvent::PayloadReady(doc) if *doc == self.doc => self.run(|d| d.on_payload(true)),
+            SyncEvent::PayloadFailed(doc) if *doc == self.doc => {
+                let keyring = self
+                    .core
+                    .upgrade()
+                    .and_then(|core| core.sync.handle())
+                    .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable));
+                self.run(move |d| d.on_payload_failed(keyring));
+            }
+            _ => {}
+        }
+    }
+
+    /// The account's store appeared, went or changed (pump thread; at once on subscription). Before
+    /// a driver exists the session waits for a store; afterwards (B6) the driver is dropped as soon
+    /// as the store is not the one it was made for.
+    fn on_store(self: &Arc<Self>, present: bool) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let now = core.sync.account_paths();
+        let mut captured = lock(&self.captured);
+        match (captured.as_ref(), now) {
+            (None, Some(paths)) if present => {
+                *captured = Some(paths.clone());
+                drop(captured);
+                self.make_driver(paths);
+            }
+            (None, _) => {}
+            (Some(mine), now) => {
+                if !logic::store_still_ours(mine, now.as_ref(), present) {
+                    drop(captured);
+                    self.lose_store();
+                }
+            }
+        }
+    }
+
+    /// Makes the driver on the queue and opens the document, if the store is still the account's
+    /// (an account switch can land between the store's appearance and this job: the store
+    /// subscription then handles it, M5).
+    fn make_driver(self: &Arc<Self>, captured: AccountPaths) {
+        let ctx = Arc::clone(self);
+        self.jobs.submit(Box::new(move || {
+            if ctx.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(core) = ctx.core.upgrade() else {
+                return;
+            };
+            let (store, blobs) = (core.sync.store(), core.sync.blobs());
+            let ours = logic::store_still_ours(
+                &captured,
+                core.sync.account_paths().as_ref(),
+                store.is_some(),
+            );
+            let (true, Some(store), Some(blobs)) = (ours, store, blobs) else {
+                return;
+            };
+            *lock(&ctx.driver) = Some(SessionDriver::new(
+                ctx.doc,
+                ctx.key,
+                store,
+                blobs,
+                Arc::clone(&core.interactive),
+            ));
+            ctx.run_now(SessionDriver::open, true);
+        }));
+    }
+
+    /// Runs `f` on the driver: on the queue, after every call submitted before it.
     fn run(
         self: &Arc<Self>,
         f: impl FnOnce(&mut SessionDriver) -> Vec<DriverCmd> + Send + 'static,
     ) {
         let ctx = Arc::clone(self);
-        self.jobs.submit(Box::new(move || ctx.run_now(f)));
+        self.jobs.submit(Box::new(move || ctx.run_now(f, true)));
     }
 
-    /// A driver call: executes what it asks for, publishes its pages and highlights, sends its view.
-    fn run_now(self: &Arc<Self>, f: impl FnOnce(&mut SessionDriver) -> Vec<DriverCmd>) {
-        let Some(slot) = self.driver.upgrade() else {
+    /// A driver call: executes what it asks for, publishes its pages and highlights and (with
+    /// `send_view`) sends its view. Nothing once the session is closed or the driver is gone.
+    fn run_now(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut SessionDriver) -> Vec<DriverCmd>,
+        send_view: bool,
+    ) {
+        if self.closed.load(Ordering::Acquire) {
             return;
-        };
-        let mut guard = lock(&slot);
+        }
+        let mut guard = lock(&self.driver);
         let Some(driver) = guard.as_mut() else {
             return;
         };
         let cmds = f(driver);
         self.execute(driver, cmds);
-        let view = driver.view();
         self.publish(driver);
-        self.sender.send(SessMsg::View(Box::new(view)));
+        if send_view {
+            self.sender.send(SessMsg::View(Box::new(driver.view())));
+        }
     }
 
     /// Runs the driver's commands against the sync engine and the render pool.
@@ -313,12 +478,19 @@ impl Ctx {
                 }
                 DriverCmd::Pool(cmd) => self.pool(cmd),
                 DriverCmd::ScanText => self.run(SessionDriver::scan_text),
+                DriverCmd::RecordOpen => self.run(|d| {
+                    d.record_open();
+                    Vec::new()
+                }),
             }
         }
     }
 
-    /// One render-pool call under the session's key.
+    /// One render-pool call under the session's key; none once the session is closed.
     fn pool(&self, cmd: PoolCmd) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let Some(core) = self.core.upgrade() else {
             return;
         };
@@ -363,31 +535,37 @@ impl Ctx {
         }
     }
 
-    /// The account's store went away or changed (B6): the driver, and its `StoreHandle`, is
-    /// dropped, the document closed in the pool, and the window shows "Unable to view".
+    /// Takes the driver away (its `StoreHandle`, its password) and closes the document in the pool.
+    /// The canvas sees no page first, then no Info (CA43: never PDF-backed pages without Info).
+    fn drop_driver(&self) {
+        self.driver_gone.store(true, Ordering::Release);
+        let driver = lock(&self.driver).take();
+        drop(driver);
+        if let Some(core) = self.core.upgrade() {
+            core.render.unroute(self.key);
+            core.render.with_pool(|pool| pool.close(self.key));
+        }
+        let link = &self.link;
+        link.pages.store(Arc::new(Vec::new()));
+        link.pdf_info.store(None);
+        link.find.store(Arc::default());
+        link.text_hits.store(Arc::default());
+        if let Some(canvas) = link.canvas() {
+            canvas.pages_changed();
+        }
+    }
+
+    /// The account's store went away or changed (B6): the driver is dropped, the document closed
+    /// in the pool, and the window shows "Unable to view".
     fn lose_store(self: &Arc<Self>) {
         let ctx = Arc::clone(self);
         self.jobs.submit(Box::new(move || {
-            let Some(slot) = ctx.driver.upgrade() else {
+            if ctx.closed.load(Ordering::Acquire) {
                 return;
-            };
-            let Some(driver) = lock(&slot).take() else {
-                return;
-            };
-            let view = driver.view();
-            drop(driver);
-            if let Some(core) = ctx.core.upgrade() {
-                core.render.unroute(ctx.key);
-                core.render.with_pool(|pool| pool.close(ctx.key));
             }
-            let link = &ctx.link;
-            link.pdf_info.store(None);
-            link.pages.store(Arc::new(Vec::new()));
-            link.find.store(Arc::default());
-            link.text_hits.store(Arc::default());
-            if let Some(canvas) = link.canvas() {
-                canvas.pages_changed();
-            }
+            let view = lock(&ctx.driver).as_ref().map(SessionDriver::view);
+            ctx.drop_driver();
+            let view = view.unwrap_or_default();
             ctx.sender.send(SessMsg::View(Box::new(SessionView {
                 state: "error",
                 message: "unreadable",
@@ -398,6 +576,73 @@ impl Ctx {
             })));
         }));
     }
+
+    /// Ends the session: every call still queued does nothing, and the teardown runs after them on
+    /// the same queue (no `Open` can follow the `Close`): the driver, with its store and password,
+    /// is dropped, the pool's workers drop the document and their copies of its password, and the
+    /// session leaves the registry.
+    fn close(self: &Arc<Self>) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.driver_gone.store(true, Ordering::Release);
+        let ctx = Arc::clone(self);
+        self.jobs.submit(Box::new(move || {
+            ctx.drop_driver();
+            *lock(&ctx.link.wake_canvas) = None;
+            if let Some(core) = ctx.core.upgrade() {
+                core.sessions.remove(ctx.session_id);
+            }
+            *lock(&ctx.sink) = None;
+        }));
+    }
+
+    /// Retries a failed download. A refetch goes through the mirror's own retry (B4), which
+    /// downloads the payload and answers with a payload event, so it is not also fetched; a
+    /// retry that only reopens a cached PDF asks the mirror for nothing. With no sync engine the
+    /// download fails at once and a toast says the Retry could not start.
+    fn retry(self: &Arc<Self>) {
+        let ctx = Arc::clone(self);
+        self.jobs.submit(Box::new(move || {
+            ctx.run_now(
+                |d| {
+                    let mut cmds = d.retry();
+                    let refetch = cmds.iter().any(|c| matches!(c, DriverCmd::Fetch(_)));
+                    if !refetch {
+                        return cmds;
+                    }
+                    cmds.retain(|c| !matches!(c, DriverCmd::Fetch(_)));
+                    match ctx.core.upgrade().and_then(|core| core.sync.handle()) {
+                        Some(handle) => handle.retry(ctx.doc),
+                        None => {
+                            ctx.sender.send(SessMsg::Toast("downloadFailed"));
+                            cmds.extend(d.on_payload(false));
+                        }
+                    }
+                    cmds
+                },
+                true,
+            );
+        }));
+    }
+
+    /// One tick of the find's re-send interval: what the pool dropped is sent again. It sends no
+    /// view (nothing it changes is shown) and says when the find no longer scans.
+    fn reissue(self: &Arc<Self>, now: u64, moved: bool, stop: Arc<AtomicBool>) {
+        let ctx = Arc::clone(self);
+        self.jobs.submit(Box::new(move || {
+            ctx.run_now(
+                |d| {
+                    let cmds = d.reissue_find(now, moved);
+                    if d.find_scanning().is_none() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    cmds
+                },
+                false,
+            );
+        }));
+    }
 }
 
 /// The session's render sink: the open and find answers go to the driver, the rest to the canvas.
@@ -405,7 +650,11 @@ struct Sink(Weak<Ctx>);
 
 impl RenderSink for Sink {
     fn on_render(&self, event: RenderEvent) {
-        let Some(ctx) = self.0.upgrade() else {
+        let Some(ctx) = self
+            .0
+            .upgrade()
+            .filter(|c| !c.closed.load(Ordering::Acquire))
+        else {
             return;
         };
         match event {
@@ -490,97 +739,19 @@ impl qobject::DocumentSession {
         }
         self.as_mut().tray_state_changed();
         self.as_mut().inspector_state_changed();
-        let key = core.render.next_key();
-        let link = Arc::new(SessionLink::new(self.session_id, doc, key));
-        core.sessions.register(self.session_id, &link);
-        {
-            let wake = sender.clone();
-            *lock(&link.wake_canvas) = Some(Box::new(move || wake.send(SessMsg::RenderReady)));
-        }
-        let ctx = Arc::new(Ctx {
-            core: Arc::downgrade(&core),
-            doc,
-            key,
-            link: Arc::clone(&link),
-            driver: Arc::downgrade(&self.driver),
-            sender: sender.clone(),
-            jobs: SerialJobs::new(Arc::clone(&core.background)),
+        // Loading until the driver's first view (which waits for the account's store, I2).
+        self.as_mut().apply_view(SessionView {
+            state: "loading",
+            ..SessionView::default()
         });
-        let sink: Arc<dyn RenderSink> = Arc::new(Sink(Arc::downgrade(&ctx)));
-        core.render.route(key, Arc::downgrade(&sink));
-        // Payload answers for this document (B6f: a failure while the keyring cannot be read is
-        // named, CA57).
-        let events = Arc::downgrade(&ctx);
-        core.sync.on_event(Box::new(move |event| {
-            let Some(ctx) = events.upgrade() else {
-                return;
-            };
-            match event {
-                SyncEvent::PayloadReady(doc) if *doc == ctx.doc => ctx.run(|d| d.on_payload(true)),
-                SyncEvent::PayloadFailed(doc) if *doc == ctx.doc => {
-                    let keyring = ctx
-                        .core
-                        .upgrade()
-                        .and_then(|core| core.sync.handle())
-                        .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable));
-                    ctx.run(move |d| d.on_payload_failed(keyring));
-                }
-                _ => {}
-            }
-        }));
-        // B6: the store is dropped as soon as it is not this account's any more.
-        let captured = core.sync.account_paths();
-        let stores = Arc::downgrade(&ctx);
-        let open_paths = captured.clone();
-        core.sync.on_store(Box::new(move |store| {
-            let (Some(ctx), Some(captured)) = (stores.upgrade(), open_paths.as_ref()) else {
-                return;
-            };
-            let Some(core) = ctx.core.upgrade() else {
-                return;
-            };
-            if !logic::store_still_ours(
-                captured,
-                core.sync.account_paths().as_ref(),
-                store.is_some(),
-            ) {
-                ctx.lose_store();
-            }
-        }));
-        // CA57: page thumbnails that waited are requested again with a new revision.
-        crate::thumbs::start(&core);
-        let alive = Arc::downgrade(&link);
-        let thumbs = sender.clone();
-        crate::thumbs::on_revision(Box::new(move || {
-            if alive.strong_count() == 0 {
-                return false;
-            }
-            thumbs.send(SessMsg::Thumbs);
-            true
-        }));
-        let slot = Arc::clone(&self.driver);
-        let opener = Arc::clone(&ctx);
-        let cpu = Arc::clone(&core.interactive);
-        ctx.jobs.submit(Box::new(move || {
-            let Some(core) = opener.core.upgrade() else {
-                return;
-            };
-            match (core.sync.store(), core.sync.blobs(), captured) {
-                (Some(store), Some(blobs), Some(_)) => {
-                    *lock(&slot) = Some(SessionDriver::new(doc, key, store, blobs, cpu));
-                }
-                _ => opener.sender.send(SessMsg::View(Box::new(SessionView {
-                    state: "error",
-                    message: "unreadable",
-                    ..SessionView::default()
-                }))),
-            }
-        }));
-        ctx.run(SessionDriver::open);
-        let mut rust = self.as_mut().rust_mut();
-        rust.link = Some(link);
-        rust.sink = Some(sink);
-        rust.ctx = Some(ctx);
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            self.session_id,
+            doc,
+            sender,
+        );
+        self.as_mut().rust_mut().ctx = Some(ctx);
     }
 
     fn go_to_page(mut self: Pin<&mut Self>, n: i32) {
@@ -608,8 +779,9 @@ impl qobject::DocumentSession {
         self.as_mut().rust_mut().current_page = n;
         self.as_mut().current_page_changed();
         self.as_mut().page_changed();
-        if let Some(link) = &self.link {
-            link.current_page
+        if let Some(ctx) = &self.ctx {
+            ctx.link
+                .current_page
                 .store(u32::try_from(n).unwrap_or(0), Ordering::Release);
         }
     }
@@ -642,8 +814,8 @@ impl qobject::DocumentSession {
         }
         // Searches can vanish without an answer (a full Prefetch lane, `MemoryMode::Pressure`):
         // every 2 s the driver sends again what waited 10 s, and everything in flight after a
-        // memory-mode change. The interval ends with the find (the tick job sees no scan left),
-        // on `closeFind`, a new find, or when the session goes.
+        // memory-mode change. The interval ends with the find (a tick sees no scan left), on
+        // `closeFind`, a new find, a store loss or when the session goes (M2).
         let stop = Arc::new(AtomicBool::new(false));
         let weak = Arc::downgrade(&ctx);
         let stopped = Arc::clone(&stop);
@@ -654,27 +826,19 @@ impl qobject::DocumentSession {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
                 let Some(ctx) = weak.upgrade() else {
                     return;
                 };
+                if stopped.load(Ordering::Acquire) || ctx.driver_gone.load(Ordering::Acquire) {
+                    return;
+                }
                 let Some(core) = ctx.core.upgrade() else {
                     return;
                 };
                 let changes = core.render.mode_changes();
                 let moved = changes != seen;
                 seen = changes;
-                let now = now_ms();
-                let stop = Arc::clone(&stopped);
-                ctx.run(move |d| {
-                    let cmds = d.reissue_find(now, moved);
-                    if d.view().find_scanning.is_none() {
-                        stop.store(true, Ordering::Release);
-                    }
-                    cmds
-                });
+                ctx.reissue(now_ms(), moved, Arc::clone(&stopped));
             }
         });
         self.as_mut().rust_mut().find_timer = Some((task, stop));
@@ -722,14 +886,12 @@ impl qobject::DocumentSession {
             self.as_mut().rust_mut().find_text = QString::default();
             self.as_mut().find_text_changed();
         }
-        if let Some(link) = &self.link {
-            link.find.store(Arc::default());
-            link.text_hits.store(Arc::default());
-            if let Some(canvas) = link.canvas() {
+        if let Some(ctx) = &self.ctx {
+            ctx.link.find.store(Arc::default());
+            ctx.link.text_hits.store(Arc::default());
+            if let Some(canvas) = ctx.link.canvas() {
                 canvas.pages_changed();
             }
-        }
-        if let Some(ctx) = &self.ctx {
             ctx.run(|d| {
                 d.close_find();
                 Vec::new()
@@ -738,31 +900,31 @@ impl qobject::DocumentSession {
     }
 
     fn set_layer_visible(self: Pin<&mut Self>, index: i32, on: bool) {
-        let Some(link) = self.link.clone() else {
+        let Some(ctx) = self.ctx.clone() else {
             return;
         };
-        let hidden = link.hidden.load(Ordering::Acquire);
+        let hidden = ctx.link.hidden.load(Ordering::Acquire);
         if let Some(bits) = logic::toggle_layer(&self.view.layers, index, on, hidden) {
-            self.set_hidden(&link, bits);
+            self.set_hidden(&ctx, bits);
         }
     }
 
     fn set_template_hidden(self: Pin<&mut Self>, on: bool) {
-        let Some(link) = self.link.clone() else {
+        let Some(ctx) = self.ctx.clone() else {
             return;
         };
-        let hidden = link.hidden.load(Ordering::Acquire);
+        let hidden = ctx.link.hidden.load(Ordering::Acquire);
         let bits = if on {
             hidden | logic::HIDE_TEMPLATE
         } else {
             hidden & !logic::HIDE_TEMPLATE
         };
-        self.set_hidden(&link, bits);
+        self.set_hidden(&ctx, bits);
     }
 
     /// New view-local `HIDE_*` bits: the canvas redraws, the driver lists the layers again.
-    fn set_hidden(mut self: Pin<&mut Self>, link: &SessionLink, bits: u8) {
-        if link.hidden.swap(bits, Ordering::AcqRel) == bits {
+    fn set_hidden(mut self: Pin<&mut Self>, ctx: &Arc<Ctx>, bits: u8) {
+        if ctx.link.hidden.swap(bits, Ordering::AcqRel) == bits {
             return;
         }
         let template = bits & logic::HIDE_TEMPLATE != 0;
@@ -770,52 +932,34 @@ impl qobject::DocumentSession {
             self.as_mut().rust_mut().template_hidden = template;
             self.as_mut().template_hidden_changed();
         }
-        if let Some(canvas) = link.canvas() {
+        if let Some(canvas) = ctx.link.canvas() {
             canvas.pages_changed();
         }
-        if let Some(ctx) = &self.ctx {
-            ctx.run(move |d| {
-                d.set_hidden(bits);
-                Vec::new()
-            });
-        }
+        ctx.run(move |d| {
+            d.set_hidden(bits);
+            Vec::new()
+        });
     }
 
     fn thumb_source(&self, page: i32) -> QString {
-        let (Some(link), Ok(index)) = (&self.link, usize::try_from(page)) else {
+        let (Some(ctx), Ok(index)) = (&self.ctx, usize::try_from(page)) else {
             return QString::default();
         };
-        let pages = link.pages.load();
+        let pages = ctx.link.pages.load();
         let Some(desc) = pages.get(index) else {
             return QString::default();
         };
         qstring(&logic::page_thumb_url(
-            &link.doc,
+            &ctx.doc,
             &desc.page,
-            crate::thumbs::revision(&link.doc),
+            crate::thumbs::revision(&ctx.doc),
         ))
     }
 
     fn retry(self: Pin<&mut Self>) {
-        let Some(ctx) = &self.ctx else {
-            return;
-        };
-        let doc = ctx.doc;
-        let core = ctx.core.clone();
-        let sender = ctx.sender.clone();
-        ctx.run(move |d| {
-            let cmds = d.retry();
-            let fetches = cmds.iter().any(|c| matches!(c, DriverCmd::Fetch(_)));
-            match core.upgrade().and_then(|c| c.sync.handle()) {
-                // The mirror's own retry of a document that failed to download (B4).
-                Some(handle) if !cmds.is_empty() => handle.retry(doc),
-                // Nothing can download it (not paired): the state stays "Download failed", and the
-                // toast tells the user the Retry could not start.
-                None if fetches => sender.send(SessMsg::Toast("downloadFailed")),
-                _ => {}
-            }
-            cmds
-        });
+        if let Some(ctx) = &self.ctx {
+            ctx.retry();
+        }
     }
 
     fn close(self: Pin<&mut Self>) {
@@ -850,9 +994,9 @@ impl qobject::DocumentSession {
         }
         if thumbs {
             let revision = self
-                .link
+                .ctx
                 .as_ref()
-                .map_or(0, |link| to_i32(crate::thumbs::revision(&link.doc)));
+                .map_or(0, |ctx| to_i32(crate::thumbs::revision(&ctx.doc)));
             if revision != self.thumb_revision {
                 self.as_mut().rust_mut().thumb_revision = revision;
                 self.as_mut().thumb_revision_changed();
@@ -867,7 +1011,8 @@ impl qobject::DocumentSession {
         }
     }
 
-    /// Sets every property the view changes and emits its signal.
+    /// Sets every property the view changes and emits its signal. The info maps and the layer rows
+    /// are compared by pointer: the driver shares them until what they show changes (I5).
     fn apply_view(mut self: Pin<&mut Self>, view: SessionView) {
         let state = qstring(view.state);
         if self.state != state {
@@ -929,15 +1074,15 @@ impl qobject::DocumentSession {
             self.as_mut().rust_mut().has_typed_text = view.has_typed_text;
             self.as_mut().has_typed_text_changed();
         }
-        if view.page_info != self.view.page_info {
+        if !Arc::ptr_eq(&view.page_info, &self.view.page_info) {
             self.as_mut().rust_mut().page_info = string_map(&view.page_info);
             self.as_mut().page_info_changed();
         }
-        if view.doc_info != self.view.doc_info {
+        if !Arc::ptr_eq(&view.doc_info, &self.view.doc_info) {
             self.as_mut().rust_mut().doc_info = string_map(&view.doc_info);
             self.as_mut().doc_info_changed();
         }
-        if view.layers != self.view.layers {
+        if !Arc::ptr_eq(&view.layers, &self.view.layers) {
             self.as_mut().rust_mut().layers = layer_list(&view.layers);
             self.as_mut().layers_changed();
         }
@@ -970,25 +1115,420 @@ impl cxx_qt::Initialize for qobject::DocumentSession {
 }
 
 impl Drop for DocumentSessionRust {
-    /// Stops routing and closes the document in the pool; the driver (its store, its password) is
-    /// dropped on the background pool, never on the GUI thread.
+    /// Ends the session through its own queue (`Ctx::close`): nothing runs on the GUI thread but a
+    /// flag and one enqueue.
     fn drop(&mut self) {
         if let Some((task, stop)) = self.find_timer.take() {
             stop.store(true, Ordering::Release);
             task.abort();
         }
-        let Some(core) = self.core.upgrade() else {
-            return;
-        };
-        if let Some(ctx) = &self.ctx {
-            core.render.unroute(ctx.key);
-            core.render.with_pool(|pool| pool.close(ctx.key));
+        if let Some(ctx) = self.ctx.take() {
+            ctx.close();
         }
-        if let Some(link) = &self.link {
-            *lock(&link.wake_canvas) = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The shell without Qt: `Ctx` against a real core (render pool, sync hub, background pool)
+    //! and synthetic catalogues installed as the account's store (test seams' recipe).
+    use super::*;
+    use crate::app_core::CoreConfig;
+    use crossbeam_channel::{Receiver, Sender};
+    use pl_format::fixtures::{FixtureDoc, PageSpec};
+    use pl_format::ids::Hash;
+    use pl_format::index::Schema;
+    use pl_format::json::{Content, Metadata};
+    use pl_render::error::RenderError;
+    use pl_store::blobs::BlobCache;
+    use pl_store::catalogue::{
+        ContentRows, DocState, DocUpsert, FileRow, GenerationChange, MetadataRows, RootRow,
+        StoreHandle,
+    };
+    use pl_store::paths::AccountKey;
+
+    const WAIT: Duration = Duration::from_secs(20);
+    const PASSWORD: &str = "open-sesame";
+
+    fn core(root: &std::path::Path) -> Arc<Core> {
+        Core::start(CoreConfig {
+            root: Some(root.to_owned()),
+            font_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"),
+            memory_keyring: true,
+        })
+        .unwrap()
+    }
+
+    /// Installs `docs` as account `account`'s store; its locations.
+    fn install(core: &Arc<Core>, account: &str, docs: &[FixtureDoc]) -> AccountPaths {
+        let paths = core
+            .paths
+            .account_dir(&AccountKey::derive("seam://session", account));
+        let store = StoreHandle::open(&paths).unwrap();
+        let blobs = BlobCache::open(&paths.blobs).unwrap();
+        let mut upserts = Vec::new();
+        for doc in docs {
+            let mut files = Vec::new();
+            let (mut metadata, mut content) = (None, None);
+            for (name, bytes) in &doc.files {
+                let hash = Hash::of(bytes);
+                blobs.put_verified(&hash, bytes).unwrap();
+                if name.ends_with(".metadata") {
+                    metadata = Some(MetadataRows::from(&Metadata::parse(bytes).unwrap()));
+                } else if name.ends_with(".content") {
+                    content = Some(ContentRows::from(&Content::parse(bytes).unwrap()));
+                }
+                files.push(FileRow {
+                    name: name.clone(),
+                    hash,
+                    size: bytes.len() as u64,
+                    cached: true,
+                });
+            }
+            upserts.push(DocUpsert {
+                id: doc.id,
+                index_hash: pl_format::fixtures::doc_index(doc, Schema::V3).0,
+                files,
+                metadata,
+                content,
+                state: DocState::Ready,
+                retry: None,
+            });
         }
-        core.sessions.remove(self.session_id);
-        let driver = std::mem::take(&mut self.driver);
-        core.background.spawn(move || drop(driver));
+        store
+            .apply_generation(GenerationChange {
+                root: RootRow {
+                    hash: None,
+                    generation: 1,
+                    schema: 3,
+                    fetched_ms: 1,
+                },
+                upserts,
+                removed: vec![],
+            })
+            .unwrap();
+        core.sync
+            .install_seam_store(store, Arc::new(blobs), paths.clone());
+        paths
+    }
+
+    fn notebook(seed: u64, pages: u32) -> FixtureDoc {
+        pl_format::fixtures::notebook(
+            seed,
+            pages,
+            &PageSpec {
+                strokes: 1,
+                points_per_stroke: 4,
+                layers: 1,
+                text: true,
+                template: "P Lines medium",
+            },
+        )
+    }
+
+    fn encrypted(seed: u64) -> FixtureDoc {
+        pl_format::fixtures::pdf_shell(seed, pl_testkit::pdf::encrypted_pdf(PASSWORD, seed), 2, &[])
+    }
+
+    /// A notifier whose wake-ups arrive on a channel.
+    fn notifier() -> (GuiNotifier<SessMsg>, Receiver<()>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let notifier = GuiNotifier::new(Box::new(move || tx.send(()).is_ok()));
+        (notifier, rx)
+    }
+
+    /// Drains the notifier until a view satisfies `done`; that view, and the toasts seen.
+    fn wait_view(
+        notifier: &GuiNotifier<SessMsg>,
+        wake: &Receiver<()>,
+        done: impl Fn(&SessionView) -> bool,
+    ) -> (SessionView, Vec<&'static str>) {
+        let deadline = Instant::now() + WAIT;
+        let mut toasts = Vec::new();
+        loop {
+            let mut messages = Vec::new();
+            notifier.drain_into(&mut messages);
+            for message in messages {
+                match message {
+                    SessMsg::View(view) if done(&view) => return (*view, toasts),
+                    SessMsg::Toast(id) => toasts.push(id),
+                    _ => {}
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                wake.recv_timeout(left).is_ok(),
+                "no matching view within {WAIT:?}"
+            );
+        }
+    }
+
+    /// Waits until every job queued on the session before this call has run.
+    fn settle(ctx: &Ctx) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ctx.jobs.submit(Box::new(move || {
+            let _ = tx.send(());
+        }));
+        rx.recv_timeout(WAIT).expect("the session's queue drains");
+    }
+
+    struct Probe(Sender<RenderEvent>);
+
+    impl RenderSink for Probe {
+        fn on_render(&self, event: RenderEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    /// For every render worker, whether it holds a document under `key`: each answers a text
+    /// request for a page it owns, with "document not open" when it holds none.
+    fn workers_holding(core: &Core, key: DocKey) -> usize {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let probe: Arc<dyn RenderSink> = Arc::new(Probe(tx));
+        core.render.route(key, Arc::downgrade(&probe));
+        let workers = core.render.with_pool(|p| p.workers()).unwrap();
+        for page in 0..workers {
+            core.render
+                .with_pool(|p| p.request_text(key, u32::try_from(page).unwrap(), u64::MAX));
+        }
+        let mut holding = 0;
+        for _ in 0..workers {
+            match rx.recv_timeout(WAIT).expect("every worker answers") {
+                RenderEvent::PageError {
+                    reason: RenderError::MuPdf(m),
+                    ..
+                } if m == "document not open" => {}
+                _ => holding += 1,
+            }
+        }
+        core.render.unroute(key);
+        holding
+    }
+
+    #[test]
+    fn a_closed_session_leaves_no_document_or_password_in_the_render_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let pdf = encrypted(71);
+        let plain = pl_format::fixtures::pdf_shell(
+            72,
+            pl_testkit::pdf::text_pdf(4, 612.0, 792.0, 72),
+            4,
+            &[],
+        );
+        install(&core, "close", &[pdf.clone(), plain.clone()]);
+        // The probe tells a held document from none: a plain PDF opened under another key is held.
+        let control = core.render.next_key();
+        let path = core.sync.blobs().unwrap().path_of(&Hash::of(
+            &plain
+                .files
+                .iter()
+                .find(|(n, _)| n.ends_with(".pdf"))
+                .unwrap()
+                .1,
+        ));
+        core.render.with_pool(|p| p.open(control, path, None));
+        let workers = core.render.with_pool(|p| p.workers()).unwrap();
+        assert_eq!(workers_holding(&core, control), workers, "positive control");
+        let (notifier, wake) = notifier();
+        // The session's own one-thread pool, so its queue can be held while jobs wait in it.
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let ctx = Ctx::start(&core, Arc::clone(&pool), 1, pdf.id, notifier.sender());
+        wait_view(&notifier, &wake, |v| v.state == "needsPassword");
+        // The pool is held, an open with the password is queued, and the window closes before
+        // the queue moves on.
+        let (gate, held) = crossbeam_channel::bounded::<()>(0);
+        pool.spawn(move || {
+            let _ = held.recv();
+        });
+        ctx.run(|d| d.submit_password(Zeroizing::new(PASSWORD.to_owned())));
+        ctx.close();
+        drop(gate);
+        settle(&ctx);
+        // A worker's copy of the password lives in its open document (pl-render's `OpenDoc`): a
+        // worker without the document holds no password either.
+        assert_eq!(
+            workers_holding(&core, ctx.key),
+            0,
+            "no worker keeps the document or its password copy"
+        );
+        assert!(
+            lock(&ctx.driver).is_none(),
+            "the driver (and its password) is gone"
+        );
+        assert!(ctx.driver_gone.load(Ordering::Acquire));
+        assert!(core.sessions.get(1).is_none());
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_session_opened_before_the_store_exists_waits_for_it() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(73, 3);
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            2,
+            doc.id,
+            notifier.sender(),
+        );
+        settle(&ctx);
+        assert!(lock(&ctx.driver).is_none(), "no store: no driver yet");
+        assert!(lock(&ctx.captured).is_none());
+        // The store appears later (as after the keyring answers at start-up).
+        install(&core, "later", &[doc]);
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
+        assert_eq!(view.state, "ready");
+        assert_eq!(view.page_count, 3);
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_long_find_shares_a_one_thread_pool_with_outside_work() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(74, 160);
+        install(&core, "fair", std::slice::from_ref(&doc));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(&core, Arc::clone(&pool), 3, doc.id, notifier.sender());
+        wait_view(&notifier, &wake, |v| v.state == "ready");
+        // Hold the pool's one thread, queue the find (160 typed-text pages, 20 batches), then an
+        // outside job (a thumbnail, say), and let go.
+        let (gate, held) = crossbeam_channel::bounded::<()>(0);
+        pool.spawn(move || {
+            let _ = held.recv();
+        });
+        ctx.run(|d| d.find("synthetic", false));
+        // The outside job notes whether the find was still scanning when it ran (it runs between
+        // two of the session's jobs, when the driver is not locked).
+        let (ran, outside) = crossbeam_channel::bounded(1);
+        let watched = Arc::clone(&ctx);
+        pool.spawn(move || {
+            let scanning = lock(&watched.driver)
+                .as_ref()
+                .map(|d| d.find_scanning().is_some());
+            let _ = ran.send(scanning);
+        });
+        drop(gate);
+        let (view, _) = wait_view(&notifier, &wake, |v| {
+            v.find_scanning.is_none() && v.find_count > 0
+        });
+        let outside = outside.recv_timeout(WAIT).expect("the outside job ran");
+        assert_eq!(view.find_count, 320, "two hits on each of 160 pages");
+        assert_eq!(
+            outside,
+            Some(true),
+            "the outside job ran while the find was still scanning"
+        );
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn losing_the_store_drops_the_driver_and_shows_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(75, 2);
+        install(&core, "mine", std::slice::from_ref(&doc));
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            4,
+            doc.id,
+            notifier.sender(),
+        );
+        wait_view(&notifier, &wake, |v| v.state == "ready");
+        assert!(!ctx.link.pages.load().is_empty());
+        // Another account's store (B6: an account switch).
+        install(&core, "other", &[]);
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "error");
+        assert_eq!(view.message, "unreadable");
+        settle(&ctx);
+        assert!(lock(&ctx.driver).is_none());
+        assert!(
+            ctx.driver_gone.load(Ordering::Acquire),
+            "the find interval stops"
+        );
+        assert!(ctx.link.pages.load().is_empty() && ctx.link.pdf_info.load().is_none());
+        assert_eq!(workers_holding(&core, ctx.key), 0);
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_password_opens_an_encrypted_pdf_after_a_wrong_one() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let pdf = encrypted(76);
+        install(&core, "password", std::slice::from_ref(&pdf));
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            5,
+            pdf.id,
+            notifier.sender(),
+        );
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "needsPassword");
+        assert_eq!(view.message, "");
+        ctx.run(|d| d.submit_password(Zeroizing::new("not-it".to_owned())));
+        wait_view(&notifier, &wake, |v| v.message == "passwordRejected");
+        ctx.run(|d| d.submit_password(Zeroizing::new(PASSWORD.to_owned())));
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "ready");
+        assert_eq!(view.page_count, 2);
+        assert!(
+            ctx.link.pdf_info.load().is_some(),
+            "Info before the pages (CA43)"
+        );
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_retry_with_no_sync_engine_says_it_could_not_start() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(77, 2);
+        // The first page's ink is listed but not downloaded, and nothing can download it.
+        let rm = doc
+            .files
+            .iter()
+            .position(|(n, _)| n.ends_with(".rm"))
+            .unwrap();
+        let paths = install(&core, "retry", std::slice::from_ref(&doc));
+        let blobs = BlobCache::open(&paths.blobs).unwrap();
+        let hash = Hash::of(&doc.files[rm].1);
+        std::fs::remove_file(blobs.path_of(&hash)).unwrap();
+        let (notifier, wake) = notifier();
+        let ctx = Ctx::start(
+            &core,
+            Arc::clone(&core.background),
+            6,
+            doc.id,
+            notifier.sender(),
+        );
+        let (view, _) = wait_view(&notifier, &wake, |v| v.state == "error");
+        assert_eq!(view.message, "downloadFailed");
+        ctx.retry();
+        let (view, toasts) = wait_view(&notifier, &wake, |v| v.state == "error");
+        assert_eq!(view.message, "downloadFailed");
+        assert_eq!(toasts, vec!["downloadFailed"], "the Retry could not start");
+        ctx.close();
+        core.shutdown(Duration::from_millis(500));
     }
 }
