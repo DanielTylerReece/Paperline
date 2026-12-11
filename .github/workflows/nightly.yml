@@ -319,7 +319,8 @@ jobs:
 
   calib:
     # The release pen-calibration suite (C11b, index CA61), about 40 minutes on two cores: every pen model against
-    # its synthetic guide pages. CONTRIBUTING asks for it after a change to the pen models, ink, grain or golden
+    # its synthetic guide pages, and the committed device calibration goldens (calib_device's scoring test is
+    # release-only, F5a). CONTRIBUTING asks for it after a change to the pen models, ink, grain or golden
     # code; this job reruns it every night and on demand. Its release build is a test binary that is never shipped
     # or uploaded, so it needs none of the packaging rule's --remap-path-prefix flags.
     timeout-minutes: 120
@@ -341,4 +342,4 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Release pen-calibration suite
-        run: cargo nextest run --locked -p pl-render --release --test calib --run-ignored all -E 'not test(derive_the_pass_thresholds)'
+        run: cargo nextest run --locked -p pl-render --release --test calib --test calib_device --run-ignored all -E 'not test(derive_the_pass_thresholds)'
