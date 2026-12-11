@@ -161,15 +161,51 @@ const _: () = assert!(
 /// "scans pages directly").
 const FIND_RESEND_EVERY: Duration = Duration::from_secs(2);
 
-/// How long a session of a paired account waits for the account's store once the keyring has
-/// answered before it says the document cannot be viewed: the sync hub probes for a new engine's
-/// store for 10 s (`sync_hub::PROBE_FOR`); this adds a margin. A store that comes later still
-/// opens the document.
+/// How long a session of a paired account waits for the account's store, from its creation,
+/// before it says why it cannot show the document: the sync hub probes for a new engine's store
+/// for 10 s (`sync_hub::PROBE_FOR`); this adds a margin. A store that comes later still opens the
+/// document.
 const STORE_GRACE: Duration = Duration::from_secs(12);
 
 /// The last known pairing state (CR-E1-11; E4 writes it): with no account known, a session
-/// without a store says at once that the document cannot be viewed.
+/// without a store says at once that Paperline is not paired.
 const PAIRED_KEY: &str = "sync.paired";
+
+/// How a session without a store waits for one.
+#[derive(Clone, Copy)]
+struct StoreWait {
+    /// From the session's creation until it says why there is no document.
+    grace: Duration,
+    /// Whether the keyring has answered and can be read (the app: [`keyring_ready`]).
+    keyring_ok: fn(&Core) -> bool,
+}
+
+/// The app's wait: [`STORE_GRACE`], and the keyring as the core knows it.
+const APP_STORE_WAIT: StoreWait = StoreWait {
+    grace: STORE_GRACE,
+    keyring_ok: keyring_ready,
+};
+
+/// The keyring has answered (`SecretsSlot`) and the sync engine does not report it unreadable
+/// (B6f's `KeyringUnreadable`, which SyncStatus shows with the same `keyringLocked` text).
+fn keyring_ready(core: &Core) -> bool {
+    core.secrets.get().is_some()
+        && !core
+            .sync
+            .handle()
+            .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable))
+}
+
+/// What a paired session shows when its grace is over and still no store came: the keyring's
+/// message while it has not answered or cannot be read (that is what holds the store back), else
+/// "Unable to view".
+fn no_store_message(keyring_ok: bool) -> &'static str {
+    if keyring_ok {
+        "unreadable"
+    } else {
+        "keyringLocked"
+    }
+}
 
 /// What the workers send the GUI thread.
 enum SessMsg {
@@ -298,17 +334,18 @@ impl Ctx {
     /// Starts a session for `doc`: its canvas link, render routing and subscriptions. The driver
     /// is made on `pool` once the account's store exists: at once when it does, else when it
     /// appears (at start-up the store opens after the keyring answers, so a reopened window
-    /// waits for it instead of failing). Meanwhile the window does not stay `loading` for ever:
-    /// with no account known (`sync.paired` not set) it shows "Unable to view" at once, and with
-    /// one it does so `store_grace` after the keyring has answered if no store came; either way
-    /// a store that appears later still opens the document.
+    /// waits for it instead of failing). Meanwhile the window never stays `loading` for ever: with
+    /// no account known (`sync.paired` not set) it says at once that Paperline is not paired, and
+    /// with one, once `wait.grace` from now is over with no store, it shows the keyring's message
+    /// if the keyring has not answered or cannot be read, else "Unable to view". Either way a
+    /// store that appears later still opens the document.
     fn start(
         core: &Arc<Core>,
         pool: Arc<rayon::ThreadPool>,
         session_id: u64,
         doc: DocId,
         sender: GuiSender<SessMsg>,
-        store_grace: Duration,
+        wait: StoreWait,
     ) -> Arc<Ctx> {
         let key = core.render.next_key();
         let link = Arc::new(SessionLink::new(session_id, doc, key));
@@ -376,33 +413,34 @@ impl Ctx {
         if lock(&ctx.captured).is_none() {
             if core.settings.get_bool(PAIRED_KEY) == Some(true) {
                 let waiting = Arc::downgrade(&ctx);
-                let rt = core.rt.clone();
-                core.secrets.on_ready(Box::new(move |_| {
-                    rt.spawn(async move {
-                        tokio::time::sleep(store_grace).await;
-                        if let Some(ctx) = waiting.upgrade() {
-                            ctx.no_store();
-                        }
-                    });
-                }));
+                core.rt.spawn(async move {
+                    tokio::time::sleep(wait.grace).await;
+                    if let Some(ctx) = waiting.upgrade() {
+                        ctx.no_store(move |core| no_store_message((wait.keyring_ok)(core)));
+                    }
+                });
             } else {
-                ctx.no_store();
+                ctx.no_store(|_| "notPaired");
             }
         }
         ctx
     }
 
-    /// No store came: the window says the document cannot be viewed, unless a store has come
-    /// meanwhile (checked on the queue, after the job that made the driver from it).
-    fn no_store(self: &Arc<Self>) {
+    /// No store came: the window shows `message(core)` (a `message_text` id) as an error, unless
+    /// a store has come meanwhile (checked on the queue, after the job that made the driver from
+    /// it).
+    fn no_store(self: &Arc<Self>, message: impl FnOnce(&Core) -> &'static str + Send + 'static) {
         let ctx = Arc::clone(self);
         self.jobs.submit(Box::new(move || {
             if ctx.closed.load(Ordering::Acquire) || lock(&ctx.captured).is_some() {
                 return;
             }
+            let Some(core) = ctx.core.upgrade() else {
+                return;
+            };
             ctx.sender.send(SessMsg::View(Box::new(SessionView {
                 state: "error",
-                message: "unreadable",
+                message: message(&core),
                 ..SessionView::default()
             })));
         }));
@@ -806,7 +844,7 @@ impl qobject::DocumentSession {
             self.session_id,
             doc,
             sender,
-            STORE_GRACE,
+            APP_STORE_WAIT,
         );
         self.as_mut().rust_mut().ctx = Some(ctx);
     }
@@ -1205,8 +1243,11 @@ mod tests {
     use pl_store::paths::AccountKey;
 
     const WAIT: Duration = Duration::from_secs(20);
-    /// A store grace no test waits out.
-    const LONG_GRACE: Duration = Duration::from_secs(3600);
+    /// A store wait no test waits out, with the real keyring check.
+    const LONG_WAIT: StoreWait = StoreWait {
+        grace: Duration::from_secs(3600),
+        keyring_ok: keyring_ready,
+    };
     const PASSWORD: &str = "open-sesame";
 
     fn core(root: &std::path::Path) -> Arc<Core> {
@@ -1403,7 +1444,7 @@ mod tests {
             1,
             pdf.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         wait_view(&notifier, &wake, |v| v.state == "needsPassword");
         // The pool is held, an open with the password is queued, and the window closes before
@@ -1450,7 +1491,7 @@ mod tests {
             2,
             doc.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         settle(&ctx);
         assert!(lock(&ctx.driver).is_none(), "no store: no driver yet");
@@ -1477,13 +1518,17 @@ mod tests {
             7,
             doc.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
         assert_eq!(
             (view.state, view.message),
-            ("error", "unreadable"),
+            ("error", "notPaired"),
             "not loading for ever"
+        );
+        assert_eq!(
+            logic::status_text(&view),
+            "Paperline isn't paired with a server yet. Pair it in Settings to open documents."
         );
         // Pairing later brings a store: the same window opens the document.
         install(&core, "paired-later", std::slice::from_ref(&doc));
@@ -1493,8 +1538,10 @@ mod tests {
         core.shutdown(Duration::from_millis(500));
     }
 
-    #[test]
-    fn a_paired_session_whose_store_never_comes_says_so_after_the_grace() {
+    /// A paired session that gets no store within a 300 ms grace (counted from its creation)
+    /// with the keyring as `keyring_ok` says; it shows `expected`, not before the grace is over,
+    /// and opens the document once a store arrives.
+    fn paired_without_store(keyring_ok: fn(&Core) -> bool, expected: &str) {
         let root = tempfile::tempdir().unwrap();
         let core = core(root.path());
         core.settings.set_bool(PAIRED_KEY, true);
@@ -1512,16 +1559,39 @@ mod tests {
             8,
             doc.id,
             notifier.sender(),
-            grace,
+            StoreWait { grace, keyring_ok },
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state != "loading");
-        assert_eq!((view.state, view.message), ("error", "unreadable"));
+        assert_eq!((view.state, view.message), ("error", expected));
         assert!(started.elapsed() >= grace, "not before the grace is over");
         install(&core, "store-at-last", std::slice::from_ref(&doc));
         let (view, _) = wait_view(&notifier, &wake, |v| v.state == "ready");
         assert_eq!(view.page_count, 2);
         ctx.close();
         core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_paired_session_whose_store_never_comes_says_so_after_the_grace() {
+        // The real check: a test core's memory keyring has answered, and no engine reports it
+        // unreadable.
+        paired_without_store(keyring_ready, "unreadable");
+    }
+
+    #[test]
+    fn a_session_whose_keyring_never_answers_shows_the_keyring_text_then_recovers() {
+        paired_without_store(|_| false, "keyringLocked");
+    }
+
+    #[test]
+    fn the_grace_message_follows_the_keyring() {
+        assert_eq!(no_store_message(true), "unreadable");
+        assert_eq!(no_store_message(false), "keyringLocked");
+        assert_eq!(
+            logic::message_text(no_store_message(false)),
+            "Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.",
+            "the text SyncStatus shows"
+        );
     }
 
     #[test]
@@ -1543,7 +1613,7 @@ mod tests {
             3,
             doc.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         wait_view(&notifier, &wake, |v| v.state == "ready");
         // Hold the pool's one thread, queue the find (160 typed-text pages, 20 batches), then an
@@ -1591,7 +1661,7 @@ mod tests {
             4,
             doc.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         wait_view(&notifier, &wake, |v| v.state == "ready");
         assert!(!ctx.link.pages.load().is_empty());
@@ -1624,7 +1694,7 @@ mod tests {
             5,
             pdf.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state == "needsPassword");
         assert_eq!(view.message, "");
@@ -1663,7 +1733,7 @@ mod tests {
             6,
             doc.id,
             notifier.sender(),
-            LONG_GRACE,
+            LONG_WAIT,
         );
         let (view, _) = wait_view(&notifier, &wake, |v| v.state == "error");
         assert_eq!(view.message, "downloadFailed");

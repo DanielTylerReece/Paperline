@@ -256,6 +256,10 @@
         <source>That password did not open the document.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Paperline isn&apos;t paired with a server yet. Pair it in Settings to open documents.</source>
+        <translation type="unfinished"></translation>
+    </message>
     <message numerus="yes">
         <source>%n more layer(s) not listed</source>
         <translation>

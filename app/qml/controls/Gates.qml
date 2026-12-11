@@ -149,6 +149,9 @@ QtObject {
         // Fixed by the controller before E10 runs (CA57): a download that failed while the keyring cannot be read.
         case "keyringLocked":
             return qsTr("Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.");
+        // A window opened with no account (controller ruling, E10 fix round 2).
+        case "notPaired":
+            return qsTr("Paperline isn't paired with a server yet. Pair it in Settings to open documents.");
         default:
             return "";
         }

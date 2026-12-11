@@ -435,6 +435,9 @@ pub fn message_text(id: &str) -> &'static str {
         "epubPending" => "Open this book on your tablet once so it can lay out the pages",
         "passwordRejected" => "That password did not open the document.",
         "keyringLocked" => KEYRING_LOCKED,
+        "notPaired" => {
+            "Paperline isn't paired with a server yet. Pair it in Settings to open documents."
+        }
         "searching" => "Searching page %1 of %2",
         "findCount" => "%1 of %2",
         _ => "",
@@ -2456,6 +2459,15 @@ mod tests {
             "Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now."
         );
         assert_eq!(message_text("nonsense"), "");
+    }
+
+    #[test]
+    fn the_not_paired_text_is_the_one_gates_shows() {
+        // Controller ruling (E10 fix round 2): the same text as Gates.session("notPaired").
+        assert_eq!(
+            message_text("notPaired"),
+            "Paperline isn't paired with a server yet. Pair it in Settings to open documents."
+        );
     }
 
     #[test]

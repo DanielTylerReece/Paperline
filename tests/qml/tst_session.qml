@@ -137,6 +137,13 @@ TestCase {
         compare(session.findText, "");
     }
 
+    function test_the_session_message_texts_of_a_window_without_a_store() {
+        // The texts DocumentSession's messageId maps to when no store comes (the same English as the Rust table).
+        compare(Gates.session("notPaired"), "Paperline isn't paired with a server yet. Pair it in Settings to open documents.");
+        compare(Gates.session("keyringLocked"), Gates.notice("keyringLocked"), "the text SyncStatus shows");
+        compare(Gates.session("unreadable"), "Unable to view: this document could not be read");
+    }
+
     function test_the_more_layers_cue_reads_as_a_plural() {
         // The Layers panel shows a `more` row's count with this text (English plural forms from the catalogue).
         compare(Gates.moreLayers(1), "1 more layer not listed");
