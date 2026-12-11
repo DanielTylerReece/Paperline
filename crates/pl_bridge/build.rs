@@ -5,12 +5,11 @@ use std::path::PathBuf;
 
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
-/// Every file with a `#[cxx_qt::bridge]`. Task E1 creates them all; Task E11 removes
-/// `src/canvas_mesh.rs` (the M0 test mesh) from this list.
+/// Every file with a `#[cxx_qt::bridge]` (Task E1 creates them all; Task E11 removed the M0 test
+/// mesh, `src/canvas_mesh.rs`).
 const BRIDGES: &[&str] = &[
     "src/app_info.rs",
     "src/canvas.rs",
-    "src/canvas_mesh.rs",
     "src/device.rs",
     "src/export.rs",
     "src/ffi_core.rs",
