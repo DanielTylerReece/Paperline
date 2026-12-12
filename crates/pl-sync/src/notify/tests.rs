@@ -1181,8 +1181,16 @@ async fn a_close_from_the_server_is_answered() {
 
 /// The events of the test's own thread as `LEVEL field=value …` lines (pl-sync has no tracing-subscriber; the
 /// same minimal subscriber as the mirror tests). The task runs on the test's thread (current-thread runtime).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl Default for Logs {
+    /// A new capture, made after the process-wide interest floor (G9, `crate::test_log`).
+    fn default() -> Self {
+        crate::test_log::install_interest_floor();
+        Logs(Arc::default())
+    }
+}
 
 impl Logs {
     /// The "socket ended" lines, in order.

@@ -701,8 +701,7 @@ fn unpair_wipes_the_account_and_forgets_the_token() {
 #[test]
 fn a_restart_against_another_origin_opens_no_account() {
     let rig = Rig::paired(MANUAL);
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(300));
+    stop(&rig);
     let accounts = walk(rig.dir.path())
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "account"))
@@ -732,8 +731,7 @@ fn a_restart_against_another_origin_opens_no_account() {
 #[test]
 fn a_restart_against_the_same_server_opens_the_cache_first_and_announces_the_account() {
     let rig = Rig::paired(MANUAL);
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(300));
+    stop(&rig);
     rig.cloud.set(|s| s.root_status = 503);
     let handle = rig.restart(AT_STARTUP);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -784,18 +782,21 @@ fn shutdown_stops_all_requests() {
         interval: Some(Duration::from_millis(200)),
         at_startup: false,
     });
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(400));
+    // Waited for, not assumed after 400 ms (G9): the engine has stopped, and once the mock has seen every one of its
+    // connections close, every request it sent has reached the mock (a connection with a request in flight closes only
+    // after the mock has answered it), so the count is final here.
+    stop(&rig);
+    wait_until(
+        Duration::from_secs(5),
+        "every connection and the notification socket closed",
+        || rig.cloud.http_open() == 0 && rig.cloud.sockets_open() == 0,
+    );
     let settled = rig.requests();
     rig.handle.sync_now();
+    // The window a request that must not come would land in: four interval periods, and the Sync now.
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(rig.requests(), settled);
     assert!(!rig.handle.status().connected);
-    assert_eq!(
-        rig.cloud.sockets_open(),
-        0,
-        "the notification socket closed"
-    );
     assert!(
         rig.handle.store().is_none(),
         "the catalogue was closed for the next engine"
@@ -875,18 +876,30 @@ fn a_foreign_sync_complete_polls_once_and_own_ones_are_ignored() {
 
 #[test]
 fn a_scheduled_retry_holds_back_remote_changed_and_focus_but_not_a_reconnect() {
-    let rig = Rig::paired(MANUAL);
+    // The engine's threads report to `logs`: its "poll failed" line marks the step that scheduled the retry.
+    let logs = Logs::default();
+    let rig = Rig::on(logs.runtime(), MANUAL, |cloud| {
+        cloud.install(&library(), Schema::V3);
+    });
+    rig.handle.pair(CODE.to_owned());
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
     rig.wait_for_socket();
     rig.cloud.set(|s| {
         s.root_status = 429;
         s.retry_after = Some("30".to_owned());
     });
     let before = rig.hits("/sync/v4/root");
+    let failed = logs.named("poll failed").len();
     rig.handle.sync_now();
     wait_until(Duration::from_secs(5), "the 429 poll", || {
         rig.hits("/sync/v4/root") == before + 1
     });
-    std::thread::sleep(Duration::from_millis(200));
+    // The 30 s retry is scheduled before the server's change arrives: waited for, not assumed within 200 ms (G9).
+    wait_until(Duration::from_secs(5), "the retry scheduled", || {
+        logs.named("poll failed").len() > failed
+    });
     rig.cloud.sync_complete(OTHER_DEVICE);
     wait(&rig.events, Duration::from_secs(5), |e| {
         matches!(e, SyncEvent::RemoteChanged)
@@ -982,8 +995,7 @@ fn a_pairing_whose_first_user_token_fails_stays_paired_and_is_adopted_later() {
     let server = rig_server(&rig.cloud);
     assert!(keyring_has_a_device_token(&rig.secrets, &rig.rt, &server));
     assert!(rig.handle.store().is_none(), "the account is not known yet");
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(300));
+    stop(&rig);
     rig.cloud.set(|s| s.user_status = 200);
     let handle = rig.restart(MANUAL);
     let events = handle.events();
@@ -1030,8 +1042,7 @@ fn the_account_file_holds_the_derived_key_and_a_malformed_one_opens_nothing() {
             .is_some_and(|p| p.data_dir.ends_with(&key.0)),
         "the catalogue lives under the derived key"
     );
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(300));
+    stop(&rig);
     std::fs::write(&file, "../../../outside\n").unwrap();
     let handle = rig.restart(MANUAL);
     wait_until(Duration::from_secs(5), "the account adopted again", || {
@@ -1399,13 +1410,16 @@ fn progress_is_published_while_transfers_run_and_never_while_idle() {
         }
     }
     assert!(saw_download, "the payload download was shown");
-    wait_until(Duration::from_secs(2), "downloads cleared", || {
-        rig.handle.status().downloads.is_empty()
+    // The clear itself is published with one last Progress when the download job ends: the engine sends the
+    // PayloadReady, clears `downloads` and ends that step with its Progress, so it is the next Progress (waited for,
+    // not assumed sent within 200 ms: G9). After it, idle means no Progress at all.
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        matches!(e, SyncEvent::Progress)
     });
-    // The clear itself is published with one last Progress when the download job ends (the engine does both in
-    // the step that handles the job's end); after that, idle means no Progress at all.
-    std::thread::sleep(Duration::from_millis(200));
-    while rig.events.try_recv().is_ok() {}
+    assert!(
+        rig.handle.status().downloads.is_empty(),
+        "that Progress published the clear"
+    );
     quiet(&rig.events, Duration::from_millis(800), |e| {
         matches!(e, SyncEvent::Progress)
     });
@@ -1576,8 +1590,8 @@ fn the_product_engine_honours_the_proxy_environment_and_the_test_engine_ignores_
 #[test]
 fn a_stopped_engine_drops_commands_with_one_warning() {
     let rig = Rig::paired(MANUAL);
-    rig.handle.shutdown();
-    std::thread::sleep(Duration::from_millis(400));
+    // Stopped, not assumed stopped after 400 ms (G9): its command queue is gone, so every command below is dropped.
+    stop(&rig);
     let logs = Logs::default();
     let _capture = logs.capture_thread();
     for _ in 0..100 {
@@ -1594,7 +1608,9 @@ fn a_stopped_engine_drops_commands_with_one_warning() {
 
 // --- B6 fix round 1 ---
 
-/// Shuts the rig's own engine down and waits until it has closed its catalogue (a restart can open it).
+/// Shuts the rig's own engine down and waits until it has closed its catalogue (a restart can open it) and stopped
+/// altogether (`stopped`). An engine that never opened a catalogue is waited for the same way (G9: the tests used to
+/// assume `shutdown(); sleep(300)` was enough).
 fn stop(rig: &Rig) {
     rig.handle.shutdown();
     wait_until(
@@ -1602,6 +1618,24 @@ fn stop(rig: &Rig) {
         "the engine closed its catalogue",
         || rig.handle.store().is_none(),
     );
+    stopped(&rig.events);
+}
+
+/// Waits until the engine behind `events` has stopped: its run loop has ended after its shutdown (every job stopped,
+/// the notification socket and the catalogue closed, the command queue gone, so a handle's commands are dropped). The
+/// engine holds the only sender of its events, so the channel reports disconnected exactly then, once the events still
+/// queued are read (they are dropped here).
+fn stopped(events: &Receiver<SyncEvent>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match events.recv_deadline(deadline) {
+            Ok(_) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                panic!("the engine did not stop within 10 s")
+            }
+        }
+    }
 }
 
 #[test]
@@ -3097,32 +3131,44 @@ fn an_unpair_during_a_pairing_waits_for_it_and_leaves_no_device_token() {
     rig.cloud
         .set(|s| s.device_delay = Duration::from_millis(800));
     keyring.hold_deletes();
+    assert_eq!(keyring.writes_at_first_delete(), None, "no delete yet");
+    let writes = keyring.writes();
     let device_new = rig.hits("/token/json/2/device/new");
     handle.pair(CODE.to_owned());
     wait_until(Duration::from_secs(5), "the pairing in flight", || {
         rig.hits("/token/json/2/device/new") > device_new
     });
     handle.unpair(false);
-    std::thread::sleep(Duration::from_millis(300));
-    let deletes_during_pairing = keyring.deletes();
-    // `device/new` answers meanwhile; then the held delete is let through.
-    std::thread::sleep(Duration::from_millis(800));
-    keyring.release_deletes();
-    let seen = events_until(&events, Duration::from_secs(10), |e| {
-        matches!(e, SyncEvent::Unpaired)
+    // The pairing ends with its own event (`device/new` answers after 800 ms); the held delete is let through only
+    // then. Both waited for, not assumed after 300 + 800 ms (G9).
+    let mut seen = events_until(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))
     });
+    keyring.release_deletes();
+    seen.extend(events_until(&events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Unpaired)
+    }));
     assert!(
         !keyring_has_a_device_token(&rig.secrets, &rig.rt, &server),
         "no device token is left once Unpaired is reported ({seen:?})"
     );
+    // Ordered by the keyring itself, not by when the test looked (G9): only a pairing writes to it (its device token)
+    // and only an unpair deletes from it, so a delete that started during the pairing would be followed by the
+    // pairing's write. The pairing must have written (G9 fix round 1): a failed one writes nothing, and the order
+    // check below would then hold whatever the order.
     assert!(
-        seen.iter()
-            .any(|e| matches!(e, SyncEvent::Paired(_) | SyncEvent::PairFailed(_))),
-        "the pairing ended with its own event ({seen:?})"
+        seen.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "the pairing succeeded ({seen:?})"
     );
     assert_eq!(
-        deletes_during_pairing, 0,
-        "the delete waited for the pairing"
+        keyring.writes(),
+        writes + 1,
+        "the pairing stored its device token ({seen:?})"
+    );
+    assert_eq!(
+        keyring.writes_at_first_delete(),
+        Some(writes + 1),
+        "the delete started after the pairing's write ({seen:?})"
     );
     assert!(!handle.status().paired);
 }
@@ -3244,7 +3290,11 @@ fn an_unpair_queued_behind_a_pairing_at_shutdown_is_finished_by_the_next_start()
         rig.hits("/token/json/2/device/new") > device_new
     });
     rig.handle.unpair(true);
-    std::thread::sleep(Duration::from_millis(200));
+    // Recorded (its markers written, then `unpair_pending` published), waited for rather than assumed within 200 ms
+    // (G9).
+    wait_until(Duration::from_secs(5), "the unpair recorded", || {
+        rig.handle.status().unpair_pending
+    });
     stop(&rig);
     let handle = rig.restart(MANUAL);
     let events = handle.events();

@@ -1464,6 +1464,49 @@ mod tests {
         rx.recv_timeout(WAIT).expect("the session's queue drains");
     }
 
+    /// After [`settle`], with nothing else queued on the session: waits until the session's last
+    /// drain turn has no `rayon::yield_now` left, so the next job spawned on `pool` runs at the top
+    /// level, never nested in that turn (G9/G22). The probe job runs either in the turn's last
+    /// yield or after the turn; a yield runs at most one job, and once the probe has run the turn
+    /// only finds the queue empty and returns.
+    fn quiet(pool: &rayon::ThreadPool) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        pool.spawn(move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(WAIT).expect("the pool runs a job");
+    }
+
+    /// Holds `pool`'s threads (one here) until the returned sender is used or dropped; returns
+    /// once the holding job has started (as `thumbs.rs`'s `hold`).
+    fn hold(pool: &rayon::ThreadPool) -> Sender<()> {
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        let (holding, held) = crossbeam_channel::bounded(1);
+        pool.spawn(move || {
+            let _ = holding.send(());
+            let _ = released.recv_timeout(WAIT);
+        });
+        held.recv_timeout(WAIT).expect("the pool is held");
+        release
+    }
+
+    /// A notifier like [`notifier`] whose FIRST wake-up parks the sending job until the test sends
+    /// on the returned `resume` (or drops it): the job that sent the session's first message is
+    /// then still running when the test sees that message.
+    fn parked_notifier() -> (GuiNotifier<SessMsg>, Receiver<()>, Sender<()>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (resume, resumed) = crossbeam_channel::bounded::<()>(1);
+        let first = AtomicBool::new(true);
+        let notifier = GuiNotifier::new(Box::new(move || {
+            let alive = tx.send(()).is_ok();
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = resumed.recv_timeout(WAIT);
+            }
+            alive
+        }));
+        (notifier, rx, resume)
+    }
+
     struct Probe(Sender<RenderEvent>);
 
     impl RenderSink for Probe {
@@ -1714,7 +1757,9 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let (notifier, wake) = notifier();
+        // Parked: the job that sends the ready view (the open job) is still running when the test
+        // sees that view, the case the flake came from (G22).
+        let (notifier, wake, resume) = parked_notifier();
         let ctx = Ctx::start(
             &core,
             Arc::clone(&pool),
@@ -1723,13 +1768,31 @@ mod tests {
             notifier.sender(),
             LONG_WAIT,
         );
-        wait_view(&notifier, &wake, |v| v.state == "ready");
+        wake.recv_timeout(WAIT)
+            .expect("the session's first wake-up");
+        let mut first = Vec::new();
+        notifier.drain_into(&mut first);
+        assert!(
+            first
+                .iter()
+                .any(|m| matches!(m, SessMsg::View(v) if v.state == "ready")),
+            "the first wake-up is the open job's ready view"
+        );
+        // That job queued the local open record (`DriverCmd::RecordOpen`) before it sent the view,
+        // and the drain runs it next. Holding the pool now would let the drain's `yield_now` run
+        // the holder nested in the open job's turn; the find would then queue behind the open
+        // record, and the outside job would run between the two, before the find had started. So:
+        // let the open job return, drain the session's queue (`settle`), and wait until that drain
+        // has no yield left (`quiet`): the holder then runs at the top level, the find gets a drain
+        // turn of its own ahead of the outside job, and the outside job runs in that turn's first
+        // yield, while the find is still scanning. Nothing else queues session jobs here: the store
+        // was captured at start (no `no_store`), no engine runs, no find timer (`ctx.run` direct).
+        resume.send(()).unwrap();
+        settle(&ctx);
+        quiet(&pool);
         // Hold the pool's one thread, queue the find (160 typed-text pages, 20 batches), then an
         // outside job (a thumbnail, say), and let go.
-        let (gate, held) = crossbeam_channel::bounded::<()>(0);
-        pool.spawn(move || {
-            let _ = held.recv();
-        });
+        let gate = hold(&pool);
         ctx.run(|d| d.find("synthetic", false));
         // The outside job notes whether the find was still scanning when it ran (it runs between
         // two of the session's jobs, when the driver is not locked).

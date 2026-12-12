@@ -91,8 +91,17 @@ impl<M: Send + 'static> GuiNotifier<M> {
     /// On the GUI thread, from the queued closure: clears the wake flag, then appends every
     /// message that has arrived to `out`, in arrival order per sender.
     pub fn drain_into(&self, out: &mut Vec<M>) {
-        // Clear first: a push that lands after this store wakes the GUI again (no lost wake-up).
-        self.shared.pending.store(false, Ordering::SeqCst);
+        // Clear first, with a read-modify-write (G25). Every write to `pending` is then an RMW
+        // (`wake`'s `swap(true)`, this `swap(false)`), so this swap reads the last wake's `true` and,
+        // being Acquire, synchronizes with every `send`/`poke` whose wake was coalesced into this
+        // drain (each heads a release sequence that reaches it): their messages and their snapshot
+        // writes (a `poke` carries none of its own) are visible below. A push whose swap comes after
+        // this one reads `false` and wakes the GUI again (no lost wake-up); Release lets that push
+        // synchronize with this drain in turn. A plain store acquires nothing: a coalesced `poke`'s
+        // earlier writes (e.g. the engine's `answered`, loaded with Acquire, not SeqCst) need not be
+        // visible to the drain that took its wake-up. Messages were safe either way (the channel's
+        // own SeqCst fence and CAS order them); poke snapshots were not.
+        let _ = self.shared.pending.swap(false, Ordering::AcqRel);
         let before = out.len();
         out.extend(self.rx.try_iter());
         // Each drained message was counted by its sender before it was sent, so this never underflows.
@@ -265,6 +274,41 @@ mod tests {
         tx.send(1);
         tx.poke();
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    /// G25: a `poke` whose wake-up was coalesced into a drain already queued has its earlier writes visible to that
+    /// drain (here `answered`, which the engine stores with Release and the GUI loads with Acquire). The poker finishes
+    /// before the drain starts, ordered by a Relaxed flag that creates no happens-before of its own. On x86-64 hardware
+    /// this cannot fail either way (the old SeqCst store is a locked XCHG); under Miri's weak-memory emulation the old
+    /// plain `store(false)` fails it for some seeds (nightly miri job: `-Zmiri-many-seeds=0..64`).
+    #[test]
+    fn a_poke_coalesced_into_a_queued_drain_is_seen_by_that_drain() {
+        let (wakes, waker) = counting(true);
+        let notifier = GuiNotifier::<()>::new(waker);
+        let sender = notifier.sender();
+        sender.poke(); // a drain is queued: pending is true, one wake-up
+        let answered = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let poker = {
+            let (answered, done, sender) =
+                (Arc::clone(&answered), Arc::clone(&done), sender.clone());
+            std::thread::spawn(move || {
+                answered.store(true, Ordering::Release);
+                sender.poke();
+                done.store(true, Ordering::Relaxed);
+            })
+        };
+        // `is_finished` too, so a poker that died early ends the wait (its panic surfaces at the join).
+        while !done.load(Ordering::Relaxed) && !poker.is_finished() {
+            std::thread::yield_now();
+        }
+        notifier.drain_into(&mut Vec::new());
+        let seen = answered.load(Ordering::Acquire);
+        poker.join().unwrap();
+        assert!(
+            seen || wakes.load(Ordering::SeqCst) == 2,
+            "a poke coalesced into this drain must be visible to it"
+        );
     }
 
     #[test]

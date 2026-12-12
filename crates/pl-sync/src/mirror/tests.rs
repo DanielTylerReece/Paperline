@@ -1751,8 +1751,16 @@ async fn a_document_index_larger_than_its_root_line_declares_fails_that_document
 
 /// The events of the test's own thread as `LEVEL field=value …` lines: a minimal subscriber, since pl-sync has no
 /// tracing-subscriber dependency. The mirror's tasks run on the test's thread (current-thread runtime).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Logs(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Default for Logs {
+    /// A new capture, made after the process-wide interest floor (G9, `crate::test_log`).
+    fn default() -> Self {
+        crate::test_log::install_interest_floor();
+        Logs(Arc::default())
+    }
+}
 
 impl Logs {
     fn lines(&self) -> Vec<String> {

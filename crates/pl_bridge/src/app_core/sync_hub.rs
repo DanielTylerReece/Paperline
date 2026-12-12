@@ -131,6 +131,23 @@ struct HubInner {
     /// barrier, so a test can stop the hub at exactly that point.
     #[cfg(test)]
     before_barrier: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests only: how many `replace_engine` calls have returned, by any path, so a test can wait
+    /// until `Core::start`'s own restart (queued on the background pool once the keyring answers)
+    /// is over before it writes server settings or installs `before_barrier` (G9).
+    #[cfg(test)]
+    finished: std::sync::atomic::AtomicUsize,
+}
+
+/// Tests only: counts a `replace_engine` call into `HubInner::finished` when it returns, whichever
+/// way it returns.
+#[cfg(test)]
+struct Finished<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The engine slot, the subscriber lists and the pump thread.
@@ -173,6 +190,8 @@ impl SyncHub {
                 stopped: AtomicBool::new(false),
                 #[cfg(test)]
                 before_barrier: Mutex::new(None),
+                #[cfg(test)]
+                finished: std::sync::atomic::AtomicUsize::new(0),
             }),
             pump: Mutex::new(pump),
         }
@@ -336,6 +355,8 @@ impl SyncHub {
 impl HubInner {
     /// Starts, keeps, adjusts or stops the engine to match the settings (restart's body).
     fn replace_engine(&self, env: &EngineEnv, secrets: Arc<dyn SecretStore>) {
+        #[cfg(test)]
+        let _finished = Finished(&self.finished);
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -614,6 +635,28 @@ mod tests {
         .unwrap()
     }
 
+    /// How many `replace_engine` calls have returned so far.
+    fn finished(core: &Core) -> usize {
+        core.sync.inner.finished.load(Ordering::SeqCst)
+    }
+
+    /// A core whose start-up restart has returned (G9). `Core::start` queues one restart on the
+    /// background pool (one thread at nice 10 below 8 cores) once the keyring answers, and the slot
+    /// answers before that restart has run, so waiting for the keyring is not enough: a late
+    /// start-up restart could read a test's server settings and start an engine, or take a test's
+    /// `before_barrier` hook. From here on only the test's own restarts run. The keyring has
+    /// answered, so that restart went straight to `replace_engine`: it is the one call counted.
+    fn settled_core(root: &std::path::Path) -> Arc<Core> {
+        let core = core(root);
+        wait_until(|| finished(&core) >= 1);
+        assert_eq!(finished(&core), 1, "exactly one start-up restart");
+        assert!(
+            core.sync.handle().is_none(),
+            "no server configured: it started nothing"
+        );
+        core
+    }
+
     #[test]
     fn engine_settings_need_a_known_kind_and_an_accepted_url() {
         let mut s = Settings::default();
@@ -677,8 +720,9 @@ mod tests {
     #[test]
     fn a_restart_keeps_adjusts_replaces_or_stops_the_engine_as_the_settings_say() {
         let root = tempfile::tempdir().unwrap();
-        let core = core(root.path());
-        wait_until(|| core.secrets.get().is_some());
+        // Settled, so each check below is about the test's own restart (a late start-up restart
+        // could otherwise be the one that saw a change).
+        let core = settled_core(root.path());
         let running = || core.sync.inner.shared.handle.load_full();
         let schedule = || lock(&core.sync.inner.running).as_ref().map(|k| k.schedule);
         // A closed loopback port; the engine is never paired, so it sends nothing.
@@ -720,14 +764,19 @@ mod tests {
         core.sync.shutdown();
         core.sync.restart(&core);
         assert!(running().is_none(), "nothing starts after shutdown");
+        assert_eq!(
+            finished(&core),
+            7,
+            "the start-up restart and the test's six"
+        );
         core.shutdown(Duration::from_millis(500));
     }
 
     #[test]
     fn a_restart_sees_the_settings_written_just_before_it() {
         let root = tempfile::tempdir().unwrap();
-        let core = core(root.path());
-        wait_until(|| core.secrets.get().is_some());
+        // Settled: "the restart saw" means the test's restart, not a late start-up one.
+        let core = settled_core(root.path());
         let running = || core.sync.inner.shared.handle.load_full();
         // No wait between the writes and the restart (E4's set_server and trust_ca do exactly this).
         core.settings.set_str("server.kind", "rmfakecloud");
@@ -740,26 +789,48 @@ mod tests {
             !Arc::ptr_eq(&first, &running().unwrap()),
             "the restart saw the changed URL"
         );
+        assert_eq!(
+            finished(&core),
+            3,
+            "the start-up restart and the test's two"
+        );
         core.shutdown(Duration::from_millis(500));
     }
 
     #[test]
     fn a_restart_before_the_keyring_answers_runs_when_it_does() {
         let root = tempfile::tempdir().unwrap();
-        let core = core(root.path());
-        wait_until(|| core.secrets.get().is_some());
+        // Settled: the start-up restart saw no server and started nothing, so no engine below can
+        // come from it (G9: a late one read these settings and started an engine with the core's
+        // keyring). No settings write restarts the hub; only `Core::start`, pairing and tests do.
+        let core = settled_core(root.path());
         core.settings.set_str("server.kind", "rmfakecloud");
         core.settings.set_str("server.url", "http://127.0.0.1:9/");
-        // The restart path itself, with a keyring slot that has not answered yet.
+        // The restart path itself, with a keyring slot that has not answered yet. The deferral is
+        // synchronous (`restart_with` registers with `SecretsSlot::on_ready`), so it is checked at
+        // once, without waiting.
         let slot = SecretsSlot::default();
         core.sync.restart_with(EngineEnv::of(&core), &slot);
-        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            lock(&slot.waiting).len(),
+            1,
+            "the restart waits for the keyring"
+        );
+        assert_eq!(finished(&core), 1, "no restart has run");
         assert!(
             core.sync.handle().is_none(),
             "nothing starts before the keyring answers"
         );
         slot.set(Arc::new(pl_secrets::memory::MemoryStore::new()));
-        wait_until(|| core.sync.handle().is_some());
+        assert!(
+            lock(&slot.waiting).is_empty(),
+            "the answer takes the waiter"
+        );
+        wait_until(|| finished(&core) == 2);
+        assert!(
+            core.sync.handle().is_some(),
+            "the deferred restart started it"
+        );
         core.shutdown(Duration::from_millis(500));
     }
 
@@ -936,9 +1007,10 @@ mod tests {
     fn a_restart_waiting_on_its_barrier_during_shutdown_logs_no_warning() {
         use tracing_subscriber::layer::SubscriberExt;
         let root = tempfile::tempdir().unwrap();
-        let core = core(root.path());
-        wait_until(|| core.secrets.get().is_some());
-        // Hold the settings actor, so the restart's barrier cannot be answered.
+        // Settled (G9): a late start-up restart would take the hook below on the background pool,
+        // stop the hub there, and leave the test's restart nothing to check.
+        let core = settled_core(root.path());
+        // Hold the settings actor, so a restart's barrier cannot be answered.
         let (started_tx, started) = crossbeam_channel::bounded(1);
         let (release, released) = crossbeam_channel::bounded::<()>(1);
         core.settings.update(move |_| {
@@ -946,16 +1018,6 @@ mod tests {
             let _ = released.recv_timeout(Duration::from_secs(10));
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Shutdown arrives after the restart's first `stopped` check and before its barrier, which
-        // then times out: the window the warning came from. The hook runs on the restart's thread at
-        // exactly that point, so nothing depends on timing.
-        let stopping = Arc::clone(&core);
-        let hooked = Arc::new(AtomicBool::new(false));
-        let ran = Arc::clone(&hooked);
-        *lock(&core.sync.inner.before_barrier) = Some(Box::new(move || {
-            stopping.sync.shutdown();
-            ran.store(true, Ordering::SeqCst);
-        }));
         let log = Captured::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::registry().with(
@@ -963,16 +1025,45 @@ mod tests {
                 .with_ansi(false)
                 .with_writer(move || writer.clone()),
         );
-        tracing::subscriber::with_default(subscriber, || core.sync.restart(&core));
-        assert!(
-            hooked.load(Ordering::SeqCst),
-            "the restart reached its barrier with the hub running"
+        let text = || String::from_utf8(lock(&log.0).clone()).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            // Positive control: a running hub's restart whose barrier times out (SETTINGS_BARRIER)
+            // does warn, and this capture sees it.
+            core.sync.restart(&core);
+            assert!(
+                text().contains("did not answer"),
+                "a running hub's restart warns: {}",
+                text()
+            );
+            lock(&log.0).clear();
+            // Shutdown arrives after the restart's first `stopped` check and before its barrier,
+            // which then times out: the window the warning came from. The hook runs on the
+            // restart's thread at exactly that point, so nothing depends on timing. It records its
+            // thread instead of asserting (a panic on a pool thread would abort the process).
+            let stopping = Arc::clone(&core);
+            let hook_thread = Arc::new(Mutex::new(None));
+            let ran = Arc::clone(&hook_thread);
+            *lock(&core.sync.inner.before_barrier) = Some(Box::new(move || {
+                stopping.sync.shutdown();
+                *lock(&ran) = Some(std::thread::current().id());
+            }));
+            core.sync.restart(&core);
+            assert_eq!(
+                *lock(&hook_thread),
+                Some(std::thread::current().id()),
+                "the test's restart reached its barrier with the hub running"
+            );
+        });
+        assert_eq!(
+            finished(&core),
+            3,
+            "the start-up restart and the test's two: no other restart ran"
         );
         release.send(()).unwrap();
-        let text = String::from_utf8(lock(&log.0).clone()).unwrap();
         assert!(
-            !text.contains("did not answer"),
-            "a stopping hub's restart is silent: {text}"
+            !text().contains("did not answer"),
+            "a stopping hub's restart is silent: {}",
+            text()
         );
         assert!(core.sync.handle().is_none(), "and starts nothing");
         core.shutdown(Duration::from_millis(500));
