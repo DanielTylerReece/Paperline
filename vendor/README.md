@@ -13,6 +13,8 @@ Third-party crates Paperline builds from this directory instead of crates.io, ea
 | Upstream status | No release or `main` commit fixes it (1.0.23 is the newest release; `main` at `2b484f04`, 2026-12-02, has the same `monotone.rs`). No upstream report filed yet |
 | Guards | pl-render `ink::outline` tests `lyon_never_batches_a_monotone_chain_across_a_pending_corner`, `lyons_default_fill_of_the_monotone_case_covers_its_area_once`, `lyon_fills_random_monotone_polygons_exactly` and `a_double_reversal_with_discs_at_both_ends_covers_every_cell_once` fail against unpatched 1.0.23 |
 
+**Advisories: check by hand.** With the path patch, `Cargo.lock`'s `lyon_tessellation` entry has no crates.io `source` or `checksum`, so OSV-Scanner (the nightly `osv` job) cannot match it to the crates.io package, and cargo-deny's advisory check may not either. Until this copy is removed, check lyon_tessellation's advisories (RustSec, GitHub advisories for nical/lyon) by hand at each dependency review.
+
 **REMOVAL TRIGGER:** a `lyon_tessellation` release containing an equivalent fix. Then bump the `=` pin in the root `Cargo.toml`, delete the `[patch.crates-io]` entry and `vendor/lyon_tessellation/`, and keep the guard tests: they must pass on the release as published.
 
 The exact diff from upstream:
