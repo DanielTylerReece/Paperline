@@ -27,3 +27,24 @@ id = "gungraun::benches::backup_backup case"
 metric = "totalblocks"
 limit_pct = 6
 reason = "Total blocks differ by about 4 % (6,877 against 7,150) between two builds that differ only in an unrelated cases.rs edit, while total bytes differ by under 0.7 % and instructions by under 0.2 %. Inferred from the DHAT stacks, not proven: russh-sftp allocates one 24-byte bytes::Shared box for each SFTP reply it must hold in a buffer of its own, and whether a reply arrives alone, split across SSH messages or grouped with others depends on how valgrind interleaves the fixture server's thread with the client's, which moves with any change to the binary. Small files and a server thread of its own did not remove it (Task D4)."
+
+[[noise]]
+package = "pl-device"
+id = "gungraun::benches::discovery_scan case"
+metric = "instructions"
+limit_pct = 6
+reason = "One build measures 24,659 or 25,455 instructions from run to run, serial or --parallel=2 (Task G12 A/B, 3 serial and 3 parallel runs of one binary; highest 25,753, +4.4 % over the lowest); DHAT unchanged. The scan's fixture server and tokio tasks run on other threads, and how valgrind interleaves them decides how much polling the measured call does (inferred from the two discrete values, not traced)."
+
+[[noise]]
+package = "pl-device"
+id = "gungraun::benches::backup_estimate case"
+metric = "instructions"
+limit_pct = 5
+reason = "One build measures 93,104 to 96,788 instructions over 3 serial runs (3.96 %) and 94,806 to 95,190 over 3 --parallel=2 runs (Task G12 A/B); Task D4 saw 1.03-1.42 %; DHAT unchanged. The estimate talks to the SSH fixture server on another thread, and the interleaving under valgrind moves the count."
+
+[[noise]]
+package = "pl-logic"
+id = "gungraun::benches::session_scan_text case"
+metric = "instructions"
+limit_pct = 5
+reason = "One build measures 4,049 or 4,181 instructions (3.26 %), serial and --parallel=2 (Task G12 A/B and the after-G12c runs); DHAT unchanged. scan_text hands pages to the CPU pool and collects the answers that are ready, so how far the pool thread got under valgrind's interleaving decides the calling thread's share."

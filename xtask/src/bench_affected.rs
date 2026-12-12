@@ -576,6 +576,10 @@ mod tests {
             ".cargo/config.toml",
             "scripts/bench-gate.sh",
             "bench-noise.toml",
+            // A vendored crate (workspace `exclude`, patched in through [patch.crates-io], so no
+            // member's path dependency) and the excluded fuzz workspace: in no member.
+            "vendor/lyon_tessellation/src/monotone.rs",
+            "fuzz/Cargo.toml",
             "crates/README.md",
         ] {
             let decisions = select(&paperline(), &paths(&[path]));
@@ -728,6 +732,81 @@ mod tests {
             ("b".to_owned(), Decision::Skip("why b".to_owned())),
         ];
         assert_eq!(format(&decisions), "run\ta\twhy a\nskip\tb\twhy b\n");
+    }
+
+    // --- cargo metadata --------------------------------------------------------------------------
+
+    /// One package in `cargo metadata --no-deps` shape, its manifest in `dir`.
+    fn meta_package(name: &str, dir: &Path, deps: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "manifest_path": "{}", "dependencies": [{deps}]}}"#,
+            dir.join("Cargo.toml").display()
+        )
+    }
+
+    fn meta(packages: &[String]) -> String {
+        format!(r#"{{"packages": [{}]}}"#, packages.join(","))
+    }
+
+    /// A checkout `top` holding crates/a and crates/b, and a directory `outside` beside it.
+    fn checkout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        let (a, b) = (top.join("crates/a"), top.join("crates/b"));
+        let outside = dir.path().join("outside");
+        for d in [&a, &b, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let top = top.canonicalize().unwrap();
+        (dir, top, a, b, outside)
+    }
+
+    #[test]
+    fn metadata_members_keep_their_path_dependencies_by_kind() {
+        let (_dir, top, a, b, _) = checkout();
+        let deps = format!(
+            r#"{{"name": "b", "kind": null, "path": "{0}"}}, {{"name": "b", "kind": "build", "path": "{0}"}},
+               {{"name": "b", "kind": "dev", "path": "{0}"}}, {{"name": "serde", "kind": null}}"#,
+            b.display()
+        );
+        let found = members(
+            &meta(&[meta_package("a", &a, &deps), meta_package("b", &b, "")]),
+            &top,
+        )
+        .unwrap();
+        assert_eq!(found[0].dir, Path::new("crates/a"));
+        assert_eq!(
+            found[0].deps,
+            [
+                ("b".to_owned(), Normal),
+                ("b".to_owned(), Build),
+                ("b".to_owned(), Dev)
+            ],
+            "a registry dependency (no path) names no member"
+        );
+    }
+
+    #[test]
+    fn an_unknown_dependency_kind_is_an_error() {
+        let (_dir, top, a, _, _) = checkout();
+        let deps = r#"{"name": "x", "kind": "weird"}"#;
+        let error = members(&meta(&[meta_package("a", &a, deps)]), &top).unwrap_err();
+        assert_eq!(error, "a: unknown dependency kind `weird`");
+    }
+
+    #[test]
+    fn a_member_outside_the_checkout_is_an_error() {
+        let (_dir, top, a, _, outside) = checkout();
+        let error = members(
+            &meta(&[meta_package("a", &a, ""), meta_package("o", &outside, "")]),
+            &top,
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("member o (")
+                && error.ends_with(&format!("is outside the git checkout {}", top.display())),
+            "{error}"
+        );
     }
 
     // --- git -------------------------------------------------------------------------------------

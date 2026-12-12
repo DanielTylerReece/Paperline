@@ -1048,12 +1048,33 @@ expect 0 "only that package is built" "" cmp calls.log only-a.calls
 git -C gaterepo checkout -q -- crates/pl-b/Cargo.toml
 
 # --- --parallel and BENCH_GATE_PARALLEL -----------------------------------------------------------------------------
-# gungraun runs each package's cases `nproc` at a time unless BENCH_GATE_PARALLEL says how many; every `cargo bench`
-# (a base run, a compare run, a package new in the working tree) gets the same --parallel=<n>, and a refused value stops
-# the gate before anything is built.
+# gungraun runs each package's cases as many at a time as the process's CPU affinity mask has CPUs, unless
+# BENCH_GATE_PARALLEL says how many; every `cargo bench` (a base run, a compare run, a package new in the working tree)
+# gets the same --parallel=<n>, and a refused value stops the gate before anything is built. OMP_NUM_THREADS and
+# OMP_THREAD_LIMIT, which `nproc` would follow, are ignored.
 jobs_with() { local BENCH_GATE_PARALLEL=$1; export BENCH_GATE_PARALLEL; parallel_jobs; } # <value>
-cpus=$(nproc)
-expect 0 "BENCH_GATE_PARALLEL unset or empty: nproc" "" test "$(jobs_with "")" == "$cpus"
+cpus=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)
+expect 0 "BENCH_GATE_PARALLEL unset or empty: the CPUs of the affinity mask" "" test "$(jobs_with "")" == "$cpus"
+# parallel_jobs in a fresh bash with the given environment (and, with a CPU list, under taskset).
+jobs_in() { # <taskset CPU list, or ""> <VAR=value>...
+  local cpu=$1
+  shift
+  if [[ -n "$cpu" ]]; then
+    taskset -c "$cpu" env -u BENCH_GATE_PARALLEL "$@" bash -c 'source "$1"; parallel_jobs' _ "$gate_script"
+  else
+    env -u BENCH_GATE_PARALLEL "$@" bash -c 'source "$1"; parallel_jobs' _ "$gate_script"
+  fi
+}
+first_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, r, "[,-]"); print r[1] }' /proc/self/status)
+expect 0 "OMP_NUM_THREADS=7 on one CPU: 1 (nproc alone would say 7)" "" \
+  test "$(jobs_in "$first_cpu" OMP_NUM_THREADS=7 OMP_THREAD_LIMIT=9)" == 1
+expect 0 "and nproc alone would indeed say 7" "" test "$(taskset -c "$first_cpu" env OMP_NUM_THREADS=7 nproc)" == 7
+if ((cpus > 1)); then
+  expect 0 "OMP_THREAD_LIMIT=1 does not shrink a mask of $cpus CPUs" "" \
+    test "$(jobs_in "" OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1)" == "$cpus"
+else
+  echo "skip OMP_THREAD_LIMIT=1 against a mask of more than one CPU (this process has one)"
+fi
 for n in 1 2 16 9999; do
   expect 0 "BENCH_GATE_PARALLEL=$n: $n" "" test "$(jobs_with "$n")" == "$n"
 done

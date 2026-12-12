@@ -51,9 +51,10 @@
 # the bench-gate job however it is named, and in a CI step with no GITHUB_JOB, it is refused (exit 2), so the real
 # gate is never narrowed. It is also refused for a package that is not a workspace member with a benches/cases.rs and
 # a gungraun bench.
-# gungraun runs each package's benchmarks N at a time (--parallel=N): N is `nproc`, the CPUs this process may run on
-# (a run pinned with taskset uses its own), or BENCH_GATE_PARALLEL=<N>, a whole number from 1 to 9999 (anything else
-# is refused, exit 2, before anything is built). Each case still runs in Valgrind processes of its own, and gungraun
+# gungraun runs each package's benchmarks N at a time (--parallel=N): N is the number of CPUs in this process's affinity
+# mask (a run pinned with taskset uses its own; OMP_NUM_THREADS and OMP_THREAD_LIMIT, which `nproc` would follow, are
+# ignored), or BENCH_GATE_PARALLEL=<N>, a whole number from 1 to 9999 (anything else is refused, exit 2, before
+# anything is built). Each case still runs in Valgrind processes of its own, and gungraun
 # prints the results in the order it started the cases, so the output read below is a serial run's (Task G12 A/B, three
 # serial and three parallel runs of pl-logic and pl-device: every value matched its serial runs, or moved only in a case
 # whose threads interleave, by no more than its serial runs moved or within +2 %).
@@ -736,12 +737,12 @@ only_package() {
 }
 
 # parallel_jobs: how many benchmarks gungraun runs at a time (header comment): BENCH_GATE_PARALLEL when set and not
-# empty, else `nproc`. Returns 2, saying why on stderr, when BENCH_GATE_PARALLEL is not a whole number from 1 to 9999
-# written plainly (no sign, no leading zero, no spaces).
+# empty, else the number of CPUs in the affinity mask. Returns 2, saying why on stderr, when BENCH_GATE_PARALLEL is not
+# a whole number from 1 to 9999 written plainly (no sign, no leading zero, no spaces).
 parallel_jobs() {
   local value=${BENCH_GATE_PARALLEL:-}
   if [[ -z "$value" ]]; then
-    nproc
+    env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc # the affinity mask only: nproc would follow these two
   elif [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]]; then
     echo "$value"
   else
