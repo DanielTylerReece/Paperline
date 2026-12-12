@@ -973,7 +973,7 @@ impl Work {
             let tan = tangent(nrm);
             match end {
                 End::Round => {
-                    for p in arc(n.p, n.r, nrm, PI, self.tol, false) {
+                    for p in arc(n.p, n.r, nrm, PI, self.tol) {
                         emit(&mut b, p, n.rgba);
                     }
                 }
@@ -1000,7 +1000,7 @@ impl Work {
             let tan = tangent(nrm);
             match start {
                 End::Round => {
-                    for p in arc(n.p, n.r, scale(nrm, -1.0), PI, self.tol, false) {
+                    for p in arc(n.p, n.r, scale(nrm, -1.0), PI, self.tol) {
                         emit(&mut b, p, n.rgba);
                     }
                 }
@@ -1015,14 +1015,15 @@ impl Work {
             b.end(true);
         }
         // Discs, turning the same way as the outline (clockwise in the `x × y` sense) so the
-        // winding adds up. A split point's disc belongs to the piece that ends there.
+        // winding adds up, circumscribed so they cover their circle ([`fold_disc_radius`]). A
+        // split point's disc belongs to the piece that ends there.
         let first_disc = if start == End::Butt { lo + 1 } else { lo };
         for i in first_disc..=hi {
             if self.discs.get(i) != Some(&true) {
                 continue;
             }
             if let (Some(n), Some(nrm)) = (self.kept.get(i), self.normals.get(i)) {
-                disc(&mut b, n, *nrm, self.tol);
+                disc(&mut b, n, fold_disc_radius(n.r, self.tol), *nrm, self.tol);
             }
         }
         b.build()
@@ -1047,7 +1048,8 @@ impl Work {
             b.end(true);
             4
         } else {
-            disc(&mut b, &centre, [0.0, 1.0], self.tol);
+            // A dot's own outline: inscribed, like a round cap.
+            disc(&mut b, &centre, r, [0.0, 1.0], self.tol);
             disc_points(r, self.tol)
         };
         if !self.hold_lyon(n) {
@@ -1153,21 +1155,9 @@ fn cap_segments(r: f32, tol: f32) -> u32 {
 
 /// The points strictly between the ends of an arc of `angle` radians around `c` at radius `r`,
 /// starting at direction `from` (unit) and turning clockwise in the `x × y` sense (the outline's
-/// sense), with [`cap_segments`] segments per half turn. With `closed`, the whole circle's points
-/// after the first.
-fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) -> Vec<[f32; 2]> {
-    let per_half = cap_segments(r, tol);
-    let n = if closed {
-        // A full circle: the half-turn count, rounded up to even (the half-turn formula already
-        // has twice the segments the tolerance needs). The offset points are not reliably
-        // vertices: a disc at a stroke end starts on the + one, but reaches the − one only to
-        // within the f32 drift of the repeated rotation below (µm), and a disc inside the stroke
-        // starts on the averaged normal, which the outline does not use there (`Work::joint`).
-        // Nothing relies on either (G20).
-        disc_points(r, tol) as u32
-    } else {
-        per_half
-    };
+/// sense), with [`cap_segments`] segments per half turn: a round cap.
+fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32) -> Vec<[f32; 2]> {
+    let n = cap_segments(r, tol);
     let step = angle / n as f32;
     let (s, co) = step.sin_cos();
     let mut v = from;
@@ -1179,19 +1169,51 @@ fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) 
     points
 }
 
-/// Endpoints of a disc subpath at radius `r` and tolerance `tol` (see [`arc`]).
+/// Corners (endpoints) of a disc subpath around a point of radius `r` at tolerance `tol`: the
+/// half-turn count of [`cap_segments`], rounded up to even and at least 4 (the half-turn formula
+/// already has twice the segments the tolerance needs).
 fn disc_points(r: f32, tol: f32) -> usize {
     let per_half = cap_segments(r, tol);
     (per_half + per_half % 2).max(4) as usize
 }
 
-/// Adds a closed disc subpath of `n`'s radius around it, starting at its normal `nrm`, turning
-/// the outline's way.
-fn disc(b: &mut lyon_tessellation::path::BuilderWithAttributes, n: &Node, nrm: [f32; 2], tol: f32) {
+/// The corner radius of a fold disc around a point of radius `r`: circumscribed, `r / cos(π/N)`
+/// for its [`disc_points`] N corners, so its edges touch the circle from outside and it covers the
+/// whole circle. An inscribed disc left a fold's cancelled winding uncovered between its chords
+/// and the circle, up to the sagitta deep (a hole the G20 soak found). Its corners reach
+/// `r / cos(π/N) − r` past the radius: about the tolerance, more only where
+/// [`MAX_ARC_SEGMENTS`] caps N (very wide pens at fine tolerances), as it does the caps' sagitta.
+fn fold_disc_radius(r: f32, tol: f32) -> f32 {
+    r / (PI / disc_points(r, tol) as f32).cos()
+}
+
+/// Adds a closed disc subpath of [`disc_points`] corners at radius `reach` around `n` (whose own
+/// radius sets the count), turning the outline's way, its first corner a quarter step past the
+/// normal `nrm`. Started on the normal, a disc at a stroke end had a corner on the + offset point,
+/// its half-turn corner µm from the − one (f32 rotation drift) and, with an even round cap, every
+/// other corner µm from a cap corner. lyon snaps a crossing within 3.2e-5 of an edge's end onto
+/// that end, which could lead to its `IncorrectActiveEdgeOrder` recovery and holes or double
+/// cover (G20 soak). The quarter step keeps every corner a quarter step off the offset points
+/// and the cap's corners; nothing relies on the offset points being corners.
+fn disc(
+    b: &mut lyon_tessellation::path::BuilderWithAttributes,
+    n: &Node,
+    reach: f32,
+    nrm: [f32; 2],
+    tol: f32,
+) {
     let attrs = channels(n.rgba);
-    let start = add(n.p, scale(nrm, n.r));
+    let corners = disc_points(n.r, tol);
+    let step = 2.0 * PI / corners as f32;
+    // Clockwise in the `x × y` sense, as `arc` turns.
+    let (s, co) = (step / 4.0).sin_cos();
+    let mut v = [nrm[0] * co + nrm[1] * s, -nrm[0] * s + nrm[1] * co];
+    let (s, co) = step.sin_cos();
+    let start = add(n.p, scale(v, reach));
     b.begin(point(start[0], start[1]), &attrs);
-    for p in arc(n.p, n.r, nrm, 2.0 * PI, tol, true) {
+    for _ in 1..corners {
+        v = [v[0] * co + v[1] * s, -v[0] * s + v[1] * co];
+        let p = add(n.p, scale(v, reach));
         b.line_to(point(p[0], p[1]), &attrs);
     }
     b.end(true);
@@ -1867,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn discs_turn_the_same_way_as_the_outline_and_lie_on_their_circle() {
+    fn discs_turn_the_same_way_as_the_outline_and_cover_their_circle() {
         let pts: Vec<[f32; 2]> = (0..40)
             .map(|i| [i as f32 * 1.5, if (i / 4) % 2 == 0 { 0.0 } else { 6.0 }])
             .collect();
@@ -1895,13 +1917,27 @@ mod tests {
             areas.iter().all(|&a| a < 0.0),
             "every subpath clockwise in the x × y sense: {areas:?}"
         );
-        // A disc's points are on its circle (an inscribed polygon), even in number.
-        let ring = arc([3.0, 4.0], 7.5, [0.0, 1.0], 2.0 * PI, 0.25, true);
-        assert_eq!((ring.len() + 1) % 2, 0);
-        assert!(
-            ring.iter()
-                .all(|p| ((p[0] - 3.0).hypot(p[1] - 4.0) - 7.5).abs() < 1e-3)
-        );
+        // Each fold disc: an even number of corners on the circumscribed radius, and every edge
+        // touching the point's circle from outside (its middle no nearer than the radius), so the
+        // disc covers the circle.
+        let subpaths = subpath_points(&w.outline_path(0, m, End::Round, End::Round));
+        let centres = w.kept.iter().zip(&w.discs).filter(|(_, d)| **d);
+        for (disc, (n, _)) in subpaths[1..].iter().zip(centres) {
+            assert_eq!(disc.len(), disc_points(n.r, w.tol));
+            assert_eq!(disc.len() % 2, 0);
+            let reach = fold_disc_radius(n.r, w.tol);
+            let from = |p: [f32; 2]| (p[0] - n.p[0]).hypot(p[1] - n.p[1]);
+            assert!(disc.iter().all(|&p| (from(p) - reach).abs() < 1e-3));
+            for (k, &a) in disc.iter().enumerate() {
+                let b = disc[(k + 1) % disc.len()];
+                let mid = from(scale(add(a, b), 0.5));
+                assert!(
+                    mid > n.r - 1e-3 && mid < n.r + 1e-3,
+                    "{mid} against {}",
+                    n.r
+                );
+            }
+        }
     }
 
     #[test]
@@ -2411,7 +2447,7 @@ mod tests {
 
         /// Random walks with sharp turns, back-tracking and tapering radii: the fill never covers a
         /// cell twice, leaves no hole within `r_min − 0.75` of the centreline (the brief's margin,
-        /// three tolerances), never reaches further than `r_max` (plus rounding) from it, and is a
+        /// three tolerances), never reaches further than [`reach_bound`] from it, and is a
         /// valid mesh.
         #[test]
         fn random_strokes_fill_without_holes_overlap_or_overreach(
@@ -2422,12 +2458,12 @@ mod tests {
             tol in 0.05f32..0.25,
         ) {
             let (pts, g) = walk(&steps, r0, taper, square);
+            let reach = reach_bound(&g, r0 + taper, tol);
             let (v, ix, _) = fill_all(g, tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
             let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
             proptest::prop_assert_eq!((twice, holes), (0, 0));
-            let reach = walk_reach(r0, taper, square);
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
@@ -2474,16 +2510,24 @@ mod tests {
         (pts, g)
     }
 
-    /// How far a [`walk`]'s fill may reach from its centreline: its largest radius (plus
-    /// rounding), times √2 with square caps, whose corners lie r·√2 diagonally from the end point.
-    fn walk_reach(r0: f32, taper: f32, square: bool) -> f32 {
-        (r0 + taper)
-            * if square {
-                std::f32::consts::SQRT_2
-            } else {
-                1.0
-            }
-            + 0.01
+    /// How far the fill of `g` may reach from its unsimplified centreline: `r_hi` (no less than
+    /// any of its radii) times √2 with square caps, whose corners lie r·√2 diagonally from the end
+    /// point, plus 0.01 for rounding, widened by exactly the fold discs' circumscription (G20
+    /// round 2): the largest [`fold_disc_radius`]`(r, tol) − r` over the stroke's radii, since a
+    /// fold disc's corners lie that far past its point's radius.
+    fn reach_bound(g: &StrokeGeom, r_hi: f32, tol: f32) -> f32 {
+        let corner = if g.cap == Cap::Square {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
+        let circumscription = g
+            .segs
+            .iter()
+            .flat_map(|s| [s.r0, s.r1])
+            .map(|r| fold_disc_radius(r, tol) - r)
+            .fold(0.0, f32::max);
+        r_hi * corner + 0.01 + circumscription
     }
 
     /// G20 (`proptest-regressions/ink/outline.txt`, shrunk): a double reversal whose segments are
@@ -2504,6 +2548,7 @@ mod tests {
     fn a_double_reversal_with_discs_at_both_ends_covers_every_cell_once() {
         for square in [true, false] {
             let (pts, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, square);
+            let reach = reach_bound(&g, G20_R0 + G20_TAPER, G20_TOL);
             let (v, ix, _) = fill_all(g, G20_TOL);
             assert!(!v.is_empty() && ix.iter().all(|&i| usize::from(i) < v.len()));
             let (twice, holes, inside) = coverage_fast(&v, &wide(&ix), &pts, G20_R0, 0.25);
@@ -2516,7 +2561,6 @@ mod tests {
                 (0, 0),
                 "square {square}: a stroke never darkens over itself"
             );
-            let reach = walk_reach(G20_R0, G20_TAPER, square);
             for vert in &v {
                 let d = pts
                     .windows(2)
@@ -2531,14 +2575,106 @@ mod tests {
         }
     }
 
-    /// A pencil stroke the G20 soak drew (seed 7) around (−85, 1,388): the radius jumps between
-    /// 7.7 and 0.25 and every segment folds back. lyon takes an intersection fix-up, then finds
-    /// an active edge out of order (`IncorrectActiveEdgeOrder`), and its recovery leaves 3 cells
-    /// covered twice. The same stroke moved to the origin fills cleanly, but building every path
-    /// around a local origin inverted thin triangles when lyon's vertices were moved back to
-    /// page coordinates (1 to 14 per stroke), which made the soak worse, so it was dropped.
+    /// The points of every subpath of `path`, in order (a closed subpath's start once).
+    fn subpath_points(path: &Path) -> Vec<Vec<[f32; 2]>> {
+        use lyon_tessellation::path::Event;
+        let mut subpaths = Vec::new();
+        for e in path.iter() {
+            match e {
+                Event::Begin { at } => subpaths.push(vec![[at.x, at.y]]),
+                Event::Line { to, .. } => subpaths.last_mut().unwrap().push([to.x, to.y]),
+                Event::End { .. } => {}
+                _ => panic!("outlines are straight lines only"),
+            }
+        }
+        subpaths
+    }
+
     #[test]
-    #[ignore = "G20 residual: lyon 1.0.23 error recovery at page scale; fix pending a controller decision"]
+    fn no_disc_vertex_lies_within_lyons_snap_radius_of_the_outline() {
+        // lyon 1.0.23 moves a crossing within 3.2e-5 of an edge's end onto that end (`is_near`, a
+        // squared distance under 1e-9). A disc corner on, or µm from, an offset point or a cap
+        // corner puts such crossings at a stroke's ends, and the fix-ups there can lead to lyon's
+        // `IncorrectActiveEdgeOrder` recovery and holes or double cover (G20 soak).
+        for square in [true, false] {
+            let (_, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, square);
+            let w = prepared(&g, G20_TOL);
+            assert_eq!(w.discs, [true; 4], "the premise: a disc at every point");
+            let cap = if square { End::Square } else { End::Round };
+            let subpaths = subpath_points(&w.outline_path(0, w.kept.len() - 1, cap, cap));
+            let (outline, discs) = subpaths.split_first().unwrap();
+            assert_eq!(discs.len(), 4);
+            let nearest = discs
+                .iter()
+                .flatten()
+                .flat_map(|d| outline.iter().map(|o| (d[0] - o[0]).hypot(d[1] - o[1])))
+                .fold(f32::MAX, f32::min);
+            assert!(
+                nearest > 1e-3,
+                "square {square}: a disc vertex {nearest} from the outline"
+            );
+        }
+    }
+
+    /// The geometry gap the G20 soak found (seed 1): a square-cap walk whose first segment is
+    /// 0.079 long while its radius grows from 4.78 to 5.36. The fold's cancelled winding reaches
+    /// past the fold disc at the second point, between its inscribed chords (5.257 out) and its
+    /// circle (5.36): (4.749, −2.379), 1.96 from the centreline, was left unfilled. Fold discs are
+    /// circumscribed since ([`fold_disc_radius`]).
+    #[test]
+    fn a_fold_disc_covers_the_whole_circle_of_its_point() {
+        let seg = |p0, p1, r0, r1| Seg {
+            p0,
+            p1,
+            r0,
+            r1,
+            rgba: 0x1234_564D,
+        };
+        let (a, b, c) = (
+            [0.0, 0.0],
+            [-0.034_642_577, -0.071_387_485],
+            [2.947_764_4, -3.163_118_8],
+        );
+        let segs = vec![
+            seg(a, b, 4.7796, 5.360_837_5),
+            seg(b, c, 5.360_837_5, 5.942_075),
+        ];
+        let g = StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::Multiply,
+            cap: Cap::Square,
+            grain: 0.5,
+            area: false,
+            segs,
+        };
+        let tol = 0.105_962_08;
+        let (v, ix, _) = fill_all(g.clone(), tol);
+        let gap = [4.749_039_6, -2.379_436_5];
+        let hits = ix
+            .chunks(3)
+            .filter(|t| {
+                point_in_triangle(
+                    gap,
+                    v[t[0] as usize].p0,
+                    v[t[1] as usize].p0,
+                    v[t[2] as usize].p0,
+                )
+            })
+            .count();
+        assert_eq!(
+            hits, 1,
+            "the point between the disc's chords and its circle"
+        );
+        let reach = reach_bound(&g, 5.942_075, tol);
+        assert_eq!(stroke_faults(&[a, b, c], g, tol, 4.7796, reach), None);
+    }
+
+    /// A pencil stroke the G20 soak drew (seed 7) around (−85, 1,388): the radius jumps between
+    /// 7.7 and 0.25 and every segment folds back. Its fold discs started on their normals, so
+    /// their corners sat µm from offset points; lyon snapped a crossing there, then found an
+    /// active edge out of order (`IncorrectActiveEdgeOrder`), and its recovery left 3 cells
+    /// covered twice. Discs now start a quarter step past the normal ([`disc`]).
+    #[test]
     fn a_pencil_stroke_far_from_the_page_origin_covers_every_cell_once() {
         /// A segment: start, end, their radii and the start's colour.
         type Raw = ([f32; 2], [f32; 2], f32, f32, u32);
@@ -2663,10 +2799,8 @@ mod tests {
             segs,
         };
         let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
-        assert_eq!(
-            stroke_faults(&pts, g, 0.145_833_84, 0.25, r_max + 0.01),
-            None
-        );
+        let reach = reach_bound(&g, r_max, 0.145_833_84);
+        assert_eq!(stroke_faults(&pts, g, 0.145_833_84, 0.25, reach), None);
     }
 
     /// What is wrong with lyon's fill of the simple polygon `poly` through [`Work::tessellate`] at
@@ -2983,8 +3117,7 @@ mod tests {
     ///   tolerances from 1/256 to 1/4;
     /// - six times as many random monotone polygons through lyon alone.
     ///
-    /// The reach bound also allows the tolerance: a crossing on an edge between simplified points
-    /// can lie up to `tol` further from the unsimplified centreline than the radius.
+    /// The reach bound is the proptest's [`reach_bound`] (the stroke's largest radius for pens).
     ///
     /// Prints each class's count (with how many strokes had a disc, and a disc at an end) and the
     /// first 20 failures, then fails if any stroke or polygon did.
@@ -3048,13 +3181,8 @@ mod tests {
         for _ in 0..cases {
             let (steps, r0, taper, square, tol) = draw(&mut runner, &walks);
             let (pts, g) = walk(&steps, r0, taper, square);
-            check(
-                usize::from(!square),
-                &pts,
-                g,
-                tol,
-                walk_reach(r0, taper, square) + tol,
-            );
+            let reach = reach_bound(&g, r0 + taper, tol);
+            check(usize::from(!square), &pts, g, tol, reach);
         }
         // Each point: a step of up to `scale` in each axis, then speed, width (4 × pixels), tilt
         // and pressure; the line's thickness, its first point and a log2 tolerance.
@@ -3101,13 +3229,9 @@ mod tests {
                 let g = pens.geometry(&line).unwrap();
                 assert_eq!(g.class, InkClass::Translucent, "tool {tool}");
                 let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
-                let corner = if g.cap == Cap::Square {
-                    std::f32::consts::SQRT_2
-                } else {
-                    1.0
-                };
                 let tol = log_tol.exp2();
-                check(class, &pts, g, tol, r_max * corner + tol + 0.01);
+                let reach = reach_bound(&g, r_max, tol);
+                check(class, &pts, g, tol, reach);
             }
         }
         let mut polygons = SplitMix(seed);
