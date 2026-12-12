@@ -20,7 +20,7 @@ use crate::logic::library::{
     Computed, Filter, GRID_ZOOM_DEFAULT, GRID_ZOOM_STEP, Query, Row, RowKey, RowKind, RowOp,
     RowSource, SelectMode, Selection, SortKey, SortMemory, TagTab, View, card_thumb_width, compute,
     default_sort, details, diff, file_type_of, grid_zoom_percent, layout_mode, parent_folder,
-    row_source, selection_ranges, sort_allowed, state_str,
+    row_source, selection_ranges, selection_summary_changed, sort_allowed, state_str,
 };
 use crate::logic::thumbs::thumb_url_rev;
 use crate::notify::GuiNotifier;
@@ -87,6 +87,9 @@ pub mod qobject {
         // Rows in the model (a `//` comment: a `///` here would document the whole type).
         #[qproperty(i32, count, READ, NOTIFY)]
         #[qproperty(i32, selection_count, cxx_name = "selectionCount", READ, NOTIFY)]
+        // Bumped whenever the selection's members, or the summary of a selected item (name, kind,
+        // item count), change (CR-E6-2): the inspector re-reads `selectionSummary()` only then.
+        #[qproperty(i32, selection_revision, cxx_name = "selectionRevision", READ, NOTIFY)]
         #[qproperty(i32, current_row, cxx_name = "currentRow", READ, WRITE = set_current_row, NOTIFY)]
         // "grid" or "list" (settings key `library.layout`). Not `layout`: its NOTIFY `layoutChanged()`
         // would hide QAbstractItemModel::layoutChanged (E1b review I-1).
@@ -357,6 +360,7 @@ pub struct LibraryModelRust {
     count_folders: i32,
     count: i32,
     selection_count: i32,
+    selection_revision: i32,
     current_row: i32,
     layout_mode: QString,
     grid_zoom: f64,
@@ -408,6 +412,7 @@ impl Default for LibraryModelRust {
             count_folders: 0,
             count: 0,
             selection_count: 0,
+            selection_revision: 0,
             current_row: -1,
             layout_mode: qstring("grid"),
             grid_zoom: 1.0,
@@ -602,12 +607,16 @@ impl qobject::LibraryModel {
 
     fn select_all(mut self: Pin<&mut Self>) {
         let rows = Arc::clone(&self.row_keys);
+        let before = self.selection.keys();
         self.as_mut().rust_mut().selection.select_all(&rows);
         let count = rows.len();
         if count > 0 {
             self.as_mut().roles_changed(0, count - 1, ROLE_SELECTED);
         }
         self.as_mut().publish_selection_count();
+        if before != self.selection.keys() {
+            self.as_mut().bump_selection_revision();
+        }
     }
 
     fn clear_selection(mut self: Pin<&mut Self>) {
@@ -650,6 +659,11 @@ impl qobject::LibraryModel {
             );
             item.insert(qstring("name"), QVariant::from(&qstring(&row.name)));
             item.insert(qstring("kind"), QVariant::from(&qstring(row.kind.as_str())));
+            // A folder's items (0 for a document), for the inspector's "n items".
+            item.insert(
+                qstring("itemCount"),
+                QVariant::from(&to_i32(row.item_count as usize)),
+            );
             let page = key
                 .page
                 .map(|p| p.0.hyphenated().to_string())
@@ -904,6 +918,8 @@ impl qobject::LibraryModel {
             ..
         } = result;
         let parent = QModelIndex::default();
+        // For selectionRevision: the rows the inspector showed before this result.
+        let shown = Arc::clone(&self.computed);
         if ops.contains(&RowOp::Reset) {
             self.as_mut().begin_reset_model();
             {
@@ -955,10 +971,15 @@ impl qobject::LibraryModel {
         }
         if !self.selection.is_empty() {
             let computed = Arc::clone(&self.computed);
+            // Compared before a gone row leaves the selection, so a removal counts too.
+            let changed = selection_summary_changed(&shown, &computed, &self.selection);
             self.as_mut()
                 .rust_mut()
                 .selection
                 .retain_in(&computed.index);
+            if changed {
+                self.as_mut().bump_selection_revision();
+            }
         }
         self.as_mut().publish_computed(tags_changed);
     }
@@ -1134,16 +1155,28 @@ impl qobject::LibraryModel {
         }
     }
 
+    /// `selectionRevision` one up (CR-E6-2), with its signal.
+    fn bump_selection_revision(mut self: Pin<&mut Self>) {
+        let next = self.selection_revision.wrapping_add(1);
+        self.as_mut().rust_mut().selection_revision = next;
+        self.as_mut().selection_revision_changed();
+    }
+
     /// After a selection change: `dataChanged` (role `selected`) for the rows selected before or
-    /// now, then `selectionCount`. O(selected).
+    /// now, then `selectionCount`, then `selectionRevision` when the members changed. O(selected).
     fn selection_changed_for(mut self: Pin<&mut Self>, before: &[RowKey]) {
+        let after = self.selection.keys();
+        let changed = before != after.as_slice();
         let mut keys = before.to_vec();
-        keys.extend(self.selection.keys());
+        keys.extend(after);
         let computed = Arc::clone(&self.computed);
         for (first, last) in selection_ranges(&keys, &computed.index) {
             self.as_mut().roles_changed(first, last, ROLE_SELECTED);
         }
         self.as_mut().publish_selection_count();
+        if changed {
+            self.as_mut().bump_selection_revision();
+        }
     }
 
     /// Shows `folder` (`None`: the root) in the Files view.

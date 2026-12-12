@@ -1089,6 +1089,31 @@ pub fn selection_ranges(keys: &[RowKey], index: &HashMap<RowKey, usize>) -> Vec<
     out
 }
 
+/// Whether what the inspector shows of `selection` differs between two computations (CR-E6-2,
+/// `LibraryModel.selectionRevision`): a selected row went away or came back, or its name, kind,
+/// item count, page count or tags changed. A row that only moved, or changed only what the
+/// inspector does not show (thumbnail, state, size, pin, dates), does not count. Reads the
+/// selection in place (no copy of its keys). O(selected).
+pub fn selection_summary_changed(old: &Computed, new: &Computed, selection: &Selection) -> bool {
+    fn row<'a>(c: &'a Computed, key: &RowKey) -> Option<&'a Row> {
+        c.index.get(key).and_then(|&i| c.rows.get(i))
+    }
+    selection
+        .order
+        .iter()
+        .any(|key| match (row(old, key), row(new, key)) {
+            (Some(a), Some(b)) => {
+                a.name != b.name
+                    || a.kind != b.kind
+                    || a.item_count != b.item_count
+                    || a.page_count != b.page_count
+                    || a.tags != b.tags
+            }
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+        })
+}
+
 /// Whether `key` may sort `view` (`removed` only sorts the Trash).
 pub fn sort_allowed(view: View, key: SortKey) -> bool {
     key != SortKey::Removed || view == View::Trash
@@ -2178,5 +2203,89 @@ mod tests {
             "saturates"
         );
         assert_eq!(Computed::default().total_bytes, 0);
+    }
+    #[test]
+    fn a_selection_summary_changes_with_what_the_inspector_shows() {
+        let q = Query::default();
+        let key = |n: u128| RowKey {
+            doc: id(n),
+            page: None,
+        };
+        let selection = |keys: &[RowKey]| {
+            let mut s = Selection::default();
+            s.select_all(keys);
+            s
+        };
+        let selected = selection(&[key(2), key(1)]);
+        let old = compute(&library(), &q);
+        let changed = |edit: &dyn Fn(&mut CatalogueSnapshot), sel: &Selection| {
+            let mut lib = library();
+            edit(&mut lib);
+            selection_summary_changed(&old, &compute(&lib, &q), sel)
+        };
+        assert!(!changed(&|_| {}, &selected), "the same library");
+        assert!(
+            !changed(
+                &|lib| {
+                    lib.docs[1].state = DocState::Downloading { done: 1, total: 2 };
+                    lib.docs[1].size_bytes = 99;
+                    lib.docs[1].pinned = true;
+                    lib.docs[1].modified_ms = Some(1);
+                },
+                &selected
+            ),
+            "state, size, pin and a new position are not in the summary"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].tags = vec![], &selected),
+            "a selected item's tags (the inspector's tag coverage)"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].page_count = 7, &selected),
+            "a selected item's page count (the inspector's pages)"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].name = DocName::new("renamed"), &selected),
+            "a rename"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].file_type = FileType::Pdf, &selected),
+            "a new kind"
+        );
+        assert!(
+            changed(
+                &|lib| lib.docs[2].parent = Parent::Folder(id(1)),
+                &selection(&[key(1)])
+            ),
+            "a selected folder's item count"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].deleted = true, &selected),
+            "a selected row that went away"
+        );
+        assert!(
+            !changed(&|lib| lib.docs[1].deleted = true, &selection(&[key(1)])),
+            "an unselected row that went away"
+        );
+        assert!(
+            !changed(&|lib| lib.docs[3].tags = vec![], &selected),
+            "an unselected item's tags"
+        );
+        assert!(
+            !changed(
+                &|lib| lib.docs[1].name = DocName::new("renamed"),
+                &Selection::default()
+            ),
+            "nothing selected"
+        );
+        let gone = {
+            let mut lib = library();
+            lib.docs[1].deleted = true;
+            compute(&lib, &q)
+        };
+        assert!(
+            selection_summary_changed(&gone, &old, &selected),
+            "a selected row that came back"
+        );
     }
 }
