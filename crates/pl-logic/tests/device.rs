@@ -25,6 +25,8 @@ struct TestKeyring {
     inner: MemoryStore,
     fail_get: AtomicBool,
     fail_delete: AtomicBool,
+    /// Keys whose password the keyring refuses to delete (as `fail_delete` does for every key).
+    refuse_delete_of: Mutex<Vec<String>>,
     delete_delay_ms: AtomicU64,
     /// Reads asked for (counted when they start).
     gets: AtomicUsize,
@@ -68,7 +70,9 @@ impl SecretStore for TestKeyring {
         Box::pin(async move {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             TestKeyring::pause(&self.delete_delay_ms).await;
-            if self.fail_delete.load(Ordering::SeqCst) {
+            if self.fail_delete.load(Ordering::SeqCst)
+                || self.refuse_delete_of.lock().unwrap().contains(&key.scope)
+            {
                 return Err(SecretError::Locked);
             }
             self.inner.delete(key).await
@@ -1207,6 +1211,170 @@ fn a_new_password_clears_a_withdrawal() {
         Some(""),
         "the new password replaced the withdrawn one"
     );
+}
+
+/// A rig whose confirmed key (`confirmed`, else the fixture's) has the right password in the
+/// keyring and whose settings hold `markers` (`tablet.password_withdrawn`).
+fn with_markers(confirmed: Option<&'static str>, markers: String) -> Rig {
+    build(
+        None,
+        Port::Fixture,
+        Box::new(move |settings, secrets, fixture, rt| {
+            let fingerprint = confirmed.map_or_else(|| fixture.fingerprint(), str::to_owned);
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", &fingerprint);
+            settings.set_str("tablet.password_withdrawn", &markers);
+            rt.block_on(secrets.set(&key(&fingerprint), password(PASSWORD)))
+                .unwrap();
+        }),
+    )
+}
+
+/// `n` synthetic markers, oldest first: `192.0.2.<k> SHA256:seed<k>`.
+fn seeded(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|k| format!("192.0.2.{k} SHA256:seed{k}"))
+        .collect()
+}
+
+fn markers(r: &Rig) -> Vec<String> {
+    r.settings
+        .get_str("tablet.password_withdrawn")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_replaced_key_has_its_withdrawn_password_deleted() {
+    let r = with_markers(Some(OLD_KEY), format!("127.0.0.1 {OLD_KEY}"));
+    assert_eq!(r.core.view().message, "keyringNotChanged");
+    r.core.check();
+    wait(&r.core, "hostKeyChanged", |v| v.ssh == "hostKeyChanged");
+    accept_shown(&r);
+    let v = wait(&r.core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert_eq!(v.ssh, "authNeeded");
+    assert!(markers(&r).is_empty(), "the marker went with the delete");
+    assert_eq!(stored_password(&r, OLD_KEY), None, "the password is gone");
+    assert_eq!(
+        stored_password(&r, &r.fixture.fingerprint()),
+        None,
+        "never moved to the new key"
+    );
+    assert_eq!(r.fixture.auth_attempts(), 0);
+}
+
+#[test]
+fn a_replaced_key_keeps_its_withdrawal_when_the_delete_fails() {
+    let r = with_markers(Some(OLD_KEY), format!("127.0.0.1 {OLD_KEY}"));
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    let reads = r.secrets.gets.load(Ordering::SeqCst);
+    r.core.check();
+    wait(&r.core, "hostKeyChanged", |v| v.ssh == "hostKeyChanged");
+    accept_shown(&r);
+    let v = wait(&r.core, "the accept", |v| {
+        v.ssh == "notChecked" && v.host_key_fingerprint == r.fixture.fingerprint()
+    });
+    assert_eq!(
+        v.message, "keyringNotChanged",
+        "the removal has not happened: shown"
+    );
+    assert_eq!(
+        markers(&r),
+        [format!("127.0.0.1 {OLD_KEY}")],
+        "the marker stays"
+    );
+    assert!(stored_password(&r, OLD_KEY).is_some());
+    assert_eq!(
+        r.settings.get_str("tablet.host_key_fp").as_deref(),
+        Some(r.fixture.fingerprint().as_str()),
+        "the new key is trusted"
+    );
+    assert_eq!(
+        r.secrets.gets.load(Ordering::SeqCst),
+        reads,
+        "the withdrawn password is never read"
+    );
+    // A later check goes on with the new key (no password for it), the old one untouched.
+    r.core.check();
+    let v = wait(&r.core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert_eq!(v.ssh, "authNeeded");
+    assert_eq!(markers(&r), [format!("127.0.0.1 {OLD_KEY}")]);
+    assert_eq!(r.fixture.auth_attempts(), 0);
+}
+
+#[test]
+fn a_marker_goes_only_with_its_delete() {
+    // Eight markers waiting (the soft bound); the oldest one's password is still in the keyring.
+    let seeds = seeded(8);
+    let r = with_markers(None, seeds.join(";"));
+    r.rt.block_on(
+        r.secrets
+            .set(&key("SHA256:seed0"), password("seed-password")),
+    )
+    .unwrap();
+    let fingerprint = r.fixture.fingerprint();
+    // The keyring refuses only the current key's delete.
+    r.secrets
+        .refuse_delete_of
+        .lock()
+        .unwrap()
+        .push(fingerprint.clone());
+    r.core.remove_password();
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    let mut expected: Vec<String> = seeds[1..].to_vec();
+    expected.push(format!("127.0.0.1 {fingerprint}"));
+    assert_eq!(
+        markers(&r),
+        expected,
+        "the oldest went once its delete succeeded"
+    );
+    assert_eq!(stored_password(&r, "SHA256:seed0"), None);
+}
+
+#[test]
+fn markers_stay_while_the_keyring_refuses_every_delete() {
+    let seeds = seeded(8);
+    let r = with_markers(None, seeds.join(";"));
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.core.remove_password();
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    let mut expected = seeds.clone();
+    expected.push(format!("127.0.0.1 {}", r.fixture.fingerprint()));
+    assert_eq!(
+        markers(&r),
+        expected,
+        "no marker dropped past the soft bound"
+    );
+}
+
+#[test]
+fn past_the_hard_bound_a_removal_is_refused_visibly() {
+    let seeds = seeded(64);
+    let r = with_markers(None, seeds.join(";"));
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.core.remove_password();
+    let v = wait(&r.core, "withdrawalsFull", |v| {
+        v.message == "withdrawalsFull"
+    });
+    assert!(
+        v.has_password,
+        "the password is still there, and the user is told"
+    );
+    assert_eq!(markers(&r), seeds, "no marker dropped, none added");
+    assert_eq!(
+        pl_logic::logic::device::message_text("withdrawalsFull", ""),
+        "Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again."
+    );
+    // The removal did not happen: the password works as before.
+    r.core.check();
+    wait(&r.core, "reachable", |v| v.ssh == "reachable");
 }
 
 #[test]

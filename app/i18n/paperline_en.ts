@@ -265,6 +265,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Update Paperline to view</source>
         <translation type="unfinished"></translation>
     </message>

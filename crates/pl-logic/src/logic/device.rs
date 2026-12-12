@@ -21,7 +21,11 @@
 //! password the user removed (or whose key they forgot) that the keyring refused to delete stays
 //! counted in `has_password`, is never read or sent, and is deleted at the next sign-in
 //! (`keyringNotChanged` until then); a refused Forget keeps the key. The withdrawal is a settings
-//! marker ([`WITHDRAWN_KEY`], host and key, no secret), so it survives a restart.
+//! marker ([`WITHDRAWN_KEY`], host and key, no secret), so it survives a restart. A removed
+//! password never becomes readable again silently: a marker goes only with a successful delete
+//! (retried at the next sign-in with that key, when the key is replaced, and for the oldest marker
+//! from [`MAX_WITHDRAWN`] on); with [`MAX_WITHDRAWN_HARD`] markers waiting, a new removal is
+//! refused visibly (`withdrawalsFull`).
 //!
 //! **Identity (spec §11.3 step 2).** A device whose model is not a known reMarkable is shown with
 //! `notATablet` and never backed up (no estimate either).
@@ -80,8 +84,12 @@ pub const MAX_BACKUPS: usize = 256;
 const MAX_FINGERPRINT_LEN: usize = 128;
 /// Longest host name (RFC 1035).
 const MAX_HOST_LEN: usize = 253;
-/// Most withdrawal markers kept (the oldest is dropped, with a warning, past it).
+/// Withdrawal markers kept before the oldest one's delete is retried: a marker is removed only
+/// when its delete succeeded, never dropped while its password may still be in the keyring.
 const MAX_WITHDRAWN: usize = 8;
+/// Most withdrawal markers held when the keyring keeps refusing deletes: past it a new withdrawal
+/// is refused visibly (`withdrawalsFull`): the removal did not happen, and the user is told.
+const MAX_WITHDRAWN_HARD: usize = 64;
 /// Longest backup folder setting used.
 const MAX_DIR_LEN: usize = 4096;
 /// Commands waiting for the lane. A command that finds the queue full is not run: the view says
@@ -95,7 +103,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The message table (plan wording unless the plan cites the spec; `%1` = the fingerprint). E2's
 /// `Gates.device` holds the same texts (`tst_device.qml` compares every id).
-const MESSAGES: [(&str, &str); 17] = [
+const MESSAGES: [(&str, &str); 18] = [
     ("noAddress", "Enter the tablet's address or press Discover."),
     (
         "notFound",
@@ -141,6 +149,11 @@ const MESSAGES: [(&str, &str); 17] = [
         "busy",
         "Paperline is still busy with the tablet. Try again in a moment.",
     ),
+    // E9 fix round 3 (plan wording).
+    (
+        "withdrawalsFull",
+        "Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.",
+    ),
 ];
 
 /// Every message id, in table order. `tst_device.qml` mirrors this list and compares each text
@@ -163,6 +176,7 @@ pub const MESSAGE_IDS: &[&str] = &[
     "keyringLocked",
     "keyringNotChanged",
     "busy",
+    "withdrawalsFull",
 ];
 
 /// The values of each view field that holds an id.
@@ -575,7 +589,7 @@ fn marker_fingerprint(fingerprint: &str) -> bool {
 /// The withdrawal markers held in `raw` (`tablet.password_withdrawn`): `host fingerprint` pairs
 /// separated by `;` (the host may be empty). A pair that is not an address (or empty) and a
 /// marker fingerprint is dropped (the settings file is user-editable); at most
-/// [`MAX_WITHDRAWN`] are read.
+/// [`MAX_WITHDRAWN_HARD`] are read.
 fn parse_withdrawn(raw: &str) -> Vec<(String, String)> {
     raw.split(';')
         .filter_map(|entry| {
@@ -583,7 +597,7 @@ fn parse_withdrawn(raw: &str) -> Vec<(String, String)> {
             ((host.is_empty() || valid_address(host)) && marker_fingerprint(fingerprint))
                 .then(|| (host.to_owned(), fingerprint.to_owned()))
         })
-        .take(MAX_WITHDRAWN)
+        .take(MAX_WITHDRAWN_HARD)
         .collect()
 }
 
@@ -1323,9 +1337,27 @@ impl DeviceCore {
         lane.password_gen += 1;
         lane.refused = None;
         lane.unconfirmed = None;
-        // A password the user asked to delete is not moved to the new key.
-        if !old.is_empty() && old != new && !self.is_withdrawn(lane, &old) {
-            self.move_password(&old, &new).await;
+        // A password the user asked to delete is never moved to the new key: its delete is tried
+        // again now that its key is replaced (it might never be confirmed again).
+        let mut old_kept = false;
+        if !old.is_empty() && old != new {
+            if self.is_withdrawn(lane, &old) {
+                match self.env.secrets.delete(&password_key(&old)).await {
+                    Ok(()) => {
+                        self.clear_withdrawn(lane, &old);
+                        tracing::info!("withdrawn password of the replaced key deleted");
+                    }
+                    Err(error) => {
+                        old_kept = true;
+                        tracing::warn!(
+                            kind = secret_kind(&error),
+                            "withdrawn password of the replaced key still not deleted; its marker stays"
+                        );
+                    }
+                }
+            } else {
+                self.move_password(&old, &new).await;
+            }
         }
         let pending = lock(&self.pending_password).is_some();
         if pending {
@@ -1336,8 +1368,18 @@ impl DeviceCore {
             v.host_key_fingerprint.clone_from(&new);
             v.previous_host_key_fingerprint.clear();
             v.ssh = "notChecked";
-            v.message = "";
+            v.message = if old_kept { "keyringNotChanged" } else { "" };
+            if old_kept {
+                // The new key has no stored password (the withdrawn one is not moved).
+                self.password_epoch.fetch_add(1, Ordering::SeqCst);
+                v.has_password = pending;
+            }
         });
+        if old_kept {
+            // The removal the user asked for has not happened: that stays on screen (no automatic
+            // check replaces the message); the next Check proceeds as usual.
+            return;
+        }
         self.do_check(lane).await;
     }
 
@@ -1392,18 +1434,26 @@ impl DeviceCore {
 
     /// The keyring refused to delete the password for `fingerprint` that the user asked to delete:
     /// it is withdrawn (never sent; the next sign-in tries the delete again), `has_password` stays
-    /// true (the keyring may still hold it), and the view says `keyringNotChanged`.
-    fn withdraw(&self, lane: &mut Lane, fingerprint: String, error: &SecretError) {
+    /// true (the keyring may still hold it), and the view says `keyringNotChanged`. When no
+    /// further withdrawal can be recorded ([`MAX_WITHDRAWN_HARD`] markers whose deletes keep
+    /// failing), the removal is refused visibly instead: `withdrawalsFull`, and the password stays
+    /// as it was.
+    async fn withdraw(&self, lane: &mut Lane, fingerprint: String, error: &SecretError) {
         tracing::warn!(
             kind = secret_kind(error),
             "tablet password not deleted; it is not used until the delete succeeds"
         );
         let host = lock(&self.view).address.clone();
-        self.mark_withdrawn(lane, &host, &fingerprint);
+        let recorded = self.mark_withdrawn(lane, &host, &fingerprint).await;
+        let message = if recorded {
+            "keyringNotChanged"
+        } else {
+            "withdrawalsFull"
+        };
         self.update(|v| {
             self.password_epoch.fetch_add(1, Ordering::SeqCst);
             v.has_password = true;
-            v.message = "keyringNotChanged";
+            v.message = message;
         });
     }
 
@@ -1431,19 +1481,39 @@ impl DeviceCore {
             .write(Box::new(move |s| s.set_str(WITHDRAWN_KEY, &value)));
     }
 
-    /// Adds (or renews) the marker of `fingerprint` at `host`.
-    fn mark_withdrawn(&self, lane: &mut Lane, host: &str, fingerprint: &str) {
+    /// Adds (or renews) the marker of `fingerprint` at `host`; `false` when it cannot be recorded.
+    /// A marker is never dropped while its password may still be in the keyring: from
+    /// [`MAX_WITHDRAWN`] markers on, the oldest one's delete is retried and only a successful
+    /// delete removes it; with [`MAX_WITHDRAWN_HARD`] markers left (every delete refused), the new
+    /// withdrawal is refused.
+    async fn mark_withdrawn(&self, lane: &mut Lane, host: &str, fingerprint: &str) -> bool {
         let mut markers = self.withdrawn(lane);
         markers.retain(|(_, f)| f != fingerprint);
-        if markers.len() >= MAX_WITHDRAWN {
-            markers.remove(0);
+        if markers.len() >= MAX_WITHDRAWN
+            && let Some((_, oldest)) = markers.first().cloned()
+        {
+            match self.env.secrets.delete(&password_key(&oldest)).await {
+                Ok(()) => {
+                    markers.remove(0);
+                    tracing::info!("an older withdrawn tablet password deleted");
+                }
+                Err(error) => tracing::warn!(
+                    kind = secret_kind(&error),
+                    count = markers.len(),
+                    "an older withdrawn tablet password still not deleted; its marker stays"
+                ),
+            }
+        }
+        if markers.len() >= MAX_WITHDRAWN_HARD {
             tracing::warn!(
-                max = MAX_WITHDRAWN,
-                "oldest tablet password withdrawal dropped"
+                max = MAX_WITHDRAWN_HARD,
+                "tablet password withdrawal refused: too many removals waiting for the keyring"
             );
+            return false;
         }
         markers.push((host.to_owned(), fingerprint.to_owned()));
         self.write_withdrawn(lane, &markers);
+        true
     }
 
     /// Removes the marker of `fingerprint`: the keyring deleted that password, or a new one
@@ -1467,7 +1537,7 @@ impl DeviceCore {
         *lock(&self.pending_password) = None;
         if !old.is_empty() {
             if let Err(error) = self.env.secrets.delete(&password_key(&old)).await {
-                self.withdraw(lane, old, &error);
+                self.withdraw(lane, old, &error).await;
                 return;
             }
             self.clear_withdrawn(lane, &old);
@@ -1513,7 +1583,7 @@ impl DeviceCore {
         let fingerprint = self.current_fingerprint(lane);
         if !fingerprint.is_empty() {
             if let Err(error) = self.env.secrets.delete(&password_key(&fingerprint)).await {
-                self.withdraw(lane, fingerprint, &error);
+                self.withdraw(lane, fingerprint, &error).await;
                 return;
             }
             self.clear_withdrawn(lane, &fingerprint);
@@ -2161,11 +2231,11 @@ mod tests {
             vec![("192.0.2.1".to_owned(), "SHA256:ok".to_owned())],
             "a hand-edited value keeps only well-formed markers"
         );
-        let many = (0..20)
+        let many = (0..80)
             .map(|n| format!("192.0.2.{n} SHA256:k{n}"))
             .collect::<Vec<_>>()
             .join(";");
-        assert_eq!(parse_withdrawn(&many).len(), MAX_WITHDRAWN);
+        assert_eq!(parse_withdrawn(&many).len(), MAX_WITHDRAWN_HARD);
     }
 
     #[test]

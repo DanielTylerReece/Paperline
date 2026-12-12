@@ -83,7 +83,7 @@ TestCase {
     // One text per id: the Rust table (messageText) and E2's Gates never drift.
     function test_every_message_text_is_the_gates_text() {
         // pl_logic::logic::device::MESSAGE_IDS, in its order (a Rust test pins that list to the table).
-        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy"];
+        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy", "withdrawalsFull"];
         for (const id of ids) {
             verify(Seams.device(JSON.stringify({
                 message: id,

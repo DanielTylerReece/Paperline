@@ -146,6 +146,8 @@ QtObject {
             return qsTr("Paperline could not change the password in the system keyring. Unlock the keyring and try again.");
         case "busy":
             return qsTr("Paperline is still busy with the tablet. Try again in a moment.");
+        case "withdrawalsFull":
+            return qsTr("Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.");
         default:
             return "";
         }
