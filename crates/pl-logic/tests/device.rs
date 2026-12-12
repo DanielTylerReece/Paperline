@@ -3,8 +3,8 @@
 //! no connection beyond loopback: the fake LAN's interface is 127.0.0.5/24, so a host it reports
 //! (127.0.0.1, the fixture) is dialled on loopback.
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use pl_device::discover::{DiscoveryConfig, FakeNetwork, Iface};
@@ -18,15 +18,21 @@ use pl_testkit::ssh::{SshFixture, tablet_tree};
 const PASSWORD: &str = "fixture-password";
 const OLD_KEY: &str = "SHA256:previous-key-from-before-an-update";
 
-/// A memory keyring that can be made to fail (a locked keyring whose unlock prompt was dismissed)
-/// or to answer slowly.
+/// A memory keyring that can be made to fail (a locked keyring whose unlock prompt was dismissed),
+/// to answer slowly, or to hold a read until the test releases it; it counts reads.
 #[derive(Default)]
 struct TestKeyring {
     inner: MemoryStore,
     fail_get: AtomicBool,
     fail_delete: AtomicBool,
-    get_delay_ms: AtomicU64,
     delete_delay_ms: AtomicU64,
+    /// Reads asked for (counted when they start).
+    gets: AtomicUsize,
+    /// Deletes asked for (counted when they start).
+    deletes: AtomicUsize,
+    /// Reads wait for `release` while this is set.
+    hold_get: AtomicBool,
+    release: tokio::sync::Notify,
 }
 
 impl TestKeyring {
@@ -41,7 +47,10 @@ impl TestKeyring {
 impl SecretStore for TestKeyring {
     fn get<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<Option<Secret>, SecretError>> {
         Box::pin(async move {
-            TestKeyring::pause(&self.get_delay_ms).await;
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            if self.hold_get.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
             if self.fail_get.load(Ordering::SeqCst) {
                 return Err(SecretError::Locked);
             }
@@ -57,6 +66,7 @@ impl SecretStore for TestKeyring {
     }
     fn delete<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
         Box::pin(async move {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
             TestKeyring::pause(&self.delete_delay_ms).await;
             if self.fail_delete.load(Ordering::SeqCst) {
                 return Err(SecretError::Locked);
@@ -81,8 +91,33 @@ struct Rig {
     secrets: Arc<TestKeyring>,
     core: Arc<DeviceCore>,
     changes: Arc<AtomicUsize>,
+    hook: Arc<Hook>,
+    port: u16,
     tree: tempfile::TempDir,
     dest: tempfile::TempDir,
+}
+
+/// What `on_change` runs besides counting: a test's action on the core, called with no lock held
+/// (the moment a view change is announced).
+#[derive(Default)]
+struct Hook {
+    core: OnceLock<Weak<DeviceCore>>,
+    action: Mutex<Option<HookAction>>,
+}
+
+/// A test's action on the core at a view change.
+type HookAction = Arc<dyn Fn(&Arc<DeviceCore>) + Send + Sync>;
+
+impl Hook {
+    fn run(&self) {
+        let Some(core) = self.core.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let action = self.action.lock().unwrap().clone();
+        if let Some(action) = action {
+            action(&core);
+        }
+    }
 }
 
 /// What a test sets up before the core starts.
@@ -128,20 +163,17 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
         }
     };
     let changes = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&changes);
-    let env = DeviceEnv {
-        settings: settings.clone(),
-        secrets: secrets.clone(),
-        rt: rt.handle().clone(),
-        on_change: Box::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }),
-        network: network.map(|n| Arc::new(n) as Arc<dyn pl_device::discover::Network>),
+    let hook = Arc::new(Hook::default());
+    let core = start_core(
+        &rt,
+        &settings,
+        &secrets,
+        network,
         ssh_port,
-        default_backup_dir: dest.path().to_owned(),
-        discovery: DiscoveryConfig::default(),
-    };
-    let core = DeviceCore::new(env);
+        dest.path(),
+        &changes,
+        &hook,
+    );
     Rig {
         rt,
         fixture,
@@ -150,8 +182,68 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
         secrets,
         core,
         changes,
+        hook,
+        port: ssh_port,
         tree,
         dest,
+    }
+}
+
+/// A core over these settings and this keyring.
+#[allow(clippy::too_many_arguments)]
+fn start_core(
+    rt: &tokio::runtime::Runtime,
+    settings: &Arc<MemorySettings>,
+    secrets: &Arc<TestKeyring>,
+    network: Option<FakeNetwork>,
+    ssh_port: u16,
+    dest: &std::path::Path,
+    changes: &Arc<AtomicUsize>,
+    hook: &Arc<Hook>,
+) -> Arc<DeviceCore> {
+    let counter = Arc::clone(changes);
+    let on_change_hook = Arc::clone(hook);
+    let env = DeviceEnv {
+        settings: settings.clone(),
+        secrets: secrets.clone(),
+        rt: rt.handle().clone(),
+        on_change: Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            on_change_hook.run();
+        }),
+        network: network.map(|n| Arc::new(n) as Arc<dyn pl_device::discover::Network>),
+        ssh_port,
+        default_backup_dir: dest.to_owned(),
+        discovery: DiscoveryConfig::default(),
+    };
+    let core = DeviceCore::new(env);
+    let _ = hook.core.set(Arc::downgrade(&core));
+    core
+}
+
+/// A restart: a new core over the same settings, keyring, port and backup folder.
+fn restart(r: &Rig) -> Arc<DeviceCore> {
+    start_core(
+        &r.rt,
+        &r.settings,
+        &r.secrets,
+        None,
+        r.port,
+        r.dest.path(),
+        &Arc::new(AtomicUsize::new(0)),
+        &Arc::new(Hook::default()),
+    )
+}
+
+/// Waits (polling, at most 20 s) until `f` holds.
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -953,19 +1045,168 @@ fn a_backup_cancelled_before_it_starts_sends_nothing() {
 fn a_backup_cancelled_during_its_sign_in_sends_no_password() {
     let r = reachable();
     let attempts = r.fixture.auth_attempts();
-    // The keyring answers slowly: the cancel lands while the sign-in waits for the password.
-    r.secrets.get_delay_ms.store(600, Ordering::SeqCst);
+    let reads = r.secrets.gets.load(Ordering::SeqCst);
+    // The keyring holds the backup's password read until the test releases it.
+    r.secrets.hold_get.store(true, Ordering::SeqCst);
     r.core.backup();
-    std::thread::sleep(Duration::from_millis(150));
+    // The lane is inside the backup's sign-in (it asked the keyring for the password).
+    wait_until("the sign-in's keyring read", || {
+        r.secrets.gets.load(Ordering::SeqCst) == reads + 1
+    });
     r.core.cancel_backup();
+    r.secrets.release.notify_one();
     let v = wait(&r.core, "backup end", backup_ended);
     assert_eq!((v.backup_state, v.message), ("incomplete", "incomplete"));
+    // Which path ran: the keyring was read once (not the pre-start path, which reads nothing) and
+    // no password reached the tablet (not the path after connect).
+    assert_eq!(r.secrets.gets.load(Ordering::SeqCst), reads + 1);
     assert_eq!(
         r.fixture.auth_attempts(),
         attempts,
         "the password was not sent"
     );
     assert!(std::fs::read_dir(r.dest.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn the_end_of_a_backup_is_shown_before_another_can_start() {
+    let r = reachable();
+    // The backup's model read is refused: it ends `failed` at once.
+    r.fixture.refuse_commands();
+    let seen: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        let seen = Arc::clone(&seen);
+        let fired = Arc::clone(&fired);
+        *r.hook.action.lock().unwrap() = Some(Arc::new(move |core: &Arc<DeviceCore>| {
+            // The moment the end is announced, a Backup is pressed: the slot is still held, so
+            // it is ignored, and no later Backup's `estimating` can be overwritten by this end.
+            if core.view().backups_finished == 1 && !fired.swap(true, Ordering::SeqCst) {
+                core.backup();
+                *seen.lock().unwrap() = Some(core.view().backup_state);
+            }
+        }));
+    }
+    r.core.backup();
+    let v = wait(&r.core, "backup end", |v| v.backups_finished == 1);
+    assert_eq!((v.backup_state, v.message), ("failed", "refused"));
+    assert_eq!(*seen.lock().unwrap(), Some("failed"), "the end stays shown");
+    // Once the slot is free, a new Backup starts as usual.
+    stays(&r.core, Duration::from_millis(200), |v| {
+        v.backup_state == "failed"
+    });
+    r.core.backup();
+    assert_eq!(r.core.view().backup_state, "estimating");
+    wait(&r.core, "the second end", |v| v.backups_finished == 2);
+}
+
+#[test]
+fn a_device_that_turns_out_not_to_be_a_tablet_at_backup_time_is_refused() {
+    let r = reachable();
+    // Confirmed as a reMarkable 2 at check time; the device answers differently at backup time.
+    std::fs::write(
+        r.tree.path().join("sys/devices/soc0/machine"),
+        b"Synthetic Board 1.0\n",
+    )
+    .unwrap();
+    let attempts = r.fixture.auth_attempts();
+    r.core.backup();
+    let v = wait(&r.core, "backup end", backup_ended);
+    assert_eq!((v.backup_state, v.message), ("failed", "notATablet"));
+    assert_eq!(v.model, "Synthetic Board 1.0");
+    assert_eq!(
+        r.fixture.auth_attempts(),
+        attempts + 1,
+        "the backup signed in once"
+    );
+    assert!(
+        !r.fixture.exec_log().iter().any(|c| c.contains("du -sk")),
+        "no estimate"
+    );
+    assert!(std::fs::read_dir(r.dest.path()).unwrap().next().is_none());
+    // A later backup is refused without signing in again.
+    r.core.backup();
+    wait(&r.core, "the second end", |v| v.backups_finished == 2);
+    assert_eq!(r.fixture.auth_attempts(), attempts + 1);
+}
+
+#[test]
+fn a_withdrawal_survives_a_restart_until_the_keyring_deletes_the_password() {
+    let r = reachable();
+    let fingerprint = r.fixture.fingerprint();
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.core.remove_password();
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    let marker = r
+        .settings
+        .get_str("tablet.password_withdrawn")
+        .unwrap_or_default();
+    assert_eq!(
+        marker,
+        format!("127.0.0.1 {fingerprint}"),
+        "host and key, no secret"
+    );
+    assert!(!marker.contains(PASSWORD));
+    // A restart: a new core over the same settings and keyring.
+    let attempts = r.fixture.auth_attempts();
+    let reads = r.secrets.gets.load(Ordering::SeqCst);
+    let deletes = r.secrets.deletes.load(Ordering::SeqCst);
+    let core = restart(&r);
+    let v = core.view();
+    assert!(v.has_password, "still in the keyring");
+    assert_eq!(v.message, "keyringNotChanged");
+    core.check();
+    // The check tries the delete again (the marker came from the settings), then stops.
+    wait_until("the retried delete", || {
+        r.secrets.deletes.load(Ordering::SeqCst) == deletes + 1
+    });
+    let v = wait(&core, "the check's end", |v| v.ssh == "notChecked");
+    assert_eq!(v.message, "keyringNotChanged");
+    assert!(v.has_password);
+    assert_eq!(
+        r.fixture.auth_attempts(),
+        attempts,
+        "no sign-in with the old password"
+    );
+    assert_eq!(
+        r.secrets.gets.load(Ordering::SeqCst),
+        reads,
+        "the withdrawn password is never read"
+    );
+    // Once the keyring answers, the next check deletes it and clears the marker.
+    r.secrets.fail_delete.store(false, Ordering::SeqCst);
+    core.check();
+    let v = wait(&core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert!(!v.has_password);
+    assert_eq!(stored_password(&r, &fingerprint), None);
+    assert_eq!(
+        r.settings.get_str("tablet.password_withdrawn").as_deref(),
+        Some("")
+    );
+    assert_eq!(r.fixture.auth_attempts(), attempts);
+}
+
+#[test]
+fn a_new_password_clears_a_withdrawal() {
+    let r = reachable();
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.core.remove_password();
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    let core = restart(&r);
+    assert_eq!(core.view().message, "keyringNotChanged");
+    let attempts = r.fixture.auth_attempts();
+    core.set_password(password(PASSWORD));
+    wait(&core, "reachable", |v| v.ssh == "reachable");
+    assert_eq!(r.fixture.auth_attempts(), attempts + 1);
+    assert_eq!(
+        r.settings.get_str("tablet.password_withdrawn").as_deref(),
+        Some(""),
+        "the new password replaced the withdrawn one"
+    );
 }
 
 #[test]
@@ -996,14 +1237,19 @@ fn a_full_command_queue_says_so() {
 /// Captures every tracing event and span, with its target and fields, for the whole test process
 /// (nextest runs each test in a process of its own).
 mod capture {
+    use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata, Subscriber};
 
     pub static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Each span's target, so a value recorded later is filed under it.
+    static SPANS: Mutex<Option<HashMap<u64, &'static str>>> = Mutex::new(None);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
 
     struct Fields(String);
 
@@ -1021,13 +1267,25 @@ mod capture {
         }
         fn new_span(&self, span: &Attributes<'_>) -> Id {
             let meta = span.metadata();
+            let id = NEXT.fetch_add(1, Ordering::SeqCst);
+            SPANS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(id, meta.target());
             let mut fields = Fields(format!("{} span {}", meta.target(), meta.name()));
             span.record(&mut fields);
             LINES.lock().unwrap().push(fields.0);
-            Id::from_u64(1)
+            Id::from_u64(id)
         }
-        fn record(&self, _: &Id, values: &Record<'_>) {
-            let mut fields = Fields("record".to_owned());
+        fn record(&self, span: &Id, values: &Record<'_>) {
+            let target = SPANS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|spans| spans.get(&span.into_u64()).copied())
+                .unwrap_or("unknown");
+            let mut fields = Fields(format!("{target} record"));
             values.record(&mut fields);
             LINES.lock().unwrap().push(fields.0);
         }
@@ -1046,6 +1304,9 @@ mod capture {
 #[test]
 fn logs_carry_no_address_fingerprint_password_banner_or_path() {
     tracing::subscriber::set_global_default(capture::Capture).unwrap();
+    // A value recorded on a span after it was created is captured too (under the span's target).
+    let probe = tracing::info_span!(target: "pl_logic::capture_probe", "probe", value = tracing::field::Empty);
+    probe.record("value", "recorded-later");
     let net = lan().with_host(
         Ipv4Addr::new(127, 0, 0, 1),
         "SSH-2.0-dropbear_2099.1",
@@ -1088,6 +1349,12 @@ fn logs_carry_no_address_fingerprint_password_banner_or_path() {
         "the capture works"
     );
     assert!(lines.iter().any(|l| l.contains("tablet backup ended")));
+    assert!(
+        lines.iter().any(
+            |l| l.starts_with("pl_logic::capture_probe record") && l.contains("recorded-later")
+        ),
+        "span record lines are captured, under their span's target"
+    );
     let base64 = fingerprint.trim_start_matches("SHA256:");
     let dest = r.dest.path().to_string_lossy().into_owned();
     for private in [
