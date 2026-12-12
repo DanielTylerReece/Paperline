@@ -9,6 +9,8 @@ use std::sync::Arc;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QTimeZone, QVariant};
 use pl_device::discover::DiscoveryConfig;
+use pl_device::ssh::TabletModel;
+use pl_device::ssh::info::default_page_size;
 use pl_secrets::secret::Secret;
 
 use crate::app_core::{self, seams};
@@ -67,6 +69,9 @@ pub mod qobject {
             NOTIFY
         )]
         #[qproperty(QString, model, READ, NOTIFY)]
+        // SET-03: the `notebook.page_size` new notebooks take on the tablet shown in `model`
+        // (pl-device's `default_page_size`; `rm2` when no known model is shown).
+        #[qproperty(QString, default_page_size, cxx_name = "defaultPageSize", READ, NOTIFY)]
         #[qproperty(QString, software, READ, NOTIFY)]
         #[qproperty(QString, info_read_at, cxx_name = "infoReadAt", READ, NOTIFY)]
         #[qproperty(bool, has_password, cxx_name = "hasPassword", READ, NOTIFY)]
@@ -144,6 +149,7 @@ pub struct DeviceControllerRust {
     host_key_fingerprint: QString,
     previous_host_key_fingerprint: QString,
     model: QString,
+    default_page_size: QString,
     software: QString,
     info_read_at: QString,
     has_password: bool,
@@ -180,6 +186,24 @@ fn ssh_port() -> u16 {
         return port;
     }
     22
+}
+
+/// The page size new notebooks take on the tablet whose product name `model` shows (the view's
+/// `model` is `TabletModel::display_name`): pl-device's `default_page_size` for that model, and its
+/// answer for an unknown model when none is known or read yet.
+fn page_size_for(model: &str) -> &'static str {
+    [
+        TabletModel::Rm1,
+        TabletModel::Rm2,
+        TabletModel::PaperPro,
+        TabletModel::PaperProMove,
+    ]
+    .iter()
+    .find(|known| known.display_name() == model)
+    .map_or_else(
+        || default_page_size(&TabletModel::Unknown(String::new())),
+        default_page_size,
+    )
 }
 
 /// A string as a `QVariant`.
@@ -401,6 +425,12 @@ impl qobject::DeviceController {
                 changed(self.as_mut());
             }
         }
+        // Compared with the property itself, so the first drain sets it before any model is shown.
+        let size = QString::from(page_size_for(&view.model));
+        if self.default_page_size != size {
+            self.as_mut().rust_mut().default_page_size = size;
+            self.as_mut().default_page_size_changed();
+        }
         if view.message != old.message {
             self.as_mut().rust_mut().message = QString::from(view.message);
             self.as_mut().message_changed();
@@ -534,5 +564,35 @@ mod release_tests {
         // environment while this one writes it.
         unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "2222") };
         assert_eq!(super::ssh_port(), 22);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tablet_model_gives_its_page_size() {
+        for (model, size) in [
+            (TabletModel::Rm1, "rm2"),
+            (TabletModel::Rm2, "rm2"),
+            (TabletModel::PaperPro, "rmpp"),
+            (TabletModel::PaperProMove, "rmppm"),
+        ] {
+            assert_eq!(page_size_for(model.display_name()), size, "{model:?}");
+            assert_eq!(
+                page_size_for(model.display_name()),
+                default_page_size(&model)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_unread_model_gives_the_fallback() {
+        let fallback = default_page_size(&TabletModel::Unknown(String::new()));
+        assert_eq!(fallback, "rm2");
+        for model in ["", "Board", "reMarkable 3", "remarkable paper pro"] {
+            assert_eq!(page_size_for(model), fallback, "{model}");
+        }
     }
 }

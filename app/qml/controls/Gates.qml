@@ -24,6 +24,9 @@ QtObject {
     readonly property string transcription: qsTr("Transcription arrives with the AI providers (M2)")
     readonly property string proxyRepair: qsTr("Arrives with proxy repair")
     readonly property string writeSchema: qsTr("Used once Paperline writes to the server (M3)")
+    // The Settings page-size select (SET-03): stored now, read once Paperline creates notebooks (controller ruling,
+    // E8 review M11).
+    readonly property string newNotebooks: qsTr("Applies to notebooks you create in Paperline, which is not available yet.")
     // DRAW-06/08: snapping, grid, guides and rulers are view tools of the M4 editor (spec §18.2 M4 row).
     readonly property string layoutTools: qsTr("Snapping, grid, guides and rulers arrive with editing (M4)")
     // The library's Export controls until E15 connects the export dialog (controller ruling, E6 review M8: never a

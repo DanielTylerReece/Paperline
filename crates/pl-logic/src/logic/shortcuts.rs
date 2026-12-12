@@ -446,17 +446,19 @@ fn str_allowed(key: &str, s: &str) -> bool {
         "ui.language" => {
             s.len() <= 4 * MAX_LANGUAGE_CHARS && s.chars().count() <= MAX_LANGUAGE_CHARS
         }
+        // Empty (discover) or exactly what the tablet layer uses (Task E9's `valid_address`: an IP
+        // address or a host name, never a port or `user@`), so an address the settings accept is
+        // never silently dropped there; bounded before it is parsed.
         "tablet.address" => {
-            s.len() <= MAX_ADDRESS_LEN
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
+            s.len() <= MAX_ADDRESS_LEN && (s.is_empty() || crate::logic::device::valid_address(s))
         }
         "tablet.backup_dir" => {
             s.len() <= MAX_SETTING_BYTES
                 && !s.contains('\0')
                 && std::path::Path::new(s).is_absolute()
         }
-        "notebook.page_size" => matches!(s, "rm2" | "rmpp" | "rmppm"),
+        // `""` clears the choice: new notebooks then take the tablet's size (SET-03).
+        "notebook.page_size" => matches!(s, "" | "rm2" | "rmpp" | "rmppm"),
         _ => false,
     }
 }
@@ -974,6 +976,26 @@ mod tests {
             "tablet.address",
             &Str("192.0.2.7/24".into())
         ));
+        // The tablet layer's rule (E9 `valid_address`): no port, no `user@`, no leading or
+        // trailing dot or hyphen; a host name or an IP address.
+        for refused in [
+            "192.0.2.40:22",
+            "tablet.",
+            "-tablet",
+            "user@tablet",
+            "[2001:db8::1]",
+        ] {
+            assert!(
+                !setting_allowed("tablet.address", &Str(refused.into())),
+                "{refused}"
+            );
+        }
+        for accepted in ["tablet.local", "remarkable", "192.0.2.40", "2001:db8::40"] {
+            assert!(
+                setting_allowed("tablet.address", &Str(accepted.into())),
+                "{accepted}"
+            );
+        }
         let mut path = "/".to_owned();
         path.push_str(&"d".repeat(MAX_SETTING_BYTES - 1));
         assert!(setting_allowed("tablet.backup_dir", &Str(path.clone())));
@@ -991,6 +1013,10 @@ mod tests {
             assert!(setting_allowed("notebook.page_size", &Str(size.into())));
         }
         assert!(!setting_allowed("notebook.page_size", &Str("a4".into())));
+        assert!(
+            setting_allowed("notebook.page_size", &Str(String::new())),
+            "\"\" clears the choice (the tablet's size, SET-03)"
+        );
         assert!(
             !setting_allowed("sync.paired", &Bool(true)),
             "not a SettingsModel key"

@@ -2,6 +2,366 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="en" sourcelanguage="en">
 <context>
+    <name>AboutSheet</name>
+    <message>
+        <source>About Paperline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Version</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Commit</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Qt</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License, version 3 or later.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>IBM Plex Sans and Source Serif 4: SIL Open Font License 1.1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Lucide icons: ISC License</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Qt: GNU Lesser General Public License 3.0</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>MuPDF: GNU Affero General Public License 3.0</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Source code</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>AccountCard</name>
+    <message>
+        <source>Self-hosted</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Official reMarkable cloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server URL</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Advanced</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Custom CA certificate</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Root write schema</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpair</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pair with a one-time code</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync every</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>At startup</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Verify library</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpairing… it finishes when the keyring answers, or at the next start</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The check could not run: Paperline can&apos;t read the system keyring. Unlock the keyring and choose Sync now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The check could not run.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Library verified: %1 documents, %2 missing, %3 unreadable</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Account &amp; sync</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpair to change the server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync server type</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>https://rmfakecloud.example</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>v3</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>v4</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not paired</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Offline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reMarkable cloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>rmfakecloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reMarkable cloud · last sync %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>rmfakecloud · last sync %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync starts once Paperline is paired with a server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Trust CA certificate…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>paired · seen %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>paired</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pair</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pairing…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Create the 8-character code on your sync server&apos;s device page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>5 minutes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>15 minutes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Manual only</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tokens are stored in %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpair from this server?</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unpairing removes this server&apos;s documents from Paperline. They stay on the server and on your tablet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose the CA certificate</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Certificates (*.pem *.crt)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>All files (*)</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>AppearanceCard</name>
+    <message>
+        <source>Theme</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Light</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Dark</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Match system</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Language</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Appearance</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>English</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Takes effect the next time Paperline starts</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>BackupDialog</name>
+    <message>
+        <source>Find the tablet and check SSH first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Back up tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Destination</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the Paperline data folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline only reads from the tablet; nothing on it is changed. The copy holds your notebooks and the tablet&apos;s settings in /etc, including the root password hash (/etc/shadow) and the SSH host keys; it is saved readable only by you.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backups need a destination on a Linux (POSIX) file system; on FAT/exFAT a name the file system rejects stops the backup and owner-only permissions cannot be kept.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Estimating the size…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reading checksums on the tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Verifying the copies</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Copying files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 percent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>About %1 to copy</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 of %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backup verified</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Retry</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Try again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Start backup</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Chip</name>
     <message>
         <source>%1, %2</source>
@@ -956,6 +1316,10 @@
         <source>Yesterday</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Applies to notebooks you create in Paperline, which is not available yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>IconRail</name>
@@ -1626,6 +1990,296 @@
     </message>
 </context>
 <context>
+    <name>SettingsScreen</name>
+    <message>
+        <source>Your settings file could not be read. Paperline uses the defaults and leaves the file unchanged until you change a setting; it is then kept as settings.toml.unreadable.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>they would be larger than 1 MiB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>too many unreadable settings files are kept</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the disk is full</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the settings folder cannot be written</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>an unexpected error occurred</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline could not save your settings: %1. Your changes apply until you quit.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find a setting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No setting matches “%1”</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>About</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>ShortcutsCard</name>
+    <message>
+        <source>New notebook</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>New folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add quick sheet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Import</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Italic</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export as rM file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Move</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Cut</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Copy</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paste</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paste without formatting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Undo</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Redo</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Select all</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Delete selection</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Next hit</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Previous hit</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Zoom in</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Zoom out</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reset zoom</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Fullscreen</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Previous page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Next page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>First page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Close window</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Leave the current mode</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bold</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Title</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Subheading</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Subheading 2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Body</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bullets</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Numbered</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Checkboxes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search palette</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Select tool</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Text tool</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Draw tool</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Eraser</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Area erase</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Insert image</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Transcribe</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Toggle tool tray</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Toggle inspector</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Toggle focus state</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Group</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ungroup</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Rename</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Suspend snapping (hold)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not a valid shortcut</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Already used by %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Keyboard shortcuts</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reset all</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: %2. Change</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Unbound</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Press the new keys…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Clear</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>SyncCard</name>
     <message>
         <source>Sync</source>
@@ -1657,6 +2311,229 @@
     </message>
     <message>
         <source>Drop PDF, EPUB or RMDOC files to upload</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>TabletCard</name>
+    <message>
+        <source>Tablet address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discover</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Check tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>SSH password</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Host key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backup destination</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>New notebook page size</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Back up tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reconnect to sync server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not checked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waiting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reachable</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>authentication needed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>confirm the host key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>host key changed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Wait until the tablet check or the backup has finished</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find the tablet and check SSH first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tablet connection</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reached over Wi-Fi for tablet backups, and to reconnect the tablet to your sync server after a tablet software update.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>IP or hostname · leave empty to discover</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discovering</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stop</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter an IP address or a host name (letters, digits, dots and hyphens).</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Searching the local network…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found %1 at %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>a tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not found</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose your tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found by</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Local network scan</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Entered manually</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>—</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>SSH</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · software %2 · read %3</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Wait until discovery has finished</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Trust this key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Review the changed key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Forget host key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stored in %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the keyring</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Replace</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Save</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the Paperline data folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reMarkable 1/2 (1404×1872)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paper Pro (1620×2160)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paper Pro Move (954×1696)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet&apos;s SSH key changed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Previous key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>New key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Keep refusing</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Trust the new key</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose the backup folder</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
