@@ -4,6 +4,9 @@
 macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
+            // gungraun builds region e10's catalogue fixtures once, natively, before the first case (Task G12c), so no
+            // case's Valgrind process builds one; divan ignores this line, and its first e10 case builds them.
+            group_setup: { let _ = (include!("e10_fixture.rs.in"))(false, false); let _ = (include!("e10_fixture.rs.in"))(true, false); };
             // --- e1: core ---
             notify_new => pl_logic::notify::GuiNotifier::<u32>::new {
                 setup: (),
