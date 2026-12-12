@@ -640,12 +640,21 @@ TestCase {
             }
         }
 
+        // Into the focus state and back through the window's panel modes, as toggleFocus() does, but saving nothing:
+        // toggleFocus() persists both panel states (setPanels), and an iteration that writes settings fills the
+        // settings queue and times it (E14 review R2-1). test_panel_shortcuts_cycle_and_persist covers the saving.
         // Nothing here may throw (G28: a failing benchmark repeats for ever).
         function benchmark_EditorWindow_toggle_focus() {
-            if (bench.win && typeof bench.win.toggleFocus === "function") {
-                bench.win.toggleFocus();
-                bench.win.toggleFocus();
-            }
+            const w = bench.win;
+            if (!w || typeof w.trayMode !== "string" || typeof w.inspectorMode !== "string")
+                return;
+            const tray = w.trayMode;
+            const inspector = w.inspectorMode;
+            const focus = w.panelState === "focus";
+            w.trayMode = focus ? "tray" : "rail";
+            w.inspectorMode = focus ? "open" : "strip";
+            w.trayMode = tray;
+            w.inspectorMode = inspector;
         }
     }
 }
