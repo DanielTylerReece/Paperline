@@ -376,6 +376,9 @@ enum Refusal {
 struct Sink {
     vertices: Vec<InkVertex>,
     indices: Vec<u32>,
+    /// Added to every vertex lyon gives back: the origin its path was built around
+    /// ([`Work::origin`]).
+    origin: [f32; 2],
     corner: u32,
     budget: Budget,
     held: u64,
@@ -385,8 +388,9 @@ struct Sink {
 }
 
 impl Sink {
-    fn reset(&mut self, corner: u32, endpoints: usize) {
+    fn reset(&mut self, corner: u32, endpoints: usize, origin: [f32; 2]) {
         self.vertices.clear();
+        self.origin = origin;
         self.indices.clear();
         self.corner = corner;
         self.endpoints = endpoints;
@@ -464,11 +468,12 @@ impl FillGeometryBuilder for Sink {
             self.refused = Some(Refusal::Budget);
             return Err(GeometryBuilderError::TooManyVertices);
         }
-        let p = v.position();
+        let local = v.position();
+        let p = add(self.origin, [local.x, local.y]);
         let rgba = pack(v.interpolated_attributes());
         self.vertices.push(InkVertex {
-            p0: [p.x, p.y],
-            p1: [p.x, p.y],
+            p0: p,
+            p1: p,
             r0: 0.0,
             r1: 0.0,
             rgba,
@@ -499,6 +504,9 @@ struct Work {
     options: FillOptions,
     tess: FillTessellator,
     sink: Sink,
+    /// The integer point the current stroke's lyon path is built around ([`local_origin`]); the
+    /// sink adds it back to lyon's vertices.
+    origin: [f32; 2],
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
     held_lyon: u64,
@@ -524,6 +532,7 @@ impl Work {
             sink: Sink {
                 vertices: Vec::new(),
                 indices: Vec::new(),
+                origin: [0.0; 2],
                 corner: 0,
                 budget,
                 held: 0,
@@ -531,6 +540,7 @@ impl Work {
                 endpoints: 0,
                 refused: None,
             },
+            origin: [0.0; 2],
             held_work: 0,
             held_lyon: 0,
             held_remap: 0,
@@ -572,7 +582,7 @@ impl Work {
                 .filter(|e| !matches!(e, lyon_tessellation::path::Event::End { .. }))
                 .count(),
         );
-        self.sink.reset(corner, endpoints);
+        self.sink.reset(corner, endpoints, self.origin);
         let options = self.options;
         let (tess, sink) = (&mut self.tess, &mut self.sink);
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -588,7 +598,7 @@ impl Work {
                 // panic. Start from a fresh tessellator; the piece is left out.
                 tracing::warn!("outline tessellation panicked; the stroke is not drawn");
                 self.tess = FillTessellator::new();
-                self.sink.reset(corner, endpoints);
+                self.sink.reset(corner, endpoints, self.origin);
                 Outcome::Failed
             }
         }
@@ -635,6 +645,9 @@ impl Work {
             tracing::debug!("erase area outside the drawable range; not drawn");
             return true;
         }
+        self.origin = local_origin(first.p0);
+        let origin = self.origin;
+        let corners = corners.map(move |p| sub(p, origin));
         if !self.hold_lyon(kept) {
             return false;
         }
@@ -676,6 +689,7 @@ impl Work {
         if !self.load(g) || !self.reserve_lists() {
             return true;
         }
+        self.origin = self.nodes.first().map_or([0.0; 2], |n| local_origin(n.p));
         simplify(&self.nodes, self.tol, &mut self.keep, &mut self.stack);
         self.kept.clear();
         self.kept.extend(
@@ -946,8 +960,10 @@ impl Work {
         let mut b = Path::builder_with_attributes(4);
         b.reserve(self.endpoints(lo, hi, start, end), 0);
         let mut first = true;
+        let origin = self.origin;
         let mut emit =
             |b: &mut lyon_tessellation::path::BuilderWithAttributes, p: [f32; 2], rgba: u32| {
+                let p = sub(p, origin);
                 let attrs = channels(rgba);
                 if first {
                     b.begin(point(p[0], p[1]), &attrs);
@@ -1022,7 +1038,11 @@ impl Work {
                 continue;
             }
             if let (Some(n), Some(nrm)) = (self.kept.get(i), self.normals.get(i)) {
-                disc(&mut b, n, *nrm, self.tol);
+                let local = Node {
+                    p: sub(n.p, origin),
+                    ..*n
+                };
+                disc(&mut b, &local, *nrm, self.tol);
             }
         }
         b.build()
@@ -1035,7 +1055,11 @@ impl Work {
             return true;
         };
         let r = self.kept.iter().map(|n| n.r).fold(first.r, f32::max);
-        let centre = Node { r, ..first };
+        let centre = Node {
+            p: sub(first.p, self.origin),
+            r,
+            ..first
+        };
         let mut b = Path::builder_with_attributes(4);
         let n = if cap == End::Square {
             let attrs = channels(centre.rgba);
@@ -1158,8 +1182,12 @@ fn cap_segments(r: f32, tol: f32) -> u32 {
 fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) -> Vec<[f32; 2]> {
     let per_half = cap_segments(r, tol);
     let n = if closed {
-        // A full circle: the half-turn count, even so both offset points are vertices (the
-        // half-turn formula already has twice the segments the tolerance needs).
+        // A full circle: the half-turn count, rounded up to even (the half-turn formula already
+        // has twice the segments the tolerance needs). The offset points are not reliably
+        // vertices: a disc at a stroke end starts on the + one, but reaches the − one only to
+        // within the f32 drift of the repeated rotation below (µm), and a disc inside the stroke
+        // starts on the averaged normal, which the outline does not use there (`Work::joint`).
+        // Nothing relies on either (G20).
         disc_points(r, tol) as u32
     } else {
         per_half
@@ -1191,6 +1219,18 @@ fn disc(b: &mut lyon_tessellation::path::BuilderWithAttributes, n: &Node, nrm: [
         b.line_to(point(p[0], p[1]), &attrs);
     }
     b.end(true);
+}
+
+/// The integer point nearest `p`, around which a stroke's lyon path is built (G20). lyon then
+/// works in coordinates of the stroke's own size: at y ≈ 1,400 page units an f32 step is 1.2e-4,
+/// coarser than lyon's 3.2e-5 intersection snap, and a pencil stroke there sent lyon into its
+/// `IncorrectActiveEdgeOrder` recovery, which overlapped triangles; the same stroke near zero did
+/// not. Moving a coordinate by an integer near it is exact whenever the two share their sign and
+/// are within a factor of two (Sterbenz), and otherwise rounds at the stroke's own scale, so lyon
+/// sees the same outline, moved; the points lyon computes (crossings) are rounded at the page's
+/// scale when the sink moves them back.
+fn local_origin(p: [f32; 2]) -> [f32; 2] {
+    [p[0].round(), p[1].round()]
 }
 
 /// `n.p + side·nrm·n.r`.
@@ -1271,6 +1311,7 @@ mod tests {
                 })
                 .collect(),
             indices: indices.to_vec(),
+            origin: [0.0; 2],
             corner: 0,
             budget: None,
             held: 0,
@@ -1628,6 +1669,19 @@ mod tests {
         r_min: f32,
         step: f32,
     ) -> (usize, usize, usize) {
+        coverage_in(v, ix, pts, r_min, r_min, step)
+    }
+
+    /// [`coverage_fast`] on a grid reaching `extent` past the chain's box (a fill whose radius
+    /// varies, or with square caps, reaches further than `r_min`).
+    fn coverage_in(
+        v: &[InkVertex],
+        ix: &[u32],
+        pts: &[[f32; 2]],
+        r_min: f32,
+        extent: f32,
+        step: f32,
+    ) -> (usize, usize, usize) {
         let tris: Vec<Tri> = ix
             .chunks(3)
             .map(|t| {
@@ -1652,10 +1706,10 @@ mod tests {
             .iter()
             .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         let (mut twice, mut holes, mut inside) = (0, 0, 0);
-        let mut y = lo[1] - r_min + step / 2.0;
-        while y < hi[1] + r_min {
-            let mut x = lo[0] - r_min + step / 2.0;
-            while x < hi[0] + r_min {
+        let mut y = lo[1] - extent + step / 2.0;
+        while y < hi[1] + extent {
+            let mut x = lo[0] - extent + step / 2.0;
+            while x < hi[0] + extent {
                 let hits = tris
                     .iter()
                     .filter(|(a, b, c, bb)| {
@@ -2404,28 +2458,708 @@ mod tests {
             square in proptest::prelude::any::<bool>(),
             tol in 0.05f32..0.25,
         ) {
-            let mut pts = vec![[0.0f32, 0.0]];
-            for (dx, dy) in &steps {
-                let [x, y] = *pts.last().unwrap();
-                pts.push([x + dx, y + dy]);
-            }
-            let n = pts.len();
-            let radius = |i: usize| r0 + taper * i as f32 / n as f32;
-            let segs = pts.windows(2).enumerate().map(|(i, w)| Seg { p0: w[0], p1: w[1], r0: radius(i), r1: radius(i + 1), rgba: 0x1234_564D }).collect();
-            let cap = if square { Cap::Square } else { Cap::Round };
-            let g = StrokeGeom { class: InkClass::Translucent, blend: Blend::Multiply, cap, grain: 0.5, area: false, segs };
+            let (pts, g) = walk(&steps, r0, taper, square);
             let (v, ix, _) = fill_all(g, tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
             let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
             proptest::prop_assert_eq!((twice, holes), (0, 0));
-            // A square cap reaches r·√2 diagonally from the end point.
-            let reach = (r0 + taper) * if square { std::f32::consts::SQRT_2 } else { 1.0 } + 0.01;
+            let reach = walk_reach(r0, taper, square);
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
             }
         }
+    }
+
+    /// The proptest's random walk as a stroke: its centreline (from the origin, one point after
+    /// each step) and its geometry, a highlighter-like translucent stroke whose radius grows from
+    /// `r0` by `taper·i/n` at point `i` of `n`.
+    fn walk(
+        steps: &[(f32, f32)],
+        r0: f32,
+        taper: f32,
+        square: bool,
+    ) -> (Vec<[f32; 2]>, StrokeGeom) {
+        let mut pts = vec![[0.0f32, 0.0]];
+        for (dx, dy) in steps {
+            let [x, y] = *pts.last().unwrap();
+            pts.push([x + dx, y + dy]);
+        }
+        let n = pts.len();
+        let radius = |i: usize| r0 + taper * i as f32 / n as f32;
+        let segs = pts
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Seg {
+                p0: w[0],
+                p1: w[1],
+                r0: radius(i),
+                r1: radius(i + 1),
+                rgba: 0x1234_564D,
+            })
+            .collect();
+        let cap = if square { Cap::Square } else { Cap::Round };
+        let g = StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::Multiply,
+            cap,
+            grain: 0.5,
+            area: false,
+            segs,
+        };
+        (pts, g)
+    }
+
+    /// How far a [`walk`]'s fill may reach from its centreline: its largest radius (plus
+    /// rounding), times √2 with square caps, whose corners lie r·√2 diagonally from the end point.
+    fn walk_reach(r0: f32, taper: f32, square: bool) -> f32 {
+        (r0 + taper)
+            * if square {
+                std::f32::consts::SQRT_2
+            } else {
+                1.0
+            }
+            + 0.01
+    }
+
+    /// G20 (`proptest-regressions/ink/outline.txt`, shrunk): a double reversal whose segments are
+    /// all shorter than its radius, so every point carries a disc. The start square cap's corner
+    /// lies inside the disc at point 2, and lyon_tessellation 1.0.23's monotone stage batched that
+    /// disc's convex chain across it: two overlapping triangles, 10 cells covered twice (fixed by
+    /// the vendored patch, vendor/README.md).
+    const G20_STEPS: [(f32, f32); 3] = [
+        (1.232_885_7, -1.092_412_8),
+        (-3.473_555, 2.079_500_2),
+        (3.223_410_1, -3.385_817),
+    ];
+    const G20_R0: f32 = 4.974_226_5;
+    const G20_TAPER: f32 = 0.448_874_47;
+    const G20_TOL: f32 = 0.058_433_805;
+
+    #[test]
+    fn a_double_reversal_with_discs_at_both_ends_covers_every_cell_once() {
+        for square in [true, false] {
+            let (pts, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, square);
+            let (v, ix, _) = fill_all(g, G20_TOL);
+            assert!(!v.is_empty() && ix.iter().all(|&i| usize::from(i) < v.len()));
+            let (twice, holes, inside) = coverage_fast(&v, &wide(&ix), &pts, G20_R0, 0.25);
+            assert!(
+                inside > 1500,
+                "square {square}: {inside} cells checked for holes"
+            );
+            assert_eq!(
+                (twice, holes),
+                (0, 0),
+                "square {square}: a stroke never darkens over itself"
+            );
+            let reach = walk_reach(G20_R0, G20_TAPER, square);
+            for vert in &v {
+                let d = pts
+                    .windows(2)
+                    .map(|w| dist_to_segment(vert.p0, w[0], w[1]))
+                    .fold(f32::MAX, f32::min);
+                assert!(
+                    d <= reach,
+                    "square {square}: {:?} at {d} > {reach}",
+                    vert.p0
+                );
+            }
+        }
+    }
+
+    /// A pencil stroke the G20 soak drew (seed 7) around (−85, 1,388): the radius jumps between
+    /// 7.7 and 0.25 and every segment folds back, so lyon finds an intersection fix-up and then an
+    /// active edge out of order (`IncorrectActiveEdgeOrder`); its recovery left 3 cells covered
+    /// twice. At y ≈ 1,388 an f32 step is 1.2e-4, coarser than lyon's 3.2e-5 snap radius: the same
+    /// stroke at the origin filled cleanly, so paths are now built around a local origin
+    /// ([`local_origin`]).
+    #[test]
+    fn a_pencil_stroke_far_from_the_page_origin_covers_every_cell_once() {
+        /// A segment: start, end, their radii and the start's colour.
+        type Raw = ([f32; 2], [f32; 2], f32, f32, u32);
+        let raw: [Raw; 14] = [
+            (
+                [-86.91967, 1389.5704],
+                [-85.859764, 1385.8491],
+                6.7673283,
+                7.679186,
+                305419966,
+            ),
+            (
+                [-85.859764, 1385.8491],
+                [-82.8466, 1387.383],
+                7.679186,
+                7.450006,
+                305419975,
+            ),
+            (
+                [-82.8466, 1387.383],
+                [-79.783226, 1389.2997],
+                7.450006,
+                7.6176915,
+                305419865,
+            ),
+            (
+                [-79.783226, 1389.2997],
+                [-79.09204, 1385.1833],
+                7.6176915,
+                0.25,
+                305419917,
+            ),
+            (
+                [-79.09204, 1385.1833],
+                [-81.3751, 1383.6797],
+                0.25,
+                2.0830836,
+                305419776,
+            ),
+            (
+                [-81.3751, 1383.6797],
+                [-84.758766, 1380.0591],
+                2.0830836,
+                2.0951424,
+                305419776,
+            ),
+            (
+                [-84.758766, 1380.0591],
+                [-87.59971, 1378.9106],
+                2.0951424,
+                2.2016907,
+                305419901,
+            ),
+            (
+                [-87.59971, 1378.9106],
+                [-90.35233, 1379.8365],
+                2.2016907,
+                0.6454572,
+                305419776,
+            ),
+            (
+                [-90.35233, 1379.8365],
+                [-94.57293, 1380.5305],
+                0.6454572,
+                2.3665285,
+                305419843,
+            ),
+            (
+                [-94.57293, 1380.5305],
+                [-98.58147, 1380.1239],
+                2.3665285,
+                7.2370706,
+                305419782,
+            ),
+            (
+                [-98.58147, 1380.1239],
+                [-99.39922, 1379.212],
+                7.2370706,
+                2.5182014,
+                305419971,
+            ),
+            (
+                [-99.39922, 1379.212],
+                [-96.735435, 1379.6028],
+                2.5182014,
+                3.6883187,
+                305419790,
+            ),
+            (
+                [-96.735435, 1379.6028],
+                [-98.26625, 1378.4667],
+                3.6883187,
+                7.322783,
+                305419954,
+            ),
+            (
+                [-98.26625, 1378.4667],
+                [-96.63941, 1376.8618],
+                7.322783,
+                7.679186,
+                305419976,
+            ),
+        ];
+        let segs: Vec<Seg> = raw
+            .iter()
+            .map(|&(p0, p1, r0, r1, rgba)| Seg {
+                p0,
+                p1,
+                r0,
+                r1,
+                rgba,
+            })
+            .collect();
+        let mut pts: Vec<[f32; 2]> = segs.iter().map(|s| s.p0).collect();
+        pts.push(segs[segs.len() - 1].p1);
+        let g = StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::GrainPencil,
+            cap: Cap::Round,
+            grain: 0.6,
+            area: false,
+            segs,
+        };
+        let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
+        assert_eq!(
+            stroke_faults(&pts, g, 0.145_833_84, 0.25, r_max + 0.01),
+            None
+        );
+    }
+
+    /// What is wrong with lyon's fill of the simple polygon `poly` through [`Work::tessellate`] at
+    /// lyon tolerance `tol`: a count other than `corners − 2` triangles, triangles whose areas do
+    /// not sum to the polygon's, or a triangle that strictly contains another vertex. `None` when
+    /// the fill is an exact triangulation.
+    fn polygon_fill_faults(poly: &[[f32; 2]], tol: f32) -> Option<String> {
+        let attrs = channels(0x1234_56FF);
+        let mut b = Path::builder_with_attributes(4);
+        b.begin(point(poly[0][0], poly[0][1]), &attrs);
+        for p in &poly[1..] {
+            b.line_to(point(p[0], p[1]), &attrs);
+        }
+        b.end(true);
+        let mut w = Work::new(tol, Limits::DEFAULT, None);
+        let outcome = w.tessellate(&b.build(), CORNER_FILL, poly.len());
+        if outcome != Outcome::Done {
+            return Some(format!("{outcome:?}"));
+        }
+        let wide = |p: [f32; 2]| [f64::from(p[0]), f64::from(p[1])];
+        let v: Vec<[f64; 2]> = w.sink.vertices.iter().map(|v| wide(v.p0)).collect();
+        let tris: Vec<[usize; 3]> = w
+            .sink
+            .indices
+            .chunks(3)
+            .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
+            .collect();
+        let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let polygon = (0..poly.len())
+            .map(|i| cross([0.0; 2], wide(poly[i]), wide(poly[(i + 1) % poly.len()])))
+            .sum::<f64>()
+            .abs()
+            / 2.0;
+        let covered: f64 = tris
+            .iter()
+            .map(|t| cross(v[t[0]], v[t[1]], v[t[2]]).abs() / 2.0)
+            .sum();
+        let mut faults = Vec::new();
+        if tris.len() + 2 != poly.len() {
+            faults.push(format!(
+                "{} triangles for {} corners",
+                tris.len(),
+                poly.len()
+            ));
+        }
+        if (covered - polygon).abs() > 1e-4 * polygon.max(1.0) {
+            faults.push(format!(
+                "the triangles cover {covered}, the polygon {polygon}"
+            ));
+        }
+        for t in &tris {
+            let [a, b, c] = t.map(|i| v[i]);
+            let turn = cross(a, b, c).signum();
+            for (j, &q) in v.iter().enumerate() {
+                let inside = [(a, b), (b, c), (c, a)]
+                    .iter()
+                    .all(|&(e0, e1)| cross(e0, e1, q) * turn > 1e-7);
+                if inside && !t.contains(&j) {
+                    faults.push(format!(
+                        "triangle {:?} contains vertex {q:?}",
+                        t.map(|i| v[i])
+                    ));
+                }
+            }
+        }
+        (!faults.is_empty()).then(|| faults.join("; "))
+    }
+
+    /// The smallest simple polygon lyon_tessellation 1.0.23 is known to fill wrong (found by the G20
+    /// investigation's search; y grows downward, lyon's sweep direction). As shipped, its monotone stage batches the
+    /// right chain (1,2) (5,4) (−4,5) across the pending left corner (1,3): a triangle covering it
+    /// and reaching outside the polygon. The vendored patch fixes it (vendor/README.md); these two
+    /// tests fail if the `[patch.crates-io]` entry is dropped before lyon ships an equivalent fix.
+    const MONOTONE_7: [[f32; 2]; 7] = [
+        [10.0, 0.0],
+        [-9.0, 1.0],
+        [1.0, 3.0],
+        [-9.0, 6.0],
+        [-4.0, 5.0],
+        [5.0, 4.0],
+        [1.0, 2.0],
+    ];
+
+    #[test]
+    fn lyon_never_batches_a_monotone_chain_across_a_pending_corner() {
+        // Through the outline fill's own call: nonzero, at the default and a fine tolerance.
+        for tol in [DEFAULT_TOLERANCE, 1e-3] {
+            assert_eq!(
+                polygon_fill_faults(&MONOTONE_7, tol),
+                None,
+                "tolerance {tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn lyons_default_fill_of_the_monotone_case_covers_its_area_once() {
+        // The same polygon through lyon's public API alone, with its default options (the test G20
+        // drafted for an upstream report).
+        use lyon_tessellation::VertexBuffers;
+        use lyon_tessellation::geometry_builder::simple_builder;
+        use lyon_tessellation::math::Point;
+        let mut b = Path::builder();
+        b.begin(point(MONOTONE_7[0][0], MONOTONE_7[0][1]));
+        for p in &MONOTONE_7[1..] {
+            b.line_to(point(p[0], p[1]));
+        }
+        b.end(true);
+        let mut buffers: VertexBuffers<Point, u16> = VertexBuffers::new();
+        FillTessellator::new()
+            .tessellate_path(
+                &b.build(),
+                &FillOptions::default(),
+                &mut simple_builder(&mut buffers),
+            )
+            .unwrap();
+        let v = &buffers.vertices;
+        let area: f32 = buffers
+            .indices
+            .chunks(3)
+            .map(|t| {
+                let (a, b, c) = (v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
+                ((b - a).cross(c - a) / 2.0).abs()
+            })
+            .sum();
+        assert!(
+            (area - 30.5).abs() < 1e-3,
+            "area {area}, triangles {:?} over vertices {:?}",
+            buffers.indices,
+            v
+        );
+    }
+
+    /// splitmix64: the polygon fuzz's own small generator, so one `u64` seed names a polygon.
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// Uniform in `[lo, hi)`.
+        fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+        }
+
+        /// Uniform in `lo..hi`.
+        fn below(&mut self, lo: u64, hi: u64) -> u64 {
+            lo + self.next() % (hi - lo)
+        }
+    }
+
+    /// A random simple y-monotone polygon, as the G20 investigation's fuzz drew them: 4 to 24
+    /// corners at distinct y (multiples of 0.001 in 0.001..10), the inner ones on the left or right
+    /// chain, placed at random, along an arc, or as
+    /// spikes into the other chain's hull, each at least 0.05 inside the other chain. In path
+    /// order: the top, the left chain down, the bottom, the right chain up.
+    fn monotone_polygon(rng: &mut SplitMix) -> Vec<[f32; 2]> {
+        // x of `chain` (sorted by y, spanning `y`) at height `y`.
+        let at = |chain: &[[f32; 2]], y: f64| {
+            chain
+                .windows(2)
+                .find(|w| f64::from(w[0][1]) <= y && y <= f64::from(w[1][1]))
+                .map(|w| {
+                    let ([x0, y0], [x1, y1]) = (w[0].map(f64::from), w[1].map(f64::from));
+                    if y1 == y0 {
+                        x0
+                    } else {
+                        x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+                    }
+                })
+                .unwrap()
+        };
+        loop {
+            let n = rng.below(4, 25) as usize;
+            let mut ys: Vec<u64> = Vec::with_capacity(n);
+            while ys.len() < n {
+                let y = rng.below(1, 10_000);
+                if !ys.contains(&y) {
+                    ys.push(y);
+                }
+            }
+            ys.sort_unstable();
+            let ys: Vec<f64> = ys.iter().map(|&y| y as f64 / 1000.0).collect();
+            let (top, bottom) = (ys[0], ys[n - 1]);
+            let style = rng.below(0, 3);
+            let first = [rng.uniform(-1.0, 1.0) as f32, top as f32];
+            let last = [rng.uniform(-1.0, 1.0) as f32, bottom as f32];
+            let (mut left, mut right) = (vec![first], vec![first]);
+            for &y in &ys[1..n - 1] {
+                let is_left = rng.uniform(0.0, 1.0) < 0.5;
+                let x = match style {
+                    0 => {
+                        let t = (y - top) / (bottom - top);
+                        let bulge = (std::f64::consts::PI * t).sin() * rng.uniform(1.0, 6.0);
+                        if is_left {
+                            -bulge
+                        } else {
+                            bulge * rng.uniform(-0.9, 1.0)
+                        }
+                    }
+                    1 if is_left => -rng.uniform(0.5, 6.0),
+                    1 => rng.uniform(-5.0, 6.0),
+                    _ => rng.uniform(-6.0, 6.0),
+                };
+                let p = [x as f32, y as f32];
+                if is_left { left.push(p) } else { right.push(p) }
+            }
+            left.push(last);
+            right.push(last);
+            let inner = |chain: &[[f32; 2]]| chain[1..chain.len() - 1].to_vec();
+            let simple = inner(&left)
+                .iter()
+                .all(|p| at(&right, f64::from(p[1])) - f64::from(p[0]) >= 0.05)
+                && inner(&right)
+                    .iter()
+                    .all(|p| f64::from(p[0]) - at(&left, f64::from(p[1])) >= 0.05);
+            if simple {
+                let mut poly = left;
+                poly.extend(inner(&right).iter().rev());
+                return poly;
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 1024, ..proptest::prelude::ProptestConfig::default() })]
+
+        /// lyon fills random simple y-monotone polygons exactly (the fuzz that found G20's lyon
+        /// defect: 0.7 % of them failed in lyon_tessellation 1.0.23 as shipped).
+        #[test]
+        fn lyon_fills_random_monotone_polygons_exactly(seed in proptest::prelude::any::<u64>()) {
+            let poly = monotone_polygon(&mut SplitMix(seed));
+            let faults = polygon_fill_faults(&poly, 1e-3);
+            proptest::prop_assert!(faults.is_none(), "{:?}: {:?}", faults, poly);
+        }
+    }
+
+    /// A Work with `g` loaded, simplified and offset, as `stroke` prepares it; `None` when there is
+    /// nothing to draw or no segment has a direction (a dot).
+    fn try_prepared(g: &StrokeGeom, tol: f32) -> Option<Work> {
+        let mut w = Work::new(tol, Limits::DEFAULT, None);
+        if !w.load(g) {
+            return None;
+        }
+        simplify(&w.nodes, w.tol, &mut w.keep, &mut w.stack);
+        w.kept = w
+            .nodes
+            .iter()
+            .zip(&w.keep)
+            .filter(|(_, k)| **k)
+            .map(|(n, _)| *n)
+            .collect();
+        w.directions().then(|| {
+            w.offsets();
+            w
+        })
+    }
+
+    /// What is wrong with the fill of `g` at `tol` (`pts` its unsimplified centreline): an invalid
+    /// mesh, cells covered twice anywhere within `reach` of the centreline's box, holes within
+    /// `r_min − 0.75` of the centreline, or a vertex further than `reach` from it. `None` when
+    /// nothing is.
+    fn stroke_faults(
+        pts: &[[f32; 2]],
+        g: StrokeGeom,
+        tol: f32,
+        r_min: f32,
+        reach: f32,
+    ) -> Option<String> {
+        let (v, ix, _) = fill_all(g, tol);
+        if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
+            return Some(format!(
+                "invalid mesh: {} vertices, {} ids",
+                v.len(),
+                ix.len()
+            ));
+        }
+        let (twice, holes, _) = coverage_in(&v, &wide(&ix), pts, r_min, reach, 0.25);
+        let far = v
+            .iter()
+            .map(|vert| {
+                pts.windows(2)
+                    .map(|w| dist_to_segment(vert.p0, w[0], w[1]))
+                    .fold(f32::MAX, f32::min)
+            })
+            .fold(0.0, f32::max);
+        (twice > 0 || holes > 0 || far > reach).then(|| {
+            format!("{twice} cells twice, {holes} holes, a vertex {far} out (bound {reach})")
+        })
+    }
+
+    /// One value of `strategy`, drawn with `runner`'s generator.
+    fn draw<S: proptest::strategy::Strategy>(
+        runner: &mut proptest::test_runner::TestRunner,
+        strategy: &S,
+    ) -> S::Value {
+        use proptest::strategy::ValueTree;
+        strategy.new_tree(runner).unwrap().current()
+    }
+
+    /// The G20 soak, seeded by `PL_SOAK_SEED` (default 1) so a failure can be re-run. Checks, each
+    /// as the proptests check theirs:
+    /// - `PL_SOAK_CASES` (default 20,000) random walks, the outline proptest's strokes, both caps,
+    ///   coverage checked over the fill's whole reach;
+    /// - as many strokes drawn by the translucent pens' own models from random points anywhere on
+    ///   a page (pencil, paintbrush, highlighter with its square cap, shader: a quarter each), at
+    ///   tolerances from 1/256 to 1/4;
+    /// - six times as many random monotone polygons through lyon alone.
+    ///
+    /// Prints each class's count (with how many strokes had a disc, and a disc at an end) and the
+    /// first 20 failures, then fails if any stroke or polygon did.
+    #[test]
+    #[ignore = "soak, minutes in release: PL_SOAK_CASES=20000 PL_SOAK_SEED=1 cargo nextest run \
+                --release -p pl-render --lib --run-ignored only -E 'test(soak)' --no-capture"]
+    fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
+        use pl_format::rm::blocks::{Line, Point};
+        use proptest::collection::vec;
+        use proptest::prelude::any;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let var = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (cases, seed) = (var("PL_SOAK_CASES", 20_000), var("PL_SOAK_SEED", 1));
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&seed.to_le_bytes());
+        let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &key);
+        let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+        // Per class: strokes (or polygons), with a disc, with a disc at an end, failures.
+        let mut tally: Vec<(&str, [u64; 4])> = [
+            "walk, square cap",
+            "walk, round cap",
+            "pencil",
+            "paintbrush",
+            "highlighter (square cap)",
+            "shader",
+            "monotone polygon (lyon alone)",
+        ]
+        .into_iter()
+        .map(|c| (c, [0; 4]))
+        .collect();
+        let mut failures = Vec::new();
+        let mut check = |class: usize, pts: &[[f32; 2]], g: StrokeGeom, tol: f32, reach: f32| {
+            let r_min = g
+                .segs
+                .iter()
+                .flat_map(|s| [s.r0, s.r1])
+                .fold(f32::MAX, f32::min);
+            let discs = try_prepared(&g, tol).map_or(Vec::new(), |w| w.discs);
+            let (label, t) = (tally[class].0, &mut tally[class].1);
+            t[0] += 1;
+            t[1] += u64::from(discs.contains(&true));
+            t[2] += u64::from(discs.first() == Some(&true) || discs.last() == Some(&true));
+            let what = format!("{:?}, tol {tol}, {:?}", g.cap, g.segs);
+            if let Some(f) = stroke_faults(pts, g, tol, r_min, reach) {
+                t[3] += 1;
+                failures.push(format!("{label}: {f}; {what}"));
+            }
+        };
+        let walks = (
+            vec((-4.0f32..4.0, -4.0f32..4.0), 1..16),
+            1.0f32..7.0,
+            0.0f32..2.0,
+            any::<bool>(),
+            0.05f32..0.25,
+        );
+        for _ in 0..cases {
+            let (steps, r0, taper, square, tol) = draw(&mut runner, &walks);
+            let (pts, g) = walk(&steps, r0, taper, square);
+            check(
+                usize::from(!square),
+                &pts,
+                g,
+                tol,
+                walk_reach(r0, taper, square),
+            );
+        }
+        // Each point: a step of up to `scale` in each axis, then speed, width (4 × pixels), tilt
+        // and pressure; the line's thickness, its first point and a log2 tolerance.
+        let point = (0_u16..100, 4_u16..80, any::<u8>(), any::<u8>());
+        let lines = (
+            vec(((-1.0f32..1.0, -1.0f32..1.0), point), 2..40),
+            0.25f32..8.0,
+            0.5f64..3.5,
+            (-700.0f32..700.0, 0.0f32..1870.0),
+            -8.0f32..-2.0,
+        );
+        let pens = crate::pens::PenRegistry::builtin();
+        for (class, tool) in [(2, 14), (3, 12), (4, 18), (5, 23)] {
+            for _ in 0..cases / 4 {
+                let (raw, scale, thickness, (x, y), log_tol) = draw(&mut runner, &lines);
+                let mut at = [x, y];
+                let points: Vec<Point> = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ((dx, dy), (speed, width, direction, pressure)))| {
+                        if i > 0 {
+                            at = [at[0] + dx * scale, at[1] + dy * scale];
+                        }
+                        Point {
+                            x: at[0],
+                            y: at[1],
+                            speed: *speed,
+                            width: *width,
+                            direction: *direction,
+                            pressure: *pressure,
+                        }
+                    })
+                    .collect();
+                let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+                let line = Line {
+                    tool,
+                    color: 9,
+                    thickness_scale: thickness,
+                    starting_length: 0.0,
+                    points,
+                    argb: Some(0xFF12_3456),
+                    move_id: None,
+                };
+                let g = pens.geometry(&line).unwrap();
+                assert_eq!(g.class, InkClass::Translucent, "tool {tool}");
+                let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
+                let corner = if g.cap == Cap::Square {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                check(class, &pts, g, log_tol.exp2(), r_max * corner + 0.01);
+            }
+        }
+        let mut polygons = SplitMix(seed);
+        for _ in 0..cases * 6 {
+            let poly = monotone_polygon(&mut polygons);
+            let t = &mut tally[6].1;
+            t[0] += 1;
+            if let Some(f) = polygon_fill_faults(&poly, 1e-3) {
+                t[3] += 1;
+                failures.push(format!("monotone polygon: {f}; {poly:?}"));
+            }
+        }
+        for f in failures.iter().take(20) {
+            println!("FAIL {f}");
+        }
+        println!("soak seed {seed}: class: strokes, with a disc, with an end disc, failures");
+        for (class, t) in &tally {
+            println!("  {class}: {} {} {} {}", t[0], t[1], t[2], t[3]);
+        }
+        assert!(failures.is_empty(), "{} soak cases failed", failures.len());
     }
 }
 
