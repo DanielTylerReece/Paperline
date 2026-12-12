@@ -32,7 +32,10 @@ Item {
     readonly property string emptyText: root.emptyTextFor(LibraryModel.emptyReason, LibraryModel.selectedTags.length > 0)
     readonly property bool listed: LibraryModel.layoutMode === "list"
     // The most document windows one Open command opens (plan value).
-    readonly property int openLimit: 10
+    property int openLimit: 10
+    // Whether export is connected: E15 sets it when it connects exportRequested to its dialog. Until then every Export
+    // control is disabled and says why (controller ruling, E6 review M8: never a hollow control).
+    property bool exportAvailable: false
 
     signal settingsRequested
     signal exportRequested(var docIds, string format)
@@ -72,6 +75,10 @@ Item {
     }
 
     function requestExport(format: string) {
+        if (!root.exportAvailable) {
+            toasts.show(Gates.exportUnavailable, "", false, false);
+            return;
+        }
         const ids = root.selectedDocumentIds();
         if (ids.length === 0)
             toasts.show(qsTr("Select one or more documents to export"), "", false, false);
@@ -155,8 +162,8 @@ Item {
             {
                 action: "export",
                 text: qsTr("Export…"),
-                enabled: docs,
-                reason: docs ? "" : qsTr("Select one or more documents to export"),
+                enabled: root.exportAvailable && docs,
+                reason: !root.exportAvailable ? Gates.exportUnavailable : (docs ? "" : qsTr("Select one or more documents to export")),
                 shortcut: SettingsModel.shortcut("export")
             },
             {
@@ -211,7 +218,8 @@ Item {
     function openSelected() {
         const summary = LibraryModel.selectionSummary();
         if (summary.length === 1 && summary[0].kind === "folder") {
-            LibraryModel.activate(LibraryModel.currentRow);
+            // The selected folder itself (the current row can be elsewhere after keyboard moves).
+            LibraryModel.openFolder(summary[0].docId);
             return;
         }
         // At most ten windows from one command (plan value): a large selection never floods the desktop, and the
@@ -220,7 +228,7 @@ Item {
         for (const id of ids.slice(0, root.openLimit))
             WindowManager.openDocument(id);
         if (ids.length > root.openLimit)
-            toasts.show(qsTr("Opened the first %1 documents").arg(root.openLimit), "", false, false);
+            toasts.show(qsTr("Opened the first %n document(s)", "", root.openLimit), "", false, false);
     }
 
     function handleKey(event: KeyEvent) {
@@ -319,10 +327,12 @@ Item {
                 RowLayout {
                     id: headerRow
 
-                    // The free width beside the New notebook button: the search pill takes 55 % of it (at least 140 px,
-                    // at most the spec's 520 px), the breadcrumb the rest. Explicit, because Layout.preferredWidth is a
-                    // size, not a stretch factor.
+                    // The free width beside the New notebook button. The breadcrumb keeps at least crumbRoom of it; the
+                    // search pill takes 45 % (140 to the spec's 520 px) when a readable pill fits beside that, else it
+                    // shrinks to its icon. Explicit, because Layout.preferredWidth is a size, not a stretch factor.
                     readonly property real free: headerRow.width - newButton.width - 2 * headerRow.spacing
+                    readonly property int crumbRoom: 140
+                    readonly property bool searchWide: headerRow.free - 140 >= headerRow.crumbRoom
 
                     anchors.fill: parent
                     anchors.leftMargin: 24
@@ -331,17 +341,59 @@ Item {
 
                     Row {
                         id: breadcrumb
+
+                        // "Library / folder / …" in Files (names from the cloud, plain text), the view's name elsewhere.
+                        readonly property var crumbs: LibraryModel.view !== "files" ? [
+                            {
+                                id: "",
+                                name: ({
+                                        favorites: qsTr("Favorites"),
+                                        tags: qsTr("Tags"),
+                                        trash: qsTr("Trash")
+                                    })[LibraryModel.view] ?? ""
+                            }
+                        ] : [
+                            {
+                                id: "",
+                                name: qsTr("Library")
+                            }
+                        ].concat(LibraryModel.breadcrumb.map((name, i) => ({
+                                    id: LibraryModel.breadcrumbIds[i],
+                                    name: name
+                                })))
+                        // Ancestors are elided at ancestorMax each and the current crumb takes the rest. When the
+                        // ancestors leave the current crumb less than crumbMin, they give way: the current crumb (elided)
+                        // and Back remain. O(depth), the depth bounded by E5 (64).
+                        readonly property int ancestorMax: 120
+                        readonly property int crumbMin: 80
+                        readonly property real backWidth: backButton.visible ? backButton.width + breadcrumb.spacing : 0
+                        readonly property real separatorWidth: Math.ceil(crumbFont.advanceWidth("/")) + 2 * breadcrumb.spacing
+                        readonly property real ancestorsWidth: {
+                            let w = 0;
+                            for (let i = 0; i + 1 < breadcrumb.crumbs.length; ++i)
+                                w += Math.min(breadcrumb.ancestorMax, Math.ceil(crumbFont.advanceWidth(breadcrumb.crumbs[i].name)) + 1) + breadcrumb.separatorWidth;
+                            return w;
+                        }
+                        readonly property bool showAncestors: breadcrumb.width - breadcrumb.backWidth - breadcrumb.ancestorsWidth >= breadcrumb.crumbMin
+                        readonly property real lastWidth: Math.max(0, breadcrumb.width - breadcrumb.backWidth - (breadcrumb.showAncestors ? breadcrumb.ancestorsWidth : 0))
+
                         objectName: "breadcrumb"
                         Layout.fillWidth: true
                         Layout.preferredWidth: 0
-                        Layout.minimumWidth: 0
+                        Layout.minimumWidth: headerRow.crumbRoom
                         Layout.fillHeight: true
                         spacing: 8
                         clip: true
                         Accessible.role: Accessible.Grouping
                         Accessible.name: qsTr("Breadcrumb")
 
+                        FontMetrics {
+                            id: crumbFont
+                            font: Theme.serif(22)
+                        }
+
                         PlButton {
+                            id: backButton
                             objectName: "backButton"
                             anchors.verticalCenter: parent.verticalCenter
                             visible: LibraryModel.view === "files" && LibraryModel.folderId !== ""
@@ -352,39 +404,23 @@ Item {
                             onClicked: LibraryModel.back()
                         }
                         Repeater {
-                            // "Library / folder / …": ancestors in ink2 and clickable, the current one in ink.
-                            model: LibraryModel.view !== "files" ? [
-                                {
-                                    id: "",
-                                    name: ({
-                                            favorites: qsTr("Favorites"),
-                                            tags: qsTr("Tags"),
-                                            trash: qsTr("Trash")
-                                        })[LibraryModel.view] ?? ""
-                                }
-                            ] : [
-                                {
-                                    id: "",
-                                    name: qsTr("Library")
-                                }
-                            ].concat(LibraryModel.breadcrumb.map((name, i) => ({
-                                        id: LibraryModel.breadcrumbIds[i],
-                                        name: name
-                                    })))
+                            // Ancestors in ink2 and clickable, the current one in ink.
+                            model: breadcrumb.crumbs
 
                             delegate: Row {
                                 id: crumb
 
                                 required property var modelData
                                 required property int index
-                                readonly property bool last: crumb.index === (LibraryModel.view !== "files" ? 0 : LibraryModel.breadcrumb.length)
+                                readonly property bool last: crumb.index === breadcrumb.crumbs.length - 1
 
                                 anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+                                visible: crumb.last || breadcrumb.showAncestors
                                 spacing: 8
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: crumb.index > 0
+                                    visible: crumb.index > 0 && breadcrumb.showAncestors
                                     text: "/"
                                     textFormat: Text.PlainText
                                     font: Theme.serif(22)
@@ -397,7 +433,7 @@ Item {
                                     objectName: "crumb" + crumb.index
                                     anchors.verticalCenter: parent.verticalCenter
                                     // A long folder name is elided rather than pushing the header apart.
-                                    width: Math.min(implicitWidth, 260)
+                                    width: Math.min(implicitWidth, crumb.last ? breadcrumb.lastWidth : breadcrumb.ancestorMax)
                                     implicitWidth: implicitContentWidth + leftPadding + rightPadding
                                     implicitHeight: implicitContentHeight + topPadding + bottomPadding
                                     padding: 0
@@ -431,12 +467,13 @@ Item {
                     PlTextField {
                         objectName: "searchPill"
                         property string disabledReason: Gates.search
-                        Layout.preferredWidth: Math.min(520, Math.max(140, headerRow.free * 0.55))
+                        Layout.preferredWidth: headerRow.searchWide ? Math.min(520, Math.max(140, Math.min(headerRow.free * 0.45, headerRow.free - headerRow.crumbRoom))) : Theme.controlHeightLarge
                         pill: true
                         iconName: "search"
                         enabled: false
-                        rightPadding: searchKeys.width + 24
-                        placeholderText: qsTr("Search or jump to a document…")
+                        rightPadding: headerRow.searchWide ? searchKeys.width + 24 : 0
+                        placeholderText: headerRow.searchWide ? qsTr("Search or jump to a document…") : ""
+                        accessibleName: qsTr("Search or jump to a document…")
                         Accessible.description: Gates.search
 
                         KeyCap {
@@ -445,6 +482,7 @@ Item {
                             anchors.right: parent.right
                             anchors.rightMargin: 12
                             anchors.verticalCenter: parent.verticalCenter
+                            visible: headerRow.searchWide
                             keys: SettingsModel.shortcut("search-palette")
                         }
                     }
@@ -704,11 +742,34 @@ Item {
                     }
                 }
 
-                // No currentIndex binding on either view: a view created with a current row positions to it before it
-                // has its width (one column), and keeps a shifted origin after the relayout. The delegates show the
-                // current row (`current`), and keyboard moves position the view themselves (positionAt).
+                // Each view's currentIndex follows LibraryModel.currentRow, so the view gives the current item the
+                // keyboard focus and assistive technology announces each move (M9). It follows only once the view has
+                // been laid out: a view that tracks a current row before it has its width (one column) keeps a
+                // shifted origin after the relayout. The Binding re-applies after a model change, which resets an item
+                // view's current index to 0.
+                Binding {
+                    target: grid
+                    property: "currentIndex"
+                    value: LibraryModel.currentRow
+                    when: grid.laidOut && grid.model !== null
+                    restoreMode: Binding.RestoreNone
+                }
+                Binding {
+                    target: list
+                    property: "currentIndex"
+                    value: LibraryModel.currentRow
+                    when: list.laidOut && list.model !== null
+                    restoreMode: Binding.RestoreNone
+                }
+
                 GridView {
                     id: grid
+
+                    property bool laidOut: false
+
+                    function markLaidOut() {
+                        grid.laidOut = true;
+                    }
 
                     readonly property int cols: Math.max(1, Math.floor((width + Theme.gridGap) / (Theme.cardMinWidth * LibraryModel.gridZoom + Theme.gridGap)))
 
@@ -721,7 +782,12 @@ Item {
                     anchors.bottomMargin: 28
                     visible: root.contentState === "grid"
                     clip: true
-                    model: LibraryModel
+                    // Only the view on screen is bound, so the hidden one makes no delegates (nor thumbnail requests).
+                    model: root.contentState === "grid" ? LibraryModel : null
+                    onWidthChanged: {
+                        if (grid.width > 0 && !grid.laidOut)
+                            Qt.callLater(grid.markLaidOut);
+                    }
                     reuseItems: true
                     cacheBuffer: cellHeight
                     cellWidth: Math.floor(width / cols)
@@ -751,6 +817,12 @@ Item {
                 ListView {
                     id: list
 
+                    property bool laidOut: false
+
+                    function markLaidOut() {
+                        list.laidOut = true;
+                    }
+
                     objectName: "libraryList"
                     anchors.fill: parent
                     anchors.leftMargin: 24
@@ -758,7 +830,11 @@ Item {
                     anchors.bottomMargin: 28
                     visible: root.contentState === "list"
                     clip: true
-                    model: LibraryModel
+                    model: root.contentState === "list" ? LibraryModel : null
+                    onWidthChanged: {
+                        if (list.width > 0 && !list.laidOut)
+                            Qt.callLater(list.markLaidOut);
+                    }
                     reuseItems: true
                     cacheBuffer: 400
                     spacing: 2
@@ -795,6 +871,7 @@ Item {
             Layout.minimumWidth: Theme.inspectorWidth
             Layout.maximumWidth: Theme.inspectorWidth
             Layout.fillHeight: true
+            exportAvailable: root.exportAvailable
             onExportRequested: docIds => root.exportRequested(docIds, "pdf")
         }
     }

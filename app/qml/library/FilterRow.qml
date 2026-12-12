@@ -6,8 +6,12 @@ import Paperline.Style
 import Paperline.Bridge
 
 // Filter row (spec §4.3; LIB-01 type filters with live counts, LIB-10 sort, LIB-11 layout, TAG-04 tag tabs and the
-// multi-tag filter). Every control writes LibraryModel; nothing here counts or sorts. The tag chips are a virtualised
-// strip (one tab stop, arrow keys and Space), so a library with thousands of tags creates only the visible chips.
+// multi-tag filter). Every control writes LibraryModel; nothing here counts or sorts.
+// Layout: the chips (or, in Tags, the tabs and the tag strip) sit on one line beside the sort and layout controls when
+// they fit; otherwise they take the whole first line and the sort and layout controls a second one. The chips never
+// wrap: the type chips and the tag chips are single horizontal strips that scroll (wheel, drag, and the focused chip is
+// kept in view). The tag strip is virtualised (one tab stop, arrow keys, Space), so a library with thousands of tags
+// creates only the visible chips.
 Item {
     id: filters
 
@@ -43,6 +47,14 @@ Item {
             text: qsTr("Date removed")
         }
     ] : [])
+    // Room around a chip for its keyboard focus ring.
+    readonly property int ring: Theme.focusWidth + Theme.focusOffset
+    // The narrowest tag strip worth showing beside the tabs (plan value): about two chips.
+    readonly property int stripMin: 120
+    readonly property real besideRight: filters.width - 48 - rightGroup.implicitWidth - 16
+    // What the chips need on one line: every type chip, or the tabs and the narrowest tag strip.
+    readonly property real leftNeed: filters.tagsView ? tagTabs.implicitWidth + 8 + filters.stripMin : typeRow.implicitWidth + 2 * filters.ring
+    readonly property bool twoLines: filters.leftNeed > filters.besideRight
 
     // TAG-04: several tags combine (a document or page must carry each).
     function toggleTag(name: string) {
@@ -55,147 +67,212 @@ Item {
         LibraryModel.selectedTags = tags;
     }
 
-    implicitHeight: Math.max(leftGroup.implicitHeight, rightGroup.implicitHeight) + 28
+    // Scrolls a horizontal strip so that `item` (one of its chips) is in view.
+    function reveal(strip: Flickable, item: Item) {
+        const x = item.mapToItem(strip.contentItem, 0, 0).x;
+        const most = Math.max(0, strip.contentWidth - strip.width);
+        if (x - filters.ring < strip.contentX)
+            strip.contentX = Math.max(0, x - filters.ring);
+        else if (x + item.width + filters.ring > strip.contentX + strip.width)
+            strip.contentX = Math.min(most, x + item.width + filters.ring - strip.width);
+    }
+
+    // A vertical wheel turn scrolls a horizontal strip (mice have no horizontal wheel).
+    function wheel(strip: Flickable, delta: real) {
+        const most = Math.max(0, strip.contentWidth - strip.width);
+        strip.contentX = Math.max(0, Math.min(most, strip.contentX - delta));
+    }
+
+    implicitHeight: filters.twoLines ? 14 + leftGroup.height + 8 + rightGroup.implicitHeight + 14 : Math.max(leftGroup.height, rightGroup.implicitHeight) + 28
     objectName: "filterRow"
     Accessible.role: Accessible.Grouping
     Accessible.name: qsTr("Filters")
 
-    Flow {
+    Item {
         id: leftGroup
-        x: 24
-        y: 14
-        width: Math.max(0, parent.width - rightGroup.width - 48 - 16)
-        spacing: 8
 
-        Flow {
+        objectName: "filterLeft"
+        x: 24
+        y: filters.twoLines ? 14 : 14 + Math.max(0, (rightGroup.implicitHeight - leftGroup.height) / 2)
+        width: Math.max(0, filters.twoLines ? filters.width - 48 : filters.besideRight)
+        height: filters.tagsView ? tagLine.height : typeStrip.height
+
+        Flickable {
+            id: typeStrip
+
             objectName: "typeChips"
             visible: !filters.tagsView
-            width: leftGroup.width
-            spacing: 8
+            width: parent.width
+            height: Theme.chipHeight + 2 * filters.ring
+            contentWidth: typeRow.implicitWidth + 2 * filters.ring
+            contentHeight: typeStrip.height
+            flickableDirection: Flickable.HorizontalFlick
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
 
-            Repeater {
-                model: [
+            // Vertical turns only: a touchpad's horizontal scroll is the strip's own.
+            WheelHandler {
+                orientation: Qt.Vertical
+                onWheel: event => filters.wheel(typeStrip, event.angleDelta.y / 2)
+            }
+
+            Row {
+                id: typeRow
+                x: filters.ring
+                y: filters.ring
+                spacing: 8
+
+                Repeater {
+                    model: [
+                        {
+                            value: "all",
+                            text: qsTr("All"),
+                            count: LibraryModel.countAll
+                        },
+                        {
+                            value: "notebooks",
+                            text: qsTr("Notebooks"),
+                            count: LibraryModel.countNotebooks
+                        },
+                        {
+                            value: "pdf",
+                            text: qsTr("PDF"),
+                            count: LibraryModel.countPdf
+                        },
+                        {
+                            value: "epub",
+                            text: qsTr("EPUB"),
+                            count: LibraryModel.countEpub
+                        },
+                        {
+                            value: "folders",
+                            text: qsTr("Folders"),
+                            count: LibraryModel.countFolders
+                        }
+                    ]
+
+                    delegate: Chip {
+                        id: typeChip
+
+                        required property var modelData
+
+                        objectName: "chip-" + typeChip.modelData.value
+                        text: typeChip.modelData.text
+                        count: typeChip.modelData.count
+                        // A checkable button (so assistive technology reads checkable and checked from it), whose
+                        // checked state the model decides: a click flips `checked` by itself, so the binding is put
+                        // back after the click (a second click on the active chip keeps it pressed).
+                        checked: LibraryModel.filter === typeChip.modelData.value
+                        onClicked: {
+                            LibraryModel.filter = typeChip.modelData.value;
+                            typeChip.checked = Qt.binding(() => LibraryModel.filter === typeChip.modelData.value);
+                        }
+                        onActiveFocusChanged: {
+                            if (typeChip.activeFocus)
+                                filters.reveal(typeStrip, typeChip);
+                        }
+                    }
+                }
+            }
+        }
+
+        Item {
+            id: tagLine
+
+            // The strip beside the tabs when it keeps its narrowest width there, else on its own line below them.
+            readonly property bool beside: leftGroup.width - tagTabs.implicitWidth - 8 >= filters.stripMin
+
+            visible: filters.tagsView
+            width: parent.width
+            height: tagLine.beside ? Math.max(tagTabs.implicitHeight, tagStrip.height) : tagTabs.implicitHeight + 8 + tagStrip.height
+
+            Segmented {
+                id: tagTabs
+                objectName: "tagTabs"
+                y: tagLine.beside ? (tagLine.height - tagTabs.implicitHeight) / 2 : 0
+                visible: filters.tagsView
+                tabs: true
+                accessibleName: qsTr("Tag view")
+                value: LibraryModel.tagTab
+                options: [
                     {
                         value: "all",
-                        text: qsTr("All"),
-                        count: LibraryModel.countAll
+                        text: qsTr("All")
                     },
                     {
-                        value: "notebooks",
-                        text: qsTr("Notebooks"),
-                        count: LibraryModel.countNotebooks
+                        value: "pages",
+                        text: qsTr("Pages (%1)").arg(LibraryModel.countTagPages)
                     },
                     {
-                        value: "pdf",
-                        text: qsTr("PDF"),
-                        count: LibraryModel.countPdf
-                    },
-                    {
-                        value: "epub",
-                        text: qsTr("EPUB"),
-                        count: LibraryModel.countEpub
-                    },
-                    {
-                        value: "folders",
-                        text: qsTr("Folders"),
-                        count: LibraryModel.countFolders
+                        value: "documents",
+                        text: qsTr("Documents (%1)").arg(LibraryModel.countTagDocuments)
                     }
                 ]
+                onActivated: value => LibraryModel.tagTab = value
+            }
+
+            ListView {
+                id: tagStrip
+
+                objectName: "tagChips"
+                x: tagLine.beside ? tagTabs.implicitWidth + 8 : 0
+                y: tagLine.beside ? (tagLine.height - tagStrip.height) / 2 : tagTabs.implicitHeight + 8
+                visible: filters.tagsView
+                width: tagLine.beside ? tagLine.width - tagTabs.implicitWidth - 8 : tagLine.width
+                height: Theme.chipHeight + 2 * filters.ring
+                orientation: ListView.Horizontal
+                spacing: 8
+                leftMargin: filters.ring
+                rightMargin: filters.ring
+                clip: true
+                reuseItems: true
+                boundsBehavior: Flickable.StopAtBounds
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                model: filters.tagsView ? LibraryModel.allTags : []
+                Keys.onSpacePressed: event => {
+                    if (tagStrip.currentItem)
+                        (tagStrip.currentItem as Chip).clicked();
+                    event.accepted = true;
+                }
+                Keys.onReturnPressed: event => {
+                    if (tagStrip.currentItem)
+                        (tagStrip.currentItem as Chip).clicked();
+                    event.accepted = true;
+                }
+                Accessible.role: Accessible.List
+                Accessible.name: qsTr("Tags")
+
+                // Vertical turns only: a touchpad's horizontal scroll is the strip's own.
+                WheelHandler {
+                    orientation: Qt.Vertical
+                    onWheel: event => filters.wheel(tagStrip, event.angleDelta.y / 2)
+                }
 
                 delegate: Chip {
+                    id: tagChip
+
                     required property var modelData
+                    required property int index
 
-                    objectName: "chip-" + modelData.value
-                    text: modelData.text
-                    count: modelData.count
-                    // The model decides what is pressed: a checkable button would flip itself on a click (and a
-                    // second click on the active filter would show it released while it still applies).
-                    checkable: false
-                    checked: LibraryModel.filter === modelData.value
-                    Accessible.checkable: true
-                    onClicked: LibraryModel.filter = modelData.value
-                }
-            }
-        }
+                    y: filters.ring
+                    text: tagChip.modelData.name
+                    count: tagChip.modelData.count
+                    // Checkable like the type chips; the selected tags decide `checked` (put back after a click). The
+                    // strip holds the keyboard: the current chip has the focus (the view gives it), so assistive
+                    // technology announces it, and the strip's own keys toggle it.
+                    checked: LibraryModel.selectedTags.indexOf(tagChip.modelData.name) >= 0
+                    focusPolicy: Qt.NoFocus
+                    onClicked: {
+                        tagStrip.currentIndex = tagChip.index;
+                        filters.toggleTag(tagChip.modelData.name);
+                        tagChip.checked = Qt.binding(() => LibraryModel.selectedTags.indexOf(tagChip.modelData.name) >= 0);
+                    }
 
-        Segmented {
-            id: tagTabs
-            objectName: "tagTabs"
-            visible: filters.tagsView
-            tabs: true
-            accessibleName: qsTr("Tag view")
-            value: LibraryModel.tagTab
-            options: [
-                {
-                    value: "all",
-                    text: qsTr("All")
-                },
-                {
-                    value: "pages",
-                    text: qsTr("Pages (%1)").arg(LibraryModel.countTagPages)
-                },
-                {
-                    value: "documents",
-                    text: qsTr("Documents (%1)").arg(LibraryModel.countTagDocuments)
-                }
-            ]
-            onActivated: value => LibraryModel.tagTab = value
-        }
-
-        ListView {
-            id: tagStrip
-
-            // Beside the tabs when there is room for a few chips, else on its own line.
-            readonly property real besideTabs: leftGroup.width - tagTabs.implicitWidth - leftGroup.spacing
-
-            objectName: "tagChips"
-            visible: filters.tagsView
-            width: tagStrip.besideTabs >= 160 ? tagStrip.besideTabs : leftGroup.width
-            height: Theme.chipHeight + 2 * (Theme.focusWidth + Theme.focusOffset)
-            orientation: ListView.Horizontal
-            spacing: 8
-            leftMargin: Theme.focusWidth + Theme.focusOffset
-            rightMargin: Theme.focusWidth + Theme.focusOffset
-            clip: true
-            reuseItems: true
-            boundsBehavior: Flickable.StopAtBounds
-            activeFocusOnTab: true
-            keyNavigationEnabled: true
-            model: filters.tagsView ? LibraryModel.allTags : []
-            Keys.onSpacePressed: event => {
-                if (tagStrip.currentItem)
-                    filters.toggleTag((tagStrip.currentItem as Chip).text);
-                event.accepted = true;
-            }
-            Keys.onReturnPressed: event => {
-                if (tagStrip.currentItem)
-                    filters.toggleTag((tagStrip.currentItem as Chip).text);
-                event.accepted = true;
-            }
-            Accessible.role: Accessible.List
-            Accessible.name: qsTr("Tags")
-
-            delegate: Chip {
-                id: tagChip
-
-                required property var modelData
-                required property int index
-
-                y: Theme.focusWidth + Theme.focusOffset
-                text: tagChip.modelData.name
-                count: tagChip.modelData.count
-                checkable: false
-                checked: LibraryModel.selectedTags.indexOf(tagChip.modelData.name) >= 0
-                focusPolicy: Qt.NoFocus
-                Accessible.checkable: true
-                onClicked: {
-                    tagStrip.currentIndex = tagChip.index;
-                    filters.toggleTag(tagChip.modelData.name);
-                }
-
-                PlButton.FocusRing {
-                    shown: tagStrip.activeFocus && tagStrip.currentIndex === tagChip.index
-                    baseRadius: tagChip.height / 2
+                    PlButton.FocusRing {
+                        shown: tagStrip.activeFocus && tagStrip.currentIndex === tagChip.index
+                        baseRadius: Theme.radiusPill
+                    }
                 }
             }
         }
@@ -203,9 +280,11 @@ Item {
 
     Row {
         id: rightGroup
+
+        objectName: "filterRight"
         anchors.right: parent.right
         anchors.rightMargin: 24
-        y: 14
+        y: filters.twoLines ? leftGroup.y + leftGroup.height + 8 : 14
         spacing: 8
 
         PlSelect {

@@ -19,10 +19,16 @@ Rectangle {
     readonly property int tagLimit: 200
     readonly property int chipLimit: 24
     readonly property int folderTagLimit: 12
-    // Bumped when the selection may have changed without selectionCount changing (a replaced selection keeps its
-    // count): the model's row signals carry those changes.
-    property int revision: 0
-    readonly property var summary: inspector.readSummary(inspector.revision, LibraryModel.selectionCount)
+    // Export works once E15's dialog is connected (LibraryScreen.exportAvailable); until then it says why it waits.
+    property bool exportAvailable: false
+    // How many times the summary was read (the tests check it is read only when the selection changes). A plain
+    // object, not a property: counting inside the summary binding must not make the count one of its dependencies.
+    readonly property var reads: ({
+            summary: 0
+        })
+    // CR-E6-2: re-read only when the selection's members or a selected item's summary change, never on the row
+    // signals of thumbnails or a sync.
+    readonly property var summary: inspector.readSummary(LibraryModel.selectionRevision)
     readonly property var documents: inspector.summary.filter(s => s.kind !== "folder")
     // Each document once: the Tags view can list a document and one of its pages.
     readonly property var documentIds: {
@@ -64,32 +70,12 @@ Rectangle {
                 }));
     }
 
-    // The model as the target of the row-signal Connections below.
-    readonly property var rowSignals: LibraryModel
-
     signal exportRequested(var docIds)
 
-    // The selection summary; the arguments are what the binding re-reads it on (selectionCount, and `revision` for a
-    // selection that changed without changing its count).
-    function readSummary(revision: int, count: int): var {
+    // The selection summary; the argument is what the binding re-reads it on. O(selected).
+    function readSummary(revision: int): var {
+        inspector.reads.summary += 1;
         return LibraryModel.selectionSummary();
-    }
-
-    // After row signals: re-read the summary only when it differs (the rows, their names or kinds), so the thumbnails
-    // arriving for the grid do not rebuild the selection list. O(selected).
-    function refresh() {
-        if (LibraryModel.selectionCount === 0 && inspector.summary.length === 0)
-            return;
-        const next = LibraryModel.selectionSummary();
-        const shown = inspector.summary;
-        let same = next.length === shown.length;
-        for (let i = 0; same && i < next.length; ++i) {
-            const a = next[i];
-            const b = shown[i];
-            same = a.docId === b.docId && a.pageId === b.pageId && a.name === b.name && a.kind === b.kind;
-        }
-        if (!same)
-            inspector.revision += 1;
     }
 
     objectName: "libraryInspector"
@@ -97,25 +83,6 @@ Rectangle {
     color: Theme.surface
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Inspector")
-
-    Connections {
-        // LibraryModel's row signals (QAbstractItemModel's). Through a var: qmllint cannot follow the bridge type's
-        // prototype chain to QObject (its QAbstractListModel base is not in the bridge module's imports).
-        target: inspector.rowSignals
-
-        function onDataChanged() {
-            Qt.callLater(inspector.refresh);
-        }
-        function onModelReset() {
-            Qt.callLater(inspector.refresh);
-        }
-        function onRowsInserted() {
-            Qt.callLater(inspector.refresh);
-        }
-        function onRowsRemoved() {
-            Qt.callLater(inspector.refresh);
-        }
-    }
 
     Rectangle {
         width: 1
@@ -213,7 +180,7 @@ Rectangle {
                                 readonly property bool folder: selected.modelData.kind === "folder"
                                 readonly property string metaText: {
                                     if (selected.folder)
-                                        return qsTr("Folder");
+                                        return qsTr("%n item(s)", "", selected.modelData.itemCount ?? 0);
                                     const pages = qsTr("%n page(s)", "", LibraryModel.detailsOf(selected.modelData.docId).pageCount ?? 0);
                                     const kind = ({
                                             pdf: qsTr("PDF"),
@@ -244,6 +211,7 @@ Rectangle {
                                 }
                                 Text {
                                     id: metaLabel
+                                    objectName: "selectedMeta" + selected.index
                                     anchors.right: parent.right
                                     anchors.rightMargin: 10
                                     anchors.verticalCenter: parent.verticalCenter
@@ -316,7 +284,8 @@ Rectangle {
                                 iconName: "share"
                                 text: qsTr("Export…")
                                 shortcutText: SettingsModel.shortcut("export")
-                                enabled: inspector.documentIds.length > 0
+                                enabled: inspector.exportAvailable && inspector.documentIds.length > 0
+                                disabledReason: inspector.exportAvailable ? qsTr("Select one or more documents to export") : Gates.exportUnavailable
                                 onClicked: inspector.exportRequested(inspector.documentIds)
                             }
                             PlButton {

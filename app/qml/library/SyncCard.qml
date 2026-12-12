@@ -67,7 +67,7 @@ Rectangle {
             visible: card.fetching
             width: parent.width
             height: 4
-            radius: height / 2
+            radius: Theme.radiusPill
             color: Theme.rule
             Accessible.role: Accessible.ProgressBar
             Accessible.name: syncLine.text
@@ -75,7 +75,7 @@ Rectangle {
             Rectangle {
                 width: parent.width * (card.fetching ? SyncStatus.fetchDone / SyncStatus.fetchTotal : 0)
                 height: parent.height
-                radius: height / 2
+                radius: Theme.radiusPill
                 color: Theme.accent
             }
         }

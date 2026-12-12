@@ -26,6 +26,9 @@ QtObject {
     readonly property string writeSchema: qsTr("Used once Paperline writes to the server (M3)")
     // DRAW-06/08: snapping, grid, guides and rulers are view tools of the M4 editor (spec §18.2 M4 row).
     readonly property string layoutTools: qsTr("Snapping, grid, guides and rulers arrive with editing (M4)")
+    // The library's Export controls until E15 connects the export dialog (controller ruling, E6 review M8: never a
+    // hollow control). Plan wording.
+    readonly property string exportUnavailable: qsTr("Export is not available yet.")
 
     // Message ids published by the bridge (part 1: E4's notice and pairing tables, E9's device table, E10's session
     // table) as translatable text (SET-02). Screens show these, never the bridge's English, so every visible string

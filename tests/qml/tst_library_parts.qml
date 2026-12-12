@@ -126,11 +126,13 @@ TestCase {
         const card = make("DocCard", {
             index: 0,
             model: row({
-                thumbSource: "image://thumb/11111111-2222-4333-8444-555555555555/cover/256"
+                // Any loadable URL: the card binds it unchanged (the thumbnail provider needs a paired account).
+                thumbSource: "qrc:/qt/qml/Paperline/Style/icons/folder.svg"
             }),
             zoom: 1
         });
         const image = findChild(card, "thumbnail");
+        compare(image.source.toString(), "qrc:/qt/qml/Paperline/Style/icons/folder.svg");
         verify(image.retainWhileLoading);
         verify(image.asynchronous);
         compare(image.sourceSize.width, 256);

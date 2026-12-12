@@ -91,6 +91,8 @@ Item {
     Accessible.name: card.model.name
     Accessible.description: [card.kindLabel, card.metaText, card.badge ? card.badge.text : ""].filter(s => s !== "").join(", ")
     Accessible.selectable: true
+    // The current item holds the keyboard focus in its view (LibraryScreen), and is announced as focused.
+    Accessible.focusable: true
     Accessible.selected: card.model.selected
 
     // Clicks (LIB-09: replace, Ctrl toggles, Shift extends), right clicks and double clicks (LIB-13). Declared first,
@@ -192,7 +194,7 @@ Item {
                     anchors.margins: 8
                     width: badgeRow.implicitWidth + 16
                     height: 26
-                    radius: height / 2
+                    radius: Theme.radiusPill
                     color: Theme.sheet
                     border.width: 1
                     border.color: card.badge !== null && card.badge.error ? Theme.err : Theme.rule
@@ -256,7 +258,7 @@ Item {
                     anchors.margins: 8
                     width: newText.implicitWidth + 12
                     height: 20
-                    radius: height / 2
+                    radius: Theme.radiusPill
                     color: Theme.accent
 
                     Text {

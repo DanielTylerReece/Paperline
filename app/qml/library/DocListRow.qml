@@ -136,6 +136,8 @@ Item {
     Accessible.name: listed.model.name
     Accessible.description: [listed.kindLabel, listed.countText, Gates.relativeDate(listed.model.modified), listed.badge ? listed.badge.text : ""].filter(s => s !== "").join(", ")
     Accessible.selectable: true
+    // The current item holds the keyboard focus in its view (LibraryScreen), and is announced as focused.
+    Accessible.focusable: true
     Accessible.selected: listed.model.selected
 
     // Clicks (LIB-09: replace, Ctrl toggles, Shift extends), right clicks and double clicks (LIB-13). Declared first,

@@ -322,6 +322,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Export is not available yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Offline</source>
         <translation type="unfinished"></translation>
     </message>
@@ -650,10 +654,6 @@
         <source>Clear selection</source>
         <translation type="unfinished"></translation>
     </message>
-    <message>
-        <source>Folder</source>
-        <translation type="unfinished"></translation>
-    </message>
     <message numerus="yes">
         <source>%n page(s)</source>
         <translation>
@@ -694,6 +694,10 @@
     </message>
     <message>
         <source>Export…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Select one or more documents to export</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -808,10 +812,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Opened the first %1 documents</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Breadcrumb</source>
         <translation type="unfinished"></translation>
     </message>
@@ -822,6 +822,13 @@
     <message>
         <source>Favorites</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Opened the first %n document(s)</source>
+        <translation>
+            <numerusform>Opened the first %n document</numerusform>
+            <numerusform>Opened the first %n documents</numerusform>
+        </translation>
     </message>
     <message>
         <source>Tags</source>

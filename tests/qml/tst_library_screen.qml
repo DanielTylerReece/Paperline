@@ -9,6 +9,9 @@ import Paperline.TestSeams
 // The library screen over a synthetic library (spec §4.3, LIB-01..16 in their M1 scope; Task E6). The seam library is
 // pl_format::fixtures::library(31, {notebooks: 24, pdfs: 8, epubs: 4, folders: 3}): the root of the Files view holds
 // 18 rows (2 folders, 13 notebooks, 2 EPUBs, a PDF), the Trash 3 documents, and the library 3 tags.
+// A filter or view change can print "DelegateModel::cancel: index out range": Qt's item view cancels a pending
+// asynchronous request for a cache-buffer row (the grid's one-row cacheBuffer) after the model has already shrunk
+// (QQuickItemViewPrivate::clear). It is Qt-internal and harmless; only the view on screen is bound to the model (M2).
 TestCase {
     id: testCase
     name: "LibraryScreen"
@@ -38,6 +41,7 @@ TestCase {
         LibraryModel.selectedTags = [];
         LibraryModel.tagTab = "all";
         LibraryModel.clearSelection();
+        LibraryModel.currentRow = -1;
         LibraryModel.zoomReset();
         tryVerify(() => LibraryModel.count >= 10, 10000);
         const component = Qt.createComponent("Paperline", "LibraryScreen", Component.PreferSynchronous);
@@ -106,10 +110,12 @@ TestCase {
         return firstRow(false, 0);
     }
 
-    function test_a_screen_made_with_a_current_row_starts_at_the_top() {
-        // Coming back from Settings makes a new screen while the model keeps its current row.
-        LibraryModel.currentRow = LibraryModel.count - 1;
-        compare(LibraryModel.currentRow, LibraryModel.count - 1);
+    function test_a_screen_made_with_a_current_row_shows_it_in_a_sound_layout() {
+        // Coming back from Settings makes a new screen while the model keeps its current row. The grid follows the
+        // current row only once laid out, so it scrolls to it with its origin intact (no one-column layout first).
+        const last = LibraryModel.count - 1;
+        LibraryModel.currentRow = last;
+        compare(LibraryModel.currentRow, last);
         screen.destroy();
         wait(0);
         const component = Qt.createComponent("Paperline", "LibraryScreen", Component.PreferSynchronous);
@@ -118,9 +124,280 @@ TestCase {
             height: 800
         });
         tryCompare(screen, "contentState", "grid");
+        tryCompare(grid(), "currentIndex", last);
+        compare(grid().originY, 0, "the origin is not shifted");
+        tryVerify(() => grid().itemAtIndex(last) !== null, 5000, "the grid scrolled to the current card");
+        const card = grid().itemAtIndex(last);
+        // The view scrolls to its current item with an animation: wait for the settled position.
+        tryVerify(() => card.y - grid().contentY >= 0 && card.y - grid().contentY + card.height <= grid().height + 1, 5000, "the current card is in view");
+        compare(card.x, (last % grid().cols) * grid().cellWidth, "laid out in the full column count");
+        grid().positionViewAtBeginning();
         tryVerify(() => grid().itemAtIndex(0) !== null);
-        compare(grid().contentY, grid().originY);
-        compare(grid().originY, 0);
+    }
+
+    // `item`'s rectangle in the screen's coordinates.
+    function rectOf(item: Item): var {
+        const p = item.mapToItem(screen, 0, 0);
+        return {
+            x: p.x,
+            y: p.y,
+            w: item.width,
+            h: item.height
+        };
+    }
+
+    function overlaps(a: var, b: var): bool {
+        return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    }
+
+    // The filter row and the header at the current size: nothing overlaps, the filter row is at most `lines` lines high
+    // (a line is a chip line), and the breadcrumb keeps a usable width.
+    function checkHeaderAndFilters(lines: int) {
+        waitForRendering(screen);
+        const row = findChild(screen, "filterRow");
+        const left = findChild(screen, "filterLeft");
+        const right = findChild(screen, "filterRight");
+        const line = Theme.chipHeight + 2 * (Theme.focusWidth + Theme.focusOffset);
+        verify(!overlaps(rectOf(left), rectOf(right)), "the chips and the sort controls do not overlap");
+        verify(row.height <= lines * line + (lines - 1) * 8 + 28 + 4, "filter row height " + row.height);
+        verify(rectOf(right).x + right.width <= rectOf(row).x + row.width, "the sort controls stay inside the row");
+        verify(rectOf(left).x + left.width <= rectOf(row).x + row.width, "the chips stay inside the row");
+        const tabs = findChild(screen, "tagTabs");
+        if (tabs.visible) {
+            verify(!overlaps(rectOf(tabs), rectOf(right)), "the tag tabs do not overlap the sort controls");
+            const chips = findChild(screen, "tagChips");
+            verify(chips.width >= 120, "the tag strip keeps room: " + chips.width);
+            verify(!overlaps(rectOf(chips), rectOf(right)));
+            verify(!overlaps(rectOf(chips), rectOf(tabs)));
+        } else {
+            verify(findChild(screen, "typeChips").height <= line, "the type chips are one line");
+        }
+        const crumbs = findChild(screen, "breadcrumb");
+        const pill = findChild(screen, "searchPill");
+        const main = findChild(screen, "splitMain");
+        verify(crumbs.width >= 140, "the breadcrumb has room: " + crumbs.width);
+        verify(rectOf(crumbs).x + crumbs.width <= rectOf(pill).x, "the breadcrumb ends before the search pill");
+        verify(rectOf(pill).x + pill.width <= rectOf(main).x, "the search pill ends before New notebook");
+        verify(pill.width <= 520);
+        const grid = findChild(screen, "libraryGrid");
+        verify(grid.height >= grid.cellHeight, "at least one row of cards shows: " + grid.height);
+    }
+
+    function test_the_header_and_filter_row_fit_the_minimum_window() {
+        screen.width = Theme.minWindowWidth;
+        screen.height = Theme.minWindowHeight;
+        checkHeaderAndFilters(2);
+        // The search pill is too narrow to read at this width: it shrinks to its icon, keeps its name and reason.
+        const pill = findChild(screen, "searchPill");
+        compare(pill.Accessible.name, "Search or jump to a document…");
+        compare(pill.disabledReason, Gates.search);
+        LibraryModel.view = "tags";
+        tryVerify(() => findChild(screen, "tagTabs").visible);
+        checkHeaderAndFilters(2);
+        LibraryModel.view = "files";
+        // Inside a folder: the current folder's crumb stays visible and elided within the breadcrumb.
+        tryVerify(() => firstRow(true, 0) >= 0, 5000, "the Files rows are back");
+        const folder = firstRow(true, 0);
+        LibraryModel.openFolder(cardAt(folder).model.docId);
+        tryCompare(LibraryModel.breadcrumb, "length", 1);
+        checkHeaderAndFilters(2);
+        const crumbs = findChild(screen, "breadcrumb");
+        const current = findChild(crumbs, "crumb1");
+        verify(current !== null && current.visible);
+        verify(current.width >= 40, "the current crumb is readable: " + current.width);
+        verify(rectOf(current).x + current.width <= rectOf(crumbs).x + crumbs.width + 0.5, "the current crumb ends inside the breadcrumb");
+        verify(rectOf(current).x >= rectOf(crumbs).x, "the current crumb starts inside the breadcrumb");
+    }
+
+    function test_the_header_and_filter_row_at_a_wide_window() {
+        screen.width = 1600;
+        screen.height = 900;
+        checkHeaderAndFilters(1);
+        const pill = findChild(screen, "searchPill");
+        verify(pill.width >= 240, "the search pill is a pill: " + pill.width);
+        verify(findChild(screen, "searchKeys").visible);
+        LibraryModel.view = "tags";
+        tryVerify(() => findChild(screen, "tagTabs").visible);
+        checkHeaderAndFilters(1);
+        LibraryModel.view = "files";
+        tryVerify(() => firstRow(true, 0) >= 0, 5000, "the Files rows are back");
+        const folder = firstRow(true, 0);
+        LibraryModel.openFolder(cardAt(folder).model.docId);
+        tryCompare(LibraryModel.breadcrumb, "length", 1);
+        waitForRendering(screen);
+        verify(findChild(findChild(screen, "breadcrumb"), "crumb0").visible, "there is room for the ancestors");
+    }
+
+    function test_export_is_disabled_until_export_is_connected() {
+        // Never a hollow control: until E15's dialog is connected (exportAvailable), every Export says why it waits.
+        compare(Gates.exportUnavailable, "Export is not available yet.");
+        compare(screen.exportAvailable, false);
+        const spy = createTemporaryObject(spyComponent, testCase, {
+            target: screen,
+            signalName: "exportRequested"
+        });
+        const row = firstDocumentRow();
+        mouseClick(cardAt(row), 20, 20, Qt.RightButton);
+        const menu = findChild(screen, "contextMenu");
+        tryCompare(menu, "opened", true);
+        compare(menu.items[1].action, "export");
+        verify(!menu.items[1].enabled);
+        compare(menu.items[1].reason, Gates.exportUnavailable);
+        menu.close();
+        tryCompare(menu, "opened", false);
+        tryVerify(() => findChild(screen, "action-export").visible);
+        verify(!findChild(screen, "action-export").enabled);
+        compare(findChild(screen, "action-export").disabledReason, Gates.exportUnavailable);
+        grid().forceActiveFocus();
+        keySequence(SettingsModel.shortcut("export"));
+        keySequence(SettingsModel.shortcut("export-rmdoc"));
+        compare(spy.count, 0);
+        tryCompare(findChild(screen, "libraryToasts"), "count", 2);
+    }
+
+    function test_the_inspector_reads_the_selection_only_when_it_changes() {
+        // CR-E6-2: the inspector follows LibraryModel.selectionRevision, not every row signal (thumbnails, sync).
+        const inspector = findChild(screen, "libraryInspector");
+        const row = firstDocumentRow();
+        LibraryModel.select(row, "replace");
+        tryVerify(() => findChild(screen, "selectionSummary").visible);
+        const revision = LibraryModel.selectionRevision;
+        const reads = inspector.reads.summary;
+        // A reorder, a zoom, a sync status change and the thumbnails arriving: no selection change.
+        LibraryModel.descending = !LibraryModel.descending;
+        verify(Seams.syncStatus('{"paired": true, "connected": true, "fetchDone": 1, "fetchTotal": 9}'));
+        LibraryModel.zoomIn();
+        wait(300);
+        waitForRendering(screen);
+        LibraryModel.descending = !LibraryModel.descending;
+        LibraryModel.zoomReset();
+        wait(300);
+        compare(LibraryModel.selectionRevision, revision, "no selection change, no revision");
+        compare(inspector.reads.summary, reads, "and no re-read");
+        // A replaced selection of the same size is a change.
+        LibraryModel.select(firstRow(false, row + 1), "replace");
+        verify(LibraryModel.selectionRevision !== revision);
+        tryVerify(() => inspector.reads.summary === reads + 1);
+    }
+
+    function test_a_selected_folder_lists_its_item_count() {
+        const folder = firstRow(true, 0);
+        const items = cardAt(folder).model.itemCount;
+        verify(items > 0, "the folder holds items");
+        LibraryModel.select(folder, "replace");
+        tryVerify(() => findChild(screen, "selectionSummary").visible);
+        compare(LibraryModel.selectionSummary()[0].itemCount, items);
+        tryCompare(findChild(screen, "selectedMeta0"), "text", items === 1 ? "1 item" : items + " items");
+    }
+
+    function test_hidden_views_hold_no_delegates() {
+        // M2: only the view on screen is bound to the model, so the hidden one makes no delegates (nor thumbnails).
+        const list = findChild(screen, "libraryList");
+        compare(list.count, 0);
+        compare(grid().count, LibraryModel.count);
+        LibraryModel.layoutMode = "list";
+        tryCompare(screen, "contentState", "list");
+        tryCompare(list, "count", LibraryModel.count);
+        compare(grid().count, 0);
+    }
+
+    function test_open_on_one_selected_folder_enters_that_folder() {
+        // M4: the selected folder, not the current row (which can be elsewhere after keyboard moves).
+        const folder = firstRow(true, 0);
+        const id = cardAt(folder).model.docId;
+        LibraryModel.select(folder, "replace");
+        LibraryModel.currentRow = firstDocumentRow();
+        screen.openSelected();
+        tryCompare(LibraryModel, "folderId", id);
+    }
+
+    function test_the_mouse_back_button_goes_up_one_folder() {
+        // LIB-02.
+        const folder = firstRow(true, 0);
+        LibraryModel.openFolder(cardAt(folder).model.docId);
+        tryVerify(() => LibraryModel.folderId !== "");
+        const crumbs = findChild(screen, "breadcrumb");
+        const p = crumbs.mapToItem(screen, crumbs.width / 2, 4);
+        mouseClick(screen, p.x, p.y, Qt.BackButton);
+        tryCompare(LibraryModel, "folderId", "");
+    }
+
+    function test_the_menu_key_and_shift_f10_open_the_context_menu() {
+        const row = firstDocumentRow();
+        cardAt(row);
+        grid().forceActiveFocus();
+        LibraryModel.currentRow = row;
+        const menu = findChild(screen, "contextMenu");
+        keyClick(Qt.Key_Menu);
+        tryCompare(menu, "opened", true);
+        compare(LibraryModel.selectionCount, 1, "the current row is selected");
+        menu.close();
+        tryCompare(menu, "opened", false);
+        grid().forceActiveFocus();
+        keyClick(Qt.Key_F10, Qt.ShiftModifier);
+        tryCompare(menu, "opened", true);
+        menu.close();
+        tryCompare(menu, "opened", false);
+        keyClick(Qt.Key_F10);
+        verify(!menu.opened, "F10 alone is not the menu key");
+    }
+
+    function test_open_opens_document_windows_up_to_the_limit() {
+        const before = WindowManager.openCount();
+        screen.openLimit = 1;
+        const first = firstDocumentRow();
+        const second = firstRow(false, first + 1);
+        LibraryModel.select(first, "replace");
+        LibraryModel.select(second, "toggle");
+        mouseClick(cardAt(second), 20, 20, Qt.RightButton);
+        const menu = findChild(screen, "contextMenu");
+        tryCompare(menu, "opened", true);
+        compare(menu.items[0].action, "open");
+        verify(menu.items[0].enabled);
+        menu.triggered(0);
+        menu.close();
+        tryVerify(() => WindowManager.openCount() === before + 1, 5000, "one window, the limit");
+        tryCompare(findChild(screen, "libraryToasts"), "count", 1, 1000, "the rest stayed closed, and the user is told");
+        WindowManager.closeAll();
+        tryVerify(() => WindowManager.openCount() === 0);
+        // The document window took the focus; window shortcuts need this window active again for later tests.
+        testCase.Window.window.requestActivate();
+        tryVerify(() => testCase.Window.window.active);
+    }
+
+    function test_an_empty_account_points_to_the_pairing_details() {
+        // ACC-03, live: a synced account with no documents.
+        verify(Seams.library(1, 0, 0, 0, 0));
+        tryCompare(LibraryModel, "emptyReason", "noDocuments", 10000);
+        tryCompare(screen, "contentState", "empty");
+        compare(findChild(screen, "emptyText").text, Gates.notice("emptyAccount"));
+        verify(findChild(screen, "checkPairing").visible);
+        // The library of the other tests again.
+        verify(Seams.library(31, 24, 8, 4, 3));
+        tryVerify(() => LibraryModel.count >= 10 && LibraryModel.emptyReason === "", 10000);
+    }
+
+    function test_the_keyboard_current_item_has_the_focus() {
+        // M9: arrow moves give the current card the keyboard focus, so assistive technology announces it.
+        grid().forceActiveFocus();
+        LibraryModel.currentRow = 0;
+        tryVerify(() => grid().itemAtIndex(0).activeFocus);
+        keyClick(Qt.Key_Right);
+        tryVerify(() => grid().itemAtIndex(1).activeFocus);
+        verify(!grid().itemAtIndex(0).activeFocus);
+        verify(grid().itemAtIndex(1).Accessible.focusable);
+        verify(grid().activeFocus, "the grid still holds the keys");
+        keyClick(Qt.Key_Right);
+        compare(LibraryModel.currentRow, 2, "the keys still reach the grid");
+        LibraryModel.layoutMode = "list";
+        tryCompare(screen, "contentState", "list");
+        const list = findChild(screen, "libraryList");
+        tryVerify(() => list.itemAtIndex(2) !== null);
+        list.forceActiveFocus();
+        tryVerify(() => list.itemAtIndex(2).activeFocus);
+        keyClick(Qt.Key_Down);
+        tryVerify(() => list.itemAtIndex(3).activeFocus);
+        verify(list.itemAtIndex(3).Accessible.focusable);
     }
 
     function test_type_chips_show_live_counts_and_filter() {
@@ -151,7 +428,16 @@ TestCase {
         LibraryModel.filter = "all";
         verify(!pdf.checked);
         verify(all.checked);
+        // A filter chip is a real checkable button, so the accessibility layer reads checkable and checked from the
+        // button itself (QQuickAbstractButton) and they agree with what the chip shows.
+        verify(pdf.checkable);
         verify(pdf.Accessible.checkable);
+        compare(pdf.Accessible.checked, false);
+        compare(all.Accessible.checked, true);
+        mouseClick(pdf);
+        mouseClick(pdf);
+        verify(pdf.checked);
+        compare(pdf.Accessible.checked, true);
     }
 
     function test_grid_and_list_layouts() {
@@ -201,7 +487,11 @@ TestCase {
             compare(action.disabledReason, Gates.library, id);
             compare(action.Accessible.description, Gates.library, id);
         }
-        verify(findChild(screen, "action-export").enabled, "export is read-only and works");
+        const exporting = findChild(screen, "action-export");
+        verify(!exporting.enabled, "export waits for its dialog (E15)");
+        compare(exporting.disabledReason, Gates.exportUnavailable);
+        screen.exportAvailable = true;
+        verify(exporting.enabled, "export is read-only and works once connected");
         const addTag = findChild(screen, "addTag");
         verify(!addTag.enabled);
         compare(addTag.disabledReason, Gates.library);
@@ -373,6 +663,7 @@ TestCase {
     }
 
     function test_context_menu_keeps_read_only_items_active() {
+        screen.exportAvailable = true;
         const row = firstDocumentRow();
         mouseClick(cardAt(row), 20, 20, Qt.RightButton);
         const menu = findChild(screen, "contextMenu");
@@ -412,6 +703,7 @@ TestCase {
 
     function test_context_menu_open_needs_something_to_open() {
         // Two folders: nothing to open in a window and nothing to export, and the menu says why.
+        screen.exportAvailable = true;
         const first = firstRow(true, 0);
         const second = firstRow(true, first + 1);
         verify(second > first, "the root holds two folders");
@@ -438,6 +730,7 @@ TestCase {
     }
 
     function test_context_menu_export_carries_the_selected_documents() {
+        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -454,6 +747,7 @@ TestCase {
     }
 
     function test_export_of_folders_only_explains_itself() {
+        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -483,10 +777,6 @@ TestCase {
     }
 
     function test_empty_view_texts() {
-        LibraryModel.view = "trash";
-        tryVerify(() => screen.contentState === "empty" || LibraryModel.count > 0);
-        if (LibraryModel.count === 0)
-            compare(findChild(screen, "emptyText").text, "Trash is empty");
         LibraryModel.view = "tags";
         LibraryModel.selectedTags = ["paperline-test-no-such-tag"];
         tryCompare(screen, "contentState", "empty");
@@ -515,6 +805,7 @@ TestCase {
         // Keyboard: the strip is one tab stop; Space toggles the current tag.
         chips.forceActiveFocus();
         chips.currentIndex = 0;
+        tryVerify(() => chip().activeFocus, 1000, "the current tag chip has the keyboard focus (and assistive technology follows it)");
         keyClick(Qt.Key_Space);
         compare(LibraryModel.selectedTags, [name]);
         keyClick(Qt.Key_Space);
@@ -594,6 +885,7 @@ TestCase {
     }
 
     function test_export_from_the_inspector_carries_the_selected_documents() {
+        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -638,6 +930,23 @@ TestCase {
     TestCase {
         name: "LibraryScreenBenchmarks"
         when: windowShown
+
+        // Its own library (the benchmarks may run before or after the outer case): a failed initTestCase skips the
+        // benchmarks, it does not loop. The library is emptied again afterwards, as the outer case does.
+        function initTestCase() {
+            verify(Seams.library(31, 24, 8, 4, 3));
+            verify(Seams.syncStatus(testCase.online));
+            LibraryModel.view = "files";
+            LibraryModel.openFolder("");
+            LibraryModel.filter = "all";
+            tryVerify(() => LibraryModel.count >= 10 && !LibraryModel.loading, 10000);
+        }
+
+        function cleanupTestCase() {
+            verify(Seams.syncStatus("{}"));
+            verify(Seams.library(1, 0, 0, 0, 0));
+            tryCompare(LibraryModel, "count", 0, 10000);
+        }
 
         function benchmark_LibraryScreen_filter_toggle() {
             LibraryModel.filter = "pdf";
