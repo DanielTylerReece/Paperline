@@ -53,6 +53,13 @@ bool Seams::canvas(const QString &json)
     return paperline::bridge::seam_canvas(utf8(text));
 }
 
+bool Seams::sessionState(const QString &docId, const QString &json)
+{
+    const std::string id = docId.toStdString();
+    const std::string text = json.toStdString();
+    return paperline::bridge::seam_session_state(utf8(id), utf8(text));
+}
+
 QString Seams::encryptedPdf()
 {
     const rust::String id = paperline::bridge::seam_encrypted_pdf();

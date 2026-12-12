@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Test seams for the C++ and QML tests (feature `test-seams`, CMake `PAPERLINE_TEST_SEAMS`): view
 //! state overrides and a synthetic library. Nothing here opens a network connection.
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use arc_swap::ArcSwapOption;
@@ -9,7 +10,14 @@ static SYNC: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static DEVICE: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static SETTINGS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static CANVAS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
-static LISTENERS: Mutex<Vec<Box<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
+/// `DocumentSession` overrides by document id (CR-E14-2), at most [`MAX_SESSION_OVERRIDES`].
+static SESSIONS: Mutex<BTreeMap<String, serde_json::Value>> = Mutex::new(BTreeMap::new());
+/// What a test override wakes; a listener that answers `false` is dropped (a session that went).
+type Listener = Box<dyn Fn() -> bool + Send + Sync>;
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
+
+/// Documents with a session override at once (a test overrides one or two).
+pub(crate) const MAX_SESSION_OVERRIDES: usize = 64;
 
 /// The `SyncStatus` override (E4 defines the fields), if a test set one.
 pub(crate) fn sync_override() -> Option<serde_json::Value> {
@@ -34,10 +42,61 @@ pub(crate) fn canvas_override() -> Option<serde_json::Value> {
     CANVAS.load_full().map(|v| (*v).clone())
 }
 
+/// The `DocumentSession` override of document `doc` (its id as `DocId` displays it), if a test set one (CR-E14-2:
+/// `logic::session::apply_session_override` applies it).
+#[allow(
+    dead_code,
+    reason = "read by DocumentSession's drain in test-seams builds"
+)]
+pub(crate) fn session_override(doc: &str) -> Option<serde_json::Value> {
+    SESSIONS.lock().ok()?.get(doc).cloned()
+}
+
+/// Sets (`Some`) or clears (`None`) the override of document `doc`, then wakes every listener, so every open session
+/// shows it. `false` when seams are off, or for a new document while [`MAX_SESSION_OVERRIDES`] are set.
+pub(crate) fn set_session_override(doc: &str, json: Option<serde_json::Value>) -> bool {
+    if !cfg!(feature = "test-seams") {
+        return false;
+    }
+    {
+        let Ok(mut map) = SESSIONS.lock() else {
+            return false;
+        };
+        match json {
+            Some(value) => {
+                if !map.contains_key(doc) && map.len() >= MAX_SESSION_OVERRIDES {
+                    return false;
+                }
+                map.insert(doc.to_owned(), value);
+            }
+            None => {
+                map.remove(doc);
+            }
+        }
+    }
+    notify();
+    true
+}
+
 /// Calls `f` whenever a test changes an override.
 pub(crate) fn on_override(f: Box<dyn Fn() + Send + Sync>) {
+    on_override_while(Box::new(move || {
+        f();
+        true
+    }));
+}
+
+/// Calls `f` whenever a test changes an override, until it answers `false` (then it is dropped).
+pub(crate) fn on_override_while(f: Listener) {
     if let Ok(mut l) = LISTENERS.lock() {
         l.push(f);
+    }
+}
+
+/// Wakes every listener, dropping those that are done.
+fn notify() {
+    if let Ok(mut l) = LISTENERS.lock() {
+        l.retain(|f| f());
     }
 }
 
@@ -56,11 +115,7 @@ pub(crate) fn set_override(which: Which, json: &str) -> bool {
         Which::Settings => SETTINGS.store(Some(std::sync::Arc::new(value))),
         Which::Canvas => CANVAS.store(Some(std::sync::Arc::new(value))),
     }
-    if let Ok(l) = LISTENERS.lock() {
-        for f in l.iter() {
-            f();
-        }
-    }
+    notify();
     true
 }
 

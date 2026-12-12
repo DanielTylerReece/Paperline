@@ -36,6 +36,10 @@ constexpr quint64 kWithRtlText = quint64(1) << 61;
 constexpr quint64 kWithTypedText = quint64(1) << 62;
 constexpr const char *kSeamTypedText = "270e9702-2c08-410e-8387-01bd078e2378";
 constexpr const char *kSeamRtl = "725dc867-043f-43e0-9b9b-da918fde91cf";
+// The dense-text PDF (E13 review M10; seams.rs WITH_DENSE_TEXT, id pinned by
+// tst_canvasinput_bench.cpp): one page holding "Paperline" thousands of times (E14's find test).
+constexpr quint64 kWithDenseText = quint64(1) << 60;
+constexpr const char *kSeamDense = "73f77caf-2489-4acd-9457-7d9d50f37210";
 // Page units per PDF point (226 dpi).
 constexpr qreal kUnitsPerPt = 226.0 / 72.0;
 // The canvas's size in the editor window.
@@ -101,7 +105,8 @@ class TestCanvasInput : public QObject
         return paperline::bridge::LibraryModelBase::instance();
     }
 
-    // The first LibraryModel row of that kind (role Qt::UserRole + 3), not the right-to-left PDF.
+    // The first LibraryModel row of that kind (role Qt::UserRole + 3), not the right-to-left or the
+    // dense PDF.
     QString docOfKind(const QString &kind) const
     {
         auto *model = library();
@@ -109,7 +114,7 @@ class TestCanvasInput : public QObject
             const QModelIndex index = model->index(row, 0, {});
             const QString id = model->data(index, Qt::UserRole + 1).toString();
             if (model->data(index, Qt::UserRole + 3).toString() == kind
-                && id != QLatin1String(kSeamRtl)) {
+                && id != QLatin1String(kSeamRtl) && id != QLatin1String(kSeamDense)) {
                 return id;
             }
         }
@@ -240,10 +245,11 @@ private slots:
         for (const char *scheme : {"http", "https", "mailto"}) {
             QDesktopServices::setUrlHandler(QString::fromLatin1(scheme), &m_urls, "open");
         }
-        QVERIFY(paperline::bridge::seam_library(13 | kWithTypedText | kWithRtlText, 1, 1, 0, 0));
+        QVERIFY(paperline::bridge::seam_library(
+            13 | kWithTypedText | kWithRtlText | kWithDenseText, 1, 1, 0, 0));
         QTRY_VERIFY_WITH_TIMEOUT(!docOfKind(QStringLiteral("pdf")).isEmpty()
                 && listed(QString::fromLatin1(kSeamTypedText))
-                && listed(QString::fromLatin1(kSeamRtl)),
+                && listed(QString::fromLatin1(kSeamRtl)) && listed(QString::fromLatin1(kSeamDense)),
             10000);
         m_windows = std::make_unique<WindowManager>(&m_engine, nullptr);
     }
@@ -675,6 +681,101 @@ private slots:
         // Closing the find removes the highlight.
         QMetaObject::invokeMethod(m_session, "closeFind");
         QTRY_COMPARE_WITH_TIMEOUT(m_canvas->findOverlayQuads(), 0, 10000);
+    }
+
+    // E14 (E13 report concern 1): find shows the CURRENT hit, not the first of its page. Two
+    // typed-text hits far apart on one page ("Synthetic notebook" at the top, "Plain synthetic body
+    // text" further down); at the highest zoom they are never in view together, so each move must
+    // scroll.
+    void the_current_typed_hit_is_scrolled_into_view_not_the_first()
+    {
+        QVERIFY(openOnCanvas(QString::fromLatin1(kSeamTypedText)));
+        QVERIFY(typedLaidOut(10));
+        m_canvas->fit(QStringLiteral("width"));
+        m_canvas->zoomAt(64.0, QPointF(0, 0)); // clamped to the highest zoom
+        QMetaObject::invokeMethod(
+            m_session, "find", Q_ARG(QString, QStringLiteral("synthetic")), Q_ARG(bool, true));
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findCount").toInt(), 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findIndex").toInt(), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_canvas->backend()->text_find_hits(0).size(), std::size_t(2), 10000);
+        const auto hits = m_canvas->backend()->text_find_hits(0);
+        const auto rectOf = [&](std::size_t i) {
+            const auto rects = m_canvas->textLayout().rects(
+                int(hits[i].paragraph), int(hits[i].start), int(hits[i].len));
+            return rects.empty() ? QRectF() : rects.front();
+        };
+        const QRectF first = rectOf(0);
+        const QRectF second = rectOf(1);
+        QVERIFY(first.isValid() && second.isValid());
+        // A hit is shown when some of it is in view (ensureVisible leaves a hit wider than the view
+        // where it already covers the view).
+        const auto shown = [this](const QRectF &r) {
+            const QRectF item(
+                m_canvas->pageToItem(r.topLeft()), m_canvas->pageToItem(r.bottomRight()));
+            return QRectF(0, 0, kWidth, kHeight).intersects(item.normalized());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(shown(first), 10000);
+        QVERIFY2(!shown(second), "the two hits are never in view together at this zoom");
+        QCOMPARE(m_session->property("findHitOrdinal").toInt(), 0);
+        QMetaObject::invokeMethod(m_session, "findNext");
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findIndex").toInt(), 2, 10000);
+        QCOMPARE(m_session->property("findHitPage").toInt(), 0);
+        QCOMPARE(m_session->property("findHitOrdinal").toInt(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(shown(second), 10000);
+        QVERIFY(!shown(first));
+        QMetaObject::invokeMethod(m_session, "findPrev");
+        QTRY_VERIFY_WITH_TIMEOUT(shown(first), 10000);
+        QVERIFY(!shown(second));
+        // Moving to the only hit again shows it again after the view moved away from it.
+        QMetaObject::invokeMethod(
+            m_session, "find", Q_ARG(QString, QStringLiteral("notebook")), Q_ARG(bool, true));
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findCount").toInt(), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_canvas->backend()->text_find_hits(0).size(), std::size_t(1), 10000);
+        const auto only = m_canvas->backend()->text_find_hits(0);
+        const auto onlyRects = m_canvas->textLayout().rects(
+            int(only[0].paragraph), int(only[0].start), int(only[0].len));
+        QVERIFY(!onlyRects.empty());
+        QTRY_VERIFY_WITH_TIMEOUT(shown(onlyRects.front()), 10000);
+        m_canvas->scrollBy(0, 1e6);
+        QVERIFY(!shown(onlyRects.front()));
+        QMetaObject::invokeMethod(m_session, "findNext");
+        QTRY_VERIFY_WITH_TIMEOUT(shown(onlyRects.front()), 10000);
+        QCOMPARE(m_session->property("findIndex").toInt(), 1);
+    }
+
+    // The same for PDF hits: a page of the dense seam PDF holds "Paperline" hundreds of times (512
+    // kept, CA46); the last kept hit is far from the first at four times the page width.
+    void the_current_pdf_hit_is_scrolled_into_view_not_the_first()
+    {
+        QVERIFY(openOnCanvas(QString::fromLatin1(kSeamDense)));
+        m_canvas->fit(QStringLiteral("width"));
+        m_canvas->zoomAt(4.0, QPointF(0, 0));
+        QMetaObject::invokeMethod(
+            m_session, "find", Q_ARG(QString, QStringLiteral("Paperline")), Q_ARG(bool, true));
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findCount").toInt(), 512, 60000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_canvas->backend()->find_quads(0).size(), std::size_t(512), 10000);
+        const auto centre = [this](std::size_t i) {
+            const auto quads = m_canvas->backend()->find_quads(0);
+            if (i >= quads.size()) {
+                return QPointF(qQNaN(), qQNaN());
+            }
+            const auto &p = quads[i].p;
+            return m_canvas->pageToItem(
+                QPointF((p[0] + p[2] + p[4] + p[6]) / 4.0, (p[1] + p[3] + p[5] + p[7]) / 4.0));
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(inView(centre(0)), 10000);
+        QVERIFY2(
+            !inView(centre(511)), "the first and the last kept hit are never in view together");
+        QMetaObject::invokeMethod(m_session, "findPrev"); // before the first: the last
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findIndex").toInt(), 512, 10000);
+        QCOMPARE(m_session->property("findHitOrdinal").toInt(), 511);
+        QTRY_VERIFY_WITH_TIMEOUT(inView(centre(511)), 10000);
+        QVERIFY(!inView(centre(0)));
+        QMetaObject::invokeMethod(m_session, "findNext");
+        QTRY_VERIFY_WITH_TIMEOUT(inView(centre(0)), 10000);
     }
 
     void ensure_visible_scrolls_the_smallest_amount()

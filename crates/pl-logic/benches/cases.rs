@@ -1355,6 +1355,13 @@ macro_rules! cases {
             // --- end e12 ---
             // --- e13: canvas input ---
             // --- end e13 ---
+            // --- e14: editor seams ---
+            session_apply_session_override => pl_logic::logic::session::apply_session_override {
+                // The window test's state override: a state, a download count and one Info key.
+                setup: (pl_logic::logic::session::SessionView::default(), serde_json::json!({"state": "downloading", "downloadDone": 1, "downloadTotal": 3, "docInfo": {"approximateTextLayout": "true"}})),
+                run: |p: &mut (pl_logic::logic::session::SessionView, serde_json::Value)| { pl_logic::logic::session::apply_session_override(&mut p.0, &p.1); assert_eq!(p.0.state, "downloading"); },
+            }
+            // --- end e14 ---
             // --- e15: export ---
             // --- end e15 ---
         }

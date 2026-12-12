@@ -249,6 +249,11 @@ impl FindState {
         self.hit_total
     }
 
+    /// The current hit: its page and its place among that page's hits (0-based), E14's reveal.
+    pub(crate) fn current(&self) -> Option<(u32, u32)> {
+        self.current
+    }
+
     /// The current hit's 1-based position among the hits in page order.
     pub fn index(&self) -> Option<u32> {
         let (page, ordinal) = self.current?;

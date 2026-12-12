@@ -49,7 +49,7 @@ constexpr qreal kArrowPx = 64.0;
 // A press and release at most this far apart (logical px) are a click; a move further starts a
 // drag (a selection on text, else a pan).
 constexpr qreal kClickSlop = 4.0;
-// A find hit's page and quads are waited for at most this long.
+// The current find hit's page and geometry are waited for at most this long.
 constexpr qint64 kRevealWithinMs = 5000;
 // A URL scheme is logged at most this long.
 constexpr qsizetype kSchemeLogChars = 16;
@@ -217,7 +217,11 @@ void CanvasInput::onSessionChanged()
                 metaObject()->method(metaObject()->indexOfSlot(slot))));
         }
     };
-    connectTo("findIndexChanged()", "onFindIndexChanged()");
+    // E10 publishes the current hit (its page and its place among the page's hits) before
+    // findIndex, and signals a move to the same hit again.
+    connectTo("findIndexChanged()", "onFindChanged()");
+    connectTo("findHitPageChanged()", "onFindChanged()");
+    connectTo("findHitOrdinalChanged()", "onFindChanged()");
     connectTo("renderReady()", "tryReveal()");
 }
 
@@ -283,7 +287,7 @@ void CanvasInput::onWindowChanged(QQuickWindow *window)
 
 // --- find (VIEW-15)
 
-void CanvasInput::onFindIndexChanged()
+void CanvasInput::onFindChanged()
 {
     if (m_session == nullptr || m_session->property("findIndex").toInt() <= 0) {
         // The find closed (or found nothing): the view goes back to the pan-locked column.
@@ -348,27 +352,51 @@ void CanvasInput::tryReveal()
         m_revealPending = false;
         return;
     }
-    // E10 moves the session to the hit's page first; the canvas follows a moment later.
-    if (m_session != nullptr && m_session->property("currentPage").toInt() != m_canvas->page()) {
+    if (m_session == nullptr) {
         return;
     }
+    // The current hit: its page and its place among that page's hits (E10's findHitPage and
+    // findHitOrdinal), the index of its quad, or of its typed-text hit, in what the session
+    // published for the page. E10 moves the session to the hit's page first; the canvas follows a
+    // moment later. A hit on another page that the session does not move to (a find's first hit
+    // before any Next) is not revealed here.
+    const int hitPage = m_session->property("findHitPage").toInt();
+    const int ordinal = m_session->property("findHitOrdinal").toInt();
+    if (hitPage < 0 || ordinal < 0 || hitPage != m_canvas->page()
+        || m_session->property("currentPage").toInt() != m_canvas->page()) {
+        return;
+    }
+    const auto at = std::size_t(ordinal);
     const quint32 page = quint32(m_canvas->page());
     const rust::Vec<QuadF> quads = m_canvas->backend()->find_quads(page);
     if (!quads.empty()) {
+        // Past the quads the session kept (CA65: at most 10,000 across the document), the page is
+        // shown and the hit is not drawn: nothing to scroll to.
         m_revealPending = false;
-        reveal(boundsOf(quads[0]));
+        if (at < quads.size()) {
+            reveal(boundsOf(quads[at]));
+        }
         return;
     }
     if (!m_canvas->typedTextCurrent()) {
         return; // the typed hits' rectangles come with the layout (textLaidOut)
     }
     const auto hits = m_canvas->backend()->text_find_hits(page);
-    if (hits.empty() || hits[0].paragraph > quint32(INT_MAX) || hits[0].start > quint32(INT_MAX)
-        || hits[0].len > quint32(INT_MAX)) {
+    if (hits.empty()) {
         return;
     }
-    const std::vector<QRectF> rects = m_canvas->textLayout().rects(
-        int(hits[0].paragraph), int(hits[0].start), int(hits[0].len));
+    if (at >= hits.size()) {
+        m_revealPending = false; // not kept: nothing drawn to scroll to
+        return;
+    }
+    const auto &hit = hits[at];
+    if (hit.paragraph > quint32(INT_MAX) || hit.start > quint32(INT_MAX)
+        || hit.len > quint32(INT_MAX)) {
+        m_revealPending = false;
+        return;
+    }
+    const std::vector<QRectF> rects
+        = m_canvas->textLayout().rects(int(hit.paragraph), int(hit.start), int(hit.len));
     if (!rects.empty()) {
         m_revealPending = false;
         reveal(rects.front());
@@ -641,8 +669,10 @@ bool CanvasInput::touch(QTouchEvent *event)
 void CanvasInput::tap(QPointF itemPoint)
 {
     // A one-finger tap is a click without hover: it clears the selection and goes to an internal
-    // link's page. A URL is previewed first (linkHovered: VIEW-09 opens URLs after a preview) and
-    // opened by a second tap on the same link.
+    // link's page. A URL is previewed first (linkHovered: the window's LinkPreview shows where it
+    // goes; VIEW-09 opens URLs after a preview of the target) and opened by a second tap on the
+    // same link. Settled by E14: a touch screen has no hover to preview with, so the first tap is
+    // the preview; a tap elsewhere withdraws it.
     clearSelection();
     const Link link = linkAt(itemPoint);
     if (link.kind == 2 && !(link == m_hover)) {

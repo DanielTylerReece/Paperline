@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtTest
+import Paperline
+import Paperline.Style
+import Paperline.Bridge
+import Paperline.TestSeams
+
+// The document window over a synthetic notebook (spec §4.4; Task E14). WindowManager opens it as the app does. The
+// file installs its own seam library and empties it again at the end, so the order of the test files does not matter.
+TestCase {
+    id: testCase
+    name: "EditorWindow"
+    when: windowShown
+
+    property var win: null
+    property string docId: ""
+
+    component RowItem: Item {
+        required property string docId
+        required property string kind
+        required property int pageCount
+    }
+
+    Repeater {
+        id: rows
+        model: LibraryModel
+        delegate: RowItem {}
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {}
+    }
+
+    // The texts of the toasts `host` shows now (ToastHost keeps them in its delegates).
+    function toastTexts(host: Item): var {
+        const out = [];
+        const walk = item => {
+            for (const child of item.children) {
+                if (child.persistent !== undefined && child.actionText !== undefined)
+                    out.push(child.text);
+                walk(child);
+            }
+        };
+        walk(host);
+        return out;
+    }
+
+    // The notebook of the library with the most pages ("" while the library shows none).
+    function longestNotebook(): string {
+        let best = "";
+        let pages = 0;
+        for (let i = 0; i < rows.count; ++i) {
+            const row = rows.itemAt(i) as RowItem;
+            if (row && row.kind === "notebook" && row.pageCount > pages) {
+                best = row.docId;
+                pages = row.pageCount;
+            }
+        }
+        return best;
+    }
+
+    function initTestCase() {
+        verify(Seams.library(41, 3, 1, 1, 0));
+        LibraryModel.view = "files";
+        LibraryModel.openFolder("");
+        LibraryModel.filter = "all";
+        tryVerify(() => !LibraryModel.loading && testCase.longestNotebook() !== "", 10000);
+        testCase.docId = testCase.longestNotebook();
+    }
+
+    function init() {
+        WindowManager.openDocument(testCase.docId);
+        tryVerify(() => WindowManager.windowFor(testCase.docId) !== null, 5000);
+        win = WindowManager.windowFor(testCase.docId);
+        tryCompare(win.session, "state", "ready", 10000);
+        // Every test starts at the same size (a window's size is saved and restored per document).
+        win.width = 1400;
+        win.height = 900;
+        tryVerify(() => win.width === 1400 && win.height === 900, 5000);
+        win.requestActivate();
+        tryVerify(() => win.active, 5000);
+    }
+
+    function cleanup() {
+        verify(Seams.sessionState(testCase.docId, ""));
+        verify(Seams.canvas("{}"));
+        SettingsModel.resetShortcuts();
+        if (win !== null)
+            win.session.close();
+        tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
+        win = null;
+    }
+
+    function cleanupTestCase() {
+        WindowManager.closeAll();
+        if (testCase.docId !== "")
+            verify(Seams.sessionState(testCase.docId, ""));
+        verify(Seams.library(1, 0, 0, 0, 0));
+        tryCompare(LibraryModel, "count", 0, 10000);
+        // The test window takes the focus back: later files' window shortcuts need it.
+        const window = testCase.Window.window;
+        if (window) {
+            window.requestActivate();
+            tryVerify(() => window.active, 5000);
+        }
+    }
+
+    function test_title_header_and_minimum_size() {
+        compare(win.title, "Paperline — " + win.session.title);
+        compare(findChild(win.contentItem, "pageStatus").text, "Page 1 of " + win.session.pageCount + " · Read-only");
+        compare(findChild(win.contentItem, "documentTitle").text, win.session.title);
+        compare(win.minimumWidth, Theme.minWindowWidth);
+        compare(win.minimumHeight, Theme.minWindowHeight);
+    }
+
+    // CA39: a page past pl-render's ink budget shows the partial-page notice (E11 `pagePartial`; the canvas seam
+    // stands in for a 24 MiB page).
+    function test_partial_page_notice() {
+        const notice = findChild(win.contentItem, "pagePartialText");
+        verify(!notice.visible);
+        verify(Seams.canvas('{"pagePartial": true}'));
+        tryVerify(() => notice.visible, 3000);
+        compare(notice.text, "This page has more ink than Paperline draws at once; part of it is not shown");
+        verify(Seams.canvas('{"pagePartial": false}'));
+        tryVerify(() => !notice.visible, 3000);
+    }
+
+    function test_canvas_bindings() {
+        const canvas = findChild(win.contentItem, "canvas");
+        compare(canvas.highlightColor, Theme.pageHighlight);
+        compare(canvas.selectionColor, Theme.pageSelection);
+        compare(canvas.paperInk, Theme.paperInk);
+        compare(canvas.session, win.session);
+        compare(canvas.Accessible.name, "Page 1 of " + win.session.pageCount);
+        verify(canvas.activeFocus, "the page has the keyboard when the window opens");
+        // The zoom group shows the canvas's zoom (1.0 = 100 %) and drives it.
+        canvas.zoomReset();
+        compare(findChild(win.contentItem, "zoomLabel").text, "100%");
+        mouseClick(findChild(win.contentItem, "zoomIn"));
+        verify(canvas.zoom > 1.0);
+        compare(findChild(win.contentItem, "zoomLabel").text, Math.round(canvas.zoom * 100) + "%");
+        mouseClick(findChild(win.contentItem, "fitButton"));
+        // A popup is a child of the window, not of its content item.
+        const menu = findChild(win, "fitMenu");
+        tryCompare(menu, "opened", true);
+        menu.triggered(1);
+        compare(canvas.fitMode, "width");
+        tryCompare(findChild(win.contentItem, "fitButton"), "text", "Fit width");
+    }
+
+    function test_responsive_defaults() {
+        compare(win.panelDefaults(1200).tray, "tray");
+        compare(win.panelDefaults(1200).inspector, "open");
+        compare(win.panelDefaults(1000).tray, "tray");
+        compare(win.panelDefaults(1000).inspector, "strip");
+        compare(win.panelDefaults(900).tray, "rail");
+        compare(win.panelDefaults(900).inspector, "strip");
+        compare(win.panelDefaults(1100).inspector, "open");
+        compare(win.panelDefaults(960).tray, "tray");
+    }
+
+    // Spec §4.1: the defaults follow the window's width until the user sets a panel explicitly (persisted per window,
+    // then it overrides them); the window's restored size counts, not only its first one.
+    function test_panels_follow_the_width_until_set() {
+        win.panelsChosen = false;
+        win.width = 900;
+        tryVerify(() => win.trayMode === "rail" && win.inspectorMode === "strip", 2000);
+        win.width = 1200;
+        tryVerify(() => win.trayMode === "tray" && win.inspectorMode === "open", 2000);
+        win.toggleInspector();
+        verify(win.panelsChosen);
+        compare(win.session.inspectorState, "strip");
+        win.width = 900;
+        tryCompare(win, "width", 900);
+        compare([win.trayMode, win.inspectorMode], ["tray", "strip"], "an explicit choice is kept");
+    }
+
+    function test_panel_shortcuts_cycle_and_persist() {
+        win.trayMode = "tray";
+        win.inspectorMode = "open";
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keySequence("Ctrl+\\");
+        compare(win.trayMode, "rail");
+        compare(win.session.trayState, "rail");
+        verify(findChild(win.contentItem, "toolRail").visible);
+        keySequence("Ctrl+Shift+\\");
+        compare(win.panelState, "focus");
+        verify(findChild(win.contentItem, "inspectorStrip").visible);
+        keySequence("Ctrl+Shift+\\");
+        compare(win.inspectorMode, "open");
+        keySequence("Ctrl+Alt+\\");
+        compare(win.panelState, "focus");
+        keySequence("Ctrl+Alt+\\");
+        compare(win.panelState, "rail", "focus toggles back to the previous state");
+        compare(win.session.inspectorState, "open");
+        // The collapsed panels finish collapsing (160 ms, OutCubic; none under reduced motion).
+        tryVerify(() => !findChild(win.contentItem, "toolTray").visible, 2000);
+        tryVerify(() => !findChild(win.contentItem, "inspectorStrip").visible, 2000);
+        // The window's panels are persisted: a new window of the document opens with them.
+        win.session.close();
+        tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
+        win = null;
+        init();
+        compare([win.trayMode, win.inspectorMode], ["rail", "open"]);
+        verify(win.panelsChosen);
+        win.setPanels("tray", "open");
+    }
+
+    function test_tray_rail_and_strip_buttons() {
+        win.setPanels("tray", "open");
+        // Each click waits for the panels to finish moving (a slot that is still opening is clipped).
+        const settled = () => tryVerify(() => findChild(win.contentItem, "toolTray").visible !== findChild(win.contentItem, "toolRail").visible && findChild(win.contentItem, "editorInspector").visible !== findChild(win.contentItem, "inspectorStrip").visible, 2000);
+        settled();
+        mouseClick(findChild(win.contentItem, "collapseTray"));
+        compare(win.trayMode, "rail");
+        settled();
+        mouseClick(findChild(win.contentItem, "expandTray"));
+        compare(win.trayMode, "tray");
+        settled();
+        mouseClick(findChild(win.contentItem, "collapseInspector"));
+        compare(win.inspectorMode, "strip");
+        settled();
+        const strip = findChild(win.contentItem, "inspectorStrip");
+        compare(strip.Accessible.name, "Expand inspector");
+        mouseClick(strip);
+        compare(win.inspectorMode, "open");
+        // The strip is keyboard-operable.
+        win.setPanels("tray", "strip");
+        strip.forceActiveFocus(Qt.TabFocusReason);
+        keyClick(Qt.Key_Space);
+        compare(win.inspectorMode, "open");
+    }
+
+    function test_tools_are_present_and_disabled() {
+        win.trayMode = "tray";
+        const select = findChild(win.contentItem, "tool-select");
+        verify(!select.enabled);
+        compare(select.disabledReason, Gates.ink);
+        compare(findChild(win.contentItem, "tool-text").disabledReason, win.pdfPage ? Gates.pdfText : Gates.text);
+        compare(findChild(win.contentItem, "tool-image").disabledReason, Gates.images);
+        compare(select.shortcutText, SettingsModel.shortcut("tool-select"));
+        compare(select.shortcutText, "V");
+        // A tool key says why it does nothing (a toast), and the tooltip follows a rebinding.
+        const toasts = findChild(win.contentItem, "editorToasts");
+        const before = toasts.count;
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keyClick(Qt.Key_V);
+        tryCompare(toasts, "count", before + 1);
+        compare(SettingsModel.setShortcut("tool-select", "Shift+V"), "");
+        // The tool rows are made again from the new tools list.
+        tryVerify(() => findChild(win.contentItem, "tool-select").shortcutText === "Shift+V");
+    }
+
+    function test_gated_actions_say_why() {
+        const toasts = findChild(win.contentItem, "editorToasts");
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        let n = toasts.count;
+        keySequence("Ctrl+Z");
+        tryCompare(toasts, "count", n + 1);
+        verify(testCase.toastTexts(toasts).indexOf(Gates.history) >= 0);
+        keySequence("Ctrl+K");
+        verify(testCase.toastTexts(toasts).indexOf(Gates.search) >= 0);
+        keySequence("Ctrl+T");
+        verify(testCase.toastTexts(toasts).indexOf(Gates.transcription) >= 0);
+        // Export waits for E15's dialog: the header button is disabled with the reason, the keys say it.
+        const exportButton = findChild(win.contentItem, "export");
+        verify(!exportButton.enabled);
+        compare(exportButton.disabledReason, Gates.exportUnavailable);
+        keySequence("Ctrl+E");
+        verify(testCase.toastTexts(toasts).indexOf(Gates.exportUnavailable) >= 0);
+        const requests = createTemporaryObject(spyComponent, testCase, {
+            target: win,
+            signalName: "exportRequested"
+        });
+        keySequence("Ctrl+Shift+E");
+        compare(requests.count, 0, "nothing is asked of a dialog that is not there");
+    }
+
+    function test_states_from_the_session_seam() {
+        verify(Seams.sessionState(testCase.docId, '{"state": "downloading", "downloadDone": 1, "downloadTotal": 3}'));
+        tryCompare(findChild(win.contentItem, "stateText"), "text", "Downloading 1 of 3 files");
+        verify(findChild(win.contentItem, "stateOverlay").visible);
+        verify(!findChild(win.contentItem, "canvas").visible);
+        verify(!findChild(win.contentItem, "retryButton").visible);
+        verify(Seams.sessionState(testCase.docId, '{"state": "loading"}'));
+        tryCompare(findChild(win.contentItem, "stateText"), "text", "");
+        verify(findChild(win.contentItem, "stateRing").visible);
+        verify(Seams.sessionState(testCase.docId, '{"state": "epubPending", "docInfo": {"title": "Synthetic book", "authors": "A. Author"}}'));
+        tryVerify(() => findChild(win.contentItem, "stateText").text.indexOf(Gates.session("epubPending")) === 0);
+        compare(findChild(win.contentItem, "stateText").text, Gates.session("epubPending") + "\nSynthetic book · A. Author");
+        compare(findChild(win.contentItem, "stateText").textFormat, Text.PlainText);
+        verify(Seams.sessionState(testCase.docId, '{"state": "error", "messageId": "downloadFailed"}'));
+        tryCompare(findChild(win.contentItem, "stateText"), "text", "Download failed");
+        verify(findChild(win.contentItem, "retryButton").visible);
+        // CA57: a download that failed while the keyring cannot be read names the keyring (E10); Retry stays offered.
+        verify(Seams.sessionState(testCase.docId, '{"state": "error", "messageId": "keyringLocked"}'));
+        tryCompare(findChild(win.contentItem, "stateText"), "text", Gates.session("keyringLocked"));
+        verify(findChild(win.contentItem, "retryButton").visible);
+        for (const id of ["unreadable", "incomplete", "archived", "newerFormat", "notPaired"]) {
+            verify(Seams.sessionState(testCase.docId, '{"state": "error", "messageId": "' + id + '"}'));
+            tryCompare(findChild(win.contentItem, "stateText"), "text", Gates.session(id));
+            verify(!findChild(win.contentItem, "retryButton").visible, id);
+        }
+        verify(Seams.sessionState(testCase.docId, '{"state": "needsPassword"}'));
+        tryCompare(findChild(win.contentItem, "passwordSheet"), "opened", true);
+        verify(!findChild(win.contentItem, "stateOverlay").visible);
+        verify(Seams.sessionState(testCase.docId, '{"state": "needsPassword", "messageId": "passwordRejected"}'));
+        tryVerify(() => findChild(win.contentItem, "passwordError").visible);
+        verify(Seams.sessionState(testCase.docId, '{"state": "ready", "docInfo": {"formatNote": "newerFormat"}}'));
+        tryCompare(findChild(win.contentItem, "passwordSheet"), "opened", false);
+        // The tool rows are made again from the new tools list: look them up again.
+        tryVerify(() => findChild(win.contentItem, "tool-select").disabledReason === Gates.newerPage);
+        compare(findChild(win.contentItem, "tool-text").disabledReason, Gates.newerPage);
+        compare(findChild(win.contentItem, "tool-image").disabledReason, Gates.newerPage);
+        compare(findChild(win.contentItem, "pen-ballpoint").disabledReason, Gates.newerPage);
+        // Clearing the override shows the session as it is.
+        verify(Seams.sessionState(testCase.docId, ""));
+        tryVerify(() => findChild(win.contentItem, "tool-select").disabledReason === Gates.ink);
+        verify(findChild(win.contentItem, "canvas").visible);
+    }
+
+    // §4.4.7: a page that could not be rendered says so on that page only (E11 sets `pageError` to the variant name).
+    function test_no_page_error_while_the_page_renders() {
+        compare(findChild(win.contentItem, "canvas").pageError, "");
+        verify(!findChild(win.contentItem, "pageErrorText").visible);
+    }
+
+    function test_find_bar_opens_searches_and_closes() {
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keySequence("Ctrl+F");
+        const bar = findChild(win.contentItem, "findBar");
+        verify(bar.visible);
+        const field = findChild(bar, "findField");
+        verify(field.activeFocus);
+        field.text = "Paperline";
+        tryCompare(win.session, "findText", "Paperline", 2000);
+        keyClick(Qt.Key_Escape);
+        verify(!bar.visible);
+        compare(win.session.findText, "", "closing the bar ends the find");
+        verify(findChild(win.contentItem, "canvas").activeFocus, "the page has the keyboard again");
+        // Opening it again selects the last query, so typing replaces it.
+        keySequence("Ctrl+F");
+        verify(bar.visible);
+        compare(field.selectedText, "Paperline");
+        keyClick(Qt.Key_Escape);
+    }
+
+    function test_find_bar_follows_the_session() {
+        win.openFind();
+        verify(Seams.sessionState(testCase.docId, '{"findCount": 4, "findIndex": 2}'));
+        tryCompare(findChild(win.contentItem, "findCount"), "text", "2 of 4");
+        verify(Seams.sessionState(testCase.docId, '{"findCount": 4, "findIndex": 2, "scanPage": 3, "scanTotal": 10}'));
+        tryCompare(findChild(win.contentItem, "findScanning"), "text", "Searching page 3 of 10");
+        verify(Seams.sessionState(testCase.docId, '{"findCount": 4, "findIndex": 2, "findTruncated": true}'));
+        tryVerify(() => findChild(win.contentItem, "findTruncated").visible);
+        findChild(win.contentItem, "findClose").clicked();
+        verify(!findChild(win.contentItem, "findBar").visible);
+    }
+
+    function test_filmstrip_and_overview_drive_the_page() {
+        if (win.session.pageCount < 2)
+            skip("the synthetic notebook has one page");
+        const strip = findChild(win.contentItem, "strip");
+        mouseClick(strip.itemAtIndex(1));
+        tryCompare(win.session, "currentPage", 1);
+        tryVerify(() => findChild(win.contentItem, "pageToast").visible, 2000);
+        compare(findChild(win.contentItem, "pageToastText").text, "Page 2 of " + win.session.pageCount);
+        compare(findChild(win.contentItem, "pageStatus").text, "Page 2 of " + win.session.pageCount + " · Read-only");
+        // The transient page number goes again (VIEW-03).
+        tryVerify(() => !findChild(win.contentItem, "pageToast").visible, 5000);
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        const overview = findChild(win.contentItem, "pageOverview");
+        verify(overview.visible);
+        verify(!findChild(win.contentItem, "canvas").visible);
+        const grid = findChild(overview, "overviewGrid");
+        tryVerify(() => grid.itemAtIndex(0) !== null);
+        mouseClick(grid.itemAtIndex(0));
+        tryCompare(win.session, "currentPage", 0);
+        verify(!overview.visible, "choosing a page closes the overview");
+        verify(findChild(win.contentItem, "canvas").visible);
+        // The thumbnails ask the session for their pages.
+        compare(findChild(win.contentItem, "filmstrip").thumbSource(0), win.session.thumbSource(0));
+    }
+
+    function test_info_tab_shows_the_approximate_note_for_typed_text() {
+        verify(Seams.sessionState(testCase.docId, '{"docInfo": {"type": "Notebook", "approximateTextLayout": "true"}}'));
+        win.inspectorMode = "open";
+        mouseClick(findChild(findChild(win.contentItem, "inspectorTabs"), "segment2"));
+        tryVerify(() => findChild(win.contentItem, "approximateNote").visible);
+        compare(findChild(win.contentItem, "server").text, SyncStatus.serverLabel);
+    }
+
+    function test_template_row_toggles_the_view_only_template() {
+        verify(Seams.sessionState(testCase.docId, '{"layers": [{"kind": "layer", "name": "Layer 1", "visible": true, "toggleable": false}, {"kind": "template", "name": "", "visible": true, "toggleable": true}]}'));
+        win.inspectorMode = "open";
+        mouseClick(findChild(findChild(win.contentItem, "inspectorTabs"), "segment0"));
+        const before = win.session.templateHidden;
+        tryVerify(() => findChild(win.contentItem, "layerEye1") !== null);
+        mouseClick(findChild(win.contentItem, "layerEye1"));
+        tryCompare(win.session, "templateHidden", !before);
+        win.session.setTemplateHidden(before);
+    }
+
+    // VIEW-09: the canvas reports the link under the pointer (E13); the window shows where it goes.
+    function test_link_preview_follows_the_canvas() {
+        const canvas = findChild(win.contentItem, "canvas");
+        const preview = findChild(win.contentItem, "linkPreview");
+        verify(!preview.visible);
+        canvas.linkHovered("page:4", Qt.rect(40, 50, 120, 16));
+        verify(preview.visible);
+        compare(findChild(preview, "linkText").text, "Go to page 4");
+        const at = canvas.mapToItem(win.contentItem, 40, 50);
+        compare(preview.anchorRect, Qt.rect(at.x, at.y, 120, 16));
+        canvas.linkHovered("mailto:reader@example.org", Qt.rect(40, 50, 120, 16));
+        compare(findChild(preview, "linkText").text, "mailto:reader@example.org");
+        verify(findChild(preview, "linkHint").visible);
+        canvas.linkHovered("", Qt.rect(0, 0, 0, 0));
+        verify(!preview.visible);
+    }
+
+    // The window's text alternatives name the page (spec §4.11; E16 completes the canvas's).
+    function test_accessible_names() {
+        compare(findChild(win.contentItem, "filmstrip").Accessible.name, "Pages");
+        compare(findChild(win.contentItem, "editorInspector").Accessible.name, "Inspector");
+        compare(findChild(win.contentItem, "toolTray").Accessible.name, "Tools");
+        compare(findChild(win.contentItem, "findBar").Accessible.name, "Find in document");
+    }
+
+    // The benchmarks run in a test case of their own, without the asserting init() above: QtQuickTest repeats a
+    // benchmark until it measures, so a failed init() would loop for ever instead of failing.
+    TestCase {
+        id: bench
+        name: "EditorWindowBenchmarks"
+        when: windowShown
+
+        property var win: null
+        property string docId: ""
+
+        // Its own library and window (the benchmarks may run before or after the outer case): a failed initTestCase
+        // skips the benchmarks, it does not loop. The library is emptied again afterwards.
+        function initTestCase() {
+            verify(Seams.library(41, 3, 1, 1, 0));
+            LibraryModel.view = "files";
+            LibraryModel.openFolder("");
+            LibraryModel.filter = "all";
+            tryVerify(() => !LibraryModel.loading && testCase.longestNotebook() !== "", 10000);
+            bench.docId = testCase.longestNotebook();
+            WindowManager.openDocument(bench.docId);
+            tryVerify(() => WindowManager.windowFor(bench.docId) !== null, 5000);
+            bench.win = WindowManager.windowFor(bench.docId);
+            tryCompare(bench.win.session, "state", "ready", 10000);
+        }
+
+        function cleanupTestCase() {
+            WindowManager.closeAll();
+            verify(Seams.library(1, 0, 0, 0, 0));
+            tryCompare(LibraryModel, "count", 0, 10000);
+            const window = testCase.Window.window;
+            if (window) {
+                window.requestActivate();
+                tryVerify(() => window.active, 5000);
+            }
+        }
+
+        // Nothing here may throw (G28: a failing benchmark repeats for ever).
+        function benchmark_EditorWindow_toggle_focus() {
+            if (bench.win && typeof bench.win.toggleFocus === "function") {
+                bench.win.toggleFocus();
+                bench.win.toggleFocus();
+            }
+        }
+    }
+}

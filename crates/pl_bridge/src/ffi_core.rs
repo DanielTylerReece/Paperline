@@ -51,6 +51,7 @@ mod ffi {
         fn seam_device(json: &str) -> bool;
         fn seam_settings(json: &str) -> bool;
         fn seam_canvas(json: &str) -> bool;
+        fn seam_session_state(doc_id: &str, json: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
         fn seam_encrypted_pdf() -> String;
         fn seam_device_id() -> String;
@@ -203,6 +204,26 @@ fn seam_settings(json: &str) -> bool {
 
 fn seam_canvas(json: &str) -> bool {
     seams::set_override(seams::Which::Canvas, json)
+}
+
+/// Overrides the `DocumentSession` view of document `doc_id` with a JSON object (CR-E14-2); `""` clears it. `false`
+/// without the seams, for an id that is not a document id, for text that is not a JSON object, or when too many
+/// documents are overridden.
+fn seam_session_state(doc_id: &str, json: &str) -> bool {
+    if !cfg!(feature = "test-seams") {
+        return false;
+    }
+    let Ok(id) = uuid::Uuid::parse_str(doc_id) else {
+        return false;
+    };
+    let doc = id.hyphenated().to_string();
+    if json.is_empty() {
+        return seams::set_session_override(&doc, None);
+    }
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(value @ serde_json::Value::Object(_)) => seams::set_session_override(&doc, Some(value)),
+        _ => false,
+    }
 }
 
 #[cfg(feature = "test-seams")]

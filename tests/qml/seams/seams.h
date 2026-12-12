@@ -28,6 +28,9 @@ public:
     Q_INVOKABLE bool settings(const QString &json);
     // Overrides the canvas's page state with a JSON object (E11 reads it).
     Q_INVOKABLE bool canvas(const QString &json);
+    // Overrides the DocumentSession view of document docId with a JSON object, "" clears it
+    // (CR-E14-2: logic::session::apply_session_override names the fields).
+    Q_INVOKABLE bool sessionState(const QString &docId, const QString &json);
     // Installs a library of one password-protected two-page PDF (password "open-sesame") as the
     // account's store; its document id, "" on failure (E10's password flow test).
     Q_INVOKABLE QString encryptedPdf();
