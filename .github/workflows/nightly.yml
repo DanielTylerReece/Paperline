@@ -168,13 +168,17 @@ jobs:
           for t in $names; do tests+=(--test "$t"); done
           cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --lib "${tests[@]}"
   miri:
-    timeout-minutes: 90 # miri --lib alone runs about 23 minutes under load
+    # miri --lib alone runs about 23 minutes under load; the pl-logic step adds a cold Miri build of its dependencies
+    # (G9: 48 minutes on one busy core of the build host).
+    timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: libclang (mupdf-sys bindgen, a dependency of pl-logic)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
       - run: cargo +"$NIGHTLY" miri setup
       # A10's two commands, one step each, so a failure in the unit tests never hides the R2 vectors.
@@ -184,6 +188,14 @@ jobs:
       - name: miri over the R2 vectors
         if: ${{ !cancelled() }}
         run: cargo +"$NIGHTLY" miri test --locked -p pl-format --test vectors
+      - name: miri over the GUI notifier's coalesced wake-up (G25, weak-memory seeds)
+        # Miri's weak-memory emulation explores the store buffering the notifier's drain must not allow; on x86-64
+        # hardware it cannot happen, so this is the test's only real run. With the old plain `store(false)` 23 of these
+        # 64 seeds fail. Only this test: pl-logic's other tests start MuPDF, SQLite and sockets, which Miri cannot run.
+        if: ${{ !cancelled() }}
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=0..64
+        run: cargo +"$NIGHTLY" miri test --locked -p pl-logic --lib notify::tests::a_poke_coalesced_into_a_queued_drain_is_seen_by_that_drain
 
   mupdf-asan:
     # Spec §16.3: mupdf-rs soundness tests under ASan with upstream's LSan suppressions, at the pinned revision and
