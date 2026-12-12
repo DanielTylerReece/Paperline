@@ -21,8 +21,9 @@ Rectangle {
     readonly property int folderTagLimit: 12
     // Export works once E15's dialog is connected (LibraryScreen.exportAvailable); until then it says why it waits.
     property bool exportAvailable: false
-    // How many times the summary was read (the tests check it is read only when the selection changes). A plain
-    // object, not a property: counting inside the summary binding must not make the count one of its dependencies.
+    // Test hook: how many times the summary was read (tst_library_screen checks it is read only when the selection
+    // changes). A plain object, not a property: counting inside the summary binding must not make the count one of its
+    // dependencies.
     readonly property var reads: ({
             summary: 0
         })
@@ -69,6 +70,9 @@ Rectangle {
                     of: n
                 }));
     }
+
+    // Why Export is off for a selection without documents: one text for the inspector and the screen's menu and toast.
+    readonly property string exportNeedsDocuments: qsTr("Select one or more documents to export")
 
     signal exportRequested(var docIds)
 
@@ -285,7 +289,7 @@ Rectangle {
                                 text: qsTr("Export…")
                                 shortcutText: SettingsModel.shortcut("export")
                                 enabled: inspector.exportAvailable && inspector.documentIds.length > 0
-                                disabledReason: inspector.exportAvailable ? qsTr("Select one or more documents to export") : Gates.exportUnavailable
+                                disabledReason: inspector.exportAvailable ? inspector.exportNeedsDocuments : Gates.exportUnavailable
                                 onClicked: inspector.exportRequested(inspector.documentIds)
                             }
                             PlButton {

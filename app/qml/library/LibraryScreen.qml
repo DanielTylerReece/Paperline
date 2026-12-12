@@ -36,9 +36,24 @@ Item {
     // Whether export is connected: E15 sets it when it connects exportRequested to its dialog. Until then every Export
     // control is disabled and says why (controller ruling, E6 review M8: never a hollow control).
     property bool exportAvailable: false
+    // Where the list is. Entering another folder, view, filter, tag tab or tag selection starts with no current row
+    // (none rather than the first row: the brief's keyboard rules land the first arrow move on row 0, and nothing in
+    // the new list is focused or scrolled to the old list's index). A new screen keeps the model's current row, so
+    // coming back from Settings shows the current card (controller ruling, E6 review round 2).
+    readonly property string place: [LibraryModel.view, LibraryModel.folderId, LibraryModel.filter, LibraryModel.tagTab, JSON.stringify(Array.from(LibraryModel.selectedTags))].join("\n")
+    // The place the current row belongs to. The binding's first evaluation also notifies (QML evaluates bindings after
+    // it connects the handlers), so the first place is recorded, not treated as a move.
+    property string placeSeen: ""
 
     signal settingsRequested
     signal exportRequested(var docIds, string format)
+
+    onPlaceChanged: {
+        if (root.placeSeen !== "" && root.place !== root.placeSeen)
+            LibraryModel.currentRow = -1;
+        root.placeSeen = root.place;
+    }
+    Component.onCompleted: root.placeSeen = root.place
 
     // The empty-state text for an E5 emptyReason (spec §4.3 States; ACC-03 for an empty account). E5 gives "noTags" both
     // when nothing is tagged and when nothing carries the selected tags; the second is a filter that matches nothing.
@@ -81,7 +96,7 @@ Item {
         }
         const ids = root.selectedDocumentIds();
         if (ids.length === 0)
-            toasts.show(qsTr("Select one or more documents to export"), "", false, false);
+            toasts.show(inspectorPanel.exportNeedsDocuments, "", false, false);
         else
             root.exportRequested(ids, format);
     }
@@ -163,7 +178,7 @@ Item {
                 action: "export",
                 text: qsTr("Export…"),
                 enabled: root.exportAvailable && docs,
-                reason: !root.exportAvailable ? Gates.exportUnavailable : (docs ? "" : qsTr("Select one or more documents to export")),
+                reason: !root.exportAvailable ? Gates.exportUnavailable : (docs ? "" : inspectorPanel.exportNeedsDocuments),
                 shortcut: SettingsModel.shortcut("export")
             },
             {
@@ -327,9 +342,10 @@ Item {
                 RowLayout {
                     id: headerRow
 
-                    // The free width beside the New notebook button. The breadcrumb keeps at least crumbRoom of it; the
-                    // search pill takes 45 % (140 to the spec's 520 px) when a readable pill fits beside that, else it
-                    // shrinks to its icon. Explicit, because Layout.preferredWidth is a size, not a stretch factor.
+                    // The free width beside the New notebook button. The breadcrumb keeps its content width, at least
+                    // crumbRoom; the search pill takes the rest up to the spec's 520 px (at least 140), or shrinks to its
+                    // icon when a readable pill does not fit beside crumbRoom. Explicit, because Layout.preferredWidth is
+                    // a size, not a stretch factor.
                     readonly property real free: headerRow.width - newButton.width - 2 * headerRow.spacing
                     readonly property int crumbRoom: 140
                     readonly property bool searchWide: headerRow.free - 140 >= headerRow.crumbRoom
@@ -376,6 +392,8 @@ Item {
                         }
                         readonly property bool showAncestors: breadcrumb.width - breadcrumb.backWidth - breadcrumb.ancestorsWidth >= breadcrumb.crumbMin
                         readonly property real lastWidth: Math.max(0, breadcrumb.width - breadcrumb.backWidth - (breadcrumb.showAncestors ? breadcrumb.ancestorsWidth : 0))
+                        // The width the whole breadcrumb needs, ancestors at their capped width (the search pill leaves it).
+                        readonly property real naturalWidth: breadcrumb.backWidth + breadcrumb.ancestorsWidth + Math.ceil(crumbFont.advanceWidth(breadcrumb.crumbs[breadcrumb.crumbs.length - 1].name)) + 1
 
                         objectName: "breadcrumb"
                         Layout.fillWidth: true
@@ -467,11 +485,12 @@ Item {
                     PlTextField {
                         objectName: "searchPill"
                         property string disabledReason: Gates.search
-                        Layout.preferredWidth: headerRow.searchWide ? Math.min(520, Math.max(140, Math.min(headerRow.free * 0.45, headerRow.free - headerRow.crumbRoom))) : Theme.controlHeightLarge
+                        Layout.preferredWidth: headerRow.searchWide ? Math.min(520, Math.max(140, headerRow.free - Math.max(headerRow.crumbRoom, breadcrumb.naturalWidth))) : Theme.controlHeightLarge
                         pill: true
                         iconName: "search"
                         enabled: false
-                        rightPadding: headerRow.searchWide ? searchKeys.width + 24 : 0
+                        // The key cap's 12 px margin and an 8 px gap before it.
+                        rightPadding: headerRow.searchWide ? searchKeys.width + 20 : 0
                         placeholderText: headerRow.searchWide ? qsTr("Search or jump to a document…") : ""
                         accessibleName: qsTr("Search or jump to a document…")
                         Accessible.description: Gates.search
@@ -867,6 +886,7 @@ Item {
         }
 
         LibraryInspector {
+            id: inspectorPanel
             Layout.preferredWidth: Theme.inspectorWidth
             Layout.minimumWidth: Theme.inspectorWidth
             Layout.maximumWidth: Theme.inspectorWidth

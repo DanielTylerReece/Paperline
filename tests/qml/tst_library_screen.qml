@@ -61,6 +61,16 @@ TestCase {
             screen.destroy();
             screen = null;
         }
+        // Document windows a test opened (Open), closed even when the test failed first: their focus would stop the
+        // later tests' window shortcuts. No assertion here: a failed window clean-up must not hide the test's own result.
+        if (WindowManager.openCount() > 0)
+            WindowManager.closeAll();
+        const window = testCase.Window.window;
+        if (window && !window.active) {
+            window.requestActivate();
+            for (let i = 0; i < 40 && !window.active; ++i)
+                wait(25);
+        }
         // The destroyed screen's shortcuts must be gone before the next screen registers the same keys.
         wait(0);
         verify(Seams.syncStatus(testCase.online));
@@ -191,6 +201,15 @@ TestCase {
         const pill = findChild(screen, "searchPill");
         compare(pill.Accessible.name, "Search or jump to a document…");
         compare(pill.disabledReason, Gates.search);
+        compare(pill.width, Theme.controlHeightLarge, "the pill is its icon");
+        verify(!findChild(screen, "searchKeys").visible);
+        // The type chips do not all fit: the strip shows that it scrolls.
+        verify(findChild(screen, "typeChipsMore").visible);
+        verify(!findChild(screen, "typeChipsBefore").visible);
+        const strip = findChild(screen, "typeChips");
+        strip.contentX = strip.contentWidth - strip.width;
+        tryVerify(() => !findChild(screen, "typeChipsMore").visible && findChild(screen, "typeChipsBefore").visible);
+        strip.contentX = 0;
         LibraryModel.view = "tags";
         tryVerify(() => findChild(screen, "tagTabs").visible);
         checkHeaderAndFilters(2);
@@ -213,6 +232,7 @@ TestCase {
         screen.width = 1600;
         screen.height = 900;
         checkHeaderAndFilters(1);
+        verify(!findChild(screen, "typeChipsMore").visible, "every type chip shows");
         const pill = findChild(screen, "searchPill");
         verify(pill.width >= 240, "the search pill is a pill: " + pill.width);
         verify(findChild(screen, "searchKeys").visible);
@@ -358,11 +378,7 @@ TestCase {
         menu.close();
         tryVerify(() => WindowManager.openCount() === before + 1, 5000, "one window, the limit");
         tryCompare(findChild(screen, "libraryToasts"), "count", 1, 1000, "the rest stayed closed, and the user is told");
-        WindowManager.closeAll();
-        tryVerify(() => WindowManager.openCount() === 0);
-        // The document window took the focus; window shortcuts need this window active again for later tests.
-        testCase.Window.window.requestActivate();
-        tryVerify(() => testCase.Window.window.active);
+        // cleanup() closes the window and gives this window the focus back, also when a check above failed.
     }
 
     function test_an_empty_account_points_to_the_pairing_details() {
@@ -375,6 +391,31 @@ TestCase {
         // The library of the other tests again.
         verify(Seams.library(31, 24, 8, 4, 3));
         tryVerify(() => LibraryModel.count >= 10 && LibraryModel.emptyReason === "", 10000);
+    }
+
+    function test_entering_a_folder_or_view_resets_the_current_row() {
+        // R2-M2: the old list's index means nothing in the new one; none rather than the first row (the first arrow
+        // move lands on row 0).
+        LibraryModel.currentRow = 5;
+        tryCompare(grid(), "currentIndex", 5);
+        const folder = firstRow(true, 0);
+        LibraryModel.openFolder(cardAt(folder).model.docId);
+        compare(LibraryModel.currentRow, -1, "a new folder");
+        tryCompare(LibraryModel.breadcrumb, "length", 1);
+        tryCompare(grid(), "currentIndex", -1);
+        compare(grid().contentY, grid().originY, "the new folder shows from its top");
+        grid().forceActiveFocus();
+        keyClick(Qt.Key_Right);
+        compare(LibraryModel.currentRow, 0, "the first arrow move lands on the first row");
+        LibraryModel.openFolder("");
+        LibraryModel.currentRow = 3;
+        LibraryModel.view = "favorites";
+        compare(LibraryModel.currentRow, -1, "a new view");
+        LibraryModel.view = "files";
+        LibraryModel.currentRow = 3;
+        LibraryModel.filter = "notebooks";
+        compare(LibraryModel.currentRow, -1, "a new filter");
+        LibraryModel.filter = "all";
     }
 
     function test_the_keyboard_current_item_has_the_focus() {
@@ -522,13 +563,18 @@ TestCase {
         const crumbsEnd = crumbs.mapToItem(screen, crumbs.width, 0).x;
         const pillStart = pill.mapToItem(screen, 0, 0).x;
         const pillEnd = pill.mapToItem(screen, pill.width, 0).x;
-        verify(crumbs.width >= 150, "the breadcrumb has room: " + crumbs.width);
+        verify(crumbs.width >= 140, "the breadcrumb has room: " + crumbs.width);
         verify(crumbsEnd <= pillStart, "the breadcrumb ends before the pill");
         verify(pillEnd <= main.mapToItem(screen, 0, 0).x, "the pill ends before New notebook");
         verify(pill.width <= 520);
         const c0 = findChild(crumbs, "crumb0");
         const p = c0.mapToItem(screen, c0.width / 2, c0.height / 2);
         verify(itemsAt(p.x, p.y).indexOf(c0) >= 0, "a click on the first crumb reaches it");
+        // The default window (1100 x 800): one filter line, and the whole search placeholder with its key cap.
+        compare(screen.width, 1100);
+        checkHeaderAndFilters(1);
+        verify(!findChild(pill, "placeholder").truncated, "the placeholder is not cut: " + pill.width);
+        verify(findChild(screen, "searchKeys").visible);
     }
 
     // The items under (x, y) of the screen, outermost first (as Gates.reasonAt walks them).

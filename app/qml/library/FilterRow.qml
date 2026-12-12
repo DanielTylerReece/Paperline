@@ -7,11 +7,12 @@ import Paperline.Bridge
 
 // Filter row (spec §4.3; LIB-01 type filters with live counts, LIB-10 sort, LIB-11 layout, TAG-04 tag tabs and the
 // multi-tag filter). Every control writes LibraryModel; nothing here counts or sorts.
-// Layout: the chips (or, in Tags, the tabs and the tag strip) sit on one line beside the sort and layout controls when
-// they fit; otherwise they take the whole first line and the sort and layout controls a second one. The chips never
-// wrap: the type chips and the tag chips are single horizontal strips that scroll (wheel, drag, and the focused chip is
-// kept in view). The tag strip is virtualised (one tab stop, arrow keys, Space), so a library with thousands of tags
-// creates only the visible chips.
+// Layout: the chips (or, in Tags, the tabs and the tag strip) sit on one line beside the sort and layout controls when a
+// useful strip fits there (typeStripMin, or the tabs and tagStripMin); otherwise they take the whole first line and the
+// sort and layout controls a second one. The chips never wrap: the type chips and the tag chips are single horizontal
+// strips that scroll (wheel, drag, and the focused chip is kept in view), with a fade at an edge that has more. The tag
+// strip is virtualised (one tab stop, arrow keys, Space), so a library with thousands of tags creates only the visible
+// chips.
 Item {
     id: filters
 
@@ -49,12 +50,43 @@ Item {
     ] : [])
     // Room around a chip for its keyboard focus ring.
     readonly property int ring: Theme.focusWidth + Theme.focusOffset
-    // The narrowest tag strip worth showing beside the tabs (plan value): about two chips.
+    // The narrowest strips worth showing beside the sort controls (plan values): about three type chips, and about two
+    // tag chips beside the tabs.
+    readonly property int typeStripMin: 240
     readonly property int stripMin: 120
     readonly property real besideRight: filters.width - 48 - rightGroup.implicitWidth - 16
-    // What the chips need on one line: every type chip, or the tabs and the narrowest tag strip.
-    readonly property real leftNeed: filters.tagsView ? tagTabs.implicitWidth + 8 + filters.stripMin : typeRow.implicitWidth + 2 * filters.ring
+    // What the chips need on one line: the type strip (all chips, or typeStripMin of them), or the tabs and the
+    // narrowest tag strip.
+    readonly property real leftNeed: filters.tagsView ? tagTabs.implicitWidth + 8 + filters.stripMin : Math.min(typeRow.implicitWidth + 2 * filters.ring, filters.typeStripMin)
     readonly property bool twoLines: filters.leftNeed > filters.besideRight
+
+    // The overflow cue of a strip: a fade into the background at an edge with more chips beyond it.
+    component EdgeFade: Rectangle {
+        id: fade
+
+        required property Flickable strip
+        required property bool leading
+
+        x: fade.leading ? fade.strip.x : fade.strip.x + fade.strip.width - fade.width
+        y: fade.strip.y
+        z: 1
+        width: 24
+        height: fade.strip.height
+        visible: fade.strip.visible && (fade.leading ? fade.strip.contentX > 1 : fade.strip.contentX + fade.strip.width < fade.strip.contentWidth - 1)
+        Accessible.ignored: true
+        gradient: Gradient {
+            orientation: Gradient.Horizontal
+
+            GradientStop {
+                position: 0
+                color: fade.leading ? Theme.bg : Qt.alpha(Theme.bg, 0)
+            }
+            GradientStop {
+                position: 1
+                color: fade.leading ? Qt.alpha(Theme.bg, 0) : Theme.bg
+            }
+        }
+    }
 
     // TAG-04: several tags combine (a document or page must carry each).
     function toggleTag(name: string) {
@@ -176,6 +208,17 @@ Item {
             }
         }
 
+        EdgeFade {
+            objectName: "typeChipsMore"
+            strip: typeStrip
+            leading: false
+        }
+        EdgeFade {
+            objectName: "typeChipsBefore"
+            strip: typeStrip
+            leading: true
+        }
+
         Item {
             id: tagLine
 
@@ -274,6 +317,16 @@ Item {
                         baseRadius: Theme.radiusPill
                     }
                 }
+            }
+
+            EdgeFade {
+                objectName: "tagChipsMore"
+                strip: tagStrip
+                leading: false
+            }
+            EdgeFade {
+                strip: tagStrip
+                leading: true
             }
         }
     }
