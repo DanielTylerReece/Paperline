@@ -123,7 +123,8 @@ jobs:
     # ThreadSanitizer over the tests that start threads: the catalogue writer (pl-store), the sync engine (pl-sync)
     # and the MuPDF worker pool and thumbnailer (pl-render), and the Qt-free app logic (pl-logic, index CA53: its
     # notifier, sessions and rigs). MuPDF's C code is instrumented too (cc reads CFLAGS_<target>), so its locks are
-    # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks.
+    # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks. ci/tsan-suppressions.txt holds the
+    # reports triaged as upstream's (G15, G16); each rule there names the check that removes it.
     timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -132,7 +133,14 @@ jobs:
       RUSTDOCFLAGS: -Zsanitizer=thread
       CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
       CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
-      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+      # suppressions: an absolute path, because cargo runs each test binary in its package directory and TSan exits
+      # when it cannot read the file. print_suppressions: this runtime prints the rules a binary matched, with their
+      # hit counts, only when asked, and the log should show each rule's reach.
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/ci/tsan-suppressions.txt:print_suppressions=1
+      # TSan runs llvm-symbolizer for every report, suppressed ones included, and with debuginfod URLs set it fetches
+      # debug info over HTTP through the test's proxy variables: pl-sync's proxy test then counts that connection
+      # (G16, seen on the build host, 5 of 33 runs). Empty turns debuginfod off whatever the image sets.
+      DEBUGINFOD_URLS: ""
       CARGO_TARGET_DIR: target-tsan
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +149,21 @@ jobs:
       - name: libclang (mupdf-sys bindgen) and llvm-symbolizer
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev llvm
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - name: TSan fcntl tripwire (G16)
+        # ci/tsan-suppressions.txt hides tokio's ScheduledIo report only because this TSan runtime has no fcntl
+        # interceptor (rust-lang/rust#130037). Once the pinned NIGHTLY's runtime has one, this step fails: delete the
+        # G16 rule and rerun this job. It fails closed too when the runtime, or its dup interceptor, cannot be found.
+        # nm's output is read whole before grep -q, which would otherwise end the pipe early (SIGPIPE under pipefail).
+        run: |
+          rt="$(rustc +"$NIGHTLY" --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc-nightly_rt.tsan.a"
+          [ -f "$rt" ] || { echo "::error::G16 tripwire: no TSan runtime at $rt"; exit 1; }
+          syms=$(nm --defined-only "$rt")
+          grep -qE '^[0-9a-f]+ [TW] ___interceptor_dup$' <<<"$syms" || { echo "::error::G16 tripwire: no ___interceptor_dup in $rt, so the check below cannot be trusted"; exit 1; }
+          if grep -qE '^[0-9a-f]+ [TW] ___interceptor_fcntl$' <<<"$syms"; then
+            echo "::error::G16 tripwire: $NIGHTLY's TSan runtime intercepts fcntl: delete the G16 rule from ci/tsan-suppressions.txt and rerun the tsan job"
+            exit 1
+          fi
+          echo "G16 tripwire: $NIGHTLY's TSan runtime has no fcntl interceptor, so the G16 rule stays"
       # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
       # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
       # anywhere else (the build host's glibc 2.44 aborts on MuPDF's siglongjmp).
