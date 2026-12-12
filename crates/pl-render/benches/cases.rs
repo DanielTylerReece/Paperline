@@ -15,8 +15,11 @@ macro_rules! cases {
             // the control messages before it were applied, and runs no job. A request case
             // causes exactly one job, measured on the worker through `worker:`, and returns its
             // event; the pool's drop (joining the worker) and the temp dir's stay outside.
+            // pool_new's setup starts and drops one pool first: the process's first pool also
+            // builds MuPDF's shared context and AES tables (G15), once, which would otherwise
+            // swamp the start of a pool that this case measures.
             pool_new => pl_render::pool::RenderPool::new {
-                setup: (),
+                setup: drop(pl_render::pool::RenderPool::new(1, 64 << 20, crossbeam_channel::bounded(4).0)),
                 run: |unit: ()| { let () = unit; pl_render::pool::RenderPool::new(1, 64 << 20, crossbeam_channel::bounded(4).0) },
             }
             pool_open => pl_render::pool::RenderPool::open {

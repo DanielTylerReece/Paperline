@@ -123,7 +123,8 @@ jobs:
     # ThreadSanitizer over the tests that start threads: the catalogue writer (pl-store), the sync engine (pl-sync)
     # and the MuPDF worker pool and thumbnailer (pl-render), and the Qt-free app logic (pl-logic, index CA53: its
     # notifier, sessions and rigs). MuPDF's C code is instrumented too (cc reads CFLAGS_<target>), so its locks are
-    # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks.
+    # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks. ci/tsan-suppressions.txt holds the
+    # reports triaged as upstream's (G15, G16); each rule there names the check that removes it.
     timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -132,7 +133,14 @@ jobs:
       RUSTDOCFLAGS: -Zsanitizer=thread
       CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
       CXXFLAGS_x86_64_unknown_linux_gnu: -fsanitize=thread
-      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+      # suppressions: an absolute path, because cargo runs each test binary in its package directory and TSan exits
+      # when it cannot read the file. print_suppressions: this runtime prints the rules a binary matched, with their
+      # hit counts, only when asked, and the log should show each rule's reach.
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/ci/tsan-suppressions.txt:print_suppressions=1
+      # TSan runs llvm-symbolizer for every report, suppressed ones included, and with debuginfod URLs set it fetches
+      # debug info over HTTP through the test's proxy variables: pl-sync's proxy test then counts that connection
+      # (G16, seen on the build host, 5 of 33 runs). Empty turns debuginfod off whatever the image sets.
+      DEBUGINFOD_URLS: ""
       CARGO_TARGET_DIR: target-tsan
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +149,53 @@ jobs:
       - name: libclang (mupdf-sys bindgen) and llvm-symbolizer
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev llvm
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - name: TSan fcntl tripwire (G16)
+        # ci/tsan-suppressions.txt hides tokio's ScheduledIo report only because this TSan runtime has no fcntl
+        # interceptor (rust-lang/rust#130037). Once the pinned NIGHTLY's runtime has one, this step fails while the
+        # G16 rule is still in the file: delete the rule and rerun this job. The rule is found by name, on any race:
+        # line that is not a comment, so an edited rule still counts. It fails closed when the runtime, or its dup
+        # interceptor, cannot be found. nm's output is read whole before grep -q, which would otherwise end the pipe
+        # early (SIGPIPE under pipefail).
+        run: |
+          rule='^[[:space:]]*race:[^#]*RegistrationSet>::allocate'
+          rt="$(rustc +"$NIGHTLY" --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc-nightly_rt.tsan.a"
+          [ -f "$rt" ] || { echo "::error::G16 tripwire: no TSan runtime at $rt"; exit 1; }
+          syms=$(nm --defined-only "$rt")
+          grep -qE '^[0-9a-f]+ [TW] ___interceptor_dup$' <<<"$syms" || { echo "::error::G16 tripwire: no ___interceptor_dup in $rt, so the check below cannot be trusted"; exit 1; }
+          if ! grep -qE '^[0-9a-f]+ [TW] ___interceptor_fcntl$' <<<"$syms"; then
+            echo "G16 tripwire: $NIGHTLY's TSan runtime has no fcntl interceptor, so the G16 rule is still needed"
+          elif grep -qE "$rule" ci/tsan-suppressions.txt; then
+            echo "::error::G16 tripwire: $NIGHTLY's TSan runtime intercepts fcntl: delete the G16 rule from ci/tsan-suppressions.txt and rerun the tsan job"
+            exit 1
+          else
+            echo "G16 tripwire: $NIGHTLY's TSan runtime intercepts fcntl and the G16 rule is gone"
+          fi
+      - name: TSan MuPDF clone tripwire (G15)
+        # ci/tsan-suppressions.txt hides MuPDF's fz_clone_context race until mupdf-rs vendors a MuPDF with 916a8844f5,
+        # which moves fz_clone_context's copy of the base context (memcpy) inside its FZ_LOCK_ALLOC region. This step
+        # reads the vendored source/fitz/context.c of the locked mupdf-sys and fails when the copy already runs with
+        # the lock held (the last fz_lock before it not yet unlocked, and an fz_unlock after it) while the G15 rule is
+        # still in the file: delete the rule and rerun this job. The rule is found by name, on any race: line that is
+        # not a comment. It fails closed when it cannot find the file, the function, its memcpy, a lock or an unlock,
+        # or when the copy's lock is never released. Runs even when the G16 tripwire failed.
+        if: ${{ !cancelled() }}
+        run: |
+          meta=$(cargo +"$NIGHTLY" metadata --locked --format-version 1)
+          manifest=$(jq -r '.packages[] | select(.name == "mupdf-sys") | .manifest_path' <<<"$meta")
+          [ "$(wc -l <<<"$manifest")" = 1 ] && [ -n "$manifest" ] || { echo "::error::G15 tripwire: no single mupdf-sys package in cargo metadata"; exit 1; }
+          src="$(dirname "$manifest")/mupdf/source/fitz/context.c"
+          [ -f "$src" ] || { echo "::error::G15 tripwire: no $src"; exit 1; }
+          order=$(awk '/^fz_clone_context\(/ { f = 1 } f && /fz_lock\(ctx, FZ_LOCK_ALLOC\)/ { held = 1; locks++ } f && /fz_unlock\(ctx, FZ_LOCK_ALLOC\)/ { if (m && copied_held) released = 1; held = 0; unlocks++ } f && !m && /memcpy\(new_ctx, ctx, sizeof/ { m = NR; copied_held = held } f && /^}/ { exit } END { if (!m || !locks || !unlocks) print "unknown"; else if (!copied_held) print "unfixed"; else print (released ? "fixed" : "unknown") }' "$src")
+          case "$order" in
+            unfixed) echo "G15 tripwire: the vendored fz_clone_context still copies outside FZ_LOCK_ALLOC, so the G15 rule is still needed" ;;
+            fixed)
+              if grep -qE '^[[:space:]]*race:[^#]*fz_clone_context' ci/tsan-suppressions.txt; then
+                echo "::error::G15 tripwire: the vendored fz_clone_context copies with FZ_LOCK_ALLOC held (MuPDF 916a8844f5): delete the G15 rule from ci/tsan-suppressions.txt and rerun the tsan job"
+                exit 1
+              fi
+              echo "G15 tripwire: the vendored MuPDF has the fix and the G15 rule is gone" ;;
+            *) echo "::error::G15 tripwire: cannot read fz_clone_context's memcpy and FZ_LOCK_ALLOC region in $src"; exit 1 ;;
+          esac
       # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
       # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
       # anywhere else (the build host's glibc 2.44 aborts on MuPDF's siglongjmp).

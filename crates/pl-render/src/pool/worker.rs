@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError};
@@ -165,9 +165,232 @@ pub(crate) fn spawn(
     })
 }
 
+/// Held across every MuPDF context creation in this process that pl-render starts (G15). Each
+/// `fz_new_context` seeds MuPDF 1.27.2's PRNG through `fz_seed48`, which writes a function-static
+/// buffer under no lock (source/fitz/random.c:89-93), so two creations at once are a data race in
+/// MuPDF's C (ThreadSanitizer, nightly run 48811474092; harmless in value, as nothing reads that
+/// buffer). The creations are mupdf-rs's shared base context ([`prepare_mupdf`]) and each
+/// worker's own ([`init_context`]); a clone of the shared context does not seed. MuPDF 1.28.5
+/// replaced that PRNG (b4482e76cd), so once mupdf-rs vendors 1.28.5 or later this lock guards
+/// nothing and can go.
+static CONTEXT_CREATION: Mutex<()> = Mutex::new(());
+
+/// [`CONTEXT_CREATION`] held by this thread until dropped.
+struct Creating {
+    _guard: MutexGuard<'static, ()>,
+}
+
+/// [`CONTEXT_CREATION`], recovered if a panic poisoned it.
+fn creation_lock() -> Creating {
+    let guard = CONTEXT_CREATION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    HOLDING_CREATION.with(|h| h.set(true));
+    Creating { _guard: guard }
+}
+
+#[cfg(test)]
+impl Drop for Creating {
+    fn drop(&mut self) {
+        HOLDING_CREATION.with(|h| h.set(false));
+    }
+}
+
+/// MuPDF's process-wide state that it builds lazily with no lock, built once before any worker
+/// starts (G15). `RenderPool::start` calls it before it spawns a worker, so that state is ordered
+/// before everything a worker does:
+///
+/// - mupdf-rs's shared base context, otherwise created by the first MuPDF call of any thread
+///   without a context of its own, at any time and on any thread, racing a worker's own creation
+///   (see [`CONTEXT_CREATION`]);
+/// - MuPDF's AES tables ([`build_aes_tables`]), otherwise built by the first AES use of the
+///   process: in the app, the first encrypted PDF opened, which every worker opens at once.
+///
+/// Only the first call in the process does anything, and it returns when both are done (a failure
+/// is logged). mupdf-rs creates the shared context on a thread's first MuPDF call and leaves that
+/// thread a clone of it, so a short-lived helper thread (`pl-mupdf-init`) does the work and is
+/// joined: the caller's thread gets no MuPDF context. Only when no thread can be started does the
+/// caller do it itself. Holding [`CONTEXT_CREATION`] meanwhile cannot deadlock: the only other
+/// holders are workers creating their own contexts, which never wait for the shared one.
+pub(crate) fn prepare_mupdf() {
+    static PREPARED: Once = Once::new();
+    prepare_mupdf_once(&PREPARED);
+}
+
+/// [`prepare_mupdf`] with its `Once` as a parameter, so a test can run the work.
+fn prepare_mupdf_once(ready: &Once) {
+    #[cfg(test)]
+    PREPARE_CALLS.with(|n| n.set(n.get() + 1));
+    ready.call_once(|| {
+        let _creating = creation_lock();
+        #[cfg(test)]
+        note_creation();
+        let prepare = || {
+            mupdf::Context::get(); // forces the shared base context
+            build_aes_tables()
+        };
+        let helper = std::thread::Builder::new()
+            .name("pl-mupdf-init".to_owned())
+            .spawn(prepare);
+        let outcome = match helper {
+            Ok(helper) => helper.join(),
+            Err(e) => {
+                tracing::warn!(
+                    kind = ?e.kind(),
+                    "no helper thread: MuPDF's shared state is prepared on the calling thread"
+                );
+                catch_unwind(prepare)
+            }
+        };
+        let outcome = bounded(outcome);
+        #[cfg(test)]
+        note_prepared(matches!(outcome, Ok(Ok(true))));
+        if let Some((cause, error, message)) = preparation_problem(&outcome) {
+            match error {
+                Some(error) => tracing::warn!(cause, error, "{message}"),
+                None => tracing::warn!(cause, "{message}"),
+            }
+        }
+    });
+}
+
+/// The preparation's outcome with a warm-up error reduced to its bounded kind ([`error_kind`]):
+/// MuPDF's message can name a file, so only the kind is ever logged (spec §13.3).
+fn bounded(
+    outcome: std::thread::Result<Result<bool, mupdf::Error>>,
+) -> std::thread::Result<Result<bool, &'static str>> {
+    outcome.map(|done| done.map_err(|e| error_kind(&RenderError::from(e))))
+}
+
+/// What a finished preparation logs, as `(cause, error kind, message)`; `None` when both parts
+/// were done.
+fn preparation_problem(
+    outcome: &std::thread::Result<Result<bool, &'static str>>,
+) -> Option<(&'static str, Option<&'static str>, &'static str)> {
+    match outcome {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some((
+            "inert",
+            None,
+            "MuPDF's AES warm-up wrote no AES-encrypted string: the AES tables were not built ahead of the workers",
+        )),
+        Ok(Err(kind)) => Some((
+            "warm-up error",
+            Some(*kind),
+            "MuPDF's AES warm-up failed: the AES tables were not built ahead of the workers",
+        )),
+        // mupdf-rs panics when it cannot create the shared context, and PdfDocument::new panics
+        // when MuPDF cannot create a document: either way the preparing thread panicked.
+        Err(_) => Some((
+            "panic",
+            None,
+            "MuPDF's shared state could not be prepared (a panic on the preparing thread)",
+        )),
+    }
+}
+
+/// Runs MuPDF's AES key schedule once, so its tables exist before any worker decrypts (G15):
+/// `fz_aes_setkey_enc` builds them on the process's first AES use with no lock
+/// (source/fitz/crypt-aes.c:105-196), and two first uses at once race on `aes_init_done` and the
+/// tables (ThreadSanitizer, the first encrypted PDF opened on idle workers). Writing a tiny
+/// encrypted PDF is the safe API's way in. MuPDF master still builds the tables this way (G15
+/// investigation), so this stays until an upstream MuPDF builds them under a lock or at compile
+/// time (`XYSSL_AES_ROM_TABLES`).
+///
+/// Returns whether the written PDF holds the probe string AES-encrypted ([`reached_aes`]): the
+/// proof that the key schedule ran. `false` means a mupdf-rs change made the warm-up inert.
+fn build_aes_tables() -> Result<bool, mupdf::Error> {
+    let doc = mupdf::pdf::PdfDocument::new();
+    // One string for the writer to encrypt. AES-128 (security handler revision 4) encrypts it with
+    // fz_aes_setkey_enc and checks passwords with MD5 and RC4 only, so this costs microseconds;
+    // AES-256 would run its revision 6 password hash, about 2 MB of AES.
+    doc.catalog()?
+        .dict_put(AES_PROBE_KEY, doc.new_string(AES_PROBE)?)?;
+    let mut options = mupdf::pdf::PdfWriteOptions::default();
+    options
+        .set_encryption(mupdf::pdf::Encryption::Aes128)
+        .set_user_password("aes")
+        .set_owner_password("aes");
+    let mut pdf = Vec::new();
+    doc.write_to_with_options(&mut pdf, options)?;
+    Ok(reached_aes(&pdf))
+}
+
+/// The catalogue key and string [`build_aes_tables`] writes.
+const AES_PROBE_KEY: &str = "PlAesProbe";
+const AES_PROBE: &str = "pl-aes-warm-up";
+
+/// Whether `pdf` holds [`AES_PROBE`] encrypted with AES-128: an `/AESV2` crypt filter, and the
+/// probe's key followed by a hex string as long as AESV2 makes the probe (a 16-byte IV, then the
+/// probe padded to whole 16-byte blocks). The probe is in the clear (`Encryption::None`), RC4
+/// keeps its length, and a missing probe has no key, so each of those reads `false`.
+fn reached_aes(pdf: &[u8]) -> bool {
+    let find = |needle: &[u8]| pdf.windows(needle.len()).position(|w| w == needle);
+    let Some(at) = find(format!("/{AES_PROBE_KEY}").as_bytes()) else {
+        return false;
+    };
+    let rest = pdf.get(at + 1 + AES_PROBE_KEY.len()..).unwrap_or_default();
+    let rest = rest.trim_ascii_start();
+    let Some(hex) = rest.strip_prefix(b"<") else {
+        return false;
+    };
+    let digits = hex.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let aesv2_len = 16 + (AES_PROBE.len() / 16 + 1) * 16;
+    find(b"/AESV2").is_some()
+        && hex.get(digits) == Some(&b'>')
+        && digits == 2 * aesv2_len
+        && find(AES_PROBE.as_bytes()).is_none()
+}
+
+/// Gives the calling worker a MuPDF context of its own (`mupdf::init_thread_context`), created
+/// holding [`CONTEXT_CREATION`].
+fn init_context(store_bytes: usize) -> Result<(), mupdf::Error> {
+    let _creating = creation_lock();
+    #[cfg(test)]
+    note_creation();
+    mupdf::init_thread_context(Some(store_bytes))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`prepare_mupdf`] (tests).
+    pub(crate) static PREPARE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether this thread holds [`CONTEXT_CREATION`]: set and cleared by [`Creating`] (tests).
+    static HOLDING_CREATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Each preparation that ran: the calling thread and whether it fully succeeded (tests).
+#[cfg(test)]
+static PREPARATIONS: Mutex<Vec<(std::thread::ThreadId, bool)>> = Mutex::new(Vec::new());
+
+/// Records one preparation in [`PREPARATIONS`] (tests).
+#[cfg(test)]
+fn note_prepared(ok: bool) {
+    PREPARATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((std::thread::current().id(), ok));
+}
+
+/// Each MuPDF context creation started in this module: the creating thread and whether that
+/// thread held [`CONTEXT_CREATION`] then (tests).
+#[cfg(test)]
+pub(crate) static CREATIONS: Mutex<Vec<(std::thread::ThreadId, bool)>> = Mutex::new(Vec::new());
+
+/// Records one context creation in [`CREATIONS`] (tests).
+#[cfg(test)]
+fn note_creation() {
+    let held = HOLDING_CREATION.with(std::cell::Cell::get);
+    CREATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((std::thread::current().id(), held));
+}
+
 /// The worker loop. Every MuPDF object it creates is created and dropped on this thread.
 fn run(index: usize, store_bytes: usize, inbox: &Inbox, shared: &Shared) {
-    if mupdf::init_thread_context(Some(store_bytes)).is_err() {
+    if init_context(store_bytes).is_err() {
         tracing::warn!(
             worker = index,
             "no MuPDF context of its own: this worker uses the shared context"
@@ -471,4 +694,174 @@ mod tests {
         );
         assert!(open_document(&dir.path().join("missing.pdf"), None).is_err());
     }
+
+    // --- G15: every MuPDF context creation holds CONTEXT_CREATION (fz_seed48's static buffer).
+
+    /// The creations [`CREATIONS`] recorded on thread `id`.
+    fn creations_on(id: std::thread::ThreadId) -> Vec<bool> {
+        CREATIONS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == id)
+            .map(|(_, held)| *held)
+            .collect()
+    }
+
+    #[test]
+    fn every_worker_creates_its_own_mupdf_context_holding_the_creation_lock() {
+        let (tx, _rx) = crossbeam_channel::bounded(4);
+        let pool = crate::pool::RenderPool::new(3, 16 << 20, tx);
+        let workers: Vec<std::thread::ThreadId> = pool
+            .handles
+            .iter()
+            .map(|h| h.thread.as_ref().unwrap().thread().id())
+            .collect();
+        assert_eq!(workers.len(), 3);
+        pool.shutdown(); // joins: each worker created its context before it looked for work
+        for id in workers {
+            assert_eq!(
+                creations_on(id),
+                [true],
+                "one creation on worker {id:?}, holding the lock"
+            );
+        }
+    }
+
+    #[test]
+    fn preparing_holds_the_creation_lock_builds_the_shared_state_and_keeps_mupdf_off_the_caller() {
+        let ready = Once::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let me = std::thread::current().id();
+                prepare_mupdf_once(&ready);
+                assert!(ready.is_completed());
+                assert_eq!(
+                    creations_on(me),
+                    [true],
+                    "the caller held the lock while the helper prepared MuPDF"
+                );
+                let prepared: Vec<bool> = PREPARATIONS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(t, _)| *t == me)
+                    .map(|(_, ok)| *ok)
+                    .collect();
+                assert_eq!(
+                    prepared,
+                    [true],
+                    "the shared context and the AES tables were both built"
+                );
+                assert!(
+                    matches!(
+                        mupdf::set_store_max_size(0),
+                        Err(mupdf::Error::AlreadyInitialized)
+                    ),
+                    "the shared context exists"
+                );
+                assert!(
+                    init_context(MIN_TEST_STORE).is_ok(),
+                    "the caller has not used MuPDF, so it can still take a context of its own"
+                );
+                prepare_mupdf_once(&ready);
+                assert_eq!(
+                    creations_on(me),
+                    [true, true],
+                    "a second call prepares nothing (the second entry is init_context's)"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn the_aes_warm_up_writes_its_probe_aes_encrypted_so_the_key_schedule_ran() {
+        assert!(
+            build_aes_tables().unwrap(),
+            "the warm-up's PDF holds the probe as an AESV2 string"
+        );
+        assert!(
+            build_aes_tables().unwrap(),
+            "and again: nothing is left over"
+        );
+    }
+
+    #[test]
+    fn reached_aes_accepts_only_an_aesv2_encrypted_probe() {
+        let key = format!("/{AES_PROBE_KEY}");
+        let aes = format!(
+            "<</CF<</StdCF<</CFM/AESV2>>>>>> {key} <{}>",
+            "A1".repeat(32)
+        );
+        assert!(reached_aes(aes.as_bytes()), "IV + one block, hex");
+        let rc4 = format!("<</V 2>> {key} <{}>", "A1".repeat(AES_PROBE.len()));
+        assert!(!reached_aes(rc4.as_bytes()), "RC4 keeps the probe's length");
+        let rc4_in_aes_doc = format!("/AESV2 {key} <{}>", "A1".repeat(AES_PROBE.len()));
+        assert!(
+            !reached_aes(rc4_in_aes_doc.as_bytes()),
+            "a probe not AES-sized"
+        );
+        let clear = format!("/AESV2 {key} ({AES_PROBE})");
+        assert!(!reached_aes(clear.as_bytes()), "the probe in the clear");
+        let leaked = format!("{aes} ({AES_PROBE})");
+        assert!(!reached_aes(leaked.as_bytes()), "a clear copy anywhere");
+        assert!(!reached_aes(b"/AESV2"), "no probe at all");
+        let no_filter = format!("{key} <{}>", "A1".repeat(32));
+        assert!(!reached_aes(no_filter.as_bytes()), "no AESV2 filter");
+    }
+
+    #[test]
+    fn every_preparation_outcome_logs_the_right_message() {
+        type Outcome = std::thread::Result<Result<bool, &'static str>>;
+        let panic = |m: &'static str| -> Outcome { Err(Box::new(m)) };
+        assert_eq!(preparation_problem(&Ok(Ok(true))), None);
+        let (cause, error, message) = preparation_problem(&Ok(Ok(false))).unwrap();
+        assert_eq!((cause, error), ("inert", None));
+        assert!(message.contains("AES tables were not built"));
+        let (cause, error, message) = preparation_problem(&Ok(Err("mupdf"))).unwrap();
+        assert_eq!((cause, error), ("warm-up error", Some("mupdf")));
+        assert!(message.contains("AES warm-up failed"));
+        // A panic in the shared context's creation and one in the warm-up read the same.
+        for m in ["failed to create MuPDF base context", "pdf_create_document"] {
+            let (cause, error, message) = preparation_problem(&panic(m)).unwrap();
+            assert_eq!((cause, error), ("panic", None));
+            assert_eq!(
+                message,
+                "MuPDF's shared state could not be prepared (a panic on the preparing thread)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_warm_up_error_is_logged_by_its_bounded_kind_never_its_text() {
+        let failed: std::thread::Result<Result<bool, mupdf::Error>> =
+            Ok(Err(mupdf::Error::UnexpectedNullPtr));
+        assert!(matches!(bounded(failed), Ok(Err("mupdf"))));
+        assert!(matches!(bounded(Ok(Ok(true))), Ok(Ok(true))));
+        assert!(matches!(bounded(Ok(Ok(false))), Ok(Ok(false))));
+        assert!(bounded(Err(Box::new("boom"))).is_err());
+        let (_, error, _) =
+            preparation_problem(&bounded(Ok(Err(mupdf::Error::AlreadyInitialized)))).unwrap();
+        assert_eq!(
+            error,
+            Some("mupdf"),
+            "the kind error_kind gives a MuPDF error"
+        );
+    }
+
+    #[test]
+    fn the_creation_lock_marks_only_the_thread_that_holds_it() {
+        let holding = || HOLDING_CREATION.with(std::cell::Cell::get);
+        assert!(!holding());
+        let creating = creation_lock();
+        assert!(holding());
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(!holding(), "another thread is not the holder"));
+        });
+        drop(creating);
+        assert!(!holding());
+    }
+
+    /// A small store for a test thread's own MuPDF context.
+    const MIN_TEST_STORE: usize = 4 << 20;
 }
