@@ -768,10 +768,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Select one or more documents to export</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Open in new window</source>
         <translation type="unfinished"></translation>
     </message>
