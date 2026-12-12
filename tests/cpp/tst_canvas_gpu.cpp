@@ -25,6 +25,12 @@ const char *const kSeamEpub9 = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
 // x 100..500, y 600..1000, and A again at x -500..-200, y 1200..1400.
 const char *const kSeamImages = "1ba70726-7053-405c-bb1d-35c0ced29b0e";
 constexpr std::uint64_t kWithImages = std::uint64_t(1) << 63;
+// The typed-text document seam_library adds with the seed bit kWithTypedText (E12; seams.rs
+// typed_text_document, canvas.rs pins the id): every paragraph style on page 1, an unchecked
+// ("Open task", paragraph 8) and a checked ("Done task", paragraph 9) checkbox, and one group
+// anchored at x -460 to the bullet paragraph (paragraph 4).
+const char *const kSeamTypedText = "270e9702-2c08-410e-8387-01bd078e2378";
+constexpr std::uint64_t kWithTypedText = std::uint64_t(1) << 62;
 const QColor kRed(220, 40, 40);
 const QColor kGreen(40, 160, 40);
 const QColor kBlue(40, 60, 220);
@@ -48,6 +54,11 @@ public:
     using PageCanvas::tileLevel;
     using PageCanvas::tileMatrix;
     using PageCanvas::tilesUploaded;
+    // E12.
+    using PageCanvas::anchorOffsets;
+    using PageCanvas::setAnchorOffset;
+    using PageCanvas::textDrawn;
+    using PageCanvas::textLayout;
 };
 
 // A 600 × 800 window holding one canvas.
@@ -193,6 +204,7 @@ class TestCanvasGpu : public QObject
     quint64 m_pdf = 0;
     quint64 m_epub = 0;
     quint64 m_images = 0;
+    quint64 m_typed = 0;
 
 private slots:
     void initTestCase()
@@ -200,13 +212,14 @@ private slots:
         if (!property("gpu").toBool()) {
             QSKIP("pixel tests run under scripts/test-gpu.sh");
         }
-        // The seed bit adds the image document; the other documents keep their ids.
-        QVERIFY(paperline::bridge::seam_library(9 | kWithImages, 1, 1, 1, 0));
+        // The seed bits add the image and typed-text documents; the others keep their ids.
+        QVERIFY(paperline::bridge::seam_library(9 | kWithImages | kWithTypedText, 1, 1, 1, 0));
         m_notebook = paperline::bridge::seam_session(kSeamNotebook9);
         m_pdf = paperline::bridge::seam_session(kSeamPdf9);
         m_epub = paperline::bridge::seam_session(kSeamEpub9);
         m_images = paperline::bridge::seam_session(kSeamImages);
-        QVERIFY(m_notebook != 0 && m_pdf != 0 && m_epub != 0 && m_images != 0);
+        m_typed = paperline::bridge::seam_session(kSeamTypedText);
+        QVERIFY(m_notebook != 0 && m_pdf != 0 && m_epub != 0 && m_images != 0 && m_typed != 0);
     }
 
     void a_notebook_page_shows_its_ink()
@@ -466,6 +479,157 @@ private slots:
                     .arg(uploaded)
                     .arg(view.canvas->tilesUploaded())
                     .arg(tiles)));
+    }
+
+    void typed_text_draws_its_lines_strike_bars_and_anchored_ink()
+    {
+        // E12 (review M6): what the text layout draws, on the GPU. A seam session has no
+        // renderReady signal, so the test polishes as the session would.
+        View view;
+        view.create(m_typed);
+        QVERIFY(view.show());
+        TestCanvas &canvas = *view.canvas;
+        const auto settle = [&] {
+            QImage image;
+            for (int i = 0; i < 12; ++i) {
+                canvas.polish();
+                image = view.grab();
+                QTest::qWait(20);
+            }
+            return image;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(
+            (canvas.polish(), view.grab(),
+                canvas.textDrawn() && canvas.textLayout().layouts().size() == 10
+                    && !canvas.anchorOffsets().isEmpty()),
+            20000);
+        QImage image = settle();
+        const qreal dpr = image.devicePixelRatio();
+        const auto pixel = [&](const QImage &img, QPointF page) {
+            const QPoint p = (canvas.pageToItem(page) * dpr).toPoint();
+            return img.rect().contains(p) ? img.pixelColor(p) : QColor(Qt::white);
+        };
+        // The pixels of `page` (page units) darker than `gray`, and the darkest of them.
+        const auto darkIn = [&](const QImage &img, const QRectF &page, int gray) {
+            const QRect r = QRectF(canvas.pageToItem(page.topLeft()) * dpr,
+                canvas.pageToItem(page.bottomRight()) * dpr)
+                                .toAlignedRect()
+                                .intersected(img.rect());
+            int count = 0;
+            QColor darkest(Qt::white);
+            for (int y = r.top(); y <= r.bottom(); ++y) {
+                for (int x = r.left(); x <= r.right(); ++x) {
+                    const QColor c = img.pixelColor(x, y);
+                    if (qGray(c.rgb()) < gray) {
+                        ++count;
+                    }
+                    if (qGray(c.rgb()) < qGray(darkest.rgb())) {
+                        darkest = c;
+                    }
+                }
+            }
+            return std::pair{count, darkest};
+        };
+        // 1. Every text line is drawn where the layout put it, in the canvas's paperInk.
+        const auto &lines = canvas.textLayout().lines();
+        for (const auto &l : lines) {
+            if (l.char_count == 0) {
+                continue;
+            }
+            const QRectF box(QPointF(l.x, l.baseline_y - l.size_px * 0.6),
+                QPointF(l.x + l.size_px * 2.0f, l.baseline_y));
+            const auto [count, darkest] = darkIn(image, box, 160);
+            QVERIFY2(
+                count > 3, qPrintable(QStringLiteral("line %1: %2").arg(l.paragraph).arg(count)));
+        }
+        // The most common fully covered colour of the title's glyphs (a stroke crossing them is
+        // black, not paperInk).
+        const auto &title = lines.front();
+        QHash<QRgb, int> inks;
+        {
+            const QRectF box(QPointF(title.x, title.baseline_y - 40.0f),
+                QPointF(title.x + 300.0f, title.baseline_y));
+            const QRect r = QRectF(
+                canvas.pageToItem(box.topLeft()) * dpr, canvas.pageToItem(box.bottomRight()) * dpr)
+                                .toAlignedRect()
+                                .intersected(image.rect());
+            for (int y = r.top(); y <= r.bottom(); ++y) {
+                for (int x = r.left(); x <= r.right(); ++x) {
+                    if (qGray(image.pixel(x, y)) < 64) {
+                        ++inks[image.pixel(x, y)];
+                    }
+                }
+            }
+        }
+        QVERIFY(!inks.isEmpty());
+        QRgb common = inks.constBegin().key();
+        for (auto it = inks.constBegin(); it != inks.constEnd(); ++it) {
+            common = it.value() > inks.value(common) ? it.key() : common;
+        }
+        const QColor titleInk(common);
+        QVERIFY2(std::abs(titleInk.red() - canvas.paperInk().red()) <= 10
+                && std::abs(titleInk.green() - canvas.paperInk().green()) <= 10
+                && std::abs(titleInk.blue() - canvas.paperInk().blue()) <= 10,
+            qPrintable(titleInk.name()));
+        // Above the text block and left of the text origin: paper.
+        QCOMPARE(darkIn(image, QRectF(QPointF(-660, 240), QPointF(-480, 300)), 200).first, 0);
+        // 2. The anchored group is drawn at (origin_x, line top): moving its offset to the identity
+        // moves exactly its ink; that ink, shifted back by the offset, is where the canvas drew it.
+        const QPointF offset = canvas.anchorOffsets().value(0);
+        QCOMPARE(offset.x(), -460.0);
+        canvas.setAnchorOffset(0, QPointF(0.0, 0.0));
+        const QImage moved = settle();
+        int samples = 0;
+        int matching = 0;
+        for (int y = 0; y < moved.height(); y += 2) {
+            for (int x = 0; x < moved.width(); x += 2) {
+                if (qGray(moved.pixel(x, y)) >= 128 || qGray(image.pixel(x, y)) < 200) {
+                    continue; // only ink that appeared with the identity offset
+                }
+                const QPointF page = canvas.itemToPage(QPointF(x, y) / dpr);
+                ++samples;
+                matching += qGray(pixel(image, page + offset).rgb()) < 200 ? 1 : 0;
+            }
+        }
+        QVERIFY2(samples > 10, qPrintable(QString::number(samples)));
+        QVERIFY2(matching * 10 >= samples * 8,
+            qPrintable(QStringLiteral("%1 of %2").arg(matching).arg(samples)));
+        canvas.setAnchorOffset(0, offset);
+        QVERIFY(differing(settle(), image) <= 0.001);
+        // 3. The checked checkbox carries pl-render's strike bar (0.3 of the size above the
+        // baseline, 0.05 thick), the unchecked one none: in the gap between its two words.
+        const auto gapOf = [&](std::uint32_t paragraph) {
+            for (const auto &l : lines) {
+                if (l.paragraph == paragraph && l.char_count > 0) {
+                    const QRectF space = canvas.textLayout().rects(int(paragraph), 4, 1).at(0);
+                    return std::pair{space, l.baseline_y};
+                }
+            }
+            return std::pair{QRectF(), 0.0f};
+        };
+        const auto [doneGap, doneBaseline] = gapOf(9);
+        const auto [openGap, openBaseline] = gapOf(8);
+        QVERIFY(doneGap.width() > 0.0 && openGap.width() > 0.0);
+        canvas.zoomAt(5.0, canvas.pageToItem(doneGap.center()));
+        image = settle();
+        QVERIFY(image.rect().contains((canvas.pageToItem(openGap.center()) * dpr).toPoint()));
+        const auto barRow = [&](const QRectF &gap, float baseline) {
+            const qreal y = baseline - 0.3 * 32.0;
+            return darkIn(image,
+                QRectF(QPointF(gap.left() + 2.0, y - 2.0), QPointF(gap.right() - 2.0, y + 2.0)),
+                128);
+        };
+        QVERIFY2(barRow(doneGap, doneBaseline).first > 4, "the checked item's bar");
+        QCOMPARE(barRow(openGap, openBaseline).first, 0);
+        // Its colour is the text's.
+        const QColor bar = barRow(doneGap, doneBaseline).second;
+        QVERIFY2(std::abs(bar.red() - canvas.paperInk().red()) <= 10
+                && std::abs(bar.blue() - canvas.paperInk().blue()) <= 10,
+            qPrintable(bar.name()));
+        if (qEnvironmentVariable("PAPERLINE_SAVE_GRABS") == QLatin1String("1")) {
+            QVERIFY(image.save(QDir(QCoreApplication::applicationDirPath())
+                    .absoluteFilePath(QStringLiteral("../canvas-typed-text.png"))));
+        }
     }
 };
 

@@ -105,10 +105,12 @@ fn base14(face: FontFace) -> &'static str {
     }
 }
 
-/// Where a strike bar's centre sits above the baseline, in units of the font size.
-const STRIKE_CENTRE: f32 = 0.3;
-/// Half a strike bar's thickness, in units of the font size.
-const STRIKE_HALF: f32 = 0.025;
+/// Where a strike bar's centre sits above the baseline, in units of the font size. Public (through
+/// `vector`) because the screen's typed-text layout (E12) draws its strike bars from the same
+/// numbers.
+pub const STRIKE_CENTRE: f32 = 0.3;
+/// Half a strike bar's thickness, in units of the font size (public: see [`STRIKE_CENTRE`]).
+pub const STRIKE_HALF: f32 = 0.025;
 
 /// One glyph of a laid-out line.
 #[derive(Debug, Clone, Copy, PartialEq)]
