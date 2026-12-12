@@ -102,7 +102,10 @@ TestCase {
         testCase.saved = {
             theme: SettingsModel.theme,
             interval: SettingsModel.syncIntervalMin,
-            atStartup: SettingsModel.syncAtStartup
+            atStartup: SettingsModel.syncAtStartup,
+            pageSize: SettingsModel.pageSize,
+            serverKind: PairingController.serverKind,
+            serverUrl: PairingController.serverUrl
         };
     }
 
@@ -119,11 +122,17 @@ TestCase {
         SettingsModel.set("ui.theme", testCase.saved.theme);
         SettingsModel.set("sync.interval_min", testCase.saved.interval);
         SettingsModel.set("sync.at_startup", testCase.saved.atStartup);
+        SettingsModel.set("notebook.page_size", testCase.saved.pageSize);
     }
 
     function cleanupTestCase() {
         Seams.syncStatus("{}");
         Seams.device("{}");
+        // The server one test chose (setServer: an unpaired engine sends nothing, B6) goes back to the one found.
+        if (testCase.saved.serverKind === "official")
+            PairingController.setServer("official", "");
+        else if (testCase.saved.serverUrl !== "")
+            PairingController.setServer("rmfakecloud", testCase.saved.serverUrl);
     }
 
     // Account & sync
@@ -163,6 +172,36 @@ TestCase {
         verify(findChild(card, "pairSection").visible);
     }
 
+    // I1: a URL PairingController refuses keeps its previous server; that server is not probed (its answer would read as
+    // the typed URL's), the refusal stays shown and Pair waits. The valid server is loopback's closed discard port, as in
+    // tst_pairing: a probe of it (the bug) answers at once without leaving the machine.
+    function test_a_refused_url_after_a_valid_one_is_not_probed() {
+        const card = make("AccountCard");
+        verify(sync({
+            paired: false,
+            connected: false
+        }));
+        const url = findChild(card, "serverUrl");
+        tryVerify(() => url.enabled);
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        compare(PairingController.serverUrl, "http://127.0.0.1:9");
+        tryCompare(url, "text", "http://127.0.0.1:9");
+        verify(card.serverShown);
+        url.text = "not a server";
+        verify(!card.serverShown, "Pair waits until PairingController shows the typed server");
+        url.editingFinished();
+        compare(PairingController.probeMessage, "noServer");
+        compare(PairingController.serverUrl, "http://127.0.0.1:9", "the refused URL changed nothing");
+        const pair = findChild(card, "pairButton");
+        verify(!pair.enabled);
+        compare(pair.disabledReason, Gates.pairing("noServer"));
+        wait(500);
+        compare(PairingController.probeState, "unreachable", "no probe of the previous server");
+        compare(PairingController.probeMessage, "noServer");
+        compare(findChild(card, "probeText").text, Gates.pairing("noServer"));
+        verify(findChild(card, "probeText").visible);
+    }
+
     function test_advanced_shows_the_ca_and_a_disabled_write_schema() {
         const card = make("AccountCard");
         const advanced = findChild(card, "advanced");
@@ -171,7 +210,7 @@ TestCase {
         tryVerify(() => findChild(card, "advancedRows").visible);
         compare(findChild(card, "caFingerprint").text, PairingController.caFingerprint !== "" ? PairingController.caFingerprint : "None");
         compare(findChild(card, "caFingerprint").textFormat, Text.PlainText);
-        verify(!findChild(card, "chooseCa").enabled, "a CA change waits for unpairing");
+        verify(findChild(card, "chooseCa").enabled, "trusting a CA does not unpair (E4), so it is offered while paired (M10)");
         const schema = findChild(card, "writeSchema");
         verify(!schema.enabled);
         compare(schema.disabledReason, Gates.writeSchema);
@@ -305,6 +344,11 @@ TestCase {
         verify(findChild(card, "discoverNote").text.indexOf("DNS resolver") >= 0, "CA44: the resolver lookup is stated");
         verify(!findChild(card, "discover").enabled);
         verify(findChild(card, "cancelDiscover").visible);
+        verify(device({
+            state: "discovering"
+        }));
+        tryCompare(findChild(card, "checkTablet"), "disabledReason", "Wait until discovery has finished");
+        verify(!findChild(card, "checkTablet").enabled, "M8");
         const found = {
             state: "found",
             address: "192.0.2.40",
@@ -508,25 +552,116 @@ TestCase {
             compare(findChild(card, name).textFormat, Text.PlainText, name);
     }
 
-    function test_page_size_and_backup_folder_rows() {
+    // SET-03 and M11: with nothing chosen the select shows the tablet's size (DeviceController.defaultPageSize, from
+    // pl-device); the caption says nothing reads it yet; a choice is stored. cleanup() restores the size found.
+    function test_page_size_default_caption_and_backup_folder() {
         const card = make("TabletCard");
         const size = findChild(card, "pageSize");
         compare(size.options.map(o => o.value), ["rm2", "rmpp", "rmppm"]);
         compare(size.options[0].text, "reMarkable 1/2 (1404×1872)");
-        // SET-03: with no size chosen, the select shows the detected tablet's size (pl-device default_page_size).
-        if (SettingsModel.pageSize === "") {
-            compare(size.value, "rm2");
-            verify(device({
-                model: "reMarkable Paper Pro Move"
-            }));
-            tryCompare(size, "value", "rmppm");
-        }
-        findChild(size, "selectMenu").triggered(1);
-        tryCompare(SettingsModel, "pageSize", "rmpp");
-        compare(size.value, "rmpp");
-        // The key cannot be unset again; rm2 is what an unset key shows for an unknown tablet.
-        SettingsModel.set("notebook.page_size", "rm2");
+        SettingsModel.set("notebook.page_size", "");
+        tryCompare(SettingsModel, "pageSize", "");
+        compare(DeviceController.defaultPageSize, "rm2", "no model read: the unknown-model size");
+        compare(size.value, "rm2");
+        verify(device({
+            model: "reMarkable Paper Pro Move"
+        }));
+        tryCompare(DeviceController, "defaultPageSize", "rmppm");
+        compare(size.value, "rmppm");
+        verify(device({
+            model: "reMarkable Paper Pro"
+        }));
+        tryCompare(size, "value", "rmpp");
+        compare(findChild(card, "pageSizeNote").text, Gates.newNotebooks);
+        verify(findChild(card, "pageSizeNote").visible);
+        findChild(size, "selectMenu").triggered(2);
+        tryCompare(SettingsModel, "pageSize", "rmppm");
+        compare(size.value, "rmppm");
         compare(findChild(card, "backupDir").text, SettingsModel.backupDir !== "" ? SettingsModel.backupDir : "the Paperline data folder");
+    }
+
+    // I2: SettingsModel refuses exactly the addresses the tablet layer would ignore (E9 valid_address); the field says
+    // so and nothing is stored. Only refused values are typed: no address is ever stored here.
+    function test_an_address_the_tablet_layer_ignores_is_refused() {
+        const card = make("TabletCard");
+        const before = SettingsModel.tabletAddress;
+        const field = findChild(card, "tabletAddress");
+        try {
+            for (const bad of ["192.0.2.40:22", "tablet.", "-tablet", "user@192.0.2.40"]) {
+                field.text = bad;
+                field.editingFinished();
+                compare(SettingsModel.tabletAddress, before, bad);
+                verify(field.invalid, bad);
+                verify(findChild(card, "addressRefused").visible, bad);
+            }
+        } finally {
+            // Whatever failed above, the address found is stored again.
+            SettingsModel.set("tablet.address", before);
+        }
+        field.text = before;
+        field.editingFinished();
+        verify(!field.invalid);
+        verify(!findChild(card, "addressRefused").visible);
+    }
+
+    // M5: the changed-key sheet closes when no changed key waits any more.
+    function test_the_changed_key_sheet_closes_when_the_change_is_gone() {
+        const card = make("TabletCard");
+        verify(device({
+            ssh: "hostKeyChanged",
+            hostKeyFingerprint: "SHA256:new",
+            previousHostKeyFingerprint: "SHA256:old",
+            message: "hostKeyChanged"
+        }));
+        const sheet = findChild(card, "hostKeySheet");
+        tryCompare(sheet, "opened", true);
+        verify(device({
+            ssh: "notChecked",
+            hostKeyFingerprint: "SHA256:new"
+        }));
+        tryCompare(sheet, "visible", false);
+    }
+
+    // M6: text typed into the password field is dropped when the field hides (a password stored meanwhile).
+    function test_typed_password_is_dropped_when_its_field_hides() {
+        const card = make("TabletCard");
+        const field = findChild(card, "passwordField");
+        field.text = "synthetic-pass-2";
+        verify(device({
+            hasPassword: true
+        }));
+        tryVerify(() => !field.visible);
+        compare(field.text, "");
+    }
+
+    // M9: Enter in the password field hands the password over like Save (the test core keeps it in memory: no host key
+    // is confirmed) and clears the field; then it is removed again.
+    function test_enter_saves_the_password() {
+        const card = make("TabletCard");
+        const field = findChild(card, "passwordField");
+        field.forceActiveFocus();
+        field.text = "synthetic-pass-3";
+        keyClick(Qt.Key_Return);
+        compare(field.text, "");
+        verify(Seams.device("{}"));
+        tryCompare(DeviceController, "hasPassword", true);
+        DeviceController.removePassword();
+        tryCompare(DeviceController, "hasPassword", false);
+    }
+
+    // M9: Check tablet runs E9's check; with no address stored the core answers at once (noAddress) and reaches nothing.
+    function test_check_tablet_without_an_address_asks_for_one() {
+        if (SettingsModel.tabletAddress !== "")
+            skip("an address is stored: Check would reach it");
+        const card = make("TabletCard");
+        verify(Seams.device("{}"));
+        tryCompare(DeviceController, "address", "");
+        tryCompare(DeviceController, "ssh", "notChecked");
+        const check = findChild(card, "checkTablet");
+        tryVerify(() => check.enabled);
+        mouseClick(check);
+        tryCompare(DeviceController, "message", "noAddress");
+        tryCompare(findChild(card, "deviceMessage"), "text", Gates.device("noAddress", ""));
     }
 
     // Appearance
@@ -541,6 +676,9 @@ TestCase {
         tryCompare(SettingsModel, "theme", "system");
         compare(findChild(card, "language").options[0].value, "");
         compare(findChild(card, "language").options[1].value, "en");
+        // M7: the tiles share the row (three widths and two gaps), whatever the card's padding.
+        const tiles = findChild(card, "themeTiles");
+        fuzzyCompare(3 * findChild(card, "theme-light").width + 2 * tiles.spacing, tiles.width, 0.5);
     }
 
     // Keyboard shortcuts
@@ -559,6 +697,53 @@ TestCase {
         tryCompare(row, "capturing", false);
         compare(SettingsModel.shortcut("tool-select"), "Shift+V");
         mouseClick(findChild(card, "resetShortcuts"));
+        compare(SettingsModel.shortcut("tool-select"), "V");
+    }
+
+    // M9: Clear unbinds the action.
+    function test_clear_unbinds_an_action() {
+        const card = make("ShortcutsCard", {
+            height: 900
+        });
+        const row = findChild(card, "shortcut-tool-select");
+        mouseClick(row);
+        verify(row.capturing);
+        const clear = findChild(card, "clear-tool-select");
+        // The key-cap Row lays Clear out at its next polish (before the frame that shows it): click it there.
+        verify(waitForItemPolished(clear.parent));
+        verify(clear.mapToItem(row, clear.width, 0).x <= row.width, "Clear lies inside its row");
+        mouseClick(clear);
+        tryCompare(row, "capturing", false);
+        compare(SettingsModel.shortcut("tool-select"), "");
+        verify(row.Accessible.name.indexOf("Unbound") >= 0);
+    }
+
+    // M9: every action E3 registers has a translated label (a new action would otherwise show its id).
+    function test_every_action_has_a_label() {
+        const card = make("ShortcutsCard", {
+            height: 900
+        });
+        const ids = SettingsModel.actions();
+        verify(ids.length > 0);
+        for (const id of ids)
+            verify(card.labels[id] !== undefined, id);
+    }
+
+    // M12: a key with no name in E3's table is refused at once, never dropped silently; the capture goes on.
+    function test_an_unmapped_key_is_not_a_valid_shortcut() {
+        const card = make("ShortcutsCard", {
+            height: 900
+        });
+        const row = findChild(card, "shortcut-tool-select");
+        mouseClick(row);
+        keyClick(Qt.Key_Semicolon);
+        compare(findChild(card, "conflictText").text, "Not a valid shortcut");
+        verify(row.capturing);
+        keyClick(Qt.Key_Control);
+        compare(findChild(card, "conflictText").text, "Not a valid shortcut", "a modifier alone waits for the key");
+        verify(row.capturing);
+        keyClick(Qt.Key_Escape);
+        verify(!row.capturing);
         compare(SettingsModel.shortcut("tool-select"), "V");
     }
 

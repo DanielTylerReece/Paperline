@@ -21,6 +21,9 @@ Card {
     readonly property string kind: card.pickedKind !== "" ? card.pickedKind : (PairingController.serverKind === "official" ? "official" : "rmfakecloud")
     readonly property bool titleMatches: card.filter.trim() !== "" && card.title.toLowerCase().indexOf(card.filter.trim().toLowerCase()) >= 0
     readonly property bool matches: card.shows([qsTr("Self-hosted"), qsTr("Official reMarkable cloud"), qsTr("Server URL"), qsTr("Advanced"), qsTr("Custom CA certificate"), qsTr("Root write schema"), qsTr("Sync now"), qsTr("Unpair"), qsTr("Pair with a one-time code"), qsTr("Sync every"), qsTr("At startup"), qsTr("Verify library")])
+    // The server PairingController shows is the one this card shows (the typed URL, or the official cloud). The probe
+    // and Pair act on PairingController's server, so neither runs for a URL it refused (E8 review I1).
+    readonly property bool serverShown: card.kind === "official" ? PairingController.serverKind === "official" : (PairingController.serverKind === "rmfakecloud" && PairingController.serverUrl !== "" && PairingController.serverUrl === url.text.trim())
     readonly property bool showsNotice: SyncStatus.notice !== "" && SyncStatus.notice !== "offline"
     readonly property string unpairPendingText: qsTr("Unpairing… it finishes when the keyring answers, or at the next start")
 
@@ -116,8 +119,10 @@ Card {
             accessibleName: qsTr("Server URL")
             placeholderText: qsTr("https://rmfakecloud.example")
             text: PairingController.serverUrl
-            // A new server is stored (by PairingController) and probed; the same one is probed again only after a
-            // failed probe (the server may be up now), so leaving the field does not reach the network each time.
+            // A new server is handed to PairingController and probed once it shows it; a URL it refuses keeps the
+            // previous server, which is not probed (its answer would read as this URL's): the refusal stays shown.
+            // The same server is probed again only after a failed probe, so leaving the field does not reach the
+            // network each time.
             onEditingFinished: {
                 const value = url.text.trim();
                 if (value === "")
@@ -125,7 +130,8 @@ Card {
                 const same = value === PairingController.serverUrl && PairingController.serverKind === "rmfakecloud";
                 if (!same)
                     PairingController.setServer("rmfakecloud", value);
-                if (!same || (PairingController.probeState !== "ok" && PairingController.probeState !== "probing"))
+                const shown = PairingController.serverKind === "rmfakecloud" && PairingController.serverUrl === value;
+                if (shown && (!same || (PairingController.probeState !== "ok" && PairingController.probeState !== "probing")))
                     PairingController.probe();
             }
         }
@@ -218,9 +224,8 @@ Card {
                     objectName: "chooseCa"
                     anchors.verticalCenter: parent.verticalCenter
                     text: qsTr("Choose…")
-                    // A CA change restarts the engine with the new trust: only while unpaired (§4.7).
-                    enabled: !card.paired
-                    disabledReason: qsTr("Unpair to change the server")
+                    // Trusting a CA restarts the engine with it and probes; it does not unpair (E4 as built), so it
+                    // is offered while paired too, like "Trust CA certificate…" for an untrusted server (E8 review M10).
                     onClicked: caDialog.open()
                 }
             }
@@ -454,8 +459,8 @@ Card {
                 anchors.verticalCenter: parent.verticalCenter
                 kind: "primary"
                 text: qsTr("Pair")
-                enabled: codes.complete && PairingController.pairState !== "pairing"
-                disabledReason: PairingController.pairState === "pairing" ? qsTr("Pairing…") : Gates.pairing("codeIncomplete")
+                enabled: card.serverShown && codes.complete && PairingController.pairState !== "pairing"
+                disabledReason: !card.serverShown ? Gates.pairing("noServer") : (PairingController.pairState === "pairing" ? qsTr("Pairing…") : Gates.pairing("codeIncomplete"))
                 onClicked: PairingController.pair(codes.code)
             }
             ProgressRing {

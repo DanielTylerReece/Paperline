@@ -34,7 +34,8 @@ Card {
         readonly property bool selected: SettingsModel.theme === tile.value
 
         objectName: "theme-" + tile.value
-        width: (card.width - 40 - 20) / 3
+        // A third of the tile row (its width less the two gaps).
+        width: (themeTiles.width - 2 * themeTiles.spacing) / 3
         // Templates size nothing themselves (a style does): the tile is as high as its preview and label.
         implicitHeight: tile.implicitContentHeight + tile.topPadding + tile.bottomPadding
         padding: 8
@@ -131,7 +132,9 @@ Card {
     }
 
     Row {
+        id: themeTiles
         objectName: "themeTiles"
+        width: parent.width
         spacing: 10
         visible: card.shows([qsTr("Theme"), qsTr("Light"), qsTr("Dark"), qsTr("Match system")])
         Accessible.role: Accessible.Grouping

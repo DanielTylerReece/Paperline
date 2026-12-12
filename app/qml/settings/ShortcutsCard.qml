@@ -83,9 +83,15 @@ Card {
         return card.labels[id] ?? id;
     }
 
-    // Qt's portable key text, in the order and spelling Task E3's normalize() uses (Ctrl+Alt+Shift+Meta, "PgUp"). A
-    // hold action (suspend-snap) takes one modifier alone; any other action needs a key, so a modifier press waits.
-    function keyText(event: KeyEvent, hold: bool): string {
+    // Whether `event` is a modifier key alone (Ctrl, Alt, Shift, Meta): a hold action takes it, any other action waits
+    // for the key that follows.
+    function isModifier(event: KeyEvent): bool {
+        return [Qt.Key_Control, Qt.Key_Alt, Qt.Key_Shift, Qt.Key_Meta].indexOf(event.key) >= 0;
+    }
+
+    // Qt's portable key text, in the order and spelling Task E3's normalize() uses (Ctrl+Alt+Shift+Meta, "PgUp"); a
+    // modifier alone gives its own name (hold actions). "" for a key E3 has no name for (";", media keys…).
+    function keyText(event: KeyEvent): string {
         const modifierKeys = {
             [Qt.Key_Control]: "Ctrl",
             [Qt.Key_Alt]: "Alt",
@@ -93,7 +99,7 @@ Card {
             [Qt.Key_Meta]: "Meta"
         };
         if (modifierKeys[event.key] !== undefined)
-            return hold ? modifierKeys[event.key] : "";
+            return modifierKeys[event.key];
         const named = {
             [Qt.Key_PageUp]: "PgUp",
             [Qt.Key_PageDown]: "PgDown",
@@ -236,9 +242,12 @@ Card {
                         return;
                     if (event.key === Qt.Key_Escape && event.modifiers === Qt.NoModifier) {
                         card.stopCapture();
-                    } else {
-                        const keys = card.keyText(event, row.hold);
-                        if (keys !== "")
+                    } else if (!card.isModifier(event) || row.hold) {
+                        // A key with no name here is refused at once, never dropped silently (E8 review M12).
+                        const keys = card.keyText(event);
+                        if (keys === "")
+                            card.conflict = qsTr("Not a valid shortcut");
+                        else
                             card.bind(row.modelData, keys);
                     }
                     event.accepted = true;

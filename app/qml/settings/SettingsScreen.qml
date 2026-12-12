@@ -35,24 +35,15 @@ Item {
         return qsTr("Paperline could not save your settings: %1. Your changes apply until you quit.").arg(why);
     }
 
-    // How a backup ended (E9 backupFinished: once per finished backup).
-    function backupEndText(verified: bool): string {
-        if (verified)
-            return qsTr("Backup verified");
-        if (DeviceController.backupState === "incomplete")
-            return qsTr("Backup incomplete");
-        const reason = Gates.device(DeviceController.message, "");
-        return reason !== "" ? reason : Gates.device("backupFailed", "");
-    }
-
     Connections {
         target: DeviceController
 
-        // The dialog shows the end itself while it is open; closed, the screen tells.
+        // The dialog shows the end itself while it is open; closed, the screen tells (the dialog's own result text:
+        // E9 shows the end before it signals it).
         function onBackupFinished(verified: bool, path: string) {
             if (backupDialog.visible)
                 return;
-            root.lastBackupToast = root.backupEndText(verified);
+            root.lastBackupToast = backupDialog.resultText;
             toasts.show(root.lastBackupToast, "", false, !verified);
         }
     }
@@ -212,6 +203,7 @@ Item {
 
     BackupDialog {
         id: backupDialog
+        blockedReason: tablet.backupReason
     }
 
     ToastHost {

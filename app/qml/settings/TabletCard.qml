@@ -44,9 +44,6 @@ Card {
             return qsTr("Find the tablet and check SSH first");
         return "";
     }
-    // SET-03: with no size chosen, new notebooks take the detected tablet's size (pl-device default_page_size: Paper
-    // Pro, Paper Pro Move, else reMarkable 1/2); the select shows it until the user picks one.
-    readonly property string defaultPageSize: DeviceController.model === "reMarkable Paper Pro" ? "rmpp" : (DeviceController.model === "reMarkable Paper Pro Move" ? "rmppm" : "rm2")
     // Device messages shown elsewhere in the card: the host-key prompts, discovery's not-found guidance and note.
     readonly property bool messageShown: DeviceController.message !== "" && ["confirmHostKey", "hostKeyChanged", "notFound", "discoverNote"].indexOf(DeviceController.message) < 0
 
@@ -89,9 +86,13 @@ Card {
     Connections {
         target: DeviceController
 
+        // The changed-key sheet is open exactly while a changed key waits: a new check or a forgotten key closes
+        // it, so it never describes a state that no longer holds (E8 review M5).
         function onSshChanged() {
             if (DeviceController.ssh === "hostKeyChanged")
                 hostKeySheet.open();
+            else
+                hostKeySheet.close();
         }
     }
 
@@ -148,6 +149,7 @@ Card {
             }
         }
         Text {
+            objectName: "addressRefused"
             width: parent.width
             visible: address.invalid
             text: qsTr("Enter an IP address or a host name (letters, digits, dots and hyphens).")
@@ -302,7 +304,7 @@ Card {
                 size: 36
                 text: qsTr("Check tablet")
                 enabled: !card.busy && DeviceController.state !== "discovering"
-                disabledReason: card.busyReason
+                disabledReason: card.busy ? card.busyReason : qsTr("Wait until discovery has finished")
                 onClicked: DeviceController.check()
             }
         }
@@ -444,6 +446,11 @@ Card {
             visible: !DeviceController.hasPassword || card.replacingPassword
             width: parent.width
             spacing: 8
+            // Write-only: typed text never waits in a field that is no longer shown (E8 review M6).
+            onVisibleChanged: {
+                if (!visible)
+                    password.text = "";
+            }
 
             PlTextField {
                 id: password
@@ -520,7 +527,8 @@ Card {
         PlSelect {
             objectName: "pageSize"
             label: qsTr("New notebook page size")
-            value: SettingsModel.pageSize !== "" ? SettingsModel.pageSize : card.defaultPageSize
+            // SET-03: with no size chosen, the detected tablet's (DeviceController.defaultPageSize, from pl-device).
+            value: SettingsModel.pageSize !== "" ? SettingsModel.pageSize : DeviceController.defaultPageSize
             options: [
                 {
                     value: "rm2",
@@ -536,6 +544,15 @@ Card {
                 }
             ]
             onActivated: value => SettingsModel.set("notebook.page_size", value)
+        }
+        Text {
+            // Nothing reads the size in M1 (controller ruling, E8 review M11): the select says so.
+            objectName: "pageSizeNote"
+            width: parent.width
+            text: Gates.newNotebooks
+            font: Theme.small
+            color: Theme.ink2
+            wrapMode: Text.Wrap
         }
     }
 

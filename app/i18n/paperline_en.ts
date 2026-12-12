@@ -281,10 +281,6 @@
 <context>
     <name>BackupDialog</name>
     <message>
-        <source>Wait until the tablet check or the backup has finished</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Find the tablet and check SSH first</source>
         <translation type="unfinished"></translation>
     </message>
@@ -338,10 +334,6 @@
     </message>
     <message>
         <source>Backup verified</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Backup incomplete</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -446,6 +438,10 @@
     </message>
     <message>
         <source>Used once Paperline writes to the server (M3)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Applies to notebooks you create in Paperline, which is not available yet.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -802,14 +798,6 @@
     </message>
     <message>
         <source>Paperline could not save your settings: %1. Your changes apply until you quit.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Backup verified</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Backup incomplete</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1208,6 +1196,10 @@
     </message>
     <message>
         <source>%1 · software %2 · read %3</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Wait until discovery has finished</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

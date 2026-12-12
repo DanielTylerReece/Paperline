@@ -248,6 +248,20 @@ TestCase {
         tryCompare(dialog, "visible", false);
     }
 
+    // M3: the dialog takes its preconditions from the Tablet card (one place); a dialog nobody bound refuses to start.
+    function test_an_unbound_backup_dialog_does_not_start() {
+        testCase.settled();
+        const dialog = createTemporaryObject(dialogComponent, testCase);
+        dialog.open();
+        tryCompare(dialog, "opened", true);
+        verify(!findChild(dialog, "backupRetry").enabled);
+        compare(findChild(dialog, "backupBlocked").text, "Find the tablet and check SSH first");
+        const bound = findChild(screen, "backupDialog");
+        compare(bound.blockedReason, "", "the screen's dialog follows the Tablet card: a confirmed, reachable tablet");
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+    }
+
     // E9: backupFinished fires once per finished backup; with the dialog closed the screen says how it ended.
     function test_a_backup_that_ends_behind_a_closed_dialog_is_toasted() {
         testCase.settled();
@@ -294,6 +308,11 @@ TestCase {
     Component {
         id: spyComponent
         SignalSpy {}
+    }
+
+    Component {
+        id: dialogComponent
+        BackupDialog {}
     }
 
     function benchmark_SettingsScreen_create() {

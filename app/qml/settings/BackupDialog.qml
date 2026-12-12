@@ -18,17 +18,18 @@ Sheet {
     readonly property real fraction: DeviceController.backupTotal > 0 ? Math.min(1, DeviceController.backupDone / DeviceController.backupTotal) : 0
     // The size estimate (E9: the total of a running backup before its first phase), kept while the phases run.
     property real estimate: 0
-    // Why a backup cannot start now, or "" (E9: a reachable tablet, a confirmed model, no check running).
-    readonly property string blockedReason: {
-        if (DeviceController.ssh === "waiting")
-            return qsTr("Wait until the tablet check or the backup has finished");
-        if (DeviceController.ssh !== "reachable")
-            return qsTr("Find the tablet and check SSH first");
-        if (DeviceController.message === "notATablet")
-            return Gates.device("notATablet", "");
-        if (DeviceController.model === "")
-            return qsTr("Find the tablet and check SSH first");
-        return "";
+    // Why a backup cannot start now, or "" when it can. The Settings screen binds it to the Tablet card's
+    // backupReason, the one place E9's preconditions live (a reachable tablet, a confirmed model, nothing running);
+    // a dialog nobody bound refuses to start.
+    property string blockedReason: qsTr("Find the tablet and check SSH first")
+    // How the last backup ended (the result line, and the screen's toast when the dialog is closed).
+    readonly property string resultText: {
+        if (dialog.stage === "verified")
+            return qsTr("Backup verified");
+        if (dialog.stage === "incomplete")
+            return Gates.device("incomplete", "");
+        const reason = Gates.device(DeviceController.message, "");
+        return reason !== "" ? reason : Gates.device("backupFailed", "");
     }
 
     function noteEstimate() {
@@ -200,14 +201,7 @@ Sheet {
             color: dialog.stage === "verified" ? Theme.ok : Theme.err
             Accessible.role: Accessible.AlertMessage
             Accessible.name: result.text
-            text: {
-                if (dialog.stage === "verified")
-                    return qsTr("Backup verified");
-                if (dialog.stage === "incomplete")
-                    return qsTr("Backup incomplete");
-                const reason = Gates.device(DeviceController.message, "");
-                return reason !== "" ? reason : Gates.device("backupFailed", "");
-            }
+            text: dialog.resultText
         }
     }
 
