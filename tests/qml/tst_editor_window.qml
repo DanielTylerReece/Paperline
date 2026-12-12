@@ -16,6 +16,9 @@ TestCase {
 
     property var win: null
     property string docId: ""
+    // The saved size and panel states of each document this file opened, as it found them the first time
+    // (restoreWindows puts them back at the end; E14 review M7).
+    property var saved: ({})
 
     component RowItem: Item {
         required property string docId
@@ -62,6 +65,62 @@ TestCase {
         return best;
     }
 
+    // The first library row of `kind` ("" while the library shows none).
+    function docOfKind(kind: string): string {
+        for (let i = 0; i < rows.count; ++i) {
+            const row = rows.itemAt(i) as RowItem;
+            if (row && row.kind === kind)
+                return row.docId;
+        }
+        return "";
+    }
+
+    // Opens `doc` ready and active at 1400 × 900; the first time, remembers its saved size and panel states.
+    function openWindow(doc: string): var {
+        WindowManager.openDocument(doc);
+        tryVerify(() => WindowManager.windowFor(doc) !== null, 5000);
+        const w = WindowManager.windowFor(doc);
+        tryCompare(w.session, "state", "ready", 10000);
+        if (testCase.saved[doc] === undefined) {
+            testCase.saved[doc] = {
+                width: w.width,
+                height: w.height,
+                tray: w.session.trayState,
+                inspector: w.session.inspectorState
+            };
+        }
+        // Every test starts at the same size (a window's size is saved and restored per document).
+        w.width = 1400;
+        w.height = 900;
+        tryVerify(() => w.width === 1400 && w.height === 900, 5000);
+        w.requestActivate();
+        tryVerify(() => w.active, 5000);
+        // The layouts place the canvas at the new size in the next frame.
+        waitForRendering(w.contentItem);
+        return w;
+    }
+
+    // Leaves the documents this file opened as it found them: a test process starts with no settings, so their window
+    // size and panel states were never saved; the seam forgets what the tests saved (E14 review M7), checked by opening
+    // each once more against what openWindow remembered.
+    function restoreWindows() {
+        WindowManager.closeAll();
+        tryVerify(() => WindowManager.openCount() === 0, 5000);
+        for (const doc in testCase.saved) {
+            const was = testCase.saved[doc];
+            verify(Seams.forgetWindow(doc), doc);
+            WindowManager.openDocument(doc);
+            tryVerify(() => WindowManager.windowFor(doc) !== null, 5000);
+            const w = WindowManager.windowFor(doc);
+            compare([w.width, w.height, w.session.trayState, w.session.inspectorState], [was.width, was.height, was.tray, was.inspector], doc);
+            w.session.close();
+            tryVerify(() => WindowManager.windowFor(doc) === null, 5000);
+            // Closing saves the size again: forget it once more.
+            verify(Seams.forgetWindow(doc), doc);
+        }
+        testCase.saved = {};
+    }
+
     function initTestCase() {
         verify(Seams.library(41, 3, 1, 1, 0));
         LibraryModel.view = "files";
@@ -72,16 +131,7 @@ TestCase {
     }
 
     function init() {
-        WindowManager.openDocument(testCase.docId);
-        tryVerify(() => WindowManager.windowFor(testCase.docId) !== null, 5000);
-        win = WindowManager.windowFor(testCase.docId);
-        tryCompare(win.session, "state", "ready", 10000);
-        // Every test starts at the same size (a window's size is saved and restored per document).
-        win.width = 1400;
-        win.height = 900;
-        tryVerify(() => win.width === 1400 && win.height === 900, 5000);
-        win.requestActivate();
-        tryVerify(() => win.active, 5000);
+        win = testCase.openWindow(testCase.docId);
     }
 
     function cleanup() {
@@ -92,10 +142,12 @@ TestCase {
             win.session.close();
         tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
         win = null;
+        // The next test starts from a window state never saved, whatever this one chose.
+        verify(Seams.forgetWindow(testCase.docId));
     }
 
     function cleanupTestCase() {
-        WindowManager.closeAll();
+        testCase.restoreWindows();
         if (testCase.docId !== "")
             verify(Seams.sessionState(testCase.docId, ""));
         verify(Seams.library(1, 0, 0, 0, 0));
@@ -313,6 +365,9 @@ TestCase {
         tryCompare(findChild(win.contentItem, "passwordSheet"), "opened", false);
         // The tool rows are made again from the new tools list: look them up again.
         tryVerify(() => findChild(win.contentItem, "tool-select").disabledReason === Gates.newerPage);
+        // The inspector's edit controls say so too (VIEW-12).
+        tryVerify(() => findChild(win.contentItem, "styleSelect").disabledReason === Gates.newerPage);
+        compare(findChild(win.contentItem, "geometry-X").disabledReason, Gates.newerPage);
         compare(findChild(win.contentItem, "tool-text").disabledReason, Gates.newerPage);
         compare(findChild(win.contentItem, "tool-image").disabledReason, Gates.newerPage);
         compare(findChild(win.contentItem, "pen-ballpoint").disabledReason, Gates.newerPage);
@@ -396,9 +451,13 @@ TestCase {
     function test_template_row_toggles_the_view_only_template() {
         verify(Seams.sessionState(testCase.docId, '{"layers": [{"kind": "layer", "name": "Layer 1", "visible": true, "toggleable": false}, {"kind": "template", "name": "", "visible": true, "toggleable": true}]}'));
         win.inspectorMode = "open";
+        // The inspector slides in (Theme.panelMs): click once it is in place.
+        tryCompare(findChild(win.contentItem, "editorInspector").parent, "width", Theme.inspectorWidth);
         mouseClick(findChild(findChild(win.contentItem, "inspectorTabs"), "segment0"));
         const before = win.session.templateHidden;
         tryVerify(() => findChild(win.contentItem, "layerEye1") !== null);
+        // The new rows are placed in the next frame.
+        waitForRendering(win.contentItem);
         mouseClick(findChild(win.contentItem, "layerEye1"));
         tryCompare(win.session, "templateHidden", !before);
         win.session.setTemplateHidden(before);
@@ -419,6 +478,124 @@ TestCase {
         verify(findChild(preview, "linkHint").visible);
         canvas.linkHovered("", Qt.rect(0, 0, 0, 0));
         verify(!preview.visible);
+    }
+
+    // VIEW-04 pan lock (controller ruling for E14 review I2): a per-window toggle in the Fit menu, off by default and
+    // not kept; while on, a pan or scroll stays in the column, a find hit beside it is still shown, and closing the
+    // find brings the view back (E13, OD-E13-1).
+    function test_lock_horizontal_scrolling() {
+        const pdf = testCase.docOfKind("pdf");
+        verify(pdf !== "", "the library's PDF (seam text near the top left of each page)");
+        const w = testCase.openWindow(pdf);
+        const canvas = findChild(w.contentItem, "canvas");
+        verify(!w.panLock && !canvas.panLock, "off by default");
+        const toggle = () => {
+            mouseClick(findChild(w.contentItem, "fitButton"));
+            const menu = findChild(w, "fitMenu");
+            tryCompare(menu, "opened", true);
+            menu.triggered(menu.items.findIndex(i => i.mode === "panLock"));
+            menu.close();
+            tryCompare(menu, "opened", false);
+        };
+        // The bottom right of the first page at twice the page width: the seam text is beside the view.
+        canvas.fit("width");
+        canvas.zoomAt(2.0, Qt.point(canvas.width / 2, canvas.height / 2));
+        canvas.scrollBy(1e6, 1e6);
+        waitForRendering(w.contentItem);
+        toggle();
+        verify(w.panLock);
+        verify(canvas.panLock);
+        const column = canvas.center.x;
+        const top = canvas.center.y;
+        mouseDrag(canvas, canvas.width / 2, canvas.height - 80, 160, 60);
+        compare(canvas.center.x, column, "no horizontal pan while locked");
+        verify(canvas.center.y !== top, "the vertical part still pans");
+        // Find wins: the hit is shown beside the column, and closing the find returns the view to it.
+        w.openFind();
+        w.session.find("seam", true);
+        tryCompare(w.session, "findIndex", 1, 10000);
+        tryVerify(() => canvas.center.x < column - 1, 10000);
+        w.closeFind();
+        tryVerify(() => Math.abs(canvas.center.x - column) < 1e-6, 5000);
+        // Unlocked, the same drag pans sideways.
+        toggle();
+        verify(!w.panLock && !canvas.panLock);
+        mouseDrag(canvas, canvas.width / 2, canvas.height - 80, 160, 0);
+        verify(canvas.center.x < column - 1, "pans sideways again");
+        // Not kept: a new window of the document starts unlocked.
+        toggle();
+        w.session.close();
+        tryVerify(() => WindowManager.windowFor(pdf) === null, 5000);
+        const again = testCase.openWindow(pdf);
+        verify(!again.panLock);
+        again.session.close();
+        tryVerify(() => WindowManager.windowFor(pdf) === null, 5000);
+    }
+
+    // The find bar's keys are window shortcuts while it shows; the overview's Return and Esc, and the edge strip's
+    // Return, still go to them (E14 review I1). The keyboard never lands on a hidden item.
+    function test_find_and_overview_open_together() {
+        if (win.session.pageCount < 2)
+            skip("the synthetic notebook has one page");
+        const bar = findChild(win.contentItem, "findBar");
+        const overview = findChild(win.contentItem, "pageOverview");
+        const grid = findChild(overview, "overviewGrid");
+        const focusShown = () => win.activeFocusItem !== null && win.activeFocusItem.visible;
+        win.openFind();
+        verify(bar.visible);
+        // Return in the overview opens the page; the bar stays.
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        verify(overview.visible);
+        tryVerify(() => grid.activeFocus);
+        grid.currentIndex = 1;
+        keyClick(Qt.Key_Return);
+        tryCompare(win.session, "currentPage", 1);
+        verify(!overview.visible, "Return opened the page");
+        verify(bar.visible, "and did not move to a hit");
+        tryVerify(focusShown);
+        // Esc closes the overview first, then (from the page) the bar.
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        tryVerify(() => grid.activeFocus);
+        keyClick(Qt.Key_Escape);
+        verify(!overview.visible);
+        verify(bar.visible);
+        tryVerify(focusShown);
+        // Closing the bar while the overview is open gives the overview the keyboard.
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        win.openFind();
+        verify(findChild(bar, "findField").activeFocus);
+        keyClick(Qt.Key_Escape);
+        verify(!bar.visible);
+        verify(overview.visible);
+        tryVerify(() => grid.activeFocus);
+        keyClick(Qt.Key_Escape);
+        verify(!overview.visible);
+        tryVerify(focusShown);
+        // The edge strip: Return expands the inspector while the bar shows.
+        win.setPanels("tray", "strip");
+        win.openFind();
+        const strip = findChild(win.contentItem, "inspectorStrip");
+        tryVerify(() => strip.visible && strip.width > 0);
+        strip.forceActiveFocus(Qt.TabFocusReason);
+        keyClick(Qt.Key_Return);
+        compare(win.inspectorMode, "open");
+        verify(bar.visible);
+        tryVerify(() => !strip.visible, 2000);
+        tryVerify(focusShown);
+    }
+
+    // The overview is made only when it opens: closed, it holds no cell and a page change moves nothing (M1).
+    function test_closed_overview_makes_no_cells() {
+        const grid = findChild(findChild(win.contentItem, "pageOverview"), "overviewGrid");
+        compare(grid.count, 0);
+        if (win.session.pageCount > 1)
+            win.session.goToPage(1);
+        waitForRendering(win.contentItem);
+        compare(grid.count, 0);
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        tryCompare(grid, "count", win.session.pageCount);
+        win.closeOverview();
+        tryCompare(grid, "count", 0);
     }
 
     // The window's text alternatives name the page (spec §4.11; E16 completes the canvas's).
@@ -448,14 +625,12 @@ TestCase {
             LibraryModel.filter = "all";
             tryVerify(() => !LibraryModel.loading && testCase.longestNotebook() !== "", 10000);
             bench.docId = testCase.longestNotebook();
-            WindowManager.openDocument(bench.docId);
-            tryVerify(() => WindowManager.windowFor(bench.docId) !== null, 5000);
-            bench.win = WindowManager.windowFor(bench.docId);
-            tryCompare(bench.win.session, "state", "ready", 10000);
+            bench.win = testCase.openWindow(bench.docId);
         }
 
         function cleanupTestCase() {
-            WindowManager.closeAll();
+            bench.win = null;
+            testCase.restoreWindows();
             verify(Seams.library(1, 0, 0, 0, 0));
             tryCompare(LibraryModel, "count", 0, 10000);
             const window = testCase.Window.window;

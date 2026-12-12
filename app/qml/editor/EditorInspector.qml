@@ -26,8 +26,11 @@ Rectangle {
     property string tab: "design"
     // Bumped when a binding changes, so the shortcut texts follow a rebinding.
     property int keysRevision: 0
+    // A document written by newer tablet software (VIEW-12): every edit control says so, as the tools do.
+    property bool newerFormat: false
+    readonly property string inkReason: inspector.newerFormat ? Gates.newerPage : Gates.ink
     // The text class reason of the Text section: on a PDF page the tablet's own rule (spec §4.4.7).
-    readonly property string textReason: inspector.pdfPage ? Gates.pdfText : Gates.text
+    readonly property string textReason: inspector.newerFormat ? Gates.newerPage : (inspector.pdfPage ? Gates.pdfText : Gates.text)
 
     signal collapseRequested
     signal layerToggled(int index, bool visible)
@@ -183,7 +186,7 @@ Rectangle {
                                     id: geometry
 
                                     required property var modelData
-                                    property string disabledReason: Gates.ink
+                                    property string disabledReason: inspector.inkReason
 
                                     objectName: "geometry-" + geometry.modelData.id
                                     width: (design.width - 8) / 2
@@ -254,7 +257,7 @@ Rectangle {
                                     iconName: modelData.icon
                                     toolTipText: modelData.text
                                     enabled: false
-                                    disabledReason: Gates.ink
+                                    disabledReason: inspector.inkReason
                                 }
                             }
                         }
@@ -341,6 +344,7 @@ Rectangle {
                         objectName: "layersSection"
                         width: parent.width
                         layers: inspector.layers
+                        reason: inspector.newerFormat ? Gates.newerPage : Gates.layers
                         onLayerToggled: (index, visible) => inspector.layerToggled(index, visible)
                     }
                 }
@@ -360,6 +364,7 @@ Rectangle {
                     pageInfo: inspector.pageInfo
                     templateHidden: inspector.templateHidden
                     exportAvailable: inspector.exportAvailable
+                    pagesReason: inspector.newerFormat ? Gates.newerPage : Gates.pages
                     onTemplateToggled: hidden => inspector.templateToggled(hidden)
                     onExportPageRequested: inspector.exportPageRequested()
                 }

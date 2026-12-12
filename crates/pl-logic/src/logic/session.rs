@@ -816,8 +816,9 @@ pub struct SessionView {
     /// is the index of its quad in `find_quads()` or of its typed-text hit in `find_text_hits()`
     /// for that page (E14: the canvas scrolls to it; past what was kept it draws nothing).
     pub find_hit: Option<(u32, u32)>,
-    /// How many times `find_next`/`find_prev` moved the current hit in this find, a move to the
-    /// same hit (the only one) included: the canvas shows the hit again.
+    /// Changes with every new find and every `find_next`/`find_prev`, a move to the same hit (the
+    /// only one) included, so the canvas shows the hit again even when the hit is the one it showed
+    /// last (a new query whose first hit sits where the old one's did); 0 without a find.
     pub find_moves: u32,
     /// A page of the document has typed text (sticky once a parsed page had some).
     pub has_typed_text: bool,
@@ -867,7 +868,8 @@ struct FindRun {
     published_text: Arc<HashMap<u32, Vec<TextHit>>>,
     /// The scan ended and the hit maps moved into the published ones (no copy).
     finished: bool,
-    /// `find_next`/`find_prev` calls (`SessionView::find_moves`).
+    /// `SessionView::find_moves`: one more than the run before's at the start, one more per
+    /// `find_next`/`find_prev`.
     moves: u32,
     /// Hits arrived on a page within `NEAR_PAGES` of the current one since the last publication.
     near_dirty: bool,
@@ -905,6 +907,8 @@ pub struct SessionDriver {
     newer_page: bool,
     find: Option<FindRun>,
     finds: u64,
+    /// The last `FindRun::moves` (kept when a find closes), so a new run starts past it.
+    moves_seen: u32,
     /// `RecordOpen` was handed out (once per session).
     record_asked: bool,
     /// The current page's info and layer rows, and the document's info, rebuilt only when what
@@ -1221,6 +1225,7 @@ impl SessionDriver {
             newer_page: false,
             find: None,
             finds: 0,
+            moves_seen: 0,
             record_asked: false,
             page_info: Arc::default(),
             layers: Arc::default(),
@@ -1724,6 +1729,8 @@ impl SessionDriver {
         }
         let needle: String = needle.chars().take(MAX_NEEDLE_CHARS).collect();
         self.finds += 1;
+        // A new run moves the hit too: its first hit can sit where the last run's current hit did.
+        self.moves_seen = self.moves_seen.wrapping_add(1);
         let epoch = FIND_EPOCH_BASE.saturating_add(self.finds);
         let pages = Arc::clone(&self.pages);
         let count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
@@ -1743,7 +1750,7 @@ impl SessionDriver {
             published_text: Arc::clone(&self.no_text),
             finished: false,
             near_dirty: false,
-            moves: 0,
+            moves: self.moves_seen,
         });
         let out = self.find_cmds(cmds);
         self.publish_find(false);
@@ -1902,6 +1909,7 @@ impl SessionDriver {
         let run = self.find.as_mut()?;
         let page = run.state.next()?;
         run.moves = run.moves.wrapping_add(1);
+        self.moves_seen = run.moves;
         self.go_to_page(page);
         Some(page)
     }
@@ -1911,6 +1919,7 @@ impl SessionDriver {
         let run = self.find.as_mut()?;
         let page = run.state.prev()?;
         run.moves = run.moves.wrapping_add(1);
+        self.moves_seen = run.moves;
         self.go_to_page(page);
         Some(page)
     }
@@ -2221,6 +2230,10 @@ pub fn apply_session_override(view: &mut SessionView, json: &serde_json::Value) 
     }
     if let Some(b) = flag("findTruncated") {
         view.find_truncated = b;
+    }
+    // A new find or a move to the same hit (the canvas shows the current hit again).
+    if let Some(n) = number("findMoves") {
+        view.find_moves = n;
     }
     if let Some(b) = flag("hasTypedText") {
         view.has_typed_text = b;
@@ -3004,6 +3017,9 @@ mod tests {
         );
         assert_eq!((v.state, v.download, v.find_count), before);
         assert_eq!(v.page_count, 0, "a count past u32 is ignored");
+        // findMoves is taken as it is.
+        apply_session_override(&mut v, &serde_json::json!({"findMoves": 7}));
+        assert_eq!(v.find_moves, 7);
         // findIndex 0 and scanTotal 0 clear the current hit and the scan.
         apply_session_override(
             &mut v,

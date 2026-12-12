@@ -1000,3 +1000,27 @@ fn typed_text_hits_are_named_by_their_place_too() {
     driver.find_next();
     assert_eq!(driver.view().find_hit, Some((1, 0)));
 }
+
+#[test]
+fn a_new_find_moves_the_hit_even_when_its_first_hit_is_the_old_one() {
+    // "Pap" then "Paperline": the new query's first hit is where the old one's current hit was. A
+    // GUI that only sees the new run's last view must still be told the hit moved (E14 review M2).
+    let mut rig = Rig::with(vec![pdf_doc(68, 3)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 3);
+    let cmds = driver.find("pap", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    let old = driver.view();
+    assert_eq!(old.find_hit, Some((1, 0)));
+    let cmds = driver.find("paperline", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    let new = driver.view();
+    assert_eq!(new.find_hit, old.find_hit, "the same hit");
+    assert_ne!(new.find_moves, old.find_moves, "a new run counts as a move");
+    // Also after the find was closed in between.
+    driver.close_find();
+    let cmds = driver.find("paperline", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    assert_ne!(driver.view().find_moves, new.find_moves);
+    assert_ne!(driver.view().find_moves, 0);
+}

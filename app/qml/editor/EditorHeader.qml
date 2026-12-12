@@ -21,6 +21,9 @@ Rectangle {
     // Whether export is connected: E15 sets it when it connects the export dialog. Until then Export is disabled and
     // says why (never a hollow control).
     property bool exportAvailable: false
+    // VIEW-04 pan lock, offered under the Fit entries (it pairs with Fit width when reading a column; controller
+    // ruling for E14 review I2): the window holds the state, per window and not kept.
+    property bool panLock: false
     readonly property string fitLabel: ({
             width: qsTr("Fit width"),
             height: qsTr("Fit height")
@@ -37,6 +40,7 @@ Rectangle {
     signal zoomOutRequested
     signal fitRequested(string mode)
     signal exportRequested
+    signal panLockToggled(bool on)
 
     implicitHeight: 56
     color: Theme.bg
@@ -238,7 +242,7 @@ Rectangle {
                                 id: fitMenu
                                 objectName: "fitMenu"
                                 y: fit.height + 4
-                                menuWidth: 200
+                                menuWidth: 240
                                 items: [
                                     {
                                         mode: "page",
@@ -254,9 +258,20 @@ Rectangle {
                                         mode: "height",
                                         text: qsTr("Fit height"),
                                         checked: header.fitMode === "height"
+                                    },
+                                    {
+                                        mode: "panLock",
+                                        text: qsTr("Lock horizontal scrolling"),
+                                        checked: header.panLock
                                     }
                                 ]
-                                onTriggered: index => header.fitRequested(fitMenu.items[index].mode)
+                                onTriggered: index => {
+                                    const mode = fitMenu.items[index].mode;
+                                    if (mode === "panLock")
+                                        header.panLockToggled(!header.panLock);
+                                    else
+                                        header.fitRequested(mode);
+                                }
                             }
                         }
                     }

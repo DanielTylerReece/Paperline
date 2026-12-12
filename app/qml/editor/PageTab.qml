@@ -16,21 +16,14 @@ Column {
     property bool templateHidden: false
     // Whether export is connected (E15); until then Export page is disabled and says why.
     property bool exportAvailable: false
+    // Why the page operations are off: the pages class, or the newer-format reason (VIEW-12).
+    property string pagesReason: Gates.pages
     readonly property string kind: page.pageInfo.kind ?? "note"
     readonly property string template: page.pageInfo.template ?? ""
     readonly property var tags: (page.pageInfo.tags ?? "") === "" ? [] : page.pageInfo.tags.split(", ")
 
     signal templateToggled(bool hidden)
     signal exportPageRequested
-
-    // A template as the tab shows it: "Blank" without one, "Methods template" for a Methods reference (`<uuid>:p`).
-    function templateLabel(name: string): string {
-        if (name === "")
-            return qsTr("Blank");
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:p$/.test(name))
-            return qsTr("Methods template");
-        return name;
-    }
 
     spacing: 16
     Accessible.role: Accessible.Pane
@@ -72,13 +65,13 @@ Column {
             objectName: "templateSelect"
             width: page.width - 108
             enabled: false
-            disabledReason: Gates.pages
+            disabledReason: page.pagesReason
             label: qsTr("Template")
             value: "current"
             options: [
                 {
                     value: "current",
-                    text: page.kind !== "note" ? qsTr("PDF page") : page.templateLabel(page.template)
+                    text: page.kind !== "note" ? qsTr("PDF page") : Gates.templateLabel(page.template)
                 }
             ]
         }
@@ -168,7 +161,7 @@ Column {
             iconName: "copy"
             text: qsTr("Duplicate")
             enabled: false
-            disabledReason: Gates.pages
+            disabledReason: page.pagesReason
         }
         PlButton {
             objectName: "deletePage"
@@ -176,7 +169,7 @@ Column {
             text: qsTr("Delete")
             danger: true
             enabled: false
-            disabledReason: Gates.pages
+            disabledReason: page.pagesReason
         }
     }
     PlButton {

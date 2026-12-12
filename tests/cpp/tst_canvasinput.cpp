@@ -267,6 +267,8 @@ private slots:
             settings->resetShortcuts();
         }
         paperline::bridge::seam_canvas(rust::Str("{}"));
+        const std::string pdf = docOfKind(QStringLiteral("pdf")).toStdString();
+        paperline::bridge::seam_session_state(rust::Str(pdf.data(), pdf.size()), rust::Str(""));
         delete m_canvas;
         m_windows->closeAll();
         QTRY_COMPARE(m_windows->openCount(), 0);
@@ -776,6 +778,45 @@ private slots:
         QVERIFY(!inView(centre(0)));
         QMetaObject::invokeMethod(m_session, "findNext");
         QTRY_VERIFY_WITH_TIMEOUT(inView(centre(0)), 10000);
+    }
+
+    // E14 review M2: a new query whose first hit sits where the old one's current hit did comes
+    // with the same findHitPage and findHitOrdinal; when the GUI only sees the new run's last view
+    // (its first views coalesced), only E10's move count differs, and the canvas shows the hit
+    // again. The session seam stands in for that view, deterministically.
+    void a_hit_moved_to_again_is_shown_again()
+    {
+        const QString doc = docOfKind(QStringLiteral("pdf"));
+        QVERIFY(openOnCanvas(doc));
+        m_canvas->fit(QStringLiteral("width"));
+        m_canvas->zoomAt(2.0, QPointF(400, 300));
+        QMetaObject::invokeMethod(
+            m_session, "find", Q_ARG(QString, QStringLiteral("seam")), Q_ARG(bool, true));
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findIndex").toInt(), 1, 10000);
+        const auto firstHit = [this] {
+            const auto quads = m_canvas->backend()->find_quads(0);
+            if (quads.empty()) {
+                return QPointF(qQNaN(), qQNaN());
+            }
+            const auto &p = quads[0].p;
+            return m_canvas->pageToItem(
+                QPointF((p[0] + p[2] + p[4] + p[6]) / 4.0, (p[1] + p[3] + p[5] + p[7]) / 4.0));
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(inView(firstHit()), 10000);
+        m_canvas->scrollBy(0, 1e6);
+        QVERIFY(!inView(firstHit()));
+        const std::string id = doc.toStdString();
+        // A new view with the same hit and the same move count is not a move: the view stays.
+        QVERIFY(paperline::bridge::seam_session_state(
+            rust::Str(id.data(), id.size()), rust::Str("{\"findTruncated\": false}")));
+        QTest::qWait(300);
+        QVERIFY(!inView(firstHit()));
+        QVERIFY(paperline::bridge::seam_session_state(
+            rust::Str(id.data(), id.size()), rust::Str("{\"findMoves\": 4000000}")));
+        QTRY_VERIFY_WITH_TIMEOUT(inView(firstHit()), 10000);
+        QCOMPARE(m_session->property("findHitOrdinal").toInt(), 0);
+        QVERIFY(
+            paperline::bridge::seam_session_state(rust::Str(id.data(), id.size()), rust::Str("")));
     }
 
     void ensure_visible_scrolls_the_smallest_amount()

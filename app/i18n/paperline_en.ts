@@ -70,6 +70,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Lock horizontal scrolling</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Transcribe page</source>
         <translation type="unfinished"></translation>
     </message>
@@ -328,14 +332,6 @@
     </message>
     <message>
         <source>Template: %1</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Blank</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Methods template</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -700,6 +696,14 @@
         <source>Paperline isn&apos;t paired with a server yet. Pair it in Settings to open documents.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Blank</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Methods template</source>
+        <translation type="unfinished"></translation>
+    </message>
     <message numerus="yes">
         <source>%n more layer(s) not listed</source>
         <translation>
@@ -780,6 +784,10 @@
 </context>
 <context>
     <name>InfoTab</name>
+    <message>
+        <source>%1: %2</source>
+        <translation type="unfinished"></translation>
+    </message>
     <message>
         <source>Notebook</source>
         <translation type="unfinished"></translation>
@@ -995,14 +1003,6 @@
 </context>
 <context>
     <name>PageTab</name>
-    <message>
-        <source>Blank</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Methods template</source>
-        <translation type="unfinished"></translation>
-    </message>
     <message>
         <source>Page</source>
         <translation type="unfinished"></translation>

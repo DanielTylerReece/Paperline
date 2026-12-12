@@ -70,16 +70,18 @@ Rectangle {
         overview.cellSize = Math.max(overview.minCell, Math.min(overview.maxCell, overview.cellSize + 32 * steps));
     }
 
-    onCurrentPageChanged: {
+    // Shows the current page's cell (once the grid holds the pages again after opening).
+    function showCurrent() {
+        if (!overview.visible)
+            return;
         grid.currentIndex = overview.currentPage;
         grid.positionViewAtIndex(overview.currentPage, GridView.Contain);
     }
-    onVisibleChanged: {
-        if (overview.visible) {
-            grid.currentIndex = overview.currentPage;
-            grid.positionViewAtIndex(overview.currentPage, GridView.Contain);
-        }
-    }
+
+    // Closed, the overview holds no cell (E14 review M1): the window keeps one for every document, and its cells would
+    // load thumbnails and follow every page change.
+    onCurrentPageChanged: overview.showCurrent()
+    onVisibleChanged: Qt.callLater(overview.showCurrent)
     color: Theme.desk
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Page overview")
@@ -147,12 +149,15 @@ Rectangle {
         reuseItems: true
         cacheBuffer: grid.cellHeight
         boundsBehavior: Flickable.StopAtBounds
-        model: overview.pageCount
+        model: overview.visible ? overview.pageCount : 0
         currentIndex: overview.currentPage
         keyNavigationEnabled: true
         activeFocusOnTab: true
         Accessible.role: Accessible.List
         Accessible.name: qsTr("Pages")
+        // Its keys are its own while window shortcuts use them too (the find bar's next, previous and close while it
+        // shows; E14 review I1).
+        Keys.onShortcutOverride: event => event.accepted = [Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Escape].includes(event.key)
         Keys.onPressed: event => {
             if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && grid.currentIndex >= 0)
                 overview.select(grid.currentIndex, event.modifiers);

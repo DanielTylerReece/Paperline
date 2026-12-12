@@ -26,6 +26,9 @@ Window {
     property var focusReturn: null
     property bool findOpen: false
     property bool overviewOpen: false
+    // VIEW-04 pan lock (the header's Fit menu): vertical scrolling only. Per window, off by default, not kept
+    // (controller ruling for E14 review I2).
+    property bool panLock: false
     // Whether export is connected: E15 sets it when it connects exportRequested to its dialog. Until then every Export
     // control is disabled and says why (never a hollow control; controller ruling for E6, carried to this window).
     property bool exportAvailable: false
@@ -188,15 +191,26 @@ Window {
             window.session.find(findBar.query, findBar.pageOnly);
     }
 
+    // The keyboard goes to what is shown in the page area: the overview while it is open, else the page (else, in a
+    // state without a page, the window's content), never to a hidden item.
+    function focusPageArea() {
+        if (window.overviewOpen)
+            overview.focusGrid();
+        else if (canvas.visible)
+            canvas.forceActiveFocus(Qt.OtherFocusReason);
+        else
+            content.forceActiveFocus(Qt.OtherFocusReason);
+    }
+
     function closeFind() {
         window.findOpen = false;
         window.session.closeFind();
-        canvas.forceActiveFocus(Qt.OtherFocusReason);
+        window.focusPageArea();
     }
 
     function closeOverview() {
         window.overviewOpen = false;
-        canvas.forceActiveFocus(Qt.OtherFocusReason);
+        window.focusPageArea();
     }
 
     width: 1100
@@ -277,6 +291,8 @@ Window {
                 zoomPercent: Math.round(canvas.zoom * 100)
                 fitMode: canvas.fitMode
                 exportAvailable: window.exportAvailable
+                panLock: window.panLock
+                onPanLockToggled: on => window.panLock = on
                 onBackRequested: WindowManager.showLibrary()
                 onZoomInRequested: canvas.zoomIn()
                 onZoomOutRequested: canvas.zoomOut()
@@ -375,6 +391,7 @@ Window {
                             focus: true
                             activeFocusOnTab: true
                             session: window.session
+                            panLock: window.panLock
                             highlightColor: Theme.pageHighlight
                             selectionColor: Theme.pageSelection
                             paperInk: Theme.paperInk
@@ -590,6 +607,7 @@ Window {
                         serverLabel: SyncStatus.serverLabel
                         templateHidden: window.session.templateHidden
                         pdfPage: window.pdfPage
+                        newerFormat: window.newerFormat
                         exportAvailable: window.exportAvailable
                         onCollapseRequested: window.toggleInspector()
                         onLayerToggled: (index, visible) => window.session.setLayerVisible(index, visible)
@@ -624,9 +642,21 @@ Window {
                         Accessible.name: qsTr("Expand inspector")
                         Accessible.description: window.keysRevision >= 0 ? SettingsModel.shortcut("toggle-inspector") : ""
                         Accessible.onPressAction: window.toggleInspector()
-                        Keys.onSpacePressed: window.toggleInspector()
-                        Keys.onReturnPressed: window.toggleInspector()
-                        Keys.onEnterPressed: window.toggleInspector()
+                        // Its keys are its own while window shortcuts use them too (the find bar's Return; I1).
+                        Keys.onShortcutOverride: event => event.accepted = [Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space].includes(event.key)
+                        // Expanded from the keyboard, the strip hides: the keyboard goes to the page area.
+                        Keys.onSpacePressed: {
+                            window.toggleInspector();
+                            window.focusPageArea();
+                        }
+                        Keys.onReturnPressed: {
+                            window.toggleInspector();
+                            window.focusPageArea();
+                        }
+                        Keys.onEnterPressed: {
+                            window.toggleInspector();
+                            window.focusPageArea();
+                        }
 
                         Rectangle {
                             width: 1

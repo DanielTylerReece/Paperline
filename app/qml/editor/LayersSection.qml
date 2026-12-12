@@ -13,6 +13,8 @@ Column {
     id: section
 
     property var layers: []
+    // Why the layer controls are off: the layers class, or the newer-format reason (VIEW-12).
+    property string reason: Gates.layers
 
     signal layerToggled(int index, bool visible)
 
@@ -56,7 +58,7 @@ Column {
             iconName: "plus"
             toolTipText: qsTr("Add layer")
             enabled: false
-            disabledReason: Gates.layers
+            disabledReason: section.reason
         }
     }
 
@@ -103,7 +105,7 @@ Column {
                     iconName: row.locked ? "lock" : (row.modelData.visible ? "eye" : "eye-off")
                     toolTipText: row.modelData.visible ? qsTr("Hide %1").arg(row.name) : qsTr("Show %1").arg(row.name)
                     enabled: row.modelData.toggleable === true
-                    disabledReason: row.locked ? qsTr("The PDF page cannot be hidden in this version") : Gates.layers
+                    disabledReason: row.locked ? qsTr("The PDF page cannot be hidden in this version") : section.reason
                     onClicked: section.layerToggled(row.index, !row.modelData.visible)
                 }
             }

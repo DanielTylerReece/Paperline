@@ -43,7 +43,7 @@ Column {
             color: Theme.ink
             wrapMode: Text.Wrap
             Accessible.role: Accessible.StaticText
-            Accessible.name: infoRow.label + ": " + text
+            Accessible.name: qsTr("%1: %2").arg(infoRow.label).arg(text)
         }
     }
 

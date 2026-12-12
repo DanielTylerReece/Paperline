@@ -200,6 +200,8 @@ TestCase {
         verify(!findChild(strip, "pageAction-add").visible);
         const operations = findChild(strip, "pageOperations");
         verify(operations.visible && operations.enabled);
+        compare(operations.iconName, "list", "not the Add page icon");
+        verify(operations.iconName !== findChild(strip, "pageAction-add").iconName);
         compare(operations.Accessible.name, "Page actions");
         mouseClick(operations);
         const menu = findChild(strip, "pageOperationsMenu");
@@ -278,6 +280,150 @@ TestCase {
         });
         mouseClick(findChild(overview, "overviewClose"));
         compare(closed.count, 1);
+    }
+
+    // A closed overview (the window keeps one for every document) makes no cells and loads no thumbnail; it fills in
+    // when it opens, at the current page (E14 review M1).
+    function test_page_overview_closed_makes_no_cells() {
+        const overview = make("PageOverview", {
+            width: 900,
+            height: 700,
+            visible: false,
+            pageCount: 2400,
+            currentPage: 0,
+            thumbSource: page => ""
+        });
+        const grid = findChild(overview, "overviewGrid");
+        waitForRendering(testCase);
+        compare(grid.count, 0);
+        compare(testCase.cells(grid), 0, "no cell while closed");
+        overview.currentPage = 1800;
+        waitForRendering(testCase);
+        compare(testCase.cells(grid), 0, "a page change makes none either");
+        compare(grid.contentY, 0, "and moves nothing");
+        overview.visible = true;
+        tryCompare(grid, "count", 2400);
+        tryVerify(() => grid.itemAtIndex(1800) !== null, 2000);
+        verify(testCase.cells(grid) > 0 && testCase.cells(grid) < 200);
+        overview.visible = false;
+        tryCompare(grid, "count", 0);
+    }
+
+    // The overview's keys are its own while a window shortcut (the find bar's next/previous/close) uses the same ones
+    // (E14 review I1).
+    function test_page_overview_keys_win_over_window_shortcuts() {
+        const overview = make("PageOverview", {
+            width: 900,
+            height: 700,
+            pageCount: 12,
+            currentPage: 3,
+            thumbSource: page => ""
+        });
+        const shortcuts = createTemporaryObject(windowShortcuts, testCase);
+        const pages = createTemporaryObject(spyComponent, testCase, {
+            target: overview,
+            signalName: "pageRequested"
+        });
+        const closed = createTemporaryObject(spyComponent, testCase, {
+            target: overview,
+            signalName: "closeRequested"
+        });
+        overview.focusGrid();
+        keyClick(Qt.Key_Right);
+        keyClick(Qt.Key_Return);
+        compare(pages.signalArguments[0][0], 4, "Return opens the page");
+        keyClick(Qt.Key_Escape);
+        compare(closed.count, 1, "Esc closes the overview");
+        compare(shortcuts.fired, 0, "no window shortcut took either key");
+    }
+
+    function test_header_lock_horizontal_scrolling() {
+        const header = make("EditorHeader", {
+            width: 1200,
+            title: "Synthetic PDF",
+            pageCount: 3,
+            panLock: false
+        });
+        const spy = createTemporaryObject(spyComponent, testCase, {
+            target: header,
+            signalName: "panLockToggled"
+        });
+        mouseClick(findChild(header, "fitButton"));
+        const menu = findChild(header, "fitMenu");
+        tryCompare(menu, "opened", true);
+        const at = menu.items.findIndex(i => i.mode === "panLock");
+        verify(at >= 0, "the Fit menu holds the lock");
+        compare(menu.items[at].text, "Lock horizontal scrolling");
+        compare(menu.items[at].checked, false);
+        // A checkable entry whose whole label shows.
+        const row = findChild(menu.contentItem, "menuRow" + at);
+        compare(row.Accessible.checkable, true);
+        waitForRendering(row);
+        verify(!row.contentItem.children[1].truncated, "the label fits the menu");
+        menu.triggered(at);
+        compare(spy.signalArguments[0][0], true);
+        header.panLock = true;
+        compare(menu.items[at].checked, true);
+        menu.triggered(at);
+        compare(spy.signalArguments[1][0], false);
+        // The Fit entries still fit.
+        const fit = createTemporaryObject(spyComponent, testCase, {
+            target: header,
+            signalName: "fitRequested"
+        });
+        menu.triggered(menu.items.findIndex(i => i.mode === "width"));
+        compare(fit.signalArguments[0][0], "width");
+        compare(spy.count, 2);
+        menu.close();
+    }
+
+    // A document written by newer tablet software: every edit control of the inspector says so, as the tools do
+    // (VIEW-12; E14 review M3).
+    function test_inspector_says_newer_format() {
+        const inspector = make("EditorInspector", {
+            width: 300,
+            height: 800,
+            newerFormat: true,
+            layers: [
+                {
+                    kind: "layer",
+                    name: "Layer 1",
+                    visible: true,
+                    toggleable: false,
+                    count: 0
+                }
+            ],
+            pageInfo: {
+                number: "1",
+                pageId: "abcdef12-0000-4000-8000-000000000001",
+                kind: "note",
+                template: "Blank",
+                size: "1404 × 1872",
+                sizeMm: "157.8 × 210.4 mm",
+                tags: ""
+            },
+            docInfo: {},
+            details: {},
+            serverLabel: "",
+            templateHidden: false,
+            pdfPage: true
+        });
+        waitForRendering(inspector);
+        for (const name of ["geometry-X", "geometry-O", "arrange-0", "styleSelect", "bold", "italic", "addLayer", "layerEye0", "templateSelect", "duplicatePage", "deletePage"])
+            compare(findChild(inspector, name).disabledReason, Gates.newerPage, name);
+        inspector.newerFormat = false;
+        compare(findChild(inspector, "styleSelect").disabledReason, Gates.pdfText, "the PDF page's own rule");
+        compare(findChild(inspector, "geometry-X").disabledReason, Gates.ink);
+        compare(findChild(inspector, "addLayer").disabledReason, Gates.layers);
+        compare(findChild(inspector, "duplicatePage").disabledReason, Gates.pages);
+    }
+
+    // One label for a page's template, shared by the filmstrip and the Page tab (E14 review M4).
+    function test_template_label() {
+        compare(Gates.templateLabel(""), "Blank");
+        compare(Gates.templateLabel("0b4bd1d6-5f2b-4b6b-9b1f-7d1c2b3a4e5f:p"), "Methods template");
+        compare(Gates.templateLabel("P Lines medium"), "P Lines medium");
+        compare(Gates.templateLabel("0B4BD1D6-5F2B-4B6B-9B1F-7D1C2B3A4E5F:p"), "0B4BD1D6-5F2B-4B6B-9B1F-7D1C2B3A4E5F:p", "only the lower-case UUID form");
     }
 
     function test_page_overview_selection_exports_pages() {
@@ -948,6 +1094,33 @@ TestCase {
     Component {
         id: spyComponent
         SignalSpy {}
+    }
+
+    // Window shortcuts on the overview's keys, as the find bar has while it shows.
+    Component {
+        id: windowShortcuts
+
+        Item {
+            id: host
+
+            property int fired: 0
+
+            Shortcut {
+                sequences: ["Return", "Enter", "Esc"]
+                onActivated: host.fired += 1
+                onActivatedAmbiguously: host.fired += 1
+            }
+        }
+    }
+
+    // The delegates a view made (its content item's children with an index).
+    function cells(view: var): int {
+        let n = 0;
+        for (const child of view.contentItem.children) {
+            if (child.index !== undefined)
+                n += 1;
+        }
+        return n;
     }
 
     function benchmark_EditorHeader_create() {

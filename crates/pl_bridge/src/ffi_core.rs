@@ -52,6 +52,7 @@ mod ffi {
         fn seam_settings(json: &str) -> bool;
         fn seam_canvas(json: &str) -> bool;
         fn seam_session_state(doc_id: &str, json: &str) -> bool;
+        fn seam_forget_window(doc_id: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
         fn seam_encrypted_pdf() -> String;
         fn seam_device_id() -> String;
@@ -224,6 +225,39 @@ fn seam_session_state(doc_id: &str, json: &str) -> bool {
         Ok(value @ serde_json::Value::Object(_)) => seams::set_session_override(&doc, Some(value)),
         _ => false,
     }
+}
+
+/// Forgets the saved window state of document `doc_id` (its geometry and panel states, E10's
+/// `window.<id>.*` keys): each holds `""`, which `WindowManager` and `DocumentSession` read as
+/// never saved. Test seams only: a QML test leaves the windows it opened as it found them. Waits
+/// for the settings queue to drain first (a full queue drops an update) and checks the result.
+/// `false` without the seams, for an id that is not a document id, or when the settings did not
+/// answer in time (2 s per wait) or do not hold `""`.
+#[cfg(feature = "test-seams")]
+fn seam_forget_window(doc_id: &str) -> bool {
+    const KEYS: [&str; 3] = ["geometry", "tray", "inspector"];
+    let Some(core) = app_core::current() else {
+        return false;
+    };
+    if !is_doc_id(doc_id) || !core.settings.barrier(Duration::from_secs(2)) {
+        return false;
+    }
+    for what in KEYS {
+        core.settings
+            .set_str(&format!("window.{doc_id}.{what}"), "");
+    }
+    core.settings.barrier(Duration::from_secs(2))
+        && KEYS.iter().all(|what| {
+            core.settings
+                .get_str(&format!("window.{doc_id}.{what}"))
+                .unwrap_or_default()
+                .is_empty()
+        })
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_forget_window(_doc_id: &str) -> bool {
+    false
 }
 
 #[cfg(feature = "test-seams")]

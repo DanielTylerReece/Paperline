@@ -183,6 +183,17 @@ QtObject {
         }
     }
 
+    // A page's template as the filmstrip and the Page tab name it: "Blank" without one, "Methods template" for a
+    // Methods template reference (`<uuid>:p`, CA24; the tablet's own form, lower case), else the stored name (plain
+    // text: it comes from the document).
+    function templateLabel(name: string): string {
+        if (name === "")
+            return qsTr("Blank");
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:p$/.test(name))
+            return qsTr("Methods template");
+        return name;
+    }
+
     // The Layers panel's cue for a page with more ink layers than it lists: E10's `more` row, after the first 64, with
     // the number left out in `count`. Shown as plain text.
     function moreLayers(count: int): string {

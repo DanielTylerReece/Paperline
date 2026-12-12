@@ -55,7 +55,7 @@ Rectangle {
             text: qsTr("Delete page")
         }
     ]
-    readonly property string templateText: strip.pageKind !== "note" ? qsTr("Template: PDF page") : qsTr("Template: %1").arg(strip.templateLabel(strip.templateName))
+    readonly property string templateText: strip.pageKind !== "note" ? qsTr("Template: PDF page") : qsTr("Template: %1").arg(Gates.templateLabel(strip.templateName))
 
     signal pageRequested(int page)
     signal exportPagesRequested(var pages)
@@ -93,16 +93,6 @@ Rectangle {
         pageMenu.x = Math.max(0, Math.min(x, strip.width - pageMenu.width));
         pageMenu.y = y - pageMenu.implicitHeight - 4;
         pageMenu.open();
-    }
-
-    // A template name as the filmstrip shows it: "Blank" without one, "Methods template" for a Methods reference
-    // (`<uuid>:p`, CA24).
-    function templateLabel(name: string): string {
-        if (name === "")
-            return qsTr("Blank");
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:p$/.test(name))
-            return qsTr("Methods template");
-        return name;
     }
 
     onCurrentPageChanged: list.positionViewAtIndex(strip.currentPage, ListView.Contain)
@@ -254,7 +244,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             visible: strip.compact
             kind: "quiet"
-            iconName: "file-plus"
+            iconName: "list"
             toolTipText: qsTr("Page actions")
             Accessible.role: Accessible.ButtonMenu
             onClicked: operationsMenu.open()
