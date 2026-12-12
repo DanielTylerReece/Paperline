@@ -139,6 +139,13 @@ QtObject {
             return qsTr("The device at this address did not identify as a reMarkable tablet.");
         case "discoverNote":
             return qsTr("Discovery scans your local network and asks your configured DNS resolver for the name remarkable; entering the tablet's address skips the lookup.");
+        // E9 fix round 1 (controller-sanctioned): keyring failures and a full command queue; E9's table carries the same texts.
+        case "keyringLocked":
+            return qsTr("Paperline can't read the system keyring (it is locked or not available). Unlock the keyring, then check the tablet again.");
+        case "keyringNotChanged":
+            return qsTr("Paperline could not change the password in the system keyring. Unlock the keyring and try again.");
+        case "busy":
+            return qsTr("Paperline is still busy with the tablet. Try again in a moment.");
         default:
             return "";
         }

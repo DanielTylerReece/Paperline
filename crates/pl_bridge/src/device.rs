@@ -267,9 +267,12 @@ impl qobject::DeviceController {
         }
     }
 
+    /// Trusts exactly the fingerprint QML shows (this object's `hostKeyFingerprint` property),
+    /// never a newer one the core may already hold (I1).
     fn accept_host_key(self: Pin<&mut Self>) {
+        let seen = self.host_key_fingerprint.to_string();
         if let Some(device) = self.device.as_ref() {
-            device.accept_host_key();
+            device.accept_host_key(&seen);
         }
     }
 
@@ -330,7 +333,7 @@ impl qobject::DeviceController {
     }
 
     /// Sets every property whose value in `view` differs from what is shown and emits its signal;
-    /// then `backupFinished` when a backup just ended.
+    /// then `backupFinished` once per backup that ended since the last drain.
     fn show(mut self: Pin<&mut Self>, view: DeviceView) {
         let old = std::mem::take(&mut self.as_mut().rust_mut().shown);
         let texts: [(&str, &str, Text, Changed); 11] = [
@@ -435,9 +438,12 @@ impl qobject::DeviceController {
             self.as_mut().rust_mut().backups = backup_list(&view.backups);
             self.as_mut().backups_changed();
         }
-        let finished = device::backup_finished(old.backup_state, view.backup_state);
+        // One signal per finished backup (the core's counter), so a backup that started and
+        // ended between two drains, or the same failure twice, still signals.
+        let signals = device::backup_signals(old.backups_finished, view.backups_finished);
+        let verified = view.backup_state == "verified";
         self.as_mut().rust_mut().shown = view;
-        if let Some(verified) = finished {
+        for _ in 0..signals {
             let path = self.backup_path.clone();
             self.as_mut().backup_finished(verified, path);
         }

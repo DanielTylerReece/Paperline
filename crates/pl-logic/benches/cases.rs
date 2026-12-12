@@ -810,7 +810,7 @@ macro_rules! cases {
                     "state": "multiple", "address": "192.0.2.40", "foundBy": "lanScan", "ssh": "hostKeyChanged",
                     "hostKeyFingerprint": "SHA256:new", "previousHostKeyFingerprint": "SHA256:old", "model": "reMarkable 2",
                     "software": "3.20.0.1", "infoReadMs": 1_700_000_000_000_i64, "hasPassword": true, "message": "hostKeyChanged",
-                    "backupState": "running", "backupPhase": "copying", "backupDone": 50, "backupTotal": 200,
+                    "backupState": "running", "backupPhase": "copying", "backupDone": 50, "backupTotal": 200, "backupsFinished": 1,
                     "backupPath": "/nonexistent/backup",
                     "candidates": [
                         { "address": "192.0.2.40", "banner": "SSH-2.0-dropbear_2099.1", "foundBy": "lanScan" },
@@ -824,9 +824,10 @@ macro_rules! cases {
                 setup: "paper-pro-move",
                 run: |slug: &'static str| pl_logic::logic::device::model_name(slug),
             }
-            device_backup_finished => pl_logic::logic::device::backup_finished {
-                setup: ("running", "verified"),
-                run: |p: (&'static str, &'static str)| pl_logic::logic::device::backup_finished(p.0, p.1),
+            device_backup_signals => pl_logic::logic::device::backup_signals {
+                // One backup ended since the last drain.
+                setup: (4_u64, 5_u64),
+                run: |p: (u64, u64)| pl_logic::logic::device::backup_signals(p.0, p.1),
             }
             device_pending_keyring_new => pl_logic::logic::device::PendingKeyring::new {
                 setup: (),

@@ -11,8 +11,19 @@
 //! once. Discovery and the backup copy run beside the lane: Cancel must stop a scan at once, and a
 //! copy may take minutes while the user checks the tablet again.
 //!
+//! The lane's queue is bounded; a command that does not fit is not run and the view says `busy`
+//! (never a silent drop). A backup shows `estimating` and owns its cancel token from the call on.
+//!
 //! **No retry loop (spec §13.1).** A password the tablet refused is not sent again to the same
 //! address and host key until the user gives a password again, removes it, or accepts a key.
+//!
+//! **Keyring failures.** A keyring that cannot be read is `keyringLocked`, never "no password". A
+//! password the user removed (or whose key they forgot) that the keyring refused to delete stays
+//! counted in `has_password`, is never sent, and is deleted at the next sign-in
+//! (`keyringNotChanged` until then); a refused Forget keeps the key.
+//!
+//! **Identity (spec §11.3 step 2).** A device whose model is not a known reMarkable is shown with
+//! `notATablet` and never backed up (no estimate either).
 //!
 //! **Settings.** This core writes `tablet.address` (a chosen address) and `tablet.host_key_fp`
 //! (accept and forget) and reads its own writes back before the settings show them (the app's
@@ -64,14 +75,18 @@ const MAX_FINGERPRINT_LEN: usize = 128;
 const MAX_HOST_LEN: usize = 253;
 /// Longest backup folder setting used.
 const MAX_DIR_LEN: usize = 4096;
-/// Commands waiting for the lane; a full queue drops the command with a warning.
-const LANE_DEPTH: usize = 64;
+/// Commands waiting for the lane. A command that finds the queue full is not run: the view says
+/// so (message `busy`), and a backup asked for then ends `failed`.
+pub const LANE_DEPTH: usize = 64;
+/// Most `backupFinished` signals one drain sends ([`backup_signals`]): the counter moves by one
+/// per finished backup, so only a hostile seam value could ask for more.
+pub const MAX_FINISH_SIGNALS: u64 = 8;
 /// Within one phase, backup progress replaces the view at most this often.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The message table (plan wording unless the plan cites the spec; `%1` = the fingerprint). E2's
 /// `Gates.device` holds the same texts (`tst_device.qml` compares every id).
-const MESSAGES: [(&str, &str); 14] = [
+const MESSAGES: [(&str, &str); 17] = [
     ("noAddress", "Enter the tablet's address or press Discover."),
     (
         "notFound",
@@ -104,6 +119,19 @@ const MESSAGES: [(&str, &str); 14] = [
         "discoverNote",
         "Discovery scans your local network and asks your configured DNS resolver for the name remarkable; entering the tablet's address skips the lookup.",
     ),
+    // E9 fix round 1 (plan wording; Gates.device holds the same texts).
+    (
+        "keyringLocked",
+        "Paperline can't read the system keyring (it is locked or not available). Unlock the keyring, then check the tablet again.",
+    ),
+    (
+        "keyringNotChanged",
+        "Paperline could not change the password in the system keyring. Unlock the keyring and try again.",
+    ),
+    (
+        "busy",
+        "Paperline is still busy with the tablet. Try again in a moment.",
+    ),
 ];
 
 /// Every message id, in table order. `tst_device.qml` mirrors this list and compares each text
@@ -123,6 +151,9 @@ pub const MESSAGE_IDS: &[&str] = &[
     "refused",
     "notATablet",
     "discoverNote",
+    "keyringLocked",
+    "keyringNotChanged",
+    "busy",
 ];
 
 /// The values of each view field that holds an id.
@@ -187,6 +218,10 @@ pub struct DeviceView {
     pub backup_path: String,
     /// Every backup folder under the backup folder, newest first (at most [`MAX_BACKUPS`]).
     pub backups: Vec<BackupSummary>,
+    /// Backups that ended (`verified`, `failed` or `incomplete`, a refused start included) since
+    /// the core started: `backupFinished` is emitted once per increment ([`backup_signals`]), so a
+    /// backup that starts and ends between two drains, or the same failure twice, still signals.
+    pub backups_finished: u64,
 }
 
 impl fmt::Debug for DeviceView {
@@ -216,6 +251,7 @@ impl fmt::Debug for DeviceView {
             .field("backup_total", &self.backup_total)
             .field("backup_path", &redacted(&self.backup_path))
             .field("backups", &self.backups.len())
+            .field("backups_finished", &self.backups_finished)
             .finish()
     }
 }
@@ -313,7 +349,8 @@ enum Op {
     ForgetHostKey,
     SetPassword(Secret),
     RemovePassword,
-    Backup,
+    /// A backup asked for, with the cancel token `DeviceCore::backup` created.
+    Backup(CancellationToken),
 }
 
 impl Op {
@@ -327,7 +364,7 @@ impl Op {
             Op::ForgetHostKey => "forgetHostKey",
             Op::SetPassword(_) => "setPassword",
             Op::RemovePassword => "removePassword",
-            Op::Backup => "backup",
+            Op::Backup(_) => "backup",
         }
     }
 }
@@ -345,18 +382,44 @@ struct Lane {
     password_gen: u64,
     /// The address, fingerprint and password generation of the last sign-in the tablet refused.
     refused: Option<(String, String, u64)>,
+    /// The fingerprint whose password the user asked to delete (Remove, Forget) while the keyring
+    /// refused: that password is never sent; the next check or backup tries the delete again.
+    withdrawn: Option<String>,
+    /// The address and fingerprint of a device whose model the last information read did not
+    /// know (`notATablet`): a backup there is refused without signing in (spec §11.3 step 2).
+    unconfirmed: Option<(String, String)>,
 }
 
 /// How a check (or a backup's sign-in) ended.
 enum Checked {
     NoAddress,
     Unreachable,
-    KeyUnknown { presented: String },
-    KeyChanged { presented: String, stored: String },
+    KeyUnknown {
+        presented: String,
+    },
+    KeyChanged {
+        presented: String,
+        stored: String,
+    },
     NoPassword,
     AuthFailed,
-    Reachable { info: TabletInfo, tablet: bool },
+    Reachable {
+        info: TabletInfo,
+        tablet: bool,
+    },
     Refused,
+    /// The keyring could not be read (locked, or no Secret Service).
+    KeyringLocked,
+    /// A password the user asked to delete is still in the keyring (the delete failed again).
+    KeyringNotChanged,
+}
+
+/// Why a sign-in did not give a session.
+enum SignInError {
+    /// It ended with this outcome (shown as a check shows it).
+    Failed(Checked),
+    /// The backup asking for it was cancelled first.
+    Cancelled,
 }
 
 /// The `ssh` state and the message of an outcome.
@@ -372,6 +435,8 @@ fn checked_ids(outcome: &Checked) -> (&'static str, &'static str) {
         // §11.3 step 2: identity is confirmed after authentication from the model (CA57).
         Checked::Reachable { tablet: false, .. } => ("reachable", "notATablet"),
         Checked::Refused => ("reachable", "refused"),
+        Checked::KeyringLocked => ("notChecked", "keyringLocked"),
+        Checked::KeyringNotChanged => ("notChecked", "keyringNotChanged"),
     }
 }
 
@@ -638,13 +703,16 @@ impl DeviceCore {
         }
     }
 
-    /// Trusts the key the view shows while it waits for confirmation (`hostKeyUnknown` or
-    /// `hostKeyChanged`), moves the password stored for the previous key to it, stores a password
-    /// given while no key was confirmed, then checks. Ignored in any other state, and when the key
-    /// waiting by then is not the one the view showed.
-    pub fn accept_host_key(self: &Arc<Self>) {
-        let seen = lock(&self.view).host_key_fingerprint.clone();
-        self.send(Op::AcceptHostKey { seen });
+    /// Trusts the key `seen`, the fingerprint the user was shown (the bridge passes the
+    /// `hostKeyFingerprint` property QML displays), while it waits for confirmation
+    /// (`hostKeyUnknown` or `hostKeyChanged`): moves the password stored for the previous key to it,
+    /// stores a password given while no key was confirmed, then checks. When the key waiting by
+    /// the time the lane runs is not `seen` (a later check saw another key), nothing is trusted and
+    /// the waiting key is shown again; in any other state it is ignored.
+    pub fn accept_host_key(self: &Arc<Self>, seen: &str) {
+        self.send(Op::AcceptHostKey {
+            seen: seen.to_owned(),
+        });
     }
 
     /// Forgets the confirmed key and the password stored for it; SSH goes back to not checked.
@@ -664,13 +732,44 @@ impl DeviceCore {
     }
 
     /// Backs the tablet up (read-only on it, spec §11.4): needs `ssh = reachable` and no backup
-    /// running. `estimating` (sign-in and size estimate), `running` (hashing, copying, verifying),
-    /// then `verified`, `failed` or `incomplete`; then the backups are listed again.
+    /// running, else it is ignored. Shows `estimating` at once (its cancel token exists from this
+    /// call, so a cancel before the lane reaches the backup is honoured), then in the lane: the
+    /// sign-in, the model check (spec §11.3 step 2: a device that did not identify as a tablet is
+    /// refused with `notATablet`, before any estimate), the size estimate; `running` (hashing,
+    /// copying, verifying), then `verified`, `failed` or `incomplete`; then the backups are listed
+    /// again. Every end bumps `backups_finished`.
     pub fn backup(self: &Arc<Self>) {
-        self.send(Op::Backup);
+        let token = {
+            let view = lock(&self.view);
+            let mut slot = lock(&self.backup_cancel);
+            if view.ssh != "reachable" || slot.is_some() {
+                tracing::info!(
+                    ssh = view.ssh,
+                    running = slot.is_some(),
+                    "backup not started: the tablet is not reachable or a backup runs"
+                );
+                return;
+            }
+            let token = CancellationToken::new();
+            *slot = Some(token.clone());
+            token
+        };
+        self.update(|v| {
+            v.backup_state = "estimating";
+            v.backup_phase = "";
+            v.backup_done = 0;
+            v.backup_total = 0;
+            v.backup_path.clear();
+            v.message = "";
+        });
+        tracing::info!(backup = "estimating", "tablet backup");
+        if !self.send(Op::Backup(token)) {
+            self.end_backup("failed", "busy", None);
+        }
     }
 
-    /// Stops the running backup; it ends `incomplete` (what was copied stays, marked incomplete).
+    /// Stops the backup asked for or running; it ends `incomplete` (what was copied stays, marked
+    /// incomplete). A cancel before the sign-in has sent the password keeps it from being sent.
     pub fn cancel_backup(&self) {
         if let Some(token) = lock(&self.backup_cancel).as_ref() {
             token.cancel();
@@ -709,25 +808,31 @@ impl DeviceCore {
         (self.env.on_change)();
     }
 
-    /// Queues a lane command; `false` (with a warning) when the queue is full or the lane stopped.
+    /// Queues a lane command. When the queue is full or the lane stopped the command is not run:
+    /// the view's message becomes `busy` (a backup's caller ends it `failed`), with a warning, and
+    /// `false` is returned. Never silent.
     fn send(&self, op: Op) -> bool {
-        match self.lane.try_send(op) {
-            Ok(()) => true,
+        let dropped = match self.lane.try_send(op) {
+            Ok(()) => return true,
             Err(mpsc::error::TrySendError::Full(op)) => {
                 tracing::warn!(
                     command = op.name(),
-                    "tablet command dropped: too many waiting"
+                    "tablet command not run: too many waiting"
                 );
-                false
+                op
             }
             Err(mpsc::error::TrySendError::Closed(op)) => {
                 tracing::warn!(
                     command = op.name(),
-                    "tablet command dropped: the lane stopped"
+                    "tablet command not run: the lane stopped"
                 );
-                false
+                op
             }
-        }
+        };
+        // A dropped password is zeroed here (Secret), never kept.
+        drop(dropped);
+        self.update(|v| v.message = "busy");
+        false
     }
 
     /// Cancels the running discovery, if any; `true` when one was running.
@@ -848,7 +953,7 @@ impl DeviceCore {
             Op::ForgetHostKey => self.forget(lane).await,
             Op::SetPassword(password) => self.store_password(lane, password).await,
             Op::RemovePassword => self.drop_password(lane).await,
-            Op::Backup => self.start_backup(lane).await,
+            Op::Backup(token) => self.start_backup(lane, token).await,
         }
     }
 
@@ -961,13 +1066,16 @@ impl DeviceCore {
                 stored: fingerprint.clone(),
             }
         } else {
-            match self.sign_in(lane, &address, &fingerprint).await {
+            // A check is never cancelled: its token never fires.
+            let never = CancellationToken::new();
+            match self.sign_in(lane, &address, &fingerprint, &never).await {
                 Ok(session) => {
                     let info = session.info().await;
                     session.close().await;
-                    self.read_outcome(info)
+                    self.read_outcome(lane, &address, &fingerprint, info)
                 }
-                Err(outcome) => outcome,
+                Err(SignInError::Failed(outcome)) => outcome,
+                Err(SignInError::Cancelled) => Checked::Unreachable,
             }
         };
         self.show(outcome, &fingerprint);
@@ -981,14 +1089,36 @@ impl DeviceCore {
     }
 
     /// Signs in at `address` with the key `fingerprint` confirmed and the password for it.
+    /// - A password the user asked to delete ([`Lane::withdrawn`]) is never sent: the delete is
+    ///   tried again first, and the sign-in stops with `keyringNotChanged` if it fails again.
+    /// - A keyring that cannot be read stops it with `keyringLocked` (never "no password").
+    /// - No retry loop (spec §13.1): a password refused at this address and key is not sent again.
+    /// - `cancel` fired before the password goes out keeps it from being sent. Once `connect` has
+    ///   started, a cancel drops the connection at once; D2's `connect` sends the password right
+    ///   after the host key matched, so by then it may have gone out, and its answer is ignored.
     async fn sign_in(
         &self,
         lane: &mut Lane,
         address: &str,
         fingerprint: &str,
-    ) -> Result<SshSession, Checked> {
-        let Some(password) = self.password_for(fingerprint).await else {
-            return Err(Checked::NoPassword);
+        cancel: &CancellationToken,
+    ) -> Result<SshSession, SignInError> {
+        if lane.withdrawn.as_deref() == Some(fingerprint) {
+            if let Err(error) = self.env.secrets.delete(&password_key(fingerprint)).await {
+                tracing::warn!(
+                    kind = secret_kind(&error),
+                    "withdrawn tablet password still not deleted; not sent"
+                );
+                return Err(SignInError::Failed(Checked::KeyringNotChanged));
+            }
+            lane.withdrawn = None;
+            self.show_has_password(false);
+            tracing::info!("withdrawn tablet password deleted");
+        }
+        let password = match self.password_for(fingerprint).await {
+            Ok(Some(password)) => password,
+            Ok(None) => return Err(SignInError::Failed(Checked::NoPassword)),
+            Err(_) => return Err(SignInError::Failed(Checked::KeyringLocked)),
         };
         let attempt = (
             address.to_owned(),
@@ -996,74 +1126,93 @@ impl DeviceCore {
             lane.password_gen,
         );
         if lane.refused.as_ref() == Some(&attempt) {
-            // No retry loop (spec §13.1): this password was refused at this address and key.
-            return Err(Checked::AuthFailed);
+            return Err(SignInError::Failed(Checked::AuthFailed));
+        }
+        if cancel.is_cancelled() {
+            return Err(SignInError::Cancelled);
         }
         let config = SshConfig {
             host: address.to_owned(),
             port: self.env.ssh_port,
             known_fingerprint: Some(fingerprint.to_owned()),
         };
-        match SshSession::connect(&config, &password).await {
+        let connected = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(SignInError::Cancelled),
+            connected = SshSession::connect(&config, &password) => connected,
+        };
+        match connected {
             Ok(session) => {
                 lane.refused = None;
                 Ok(session)
             }
             Err(DeviceError::AuthFailed) => {
                 lane.refused = Some(attempt);
-                Err(Checked::AuthFailed)
+                Err(SignInError::Failed(Checked::AuthFailed))
             }
             Err(DeviceError::HostKeyChanged { expected, found }) => {
+                // The key changed between the check's peek and this sign-in: the password was not
+                // sent (D2 refuses before authenticating), and the user confirms the new key.
                 lane.presented.clone_from(&found);
-                Err(Checked::KeyChanged {
+                Err(SignInError::Failed(Checked::KeyChanged {
                     presented: found,
                     stored: expected,
-                })
+                }))
             }
             Err(DeviceError::HostKeyUnknown { fingerprint }) => {
                 lane.presented.clone_from(&fingerprint);
-                Err(Checked::KeyUnknown {
+                Err(SignInError::Failed(Checked::KeyUnknown {
                     presented: fingerprint,
-                })
+                }))
             }
             Err(error) => {
                 tracing::info!(kind = error_kind(&error), "tablet sign-in failed");
-                Err(Checked::Unreachable)
+                Err(SignInError::Failed(Checked::Unreachable))
             }
         }
     }
 
     /// The password for `fingerprint`: the one kept in memory, else the keyring's (which also
-    /// refreshes `has_password`). `None` when there is none or the keyring cannot be read.
-    async fn password_for(&self, fingerprint: &str) -> Option<Secret> {
+    /// refreshes `has_password`). `Ok(None)` when there is none; the keyring's error when it
+    /// cannot be read (`has_password` then stays as it was).
+    async fn password_for(&self, fingerprint: &str) -> Result<Option<Secret>, SecretError> {
         let pending = lock(&self.pending_password).as_ref().map(copy_secret);
         if pending.is_some() {
-            return pending;
+            return Ok(pending);
         }
         match self.env.secrets.get(&password_key(fingerprint)).await {
             Ok(found) => {
                 self.show_has_password(found.is_some());
-                found
+                Ok(found)
             }
             Err(error) => {
                 tracing::warn!(kind = secret_kind(&error), "tablet password not readable");
-                None
+                Err(error)
             }
         }
     }
 
-    /// The outcome of the information read after a sign-in. A known model is cached
-    /// (`save_cached`); an unknown one is shown but not cached: the device is not confirmed as
-    /// the tablet (§11.3 step 2).
-    fn read_outcome(&self, info: Result<TabletInfo, DeviceError>) -> Checked {
+    /// The outcome of the information read after a sign-in at `address` with `fingerprint`. A
+    /// known model is cached (`save_cached`); an unknown one is shown but not cached, and a backup
+    /// there is refused: the device is not confirmed as the tablet (§11.3 step 2).
+    fn read_outcome(
+        &self,
+        lane: &mut Lane,
+        address: &str,
+        fingerprint: &str,
+        info: Result<TabletInfo, DeviceError>,
+    ) -> Checked {
         match info {
             Ok(info) => {
                 let tablet = !matches!(info.model, TabletModel::Unknown(_));
                 if tablet {
+                    lane.unconfirmed = None;
                     let cached = info.clone();
                     self.env
                         .settings
                         .write(Box::new(move |s| save_cached(s, &cached)));
+                } else {
+                    lane.unconfirmed = Some((address.to_owned(), fingerprint.to_owned()));
                 }
                 Checked::Reachable { info, tablet }
             }
@@ -1080,16 +1229,24 @@ impl DeviceCore {
         }
     }
 
-    /// Accepts the key the lane last saw, if it is still the one the view showed (`seen`).
+    /// Accepts the key the lane last saw, if it is exactly `seen`, the one the user was shown.
     async fn accept(self: &Arc<Self>, lane: &mut Lane, seen: &str) {
         let ssh = lock(&self.view).ssh;
-        if !matches!(ssh, "hostKeyUnknown" | "hostKeyChanged")
-            || lane.presented.is_empty()
-            || lane.presented != seen
-        {
+        if !matches!(ssh, "hostKeyUnknown" | "hostKeyChanged") {
             tracing::info!(
                 ssh,
-                "host key accept ignored: no key shown waits for confirmation"
+                "host key accept ignored: no key waits for confirmation"
+            );
+            return;
+        }
+        if lane.presented.is_empty() || lane.presented != seen {
+            // A later check saw another key than the one the user confirmed: nothing is trusted,
+            // and the key waiting now is shown again for confirmation.
+            let waiting = lane.presented.clone();
+            self.update(|v| v.host_key_fingerprint = waiting);
+            tracing::warn!(
+                ssh,
+                "host key accept ignored: the key shown is no longer the one waiting"
             );
             return;
         }
@@ -1098,7 +1255,9 @@ impl DeviceCore {
         self.write_fingerprint(lane, &new);
         lane.password_gen += 1;
         lane.refused = None;
-        if !old.is_empty() && old != new {
+        lane.unconfirmed = None;
+        // A password the user asked to delete is not moved to the new key.
+        if !old.is_empty() && old != new && lane.withdrawn.as_deref() != Some(old.as_str()) {
             self.move_password(&old, &new).await;
         }
         let pending = lock(&self.pending_password).is_some();
@@ -1144,33 +1303,61 @@ impl DeviceCore {
     }
 
     /// Stores the password kept in memory for `fingerprint`; it stays in memory (for this session)
-    /// when the keyring does not take it.
-    async fn store_pending(&self, fingerprint: &str) {
+    /// when the keyring does not take it. `true` when the keyring took it (or none was kept).
+    async fn store_pending(&self, fingerprint: &str) -> bool {
         let Some(copy) = lock(&self.pending_password).as_ref().map(copy_secret) else {
-            return;
+            return true;
         };
         match self.env.secrets.set(&password_key(fingerprint), copy).await {
-            Ok(()) => *lock(&self.pending_password) = None,
-            Err(error) => tracing::warn!(
-                kind = secret_kind(&error),
-                "tablet password not stored; kept for this session"
-            ),
+            Ok(()) => {
+                *lock(&self.pending_password) = None;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    kind = secret_kind(&error),
+                    "tablet password not stored; kept for this session"
+                );
+                false
+            }
         }
     }
 
-    /// Forgets the confirmed key and its password.
+    /// The keyring refused to delete the password for `fingerprint` that the user asked to delete:
+    /// it is withdrawn (never sent; the next sign-in tries the delete again), `has_password` stays
+    /// true (the keyring may still hold it), and the view says `keyringNotChanged`.
+    fn withdraw(&self, lane: &mut Lane, fingerprint: String, error: &SecretError) {
+        tracing::warn!(
+            kind = secret_kind(error),
+            "tablet password not deleted; it is not used until the delete succeeds"
+        );
+        lane.withdrawn = Some(fingerprint);
+        self.update(|v| {
+            self.password_epoch.fetch_add(1, Ordering::SeqCst);
+            v.has_password = true;
+            v.message = "keyringNotChanged";
+        });
+    }
+
+    /// Forgets the confirmed key and its password. The password is deleted first; when the
+    /// keyring refuses, nothing is forgotten (the key stays) and the password is withdrawn.
     async fn forget(&self, lane: &mut Lane) {
         let old = self.current_fingerprint(lane);
-        self.write_fingerprint(lane, "");
-        lane.presented.clear();
         lane.password_gen += 1;
         lane.refused = None;
         *lock(&self.pending_password) = None;
-        if !old.is_empty()
-            && let Err(error) = self.env.secrets.delete(&password_key(&old)).await
-        {
-            tracing::warn!(kind = secret_kind(&error), "tablet password not deleted");
+        if !old.is_empty() {
+            if let Err(error) = self.env.secrets.delete(&password_key(&old)).await {
+                self.withdraw(lane, old, &error);
+                return;
+            }
+            if lane.withdrawn.as_deref() == Some(old.as_str()) {
+                lane.withdrawn = None;
+            }
         }
+        self.write_fingerprint(lane, "");
+        lane.presented.clear();
+        lane.unconfirmed = None;
         self.update(|v| {
             self.password_epoch.fetch_add(1, Ordering::SeqCst);
             v.has_password = false;
@@ -1193,63 +1380,120 @@ impl DeviceCore {
             tracing::info!("tablet password kept until a host key is accepted");
             return;
         }
-        self.store_pending(&fingerprint).await;
+        // The new password replaces a withdrawn one in the keyring.
+        if self.store_pending(&fingerprint).await
+            && lane.withdrawn.as_deref() == Some(fingerprint.as_str())
+        {
+            lane.withdrawn = None;
+        }
         self.do_check(lane).await;
     }
 
-    /// Removes the password (see [`DeviceCore::remove_password`]).
+    /// Removes the password (see [`DeviceCore::remove_password`]). `has_password` becomes false
+    /// only when the keyring deleted it; otherwise the password is withdrawn.
     async fn drop_password(&self, lane: &mut Lane) {
         lane.password_gen += 1;
         lane.refused = None;
         *lock(&self.pending_password) = None;
         let fingerprint = self.current_fingerprint(lane);
-        if !fingerprint.is_empty()
-            && let Err(error) = self.env.secrets.delete(&password_key(&fingerprint)).await
-        {
-            tracing::warn!(kind = secret_kind(&error), "tablet password not deleted");
+        if !fingerprint.is_empty() {
+            if let Err(error) = self.env.secrets.delete(&password_key(&fingerprint)).await {
+                self.withdraw(lane, fingerprint, &error);
+                return;
+            }
+            if lane.withdrawn.as_deref() == Some(fingerprint.as_str()) {
+                lane.withdrawn = None;
+            }
         }
+        tracing::info!("tablet password removed");
         self.show_has_password(false);
     }
 
-    /// Starts a backup (see [`DeviceCore::backup`]): sign-in and estimate in the lane, the copy
-    /// in a task of its own.
-    async fn start_backup(self: &Arc<Self>, lane: &mut Lane) {
-        let ssh = lock(&self.view).ssh;
-        if ssh != "reachable" {
-            tracing::info!(ssh, "backup not started: the tablet is not reachable");
+    /// Runs a backup asked for by [`DeviceCore::backup`] (already `estimating`, `token` its
+    /// cancel): sign-in, model check and estimate in the lane, the copy in a task of its own.
+    async fn start_backup(self: &Arc<Self>, lane: &mut Lane, token: CancellationToken) {
+        if token.is_cancelled() {
+            // Cancelled before the lane reached it: nothing was sent or created.
+            self.end_backup("incomplete", "incomplete", None);
             return;
         }
-        let token = {
-            let mut slot = lock(&self.backup_cancel);
-            if slot.is_some() {
-                tracing::info!("backup not started: one is running");
-                return;
-            }
-            let token = CancellationToken::new();
-            *slot = Some(token.clone());
-            token
+        let (ssh, message) = {
+            let view = lock(&self.view);
+            (view.ssh, view.message)
         };
-        self.update(|v| {
-            v.backup_state = "estimating";
-            v.backup_phase = "";
-            v.backup_done = 0;
-            v.backup_total = 0;
-            v.backup_path.clear();
-            v.message = "";
-        });
-        tracing::info!(backup = "estimating", "tablet backup");
+        if ssh != "reachable" {
+            // A command queued before this backup changed the tablet's state (its message says
+            // why, e.g. authFailed after a re-check).
+            tracing::info!(ssh, "backup not started: the tablet is no longer reachable");
+            let message = if message.is_empty() {
+                "backupFailed"
+            } else {
+                message
+            };
+            self.end_backup("failed", message, None);
+            return;
+        }
         let fingerprint = self.current_fingerprint(lane);
         let address = self.current_address(lane);
-        let session = match self.sign_in(lane, &address, &fingerprint).await {
+        if lane
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|(a, f)| *a == address && *f == fingerprint)
+        {
+            // Spec §11.3 step 2: a device that did not identify as a reMarkable tablet is not
+            // backed up, and no password is sent to it again for that.
+            tracing::info!(
+                backup = "failed",
+                "backup refused: the device is not a tablet"
+            );
+            self.end_backup("failed", "notATablet", None);
+            return;
+        }
+        let session = match self.sign_in(lane, &address, &fingerprint, &token).await {
             Ok(session) => session,
-            Err(outcome) => {
-                // The sign-in's own message (as a check shows it); the backup fails.
+            Err(SignInError::Cancelled) => {
+                self.end_backup("incomplete", "incomplete", None);
+                return;
+            }
+            Err(SignInError::Failed(outcome)) => {
+                // The sign-in's own state and message (as a check shows them); the backup fails.
+                let (_, message) = checked_ids(&outcome);
                 self.show(outcome, &fingerprint);
-                lock(&self.backup_cancel).take();
-                self.update(|v| v.backup_state = "failed");
+                self.end_backup("failed", message, None);
                 return;
             }
         };
+        // The model is read before anything else (no estimate, no folder) and must be known.
+        let info = tokio::select! {
+            biased;
+            () = token.cancelled() => Err(DeviceError::Interrupted),
+            info = session.info() => info,
+        };
+        match info {
+            Ok(info) if matches!(info.model, TabletModel::Unknown(_)) => {
+                session.close().await;
+                lane.unconfirmed = Some((address, fingerprint.clone()));
+                self.show(
+                    Checked::Reachable {
+                        info,
+                        tablet: false,
+                    },
+                    &fingerprint,
+                );
+                tracing::info!(
+                    backup = "failed",
+                    "backup refused: the device is not a tablet"
+                );
+                self.end_backup("failed", "notATablet", None);
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                session.close().await;
+                self.finish_backup(Err(error));
+                return;
+            }
+        }
         let set = BackupSet::bundled();
         let estimate = tokio::select! {
             biased;
@@ -1308,6 +1552,21 @@ impl DeviceCore {
         }
     }
 
+    /// Ends the backup asked for: frees its cancel slot, shows `state` and `message` (and the
+    /// folder of a backup that has a receipt) and counts it in `backups_finished`.
+    fn end_backup(&self, state: &'static str, message: &'static str, path: Option<String>) {
+        lock(&self.backup_cancel).take();
+        self.update(|v| {
+            v.backup_state = state;
+            v.message = message;
+            if let Some(path) = path {
+                v.backup_path = path;
+                v.backup_done = v.backup_total;
+            }
+            v.backups_finished = v.backups_finished.saturating_add(1);
+        });
+    }
+
     /// Shows how a backup ended, then lists the backups again.
     fn finish_backup(self: &Arc<Self>, result: Result<BackupReceipt, DeviceError>) {
         let (state, message) = backup_outcome(&result);
@@ -1331,15 +1590,7 @@ impl DeviceCore {
         let path = result
             .ok()
             .map(|receipt| receipt.path.to_string_lossy().into_owned());
-        lock(&self.backup_cancel).take();
-        self.update(|v| {
-            v.backup_state = state;
-            v.message = message;
-            if let Some(path) = path {
-                v.backup_path = path;
-                v.backup_done = v.backup_total;
-            }
-        });
+        self.end_backup(state, message, path);
         self.refresh_backups();
     }
 }
@@ -1401,18 +1652,18 @@ pub fn model_name(slug: &str) -> String {
     .map_or_else(|| slug.to_owned(), |model| model.display_name().to_owned())
 }
 
-/// `Some(verified)` when the backup state moves from `estimating` or `running` to an end
-/// (`verified`, `failed`, `incomplete`): `backupFinished` is emitted once per backup.
-pub fn backup_finished(before: &str, after: &str) -> Option<bool> {
-    (matches!(before, "estimating" | "running")
-        && matches!(after, "verified" | "failed" | "incomplete"))
-    .then_some(after == "verified")
+/// How many `backupFinished` signals a drain sends: one per backup that ended since the counter
+/// the properties show (`shown`), at most [`MAX_FINISH_SIGNALS`]. A counter that went back (the
+/// test seam's override was replaced) sends none.
+pub fn backup_signals(shown: u64, now: u64) -> u64 {
+    now.saturating_sub(shown).min(MAX_FINISH_SIGNALS)
 }
 
 /// Applies the test seam's override (`Seams.device(json)`) to `view`: every field by its QML name,
 /// each optional; unknown fields are ignored, and so is an id field whose value is not one of its
 /// ids. `message` goes through the message table (an unknown id clears it). `candidates` is an
-/// array of `{address, banner, foundBy}` (at most [`MAX_CANDIDATES`]).
+/// array of `{address, banner, foundBy}` (at most [`MAX_CANDIDATES`]). `backupsFinished` sets the
+/// finished-backup counter (a test fires `backupFinished` by raising it).
 pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     use serde_json::Value;
     let Some(fields) = json.as_object() else {
@@ -1463,6 +1714,9 @@ pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     }
     if let Some(v) = fields.get("backupTotal").and_then(Value::as_u64) {
         view.backup_total = v;
+    }
+    if let Some(v) = fields.get("backupsFinished").and_then(Value::as_u64) {
+        view.backups_finished = v;
     }
     match fields.get("infoReadMs") {
         Some(Value::Null) => view.info_read_ms = None,
@@ -1604,6 +1858,10 @@ mod tests {
             message_text("discoverNote", ""),
             "Discovery scans your local network and asks your configured DNS resolver for the name remarkable; entering the tablet's address skips the lookup."
         );
+        assert_eq!(
+            message_text("keyringNotChanged", ""),
+            "Paperline could not change the password in the system keyring. Unlock the keyring and try again."
+        );
         assert_eq!(message_text("", "x"), "");
         assert_eq!(message_text("unknown", "x"), "");
     }
@@ -1734,6 +1992,13 @@ mod tests {
         assert_eq!((view.ssh, view.message), ("authNeeded", "authFailed"));
         show_checked(&mut view, Checked::NoAddress, "SHA256:k");
         assert_eq!((view.ssh, view.message), ("notChecked", "noAddress"));
+        show_checked(&mut view, Checked::KeyringLocked, "SHA256:k");
+        assert_eq!((view.ssh, view.message), ("notChecked", "keyringLocked"));
+        show_checked(&mut view, Checked::KeyringNotChanged, "SHA256:k");
+        assert_eq!(
+            (view.ssh, view.message),
+            ("notChecked", "keyringNotChanged")
+        );
         show_checked(&mut view, Checked::Refused, "SHA256:k");
         assert_eq!((view.ssh, view.message), ("reachable", "refused"));
         show_checked(
@@ -1767,15 +2032,17 @@ mod tests {
     }
 
     #[test]
-    fn backup_finished_fires_only_at_the_end_of_a_backup() {
-        assert_eq!(backup_finished("running", "verified"), Some(true));
-        assert_eq!(backup_finished("running", "failed"), Some(false));
-        assert_eq!(backup_finished("estimating", "incomplete"), Some(false));
-        assert_eq!(backup_finished("estimating", "failed"), Some(false));
-        assert_eq!(backup_finished("estimating", "running"), None);
-        assert_eq!(backup_finished("verified", "verified"), None);
-        assert_eq!(backup_finished("idle", "failed"), None);
-        assert_eq!(backup_finished("failed", "idle"), None);
+    fn one_signal_per_finished_backup() {
+        assert_eq!(backup_signals(0, 0), 0);
+        assert_eq!(
+            backup_signals(0, 1),
+            1,
+            "a backup that ended between two drains"
+        );
+        assert_eq!(backup_signals(1, 2), 1, "the same failure again");
+        assert_eq!(backup_signals(3, 5), 2);
+        assert_eq!(backup_signals(5, 3), 0, "a counter that went back");
+        assert_eq!(backup_signals(0, u64::MAX), MAX_FINISH_SIGNALS);
     }
 
     #[test]
@@ -1817,6 +2084,7 @@ mod tests {
                 "backupPhase": "copying",
                 "backupDone": 50,
                 "backupTotal": 200,
+                "backupsFinished": 3,
                 "backupPath": "/nonexistent/b",
                 "infoReadMs": 7,
                 "candidates": [
@@ -1842,6 +2110,7 @@ mod tests {
             ("running", "copying")
         );
         assert_eq!((view.backup_done, view.backup_total), (50, 200));
+        assert_eq!(view.backups_finished, 3);
         assert_eq!(view.backup_path, "/nonexistent/b");
         assert_eq!(view.info_read_ms, Some(7));
         assert_eq!(view.candidates.len(), 2);

@@ -12,13 +12,11 @@ static CANVAS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static LISTENERS: Mutex<Vec<Box<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
 
 /// The `SyncStatus` override (E4 defines the fields), if a test set one.
-#[allow(dead_code, reason = "read by SyncStatus (Task E4)")]
 pub(crate) fn sync_override() -> Option<serde_json::Value> {
     SYNC.load_full().map(|v| (*v).clone())
 }
 
 /// The `DeviceController` override (E9 defines the fields), if a test set one.
-#[allow(dead_code, reason = "read by DeviceController (Task E9)")]
 pub(crate) fn device_override() -> Option<serde_json::Value> {
     DEVICE.load_full().map(|v| (*v).clone())
 }

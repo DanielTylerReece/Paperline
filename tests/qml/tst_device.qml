@@ -83,7 +83,7 @@ TestCase {
     // One text per id: the Rust table (messageText) and E2's Gates never drift.
     function test_every_message_text_is_the_gates_text() {
         // pl_logic::logic::device::MESSAGE_IDS, in its order (a Rust test pins that list to the table).
-        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote"];
+        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy"];
         for (const id of ids) {
             verify(Seams.device(JSON.stringify({
                 message: id,
@@ -98,24 +98,24 @@ TestCase {
         compare(DeviceController.messageText, "");
     }
 
-    function test_backup_finished_fires_once() {
-        verify(Seams.device('{"backupState": "running"}'));
-        tryCompare(DeviceController, "backupState", "running");
-        compare(finishedSpy.count, 0);
-        verify(Seams.device('{"backupState": "verified", "backupPath": "/nonexistent/paperline-backup"}'));
+    // One backupFinished per finished backup (the core's counter, controller ruling E9): a backup that started
+    // and ended between two drains, and the same failure twice, both signal.
+    function test_backup_finished_fires_once_per_finished_backup() {
+        verify(Seams.device('{"backupState": "verified", "backupPath": "/nonexistent/paperline-backup", "backupsFinished": 1}'));
         tryCompare(finishedSpy, "count", 1);
         compare(finishedSpy.signalArguments[0][0], true);
         compare(finishedSpy.signalArguments[0][1], "/nonexistent/paperline-backup");
         compare(DeviceController.backupPath, "/nonexistent/paperline-backup");
-        verify(Seams.device('{"backupState": "verified", "backupPath": "/nonexistent/paperline-backup", "backupDone": 1}'));
+        verify(Seams.device('{"backupState": "verified", "backupPath": "/nonexistent/paperline-backup", "backupsFinished": 1, "backupDone": 1}'));
         tryCompare(DeviceController, "backupDone", 1);
         compare(finishedSpy.count, 1, "a finished backup is reported once");
-        verify(Seams.device('{"backupState": "estimating"}'));
-        tryCompare(DeviceController, "backupState", "estimating");
-        verify(Seams.device('{"backupState": "failed", "message": "noSpace"}'));
+        verify(Seams.device('{"backupState": "failed", "message": "noSpace", "backupsFinished": 2}'));
         tryCompare(finishedSpy, "count", 2);
         compare(finishedSpy.signalArguments[1][0], false);
         compare(DeviceController.messageText, Gates.device("noSpace", ""));
+        verify(Seams.device('{"backupState": "failed", "message": "noSpace", "backupsFinished": 3}'));
+        tryCompare(finishedSpy, "count", 3);
+        compare(finishedSpy.signalArguments[2][0], false);
     }
 
     function test_set_password_is_write_only() {
