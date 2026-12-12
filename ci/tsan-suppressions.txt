@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # ThreadSanitizer suppressions for the nightly `tsan` job (.github/workflows/nightly.yml, TSAN_OPTIONS
 # suppressions=, an absolute path because cargo runs each test binary in its package directory). One block per
-# rule: the report, why it is not a defect Paperline can fix, the upstream fix, and the check that removes it.
-# A `race:` rule hides a report when its text is a substring of a function, file or module name in either access's
-# stack (or a thread-creation stack), so each rule names one function and nothing wider. A report that names
-# Paperline code is never suppressed; a new report gets its own triage, never a wider rule. Each test binary prints
-# the rules it matched, with their hit counts, when it exits (print_suppressions=1 in the job's TSAN_OPTIONS).
+# rule: the report, why it is not a defect Paperline can fix, the upstream fix, the risk it accepts and the check
+# that removes it. Each test binary prints the rules it matched, with their hit counts, when it exits
+# (print_suppressions=1 in the job's TSAN_OPTIONS).
+#
+# How a rule matches: a `race:` rule hides a whole report when its text is a substring of a function, file or
+# module name in ANY frame of the report's stacks (both accesses, and the threads' creation stacks), whatever the
+# other side of the race is. No rule names a Paperline function, and a report whose racing access is in Paperline
+# code is never suppressed; Paperline frames may still sit lower on a matched stack (callers). A new report gets its
+# own triage, never a wider rule. Exact scope of each rule:
+#   race:fz_clone_context
+#       every race report with MuPDF's fz_clone_context on a stack: the copy of the shared base context taken
+#       by each thread's first MuPDF call (mupdf-rs Context::get), against any access to the base it overlaps.
+#   race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
+#       every race report with tokio's RegistrationSet::allocate on a stack: the construction of an I/O
+#       ScheduledIo (Arc::new, and the push onto the registration list under its lock), against any access to it.
 
 # G15 (2026-12-11, nightly run 48811474092; MuPDF 1.27.2 as vendored by mupdf-rs 80e7792). fz_clone_context
 # copies the shared base context with memcpy after it releases FZ_LOCK_ALLOC (source/fitz/context.c:324-330),
@@ -17,12 +27,15 @@
 # work on ctx->master; a context reads its own context_count only when it is the master), and mupdf-rs changes
 # nothing else in the base after creating it. No fix on Paperline's side: the reader is the first MuPDF call of
 # any thread on the shared context, inside mupdf-rs. MuPDF fixed it in 916a8844f5 (2026-12-10, "Fix thread
-# sanitizer complaint.": the memcpy moves before fz_unlock), in no release yet. Matches only reports with
-# fz_clone_context on a stack; fz_new_document_id against anything else stays checked. (G15's other two races
-# are fixed in pl-render, not suppressed: fz_seed48 in every fz_new_context by pool/worker.rs CONTEXT_CREATION,
-# and the lazily built AES tables (crypt-aes.c:191-196) by pool/worker.rs prepare_mupdf, before any worker.)
+# sanitizer complaint.": the memcpy moves before fz_unlock), in no release yet. Accepted risk: a different
+# race on the base struct whose one side is that copy would be hidden too; mupdf-rs writes the base only at
+# creation and under MuPDF's locks, so none is known. fz_new_document_id against anything else stays checked.
+# (G15's other two races are fixed in pl-render, not suppressed: fz_seed48 in every fz_new_context by
+# pool/worker.rs CONTEXT_CREATION, and the lazily built AES tables (crypt-aes.c:191-196) by pool/worker.rs
+# prepare_mupdf, before any worker.)
 # REMOVE when mupdf-rs vendors a MuPDF that contains 916a8844f5 (its source/fitz/context.c then copies the
-# context before fz_unlock): delete this rule at that mupdf rev bump and rerun the tsan job.
+# context before fz_unlock): the job's "TSan MuPDF clone tripwire (G15)" step fails then. Delete this rule and
+# rerun the tsan job.
 race:fz_clone_context
 
 # G16 (2026-12-11, nightly run 48811474092; tokio 1.54.1; NIGHTLY nightly-2026-11-26 = LLVM 23.1.6;
@@ -34,10 +47,16 @@ race:fz_clone_context
 # epoll_wait acquire land on two fd sync objects and the kernel's ordering is invisible to it.
 # https://github.com/rust-lang/rust/issues/130037 ("ThreadSanitizer false positive due to missing interceptor for
 # fcntl(fd, F_DUPFD_CLOEXEC, ..)", open), fixed in LLVM main by https://github.com/llvm/llvm-project/pull/221064
-# (2026-10-05), not in LLVM 23.x. std is already TSan-built (-Zbuild-std). No Paperline code is involved. The `>`
-# is part of the frame name this nightly prints (`<tokio::...::RegistrationSet>::allocate`); without it the rule
-# matches nothing. Matches only the ScheduledIo's construction side: set_readiness and wake against any other
-# access stay checked.
+# (2026-10-05), not in LLVM 23.x. std is already TSan-built (-Zbuild-std). Neither racing access is Paperline's
+# (pl_sync::http::Http::send only calls down into reqwest). The `>` is part of the frame name this nightly prints
+# (`<tokio::...::RegistrationSet>::allocate`); without it the rule matches nothing. Matches only the
+# ScheduledIo's construction side: set_readiness and wake against any other access stay checked.
+# Accepted residual risk (G16 investigation, section 5.4): a genuine tokio stale-token bug of the tokio#8537
+# class (https://github.com/tokio-rs/tokio/issues/8537: an event dispatched to a ScheduledIo that was freed and
+# whose memory a new registration reused) has the same allocate-against-set_readiness shape, and this rule hides
+# it for as long as it exists. tokio 1.54.1 guards against that class (it releases registrations only at the
+# start of a driver turn, and not when EPOLL_CTL_DEL fails), and ASan in mupdf-asan does not cover tokio.
 # REMOVE when the pinned NIGHTLY's TSan runtime (librustc-nightly_rt.tsan.a) exports ___interceptor_fcntl: the
-# job's "TSan fcntl tripwire (G16)" step fails then. Delete this rule and rerun the tsan job.
+# job's "TSan fcntl tripwire (G16)" step fails then. Delete this rule and rerun the tsan job; the risk above goes
+# with it.
 race:tokio::runtime::io::registration_set::RegistrationSet>::allocate

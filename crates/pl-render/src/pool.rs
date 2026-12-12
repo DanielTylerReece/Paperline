@@ -298,9 +298,11 @@ pub(crate) struct Stats {
 
 /// K MuPDF worker threads (spec §8.2): each has its own MuPDF context family, its own handle on
 /// every open document and its own display-list cache; pages are routed to worker `page % K`.
-/// Every method only enqueues and returns; none calls MuPDF on the caller's thread. Results
-/// arrive as [`RenderEvent`]s on the channel given to [`RenderPool::new`]. Dropping the pool
-/// (or [`RenderPool::shutdown`]) stops and joins the workers.
+/// Every method only enqueues and returns; none calls MuPDF on the caller's thread (one exception:
+/// the first [`RenderPool::new`] of the process prepares MuPDF on the caller when no helper
+/// thread can be started; see there). Results arrive as [`RenderEvent`]s on the channel given to
+/// [`RenderPool::new`]. Dropping the pool (or [`RenderPool::shutdown`]) stops and joins the
+/// workers.
 pub struct RenderPool {
     shared: Arc<Shared>,
     handles: Vec<Handle>,
@@ -315,10 +317,12 @@ impl RenderPool {
     /// cannot start is left out, so [`RenderPool::workers`] is the real count; with none, every
     /// request is answered at once with an error.
     ///
-    /// The first pool of the process also waits, before its first worker starts, until MuPDF's
-    /// shared context and its AES tables exist, built on a short-lived helper thread (on the
-    /// calling thread only if no thread can be started): MuPDF builds both lazily with unlocked
-    /// global writes, which must not race the workers (G15).
+    /// The first pool of the process also blocks, before its first worker starts, until MuPDF's
+    /// shared context and its AES tables exist. They are built on a short-lived helper thread
+    /// (`pl-mupdf-init`, joined before `new` returns; on the calling thread only if no thread can
+    /// be started), because MuPDF builds both lazily with unlocked global writes, which must not
+    /// race the workers (G15). Each worker then creates its own MuPDF context under one
+    /// process-wide lock, so the workers of every pool create their contexts one at a time.
     pub fn new(workers: usize, store_total_bytes: usize, out: Sender<RenderEvent>) -> RenderPool {
         let k = if workers == 0 {
             std::thread::available_parallelism()
