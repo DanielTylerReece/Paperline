@@ -719,6 +719,12 @@ private slots:
             engine.layout(blockOf({paragraph(style, {{text, false, false}})}));
             return engine.rects(0, ch, 1).at(0).x();
         };
+        // What Qt lays out, and what the line hands to export (the typed characters, review R2-M3).
+        const auto laidOut = [](int style, const char *text) {
+            TextLayoutEngine engine;
+            engine.layout(blockOf({paragraph(style, {{text, false, false}})}));
+            return engine.layouts().at(0)->text();
+        };
         const auto textOfLine = [](int style, const char *text) {
             TextLayoutEngine engine;
             engine.layout(blockOf({paragraph(style, {{text, false, false}})}));
@@ -732,7 +738,8 @@ private slots:
         // A tab is the face's .notdef glyph (no bundled face maps U+0009; pl-render draws gid 0
         // with its advance): laid out as U+E000 without font fallback, so it advances by .notdef.
         for (int style : {0, 1, 2, 3}) {
-            QCOMPARE(textOfLine(style, "ab\tcd"), QStringLiteral("ab\uE000cd"));
+            QCOMPARE(laidOut(style, "ab\tcd"), QStringLiteral("ab\uE000cd"));
+            QCOMPARE(textOfLine(style, "ab\tcd"), QStringLiteral("ab\tcd"));
             TextLayoutEngine engine;
             engine.layout(blockOf({paragraph(style, {{"ab\tcd", false, false}})}));
             const qreal tab = engine.rects(0, 2, 1).at(0).width();
@@ -745,11 +752,13 @@ private slots:
                 != qRound((xOf(style, "ab cd", 3) - xOf(style, "ab cd", 2)) * 100));
         }
         for (int style : {0, 1}) {
-            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab-cd"));
+            QCOMPARE(laidOut(style, "ab\u00ADcd"), QStringLiteral("ab-cd"));
+            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab\u00ADcd"));
             QCOMPARE(xOf(style, "ab\u00ADcd", 3), xOf(style, "ab-cd", 3));
         }
         for (int style : {2, 3, 6}) {
-            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab\u200Bcd"));
+            QCOMPARE(laidOut(style, "ab\u00ADcd"), QStringLiteral("ab\u200Bcd"));
+            QCOMPARE(textOfLine(style, "ab\u00ADcd"), QStringLiteral("ab\u00ADcd"));
             QCOMPARE(xOf(style, "ab\u00ADcd", 3), xOf(style, "abcd", 2));
         }
         // A soft hyphen in Plex text never shows a hyphen at a line break.
@@ -761,6 +770,43 @@ private slots:
         for (const auto &line : narrow.lines()) {
             QVERIFY(!textOf(line).contains(u'-'));
         }
+        // Other control characters are spaces in both (pl-render draws them as the space).
+        QCOMPARE(textOfLine(3, "a\rb"), QStringLiteral("a b"));
+    }
+
+    void tab_dense_paragraphs_cost_bounded_shared_format_ranges()
+    {
+        // Review R2-I1: a stretch of tabs is one format range (sharing one format), not one per
+        // tab, and a block's ranges stop at MAX_RUNS (65,536), as Rust counts them.
+        const auto layoutOf = [](const QString &text) {
+            auto engine = std::make_unique<TextLayoutEngine>();
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text = rust::String(text.toStdString());
+            engine->layout(b);
+            return engine;
+        };
+        const auto few = layoutOf(QStringLiteral("a\t\t\tb"));
+        const auto formats = few->layouts().at(0)->formats();
+        QCOMPARE(formats.size(), qsizetype(3));
+        QVERIFY(formats.at(0).format == formats.at(2).format);
+        QCOMPARE(formats.at(1).format.font().styleStrategy(), QFont::NoFontMerging);
+        QCOMPARE(formats.at(1).length, 3);
+        // What Rust hands over from the 262,144-character "a\t" paragraph: MAX_RUNS ranges, whole.
+        QElapsedTimer timer;
+        timer.start();
+        const auto cut = layoutOf(QStringLiteral("a\t").repeated(32768));
+        const qint64 cutMs = timer.elapsed();
+        QCOMPARE(cut->layouts().at(0)->formats().size(), qsizetype(65536));
+        QVERIFY(!cut->truncated());
+        // The whole 262,144 characters given to C++ directly: still 65,536 ranges, reported cut.
+        timer.restart();
+        const auto whole = layoutOf(QStringLiteral("a\t").repeated(131072));
+        const qint64 wholeMs = timer.elapsed();
+        QCOMPARE(whole->layouts().at(0)->formats().size(), qsizetype(65536));
+        QVERIFY(whole->truncated());
+        qInfo(
+            "tab-dense layout: %lld ms for 65,536 characters, %lld ms for 262,144", cutMs, wholeMs);
+        QVERIFY2(cutMs < 5000 && wholeMs < 5000, "seconds, not minutes");
     }
 
     void checked_checkboxes_get_pl_renders_strike_bar()

@@ -17,7 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pl_format::crdt::CrdtId;
 use pl_format::rm::scene::{ParagraphStyle, TextView};
-use pl_render::ink::AnchoredGroup;
+use pl_render::ink::{AnchoredGroup, InkMesh, InkVertex, PAGE_INK_BUDGET};
 use pl_render::vector::FontFace;
 
 /// A paragraph's style (spec §8.9). The discriminants are the `ParagraphDesc.style` codes the
@@ -104,8 +104,9 @@ pub const STYLES: [Style; 4] = [
     },
 ];
 
-/// Indent, page units. A list item at `level` is indented `INDENT × (level + 1)`. (A tab is laid
-/// out as pl-render's export draws it, as the face's space: controller ruling, E12 review I3.)
+/// Indent, page units. A list item at `level` is indented `INDENT × (level + 1)`. (A tab is not a
+/// 48-px stop: it is laid out as pl-render's export draws it, as the face's `.notdef` glyph with
+/// that glyph's advance, since no bundled face maps U+0009; controller ruling, E12 review I3.)
 pub const INDENT: f32 = 48.0;
 /// Text width when the file stores none (or one that is not a positive finite number).
 pub const DEFAULT_WIDTH: f32 = 936.0;
@@ -125,8 +126,10 @@ pub const MAX_TEXT_CHARS: usize = 262_144;
 /// marker's for a list item), so the bound is far below what the character budget alone allows
 /// (E12 review I2). The rest is left out ([`Block::truncated`]).
 pub const MAX_PARAGRAPHS: usize = 4_096;
-/// The most runs one page's block lays out (each a `QTextLayout::FormatRange` and at least one
-/// `TextLine`). The rest is left out ([`Block::truncated`]).
+/// The most Qt format ranges one page's block costs (`TextLayoutEngine`: a run gives one
+/// `QTextLayout::FormatRange` per maximal stretch of tabs, which are laid out without font
+/// fallback, and one per maximal stretch of other characters; each range is at least one
+/// `TextLine`). The text past it is left out ([`Block::truncated`]).
 pub const MAX_RUNS: usize = 65_536;
 /// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
 /// Lines past it are not laid out and the engine reports itself truncated.
@@ -134,6 +137,15 @@ pub const MAX_LINES: usize = 16_384;
 /// The most anchored groups whose character one block looks up. Groups past it get
 /// [`ANCHOR_UNRESOLVED`] requests: placed at `(origin_x, 0)` on screen and in export alike.
 pub const MAX_ANCHORS: usize = 65_536;
+/// The most anchor requests one block holds, one per anchored group: more groups than pl-render's
+/// tessellation can make, since every group holds at least one mesh and every mesh charges at
+/// least its `InkMesh` header and one 32-byte vertex against `PAGE_INK_BUDGET`
+/// (`pl_render::ink::tessellate_page`), so a real page never reaches it. A group past it (only a
+/// hand-made `PageInk` could have one) gets no request: drawn without an offset on screen, at
+/// pl-render's own fallback in export, and logged.
+pub const MAX_ANCHOR_REQUESTS: usize = (PAGE_INK_BUDGET
+    / (std::mem::size_of::<InkMesh>() + std::mem::size_of::<InkVertex>()) as u64)
+    as usize;
 /// [`AnchorRequest::paragraph`] of a group whose anchor character is not in the laid-out text (a
 /// sentinel, a deleted character, or text past the limits): the layout places it at
 /// `(origin_x, 0)`, C10a's fallback, and export keeps that fallback (nothing is stored for it).
@@ -226,8 +238,8 @@ pub struct Block {
     pub content_hash: u64,
     /// The paragraphs in reading order.
     pub paragraphs: Vec<ParagraphBlock>,
-    /// One request per anchored group, in group order (groups past [`MAX_ANCHORS`] are
-    /// [`ANCHOR_UNRESOLVED`]).
+    /// One request per anchored group, in group order, at most [`MAX_ANCHOR_REQUESTS`] (groups past
+    /// [`MAX_ANCHORS`] are [`ANCHOR_UNRESOLVED`]).
     pub anchors: Vec<AnchorRequest>,
     /// Text past [`MAX_TEXT_CHARS`], [`MAX_PARAGRAPHS`] or [`MAX_RUNS`] was left out: the page is
     /// shown in part (`pagePartial`).
@@ -333,21 +345,15 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
                 offset: 0,
             });
         }
-        let mut runs = Vec::with_capacity(p.runs.len());
+        // Sized by the limit, never by the parsed count alone (review R2-M2).
+        let mut runs = Vec::with_capacity(p.runs.len().min(runs_left));
         let mut offset: u32 = 0;
         for run in &p.runs {
-            if runs_left == 0 {
-                out.truncated = true;
-                out.paragraphs.push((p.style, runs));
-                break 'paragraphs;
-            }
-            runs_left -= 1;
             let full = run.text();
-            let cut = match full.char_indices().nth(budget) {
-                Some((byte, _)) => full.get(..byte).unwrap_or(""),
-                None => full,
-            };
-            let chars = cut.chars().count();
+            // The format ranges the run costs in Qt count against MAX_RUNS (review R2-I1).
+            let (bytes, chars, ranges) = fit(full, budget, runs_left);
+            runs_left -= ranges;
+            let cut = full.get(..bytes).unwrap_or("");
             if !cut.is_empty() {
                 runs.push((cut, run.bold(), run.italic()));
                 out.spans.push(Span {
@@ -368,6 +374,31 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
         out.paragraphs.push((p.style, runs));
     }
     out
+}
+
+/// How much of `text` fits in at most `chars_left` characters and `ranges_left` Qt format ranges, in
+/// one pass: `(bytes, characters, ranges)`. A run costs `TextLayoutEngine` one range per maximal
+/// stretch of tabs (U+0009, or U+E000, which is laid out the same) and one per maximal stretch of
+/// other characters.
+fn fit(text: &str, chars_left: usize, ranges_left: usize) -> (usize, usize, usize) {
+    let mut chars = 0;
+    let mut ranges = 0;
+    let mut previous = None;
+    for (byte, c) in text.char_indices() {
+        if chars == chars_left {
+            return (byte, chars, ranges);
+        }
+        let notdef = c == '\t' || c == '\u{E000}';
+        if previous != Some(notdef) {
+            if ranges == ranges_left {
+                return (byte, chars, ranges);
+            }
+            ranges += 1;
+            previous = Some(notdef);
+        }
+        chars += 1;
+    }
+    (text.len(), chars, ranges)
 }
 
 /// A text origin coordinate: finite and within [`MAX_COORD`], else 0.
@@ -412,6 +443,7 @@ pub fn block_of(text: &TextView<'_>, groups: &[AnchoredGroup]) -> Block {
             (t, bold, italic).hash(&mut hasher);
         }
     }
+    let groups = groups.get(..MAX_ANCHOR_REQUESTS).unwrap_or(groups);
     let looked_up = groups.get(..MAX_ANCHORS).unwrap_or(groups);
     let mut positions = positions(&kept.spans, looked_up.iter().map(|g| g.anchor_char));
     positions.resize(groups.len(), Some((ANCHOR_UNRESOLVED, 0)));
@@ -1072,6 +1104,7 @@ mod tests {
         assert_eq!(cpp_float(styles, "kMinWidth"), MIN_WIDTH);
         assert_eq!(cpp_float(styles, "kMaxParagraphs") as usize, MAX_PARAGRAPHS);
         assert_eq!(cpp_float(styles, "kMaxLines") as usize, MAX_LINES);
+        assert_eq!(cpp_float(styles, "kMaxRuns") as usize, MAX_RUNS);
         // pl-render's strike bar (the export reference, E12 review M7): one source for both.
         assert_eq!(
             cpp_float(styles, "kStrikeCentre"),
@@ -1315,5 +1348,103 @@ mod tests {
         );
         assert_eq!(count(&root_of(MAX_RUNS, 0)), (1, MAX_RUNS, false));
         assert_eq!(count(&root_of(MAX_RUNS + 1, 0)), (1, MAX_RUNS, true));
+        // A paragraph's run list is sized by the limit, not by the parsed count (review R2-M2).
+        let file = parse(&root_of(MAX_RUNS + 1, 0));
+        let scene = file.scene().unwrap();
+        assert!(kept(scene.text().unwrap()).paragraphs[0].1.capacity() <= MAX_RUNS);
+    }
+
+    /// A RootText of one run holding `text`.
+    fn one_run(text: &str) -> Vec<u8> {
+        with_root_text(&typed_text_page(3), |root| {
+            root.styles.clear();
+            root.items = vec![TextItem {
+                id: CrdtId {
+                    author: 6,
+                    counter: 1,
+                },
+                left: CrdtId::NULL,
+                right: CrdtId::NULL,
+                deleted_length: 0,
+                value: TextValue::Text(text.to_owned()),
+            }];
+        })
+    }
+
+    #[test]
+    fn tab_stretches_count_against_the_run_limit() {
+        // Each maximal stretch of tabs and of other characters is one Qt format range (review
+        // R2-I1): a tab-dense paragraph is cut where its ranges reach MAX_RUNS.
+        let all = usize::MAX;
+        assert_eq!(fit("a\t\t\tb", all, all), (5, 5, 3));
+        assert_eq!(
+            fit("\t\u{E000}x", all, all),
+            (5, 3, 2),
+            "U+E000 is laid out as a tab"
+        );
+        assert_eq!(fit("a\u{E000}b", all, all), (5, 3, 3), "U+E000 alone");
+        assert_eq!(fit("abc", all, all), (3, 3, 1));
+        assert_eq!(fit("", all, all), (0, 0, 0));
+        assert_eq!(
+            fit("a\tb", all, 2),
+            (2, 2, 2),
+            "the second range ends the budget"
+        );
+        assert_eq!(fit("a\tb", all, 0), (0, 0, 0));
+        assert_eq!(
+            fit("é\tb", 2, all),
+            (3, 2, 2),
+            "the character budget, in bytes"
+        );
+        assert_eq!(fit("ab", 0, all), (0, 0, 0));
+        let block = |text: &str| {
+            let file = parse(&one_run(text));
+            let scene = file.scene().unwrap();
+            block_of(scene.text().unwrap(), &[])
+        };
+        // Exactly MAX_RUNS ranges is whole (positive control); the 262,144-character "a\t"
+        // paragraph is cut to MAX_RUNS ranges, MAX_RUNS characters.
+        let whole = block(&"a\t".repeat(MAX_RUNS / 2));
+        assert!(!whole.truncated);
+        assert_eq!(whole.paragraphs[0].runs[0].0.chars().count(), MAX_RUNS);
+        let dense = block(&"a\t".repeat(MAX_TEXT_CHARS / 2));
+        assert!(dense.truncated);
+        let kept = &dense.paragraphs[0].runs[0].0;
+        assert_eq!(kept.chars().count(), MAX_RUNS);
+        assert_eq!(fit(kept, all, all).2, MAX_RUNS);
+        // Tabs are typed characters: kept as U+0009 in the block.
+        assert!(kept.starts_with("a\ta\t"));
+    }
+
+    #[test]
+    fn anchor_requests_stop_at_a_bound_tessellation_cannot_reach() {
+        // Every group holds a mesh, every mesh charges its header and a vertex: one more group
+        // than the bound would not fit pl-render's ink budget.
+        let smallest = (std::mem::size_of::<InkMesh>() + std::mem::size_of::<InkVertex>()) as u64;
+        assert!(MAX_ANCHOR_REQUESTS as u64 * smallest <= PAGE_INK_BUDGET);
+        assert!((MAX_ANCHOR_REQUESTS as u64 + 1) * smallest > PAGE_INK_BUDGET);
+        const { assert!(MAX_ANCHOR_REQUESTS > MAX_ANCHORS) };
+        let file = parse(&typed_text_page(3));
+        let scene = file.scene().unwrap();
+        let text = scene.text().unwrap();
+        let groups: Vec<AnchoredGroup> = (0..MAX_ANCHOR_REQUESTS + 3)
+            .map(|k| group(text.paragraphs[4].start_id, k as f32))
+            .collect();
+        let block = block_of(text, &groups);
+        assert_eq!(block.anchors.len(), MAX_ANCHOR_REQUESTS, "requests bounded");
+        assert_eq!(block.anchors[0].paragraph, 4, "looked up");
+        let last = block.anchors.last().unwrap();
+        assert_eq!(
+            (last.group as usize, last.paragraph, last.origin_x),
+            (
+                MAX_ANCHOR_REQUESTS - 1,
+                ANCHOR_UNRESOLVED,
+                (MAX_ANCHOR_REQUESTS - 1) as f32
+            ),
+            "the last request: past the lookups, at (origin_x, 0)"
+        );
+        // At the bound exactly, every group has its request (positive control).
+        let at = block_of(text, &groups[..MAX_ANCHOR_REQUESTS]);
+        assert_eq!(at.anchors.len(), MAX_ANCHOR_REQUESTS);
     }
 }

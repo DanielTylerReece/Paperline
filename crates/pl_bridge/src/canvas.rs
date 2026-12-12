@@ -273,8 +273,8 @@ use crate::logic::canvas::{
     template_mesh, template_vertices,
 };
 use crate::logic::textstyle::{
-    ANCHOR_NOT_FOUND, ANCHOR_UNRESOLVED, AnchorRequest, Block, DEFAULT_WIDTH, MAX_ANCHORS,
-    block_of, face_of,
+    ANCHOR_NOT_FOUND, ANCHOR_UNRESOLVED, AnchorRequest, Block, DEFAULT_WIDTH, MAX_ANCHOR_REQUESTS,
+    MAX_ANCHORS, block_of, face_of,
 };
 
 /// Rendered tiles waiting for upload, all canvases together (spec §8.3: raster tiles, CPU, 64 MiB).
@@ -1848,6 +1848,7 @@ fn text_frame(scene: &SceneView<'_>, ink: &PageInk) -> Option<Arc<Block>> {
     let anchors = ink
         .anchored
         .iter()
+        .take(MAX_ANCHOR_REQUESTS)
         .enumerate()
         .map(|(group, g)| AnchorRequest {
             group: u32::try_from(group).unwrap_or(u32::MAX),
@@ -1923,7 +1924,9 @@ fn log_text_limits(shared: &Shared, page: u32, block: &Block, groups: usize) {
             page,
             groups,
             limit = MAX_ANCHORS,
-            "anchored groups past the per-page limit sit at their x origin, y 0"
+            requests = MAX_ANCHOR_REQUESTS,
+            "anchored groups past the per-page limit sit at their x origin, y 0 (past the request \
+             limit: without an offset)"
         );
     }
 }
@@ -3713,6 +3716,10 @@ mod tests {
             reqs,
             [(0, ANCHOR_NOT_FOUND, -460.0), (1, ANCHOR_NOT_FOUND, 12.0)]
         );
+        // Requests stop at MAX_ANCHOR_REQUESTS here too (review R2-M4).
+        ink.anchored = vec![anchor_group(5, 1.0); MAX_ANCHOR_REQUESTS + 2];
+        let block = text_frame(&pen_scene, &ink).expect("anchored groups alone");
+        assert_eq!(block.anchors.len(), MAX_ANCHOR_REQUESTS);
     }
 
     #[test]

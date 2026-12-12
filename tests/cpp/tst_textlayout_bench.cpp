@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QFile>
 #include <QtGui/QFontInfo>
 
 #include <memory>
@@ -66,6 +67,21 @@ TextBlockDesc corpusBlock()
         b.anchors.push_back(req);
     }
     return b;
+}
+
+// The process's peak resident set so far (VmHWM, kB): a slot reports how much its work raised it.
+qint64 peakRssKb()
+{
+    QFile status(QStringLiteral("/proc/self/status"));
+    if (!status.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return -1;
+    }
+    for (const QByteArray &line : status.readAll().split('\n')) {
+        if (line.startsWith("VmHWM:")) {
+            return line.mid(6).trimmed().split(' ').value(0).toLongLong();
+        }
+    }
+    return -1;
 }
 
 std::unique_ptr<TextLayoutEngine> laidOut()
@@ -260,6 +276,54 @@ private slots:
             lines = engine.lines().size();
         }
         QCOMPARE(lines, std::size_t(16384));
+    }
+
+    void bench_layout_tab_dense_paragraph()
+    {
+        // The 262,144-character "a\t" paragraph as Rust hands it over (cut to MAX_RUNS format
+        // ranges: 65,536 characters), laid out cold (review R2-I1).
+        TextBlockDesc b;
+        b.present = true;
+        b.width = 936.0f;
+        ParagraphDesc p;
+        p.style = 3;
+        RunDesc run;
+        run.text = rust::String(QStringLiteral("a\t").repeated(32768).toStdString());
+        p.runs.push_back(std::move(run));
+        b.paragraphs.push_back(std::move(p));
+        qsizetype ranges = 0;
+        const qint64 before = peakRssKb();
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            ranges = engine.layouts().at(0)->formats().size();
+        }
+        qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
+        QCOMPARE(ranges, qsizetype(65536));
+    }
+
+    void bench_layout_tab_dense_paragraph_uncut()
+    {
+        // The same paragraph whole (262,144 characters) given to C++ directly: its own range budget
+        // holds it to 65,536 ranges.
+        TextBlockDesc b;
+        b.present = true;
+        b.width = 936.0f;
+        ParagraphDesc p;
+        p.style = 3;
+        RunDesc run;
+        run.text = rust::String(QStringLiteral("a\t").repeated(131072).toStdString());
+        p.runs.push_back(std::move(run));
+        b.paragraphs.push_back(std::move(p));
+        bool truncated = false;
+        const qint64 before = peakRssKb();
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            truncated = engine.truncated();
+        }
+        qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
+        QVERIFY(truncated);
     }
 
     void bench_clear()
