@@ -14,11 +14,13 @@
 #include <QtQuick/QSGImageNode>
 #include <QtQuick/QSGNode>
 #include <QtQuick/QSGSimpleRectNode>
+#include <QtQuick/QSGTextNode>
 #include <QtQuick/QSGTextureMaterial>
 #include <QtQuick/QSGTransformNode>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -415,6 +417,10 @@ void PageCanvas::setSessionId(quint64 id)
     m_lastPageSize = QSizeF();
     m_anchorOffsets.clear();
     m_anchorsDirty = true;
+    // E12: the new session's page is laid out at the next polish, and its anchors set again.
+    m_textKey = TextKey{};
+    m_textStamp = 0;
+    polish();
     emit sessionIdChanged();
     refit();
     refreshStatus();
@@ -435,6 +441,11 @@ void PageCanvas::setPage(int page)
     m_haveCover = false;
     m_anchorOffsets.clear(); // anchor groups are the page's
     m_anchorsDirty = true;
+    // E12: the new page is laid out at the next polish and its anchors set again, even when the
+    // page went A -> B -> A before that polish (E12 review I1).
+    m_textKey = TextKey{};
+    m_textStamp = 0;
+    polish();
     emit pageChanged();
     if (m_fitMode == QLatin1String("none")) {
         // Keep the zoom and start at the page's top.
@@ -757,6 +768,7 @@ void PageCanvas::endGesture()
 
 void PageCanvas::onRenderReady()
 {
+    polish(); // E12: the page's text block may have arrived or changed
     if (!m_gesture && !m_settle.isActive()) {
         // The view is unchanged: the backend only acts on what the session changed (new pages,
         // hidden bits) and on tiles still missing.
@@ -781,7 +793,8 @@ void PageCanvas::refreshStatus()
         m_pageError = error;
         emit pageErrorChanged();
     }
-    const bool partial = m_backend->page_partial(quint32(m_page)) || m_layersPartial;
+    const bool partial
+        = m_backend->page_partial(quint32(m_page)) || m_layersPartial || m_text.truncated();
     if (partial != m_pagePartial) {
         m_pagePartial = partial;
         emit pagePartialChanged();
@@ -1091,6 +1104,7 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     if (m_anchorsDirty.exchange(false)) {
         applyAnchors();
     }
+    syncText();
     // Images arrive after their page's ink, as each decodes (review round 3): looked at every
     // frame, rebuilt when the ink or the page's images changed.
     const rust::Vec<paperline::bridge::ImagePod> pods = m_backend->images(quint32(m_page));
@@ -1123,6 +1137,129 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         QMetaObject::invokeMethod(this, &PageCanvas::refreshStatus, Qt::QueuedConnection);
     }
     return m_nodes->root;
+}
+
+// --- typed text (E12)
+
+void PageCanvas::updatePolish()
+{
+    QQuickItem::updatePolish();
+    const quint32 page = quint32(m_page);
+    // Every renderReady polishes: the block crosses the bridge only when its stamp changed.
+    const quint64 stamp = m_backend->text_stamp(page);
+    if (stamp != 0 && stamp == m_textStamp && m_textKey.page == m_page
+        && m_textKey.session == m_sessionId) {
+        return;
+    }
+    m_textStamp = stamp;
+    const paperline::bridge::TextBlockDesc block = m_backend->text_block(page);
+    TextKey key;
+    key.session = m_sessionId;
+    key.page = m_page;
+    key.present = block.present;
+    key.hidden = block.hidden;
+    key.hash = block.content_hash;
+    key.x = std::bit_cast<quint32>(block.x);
+    key.y = std::bit_cast<quint32>(block.y);
+    key.width = std::bit_cast<quint32>(block.width);
+    key.paragraphs = block.paragraphs.size();
+    key.anchors.reserve(block.anchors.size());
+    for (const auto &a : block.anchors) {
+        key.anchors.push_back({a.group, a.paragraph, a.offset, std::bit_cast<quint32>(a.origin_x)});
+    }
+    if (key == m_textKey) {
+        return;
+    }
+    TextKey shown = key;
+    shown.hidden = m_textKey.hidden;
+    const bool relayout = !(shown == m_textKey);
+    m_textKey = std::move(key);
+    if (relayout && !block.present) {
+        m_text.clear();
+    } else if (relayout) {
+        m_text.layout(block);
+        rust::Vec<paperline::bridge::TextLineDesc> lines;
+        lines.reserve(m_text.lines().size());
+        for (const auto &line : m_text.lines()) {
+            lines.push_back(line);
+        }
+        rust::Vec<paperline::bridge::AnchorPos> anchors;
+        anchors.reserve(m_text.anchors().size());
+        for (const auto &anchor : m_text.anchors()) {
+            anchors.push_back(anchor);
+        }
+        m_backend->set_text_lines(page, std::move(lines), std::move(anchors));
+        // The anchored groups move with their character's line: (origin_x, line top).
+        for (const auto &anchor : m_text.anchors()) {
+            if (anchor.group <= quint32(std::numeric_limits<std::int32_t>::max())) {
+                setAnchorOffset(std::int32_t(anchor.group), QPointF(anchor.x, anchor.y));
+            }
+        }
+    }
+    m_textDirty = true;
+    update();
+    refreshStatus(); // a layout past the paragraph or line limits makes the page partial
+}
+
+const TextLayoutEngine &PageCanvas::textLayout() const
+{
+    return m_text;
+}
+
+QHash<std::int32_t, QPointF> PageCanvas::anchorOffsets() const
+{
+    return m_anchorOffsets;
+}
+
+bool PageCanvas::textDrawn() const
+{
+    return m_textBuilt;
+}
+
+void PageCanvas::syncText()
+{
+    // Render thread, GUI thread blocked: the engine's layouts are read here, never changed.
+    const bool lost = m_textBuilt && m_nodes->text->childCount() == 0; // the tree was built again
+    if (!m_textDirty.exchange(false) && !lost && m_textColour == m_paperInk) {
+        return;
+    }
+    while (QSGNode *child = m_nodes->text->firstChild()) {
+        m_nodes->text->removeChildNode(child);
+        delete child;
+    }
+    m_textBuilt = false;
+    m_textColour = m_paperInk;
+    QQuickWindow *win = window();
+    if (m_textKey.hidden || win == nullptr
+        || (m_text.layouts().empty() && m_text.markerLayouts().empty())) {
+        return;
+    }
+    QSGTextNode *node = win->createTextNode();
+    if (node == nullptr) {
+        return;
+    }
+    node->setColor(m_paperInk);
+    // A layout's glyph positions are relative to its position (QTextLine::glyphRuns): each is added
+    // at its own position, page units.
+    for (const auto &layout : m_text.layouts()) {
+        node->addTextLayout(layout->position(), layout.get());
+    }
+    for (const auto &marker : m_text.markerLayouts()) {
+        node->addTextLayout(marker->position(), marker.get());
+    }
+    m_nodes->text->appendChildNode(node);
+    // Checked checkboxes: pl-render's strike bars, in the text's colour, above the glyphs.
+    if (!m_text.strikes().empty()) {
+        QSGGeometryNode *bars = colouredNode(false);
+        std::vector<std::array<QPointF, 4>> quads;
+        quads.reserve(m_text.strikes().size());
+        for (const QRectF &r : m_text.strikes()) {
+            quads.push_back({r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()});
+        }
+        fillQuads(bars, quads, rgbaOf(m_paperInk));
+        m_nodes->text->appendChildNode(bars);
+    }
+    m_textBuilt = true;
 }
 
 void PageCanvas::dropGpuNodes()
