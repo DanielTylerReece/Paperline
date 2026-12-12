@@ -565,6 +565,32 @@ macro_rules! cases {
                 },
                 run: |p: &(Vec<pl_logic::logic::library::RowKey>, std::collections::HashMap<pl_logic::logic::library::RowKey, usize>)| pl_logic::logic::library::selection_ranges(&p.0, &p.1),
             }
+            library_selection_summary_changed_100_of_1000 => pl_logic::logic::library::selection_summary_changed {
+                // CR-E6-2: after a recompute of 1,000 rows with 100 selected and nothing about them changed (the
+                // full O(selected) scan, the common case on a sync or thumbnail refresh).
+                setup: {
+                    let id = |n: u128| pl_format::ids::DocId(uuid::Uuid::from_u128(n));
+                    let doc = |n: u128| pl_store::catalogue::DocRow {
+                        id: id(n), index_hash: pl_format::ids::Hash::of(&n.to_le_bytes()), name: pl_format::ids::DocName::new(format!("Document {n:04}")),
+                        parent: pl_format::json::Parent::Root, kind: pl_format::json::DocKind::Document, file_type: pl_format::json::FileType::Notebook,
+                        pinned: false, deleted: false, page_count: 1, size_bytes: 1000 + n as u64,
+                        created_ms: Some(n as i64), modified_ms: Some(n as i64), last_opened_ms: None,
+                        tags: vec![], page_tags: vec![],
+                        state: pl_store::catalogue::DocState::Ready, is_new: false, retry: None,
+                    };
+                    let snapshot = |size: u64| {
+                        let mut docs: Vec<pl_store::catalogue::DocRow> = (1..=1000u128).map(doc).collect();
+                        docs[500].size_bytes = size;
+                        pl_store::catalogue::CatalogueSnapshot { generation: 1, root_hash: None, docs, last_full_sync_ms: Some(1) }
+                    };
+                    let query = pl_logic::logic::library::Query::default();
+                    let old = pl_logic::logic::library::compute(&snapshot(1), &query);
+                    let new = pl_logic::logic::library::compute(&snapshot(2), &query);
+                    let keys: Vec<pl_logic::logic::library::RowKey> = old.rows.iter().step_by(10).map(|r| r.key).collect();
+                    (old, new, keys)
+                },
+                run: |p: &(pl_logic::logic::library::Computed, pl_logic::logic::library::Computed, Vec<pl_logic::logic::library::RowKey>)| pl_logic::logic::library::selection_summary_changed(&p.0, &p.1, &p.2),
+            }
             library_sort_allowed => pl_logic::logic::library::sort_allowed {
                 setup: (pl_logic::logic::library::View::Files, pl_logic::logic::library::SortKey::Removed),
                 run: |p: (pl_logic::logic::library::View, pl_logic::logic::library::SortKey)| pl_logic::logic::library::sort_allowed(p.0, p.1),
