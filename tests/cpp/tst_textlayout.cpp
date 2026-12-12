@@ -869,9 +869,8 @@ private slots:
 
     void stretch_classes_of_representative_characters()
     {
-        // The classes the shared cuts above depend on, including bench_stretchClass's rows (review
-        // R4-M1: the benchmark asserts nothing, so its results are checked here). The numbers are
-        // logic::textstyle's SCRIPTS classes.
+        // The classes the shared cuts above depend on, and bench_stretchClass's rows (review
+        // R4-M1). The numbers are logic::textstyle's SCRIPTS classes.
         constexpr std::uint32_t each = 16777216;
         const std::pair<char32_t, std::uint32_t> classes[] = {
             {U'a', 3},

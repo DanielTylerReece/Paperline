@@ -7,10 +7,8 @@
 #include "test_main.h"
 #include "textlayout.h"
 
-// One QBENCHMARK slot per public method of TextLayoutEngine, each asserting its result (M0 N5),
-// except bench_stretchClass (task G27: benchmarks must not assert; tst_textlayout's
-// stretch_classes_of_representative_characters checks its rows). The fonts are the bundled ones
-// (TestCore loads them).
+// One QBENCHMARK slot per public method of TextLayoutEngine, each asserting its result outside the
+// QBENCHMARK loop (M0 N5). The fonts are the bundled ones (TestCore loads them).
 namespace {
 using paperline::bridge::ParagraphDesc;
 using paperline::bridge::RunDesc;
@@ -210,26 +208,27 @@ private slots:
         // Representative classes (review R4-M1), each a binary search of the script table: a
         // covered Latin letter, Hebrew and Han (blocks the faces lack), a combining mark the faces
         // map (neutral), and astral code points, one in the table's last rows (plane-2 Han) and
-        // one past them (a class of its own).
+        // one past them (a class of its own). "expected": logic::textstyle's SCRIPTS class.
         QTest::addColumn<uint>("codePoint");
-        QTest::newRow("latin") << 0x00E9u;
-        QTest::newRow("hebrew") << 0x05D0u;
-        QTest::newRow("han") << 0x4E2Du;
-        QTest::newRow("combining-mark") << 0x0301u;
-        QTest::newRow("astral-han") << 0x20000u;
-        QTest::newRow("astral-emoji") << 0x1F600u;
+        QTest::addColumn<uint>("expected");
+        QTest::newRow("latin") << 0x00E9u << 3u;
+        QTest::newRow("hebrew") << 0x05D0u << 7u;
+        QTest::newRow("han") << 0x4E2Du << 43u;
+        QTest::newRow("combining-mark") << 0x0301u << 0u;
+        QTest::newRow("astral-han") << 0x20000u << 46u;
+        QTest::newRow("astral-emoji") << 0x1F600u << (16777216u | 0x1F600u);
     }
 
     void bench_stretchClass()
     {
-        // Asserts nothing (task G27); tst_textlayout checks these rows' classes.
         QFETCH(uint, codePoint);
+        QFETCH(uint, expected);
         const auto c = char32_t(codePoint);
         std::uint32_t cls = 0;
         QBENCHMARK {
             cls = TextLayoutEngine::stretchClass(c);
         }
-        qInfo("U+%04X: class %u", codePoint, unsigned(cls));
+        QCOMPARE(cls, std::uint32_t(expected));
     }
 
     void bench_cacheHits()
