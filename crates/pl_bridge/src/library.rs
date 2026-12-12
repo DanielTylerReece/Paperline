@@ -918,8 +918,7 @@ impl qobject::LibraryModel {
             ..
         } = result;
         let parent = QModelIndex::default();
-        // For selectionRevision: what the selection showed before these rows (O(selected) after).
-        let selected = self.selection.keys();
+        // For selectionRevision: the rows the inspector showed before this result.
         let shown = Arc::clone(&self.computed);
         if ops.contains(&RowOp::Reset) {
             self.as_mut().begin_reset_model();
@@ -972,11 +971,13 @@ impl qobject::LibraryModel {
         }
         if !self.selection.is_empty() {
             let computed = Arc::clone(&self.computed);
+            // Compared before a gone row leaves the selection, so a removal counts too.
+            let changed = selection_summary_changed(&shown, &computed, &self.selection);
             self.as_mut()
                 .rust_mut()
                 .selection
                 .retain_in(&computed.index);
-            if selection_summary_changed(&shown, &computed, &selected) {
+            if changed {
                 self.as_mut().bump_selection_revision();
             }
         }

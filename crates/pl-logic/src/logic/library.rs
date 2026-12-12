@@ -1089,19 +1089,29 @@ pub fn selection_ranges(keys: &[RowKey], index: &HashMap<RowKey, usize>) -> Vec<
     out
 }
 
-/// Whether the inspector's summary of the selected `keys` differs between two computations
-/// (CR-E6-2, `LibraryModel.selectionRevision`): a selected row went away or came back, or its name,
-/// kind or item count changed. A row that only moved, or changed only what the summary does not
-/// show (thumbnail, state, size, pin, tags, dates), does not count. O(selected).
-pub fn selection_summary_changed(old: &Computed, new: &Computed, keys: &[RowKey]) -> bool {
+/// Whether what the inspector shows of `selection` differs between two computations (CR-E6-2,
+/// `LibraryModel.selectionRevision`): a selected row went away or came back, or its name, kind,
+/// item count, page count or tags changed. A row that only moved, or changed only what the
+/// inspector does not show (thumbnail, state, size, pin, dates), does not count. Reads the
+/// selection in place (no copy of its keys). O(selected).
+pub fn selection_summary_changed(old: &Computed, new: &Computed, selection: &Selection) -> bool {
     fn row<'a>(c: &'a Computed, key: &RowKey) -> Option<&'a Row> {
         c.index.get(key).and_then(|&i| c.rows.get(i))
     }
-    keys.iter().any(|key| match (row(old, key), row(new, key)) {
-        (Some(a), Some(b)) => a.name != b.name || a.kind != b.kind || a.item_count != b.item_count,
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => true,
-    })
+    selection
+        .order
+        .iter()
+        .any(|key| match (row(old, key), row(new, key)) {
+            (Some(a), Some(b)) => {
+                a.name != b.name
+                    || a.kind != b.kind
+                    || a.item_count != b.item_count
+                    || a.page_count != b.page_count
+                    || a.tags != b.tags
+            }
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+        })
 }
 
 /// Whether `key` may sort `view` (`removed` only sorts the Trash).
@@ -2195,18 +2205,23 @@ mod tests {
         assert_eq!(Computed::default().total_bytes, 0);
     }
     #[test]
-    fn a_selection_summary_changes_with_its_rows_names_kinds_and_item_counts_only() {
+    fn a_selection_summary_changes_with_what_the_inspector_shows() {
         let q = Query::default();
         let key = |n: u128| RowKey {
             doc: id(n),
             page: None,
         };
-        let selected = [key(2), key(1)];
+        let selection = |keys: &[RowKey]| {
+            let mut s = Selection::default();
+            s.select_all(keys);
+            s
+        };
+        let selected = selection(&[key(2), key(1)]);
         let old = compute(&library(), &q);
-        let changed = |edit: &dyn Fn(&mut CatalogueSnapshot), keys: &[RowKey]| {
+        let changed = |edit: &dyn Fn(&mut CatalogueSnapshot), sel: &Selection| {
             let mut lib = library();
             edit(&mut lib);
-            selection_summary_changed(&old, &compute(&lib, &q), keys)
+            selection_summary_changed(&old, &compute(&lib, &q), sel)
         };
         assert!(!changed(&|_| {}, &selected), "the same library");
         assert!(
@@ -2216,11 +2231,18 @@ mod tests {
                     lib.docs[1].size_bytes = 99;
                     lib.docs[1].pinned = true;
                     lib.docs[1].modified_ms = Some(1);
-                    lib.docs[1].tags = vec![];
                 },
                 &selected
             ),
-            "state, size, pin, tags and a new position are not in the summary"
+            "state, size, pin and a new position are not in the summary"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].tags = vec![], &selected),
+            "a selected item's tags (the inspector's tag coverage)"
+        );
+        assert!(
+            changed(&|lib| lib.docs[1].page_count = 7, &selected),
+            "a selected item's page count (the inspector's pages)"
         );
         assert!(
             changed(&|lib| lib.docs[1].name = DocName::new("renamed"), &selected),
@@ -2231,7 +2253,10 @@ mod tests {
             "a new kind"
         );
         assert!(
-            changed(&|lib| lib.docs[2].parent = Parent::Folder(id(1)), &[key(1)]),
+            changed(
+                &|lib| lib.docs[2].parent = Parent::Folder(id(1)),
+                &selection(&[key(1)])
+            ),
             "a selected folder's item count"
         );
         assert!(
@@ -2239,11 +2264,18 @@ mod tests {
             "a selected row that went away"
         );
         assert!(
-            !changed(&|lib| lib.docs[1].deleted = true, &[key(1)]),
+            !changed(&|lib| lib.docs[1].deleted = true, &selection(&[key(1)])),
             "an unselected row that went away"
         );
         assert!(
-            !changed(&|lib| lib.docs[1].name = DocName::new("renamed"), &[]),
+            !changed(&|lib| lib.docs[3].tags = vec![], &selected),
+            "an unselected item's tags"
+        );
+        assert!(
+            !changed(
+                &|lib| lib.docs[1].name = DocName::new("renamed"),
+                &Selection::default()
+            ),
             "nothing selected"
         );
         let gone = {

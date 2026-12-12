@@ -587,9 +587,11 @@ macro_rules! cases {
                     let old = pl_logic::logic::library::compute(&snapshot(1), &query);
                     let new = pl_logic::logic::library::compute(&snapshot(2), &query);
                     let keys: Vec<pl_logic::logic::library::RowKey> = old.rows.iter().step_by(10).map(|r| r.key).collect();
-                    (old, new, keys)
+                    let mut selection = pl_logic::logic::library::Selection::default();
+                    selection.select_all(&keys);
+                    (old, new, selection)
                 },
-                run: |p: &(pl_logic::logic::library::Computed, pl_logic::logic::library::Computed, Vec<pl_logic::logic::library::RowKey>)| pl_logic::logic::library::selection_summary_changed(&p.0, &p.1, &p.2),
+                run: |p: &(pl_logic::logic::library::Computed, pl_logic::logic::library::Computed, pl_logic::logic::library::Selection)| pl_logic::logic::library::selection_summary_changed(&p.0, &p.1, &p.2),
             }
             library_sort_allowed => pl_logic::logic::library::sort_allowed {
                 setup: (pl_logic::logic::library::View::Files, pl_logic::logic::library::SortKey::Removed),
