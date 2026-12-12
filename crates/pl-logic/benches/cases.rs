@@ -746,6 +746,92 @@ macro_rules! cases {
             }
             // --- end e5 ---
             // --- e9: tablet ---
+            device_valid_address => pl_logic::logic::device::valid_address {
+                // Eight addresses: IPv4, IPv6, two host names, and four refusals (a user@, a port, a space, empty).
+                setup: ["192.0.2.40", "2001:db8::1", "remarkable", "remarkable.local", "root@192.0.2.40", "192.0.2.40:22", "a b", ""],
+                run: |addrs: &[&'static str; 8]| addrs.iter().map(|a| pl_logic::logic::device::valid_address(a)).collect::<Vec<bool>>(),
+            }
+            device_message_text => pl_logic::logic::device::message_text {
+                // Every id of the table, the fingerprint filled in where a text has %1.
+                setup: pl_logic::logic::device::MESSAGE_IDS,
+                run: |ids: &'static [&'static str]| ids.iter().map(|id| pl_logic::logic::device::message_text(id, "SHA256:c3ludGhldGljLWZpeHR1cmUta2V5LWZvci1iZW5jaA")).collect::<Vec<String>>(),
+            }
+            device_core_new => pl_logic::logic::device::DeviceCore::new {
+                // A start with an address, a confirmed key and cached tablet information. `new` spawns its lane,
+                // the keyring read and the backup listing on a current-thread runtime that is never driven, so
+                // the case measures the start and the hand-off only (the spawned work is pl-device's and
+                // pl-secrets', benchmarked there). The runtime is returned with the core: neither is dropped
+                // inside the measurement.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let settings = pl_logic::logic::MemorySettings::new();
+                    settings.set_str("tablet.address", "192.0.2.40");
+                    settings.set_str("tablet.host_key_fp", "SHA256:c3ludGhldGljLWZpeHR1cmUta2V5LWZvci1iZW5jaA");
+                    settings.write(Box::new(|s| pl_device::ssh::info::save_cached(s, &pl_device::ssh::TabletInfo { model: pl_device::ssh::TabletModel::Rm2, software: "3.20.0.1".to_owned(), read_ms: 1_700_000_000_000 })));
+                    let env = pl_logic::logic::device::DeviceEnv {
+                        settings: std::sync::Arc::new(settings),
+                        secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()),
+                        rt: rt.handle().clone(),
+                        on_change: Box::new(|| {}),
+                        network: None,
+                        ssh_port: 22,
+                        default_backup_dir: std::path::PathBuf::from("/nonexistent/paperline-bench/tablet-backups"),
+                        discovery: pl_device::discover::DiscoveryConfig::default(),
+                    };
+                    (env, rt)
+                },
+                run: |p: (pl_logic::logic::device::DeviceEnv, tokio::runtime::Runtime)| { let (env, rt) = p; (pl_logic::logic::device::DeviceCore::new(env), rt) },
+            }
+            device_core_view => pl_logic::logic::device::DeviceCore::view {
+                // The view a drain copies: an address, a confirmed key and the cached tablet information.
+                setup: {
+                    let rt = pl_bench::rt();
+                    let settings = pl_logic::logic::MemorySettings::new();
+                    settings.set_str("tablet.address", "192.0.2.40");
+                    settings.set_str("tablet.host_key_fp", "SHA256:c3ludGhldGljLWZpeHR1cmUta2V5LWZvci1iZW5jaA");
+                    settings.write(Box::new(|s| pl_device::ssh::info::save_cached(s, &pl_device::ssh::TabletInfo { model: pl_device::ssh::TabletModel::Rm2, software: "3.20.0.1".to_owned(), read_ms: 1_700_000_000_000 })));
+                    let env = pl_logic::logic::device::DeviceEnv {
+                        settings: std::sync::Arc::new(settings),
+                        secrets: std::sync::Arc::new(pl_secrets::memory::MemoryStore::new()),
+                        rt: rt.handle().clone(),
+                        on_change: Box::new(|| {}),
+                        network: None,
+                        ssh_port: 22,
+                        default_backup_dir: std::path::PathBuf::from("/nonexistent/paperline-bench/tablet-backups"),
+                        discovery: pl_device::discover::DiscoveryConfig::default(),
+                    };
+                    (pl_logic::logic::device::DeviceCore::new(env), rt)
+                },
+                run: |p: &(std::sync::Arc<pl_logic::logic::device::DeviceCore>, tokio::runtime::Runtime)| pl_logic::logic::device::DeviceCore::view(&p.0),
+            }
+            device_apply_override => pl_logic::logic::device::apply_override {
+                // An override naming every field, two candidates included.
+                setup: (pl_logic::logic::device::DeviceView::default(), serde_json::json!({
+                    "state": "multiple", "address": "192.0.2.40", "foundBy": "lanScan", "ssh": "hostKeyChanged",
+                    "hostKeyFingerprint": "SHA256:new", "previousHostKeyFingerprint": "SHA256:old", "model": "reMarkable 2",
+                    "software": "3.20.0.1", "infoReadMs": 1_700_000_000_000_i64, "hasPassword": true, "message": "hostKeyChanged",
+                    "backupState": "running", "backupPhase": "copying", "backupDone": 50, "backupTotal": 200,
+                    "backupPath": "/nonexistent/backup",
+                    "candidates": [
+                        { "address": "192.0.2.40", "banner": "SSH-2.0-dropbear_2099.1", "foundBy": "lanScan" },
+                        { "address": "192.0.2.41", "banner": "SSH-2.0-dropbear_2099.1", "foundBy": "lanScan" }
+                    ]
+                })),
+                run: |p: &mut (pl_logic::logic::device::DeviceView, serde_json::Value)| pl_logic::logic::device::apply_override(&mut p.0, &p.1),
+            }
+            device_model_name => pl_logic::logic::device::model_name {
+                // The last known model of the search.
+                setup: "paper-pro-move",
+                run: |slug: &'static str| pl_logic::logic::device::model_name(slug),
+            }
+            device_backup_finished => pl_logic::logic::device::backup_finished {
+                setup: ("running", "verified"),
+                run: |p: (&'static str, &'static str)| pl_logic::logic::device::backup_finished(p.0, p.1),
+            }
+            device_pending_keyring_new => pl_logic::logic::device::PendingKeyring::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::device::PendingKeyring::new() },
+            }
             // --- end e9 ---
             // --- e10: sessions and find ---
             find_start_2400 => pl_logic::logic::find::FindState::start {
