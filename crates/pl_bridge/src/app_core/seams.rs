@@ -280,6 +280,44 @@ mod tests {
 pub(crate) use images::synthetic_png;
 #[cfg(any(test, feature = "test-seams"))]
 pub(crate) use images::{WITH_IMAGES, image_document};
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) use typed::{WITH_TYPED_TEXT, typed_text_document};
+
+/// The typed-text document of the synthetic library (E12 review: the canvas's typed text end to
+/// end, its anchored groups and strike-out included).
+#[cfg(any(test, feature = "test-seams"))]
+mod typed {
+    use pl_format::fixtures::{FixtureDoc, PageSpec};
+
+    /// The seed bit that adds [`typed_text_document`] to a synthetic library, as
+    /// [`super::WITH_IMAGES`] adds the image document: a library asked for without it is unchanged.
+    pub(crate) const WITH_TYPED_TEXT: u64 = 1 << 62;
+    /// The typed-text document's seed (its id and pages follow from it).
+    const SEED: u64 = 0x7E47;
+
+    /// A two-page notebook on the blank template: page 1 is `pl_format::fixtures::typed_text_page`
+    /// (every paragraph style, bold and italic runs, nested lists, an unchecked and a checked
+    /// checkbox, and a group anchored to the bullet paragraph's `\n` at x -460), page 2 the
+    /// library's typed-text page (a heading and a body paragraph, no ink). `tests/cpp/
+    /// tst_textlayout.cpp` and `tests/cpp/tst_canvas_gpu.cpp` open it; canvas.rs pins its id.
+    pub(crate) fn typed_text_document() -> Result<FixtureDoc, String> {
+        let spec = PageSpec {
+            strokes: 0,
+            points_per_stroke: 0,
+            layers: 1,
+            text: true,
+            template: "Blank",
+        };
+        let mut doc = pl_format::fixtures::notebook(SEED, 2, &spec);
+        let first = doc
+            .files
+            .iter_mut()
+            .find(|(name, _)| name.ends_with(".rm"))
+            .ok_or("a notebook without a page")?;
+        first.1 = pl_format::fixtures::typed_text_page(SEED);
+        Ok(doc)
+    }
+}
 
 /// The image document of the synthetic library (review round 4: the canvas's image path end to
 /// end, E11): built from `pl_format::fixtures::image_page`, synthetic assets only.
@@ -543,7 +581,10 @@ mod synthetic {
     use super::super::Core;
     use super::super::render_router::RenderSink;
     use super::super::session_link::SessionLink;
-    use super::{ENCRYPTED_PDF, WITH_IMAGES, image_document, synthetic_pdf};
+    use super::{
+        ENCRYPTED_PDF, WITH_IMAGES, WITH_TYPED_TEXT, image_document, synthetic_pdf,
+        typed_text_document,
+    };
 
     /// An empty ZIP archive (only the end-of-central-directory record): the seam's EPUB payload.
     const EMPTY_ZIP: [u8; 22] = [
@@ -560,8 +601,9 @@ mod synthetic {
         Mutex::new(Vec::new());
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
-    /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`] set in `seed`,
-    /// the library of the seed without it plus [`image_document`].
+    /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`] or
+    /// [`WITH_TYPED_TEXT`] set in `seed`, the library of the seed without them plus
+    /// [`image_document`] or [`typed_text_document`].
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -573,16 +615,20 @@ mod synthetic {
         } else {
             format!("seam-{n}")
         };
-        let mut docs =
-            pl_format::fixtures::library(seed & !WITH_IMAGES, &shape, &|kind, _seed, pages| {
-                match kind {
-                    PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
-                    PayloadKind::EpubPdf => synthetic_pdf(pages, 445.0, 594.0, true, false),
-                    PayloadKind::Epub => EMPTY_ZIP.to_vec(),
-                }
-            });
+        let mut docs = pl_format::fixtures::library(
+            seed & !(WITH_IMAGES | WITH_TYPED_TEXT),
+            &shape,
+            &|kind, _seed, pages| match kind {
+                PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
+                PayloadKind::EpubPdf => synthetic_pdf(pages, 445.0, 594.0, true, false),
+                PayloadKind::Epub => EMPTY_ZIP.to_vec(),
+            },
+        );
         if seed & WITH_IMAGES != 0 {
             docs.push(image_document()?);
+        }
+        if seed & WITH_TYPED_TEXT != 0 {
+            docs.push(typed_text_document()?);
         }
         install_docs(core, &AccountKey::derive("seam://library", &account), &docs)
     }

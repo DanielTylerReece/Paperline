@@ -1317,6 +1317,41 @@ macro_rules! cases {
             }
             // --- end e11 ---
             // --- e12: typed text ---
+            textstyle_style_of => pl_logic::logic::textstyle::style_of {
+                setup: pl_format::rm::scene::ParagraphStyle::Checkbox { level: 1, checked: true },
+                run: |p: &pl_format::rm::scene::ParagraphStyle| pl_logic::logic::textstyle::style_of(p),
+            }
+            textstyle_style => pl_logic::logic::textstyle::style {
+                setup: pl_logic::logic::textstyle::StyleCode::Numbered,
+                run: |code: pl_logic::logic::textstyle::StyleCode| pl_logic::logic::textstyle::style(code),
+            }
+            textstyle_face_code => pl_logic::logic::textstyle::face_code {
+                setup: pl_logic::logic::textstyle::StyleCode::Subheading2,
+                run: |code: pl_logic::logic::textstyle::StyleCode| pl_logic::logic::textstyle::face_code(code, false, true),
+            }
+            textstyle_face_of => pl_logic::logic::textstyle::face_of {
+                setup: 5_u8,
+                run: |code: u8| pl_logic::logic::textstyle::face_of(code),
+            }
+            // The typed-text fixture (every style, bold and italic runs, an inserted run, one
+            // anchored group): its scene borrows its file, so both live in statics built in setup.
+            textstyle_block_of => pl_logic::logic::textstyle::block_of {
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static I: std::sync::OnceLock<(pl_format::rm::scene::SceneView<'static>, Vec<pl_render::ink::AnchoredGroup>)> = std::sync::OnceLock::new();
+                    I.get_or_init(|| { let scene = F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::typed_text_page(3))).as_ref().expect("the fixture parses").scene().expect("its scene"); let groups = pl_render::ink::tessellate_page(&scene, &pl_render::pens::PenRegistry::builtin(), 0.25, 1).anchored; (scene, groups) })
+                },
+                run: |input: &'static (pl_format::rm::scene::SceneView<'static>, Vec<pl_render::ink::AnchoredGroup>)| input.0.text().map(|t| pl_logic::logic::textstyle::block_of(t, &input.1)),
+            }
+            textstyle_char_position => pl_logic::logic::textstyle::char_position {
+                // The last character of the last paragraph: every run is passed first.
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static I: std::sync::OnceLock<(pl_format::rm::scene::SceneView<'static>, pl_format::crdt::CrdtId)> = std::sync::OnceLock::new();
+                    I.get_or_init(|| { let scene = F.get_or_init(|| pl_format::rm::file::RmFile::parse(&pl_format::fixtures::typed_text_page(3))).as_ref().expect("the fixture parses").scene().expect("its scene"); let last = scene.text().and_then(|t| t.paragraphs.last()).and_then(|p| p.runs.last()).map(|r| pl_format::crdt::CrdtId { author: r.first_id().author, counter: r.first_id().counter + r.text().chars().count() as u64 - 1 }).expect("a last run"); (scene, last) })
+                },
+                run: |input: &'static (pl_format::rm::scene::SceneView<'static>, pl_format::crdt::CrdtId)| input.0.text().and_then(|t| pl_logic::logic::textstyle::char_position(t, input.1)),
+            }
             // --- end e12 ---
             // --- e13: canvas input ---
             // --- end e13 ---
