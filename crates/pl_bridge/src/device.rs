@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `DeviceController` (contract C7 + CR-E1-9): tablet discovery, the SSH host key, the device
-//! password (write-only) and backups. Thin shell over `logic::device` (Task E9 fills the bodies;
-//! this declaration is final).
+//! password (write-only) and backups. Thin shell over `logic::device` (Task E9): the properties
+//! mirror `DeviceView`, the invokables forward to `DeviceCore`, and `drain_gui` shows the core's
+//! view (with the test seam's override on top) once per frame.
 use core::pin::Pin;
+use std::sync::Arc;
 
-use cxx_qt_lib::{QList, QString, QVariant};
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QTimeZone, QVariant};
+use pl_device::discover::DiscoveryConfig;
+use pl_secrets::secret::Secret;
+
+use crate::app_core::{self, seams};
+use crate::logic::device::{
+    self, CandidateView, DeviceCore, DeviceEnv, DeviceView, PendingKeyring,
+};
+use crate::notify::GuiNotifier;
 
 // The parent type of the constructor below (cxx-qt declares it in the bridge; its constructor
 // declaration is expanded in this module).
@@ -122,7 +133,7 @@ pub mod qobject {
     impl cxx_qt::Constructor<(*mut QObject,), BaseArguments = (*mut QObject,)> for DeviceController {}
 }
 
-/// Rust state behind `DeviceController` (Task E9 adds private fields).
+/// Rust state behind `DeviceController`.
 #[derive(Default)]
 pub struct DeviceControllerRust {
     state: QString,
@@ -144,20 +155,299 @@ pub struct DeviceControllerRust {
     backup_total: f64,
     backup_path: QString,
     backups: QList<QVariant>,
+    /// Wakes `drain_gui` (every change of the core's view, the test seam).
+    notifier: Option<GuiNotifier<()>>,
+    /// The tablet (one per controller, for the whole session).
+    device: Option<Arc<DeviceCore>>,
+    /// The view the properties show.
+    shown: DeviceView,
+}
+
+/// A `QString` property's storage in `DeviceControllerRust`.
+type Text = fn(&mut DeviceControllerRust) -> &mut QString;
+/// A property's NOTIFY signal.
+type Changed = fn(Pin<&mut qobject::DeviceController>);
+
+/// The tablet's SSH port: 22, or in test-seams builds PAPERLINE_SEAM_SSH_PORT (1-65535). Release
+/// builds never read the variable.
+fn ssh_port() -> u16 {
+    #[cfg(feature = "test-seams")]
+    if let Some(port) = std::env::var("PAPERLINE_SEAM_SSH_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+    {
+        return port;
+    }
+    22
+}
+
+/// A string as a `QVariant`.
+fn text_variant(value: &str) -> QVariant {
+    QVariant::from(&QString::from(value))
+}
+
+/// The discovered hosts as a QVariantList of `{address, banner, foundBy}`.
+fn candidate_list(candidates: &[CandidateView]) -> QList<QVariant> {
+    let mut list = QList::<QVariant>::default();
+    for candidate in candidates {
+        let mut item = QMap::<QMapPair_QString_QVariant>::default();
+        item.insert(QString::from("address"), text_variant(&candidate.address));
+        item.insert(QString::from("banner"), text_variant(&candidate.banner));
+        item.insert(QString::from("foundBy"), text_variant(candidate.found_by));
+        list.append(QVariant::from(&item));
+    }
+    list
+}
+
+/// The backup folders as a QVariantList of `{path, model, taken, bytes, verified}` (the model as
+/// its product name where the slug names one).
+fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> {
+    let mut list = QList::<QVariant>::default();
+    for backup in backups {
+        let mut item = QMap::<QMapPair_QString_QVariant>::default();
+        item.insert(
+            QString::from("path"),
+            text_variant(&backup.path.to_string_lossy()),
+        );
+        item.insert(
+            QString::from("model"),
+            text_variant(&device::model_name(&backup.model)),
+        );
+        item.insert(QString::from("taken"), text_variant(&backup.taken));
+        // A double holds every size up to 2^53 bytes exactly.
+        item.insert(
+            QString::from("bytes"),
+            QVariant::from(&(backup.bytes as f64)),
+        );
+        item.insert(QString::from("verified"), QVariant::from(&backup.verified));
+        list.append(QVariant::from(&item));
+    }
+    list
+}
+
+/// When the tablet information was read: the local date (ISO) and the local time in the user's
+/// short format (the same time format as `SyncStatus.lastSync`).
+fn read_at(ms: i64) -> QString {
+    let zone = QTimeZone::system_time_zone();
+    let date = QDateTime::from_msecs_since_epoch(ms, &zone)
+        .date()
+        .format(&QString::from("yyyy-MM-dd"));
+    let time = crate::sync_status::qobject::format_local_time(ms);
+    QString::from(&format!("{date} {time}"))
 }
 
 impl qobject::DeviceController {
-    fn discover(self: Pin<&mut Self>) {}
-    fn cancel_discover(self: Pin<&mut Self>) {}
-    fn choose(self: Pin<&mut Self>, _addr: &QString) {}
-    fn check(self: Pin<&mut Self>) {}
-    fn accept_host_key(self: Pin<&mut Self>) {}
-    fn forget_host_key(self: Pin<&mut Self>) {}
-    fn set_password(self: Pin<&mut Self>, _password: &QString) {}
-    fn remove_password(self: Pin<&mut Self>) {}
-    fn backup(self: Pin<&mut Self>) {}
-    fn cancel_backup(self: Pin<&mut Self>) {}
-    fn refresh_backups(self: Pin<&mut Self>) {}
+    fn discover(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.discover();
+        }
+    }
+
+    fn cancel_discover(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.cancel_discover();
+        }
+    }
+
+    /// Refuses an address `valid_address` rejects (a `user@`, a port, a space).
+    fn choose(self: Pin<&mut Self>, addr: &QString) {
+        let addr = addr.to_string();
+        if !device::valid_address(&addr) {
+            return;
+        }
+        if let Some(device) = self.device.as_ref() {
+            device.choose(&addr);
+        }
+    }
+
+    fn check(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.check();
+        }
+    }
+
+    /// Trusts exactly the fingerprint QML shows (this object's `hostKeyFingerprint` property),
+    /// never a newer one the core may already hold (I1).
+    fn accept_host_key(self: Pin<&mut Self>) {
+        let seen = self.host_key_fingerprint.to_string();
+        if let Some(device) = self.device.as_ref() {
+            device.accept_host_key(&seen);
+        }
+    }
+
+    fn forget_host_key(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.forget_host_key();
+        }
+    }
+
+    /// Write-only (spec §12.2): the text becomes a `Secret` (zeroed on drop) in the first
+    /// statement and goes to the core; no property, log or signal ever carries it. The `QString`
+    /// belongs to QML, which clears its field (E8).
+    fn set_password(self: Pin<&mut Self>, password: &QString) {
+        let secret = Secret::new(password.to_string().into_bytes());
+        if let Some(device) = self.device.as_ref() {
+            device.set_password(secret);
+        }
+    }
+
+    fn remove_password(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.remove_password();
+        }
+    }
+
+    fn backup(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.backup();
+        }
+    }
+
+    fn cancel_backup(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.cancel_backup();
+        }
+    }
+
+    fn refresh_backups(self: Pin<&mut Self>) {
+        if let Some(device) = self.device.as_ref() {
+            device.refresh_backups();
+        }
+    }
+
+    /// Shows the core's view with the test seam's override on top (queued by the notifier's
+    /// waker; `initialize` runs it once).
+    fn drain_gui(mut self: Pin<&mut Self>) {
+        if let Some(notifier) = self.notifier.as_ref() {
+            notifier.drain_into(&mut Vec::new());
+        }
+        let Some(core) = self.device.clone() else {
+            return;
+        };
+        let mut view = core.view();
+        if let Some(seam) = seams::device_override() {
+            device::apply_override(&mut view, &seam);
+        }
+        self.as_mut().show(view);
+    }
+
+    /// Sets every property whose value in `view` differs from what is shown and emits its signal;
+    /// then `backupFinished` once per backup that ended since the last drain.
+    fn show(mut self: Pin<&mut Self>, view: DeviceView) {
+        let old = std::mem::take(&mut self.as_mut().rust_mut().shown);
+        let texts: [(&str, &str, Text, Changed); 11] = [
+            (view.state, old.state, |r| &mut r.state, Self::state_changed),
+            (
+                view.address.as_str(),
+                old.address.as_str(),
+                |r| &mut r.address,
+                Self::address_changed,
+            ),
+            (
+                view.found_by,
+                old.found_by,
+                |r| &mut r.found_by,
+                Self::found_by_changed,
+            ),
+            (view.ssh, old.ssh, |r| &mut r.ssh, Self::ssh_changed),
+            (
+                view.host_key_fingerprint.as_str(),
+                old.host_key_fingerprint.as_str(),
+                |r| &mut r.host_key_fingerprint,
+                Self::host_key_fingerprint_changed,
+            ),
+            (
+                view.previous_host_key_fingerprint.as_str(),
+                old.previous_host_key_fingerprint.as_str(),
+                |r| &mut r.previous_host_key_fingerprint,
+                Self::previous_host_key_fingerprint_changed,
+            ),
+            (
+                view.model.as_str(),
+                old.model.as_str(),
+                |r| &mut r.model,
+                Self::model_changed,
+            ),
+            (
+                view.software.as_str(),
+                old.software.as_str(),
+                |r| &mut r.software,
+                Self::software_changed,
+            ),
+            (
+                view.backup_state,
+                old.backup_state,
+                |r| &mut r.backup_state,
+                Self::backup_state_changed,
+            ),
+            (
+                view.backup_phase,
+                old.backup_phase,
+                |r| &mut r.backup_phase,
+                Self::backup_phase_changed,
+            ),
+            (
+                view.backup_path.as_str(),
+                old.backup_path.as_str(),
+                |r| &mut r.backup_path,
+                Self::backup_path_changed,
+            ),
+        ];
+        for (new, before, field, changed) in texts {
+            if new != before {
+                let mut rust = self.as_mut().rust_mut();
+                *field(&mut rust) = QString::from(new);
+                changed(self.as_mut());
+            }
+        }
+        if view.message != old.message {
+            self.as_mut().rust_mut().message = QString::from(view.message);
+            self.as_mut().message_changed();
+        }
+        if view.message != old.message || view.host_key_fingerprint != old.host_key_fingerprint {
+            let text = device::message_text(view.message, &view.host_key_fingerprint);
+            if self.message_text != QString::from(text.as_str()) {
+                self.as_mut().rust_mut().message_text = QString::from(text.as_str());
+                self.as_mut().message_text_changed();
+            }
+        }
+        if view.info_read_ms != old.info_read_ms {
+            self.as_mut().rust_mut().info_read_at =
+                view.info_read_ms.map_or_else(QString::default, read_at);
+            self.as_mut().info_read_at_changed();
+        }
+        if view.has_password != old.has_password {
+            self.as_mut().rust_mut().has_password = view.has_password;
+            self.as_mut().has_password_changed();
+        }
+        if view.backup_done != old.backup_done {
+            // A double holds every byte count up to 2^53 exactly.
+            self.as_mut().rust_mut().backup_done = view.backup_done as f64;
+            self.as_mut().backup_done_changed();
+        }
+        if view.backup_total != old.backup_total {
+            self.as_mut().rust_mut().backup_total = view.backup_total as f64;
+            self.as_mut().backup_total_changed();
+        }
+        if view.candidates != old.candidates {
+            self.as_mut().rust_mut().candidates = candidate_list(&view.candidates);
+            self.as_mut().candidates_changed();
+        }
+        if view.backups != old.backups {
+            self.as_mut().rust_mut().backups = backup_list(&view.backups);
+            self.as_mut().backups_changed();
+        }
+        // One signal per finished backup (the core's counter), so a backup that started and
+        // ended between two drains, or the same failure twice, still signals.
+        let signals = device::backup_signals(old.backups_finished, view.backups_finished);
+        let verified = view.backup_state == "verified";
+        self.as_mut().rust_mut().shown = view;
+        for _ in 0..signals {
+            let path = self.backup_path.clone();
+            self.as_mut().backup_finished(verified, path);
+        }
+    }
 }
 
 impl cxx_qt::Constructor<(*mut QObject,)> for qobject::DeviceController {
@@ -179,6 +469,70 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::DeviceController {
         DeviceControllerRust::default()
     }
 
-    /// Runs once, right after construction (the owner task fills it).
-    fn initialize(self: Pin<&mut Self>, (): ()) {}
+    /// Runs once, right after construction: builds the tablet core over the app core (its
+    /// settings, a keyring that waits until the Secret Service has answered, the runtime), one
+    /// subscription each to the settings (an address typed in Settings) and the test seam, then
+    /// the first frame. Nothing reaches the network until the user asks.
+    fn initialize(mut self: Pin<&mut Self>, (): ()) {
+        let Some(core) = app_core::current() else {
+            tracing::error!("DeviceController: no core");
+            return;
+        };
+        let thread = self.qt_thread();
+        let notifier = GuiNotifier::new(Box::new(move || {
+            thread.queue(|object| object.drain_gui()).is_ok()
+        }));
+        let on_change = notifier.sender();
+        let (keyring, open) = PendingKeyring::new();
+        core.secrets.on_ready(open);
+        let device = DeviceCore::new(DeviceEnv {
+            settings: Arc::new(core.settings.clone()),
+            secrets: Arc::new(keyring),
+            rt: core.rt.clone(),
+            on_change: Box::new(move || on_change.poke()),
+            network: None,
+            ssh_port: ssh_port(),
+            default_backup_dir: core.paths.data.join("tablet-backups"),
+            discovery: DiscoveryConfig::default(),
+        });
+        let watcher = Arc::downgrade(&device);
+        core.settings.on_change(Box::new(move || {
+            if let Some(device) = watcher.upgrade() {
+                device.address_changed();
+            }
+        }));
+        let on_seam = notifier.sender();
+        seams::on_override(Box::new(move || on_seam.poke()));
+        self.as_mut().rust_mut().notifier = Some(notifier);
+        self.as_mut().rust_mut().device = Some(device);
+        self.drain_gui();
+    }
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+mod seam_tests {
+    #[test]
+    fn the_seam_port_replaces_22_in_test_seam_builds() {
+        // SAFETY: nextest runs each test in a process of its own, so no other thread reads the
+        // environment while this one writes it.
+        unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "2222") };
+        assert_eq!(super::ssh_port(), 2222);
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "0") };
+        assert_eq!(super::ssh_port(), 22, "0 is not a port");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "70000") };
+        assert_eq!(super::ssh_port(), 22, "out of range");
+    }
+}
+
+#[cfg(all(test, not(feature = "test-seams")))]
+mod release_tests {
+    #[test]
+    fn release_builds_never_read_the_seam_port() {
+        // SAFETY: nextest runs each test in a process of its own, so no other thread reads the
+        // environment while this one writes it.
+        unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "2222") };
+        assert_eq!(super::ssh_port(), 22);
+    }
 }

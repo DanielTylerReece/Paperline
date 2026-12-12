@@ -253,6 +253,22 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline can&apos;t read the system keyring (it is locked or not available). Unlock the keyring, then check the tablet again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline could not change the password in the system keyring. Unlock the keyring and try again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline is still busy with the tablet. Try again in a moment.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Update Paperline to view</source>
         <translation type="unfinished"></translation>
     </message>

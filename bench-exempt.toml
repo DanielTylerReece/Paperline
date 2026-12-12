@@ -122,6 +122,54 @@ reason = "a bounded read of a small local file plus pl_sync::http::validate_ca_p
 path = "pl_logic::logic::pairing::ca::trust_ca_file"
 reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing::ca"
 
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::discover"
+reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::cancel_discover"
+reason = "cancels the running discovery's token and resets two view fields under its lock in O(1); nothing of its own to measure beyond device_core_view's state copy (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::choose"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::address_changed"
+reason = "one settings read and a string compare, then at most one lane command queued in O(1); the lane's work is pl-device's (benchmarked there: ssh_*), and the state mapping is covered by device_core_view (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::check"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::accept_host_key"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::forget_host_key"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::set_password"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::remove_password"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::backup"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::cancel_backup"
+reason = "cancels the running backup's token in O(1); the backup's own end is pl-device's (benchmarked there: backup_*), and the state mapping is covered by device_core_view (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::refresh_backups"
+reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
 # --- pl-bench ---
 [[exempt]]
 path = "pl_bench::rt"
