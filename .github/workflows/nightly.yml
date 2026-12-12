@@ -169,7 +169,9 @@ jobs:
           cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --lib "${tests[@]}"
   miri:
     # miri --lib alone runs about 23 minutes under load; the pl-logic step adds a cold Miri build of its dependencies
-    # (G9: 48 minutes on one busy core of the build host).
+    # (G9: 48 minutes on one busy core of the build host). Deliberately uncached (controller ruling, G9 fix round 1): a
+    # Miri target of MuPDF, AWS-LC and SQLite would crowd CI's caches. If this job runs past about 90 minutes, the
+    # pl-logic step moves into a job of its own and this timeout goes back to 90.
     timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -192,10 +194,18 @@ jobs:
         # Miri's weak-memory emulation explores the store buffering the notifier's drain must not allow; on x86-64
         # hardware it cannot happen, so this is the test's only real run. With the old plain `store(false)` 23 of these
         # 64 seeds fail. Only this test: pl-logic's other tests start MuPDF, SQLite and sockets, which Miri cannot run.
+        # Fails closed (G9 fix round 1): the exact name must list exactly one test, and the seeded run must show it
+        # passing and never another test count, so a renamed or moved test cannot turn this into a zero-test pass.
         if: ${{ !cancelled() }}
+        shell: bash
         env:
-          MIRIFLAGS: -Zmiri-many-seeds=0..64
-        run: cargo +"$NIGHTLY" miri test --locked -p pl-logic --lib notify::tests::a_poke_coalesced_into_a_queued_drain_is_seen_by_that_drain
+          G25_TEST: notify::tests::a_poke_coalesced_into_a_queued_drain_is_seen_by_that_drain
+        run: |
+          listed=$(cargo +"$NIGHTLY" miri test --locked -p pl-logic --lib -- --exact "$G25_TEST" --list)
+          [ "$(grep -c ': test$' <<<"$listed")" = 1 ] || { printf 'G25 Miri step: --exact %s does not list exactly one test:\n%s\n' "$G25_TEST" "$listed" >&2; exit 1; }
+          MIRIFLAGS=-Zmiri-many-seeds=0..64 cargo +"$NIGHTLY" miri test --locked -p pl-logic --lib -- --exact "$G25_TEST" 2>&1 | tee "$RUNNER_TEMP/miri-g25.log"
+          grep -q 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/miri-g25.log" || { echo "G25 Miri step: no passing run of $G25_TEST" >&2; exit 1; }
+          ! grep -qE 'running ([02-9]|[0-9]{2,}) tests' "$RUNNER_TEMP/miri-g25.log" || { echo "G25 Miri step: a seed ran something other than exactly one test" >&2; exit 1; }
 
   mupdf-asan:
     # Spec §16.3: mupdf-rs soundness tests under ASan with upstream's LSan suppressions, at the pinned revision and

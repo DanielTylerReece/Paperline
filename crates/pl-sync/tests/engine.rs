@@ -3132,6 +3132,7 @@ fn an_unpair_during_a_pairing_waits_for_it_and_leaves_no_device_token() {
         .set(|s| s.device_delay = Duration::from_millis(800));
     keyring.hold_deletes();
     assert_eq!(keyring.writes_at_first_delete(), None, "no delete yet");
+    let writes = keyring.writes();
     let device_new = rig.hits("/token/json/2/device/new");
     handle.pair(CODE.to_owned());
     wait_until(Duration::from_secs(5), "the pairing in flight", || {
@@ -3153,11 +3154,21 @@ fn an_unpair_during_a_pairing_waits_for_it_and_leaves_no_device_token() {
     );
     // Ordered by the keyring itself, not by when the test looked (G9): only a pairing writes to it (its device token)
     // and only an unpair deletes from it, so a delete that started during the pairing would be followed by the
-    // pairing's write.
+    // pairing's write. The pairing must have written (G9 fix round 1): a failed one writes nothing, and the order
+    // check below would then hold whatever the order.
+    assert!(
+        seen.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "the pairing succeeded ({seen:?})"
+    );
+    assert_eq!(
+        keyring.writes(),
+        writes + 1,
+        "the pairing stored its device token ({seen:?})"
+    );
     assert_eq!(
         keyring.writes_at_first_delete(),
-        Some(keyring.writes()),
-        "no keyring write after the delete started: it waited for the pairing ({seen:?})"
+        Some(writes + 1),
+        "the delete started after the pairing's write ({seen:?})"
     );
     assert!(!handle.status().paired);
 }
