@@ -1894,7 +1894,29 @@ mod tests {
         account::write(&engine.account_file, &key).unwrap();
         engine.status.paired = true;
         rt.block_on(engine.unpair(true));
-        rt.block_on(tokio::time::sleep(Duration::from_millis(50)));
+        assert!(engine.is_running(|job| matches!(job, Job::Unpair)));
+        // The keyring delete has finished and its result is still unread: waited for on the runtime, not assumed done
+        // within 50 ms (G9).
+        let delete_finished = |engine: &Engine| {
+            engine
+                .running
+                .values()
+                .all(|(job, handle)| !matches!(job, Job::Unpair) || handle.is_finished())
+        };
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !delete_finished(&engine) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the keyring delete finished"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert!(
+            engine.is_running(|job| matches!(job, Job::Unpair)),
+            "its result is still unread"
+        );
         rt.block_on(engine.shutdown());
         assert!(
             account::wipe_marker(&engine.paths, &key).exists(),

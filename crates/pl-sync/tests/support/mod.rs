@@ -467,6 +467,10 @@ pub struct TestKeyring {
     delete_gate: tokio::sync::Semaphore,
     hold_deletes: std::sync::atomic::AtomicBool,
     deletes: AtomicUsize,
+    /// Writes completed so far (a pairing stores its device token).
+    writes: AtomicUsize,
+    /// [`TestKeyring::writes`] when the first delete started; `usize::MAX` before any.
+    writes_at_first_delete: AtomicUsize,
 }
 
 impl TestKeyring {
@@ -483,6 +487,8 @@ impl TestKeyring {
             delete_gate: tokio::sync::Semaphore::new(0),
             hold_deletes: std::sync::atomic::AtomicBool::new(false),
             deletes: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            writes_at_first_delete: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -540,6 +546,17 @@ impl TestKeyring {
     pub fn deletes(&self) -> usize {
         self.deletes.load(Ordering::SeqCst)
     }
+
+    /// Writes completed so far.
+    pub fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// [`TestKeyring::writes`] at the moment the first delete started (`None` before any): orders a delete against the
+    /// writes around it without a clock.
+    pub fn writes_at_first_delete(&self) -> Option<usize> {
+        Some(self.writes_at_first_delete.load(Ordering::SeqCst)).filter(|w| *w != usize::MAX)
+    }
 }
 
 impl pl_secrets::store::SecretStore for TestKeyring {
@@ -569,7 +586,11 @@ impl pl_secrets::store::SecretStore for TestKeyring {
         key: &'a pl_secrets::secret::SecretKey,
         value: pl_secrets::secret::Secret,
     ) -> pl_secrets::store::BoxFuture<'a, Result<(), pl_secrets::store::SecretError>> {
-        self.inner.set(key, value)
+        Box::pin(async move {
+            let written = self.inner.set(key, value).await;
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            written
+        })
     }
 
     fn delete<'a>(
@@ -577,6 +598,12 @@ impl pl_secrets::store::SecretStore for TestKeyring {
         key: &'a pl_secrets::secret::SecretKey,
     ) -> pl_secrets::store::BoxFuture<'a, Result<(), pl_secrets::store::SecretError>> {
         Box::pin(async move {
+            let _ = self.writes_at_first_delete.compare_exchange(
+                usize::MAX,
+                self.writes.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             self.deletes.fetch_add(1, Ordering::SeqCst);
             if self.hold_deletes.load(Ordering::SeqCst) {
                 // No permit is ever added: this returns once the gate is closed.
