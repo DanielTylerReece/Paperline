@@ -241,6 +241,10 @@ reason = "test double behind the fake feature, never in a product build; exercis
 path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_to_cache"
 reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
 
+[[exempt]]
+path = "pl_sync::engine::SyncHandle::answered"
+reason = "loads one atomic bool (Acquire): nothing to measure; the engine's first publish sets it (G21), pinned by the engine tests"
+
 # --- pl-render ---
 [[exempt]]
 path = "pl_render::pool::PooledBuffer::as_slice"

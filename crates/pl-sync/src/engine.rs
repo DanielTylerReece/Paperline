@@ -258,6 +258,9 @@ pub(crate) struct Local {
 /// keep-alive connections close when the engine stops, and the request counts stay readable.
 pub(crate) struct Shared {
     pub(crate) status: ArcSwap<SyncStatusSnapshot>,
+    /// The engine's first publish has replaced the placeholder in `status` ([`SyncHandle::answered`], G21). Only the
+    /// engine writes it, once, after storing that status (`Release`); the handle reads it with `Acquire`.
+    pub(crate) answered: AtomicBool,
     pub(crate) local: ArcSwapOption<Local>,
     /// The engine's client while it runs.
     pub(crate) http: Weak<Http>,
@@ -305,6 +308,7 @@ impl SyncEngine {
         };
         let shared = Arc::new(Shared {
             status: ArcSwap::from_pointee(status),
+            answered: AtomicBool::new(false),
             local: ArcSwapOption::empty(),
             http: http.as_ref().map(Arc::downgrade).unwrap_or_default(),
             counts: ArcSwap::from_pointee(MethodCounts::default()),
@@ -392,6 +396,15 @@ impl SyncHandle {
     /// The current status (arc-swap load).
     pub fn status(&self) -> Arc<SyncStatusSnapshot> {
         self.shared.status.load_full()
+    }
+
+    /// Whether the engine has answered: its first publish has replaced the placeholder status [`SyncEngine::start`]
+    /// stores (everything default but the server label), even when that publish has the same values (an unpaired
+    /// engine). Once `true` it stays `true`. Read it before [`SyncHandle::status`]: after a `true`, `status` returns the
+    /// engine's own status (that first publish or a later one), never the placeholder. The GUI holds a new engine's
+    /// status back until then (E4's `EngineGate`, G21).
+    pub fn answered(&self) -> bool {
+        self.shared.answered.load(Ordering::Acquire)
     }
 
     /// The open account's catalogue; `None` until paired.

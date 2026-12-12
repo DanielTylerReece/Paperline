@@ -691,18 +691,18 @@ pub fn cached_paired_update(snapshot: Option<&SyncStatusSnapshot>, cached: bool)
     (s.notice != Some(SyncNotice::KeyringUnreadable) && s.paired != cached).then_some(s.paired)
 }
 
-/// Tells an engine's own status from the placeholder it starts with: `SyncEngine::start` creates
-/// its status before the engine has read anything (`paired` false), and the engine publishes the
-/// account file's pairing, then the keyring's, moments later (B6). Until a new engine publishes,
+/// Holds a new engine's status back until the engine has answered. `SyncEngine::start` stores a
+/// placeholder status before the engine has read anything (`paired` false); the engine's first
+/// publish, moments later, replaces it with the account file's pairing, then the keyring's (B6), and
+/// sets [`SyncHandle::answered`](pl_sync::engine::SyncHandle::answered) (G21), whatever the values
+/// (an unpaired engine publishes the placeholder's). Until a new engine has answered,
 /// [`EngineGate::observe`] answers `None`, so the view keeps the last known pairing (P1: no flash of
-/// first run). Engines are told apart by their event channel.
+/// first run); from then on it shows every status, also to a view made after the engine went idle.
+/// Engines are told apart by their event channel.
 #[derive(Debug, Default)]
 pub struct EngineGate {
     /// The event channel of the engine last observed.
     events: Option<Receiver<SyncEvent>>,
-    /// That engine's status when first observed, while it may still be the placeholder
-    /// (`first_status`).
-    first: Option<Arc<SyncStatusSnapshot>>,
 }
 
 impl EngineGate {
@@ -711,14 +711,16 @@ impl EngineGate {
         EngineGate::default()
     }
 
-    /// Observes the running engine (`None`: none runs). Returns the status to show (`None` until
-    /// the engine has published its own) and whether the engine differs from the last call's.
+    /// Observes the running engine (`None`: none runs): its event channel, its status and whether it
+    /// had answered (`SyncHandle::answered`) when that status was read. Read `answered` first: a
+    /// `true` then vouches that the status is the engine's own, never the placeholder. Returns the
+    /// status to show (`None` while the engine has not answered) and whether the engine differs from
+    /// the last call's.
     pub fn observe(
         &mut self,
-        engine: Option<(&Receiver<SyncEvent>, &Arc<SyncStatusSnapshot>)>,
+        engine: Option<(&Receiver<SyncEvent>, &Arc<SyncStatusSnapshot>, bool)>,
     ) -> (Option<Arc<SyncStatusSnapshot>>, bool) {
-        let Some((events, status)) = engine else {
-            self.first = None;
+        let Some((events, status, answered)) = engine else {
             return (None, self.events.take().is_some());
         };
         let new = !self
@@ -727,27 +729,9 @@ impl EngineGate {
             .is_some_and(|known| known.same_channel(events));
         if new {
             self.events = Some(events.clone());
-            // A status that is not the placeholder's shape was published already.
-            self.first = placeholder(status).then(|| Arc::clone(status));
         }
-        if let Some(first) = &self.first {
-            if Arc::ptr_eq(first, status) {
-                return (None, new);
-            }
-            self.first = None;
-        }
-        (Some(Arc::clone(status)), new)
+        (answered.then(|| Arc::clone(status)), new)
     }
-}
-
-/// Whether `status` has the shape of the status `SyncEngine::start` creates (everything default but
-/// the server label).
-fn placeholder(status: &SyncStatusSnapshot) -> bool {
-    *status
-        == SyncStatusSnapshot {
-            server_label: status.server_label.clone(),
-            ..SyncStatusSnapshot::default()
-        }
 }
 
 /// Applies the test seam's override (`Seams.syncStatus(json)`): every field is optional, unknown
@@ -1604,19 +1588,25 @@ mod tests {
             server_label: "192.0.2.10:3000".into(),
             ..SyncStatusSnapshot::default()
         });
-        assert_eq!(gate.observe(Some((&events, &placeholder))), (None, true));
-        assert_eq!(gate.observe(Some((&events, &placeholder))), (None, false));
+        assert_eq!(
+            gate.observe(Some((&events, &placeholder, false))),
+            (None, true)
+        );
+        assert_eq!(
+            gate.observe(Some((&events, &placeholder, false))),
+            (None, false)
+        );
         let published = Arc::new(SyncStatusSnapshot {
             server_label: "192.0.2.10:3000".into(),
             ..SyncStatusSnapshot::default()
         });
-        let (shown, new) = gate.observe(Some((&events, &published)));
+        let (shown, new) = gate.observe(Some((&events, &published, true)));
         assert!(!new);
         assert!(
             shown.is_some_and(|s| Arc::ptr_eq(&s, &published)),
             "a publish, even with the placeholder's values"
         );
-        let (shown, _) = gate.observe(Some((&events, &placeholder)));
+        let (shown, _) = gate.observe(Some((&events, &placeholder, true)));
         assert!(shown.is_some(), "answered once: every later status shows");
         // Another engine whose first status seen was published already (it says paired).
         let (_tx2, other) = crossbeam_channel::bounded::<SyncEvent>(1);
@@ -1624,9 +1614,122 @@ mod tests {
             paired: true,
             ..SyncStatusSnapshot::default()
         });
-        let (shown, new) = gate.observe(Some((&other, &answered)));
+        let (shown, new) = gate.observe(Some((&other, &answered, true)));
         assert!(new && shown.is_some());
         assert_eq!(gate.observe(None), (None, true), "the engine went away");
+    }
+
+    #[test]
+    fn an_engine_first_seen_after_its_unpaired_first_publish_shows_at_once() {
+        // G21: the engine answered (unpaired and idle) before the gate first saw it, so the stored status is its first
+        // publish, with the placeholder's values, and an idle unpaired engine never publishes again. It shows at
+        // once, and a stale `sync.paired = true` is corrected.
+        let (_tx, events) = crossbeam_channel::bounded::<SyncEvent>(1);
+        let published = Arc::new(SyncStatusSnapshot {
+            server_label: "192.0.2.10:3000".into(),
+            ..SyncStatusSnapshot::default()
+        });
+        let mut gate = EngineGate::new();
+        let (shown, new) = gate.observe(Some((&events, &published, true)));
+        assert!(new);
+        let shown = shown.expect("the engine answered: its status shows at once");
+        assert!(Arc::ptr_eq(&shown, &published));
+        assert_eq!(
+            cached_paired_update(Some(&shown), true),
+            Some(false),
+            "the stale pairing is corrected"
+        );
+        let (shown, new) = gate.observe(Some((&events, &published, true)));
+        assert!(!new && shown.is_some(), "and keeps showing");
+    }
+
+    #[test]
+    fn a_gate_waits_for_the_answer_wherever_the_first_publish_lands_between_its_reads() {
+        // G21: the bridge reads `answered`, then the status. The first publish can land after both reads, or between
+        // them; a status read after `answered` = false is never shown, whatever its shape, and it shows once
+        // `answered` is true (that publish's `Progress` wakes the next drain).
+        let (_tx, events) = crossbeam_channel::bounded::<SyncEvent>(1);
+        let label = "192.0.2.10:3000";
+        let placeholder = Arc::new(SyncStatusSnapshot {
+            server_label: label.into(),
+            ..SyncStatusSnapshot::default()
+        });
+        let published = Arc::new(SyncStatusSnapshot {
+            server_label: label.into(),
+            ..SyncStatusSnapshot::default()
+        });
+        // After both reads.
+        let mut gate = EngineGate::new();
+        assert_eq!(
+            gate.observe(Some((&events, &placeholder, false))),
+            (None, true)
+        );
+        let (shown, new) = gate.observe(Some((&events, &published, true)));
+        assert!(!new && shown.is_some_and(|s| Arc::ptr_eq(&s, &published)));
+        // Between the reads: not answered when asked, but the status read is the published one already.
+        let mut gate = EngineGate::new();
+        assert_eq!(
+            gate.observe(Some((&events, &published, false))),
+            (None, true),
+            "not vouched for"
+        );
+        let (shown, new) = gate.observe(Some((&events, &published, true)));
+        assert!(!new);
+        let shown = shown.expect("answered at the next drain");
+        assert!(Arc::ptr_eq(&shown, &published));
+        assert_eq!(cached_paired_update(Some(&shown), true), Some(false));
+        // Between the reads, with a publish that does not look like the placeholder: held back the same way.
+        let paired = Arc::new(SyncStatusSnapshot {
+            paired: true,
+            server_label: label.into(),
+            ..SyncStatusSnapshot::default()
+        });
+        let mut gate = EngineGate::new();
+        assert_eq!(gate.observe(Some((&events, &paired, false))), (None, true));
+        let (shown, _) = gate.observe(Some((&events, &paired, true)));
+        assert!(shown.is_some_and(|s| Arc::ptr_eq(&s, &paired)));
+    }
+
+    #[test]
+    fn a_new_engine_after_an_answered_one_is_held_back_until_it_answers() {
+        let mut gate = EngineGate::new();
+        // The paired path: an engine that answered paired shows, and the cached pairing follows it.
+        let (_tx, first) = crossbeam_channel::bounded::<SyncEvent>(1);
+        let paired = Arc::new(SyncStatusSnapshot {
+            paired: true,
+            ..SyncStatusSnapshot::default()
+        });
+        let (shown, new) = gate.observe(Some((&first, &paired, true)));
+        assert!(new);
+        assert_eq!(cached_paired_update(shown.as_deref(), false), Some(true));
+        // Another engine (a server change): held back while it has not answered, whatever the old one said.
+        let (_tx2, second) = crossbeam_channel::bounded::<SyncEvent>(1);
+        let label = "192.0.2.20:3000";
+        let placeholder = Arc::new(SyncStatusSnapshot {
+            server_label: label.into(),
+            ..SyncStatusSnapshot::default()
+        });
+        assert_eq!(
+            gate.observe(Some((&second, &placeholder, false))),
+            (None, true)
+        );
+        assert_eq!(
+            gate.observe(Some((&second, &placeholder, false))),
+            (None, false)
+        );
+        let published = Arc::new(SyncStatusSnapshot {
+            server_label: label.into(),
+            ..SyncStatusSnapshot::default()
+        });
+        let (shown, new) = gate.observe(Some((&second, &published, true)));
+        assert!(!new && shown.is_some_and(|s| Arc::ptr_eq(&s, &published)));
+        // A third engine that answered (unpaired) before the gate saw it: shown at once.
+        let (_tx3, third) = crossbeam_channel::bounded::<SyncEvent>(1);
+        let unpaired = Arc::new(SyncStatusSnapshot::default());
+        let (shown, new) = gate.observe(Some((&third, &unpaired, true)));
+        assert!(new && shown.is_some_and(|s| Arc::ptr_eq(&s, &unpaired)));
+        assert_eq!(gate.observe(None), (None, true), "no engine");
+        assert_eq!(gate.observe(None), (None, false));
     }
 
     #[test]

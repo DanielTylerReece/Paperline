@@ -278,13 +278,13 @@ macro_rules! cases {
                 run: |unit: ()| { let () = unit; pl_logic::logic::pairing::EngineGate::new() },
             }
             pairing_engine_gate_observe => pl_logic::logic::pairing::EngineGate::observe {
-                // A new engine whose first status is a published one (it says paired).
+                // A new engine that has answered (its status says paired).
                 setup: {
                     let (tx, events) = crossbeam_channel::bounded::<pl_sync::engine::SyncEvent>(1);
                     let status = std::sync::Arc::new(pl_sync::engine::SyncStatusSnapshot { paired: true, server_label: "192.0.2.10:3000".to_owned(), ..pl_sync::engine::SyncStatusSnapshot::default() });
                     (pl_logic::logic::pairing::EngineGate::new(), tx, events, status)
                 },
-                run: |p: &mut (pl_logic::logic::pairing::EngineGate, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>, std::sync::Arc<pl_sync::engine::SyncStatusSnapshot>)| pl_logic::logic::pairing::EngineGate::observe(&mut p.0, Some((&p.2, &p.3))),
+                run: |p: &mut (pl_logic::logic::pairing::EngineGate, crossbeam_channel::Sender<pl_sync::engine::SyncEvent>, crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>, std::sync::Arc<pl_sync::engine::SyncStatusSnapshot>)| pl_logic::logic::pairing::EngineGate::observe(&mut p.0, Some((&p.2, &p.3, true))),
             }
             pairing_apply_override => pl_logic::logic::pairing::apply_override {
                 // A five-field override (the seam's usual size), the notice through the id table.
