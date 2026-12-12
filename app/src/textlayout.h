@@ -58,11 +58,14 @@ public:
     // pl-render's bar (its STRIKE_CENTRE above the baseline, 2 × STRIKE_HALF thick, in units of
     // the font size) from the segment's start to its end, as export draws it.
     const std::vector<QRectF> &strikes() const;
-    // Text past the paragraph or line limits (logic::textstyle::{MAX_PARAGRAPHS, MAX_LINES}) was
-    // not laid out by the last layout().
+    // Text past the paragraph, line or stretch limits (logic::textstyle::{MAX_PARAGRAPHS,
+    // MAX_LINES, MAX_RUNS}) was not laid out by the last layout().
     bool truncated() const;
     // The font of style `code` (0 Title, 1 Subheading, 2 Subheading 2, 3 Body, 4-6 as Body).
     static QFont font(int code, bool bold, bool italic);
+    // The stretch class of code point `c` (logic::textstyle's SCRIPTS: 0 neutral, 1 digit, 2 tab,
+    // 3-5 letters every bundled face maps, 6-63 blocks they do not, else 16777216 + `c`).
+    static std::uint32_t stretchClass(char32_t c);
     // Paragraph layouts reused from the cache, and built, since the engine was made.
     int cacheHits() const;
     int cacheMisses() const;

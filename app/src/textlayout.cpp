@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -111,6 +112,263 @@ QFont markerFont(int code)
 // opportunity after a tab (BA) that the tablet has: G23, drawing a tab as whitespace in pl-render
 // and here together, restores it.
 constexpr char16_t kNotdef = 0xE000;
+
+// Stretch classes (review R3-M2): logic::textstyle's SCRIPTS and class numbers, pinned by its test
+// the_cpp_tables_match_this_file (its doc says what they are). A block lays out at most kMaxRuns
+// stretches, counted exactly as Rust's fit() counts them, so Rust's cut is never cut again here.
+// BEGIN SCRIPT TABLE
+constexpr std::uint32_t kNeutral = 0;
+constexpr std::uint32_t kDigit = 1;
+constexpr std::uint32_t kTab = 2;
+constexpr std::uint32_t kLatin = 3;
+constexpr std::uint32_t kLastCovered = 5;
+constexpr std::uint32_t kEach = 16777216;
+struct ScriptRange
+{
+    char32_t first;
+    char32_t last;
+    std::uint32_t kind;
+};
+// clang-format off
+constexpr ScriptRange kScripts[] = {
+    {0x0000, 0x002F, 0}, // neutral
+    {0x0030, 0x0039, 1}, // digit
+    {0x003A, 0x0040, 0}, // neutral
+    {0x0041, 0x005A, 3}, // Latin
+    {0x005B, 0x0060, 0}, // neutral
+    {0x0061, 0x007A, 3}, // Latin
+    {0x007B, 0x007F, 0}, // neutral
+    {0x0085, 0x0085, 0}, // neutral
+    {0x00A0, 0x00A9, 0}, // neutral
+    {0x00AA, 0x00AA, 3}, // Latin
+    {0x00AB, 0x00B1, 0}, // neutral
+    {0x00B2, 0x00B3, 1}, // digit
+    {0x00B4, 0x00B8, 0}, // neutral
+    {0x00B9, 0x00B9, 1}, // digit
+    {0x00BA, 0x00BA, 3}, // Latin
+    {0x00BB, 0x00BF, 0}, // neutral
+    {0x00C0, 0x00D6, 3}, // Latin
+    {0x00D7, 0x00D7, 0}, // neutral
+    {0x00D8, 0x00F6, 3}, // Latin
+    {0x00F7, 0x00F7, 0}, // neutral
+    {0x00F8, 0x012B, 3}, // Latin
+    {0x012E, 0x0131, 3}, // Latin
+    {0x0134, 0x0165, 3}, // Latin
+    {0x0168, 0x017F, 3}, // Latin
+    {0x018F, 0x018F, 3}, // Latin
+    {0x0192, 0x0192, 3}, // Latin
+    {0x01A0, 0x01A1, 3}, // Latin
+    {0x01AF, 0x01B0, 3}, // Latin
+    {0x01CD, 0x01DC, 3}, // Latin
+    {0x0218, 0x021B, 3}, // Latin
+    {0x0237, 0x0237, 3}, // Latin
+    {0x0259, 0x0259, 3}, // Latin
+    {0x02BB, 0x02BC, 0}, // neutral
+    {0x02C6, 0x02C7, 0}, // neutral
+    {0x02D8, 0x02DD, 0}, // neutral
+    {0x0300, 0x0304, 0}, // neutral
+    {0x0306, 0x030C, 0}, // neutral
+    {0x031B, 0x031B, 0}, // neutral
+    {0x0323, 0x0323, 0}, // neutral
+    {0x0326, 0x0328, 0}, // neutral
+    {0x032E, 0x032E, 0}, // neutral
+    {0x0331, 0x0331, 0}, // neutral
+    {0x037E, 0x037E, 0}, // neutral
+    {0x0384, 0x0384, 4}, // Greek
+    {0x0385, 0x0385, 0}, // neutral
+    {0x0386, 0x0386, 4}, // Greek
+    {0x0387, 0x0387, 0}, // neutral
+    {0x0388, 0x038A, 4}, // Greek
+    {0x038C, 0x038C, 4}, // Greek
+    {0x038E, 0x03A1, 4}, // Greek
+    {0x03A3, 0x03CE, 4}, // Greek
+    {0x0400, 0x045F, 5}, // Cyrillic
+    {0x0462, 0x0463, 5}, // Cyrillic
+    {0x0472, 0x0475, 5}, // Cyrillic
+    {0x0490, 0x0493, 5}, // Cyrillic
+    {0x0496, 0x049B, 5}, // Cyrillic
+    {0x04A0, 0x04A3, 5}, // Cyrillic
+    {0x04AA, 0x04AB, 5}, // Cyrillic
+    {0x04AE, 0x04B3, 5}, // Cyrillic
+    {0x04B6, 0x04B7, 5}, // Cyrillic
+    {0x04BA, 0x04BB, 5}, // Cyrillic
+    {0x04C0, 0x04C2, 5}, // Cyrillic
+    {0x04CF, 0x04D1, 5}, // Cyrillic
+    {0x04D4, 0x04D9, 5}, // Cyrillic
+    {0x04E2, 0x04E3, 5}, // Cyrillic
+    {0x04E6, 0x04E9, 5}, // Cyrillic
+    {0x04EE, 0x04EF, 5}, // Cyrillic
+    {0x04F2, 0x04F3, 5}, // Cyrillic
+    {0x0530, 0x058F, 6}, // Armenian
+    {0x0590, 0x05FF, 7}, // Hebrew
+    {0x0600, 0x0605, 9}, // Arabic number
+    {0x0606, 0x065F, 8}, // Arabic
+    {0x0660, 0x0669, 9}, // Arabic number
+    {0x066A, 0x066A, 8}, // Arabic
+    {0x066B, 0x066C, 9}, // Arabic number
+    {0x066D, 0x06DC, 8}, // Arabic
+    {0x06DD, 0x06DD, 9}, // Arabic number
+    {0x06DE, 0x06EF, 8}, // Arabic
+    {0x06F0, 0x06F9, 9}, // Arabic number
+    {0x06FA, 0x06FF, 8}, // Arabic
+    {0x0700, 0x074F, 10}, // Syriac
+    {0x0750, 0x077F, 8}, // Arabic
+    {0x0780, 0x07BF, 11}, // Thaana
+    {0x07C0, 0x07FF, 12}, // NKo
+    {0x0800, 0x083F, 13}, // Samaritan
+    {0x0840, 0x085F, 14}, // Mandaic
+    {0x0860, 0x086F, 10}, // Syriac
+    {0x0870, 0x088F, 8}, // Arabic
+    {0x0890, 0x0891, 9}, // Arabic number
+    {0x0892, 0x08E1, 8}, // Arabic
+    {0x08E2, 0x08E2, 9}, // Arabic number
+    {0x08E3, 0x08FF, 8}, // Arabic
+    {0x0900, 0x097F, 15}, // Devanagari
+    {0x0980, 0x09FF, 16}, // Bengali
+    {0x0A00, 0x0A7F, 17}, // Gurmukhi
+    {0x0A80, 0x0AFF, 18}, // Gujarati
+    {0x0B00, 0x0B7F, 19}, // Oriya
+    {0x0B80, 0x0BFF, 20}, // Tamil
+    {0x0C00, 0x0C7F, 21}, // Telugu
+    {0x0C80, 0x0CFF, 22}, // Kannada
+    {0x0D00, 0x0D7F, 23}, // Malayalam
+    {0x0D80, 0x0DFF, 24}, // Sinhala
+    {0x0E00, 0x0E7F, 25}, // Thai
+    {0x0E80, 0x0EFF, 26}, // Lao
+    {0x0F00, 0x0FFF, 27}, // Tibetan
+    {0x1000, 0x109F, 28}, // Myanmar
+    {0x10A0, 0x10FF, 29}, // Georgian
+    {0x1100, 0x11FF, 30}, // Hangul
+    {0x1200, 0x139F, 31}, // Ethiopic
+    {0x13A0, 0x13FF, 32}, // Cherokee
+    {0x1400, 0x167F, 33}, // Canadian syllabics
+    {0x1780, 0x17FF, 34}, // Khmer
+    {0x1800, 0x18AF, 35}, // Mongolian
+    {0x1E0C, 0x1E0D, 3}, // Latin
+    {0x1E24, 0x1E25, 3}, // Latin
+    {0x1E36, 0x1E37, 3}, // Latin
+    {0x1E42, 0x1E47, 3}, // Latin
+    {0x1E62, 0x1E63, 3}, // Latin
+    {0x1E6C, 0x1E6D, 3}, // Latin
+    {0x1E80, 0x1E85, 3}, // Latin
+    {0x1E92, 0x1E93, 3}, // Latin
+    {0x1E9E, 0x1E9E, 3}, // Latin
+    {0x1EA0, 0x1EF9, 3}, // Latin
+    {0x1F00, 0x1FFF, 36}, // Greek extended
+    {0x2002, 0x2007, 0}, // neutral
+    {0x2009, 0x200B, 0}, // neutral
+    {0x2010, 0x2015, 0}, // neutral
+    {0x2018, 0x201A, 0}, // neutral
+    {0x201C, 0x201E, 0}, // neutral
+    {0x2020, 0x2022, 0}, // neutral
+    {0x2026, 0x2026, 0}, // neutral
+    {0x2028, 0x2029, 0}, // neutral
+    {0x202F, 0x2030, 0}, // neutral
+    {0x2032, 0x2033, 0}, // neutral
+    {0x2039, 0x203A, 0}, // neutral
+    {0x203C, 0x203C, 0}, // neutral
+    {0x2044, 0x2044, 0}, // neutral
+    {0x2047, 0x2049, 0}, // neutral
+    {0x2070, 0x2070, 1}, // digit
+    {0x2074, 0x2079, 1}, // digit
+    {0x2080, 0x2089, 1}, // digit
+    {0x20A1, 0x20A1, 0}, // neutral
+    {0x20A4, 0x20A4, 0}, // neutral
+    {0x20A6, 0x20A6, 0}, // neutral
+    {0x20A9, 0x20A9, 0}, // neutral
+    {0x20AB, 0x20AC, 0}, // neutral
+    {0x20AE, 0x20AE, 0}, // neutral
+    {0x20B1, 0x20B2, 0}, // neutral
+    {0x20B4, 0x20B5, 0}, // neutral
+    {0x20B8, 0x20BA, 0}, // neutral
+    {0x20BD, 0x20BD, 0}, // neutral
+    {0x20BF, 0x20BF, 0}, // neutral
+    {0x2113, 0x2113, 0}, // neutral
+    {0x2116, 0x2116, 0}, // neutral
+    {0x2122, 0x2122, 0}, // neutral
+    {0x2126, 0x2126, 4}, // Greek
+    {0x212E, 0x212E, 0}, // neutral
+    {0x2153, 0x2154, 0}, // neutral
+    {0x215B, 0x215E, 0}, // neutral
+    {0x2190, 0x2193, 0}, // neutral
+    {0x2196, 0x2199, 0}, // neutral
+    {0x2202, 0x2202, 0}, // neutral
+    {0x2206, 0x2206, 0}, // neutral
+    {0x220F, 0x220F, 0}, // neutral
+    {0x2211, 0x2212, 0}, // neutral
+    {0x2215, 0x2215, 0}, // neutral
+    {0x2219, 0x221A, 0}, // neutral
+    {0x221E, 0x221E, 0}, // neutral
+    {0x222B, 0x222B, 0}, // neutral
+    {0x2248, 0x2248, 0}, // neutral
+    {0x2260, 0x2260, 0}, // neutral
+    {0x2264, 0x2265, 0}, // neutral
+    {0x25CA, 0x25CA, 0}, // neutral
+    {0x2713, 0x2713, 0}, // neutral
+    {0x2E3A, 0x2E3B, 0}, // neutral
+    {0x2E80, 0x2FDF, 37}, // Han radicals
+    {0x3000, 0x303F, 38}, // CJK symbols
+    {0x3040, 0x309F, 39}, // Hiragana
+    {0x30A0, 0x30FF, 40}, // Katakana
+    {0x3100, 0x312F, 41}, // Bopomofo
+    {0x3130, 0x318F, 30}, // Hangul
+    {0x31A0, 0x31BF, 41}, // Bopomofo
+    {0x31F0, 0x31FF, 40}, // Katakana
+    {0x3400, 0x4DBF, 42}, // Han extension A
+    {0x4E00, 0x9FFF, 43}, // Han
+    {0xA000, 0xA4CF, 44}, // Yi
+    {0xA960, 0xA97F, 30}, // Hangul
+    {0xAC00, 0xD7FF, 30}, // Hangul
+    {0xF900, 0xFAFF, 45}, // Han compatibility
+    {0xFB01, 0xFB02, 3}, // Latin
+    {0xFB1D, 0xFB4F, 7}, // Hebrew
+    {0xFB50, 0xFDFF, 8}, // Arabic
+    {0xFE70, 0xFEFE, 8}, // Arabic
+    {0x20000, 0x2FFFF, 46}, // Han, plane 2
+    {0x30000, 0x3FFFF, 47}, // Han, plane 3
+};
+// clang-format on
+// END SCRIPT TABLE
+
+std::uint32_t classOf(char32_t c)
+{
+    if (c == U'\t' || c == char32_t(kNotdef)) {
+        return kTab;
+    }
+    const auto *end = std::end(kScripts);
+    const auto *row = std::partition_point(
+        std::begin(kScripts), end, [c](const ScriptRange &r) { return r.last < c; });
+    return row != end && row->first <= c ? row->kind : kEach | std::uint32_t(c);
+}
+
+// Whether `c` opens a new stretch after the run's `current` class, which it moves on (Rust's
+// opens(): a neutral joins a neutral stretch or one of letters the faces map; such a letter takes
+// over a neutral stretch; any other change of class opens a stretch).
+bool opens(std::optional<std::uint32_t> &current, char32_t c)
+{
+    const std::uint32_t cls = classOf(c);
+    const auto covered = [](std::uint32_t k) { return k >= kLatin && k <= kLastCovered; };
+    if (current && *current == cls) {
+        return false;
+    }
+    if (current && cls == kNeutral && (*current == kNeutral || covered(*current))) {
+        return false;
+    }
+    const bool takeOver = current && *current == kNeutral && covered(cls);
+    current = cls;
+    return !takeOver;
+}
+
+// The code point at UTF-16 index `i` of `s` (a surrogate pair read whole), below `end`.
+char32_t codePointAt(const QString &s, int i, int end)
+{
+    const QChar c = s.at(i);
+    if (c.isHighSurrogate() && i + 1 < end && s.at(i + 1).isLowSurrogate()) {
+        return QChar::surrogateToUcs4(c, s.at(i + 1));
+    }
+    return c.unicode();
+}
+
 // The longest stretch without a line-break opportunity laid out word by word. Qt's
 // WrapAtWordBoundaryOrAnywhere scans to the end of a word for every line it breaks inside it, so a
 // hostile 131,072-character word took 6.6 s on the GUI thread (measured); a paragraph holding a
@@ -225,8 +483,8 @@ struct TextLayoutEngine::Paragraph
     int lineCount = 1; // lines it takes (an empty paragraph takes one)
     int linesMade = 0; // lines Qt laid out (counted against kMaxLines)
     bool complete = true; // every character laid out (false past kMaxLines)
-    bool formatted = true; // every run formatted (false past kMaxRuns format ranges)
-    int ranges = 0; // the format ranges it costs (counted against kMaxRuns)
+    bool formatted = true; // every character within the stretch budget (false past kMaxRuns)
+    int stretches = 0; // the stretches it costs (counted against kMaxRuns)
     float top = 0.0F; // the first line's top, page units
 
     bool sameLayout(const Paragraph &o) const
@@ -305,10 +563,10 @@ Paragraph describe(const paperline::bridge::ParagraphDesc &desc, float width)
     return p;
 }
 
-// Lays out `p` in at most `maxLines` lines (the rest of its text is left out: `p.complete` false),
-// with at most `rangesLeft` format ranges (the rest keeps the layout's plain font: `p.formatted`
+// Lays out `p` in at most `maxLines` lines (the rest of its text is left out: `p.complete` false)
+// and at most `stretchesLeft` stretches (the text past them is dropped, not laid out: `p.formatted`
 // false; logic::textstyle::MAX_RUNS already holds a block from Rust to the limit).
-std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size_t &rangesLeft)
+std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size_t &stretchesLeft)
 {
     // One format per face and its no-fallback twin, built once and copied into every range, so a
     // range shares its format's data instead of holding a QTextFormatPrivate of its own (review
@@ -329,32 +587,47 @@ std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size
         return *slot;
     };
     QList<QTextLayout::FormatRange> formats;
-    p.formatted = true;
-    int laidOut = int(p.text.size()); // where the format ranges ran out, if they did
-    for (const auto &run : p.runs) {
-        const int end = run.start + run.length;
-        for (int from = run.start; from < end && p.formatted;) {
-            const bool notdef = p.text.at(from) == QChar(kNotdef);
-            int to = from + 1;
-            while (to < end && (p.text.at(to) == QChar(kNotdef)) == notdef) {
-                ++to;
-            }
-            if (rangesLeft == 0) {
-                p.formatted = false;
-                laidOut = from;
-                break;
-            }
-            --rangesLeft;
+    const auto addRange = [&](const Paragraph::Run &run, int from, int to) {
+        if (to > from) {
             QTextLayout::FormatRange range;
             range.start = from;
             range.length = to - from;
-            range.format = format(run.bold, run.italic, notdef);
+            range.format = format(run.bold, run.italic, p.text.at(from) == QChar(kNotdef));
             formats.append(range);
-            from = to;
+        }
+    };
+    p.formatted = true;
+    p.stretches = 0;
+    int laidOut = int(p.text.size()); // where the stretch budget ran out, if it did
+    for (const auto &run : p.runs) {
+        const int end = run.start + run.length;
+        // Stretches are counted over the typed text, as Rust counts them; format ranges change only
+        // where tabs and other text meet (also a stretch edge).
+        std::optional<std::uint32_t> current;
+        int from = run.start;
+        for (int i = run.start; i < end;) {
+            const char32_t c = codePointAt(p.exported, i, end);
+            if (opens(current, c)) {
+                if (stretchesLeft == 0) {
+                    p.formatted = false;
+                    laidOut = i;
+                    break;
+                }
+                --stretchesLeft;
+                ++p.stretches;
+            }
+            if ((p.text.at(i) == QChar(kNotdef)) != (p.text.at(from) == QChar(kNotdef))) {
+                addRange(run, from, i);
+                from = i;
+            }
+            i += c > 0xFFFF ? 2 : 1;
+        }
+        addRange(run, from, p.formatted ? end : laidOut);
+        if (!p.formatted) {
+            break;
         }
     }
-    p.ranges = int(formats.size());
-    // Past the range budget the rest of the paragraph is not laid out at all (as past the line
+    // Past the stretch budget the rest of the paragraph is not laid out at all (as past the line
     // budget): only text from Rust beyond MAX_RUNS could reach it, and Rust never hands that over.
     auto layout = std::make_unique<QTextLayout>(
         p.formatted ? p.text : p.text.left(laidOut), TextLayoutEngine::font(p.style, false, false));
@@ -404,6 +677,11 @@ std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size
 TextLayoutEngine::TextLayoutEngine() = default;
 TextLayoutEngine::~TextLayoutEngine() = default;
 
+std::uint32_t TextLayoutEngine::stretchClass(char32_t c)
+{
+    return classOf(c);
+}
+
 QFont TextLayoutEngine::font(int code, bool bold, bool italic)
 {
     const StyleRow &s = styleRow(code);
@@ -439,7 +717,7 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
     m_layouts.reserve(paragraphs);
     m_paragraphs.reserve(paragraphs);
     std::size_t linesLeft = kMaxLines;
-    std::size_t rangesLeft = kMaxRuns;
+    std::size_t stretchesLeft = kMaxRuns;
     float running = y;
     for (std::size_t i = 0; i < paragraphs; ++i) {
         if (linesLeft == 0) {
@@ -453,20 +731,20 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
             const Paragraph &old = oldParagraphs[it->second];
             // A cached layout is reused whole: only a complete one that fits the line budget.
             if (oldLayouts[it->second] && old.complete && old.formatted
-                && std::size_t(old.linesMade) <= linesLeft && std::size_t(old.ranges) <= rangesLeft
-                && old.sameLayout(p)) {
+                && std::size_t(old.linesMade) <= linesLeft
+                && std::size_t(old.stretches) <= stretchesLeft && old.sameLayout(p)) {
                 layout = std::move(oldLayouts[it->second]);
                 p.lineCount = old.lineCount;
                 p.linesMade = old.linesMade;
-                p.ranges = old.ranges;
-                rangesLeft -= std::size_t(old.ranges);
+                p.stretches = old.stretches;
+                stretchesLeft -= std::size_t(old.stretches);
                 break;
             }
         }
         if (layout) {
             ++m_hits;
         } else {
-            layout = build(p, linesLeft, rangesLeft);
+            layout = build(p, linesLeft, stretchesLeft);
             ++m_misses;
         }
         linesLeft -= std::min(linesLeft, std::size_t(p.linesMade));
@@ -475,8 +753,15 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
         p.top = running + s.topMargin;
         layout->setPosition(QPointF(x, p.top));
         running = p.top + float(p.lineCount) * s.pitch;
+        const bool formatted = p.formatted;
         m_layouts.push_back(std::move(layout));
         m_paragraphs.push_back(std::move(p));
+        if (!formatted) {
+            // The stretch budget ran out inside this paragraph: no later paragraph is laid out (as
+            // Rust's kept() stops; review R3-M1). Empty paragraphs after a budget spent exactly at
+            // a paragraph's end still are: they cost no stretch, and Rust hands them over.
+            break;
+        }
     }
 
     // Lines: each list paragraph's marker, then one entry per run segment of each line. Numbering

@@ -11,8 +11,8 @@
 //! [`block_of`] turns a page's [`TextView`] and its anchored ink groups into the [`Block`] the Qt
 //! layout lays out (`TextLayoutEngine`, through `CanvasBackend::text_block` or E15's export queue).
 //! Typed text is hostile input: a block holds at most [`MAX_TEXT_CHARS`] characters and
-//! [`MAX_PARAGRAPHS`] paragraphs and [`MAX_RUNS`] runs, looks up at most [`MAX_ANCHORS`] anchor
-//! characters, and anchor lookup is `O((runs + anchors) log anchors)`.
+//! [`MAX_PARAGRAPHS`] paragraphs and [`MAX_RUNS`] stretches (the shaping work Qt does), looks up at
+//! most [`MAX_ANCHORS`] anchor characters, and anchor lookup is `O((runs + anchors) log anchors)`.
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pl_format::crdt::CrdtId;
@@ -126,10 +126,14 @@ pub const MAX_TEXT_CHARS: usize = 262_144;
 /// marker's for a list item), so the bound is far below what the character budget alone allows
 /// (E12 review I2). The rest is left out ([`Block::truncated`]).
 pub const MAX_PARAGRAPHS: usize = 4_096;
-/// The most Qt format ranges one page's block costs (`TextLayoutEngine`: a run gives one
-/// `QTextLayout::FormatRange` per maximal stretch of tabs, which are laid out without font
-/// fallback, and one per maximal stretch of other characters; each range is at least one
-/// `TextLine`). The text past it is left out ([`Block::truncated`]).
+/// The most stretches one page's block lays out: a run costs one per maximal stretch of characters
+/// of one stretch class ([`SCRIPTS`]). Qt shapes a paragraph item by item, splitting items at every
+/// change of script or bidi level, and font run by font run inside an item, so a paragraph that
+/// alternates such characters costs one shaping call per character (review R3-M2: up to 1.5 s for
+/// 262,144 characters on the GUI thread, measured); the classes change wherever Qt can split one
+/// character from the next. A tab stretch is also a `QTextLayout::FormatRange` of its own
+/// (`TextLayoutEngine` draws tabs without font fallback). The text past the limit is left out
+/// ([`Block::truncated`]).
 pub const MAX_RUNS: usize = 65_536;
 /// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
 /// Lines past it are not laid out and the engine reports itself truncated.
@@ -350,9 +354,9 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
         let mut offset: u32 = 0;
         for run in &p.runs {
             let full = run.text();
-            // The format ranges the run costs in Qt count against MAX_RUNS (review R2-I1).
-            let (bytes, chars, ranges) = fit(full, budget, runs_left);
-            runs_left -= ranges;
+            // The stretches the run costs in Qt count against MAX_RUNS (reviews R2-I1, R3-M2).
+            let (bytes, chars, stretches) = fit(full, budget, runs_left);
+            runs_left -= stretches;
             let cut = full.get(..bytes).unwrap_or("");
             if !cut.is_empty() {
                 runs.push((cut, run.bold(), run.italic()));
@@ -376,29 +380,292 @@ fn kept<'a>(text: &'a TextView<'_>) -> Kept<'a> {
     out
 }
 
-/// How much of `text` fits in at most `chars_left` characters and `ranges_left` Qt format ranges, in
-/// one pass: `(bytes, characters, ranges)`. A run costs `TextLayoutEngine` one range per maximal
-/// stretch of tabs (U+0009, or U+E000, which is laid out the same) and one per maximal stretch of
-/// other characters.
-fn fit(text: &str, chars_left: usize, ranges_left: usize) -> (usize, usize, usize) {
+/// How much of a run's `text` fits in at most `chars_left` characters and `stretches_left`
+/// stretches ([`MAX_RUNS`]), in one pass: `(bytes, characters, stretches)`.
+fn fit(text: &str, chars_left: usize, stretches_left: usize) -> (usize, usize, usize) {
     let mut chars = 0;
-    let mut ranges = 0;
-    let mut previous = None;
+    let mut stretches = 0;
+    let mut current = None;
     for (byte, c) in text.char_indices() {
         if chars == chars_left {
-            return (byte, chars, ranges);
+            return (byte, chars, stretches);
         }
-        let notdef = c == '\t' || c == '\u{E000}';
-        if previous != Some(notdef) {
-            if ranges == ranges_left {
-                return (byte, chars, ranges);
+        if opens(&mut current, c) {
+            if stretches == stretches_left {
+                return (byte, chars, stretches);
             }
-            ranges += 1;
-            previous = Some(notdef);
+            stretches += 1;
         }
         chars += 1;
     }
-    (text.len(), chars, ranges)
+    (text.len(), chars, stretches)
+}
+
+/// Stretch class of a character the bundled faces map and Qt never splits from its neighbours:
+/// spaces, punctuation, symbols, combining marks (scripts Common and Inherited), and the controls
+/// `TextLayoutEngine` lays out as spaces.
+const NEUTRAL: u32 = 0;
+/// Stretch class of a digit the bundled faces map. Qt gives digits a bidi level of their own after
+/// right-to-left text, so they never join a neutral stretch or the letters around them.
+const DIGIT: u32 = 1;
+/// Stretch class of a tab (U+0009, or U+E000, laid out the same; never in [`SCRIPTS`]).
+const TAB: u32 = 2;
+/// Stretch class of the Latin letters the bundled faces map; Greek 4 and Cyrillic 5 follow.
+const LATIN: u32 = 3;
+/// The last class of letters the bundled faces map: a neutral stretch joins a stretch of these.
+const LAST_COVERED: u32 = 5;
+/// A character outside [`SCRIPTS`] is a stretch class of its own: `EACH | code point`.
+const EACH: u32 = 1 << 24;
+
+/// Stretch classes, `(first, last, class)`: sorted, not overlapping (`TextLayoutEngine` carries the
+/// same table; `the_cpp_tables_match_this_file` keeps them equal). Classes 0-5 are the characters
+/// every bundled face maps (`fc-query` over `assets/fonts`, checked against the faces by
+/// `tst_textlayout`), so Qt shapes them with the paragraph's own font; 6 and up are Unicode blocks
+/// the faces do not map, one script and one fallback font each (Arabic digits and number signs, of
+/// another bidi class, apart from Arabic letters). Every other character (the faces' gaps, symbols,
+/// emoji, bidi controls, rare scripts) is a class of its own. Classes are coarse on purpose: a
+/// stretch never holds two characters Qt shapes apart one by one, and extra stretches only cut
+/// hostile text sooner.
+#[rustfmt::skip]
+const SCRIPTS: [(u32, u32, u32); 195] = [
+    (0x0000, 0x002F, 0), // neutral
+    (0x0030, 0x0039, 1), // digit
+    (0x003A, 0x0040, 0), // neutral
+    (0x0041, 0x005A, 3), // Latin
+    (0x005B, 0x0060, 0), // neutral
+    (0x0061, 0x007A, 3), // Latin
+    (0x007B, 0x007F, 0), // neutral
+    (0x0085, 0x0085, 0), // neutral
+    (0x00A0, 0x00A9, 0), // neutral
+    (0x00AA, 0x00AA, 3), // Latin
+    (0x00AB, 0x00B1, 0), // neutral
+    (0x00B2, 0x00B3, 1), // digit
+    (0x00B4, 0x00B8, 0), // neutral
+    (0x00B9, 0x00B9, 1), // digit
+    (0x00BA, 0x00BA, 3), // Latin
+    (0x00BB, 0x00BF, 0), // neutral
+    (0x00C0, 0x00D6, 3), // Latin
+    (0x00D7, 0x00D7, 0), // neutral
+    (0x00D8, 0x00F6, 3), // Latin
+    (0x00F7, 0x00F7, 0), // neutral
+    (0x00F8, 0x012B, 3), // Latin
+    (0x012E, 0x0131, 3), // Latin
+    (0x0134, 0x0165, 3), // Latin
+    (0x0168, 0x017F, 3), // Latin
+    (0x018F, 0x018F, 3), // Latin
+    (0x0192, 0x0192, 3), // Latin
+    (0x01A0, 0x01A1, 3), // Latin
+    (0x01AF, 0x01B0, 3), // Latin
+    (0x01CD, 0x01DC, 3), // Latin
+    (0x0218, 0x021B, 3), // Latin
+    (0x0237, 0x0237, 3), // Latin
+    (0x0259, 0x0259, 3), // Latin
+    (0x02BB, 0x02BC, 0), // neutral
+    (0x02C6, 0x02C7, 0), // neutral
+    (0x02D8, 0x02DD, 0), // neutral
+    (0x0300, 0x0304, 0), // neutral
+    (0x0306, 0x030C, 0), // neutral
+    (0x031B, 0x031B, 0), // neutral
+    (0x0323, 0x0323, 0), // neutral
+    (0x0326, 0x0328, 0), // neutral
+    (0x032E, 0x032E, 0), // neutral
+    (0x0331, 0x0331, 0), // neutral
+    (0x037E, 0x037E, 0), // neutral
+    (0x0384, 0x0384, 4), // Greek
+    (0x0385, 0x0385, 0), // neutral
+    (0x0386, 0x0386, 4), // Greek
+    (0x0387, 0x0387, 0), // neutral
+    (0x0388, 0x038A, 4), // Greek
+    (0x038C, 0x038C, 4), // Greek
+    (0x038E, 0x03A1, 4), // Greek
+    (0x03A3, 0x03CE, 4), // Greek
+    (0x0400, 0x045F, 5), // Cyrillic
+    (0x0462, 0x0463, 5), // Cyrillic
+    (0x0472, 0x0475, 5), // Cyrillic
+    (0x0490, 0x0493, 5), // Cyrillic
+    (0x0496, 0x049B, 5), // Cyrillic
+    (0x04A0, 0x04A3, 5), // Cyrillic
+    (0x04AA, 0x04AB, 5), // Cyrillic
+    (0x04AE, 0x04B3, 5), // Cyrillic
+    (0x04B6, 0x04B7, 5), // Cyrillic
+    (0x04BA, 0x04BB, 5), // Cyrillic
+    (0x04C0, 0x04C2, 5), // Cyrillic
+    (0x04CF, 0x04D1, 5), // Cyrillic
+    (0x04D4, 0x04D9, 5), // Cyrillic
+    (0x04E2, 0x04E3, 5), // Cyrillic
+    (0x04E6, 0x04E9, 5), // Cyrillic
+    (0x04EE, 0x04EF, 5), // Cyrillic
+    (0x04F2, 0x04F3, 5), // Cyrillic
+    (0x0530, 0x058F, 6), // Armenian
+    (0x0590, 0x05FF, 7), // Hebrew
+    (0x0600, 0x0605, 9), // Arabic number
+    (0x0606, 0x065F, 8), // Arabic
+    (0x0660, 0x0669, 9), // Arabic number
+    (0x066A, 0x066A, 8), // Arabic
+    (0x066B, 0x066C, 9), // Arabic number
+    (0x066D, 0x06DC, 8), // Arabic
+    (0x06DD, 0x06DD, 9), // Arabic number
+    (0x06DE, 0x06EF, 8), // Arabic
+    (0x06F0, 0x06F9, 9), // Arabic number
+    (0x06FA, 0x06FF, 8), // Arabic
+    (0x0700, 0x074F, 10), // Syriac
+    (0x0750, 0x077F, 8), // Arabic
+    (0x0780, 0x07BF, 11), // Thaana
+    (0x07C0, 0x07FF, 12), // NKo
+    (0x0800, 0x083F, 13), // Samaritan
+    (0x0840, 0x085F, 14), // Mandaic
+    (0x0860, 0x086F, 10), // Syriac
+    (0x0870, 0x088F, 8), // Arabic
+    (0x0890, 0x0891, 9), // Arabic number
+    (0x0892, 0x08E1, 8), // Arabic
+    (0x08E2, 0x08E2, 9), // Arabic number
+    (0x08E3, 0x08FF, 8), // Arabic
+    (0x0900, 0x097F, 15), // Devanagari
+    (0x0980, 0x09FF, 16), // Bengali
+    (0x0A00, 0x0A7F, 17), // Gurmukhi
+    (0x0A80, 0x0AFF, 18), // Gujarati
+    (0x0B00, 0x0B7F, 19), // Oriya
+    (0x0B80, 0x0BFF, 20), // Tamil
+    (0x0C00, 0x0C7F, 21), // Telugu
+    (0x0C80, 0x0CFF, 22), // Kannada
+    (0x0D00, 0x0D7F, 23), // Malayalam
+    (0x0D80, 0x0DFF, 24), // Sinhala
+    (0x0E00, 0x0E7F, 25), // Thai
+    (0x0E80, 0x0EFF, 26), // Lao
+    (0x0F00, 0x0FFF, 27), // Tibetan
+    (0x1000, 0x109F, 28), // Myanmar
+    (0x10A0, 0x10FF, 29), // Georgian
+    (0x1100, 0x11FF, 30), // Hangul
+    (0x1200, 0x139F, 31), // Ethiopic
+    (0x13A0, 0x13FF, 32), // Cherokee
+    (0x1400, 0x167F, 33), // Canadian syllabics
+    (0x1780, 0x17FF, 34), // Khmer
+    (0x1800, 0x18AF, 35), // Mongolian
+    (0x1E0C, 0x1E0D, 3), // Latin
+    (0x1E24, 0x1E25, 3), // Latin
+    (0x1E36, 0x1E37, 3), // Latin
+    (0x1E42, 0x1E47, 3), // Latin
+    (0x1E62, 0x1E63, 3), // Latin
+    (0x1E6C, 0x1E6D, 3), // Latin
+    (0x1E80, 0x1E85, 3), // Latin
+    (0x1E92, 0x1E93, 3), // Latin
+    (0x1E9E, 0x1E9E, 3), // Latin
+    (0x1EA0, 0x1EF9, 3), // Latin
+    (0x1F00, 0x1FFF, 36), // Greek extended
+    (0x2002, 0x2007, 0), // neutral
+    (0x2009, 0x200B, 0), // neutral
+    (0x2010, 0x2015, 0), // neutral
+    (0x2018, 0x201A, 0), // neutral
+    (0x201C, 0x201E, 0), // neutral
+    (0x2020, 0x2022, 0), // neutral
+    (0x2026, 0x2026, 0), // neutral
+    (0x2028, 0x2029, 0), // neutral
+    (0x202F, 0x2030, 0), // neutral
+    (0x2032, 0x2033, 0), // neutral
+    (0x2039, 0x203A, 0), // neutral
+    (0x203C, 0x203C, 0), // neutral
+    (0x2044, 0x2044, 0), // neutral
+    (0x2047, 0x2049, 0), // neutral
+    (0x2070, 0x2070, 1), // digit
+    (0x2074, 0x2079, 1), // digit
+    (0x2080, 0x2089, 1), // digit
+    (0x20A1, 0x20A1, 0), // neutral
+    (0x20A4, 0x20A4, 0), // neutral
+    (0x20A6, 0x20A6, 0), // neutral
+    (0x20A9, 0x20A9, 0), // neutral
+    (0x20AB, 0x20AC, 0), // neutral
+    (0x20AE, 0x20AE, 0), // neutral
+    (0x20B1, 0x20B2, 0), // neutral
+    (0x20B4, 0x20B5, 0), // neutral
+    (0x20B8, 0x20BA, 0), // neutral
+    (0x20BD, 0x20BD, 0), // neutral
+    (0x20BF, 0x20BF, 0), // neutral
+    (0x2113, 0x2113, 0), // neutral
+    (0x2116, 0x2116, 0), // neutral
+    (0x2122, 0x2122, 0), // neutral
+    (0x2126, 0x2126, 4), // Greek
+    (0x212E, 0x212E, 0), // neutral
+    (0x2153, 0x2154, 0), // neutral
+    (0x215B, 0x215E, 0), // neutral
+    (0x2190, 0x2193, 0), // neutral
+    (0x2196, 0x2199, 0), // neutral
+    (0x2202, 0x2202, 0), // neutral
+    (0x2206, 0x2206, 0), // neutral
+    (0x220F, 0x220F, 0), // neutral
+    (0x2211, 0x2212, 0), // neutral
+    (0x2215, 0x2215, 0), // neutral
+    (0x2219, 0x221A, 0), // neutral
+    (0x221E, 0x221E, 0), // neutral
+    (0x222B, 0x222B, 0), // neutral
+    (0x2248, 0x2248, 0), // neutral
+    (0x2260, 0x2260, 0), // neutral
+    (0x2264, 0x2265, 0), // neutral
+    (0x25CA, 0x25CA, 0), // neutral
+    (0x2713, 0x2713, 0), // neutral
+    (0x2E3A, 0x2E3B, 0), // neutral
+    (0x2E80, 0x2FDF, 37), // Han radicals
+    (0x3000, 0x303F, 38), // CJK symbols
+    (0x3040, 0x309F, 39), // Hiragana
+    (0x30A0, 0x30FF, 40), // Katakana
+    (0x3100, 0x312F, 41), // Bopomofo
+    (0x3130, 0x318F, 30), // Hangul
+    (0x31A0, 0x31BF, 41), // Bopomofo
+    (0x31F0, 0x31FF, 40), // Katakana
+    (0x3400, 0x4DBF, 42), // Han extension A
+    (0x4E00, 0x9FFF, 43), // Han
+    (0xA000, 0xA4CF, 44), // Yi
+    (0xA960, 0xA97F, 30), // Hangul
+    (0xAC00, 0xD7FF, 30), // Hangul
+    (0xF900, 0xFAFF, 45), // Han compatibility
+    (0xFB01, 0xFB02, 3), // Latin
+    (0xFB1D, 0xFB4F, 7), // Hebrew
+    (0xFB50, 0xFDFF, 8), // Arabic
+    (0xFE70, 0xFEFE, 8), // Arabic
+    (0x20000, 0x2FFFF, 46), // Han, plane 2
+    (0x30000, 0x3FFFF, 47), // Han, plane 3
+];
+
+/// The stretch class of `c`.
+fn class_of(c: char) -> u32 {
+    if c == '\t' || c == '\u{E000}' {
+        return TAB;
+    }
+    if c.is_ascii() {
+        // The table's first rows, without the search.
+        return if c.is_ascii_alphabetic() {
+            LATIN
+        } else if c.is_ascii_digit() {
+            DIGIT
+        } else {
+            NEUTRAL
+        };
+    }
+    let cp = u32::from(c);
+    let row = SCRIPTS.partition_point(|&(_, last, _)| last < cp);
+    match SCRIPTS.get(row) {
+        Some(&(first, _, class)) if first <= cp => class,
+        _ => EACH | cp,
+    }
+}
+
+/// Whether `c` opens a new stretch after the run's `current` class, which it moves on. A neutral
+/// character joins a neutral stretch or one of letters the faces map (same font, script and
+/// level); such a letter takes over a neutral stretch. Any other change of class opens a stretch.
+fn opens(current: &mut Option<u32>, c: char) -> bool {
+    let class = class_of(c);
+    let covered = |k: u32| (LATIN..=LAST_COVERED).contains(&k);
+    match *current {
+        Some(now) if now == class => false,
+        Some(now) if class == NEUTRAL && (now == NEUTRAL || covered(now)) => false,
+        Some(NEUTRAL) if covered(class) => {
+            *current = Some(class);
+            false
+        }
+        _ => {
+            *current = Some(class);
+            true
+        }
+    }
 }
 
 /// A text origin coordinate: finite and within [`MAX_COORD`], else 0.
@@ -1105,6 +1372,33 @@ mod tests {
         assert_eq!(cpp_float(styles, "kMaxParagraphs") as usize, MAX_PARAGRAPHS);
         assert_eq!(cpp_float(styles, "kMaxLines") as usize, MAX_LINES);
         assert_eq!(cpp_float(styles, "kMaxRuns") as usize, MAX_RUNS);
+        // The stretch classes (review R3-M2): the same table and the same class numbers.
+        let scripts = between(&src, "// BEGIN SCRIPT TABLE", "// END SCRIPT TABLE");
+        let rows: Vec<(u32, u32, u32)> = scripts
+            .lines()
+            .filter_map(|l| {
+                // "{0x0041, 0x005A, 3}, // Latin"
+                let row = l.trim().strip_prefix('{')?.split('}').next()?;
+                let cells: Vec<&str> = row.split(',').map(str::trim).collect();
+                let hex = |s: &str| u32::from_str_radix(s.strip_prefix("0x")?, 16).ok();
+                Some((
+                    hex(cells.first()?)?,
+                    hex(cells.get(1)?)?,
+                    cells.get(2)?.parse().ok()?,
+                ))
+            })
+            .collect();
+        assert_eq!(rows, SCRIPTS, "the C++ script table");
+        for (name, value) in [
+            ("kNeutral", NEUTRAL),
+            ("kDigit", DIGIT),
+            ("kTab", TAB),
+            ("kLatin", LATIN),
+            ("kLastCovered", LAST_COVERED),
+            ("kEach", EACH),
+        ] {
+            assert_eq!(cpp_float(scripts, name) as u32, value, "{name}");
+        }
         // pl-render's strike bar (the export reference, E12 review M7): one source for both.
         assert_eq!(
             cpp_float(styles, "kStrikeCentre"),
@@ -1414,6 +1708,111 @@ mod tests {
         assert_eq!(fit(kept, all, all).2, MAX_RUNS);
         // Tabs are typed characters: kept as U+0009 in the block.
         assert!(kept.starts_with("a\ta\t"));
+    }
+
+    /// The class the table alone gives `c` (no tab or ASCII shortcut).
+    fn table_class(c: char) -> u32 {
+        let cp = u32::from(c);
+        SCRIPTS
+            .iter()
+            .find(|&&(first, last, _)| (first..=last).contains(&cp))
+            .map_or(EACH | cp, |&(_, _, class)| class)
+    }
+
+    #[test]
+    fn the_script_table_is_sorted_and_its_shortcuts_agree_with_it() {
+        for pair in SCRIPTS.windows(2) {
+            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
+        }
+        assert!(
+            SCRIPTS
+                .iter()
+                .all(|&(_, last, class)| last <= 0x10_FFFF && class != TAB && class < 64)
+        );
+        for c in (0u8..0x80).map(char::from).filter(|&c| c != '\t') {
+            assert_eq!(class_of(c), table_class(c), "{c:?}");
+        }
+        for c in ['\u{85}', '\u{2028}', '\u{2029}', '\u{7F}', '\r'] {
+            assert_eq!(class_of(c), NEUTRAL, "laid out as a space: {c:?}");
+        }
+        for c in [
+            'é', 'α', 'ж', 'ẞ', 'ﬁ', 'א', 'ب', '中', 'か', '١', '★', 'Ŧ', '😀',
+        ] {
+            assert_eq!(class_of(c), table_class(c), "{c:?}");
+        }
+        assert_eq!(class_of('\u{E000}'), TAB);
+        assert_eq!(
+            class_of('★'),
+            EACH | 0x2605,
+            "outside the table: a class of its own"
+        );
+    }
+
+    #[test]
+    fn stretches_change_with_script_font_and_bidi_class() {
+        // Review R3-M2: a stretch never holds two characters Qt shapes apart one by one.
+        let count = |text: &str| fit(text, usize::MAX, usize::MAX).2;
+        // One stretch: one script and font, neutrals and digits after Latin letters.
+        assert_eq!(count("Hello, world: naïve façade."), 1);
+        assert_eq!(
+            count("  leading spaces"),
+            1,
+            "letters take over a neutral stretch"
+        );
+        assert_eq!(count("Ωμέγα αλφα"), 1);
+        assert_eq!(count("中文字"), 1);
+        assert_eq!(count("שלום"), 1);
+        // A change of script, or of font (a character the faces lack: Ŧ, ★, emoji).
+        assert_eq!(count("aα"), 2);
+        assert_eq!(count("aж"), 2);
+        assert_eq!(count("a中"), 2);
+        assert_eq!(count("中か"), 2);
+        assert_eq!(count("aŦ"), 2);
+        assert_eq!(count("a★a"), 3);
+        assert_eq!(count("★★"), 1, "the same character");
+        assert_eq!(count("★☆"), 2);
+        // Neutrals and digits do not join text in a fallback font or of another bidi level.
+        assert_eq!(count("שלום עולם"), 3);
+        assert_eq!(count("א1א1"), 4);
+        assert_eq!(count("a1א2"), 4);
+        assert_eq!(count("1 1"), 3);
+        assert_eq!(count("ب١ب"), 3, "Arabic digits apart from Arabic letters");
+        assert_eq!(
+            count("a\u{202E}b"),
+            3,
+            "a bidi control is a class of its own"
+        );
+        assert_eq!(count("\t "), 2);
+    }
+
+    #[test]
+    fn alternating_scripts_count_against_the_run_limit() {
+        // Review R3-M2: 262,144 characters alternating scripts or bidi classes cost one shaping
+        // call each in Qt (up to 1.5 s, measured); they are cut at MAX_RUNS stretches.
+        let kept_chars = |pattern: &str| {
+            let text: String = pattern.chars().cycle().take(MAX_TEXT_CHARS).collect();
+            let file = parse(&one_run(&text));
+            let scene = file.scene().unwrap();
+            let block = block_of(scene.text().unwrap(), &[]);
+            let kept = &block.paragraphs[0].runs[0].0;
+            assert_eq!(
+                fit(kept, usize::MAX, usize::MAX).2,
+                MAX_RUNS.min(fit(&text, usize::MAX, usize::MAX).2)
+            );
+            (kept.chars().count(), block.truncated)
+        };
+        for pattern in ["aא", "a中", "aب", "א1", "a1א2", "aα", "中か", "a★"] {
+            assert_eq!(kept_chars(pattern), (MAX_RUNS, true), "{pattern}");
+        }
+        // One script throughout: whole (positive control).
+        assert_eq!(kept_chars("ab"), (MAX_TEXT_CHARS, false));
+        assert_eq!(kept_chars("a b"), (MAX_TEXT_CHARS, false));
+        // Mixed text, cut where its stretches reach the limit. tst_textlayout's
+        // alternating_scripts_cost_bounded_stretches_as_rust_counts_them expects the same cuts
+        // from the C++ count.
+        assert_eq!(kept_chars("שלום עולם "), (163_840, true));
+        assert_eq!(kept_chars("Ωa ★1"), (81_920, true));
+        assert_eq!(kept_chars("a1א2 b"), (98_302, true));
     }
 
     #[test]

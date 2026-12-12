@@ -84,6 +84,22 @@ qint64 peakRssKb()
     return -1;
 }
 
+// One Body paragraph of one run: `pattern` repeated to `chars` UTF-16 units (BMP patterns only).
+TextBlockDesc repeatedParagraph(const QString &pattern, int chars)
+{
+    TextBlockDesc b;
+    b.present = true;
+    b.width = 936.0f;
+    ParagraphDesc p;
+    p.style = 3;
+    RunDesc run;
+    run.text
+        = rust::String(pattern.repeated(chars / int(pattern.size()) + 1).left(chars).toStdString());
+    p.runs.push_back(std::move(run));
+    b.paragraphs.push_back(std::move(p));
+    return b;
+}
+
 std::unique_ptr<TextLayoutEngine> laidOut()
 {
     auto engine = std::make_unique<TextLayoutEngine>();
@@ -324,6 +340,52 @@ private slots:
         }
         qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
         QVERIFY(truncated);
+    }
+
+    void bench_layout_mixed_scripts_data()
+    {
+        // Paragraphs alternating scripts or bidi directions (review R3-M2): Qt splits text into
+        // items at every change of script or embedding level and shapes each item on its own.
+        // "limit": 262,144 characters (MAX_TEXT_CHARS). "passed-on": what Rust's kept() hands over.
+        QTest::addColumn<QString>("pattern");
+        QTest::addColumn<int>("chars");
+        const struct
+        {
+            const char *name;
+            const char16_t *pattern;
+            int passedOn;
+        } rows[] = {
+            {"latin-hebrew", u"a\u05D0", 65536},
+            {"latin-han", u"a\u4E2D", 65536},
+            {"latin-arabic", u"a\u0628", 65536},
+            {"rtl-digits", u"\u05D01", 65536},
+            {"ltr-rtl-digits", u"a1\u05D02", 65536},
+            {"latin-greek", u"a\u03B1", 65536},
+            {"han-kana", u"\u4E2D\u304B", 65536},
+            {"latin-symbol", u"a\u2605", 65536},
+            {"latin-only", u"ab", 262144},
+        };
+        for (const auto &row : rows) {
+            QTest::addRow("%s/limit", row.name) << QString::fromUtf16(row.pattern) << 262144;
+            QTest::addRow("%s/passed-on", row.name)
+                << QString::fromUtf16(row.pattern) << row.passedOn;
+        }
+    }
+
+    void bench_layout_mixed_scripts()
+    {
+        QFETCH(QString, pattern);
+        QFETCH(int, chars);
+        const TextBlockDesc b = repeatedParagraph(pattern, chars);
+        std::size_t lines = 0;
+        const qint64 before = peakRssKb();
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            lines = engine.lines().size();
+        }
+        qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
+        QVERIFY(lines > 0);
     }
 
     void bench_clear()

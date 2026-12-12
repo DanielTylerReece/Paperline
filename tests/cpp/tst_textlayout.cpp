@@ -774,6 +774,129 @@ private slots:
         QCOMPARE(textOfLine(3, "a\rb"), QStringLiteral("a b"));
     }
 
+    void alternating_scripts_cost_bounded_stretches_as_rust_counts_them()
+    {
+        // Review R3-M2: Qt shapes text item by item and font run by font run, so 262,144
+        // characters alternating scripts, bidi classes or fonts cost one shaping call each (up to
+        // 1.5 s, measured). The engine counts stretches as Rust's fit() does: the whole paragraphs
+        // given to C++ directly are cut exactly where Rust cuts them (logic::textstyle's
+        // alternating_scripts_count_against_the_run_limit expects the same numbers).
+        const auto layoutOf = [](const QString &pattern, int chars) {
+            auto engine = std::make_unique<TextLayoutEngine>();
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text = rust::String(
+                pattern.repeated(chars / int(pattern.size()) + 1).left(chars).toStdString());
+            engine->layout(b);
+            return engine;
+        };
+        const struct
+        {
+            const char16_t *pattern;
+            int kept;
+        } cases[] = {
+            {u"a\u05D0", 65536},
+            {u"a\u4E2D", 65536},
+            {u"a\u0628", 65536},
+            {u"\u05D01", 65536},
+            {u"a1\u05D02", 65536},
+            {u"a\u03B1", 65536},
+            {u"\u4E2D\u304B", 65536},
+            {u"a\u2605", 65536},
+            {u"\u05E9\u05DC\u05D5\u05DD \u05E2\u05D5\u05DC\u05DD ", 163840},
+            {u"\u03A9a \u26051", 81920},
+            {u"a1\u05D02 b", 98302},
+            {u"ab", 262144},
+            {u"a b", 262144},
+        };
+        QElapsedTimer timer;
+        timer.start();
+        for (const auto &c : cases) {
+            const QString pattern = QString::fromUtf16(c.pattern);
+            const auto engine = layoutOf(pattern, 262144);
+            QCOMPARE(engine->layouts().at(0)->text().size(), qsizetype(c.kept));
+            QCOMPARE(engine->truncated(), c.kept < 262144);
+            // No tab: one format range, whatever the stretches (rendering is unchanged).
+            QCOMPARE(engine->layouts().at(0)->formats().size(), qsizetype(1));
+        }
+        // What Rust hands over is laid out whole.
+        for (const char16_t *pattern : {u"a\u05D0", u"a1\u05D02"}) {
+            const auto engine = layoutOf(QString::fromUtf16(pattern), 65536);
+            QCOMPARE(engine->layouts().at(0)->text().size(), qsizetype(65536));
+            QVERIFY(!engine->truncated());
+        }
+        qInfo("15 layouts of mixed-script paragraphs: %lld ms", timer.elapsed());
+    }
+
+    void the_stretch_table_matches_the_bundled_faces()
+    {
+        // Stretch classes 0-5 (neutral, digit, the faces' own letters) hold only characters every
+        // bundled face maps: Qt shapes them with the paragraph's own font, never a fallback, so
+        // they never open a font run (review R3-M2). The controls laid out as spaces are exempt.
+        std::vector<QRawFont> faces;
+        for (int style : {0, 2, 3}) {
+            for (bool bold : {false, true}) {
+                for (bool italic : {false, true}) {
+                    faces.push_back(
+                        QRawFont::fromFont(TextLayoutEngine::font(style, bold, italic)));
+                    QVERIFY(faces.back().isValid());
+                }
+            }
+        }
+        int covered = 0;
+        for (char32_t c = 0; c < 0x10000; ++c) {
+            const std::uint32_t cls = TextLayoutEngine::stretchClass(c);
+            if (cls > 5 || cls == 2 || c < 0x20 || c == 0x7F || c == 0x85 || c == 0x2028
+                || c == 0x2029) {
+                continue;
+            }
+            ++covered;
+            for (const QRawFont &face : faces) {
+                QVERIFY2(face.supportsCharacter(uint(c)),
+                    qPrintable(QStringLiteral("U+%1 in %2")
+                            .arg(uint(c), 4, 16, QLatin1Char('0'))
+                            .arg(face.styleName())));
+            }
+        }
+        QVERIFY(covered > 700);
+        // A gap: some face lacks U+0166, so it is a class of its own.
+        QCOMPARE(TextLayoutEngine::stretchClass(0x0166), 16777216u + 0x0166u);
+        QVERIFY(std::any_of(faces.begin(), faces.end(),
+            [](const QRawFont &f) { return !f.supportsCharacter(0x0166u); }));
+        QCOMPARE(TextLayoutEngine::stretchClass(U'\t'), 2u);
+        QCOMPARE(TextLayoutEngine::stretchClass(0xE000), 2u);
+    }
+
+    void paragraphs_after_a_spent_stretch_budget_are_not_laid_out()
+    {
+        // Review R3-M1: once a paragraph runs out of stretches no later paragraph is laid out (as
+        // Rust's kept() stops). A budget spent exactly at a paragraph's end still lets the empty
+        // paragraphs through that Rust hands over after it: they cost no stretch.
+        const auto layoutOf = [](std::initializer_list<QString> texts) {
+            auto engine = std::make_unique<TextLayoutEngine>();
+            TextBlockDesc b = blockOf({});
+            for (const QString &text : texts) {
+                ParagraphDesc p = paragraph(3, {{"", false, false}});
+                p.runs[0].text = rust::String(text.toStdString());
+                b.paragraphs.push_back(std::move(p));
+            }
+            engine->layout(b);
+            return engine;
+        };
+        const QString exact = QStringLiteral("a\t").repeated(32768); // 65,536 stretches
+        const auto spent = layoutOf({exact, QString(), QStringLiteral("x"), QStringLiteral("y")});
+        QCOMPARE(spent->layouts().size(), std::size_t(3));
+        QVERIFY(spent->layouts().at(1)->text().isEmpty());
+        QVERIFY(spent->layouts().at(2)->text().isEmpty()); // "x": cut to nothing, then stop
+        QVERIFY(spent->truncated());
+        const auto whole = layoutOf({exact, QString()});
+        QCOMPARE(whole->layouts().size(), std::size_t(2));
+        QVERIFY(!whole->truncated());
+        const auto over = layoutOf(
+            {QStringLiteral("a\t").repeated(131072), QStringLiteral("x"), QStringLiteral("y")});
+        QCOMPARE(over->layouts().size(), std::size_t(1));
+        QVERIFY(over->truncated());
+    }
+
     void tab_dense_paragraphs_cost_bounded_shared_format_ranges()
     {
         // Review R2-I1: a stretch of tabs is one format range (sharing one format), not one per
