@@ -556,6 +556,25 @@ TestCase {
         }
     }
 
+    function test_the_screen_paints_its_own_background() {
+        // R3-M1: the strips' edge fades blend into Theme.bg, so the screen draws Theme.bg itself, behind everything,
+        // whatever the host window paints (a test window is white).
+        const background = findChild(screen, "screenBackground");
+        verify(background !== null);
+        compare(background.color, Theme.bg);
+        compare(background.width, screen.width);
+        compare(background.height, screen.height);
+        verify(background.z < 0, "behind the content");
+        verify(background.visible);
+        Theme.scheme = "dark";
+        compare(background.color, Theme.bg, "and follows the scheme");
+        Theme.scheme = "system";
+        // The controls under the pointer are still found through it (Gates.reasonAt follows the child order).
+        const pill = findChild(screen, "searchPill");
+        const p = pill.mapToItem(screen, pill.width / 2, pill.height / 2);
+        compare(Gates.reasonAt(screen, p.x, p.y), Gates.search);
+    }
+
     function test_the_header_gives_each_part_its_own_room() {
         const crumbs = findChild(screen, "breadcrumb");
         const pill = findChild(screen, "searchPill");

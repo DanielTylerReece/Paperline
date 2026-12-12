@@ -305,8 +305,18 @@ Item {
         root.openContextMenu(LibraryModel.currentRow, p.x, p.y);
     }
 
-    // Toasts are painted above the content (z) but are the first child, so Gates.reasonAt (which follows the child
-    // order) finds the controls under the pointer rather than this full-size layer.
+    // The screen paints its own background (spec §4.1 bg) behind everything, so it looks the same in any host window
+    // and the chip strips' edge fades blend into what is really behind them (E6 review R3-M1).
+    Rectangle {
+        objectName: "screenBackground"
+        anchors.fill: parent
+        z: -1
+        color: Theme.bg
+        Accessible.ignored: true
+    }
+
+    // Toasts are painted above the content (z) but come before it in the child order, so Gates.reasonAt (which follows
+    // the child order) finds the controls under the pointer rather than this full-size layer.
     ToastHost {
         id: toasts
         objectName: "libraryToasts"
