@@ -243,32 +243,48 @@ fn prepare_mupdf_once(ready: &Once) {
                 catch_unwind(prepare)
             }
         };
+        let outcome = bounded(outcome);
         #[cfg(test)]
         note_prepared(matches!(outcome, Ok(Ok(true))));
-        if let Some((cause, message)) = preparation_problem(&outcome) {
-            tracing::warn!(cause, "{message}");
+        if let Some((cause, error, message)) = preparation_problem(&outcome) {
+            match error {
+                Some(error) => tracing::warn!(cause, error, "{message}"),
+                None => tracing::warn!(cause, "{message}"),
+            }
         }
     });
 }
 
-/// What a finished preparation logs, as `(cause, message)`; `None` when both parts were done.
+/// The preparation's outcome with a warm-up error reduced to its bounded kind ([`error_kind`]):
+/// MuPDF's message can name a file, so only the kind is ever logged (spec §13.3).
+fn bounded(
+    outcome: std::thread::Result<Result<bool, mupdf::Error>>,
+) -> std::thread::Result<Result<bool, &'static str>> {
+    outcome.map(|done| done.map_err(|e| error_kind(&RenderError::from(e))))
+}
+
+/// What a finished preparation logs, as `(cause, error kind, message)`; `None` when both parts
+/// were done.
 fn preparation_problem(
-    outcome: &std::thread::Result<Result<bool, mupdf::Error>>,
-) -> Option<(&'static str, &'static str)> {
+    outcome: &std::thread::Result<Result<bool, &'static str>>,
+) -> Option<(&'static str, Option<&'static str>, &'static str)> {
     match outcome {
         Ok(Ok(true)) => None,
         Ok(Ok(false)) => Some((
             "inert",
+            None,
             "MuPDF's AES warm-up wrote no AES-encrypted string: the AES tables were not built ahead of the workers",
         )),
-        Ok(Err(_)) => Some((
-            "mupdf",
+        Ok(Err(kind)) => Some((
+            "warm-up error",
+            Some(*kind),
             "MuPDF's AES warm-up failed: the AES tables were not built ahead of the workers",
         )),
         // mupdf-rs panics when it cannot create the shared context, and PdfDocument::new panics
         // when MuPDF cannot create a document: either way the preparing thread panicked.
         Err(_) => Some((
             "panic",
+            None,
             "MuPDF's shared state could not be prepared (a panic on the preparing thread)",
         )),
     }
@@ -796,25 +812,41 @@ mod tests {
 
     #[test]
     fn every_preparation_outcome_logs_the_right_message() {
-        let panic = |m: &'static str| -> std::thread::Result<Result<bool, mupdf::Error>> {
-            Err(Box::new(m))
-        };
+        type Outcome = std::thread::Result<Result<bool, &'static str>>;
+        let panic = |m: &'static str| -> Outcome { Err(Box::new(m)) };
         assert_eq!(preparation_problem(&Ok(Ok(true))), None);
-        let inert = preparation_problem(&Ok(Ok(false))).unwrap();
-        assert_eq!(inert.0, "inert");
-        assert!(inert.1.contains("AES tables were not built"));
-        let failed = preparation_problem(&Ok(Err(mupdf::Error::UnexpectedNullPtr))).unwrap();
-        assert_eq!(failed.0, "mupdf");
-        assert!(failed.1.contains("AES warm-up failed"));
+        let (cause, error, message) = preparation_problem(&Ok(Ok(false))).unwrap();
+        assert_eq!((cause, error), ("inert", None));
+        assert!(message.contains("AES tables were not built"));
+        let (cause, error, message) = preparation_problem(&Ok(Err("mupdf"))).unwrap();
+        assert_eq!((cause, error), ("warm-up error", Some("mupdf")));
+        assert!(message.contains("AES warm-up failed"));
         // A panic in the shared context's creation and one in the warm-up read the same.
         for m in ["failed to create MuPDF base context", "pdf_create_document"] {
-            let (cause, message) = preparation_problem(&panic(m)).unwrap();
-            assert_eq!(cause, "panic");
+            let (cause, error, message) = preparation_problem(&panic(m)).unwrap();
+            assert_eq!((cause, error), ("panic", None));
             assert_eq!(
                 message,
                 "MuPDF's shared state could not be prepared (a panic on the preparing thread)"
             );
         }
+    }
+
+    #[test]
+    fn a_warm_up_error_is_logged_by_its_bounded_kind_never_its_text() {
+        let failed: std::thread::Result<Result<bool, mupdf::Error>> =
+            Ok(Err(mupdf::Error::UnexpectedNullPtr));
+        assert!(matches!(bounded(failed), Ok(Err("mupdf"))));
+        assert!(matches!(bounded(Ok(Ok(true))), Ok(Ok(true))));
+        assert!(matches!(bounded(Ok(Ok(false))), Ok(Ok(false))));
+        assert!(bounded(Err(Box::new("boom"))).is_err());
+        let (_, error, _) =
+            preparation_problem(&bounded(Ok(Err(mupdf::Error::AlreadyInitialized)))).unwrap();
+        assert_eq!(
+            error,
+            Some("mupdf"),
+            "the kind error_kind gives a MuPDF error"
+        );
     }
 
     #[test]

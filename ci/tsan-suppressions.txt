@@ -34,8 +34,8 @@
 # pool/worker.rs CONTEXT_CREATION, and the lazily built AES tables (crypt-aes.c:191-196) by pool/worker.rs
 # prepare_mupdf, before any worker.)
 # REMOVE when mupdf-rs vendors a MuPDF that contains 916a8844f5 (its source/fitz/context.c then copies the
-# context before fz_unlock): the job's "TSan MuPDF clone tripwire (G15)" step fails then. Delete this rule and
-# rerun the tsan job.
+# context with FZ_LOCK_ALLOC held): the job's "TSan MuPDF clone tripwire (G15)" step fails then. Delete this rule
+# and rerun the tsan job.
 race:fz_clone_context
 
 # G16 (2026-12-11, nightly run 48811474092; tokio 1.54.1; NIGHTLY nightly-2026-11-26 = LLVM 23.1.6;
