@@ -287,6 +287,17 @@ TestCase {
         verify(!findChild(narrow, "colSize").visible);
         verify(findChild(narrow, "colName").visible);
         verify(findChild(narrow, "colName").width > 0);
+        // The list at the minimum window (840 px: 416 px wide): Modified gives way too, so names stay readable.
+        const minimum = make("DocListRow", {
+            index: 0,
+            model: row({}),
+            width: 416
+        });
+        verify(!findChild(minimum, "colModified").visible);
+        verify(findChild(minimum, "colKind").visible);
+        verify(findChild(minimum, "colPages").visible);
+        verify(findChild(minimum, "colName").width >= 150, "a readable name column: " + findChild(minimum, "colName").width);
+        verify(findChild(wide, "colModified").visible);
         const header = createTemporaryObject(headerComponent, testCase, {
             width: 480
         });
@@ -297,6 +308,9 @@ TestCase {
         header.width = 900;
         verify(findChild(header, "headTags").visible);
         verify(findChild(header, "headSize").visible);
+        verify(findChild(header, "headModified").visible);
+        header.width = 416;
+        verify(!findChild(header, "headModified").visible);
     }
 
     function test_list_row_names_tags_and_badges() {

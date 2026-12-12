@@ -4,9 +4,9 @@ import Paperline
 import Paperline.Style
 
 // A library list row (spec §4.3 list layout, LIB-11, LIB-12): name (with a folder's icon and the state badge), kind,
-// pages or items, modified, size and tags. Size and Tags give way on narrow windows; the header (`Header`, used by
-// LibraryScreen's ListView) follows the same rules. Reads only its own row's roles through `model`; names and tags
-// come from the cloud, so they are plain text (D3 review).
+// pages or items, modified, size and tags. Tags, Size and Modified give way on narrow windows; the header (`Header`,
+// used by LibraryScreen's ListView) follows the same rules. Reads only its own row's roles through `model`; names and
+// tags come from the cloud, so they are plain text (D3 review).
 Item {
     id: listed
 
@@ -23,9 +23,12 @@ Item {
         readonly property int modified: 120
         readonly property int size: 90
         readonly property int tags: 160
+        // Narrower lists drop Tags, then Size, then Modified, so the name stays readable (the list is 416 px wide at
+        // the minimum window).
+        readonly property bool showModified: widths.width >= 520
         readonly property bool showSize: widths.width >= 640
         readonly property bool showTags: widths.width >= 760
-        readonly property real name: Math.max(0, widths.width - 2 * widths.padding - widths.kind - widths.pages - widths.modified - (widths.showSize ? widths.size + widths.spacing : 0) - (widths.showTags ? widths.tags + widths.spacing : 0) - 3 * widths.spacing)
+        readonly property real name: Math.max(0, widths.width - 2 * widths.padding - (widths.kind + widths.spacing) - (widths.pages + widths.spacing) - (widths.showModified ? widths.modified + widths.spacing : 0) - (widths.showSize ? widths.size + widths.spacing : 0) - (widths.showTags ? widths.tags + widths.spacing : 0))
         // The name column's text starts after the icon slot (18 px) and its gap (8 px).
         readonly property int nameIndent: Theme.iconSize + 8
     }
@@ -78,6 +81,7 @@ Item {
             }
             Text {
                 objectName: "headModified"
+                visible: headerColumns.showModified
                 width: headerColumns.modified
                 text: qsTr("Modified")
                 textFormat: Text.PlainText
@@ -287,6 +291,7 @@ Item {
         Text {
             objectName: "colModified"
             anchors.verticalCenter: parent.verticalCenter
+            visible: columns.showModified
             width: columns.modified
             text: Gates.relativeDate(listed.model.modified)
             textFormat: Text.PlainText
