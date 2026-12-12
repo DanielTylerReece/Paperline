@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "pl-testkit"
+description = "Paperline test support: rmfakecloud container, seeding client, fault proxy, synthetic PDFs, SSH fixture. Dev-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Test support (index CA13): `cargo xtask bench-coverage` skips this crate (Step 8).
+[package.metadata.paperline]
+test-support = true
+
+[lib]
+bench = false
+
+[dependencies]
+pl-format = { workspace = true, features = ["fixtures"] }
+pl-secrets.workspace = true
+mupdf.workspace = true
+reqwest.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["process", "signal", "io-std"] }
+tokio-util.workspace = true
+url.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+futures-util.workspace = true
+tempfile.workspace = true
+png.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

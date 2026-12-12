@@ -28,8 +28,40 @@ struct Metadata {
 
 #[derive(Deserialize)]
 struct Package {
+    name: String,
     manifest_path: PathBuf,
     targets: Vec<Target>,
+    /// `[]` when the manifest says `publish = false`; `null` when it may be published anywhere.
+    #[serde(default)]
+    publish: Option<Vec<String>>,
+    /// `[package.metadata]` (`null` when absent).
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+/// The one crate that may carry the test-support marker (index CA13).
+const TEST_SUPPORT_CRATE: &str = "pl-testkit";
+
+impl Package {
+    /// `[package.metadata.paperline] test-support`, if the manifest sets it at all.
+    fn test_support_marker(&self) -> Option<&serde_json::Value> {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get("paperline"))
+            .and_then(|p| p.get("test-support"))
+    }
+
+    /// Test support (index CA13): `pl-testkit`, never published and marked
+    /// `[package.metadata.paperline] test-support = true`. Its public functions serve tests, so
+    /// bench-coverage skips the crate. The marker on any other crate is an error (`lib_crates`).
+    fn is_test_support(&self) -> bool {
+        let unpublished = self.publish.as_ref().is_some_and(Vec::is_empty);
+        let marked = self
+            .test_support_marker()
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        self.name == TEST_SUPPORT_CRATE && unpublished && marked
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,11 +74,22 @@ struct Target {
 }
 
 /// Parses `cargo metadata --no-deps --format-version 1` output into library crates, sorted by ident.
+/// Test-support crates (`Package::is_test_support`) are left out; the test-support marker on any
+/// crate other than `pl-testkit` is an error, so a product crate cannot opt out of the gate.
 pub fn lib_crates(metadata_json: &str) -> Result<Vec<LibCrate>, String> {
     let metadata: Metadata =
         serde_json::from_str(metadata_json).map_err(|e| format!("cargo metadata output: {e}"))?;
     let mut crates = Vec::new();
     for package in metadata.packages {
+        if package.name != TEST_SUPPORT_CRATE && package.test_support_marker().is_some() {
+            return Err(format!(
+                "{}: only {TEST_SUPPORT_CRATE} may set [package.metadata.paperline] test-support (index CA13)",
+                package.manifest_path.display()
+            ));
+        }
+        if package.is_test_support() {
+            continue;
+        }
         let manifest_dir = package
             .manifest_path
             .parent()
@@ -128,19 +171,19 @@ mod tests {
 
     const METADATA: &str = r#"{
       "packages": [
-        {"manifest_path": "/w/crates/pl-render/Cargo.toml",
+        {"name": "pl-render", "manifest_path": "/w/crates/pl-render/Cargo.toml",
          "targets": [
            {"name": "pl_render", "kind": ["lib"], "src_path": "/w/crates/pl-render/src/lib.rs"},
            {"name": "divan", "kind": ["bench"], "src_path": "/w/crates/pl-render/benches/divan.rs"},
            {"name": "gungraun", "kind": ["bench"], "src_path": "/w/crates/pl-render/benches/gungraun.rs",
             "required-features": ["never"]}
          ]},
-        {"manifest_path": "/w/crates/pl_bridge/Cargo.toml",
+        {"name": "pl_bridge", "manifest_path": "/w/crates/pl_bridge/Cargo.toml",
          "targets": [
            {"name": "pl_bridge", "kind": ["staticlib"], "src_path": "/w/crates/pl_bridge/src/lib.rs"},
            {"name": "build-script-build", "kind": ["custom-build"], "src_path": "/w/crates/pl_bridge/build.rs"}
          ]},
-        {"manifest_path": "/w/xtask/Cargo.toml",
+        {"name": "xtask", "manifest_path": "/w/xtask/Cargo.toml",
          "targets": [{"name": "xtask", "kind": ["bin"], "src_path": "/w/xtask/src/main.rs"}]}
       ]
     }"#;
@@ -166,6 +209,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// One package in `cargo metadata` shape.
+    fn package(name: &str, publish: &str, metadata: &str) -> String {
+        let ident = name.replace('-', "_");
+        format!(
+            r#"{{"name": "{name}", "manifest_path": "/w/crates/{name}/Cargo.toml", "publish": {publish},
+               "metadata": {metadata},
+               "targets": [{{"name": "{ident}", "kind": ["lib"], "src_path": "/w/crates/{name}/src/lib.rs"}}]}}"#
+        )
+    }
+
+    const MARKED: &str = r#"{"paperline": {"test-support": true}}"#;
+
+    fn idents(packages: &[String]) -> Result<Vec<String>, String> {
+        let json = format!(r#"{{"packages": [{}]}}"#, packages.join(","));
+        lib_crates(&json).map(|crates| crates.into_iter().map(|c| c.ident).collect())
+    }
+
+    #[test]
+    fn skips_pl_testkit_only_when_it_is_unpublished_and_marked() {
+        assert_eq!(
+            idents(&[
+                package("pl-testkit", "[]", MARKED),
+                package("pl-y", "[]", "null")
+            ])
+            .unwrap(),
+            ["pl_y"]
+        );
+        assert_eq!(
+            idents(&[package("pl-testkit", "null", MARKED)]).unwrap(),
+            ["pl_testkit"],
+            "a publishable pl-testkit is still checked"
+        );
+        assert_eq!(
+            idents(&[package("pl-testkit", "[]", "null")]).unwrap(),
+            ["pl_testkit"],
+            "an unmarked pl-testkit is still checked"
+        );
+    }
+
+    #[test]
+    fn the_test_support_marker_on_any_other_crate_is_an_error() {
+        for (publish, metadata) in [
+            ("[]", MARKED),
+            ("null", MARKED),
+            ("[]", r#"{"paperline": {"test-support": false}}"#),
+        ] {
+            let error = idents(&[package("pl-x", publish, metadata)]).unwrap_err();
+            assert!(
+                error.contains("/w/crates/pl-x/Cargo.toml") && error.contains("pl-testkit"),
+                "{publish} {metadata}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -39,6 +39,17 @@ unused-allowed-license = "allow"
 [licenses.private]
 ignore = false
 
+# mupdf-rs declares the deprecated SPDX id AGPL-3.0; its LICENSE is the AGPLv3 text; read as AGPL-3.0-only.
+[[licenses.clarify]]
+crate = "mupdf@0.8.0"
+expression = "AGPL-3.0-only"
+license-files = [{ path = "LICENSE", hash = 0x5dc0273a }]
+
+[[licenses.clarify]]
+crate = "mupdf-sys@0.8.0"
+expression = "AGPL-3.0-only"
+license-files = [{ path = "mupdf/COPYING", hash = 0x5dc0273a }]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -52,6 +63,5 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The single allowed git source (spec §12.1); M1 pins mupdf-rs from it.
+# The single allowed git source (spec §12.1): mupdf-rs, pinned in Cargo.toml.
 allow-git = ["https://github.com/messense/mupdf-rs"]
-unused-allowed-source = "allow"

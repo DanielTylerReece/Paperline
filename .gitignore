@@ -15,3 +15,8 @@
 .idea/
 .vscode/
 *.swp
+# cargo-fuzz (Task A10): corpora are generated from the fixture generator, never committed
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

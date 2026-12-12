@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Region e10 of cases.rs: the catalogue the `SessionDriver` cases read, as one closure expression,
+// `(include!("e10_catalogue.rs.in"))(case, big)`, because cases.rs may define no items. Not a `.rs`
+// file: it is one expression, which rustfmt cannot format as a module.
+//
+// The catalogue is built once, into a directory under CARGO_TARGET_TMPDIR named by a hash of this
+// file and of the fixture documents (a change to either builds a new one and removes the old), and
+// marked complete last. Each case opens its own copy, made afresh in every process: gungraun runs
+// every case in its own Valgrind process (twice), and `record_open` writes to the catalogue. What
+// is left per case is copying a few files, opening SQLite and starting the catalogue's writer.
+//
+// `big == false`: [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document
+// (its PDF bytes are a placeholder: no case opens them in MuPDF; its Info is synthetic), [2] a
+// 2-page notebook whose pages are not downloaded. `big == true` (index "Scale"): [0] a 2,400-page
+// notebook of which only the .content, .metadata and first page are cached (opening needs no other
+// page). Returns the catalogue, its blob cache, a one-thread CPU pool and the document ids.
+|case: &str, big: bool| -> (pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>) {
+    // Through bindings: `cargo xtask bench-cases` refuses a worker case whose setup calls a function named like the
+    // case's (`open`), and these `open`s are the catalogue's and the blob cache's, not the driver's.
+    let open_store: fn(&pl_store::paths::AccountPaths) -> Result<pl_store::catalogue::StoreHandle, pl_store::error::StoreError> = pl_store::catalogue::StoreHandle::open;
+    let open_blobs: fn(&std::path::Path) -> Result<pl_store::blobs::BlobCache, pl_store::error::StoreError> = pl_store::blobs::BlobCache::open;
+    let account = pl_store::paths::AccountKey::derive("https://sync.example.test", "bench");
+    let spec = pl_format::fixtures::PageSpec { strokes: 4, points_per_stroke: 8, layers: 2, text: true, template: "P Lines medium" };
+    let big_spec = pl_format::fixtures::PageSpec { strokes: 1, points_per_stroke: 4, layers: 1, text: false, template: "P Lines medium" };
+    let make = |big_pages: u32| -> Vec<pl_format::fixtures::FixtureDoc> {
+        if big {
+            vec![pl_format::fixtures::notebook(47, big_pages, &big_spec)]
+        } else {
+            vec![pl_format::fixtures::notebook(5, 3, &spec), pl_format::fixtures::pdf_shell(6, b"%PDF-1.4\n% synthetic placeholder: no case opens it in MuPDF\n".to_vec(), 3, &[0]), pl_format::fixtures::notebook(7, 2, &spec)]
+        }
+    };
+    // The version: this file and the documents (for the big catalogue, a 4-page sample of the same generator).
+    let sample = make(4);
+    let mut version = include_str!("e10_catalogue.rs.in").as_bytes().to_vec();
+    for d in &sample {
+        for (name, bytes) in &d.files {
+            version.extend_from_slice(name.as_bytes());
+            version.extend_from_slice(pl_format::ids::Hash::of(bytes).to_hex().as_bytes());
+        }
+    }
+    let kind = if big { "big" } else { "catalogue" };
+    let prefix = format!("pl-logic-e10-{kind}-");
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let fixture = tmp.join(format!("{prefix}{}", &pl_format::ids::Hash::of(&version).to_hex()[..16]));
+    let copy = tmp.join(format!("pl-logic-e10-case-{case}"));
+    for attempt in 0..2 {
+        if attempt == 1 || !fixture.join("complete").is_file() {
+            // Built in a directory of this process and renamed into place once complete: a process building at the same
+            // time keeps its own, and the later rename fails harmlessly. Older versions are removed.
+            for entry in std::fs::read_dir(tmp).expect("the target's temporary directory").flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) && (attempt == 1 || entry.path() != fixture) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            let build = tmp.join(format!("pl-logic-e10-building-{kind}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&build);
+            let paths = pl_store::paths::Paths::for_tests(&build).account_dir(&account);
+            let store = open_store(&paths).expect("a catalogue");
+            let blobs = open_blobs(&paths.blobs).expect("a blob cache");
+            let docs = if big { make(2400) } else { make(0) };
+            let upserts = docs.iter().enumerate().map(|(i, d)| {
+                let content = d.files.iter().find(|(n, _)| n.ends_with(".content")).map(|(_, b)| pl_format::json::Content::parse(b).expect("a .content")).expect("a .content file");
+                let first = format!("/{}.rm", content.pages().first().expect("a first page").id.0.hyphenated());
+                pl_store::catalogue::DocUpsert {
+                    id: d.id,
+                    index_hash: pl_format::fixtures::doc_index(d, pl_format::index::Schema::V3).0,
+                    files: d.files.iter().map(|(n, b)| {
+                        let h = pl_format::ids::Hash::of(b);
+                        let cached = !n.ends_with(".rm") || if big { n.ends_with(&first) } else { i != 2 };
+                        if cached {
+                            blobs.put_verified(&h, b).expect("a blob");
+                        }
+                        pl_store::catalogue::FileRow { name: n.clone(), hash: h, size: b.len() as u64, cached: true }
+                    }).collect(),
+                    metadata: d.files.iter().find(|(n, _)| n.ends_with(".metadata")).map(|(_, b)| pl_store::catalogue::MetadataRows::from(&pl_format::json::Metadata::parse(b).expect("a .metadata"))),
+                    content: Some(pl_store::catalogue::ContentRows::from(&content)),
+                    state: pl_store::catalogue::DocState::Ready,
+                    retry: None,
+                }
+            }).collect();
+            store.apply_generation(pl_store::catalogue::GenerationChange { root: pl_store::catalogue::RootRow { hash: None, generation: 1, schema: 3, fetched_ms: 1 }, upserts, removed: vec![] }).expect("a generation");
+            // Dropping the last handle stops the writer and closes SQLite: nothing is written after the marker.
+            drop(store);
+            std::fs::write(build.join("complete"), b"").expect("the completion marker");
+            if std::fs::rename(&build, &fixture).is_err() {
+                let _ = std::fs::remove_dir_all(&build);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&copy);
+        let mut dirs = vec![std::path::PathBuf::new()];
+        while let Some(rel) = dirs.pop() {
+            std::fs::create_dir_all(copy.join(&rel)).expect("a directory of the copy");
+            for entry in std::fs::read_dir(fixture.join(&rel)).expect("the catalogue") {
+                let entry = entry.expect("an entry of the catalogue");
+                let rel = rel.join(entry.file_name());
+                if entry.file_type().expect("a file type").is_dir() {
+                    dirs.push(rel);
+                } else {
+                    std::fs::copy(entry.path(), copy.join(&rel)).expect("a copied file");
+                }
+            }
+        }
+        let paths = pl_store::paths::Paths::for_tests(&copy).account_dir(&account);
+        let store = open_store(&paths).expect("a catalogue");
+        let ids: Vec<pl_format::ids::DocId> = if big { store.snapshot().docs.iter().map(|r| r.id).collect() } else { sample.iter().map(|d| d.id).collect() };
+        let snapshot = store.snapshot();
+        let whole = snapshot.docs.len() == ids.len() && (!big || ids.len() == 1) && ids.iter().all(|id| snapshot.docs.iter().any(|r| r.id == *id));
+        if whole {
+            let blobs = open_blobs(&paths.blobs).expect("a blob cache");
+            let cpu = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool");
+            return (store, std::sync::Arc::new(blobs), std::sync::Arc::new(cpu), ids);
+        }
+        // Not the catalogue this file builds (say, a catalogue schema change rebuilt it empty): build it again.
+    }
+    panic!("the e10 bench catalogue could not be built")
+}

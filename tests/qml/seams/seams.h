@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+
+#include <QtCore/QObject>
+#include <QtCore/QString>
+#include <QtQml/qqmlregistration.h>
+
+// The test seams for QML tests (Paperline.TestSeams): each call forwards to
+// paperline::bridge::seam_*. Holds no state, so QML may construct it.
+class Seams : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+public:
+    using QObject::QObject;
+
+    // Whether this build has the seams (CMake PAPERLINE_TEST_SEAMS).
+    Q_INVOKABLE bool enabled() const;
+    // Installs a synthetic library as the account's store (pl_format::fixtures::library).
+    Q_INVOKABLE bool library(int seed, int notebooks, int pdfs, int epubs, int folders);
+    // Overrides SyncStatus's view state with a JSON object (E4 reads it).
+    Q_INVOKABLE bool syncStatus(const QString &json);
+    // Overrides DeviceController's view state with a JSON object (E9 reads it).
+    Q_INVOKABLE bool device(const QString &json);
+    // Overrides SettingsModel's settings-file notices with a JSON object (E3 reads it).
+    Q_INVOKABLE bool settings(const QString &json);
+    // Overrides the canvas's page state with a JSON object (E11 reads it).
+    Q_INVOKABLE bool canvas(const QString &json);
+    // Installs a library of one password-protected two-page PDF (password "open-sesame") as the
+    // account's store; its document id, "" on failure (E10's password flow test).
+    Q_INVOKABLE QString encryptedPdf();
+};

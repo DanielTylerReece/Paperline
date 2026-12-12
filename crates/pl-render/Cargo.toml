@@ -14,10 +14,40 @@ autobenches = false
 [lib]
 bench = false
 
+[features]
+# Opt-in profiling only (index, Tracy rule). Default and release builds contain no Tracy client.
+profiling = ["dep:tracy-client", "dep:tracy-client-sys", "dep:tracing-tracy", "tracy-client/enable", "tracy-client/only-localhost"]
+profiling-vm = ["profiling", "tracy-client/timer-fallback"]
+
+[dependencies]
+pl-format.workspace = true
+mupdf.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+quick_cache.workspace = true
+lyon_tessellation.workspace = true
+rstar.workspace = true
+crossbeam-channel.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracy-client = { workspace = true, optional = true }
+tracy-client-sys = { workspace = true, optional = true }
+tracing-tracy = { workspace = true, optional = true }
+
 [dev-dependencies]
 pl-bench.workspace = true
 divan.workspace = true
 gungraun.workspace = true
+pl-testkit.workspace = true
+pl-format = { workspace = true, features = ["fixtures"] }
+png.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
 
 [[bench]]
 name = "divan"

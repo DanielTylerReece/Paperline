@@ -21,6 +21,8 @@ printf 'fn main() {}\n' > bad.rs
 printf 'line1\nline2\nline3\n// SPDX-License-Identifier: AGPL-3.0-or-later\n' > late.cpp
 printf '// SPDX-License-Identifier: MIT\n' > wrong.h
 printf '# notes\n' > notes.md
+printf '// SPDX-License-Identifier: AGPL-3.0-or-later\n#version 440\n' > good.frag
+printf '#version 440\nvoid main() {}\n' > bad.vert
 
 expect 0 "header on line 1 passes" good.rs
 expect 0 "header after a shebang passes" good.sh
@@ -28,6 +30,8 @@ expect 1 "missing header fails" bad.rs
 expect 1 "header after line 3 fails" late.cpp
 expect 1 "other licence fails" wrong.h
 expect 0 "non-source files are skipped" notes.md
+expect 0 "a shader with a header passes" good.frag
+expect 1 "a shader without a header fails" bad.vert
 expect 1 "any failing file fails the run" good.rs bad.rs
 
 mkdir -p .githooks sub

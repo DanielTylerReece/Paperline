@@ -1,8 +1,24 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # gungraun regression gate (spec §16.3 `bench-gate`). Benchmarks <base-rev> and the working tree
-# in one run, then fails if the working tree regresses any benchmark by more than:
-#   Callgrind instructions (ir) +2 %, DHAT total bytes +2 %, DHAT total blocks +2 %.
+# in one run, then fails (exit 3) if the working tree regresses any benchmark:
+#   Callgrind instructions (ir): a rise over BOTH +2 % AND +16 instructions. A rise over +2 % that is not over +16
+#     instructions passes and is printed as a notice; a rise of 2 % or less passes silently. On a case of about 100
+#     instructions 2 % is 2 instructions, below binary-layout noise (glibc's memcmp takes another path when a key
+#     literal moves across a page boundary). gungraun's own limits are percent or absolute, not both, so the gate
+#     applies this rule itself to the numbers it reads from gungraun's output.
+#   DHAT total bytes and total blocks: a rise over +2 % (one binary allocates the same on every run). A case whose
+#     allocations also depend on how threads interleave under valgrind can move with any change to the binary; for
+#     such a case bench-noise.toml may let ONE metric rise up to its entry's limit_pct (a whole number over 2, at most
+#     10), printed as a notice over +2 %. Every other metric of that case, and every other case, keeps +2 %. gungraun
+#     enforces the DHAT limits too (--dhat-limits; one limit per metric for a whole run, so a package's limit is the
+#     highest limit_pct its entries give that metric plus 0.5, else 2 %; see dhat_limits_flag), and the gate checks
+#     every case against its own limit, so every regression line reads `old -> new (+change, +percent)`.
+#   A bench-noise.toml entry may also name a case's Callgrind instructions (metric instructions), for a case whose
+#     instruction count moves the same way: its +2 % becomes the entry's limit_pct, a rise over +2 % within it is a
+#     notice, and a rise over it still fails only when it is also over +16 instructions, so an entry never makes the
+#     rule stricter. gungraun gets no instruction limit, so such an entry changes only the gate's own check.
+# A value the gate has to compare but cannot read fails closed (exit 1).
 # Crates are the gungraun packages of each tree (crates/*/benches/gungraun.rs), compared by package
 # name; a package renamed in place (same crate directory) is compared under its new name. A crate whose
 # bench is new in the working tree records a baseline, is reported as "new, not compared" and can never
@@ -18,16 +34,36 @@
 #     lists it with a reason;
 #   - bench-removed.toml lists a benchmark that still runs in the working tree (a stale entry), or a
 #     package that has no gungraun bench in the working tree;
+#   - bench-noise.toml is malformed, or lists a package with no gungraun bench in the working tree, or a case its
+#     cases.rs does not declare there (a stale entry); every entry is checked, in a restricted run too, before anything
+#     is benchmarked;
 #   - a benchmark of <base-rev> was not compared, or lost a limited DHAT metric;
+#   - a benchmark of the working tree measured 0 Callgrind instructions (its function never ran);
 #   - a run's output does not match its cases.rs.
+#   - a `worker:` case did not run its worker function exactly once (`cargo xtask worker-calls`, read from the
+#     Callgrind output of the working-tree run): a setup or a drop that also ran it inflates the case.
 # Keep a case's id to keep comparing it. A new case, and a new metric or tool on an existing case, has
 # no base value; it is recorded and never fails the gate.
+# BENCH_GATE_ONLY_PACKAGE=<package>, for scripts/guardrail-selftest.sh only (its probes edit only pl-render), builds,
+# runs and compares that one package at both revisions, and says so in the first line and in the verdict line. Unset
+# or empty, every crate is compared. It is honoured only in a local run (GITHUB_JOB and GITHUB_ACTIONS both unset or
+# empty) and in the CI guardrails job (GITHUB_JOB=guardrails, its id in .github/workflows/ci.yml); in any other CI job,
+# the bench-gate job however it is named, and in a CI step with no GITHUB_JOB, it is refused (exit 2), so the real
+# gate is never narrowed. It is also refused for a package that is not a workspace member with a benches/cases.rs and
+# a gungraun bench.
 # Usage: scripts/bench-gate.sh <base-rev>
 # Exit: 0 = no regression, 3 = regression, other = error. A benchmark of <base-rev> that was not compared
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
 set -euo pipefail
 
-limits=(--callgrind-limits='ir=2%' --dhat-limits='totalbytes=2%,totalblocks=2%')
+# The limits of the header comment. gungraun gets only the DHAT limits, per package (dhat_limits_flag), because given
+# --callgrind-limits it would fail an instruction rise on the percentage alone; check_limits applies every limit, each
+# case against its own.
+ir_limit_pct=2
+ir_limit_abs=16
+dhat_limit_pct=2
+noise_limit_max=10 # the highest limit_pct a bench-noise.toml entry may give
+noise_gungraun_margin=0.5 # added to an allowance in gungraun's --dhat-limits (dhat_limits_flag says why)
 
 # gungraun-runner 0.20.1 terminal output (src/runner/format.rs): a benchmark starts with an unindented header
 # `<module path>[ <id>[:<args>]]`, here `gungraun::benches::<case> case:(<setup>)`. The args are display text,
@@ -59,6 +95,19 @@ function sides(line,   v) {
 '
 header_re='^[^[:space:]:]+(::[^[:space:]:]+)+( |$)'
 headline_re='^[[:space:]]+=+ [^ =]+ =+'
+# scan_awk: the one copy of the rules that read the benchmarks of a gungraun log (format above), shared by
+# base_benchmarks, check_compared and check_limits. For each benchmark they set id, seen[id], core (its Callgrind
+# Instructions line, "" when it has none) and dhat[<field>] (its DHAT `Total bytes` and `Total blocks` lines), and count
+# headers. They call finish(), which the program defines, when the next benchmark starts and at the summary line; the
+# program's END calls it once more. Rules of the program that must see other input files come before these.
+# shellcheck disable=SC2016 # awk source, not shell expansions
+scan_awk='
+$0 ~ header_re { finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; split("", dhat); next }
+/^Gungraun result:/ { finish(); next }
+id != "" && $0 ~ headline_re { tool = tool_of($0); next }
+id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
+id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ { dhat[field_of($0)] = $0 }
+'
 
 # benchmark_ids <log>: the id of every benchmark in the output of one gungraun run, one per line.
 benchmark_ids() {
@@ -70,15 +119,19 @@ benchmark_ids() {
 # separated) the limited DHAT metrics, `Total bytes` and `Total blocks`, it reported with a value.
 base_benchmarks() {
   awk -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
-    function flush() { if (id != "") print id "\t" got; id = "" }
-    $0 ~ header_re { flush(); id = benchmark_id($0); tool = "CALLGRIND"; got = ""; next }
-    /^Gungraun result:/ { flush(); next }
-    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
-    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
-      sides($0)
-      if (side_new ~ /^[0-9]+$/) got = got (got == "" ? "" : ",") field_of($0)
+    function finish(   i, got) {
+      if (id == "") return
+      got = ""
+      for (i = 1; i <= 2; i++) {
+        if (!(metric[i] in dhat)) continue
+        sides(dhat[metric[i]])
+        if (side_new ~ /^[0-9]+$/) got = got (got == "" ? "" : ",") metric[i]
+      }
+      print id "\t" got
+      id = ""
     }
-    END { flush() }' "$1"
+    BEGIN { metric[1] = "Total bytes"; metric[2] = "Total blocks" }'"$scan_awk"'
+    END { finish() }' "$1"
 }
 
 # check_run <label> <declared ids> <log>: checks one run against the cases its cases.rs declares (`cargo xtask
@@ -181,12 +234,135 @@ check_removed_packages() {
   return "$bad"
 }
 
+# read_noise <bench-noise.toml>: prints its entries as `<package>\t<id>\t<metric>\t<limit_pct>\t<reason>` lines, in
+# file order, the reason trimmed of surrounding blanks. It reads only the subset that file documents: comments, blank
+# lines, `[[noise]]`, `package`, `id`, `metric` and `reason` set to plain "..." strings (no escapes, no tabs) and
+# `limit_pct` set to a bare whole number, each once per entry and all five present; the metric totalblocks, totalbytes
+# or instructions, limit_pct over the percentage of the rule it relaxes (dhat_limit_pct for a DHAT metric,
+# ir_limit_pct for instructions) and at most noise_limit_max, the package a package name, the reason not blank, and no
+# package, id and metric listed twice. Anything else is refused with the file and line (returns 1); limit_pct is
+# refused at its own line, also when the metric that sets its lower bound comes later in the entry.
+read_noise() {
+  awk -v dhat_min="$dhat_limit_pct" -v ir_min="$ir_limit_pct" -v max="$noise_limit_max" '
+    function refuse(line, why) { print "bench-gate: " FILENAME ":" line ": " why > "/dev/stderr"; bad = 1; exit 1 }
+    # The lower bound of limit_pct for a metric ("" before the entry names one: the lower of the two).
+    function min_for(metric) { return metric == "instructions" ? ir_min : metric == "" ? lowest : dhat_min }
+    function limit_why(metric) {
+      return "limit_pct must be a whole number over " min_for(metric) " and at most " max ", without quotes"
+    }
+    function flush(   k, reason) {
+      if (!open) return
+      for (k = 1; k <= 5; k++) {
+        if (!(keys[k] in entry)) refuse(start, "the [[noise]] entry has no " keys[k])
+      }
+      if (entry["limit_pct"] + 0 <= min_for(entry["metric"])) refuse(limit_line, limit_why(entry["metric"]))
+      reason = entry["reason"]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", reason)
+      if (reason == "") refuse(start, "the [[noise]] entry has an empty reason")
+      if (entry["package"] == "") refuse(start, "the [[noise]] entry has an empty package")
+      if (entry["id"] == "") refuse(start, "the [[noise]] entry has an empty id")
+      if (entry["package"] !~ /^[A-Za-z0-9_-]+$/) {
+        refuse(start, "the [[noise]] entry\047s package \"" entry["package"] "\" is not a package name (letters, digits, - and _ only)")
+      }
+      if ((entry["package"], entry["id"], entry["metric"]) in listed) {
+        refuse(start, entry["id"] " of " entry["package"] " is listed twice for " entry["metric"])
+      }
+      listed[entry["package"], entry["id"], entry["metric"]] = 1
+      print entry["package"] "\t" entry["id"] "\t" entry["metric"] "\t" entry["limit_pct"] "\t" reason
+      open = 0
+      split("", entry)
+    }
+    BEGIN {
+      split("package id metric limit_pct reason", keys, " ")
+      dhat_min += 0; ir_min += 0; max += 0
+      lowest = dhat_min < ir_min ? dhat_min : ir_min
+    }
+    /^[[:space:]]*(#.*)?$/ { next }
+    /^[[:space:]]*\[\[[[:space:]]*noise[[:space:]]*\]\][[:space:]]*(#.*)?$/ { flush(); open = 1; start = FNR; next }
+    /^[[:space:]]*(package|id|metric|reason)[[:space:]]*=/ {
+      if (!open) refuse(FNR, "a key outside a [[noise]] entry")
+      key = $0; sub(/^[[:space:]]*/, "", key); sub(/[[:space:]]*=.*/, "", key)
+      value = $0; sub(/^[^=]*=[[:space:]]*/, "", value)
+      if (value !~ /^"[^"\\]*"[[:space:]]*(#.*)?$/) refuse(FNR, "the value of " key " must be a plain \"...\" string (no escapes)")
+      sub(/^"/, "", value); sub(/".*/, "", value)
+      if (index(value, "\t")) refuse(FNR, "the value of " key " holds a tab")
+      if (key in entry) refuse(FNR, "repeated key " key)
+      if (key == "metric" && value != "totalblocks" && value != "totalbytes" && value != "instructions") {
+        refuse(FNR, "metric must be totalblocks, totalbytes or instructions, not \"" value "\"")
+      }
+      entry[key] = value
+      next
+    }
+    /^[[:space:]]*limit_pct[[:space:]]*=/ {
+      if (!open) refuse(FNR, "a key outside a [[noise]] entry")
+      metric = ("metric" in entry) ? entry["metric"] : "" # the bound is checked again once the entry is complete
+      value = $0; sub(/^[^=]*=[[:space:]]*/, "", value)
+      if (value !~ /^[1-9][0-9]*[[:space:]]*(#.*)?$/) refuse(FNR, limit_why(metric))
+      sub(/[^0-9].*/, "", value)
+      if (value + 0 <= min_for(metric) || value + 0 > max) refuse(FNR, limit_why(metric))
+      if ("limit_pct" in entry) refuse(FNR, "repeated key limit_pct")
+      entry["limit_pct"] = value
+      limit_line = FNR
+      next
+    }
+    { refuse(FNR, "only comments, [[noise]] and package, id, metric, limit_pct and reason are allowed here") }
+    END { if (!bad) flush() }
+  ' "$1"
+}
+
+# check_noise <read_noise output> <dir>: <dir> holds one file per working-tree gungraun package that an entry names,
+# <dir>/<package>, listing the ids its cases.rs declares (`cargo xtask bench-cases`). An entry is only ever needed for a
+# case the working tree still declares, so an entry for a package without such a file (a typo, or a crate whose bench
+# is gone) or for an id the file does not list (the case was renamed or removed) is refused. Returns 1, naming each.
+check_noise() {
+  local tsv=$1 dir=$2 package id metric bad=0
+  while IFS=$'\t' read -r package id metric _; do
+    if [[ ! -f "$dir/$package" ]]; then
+      echo "bench-gate: bench-noise.toml lists package $package, which has no gungraun bench in the working tree (entry $id, $metric): fix the package name, or delete the entry"
+      bad=1
+    elif ! grep -qxF -- "$id" "$dir/$package"; then
+      echo "bench-gate: bench-noise.toml lists $id of $package ($metric), which its cases.rs does not declare in the working tree: a stale entry (the case was renamed or removed); delete the entry, or fix the id"
+      bad=1
+    fi
+  done <"$tsv"
+  return "$bad"
+}
+
+# dhat_limits_flag <package> <read_noise output>: the --dhat-limits argument of gungraun's compare run of <package>.
+# gungraun applies one limit per metric to a whole run, so each metric gets the highest limit_pct that the package's
+# entries give it plus noise_gungraun_margin (0.5), or dhat_limit_pct when none names it; check_limits still holds
+# every other case to dhat_limit_pct. The margin: gungraun-runner 0.20.1 takes a rise as ((new - old) / old) * 100.0 in
+# f64 and regresses it when that is over its limit, so an exact +7 % rise reads as 7.000000000000001 and would fail a
+# 7 % limit that check_limits (exact, in integers) allows. Half a percent is far above that rounding for every
+# limit_pct from 3 to 10, so gungraun never fails a rise the gate allows; the gate stays the judge at limit_pct itself.
+# Entries for other packages, and instructions entries (gungraun gets no instruction limit), are ignored.
+dhat_limits_flag() {
+  awk -F'\t' -v package="$1" -v pct="$dhat_limit_pct" -v margin="$noise_gungraun_margin" '
+    BEGIN { limit["totalbytes"] = pct + 0; limit["totalblocks"] = pct + 0 }
+    $1 == package && ($3 in limit) && $4 + 0 > limit[$3] { limit[$3] = $4 + 0; allowed[$3] = 1 }
+    END {
+      for (m in allowed) limit[m] += margin
+      print "--dhat-limits=totalbytes=" limit["totalbytes"] "%,totalblocks=" limit["totalblocks"] "%"
+    }' "$2"
+}
+
+# noise_allowances <package> <read_noise output>: one line per entry of <package>, in file order, saying which metric
+# of which case may rise how far and why; the gate prints them before it compares the package. Prints nothing for a
+# package without entries.
+noise_allowances() {
+  awk -F'\t' -v package="$1" '
+    BEGIN { name["totalbytes"] = "DHAT total bytes"; name["totalblocks"] = "DHAT total blocks"; name["instructions"] = "Callgrind instructions" }
+    $1 == package { print "bench-gate: " package ": bench-noise.toml allows " $2 " a " name[$3] " rise of up to +" $4 " %: " $5 }' "$2"
+}
+
 # check_compared <package> <base sha> <base_benchmarks output> <read_removed output> <log of the working-tree run>:
 # reports each benchmark of the run as compared or new, each base benchmark gone from the run as removed on purpose
 # (listed for <package>) or not compared, and each listed entry that still runs (stale) or ran at neither revision
 # (deletable; also a ::notice annotation under GitHub Actions). A base benchmark is compared when its Callgrind
 # Instructions line has numbers on both sides; it must also still report each limited DHAT metric it reported at the
-# base. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT metric, or a stale entry.
+# base. A benchmark of the run, new or compared, that measured 0 Callgrind instructions never entered its benchmark
+# function (Callgrind counts from its entry), typically because the compiler folded a call whose result it could
+# compute; it measures nothing. Returns 1 when the run fell short: a base benchmark not compared or missing a DHAT
+# metric, a benchmark that measured 0 instructions, or a stale entry.
 check_compared() {
   awk -v package="$1" -v base_sha="$2" -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
     function short(why) { print "bench-gate: " package ": " why; bad = 1 }
@@ -200,6 +376,10 @@ check_compared() {
     }
     function finish(   line, n, i, m) {
       if (id == "") return
+      if (core != "") {
+        sides(core)
+        if (side_new == "0") short(id " measured 0 Callgrind instructions: its benchmark function never ran, so it measures nothing (was its call folded away?)")
+      }
       if (!(id in base)) {
         note(id " is new, not compared")
       } else {
@@ -216,7 +396,10 @@ check_compared() {
         }
         n = split(dhat_needed[id], m, ",")
         for (i = 1; i <= n; i++) {
-          if (!(m[i] in dhat)) short(id " reported DHAT " m[i] " at " base_sha ", but the working tree does not")
+          if (m[i] in dhat) sides(dhat[m[i]])
+          if (!(m[i] in dhat) || side_new !~ /^[0-9]+$/) {
+            short(id " reported DHAT " m[i] " at " base_sha ", but the working tree does not")
+          }
         }
       }
       id = ""
@@ -229,18 +412,7 @@ check_compared() {
       split($0, entry, "\t")
       if (entry[1] == package) { reason[entry[2]] = entry[3]; listed[++nlisted] = entry[2] }
       next
-    }
-    $0 ~ header_re {
-      finish(); id = benchmark_id($0); seen[id] = 1; headers++; tool = "CALLGRIND"; core = ""; split("", dhat)
-      next
-    }
-    /^Gungraun result:/ { finish(); next }
-    id != "" && $0 ~ headline_re { tool = tool_of($0); next }
-    id != "" && tool == "CALLGRIND" && core == "" && /^[[:space:]]+Instructions:/ { core = $0 }
-    id != "" && tool == "DHAT" && /^[[:space:]]+Total (bytes|blocks):/ {
-      sides($0)
-      if (side_new ~ /^[0-9]+$/) dhat[field_of($0)] = 1
-    }
+    }'"$scan_awk"'
     END {
       finish()
       expected = 0
@@ -268,6 +440,168 @@ check_compared() {
       if (nbase > 0) print "bench-gate: " package ": " (compared + 0) " of " nbase " benchmarks at " base_sha " compared"
       exit bad
     }' "$3" "$4" "$5"
+}
+
+# check_worker_calls <checkout> <package> <cases.rs> <gungraun benches dir> [<saved baseline>]: every `worker:` case of
+# <cases.rs> ran its worker function exactly once in its last run (`cargo xtask worker-calls`, read from the Callgrind
+# output; with <saved baseline>, from the files `--save-baseline=<saved baseline>` wrote instead); a setup or a drop that
+# also ran it would inflate the case. Returns 1 when one did not, so the comparison is incomplete.
+check_worker_calls() {
+  local status=0
+  local -a saved=()
+  if [[ -n "${5:-}" ]]; then saved=(--saved-baseline "$5"); fi
+  (cd "$1" && cargo run --locked --quiet -p xtask -- worker-calls "${saved[@]}" "$3" "$4") || status=$?
+  if ((status != 0)); then
+    echo "bench-gate: $2: a worker: case did not run its worker function exactly once (worker-calls exit $status)"
+    return 1
+  fi
+}
+
+# check_limits <package> <base_benchmarks output> <log of the working-tree run> [<read_noise output>]: applies the
+# limits of the header comment to each benchmark of the run that also ran at the base: Callgrind instructions, and the
+# DHAT metrics the base reported, each case against its own limit. With <read_noise output>, a metric of a case that
+# an entry for <package> lists may rise up to the entry's limit_pct; a rise over +2 % within it is a notice, a rise over
+# it (or any rise from 0) a regression, for instructions only when it is also over +16 instructions (else a notice).
+# Every other metric and case keeps the global limits; entries for other packages are ignored. Prints each regression
+# as `old -> new (+change, +percent)` with the rule it broke, and each rise over +2 % that the +16-instruction floor or
+# an allowance let through as a notice; both are also annotations under GitHub Actions. A rise within the percentage,
+# or a fall, prints nothing (GitHub shows at most 10 annotations of a kind per step, so only meaningful ones are made).
+# Returns 4 when a value it has to compare cannot be read (fail closed) and something also regressed, 1 when only a
+# value cannot be read or the allowances cannot be read, 3 when only something regressed, else 0.
+check_limits() {
+  local -a files=("$2" "$3")
+  if (($# >= 4)); then files=("$2" "$4" "$3"); fi # the allowances are read in BEGIN, before the log
+  awk -v package="$1" -v ir_pct="$ir_limit_pct" -v ir_abs="$ir_limit_abs" -v dhat_pct="$dhat_limit_pct" \
+    -v with_noise="$(($# >= 4))" -v header_re="$header_re" -v headline_re="$headline_re" "$benchmark_awk"'
+    function annotate(level, message) {
+      if (ENVIRON["GITHUB_ACTIONS"] != "true") return
+      gsub(/%/, "%25", message)
+      print "::" level " title=bench-gate::" message
+    }
+    function change(old, new,   d) {
+      d = new - old
+      return old " -> " new " (+" d ", " (old > 0 ? sprintf("+%.2f %%", d * 100 / old) : "from 0") ")"
+    }
+    # old and new are numbers. A rise over pct percent regresses when it is also over floor instructions (floor < 0:
+    # no floor); one the floor waived is a notice; anything else prints nothing.
+    function judge(metric, old, new, pct, floor,   d, message) {
+      d = new - old
+      if (d <= 0 || d * 100 <= pct * old) return
+      if (floor < 0 || d > floor) {
+        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over " (floor < 0 ? "+" pct " %" : "both +" pct " % and +" floor " instructions")
+        regressed = 1
+        print "bench-gate: " message
+        annotate("error", message)
+      } else {
+        message = package ": notice: " id ": " metric " " change(old, new) ", over +" pct " % but not over +" floor " instructions, so not a regression"
+        print "bench-gate: " message
+        annotate("notice", message)
+      }
+    }
+    # A metric that a bench-noise.toml entry lists: a rise over pct but not over limit percent is a notice; a rise over
+    # limit (any rise from 0) regresses when it is also over floor instructions (floor < 0: no floor, as for DHAT), and
+    # is a notice when the floor waived it; anything else prints nothing.
+    function judge_allowed(metric, old, new, pct, limit, floor,   d, message) {
+      d = new - old
+      if (d <= 0 || d * 100 <= pct * old) return
+      if (d * 100 <= limit * old) {
+        message = package ": notice: " id ": " metric " " change(old, new) ", over +" pct " % but within its +" limit " % allowance (bench-noise.toml), so not a regression"
+        print "bench-gate: " message
+        annotate("notice", message)
+      } else if (floor < 0 || d > floor) {
+        message = package ": REGRESSION " id ": " metric " " change(old, new) ", over " (floor < 0 ? "its +" limit " % allowance (bench-noise.toml)" : "both its +" limit " % allowance (bench-noise.toml) and +" floor " instructions")
+        regressed = 1
+        print "bench-gate: " message
+        annotate("error", message)
+      } else {
+        message = package ": notice: " id ": " metric " " change(old, new) ", over its +" limit " % allowance (bench-noise.toml) but not over +" floor " instructions, so not a regression"
+        print "bench-gate: " message
+        annotate("notice", message)
+      }
+    }
+    function unreadable(what, line) {
+      sub(/^[[:space:]]+/, "", line); gsub(/[[:space:]]+/, " ", line)
+      print "bench-gate: " package ": " id ": cannot read " what ", so its limits cannot be applied: " line
+      bad = 1
+    }
+    function finish(   n, i, m, metric) {
+      if (id == "" || !(id in base)) { id = ""; return }
+      if (core == "") {
+        unreadable("a Callgrind Instructions line", "(none)")
+      } else {
+        sides(core)
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          if ((id, "instructions") in allowance) {
+            judge_allowed("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, allowance[id, "instructions"], ir_abs)
+          } else {
+            judge("Callgrind instructions", side_old + 0, side_new + 0, ir_pct, ir_abs)
+          }
+        } else {
+          unreadable("the Callgrind Instructions line", core)
+        }
+      }
+      n = split(dhat_needed[id], m, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(m[i] in dhat)) { unreadable("DHAT " m[i], "(none)"); continue }
+        sides(dhat[m[i]])
+        if (side_new ~ /^[0-9]+$/ && side_old ~ /^[0-9]+$/) {
+          metric = tolower(m[i]); gsub(/ /, "", metric) # Total blocks -> totalblocks, as bench-noise.toml names it
+          if ((id, metric) in allowance) {
+            judge_allowed("DHAT " tolower(m[i]), side_old + 0, side_new + 0, dhat_pct, allowance[id, metric], -1)
+          } else {
+            judge("DHAT " tolower(m[i]), side_old + 0, side_new + 0, dhat_pct, -1)
+          }
+        } else {
+          unreadable("DHAT " m[i], dhat[m[i]])
+        }
+      }
+      id = ""
+    }
+    BEGIN {
+      ir_pct += 0; ir_abs += 0; dhat_pct += 0 # numbers, never strings, in every comparison
+      # The allowances of <package>, ARGV[2] when given: read here, then skipped as input. Unreadable: fail closed.
+      if (with_noise) {
+        noise_file = ARGV[2]; ARGV[2] = ""
+        while ((got = (getline line < noise_file)) > 0) {
+          split(line, f, "\t")
+          if (f[1] == package) allowance[f[2], f[3]] = f[4] + 0
+        }
+        if (got < 0) {
+          print "bench-gate: " package ": cannot read the bench-noise.toml allowances (" noise_file "), so its limits cannot be applied"
+          bad = 1
+          exit
+        }
+        close(noise_file)
+      }
+    }
+    FILENAME == ARGV[1] {
+      if ($0 != "") { split($0, f, "\t"); base[f[1]] = 1; dhat_needed[f[1]] = f[2] }
+      next
+    }'"$scan_awk"'
+    END { finish(); exit bad ? (regressed ? 4 : 1) : (regressed ? 3 : 0) }' "${files[@]}"
+}
+
+# judge_run <package> <base sha> <declared ids> <base_benchmarks output> <read_removed output> <log> [<read_noise
+# output>]: checks one working-tree run that was compared against the base: check_run, check_compared and check_limits
+# (given the bench-noise.toml allowances when there is a 7th argument), each printing its findings. Returns 4 when the
+# comparison fell short (any check found something it could not compare or read) and a limit was also exceeded, 1 when
+# it only fell short, 3 when a limit was only exceeded, else 0. The caller reports both an INCOMPLETE comparison and a
+# REGRESSION for 4.
+judge_run() {
+  local short=0 regressed=0 verdict=0
+  check_run "$1 (working tree)" "$3" "$6" || short=1
+  check_compared "$1" "$2" "$4" "$5" "$6" || short=1
+  check_limits "$1" "$4" "$6" "${@:7:1}" || verdict=$?
+  case "$verdict" in
+    0) ;;
+    3) regressed=1 ;;
+    4) short=1 regressed=1 ;;
+    *) short=1 ;;
+  esac
+  if ((short && regressed)); then return 4; fi
+  if ((short)); then return 1; fi
+  if ((regressed)); then return 3; fi
+  return 0
 }
 
 # The [package] name in Cargo.toml $1, tolerating spacing and comments; prints nothing if there is none.
@@ -323,6 +657,63 @@ renamed_packages() {
   done
 }
 
+# workspace_members <tree>: the `members` of the [workspace] table in <tree>/Cargo.toml, one per line as written. Reads
+# "..." and '...' strings in a one-line or multi-line array, skipping comments. Entries are paths, not glob patterns:
+# Paperline lists every member, and a pattern would match no member here, so the switch below is refused, not guessed.
+workspace_members() {
+  awk '
+    /^[[:space:]]*\[/ && !in_array { workspace = ($0 ~ /^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\][[:space:]]*(#.*)?$/); next }
+    workspace && !in_array && /^[[:space:]]*members[[:space:]]*=/ { in_array = 1; sub(/^[^=]*=/, "") }
+    in_array {
+      while (match($0, /"[^"]*"|\047[^\047]*\047|#|\]/)) {
+        token = substr($0, RSTART, RLENGTH)
+        $0 = substr($0, RSTART + RLENGTH)
+        if (token == "#") break
+        if (token == "]") exit
+        print substr(token, 2, length(token) - 2)
+      }
+    }
+  ' "$1/Cargo.toml"
+}
+
+# only_package <tree> <package>: checks BENCH_GATE_ONLY_PACKAGE=<package> (see the header comment) against the working
+# tree <tree>. Returns 2, saying why on stderr, when the switch is refused: in any CI job but guardrails (an allowlist,
+# so a renamed bench-gate job is refused too), in a CI step (GITHUB_ACTIONS set) with no GITHUB_JOB, or for a <package>
+# that is not a workspace member of <tree>, has no benches/cases.rs, or has no gungraun bench (gungraun_packages).
+only_package() {
+  local tree=$1 package=$2 job=${GITHUB_JOB:-} member dir=""
+  # shellcheck disable=SC2034 # filled by gungraun_packages through a nameref; only gungraun_dirs is read here
+  local -a gungraun_names=()
+  local -A gungraun_dirs=()
+  if [[ -z "$job" && -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is refused: GITHUB_ACTIONS is set but GITHUB_JOB is empty, so this CI step cannot show it is the guardrails job; only a local run and the guardrails job (scripts/guardrail-selftest.sh) may restrict the gate" >&2
+    return 2
+  fi
+  if [[ -n "$job" && "$job" != guardrails ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is refused in the CI $job job (GITHUB_JOB=$job): only a local run and the guardrails job (scripts/guardrail-selftest.sh) may restrict the gate; every other job compares every crate" >&2
+    return 2
+  fi
+  while IFS= read -r member; do
+    if [[ -f "$tree/$member/Cargo.toml" && "$(package_name "$tree/$member/Cargo.toml")" == "$package" ]]; then
+      dir=${member%/}
+      break
+    fi
+  done < <(workspace_members "$tree")
+  if [[ -z "$dir" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package is not a member of the workspace in $tree/Cargo.toml" >&2
+    return 2
+  fi
+  if [[ ! -f "$tree/$dir/benches/cases.rs" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package: $dir has no benches/cases.rs" >&2
+    return 2
+  fi
+  gungraun_packages "$tree" gungraun_names gungraun_dirs
+  if [[ -z "${gungraun_dirs[$package]:-}" ]]; then
+    echo "bench-gate: BENCH_GATE_ONLY_PACKAGE=$package: $dir has no benches/gungraun.rs, so there is no gungraun bench to compare" >&2
+    return 2
+  fi
+}
+
 # Sourced by scripts/tests/bench-gate.test.sh: define the functions above, run nothing.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
@@ -337,6 +728,12 @@ done < <(compgen -e)
 
 base_rev=${1:?usage: scripts/bench-gate.sh <base-rev>}
 root=$(git rev-parse --show-toplevel)
+# The guardrail self-test's switch (header comment), checked before anything is built or printed.
+only=${BENCH_GATE_ONLY_PACKAGE:-}
+if [[ -n "$only" ]]; then
+  only_package "$root" "$only" || exit 2
+  echo "bench-gate: restricted to $only (guardrail self-test only)"
+fi
 work=$(mktemp -d)
 # shellcheck disable=SC2329 # invoked by trap EXIT; shellcheck 0.11 misses trap use when the script ends in exit
 cleanup() {
@@ -351,6 +748,12 @@ trap cleanup EXIT
 removed="$work/removed.tsv"
 : >"$removed"
 if [[ -e "$root/bench-removed.toml" ]] && ! read_removed "$root/bench-removed.toml" >"$removed"; then
+  exit 1
+fi
+# The per-case allowances, read from the working tree like the removals, before anything is built.
+noise="$work/noise.tsv"
+: >"$noise"
+if [[ -e "$root/bench-noise.toml" ]] && ! read_noise "$root/bench-noise.toml" >"$noise"; then
   exit 1
 fi
 
@@ -383,6 +786,16 @@ for package in "${head_packages[@]}"; do
   in_head[$package]=1
 done
 check_removed_packages "$removed" "${head_packages[@]}" || exit 1
+# Every bench-noise.toml entry is checked against the working tree, restricted or not: nothing else in a restricted
+# run mentions another package.
+mkdir "$work/noise-declared"
+while IFS= read -r package; do
+  if [[ -n "${in_head[$package]:-}" ]]; then
+    declared_cases "$root/${head_dir[$package]}/benches/cases.rs" "$work/noise-declared/$package"
+  fi
+done < <(cut -f1 "$noise" | sort -u)
+check_noise "$noise" "$work/noise-declared" || exit 1
+if [[ -n "$only" ]]; then head_packages=("$only"); fi # after the check above, which needs every package
 
 git -C "$root" worktree add --quiet --detach "$work/base" "$base_rev"
 base_sha=$(git -C "$work/base" rev-parse --short HEAD)
@@ -397,12 +810,14 @@ renames=$(renamed_packages "$work/base" "$root") || exit 1 # in the main shell, 
 while IFS=$'\t' read -r from to; do
   [[ -n "$from" ]] || continue
   head_name[$from]=$to
+  if [[ -n "$only" && "$to" != "$only" ]]; then continue; fi # not compared
   echo "bench-gate: $from (${base_dir[$from]}) is named $to in the working tree, compared as $to"
 done <<<"$renames"
 
 declare -A has_base=() # working-tree package -> 1 when <base-rev> has its bench
 for package in "${base_packages[@]}"; do
   name=${head_name[$package]:-}
+  if [[ -n "$only" && "$name" != "$only" ]]; then continue; fi # restricted: built at neither revision
   if [[ -z "$name" ]]; then
     echo "bench-gate: $package has no gungraun bench in the working tree, not compared"
     continue
@@ -441,6 +856,9 @@ for package in "${head_packages[@]}"; do
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
+    if ! check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" base; then
+      incomplete=1
+    fi
     # No base benchmarks, so nothing is compared; this still catches a stale bench-removed.toml entry.
     : >"$work/$package.base.tsv"
     if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
@@ -449,29 +867,37 @@ for package in "${head_packages[@]}"; do
     continue
   fi
   echo "bench-gate: compare $package (working tree) against base"
-  if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "${limits[@]}") 2>&1 | tee "$log"; then
+  noise_allowances "$package" "$noise"
+  dhat_flag=$(dhat_limits_flag "$package" "$noise")
+  if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "$dhat_flag") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
-      status=3
+      status=3 # a DHAT limit; check_limits names it below
     else
       echo "bench-gate: $package failed for a reason other than a regression" >&2
       exit 1
     fi
   fi
-  if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
-    incomplete=1
-  fi
-  if ! check_compared "$package" "$base_sha" "$work/$package.base.tsv" "$removed" "$log"; then
-    incomplete=1
-  fi
+  verdict=0
+  judge_run "$package" "$base_sha" "$work/$package.declared" "$work/$package.base.tsv" "$removed" "$log" "$noise" || verdict=$?
+  case "$verdict" in
+    0) ;;
+    3) status=3 ;;
+    4) status=3 incomplete=1 ;; # both summary lines print; the exit is 1
+    *) incomplete=1 ;;
+  esac
+  check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" || incomplete=1
 done
+# A restricted run says so again in its verdict, so the end of its log does not read as a full comparison.
+scope=""
+if [[ -n "$only" ]]; then scope=" (restricted to $only)"; fi
 if ((status == 3)); then
-  echo "bench-gate: REGRESSION against $base_rev" >&2
+  echo "bench-gate: REGRESSION against $base_rev$scope" >&2
 fi
 if ((incomplete)); then
-  echo "bench-gate: INCOMPLETE comparison against $base_rev: see the reasons above" >&2
+  echo "bench-gate: INCOMPLETE comparison against $base_rev$scope: see the reasons above" >&2
   exit 1
 fi
 if ((status != 3)); then
-  echo "bench-gate: no regression against $base_rev"
+  echo "bench-gate: no regression against $base_rev$scope"
 fi
 exit "$status"

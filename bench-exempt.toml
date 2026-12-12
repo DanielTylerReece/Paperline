@@ -29,6 +29,7 @@
 # invocation = 1
 # reason = "why the unnameable type exposes no unbenchmarked methods"
 
+# --- pl_bridge ---
 [[exempt_macro]]
 file = "crates/pl_bridge/src/app_info.rs"
 macro = "cxx_qt::bridge"
@@ -36,7 +37,350 @@ invocation = 1
 reason = "declares the AppInfo QObject with one READ/CONSTANT property; the generated Rust is FFI glue plus a trivial getter (AppInfo::version returns a reference to a field), so a Rust benchmark would measure nothing. C++ QObjects are benchmarked with QBENCHMARK slots (tests/cpp/*_bench.cpp); AppInfo has no C++ logic of its own to measure"
 
 [[exempt_macro]]
-file = "crates/pl_bridge/src/canvas_mesh.rs"
+file = "crates/pl_bridge/src/canvas.rs"
 macro = "cxx_qt::bridge"
 invocation = 1
-reason = "declares the opaque CanvasMesh type and three private thin wrappers: canvas_test_mesh wraps pl_render::mesh::test_mesh, which pl-render already benchmarks, and vertices/indices return slices of the wrapped mesh. A Rust benchmark would measure nothing new; the C++ side is measured by the QBENCHMARK slots in tests/cpp/tst_pagecanvas_bench.cpp"
+reason = "declares the CanvasBackend bridge; the generated Rust is FFI glue and the shared structs of the canvas. The behaviour behind it lives in pl_logic::logic::canvas (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/device.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the DeviceController bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::device (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/export.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the ExportController bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::export (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/ffi_core.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the C++-facing core functions: core start/stop and test seams; startup and shutdown are measured by P1/P2/P23 in phase F. The generated Rust is FFI glue; the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/library.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the LibraryModel bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::library (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/pairing.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the PairingController bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::pairing (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/session.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the DocumentSession bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::session (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/settings.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the SettingsModel bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::shortcuts (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/sync_status.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the SyncStatus bridge; the generated Rust is FFI glue and property accessors. The behaviour behind it lives in pl_logic::logic::pairing (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+
+[[exempt_macro]]
+file = "crates/pl_bridge/src/thumbs.rs"
+macro = "cxx_qt::bridge"
+invocation = 1
+reason = "declares the thumbnail request bridge (thumb_request and the C++ ThumbSink); the generated Rust is FFI glue. The behaviour behind it lives in pl_logic::logic::thumbs (benchmarked in crates/pl-logic/benches/cases.rs) and the C++ side is benchmarked with QBENCHMARK slots"
+# --- pl-logic ---
+# Every pub fn of pl_logic::logic and pl_logic::notify has a case in crates/pl-logic/benches/cases.rs; this entry
+# records the one event kind of a covered function that has no case of its own.
+[[exempt]]
+path = "pl_logic::logic::session::SessionDriver::on_render"
+reason = "with a Tile, Text or Links event it returns at once: the session routes those to the canvas, never to the driver. The path that does the work, the PDF's Info, is benchmarked as session_on_render_info (Task E10)"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::probe_server"
+reason = "one HTTP request; pl-sync's Auth::probe case measures it; the wrapper adds probe_view, which has its own case"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::probe_with"
+reason = "one HTTP request through the client it is given: pl-sync's Auth::probe case measures it; the rest is probe_view, which has its own case"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::ca::ca_bytes"
+reason = "one bounded read of a small local file on the blocking pool: the work is the kernel's stat, open and read, with nothing of Paperline's own to measure"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::ca::ca_fingerprint"
+reason = "a bounded read of a small local file plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures"
+
+[[exempt]]
+path = "pl_logic::logic::pairing::ca::trust_ca_file"
+reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing::ca"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::discover"
+reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::cancel_discover"
+reason = "cancels the running discovery's token and resets two view fields under its lock in O(1); nothing of its own to measure beyond device_core_view's state copy (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::choose"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::address_changed"
+reason = "one settings read and a string compare, then at most one lane command queued in O(1); the lane's work is pl-device's (benchmarked there: ssh_*), and the state mapping is covered by device_core_view (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::check"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::accept_host_key"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::forget_host_key"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::set_password"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::remove_password"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::backup"
+reason = "queues one command for the device lane (a task on the runtime) and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::cancel_backup"
+reason = "cancels the running backup's token in O(1); the backup's own end is pl-device's (benchmarked there: backup_*), and the state mapping is covered by device_core_view (Task E9)"
+
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::refresh_backups"
+reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
+
+# --- pl-bench ---
+[[exempt]]
+path = "pl_bench::rt"
+reason = "builds the tokio runtime that async benchmark cases use in their setup; it is harness code and has no product caller"
+
+[[exempt]]
+path = "pl_bench::block_on"
+reason = "drives a future inside a benchmark case; it runs inside every async case and is measured there"
+
+# --- pl-format ---
+
+# --- pl-store ---
+[[exempt]]
+path = "pl_store::paths::Paths::from_env"
+reason = "reads the process environment and creates the user's real XDG directories, which a benchmark must not do; its logic is the crate-private Paths::from_vars (tested with injected variables) plus four fsutil::private_dir calls"
+
+# --- pl-secrets ---
+[[exempt]]
+path = "pl_secrets::store::open_default"
+reason = "connects to the user's real session bus and keyring, which no benchmark may touch (keyring isolation, Task A13); its work is a few D-Bus round trips that the private-bus tests in service.rs exercise"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 1
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Service); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 2
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Collection); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 3
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Item); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+[[exempt_macro]]
+file = "crates/pl-secrets/src/proxies.rs"
+macro = "zbus::proxy"
+invocation = 4
+reason = "generates a crate-private D-Bus client proxy (org.freedesktop.Secret.Prompt); its calls are D-Bus round trips covered by the private-bus tests in service.rs, and nothing it generates is public"
+
+# --- pl-sync ---
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::new"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::with_latency"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::install"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::insert_named"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::set_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_fault"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_roots"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::fail_next_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::clear_requests"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::transport::fake::FakeTransport::peak_in_flight"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_root"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_capped"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync transport and mirror tests and the mirror benches"
+
+[[exempt]]
+path = "<pl_sync::transport::fake::FakeTransport as pl_sync::transport::Transport>::get_blob_to_cache"
+reason = "test double behind the fake feature, never in a product build; exercised by the pl-sync mirror and engine tests and the mirror benches"
+
+[[exempt]]
+path = "pl_sync::engine::SyncHandle::answered"
+reason = "loads one atomic bool (Acquire): nothing to measure; the engine's first publish sets it (G21), pinned by the engine tests"
+
+# --- pl-render ---
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::as_slice"
+reason = "returns a slice of the buffer's private pixel field: one field read, nothing to measure; a PooledBuffer is a worker's tile result (its constructor is crate-private; tests build one through the doc-hidden tiles::test_buffer)"
+
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::width"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer is a worker's tile result (its constructor is crate-private; tests build one through the doc-hidden tiles::test_buffer)"
+
+[[exempt]]
+path = "pl_render::pool::PooledBuffer::height"
+reason = "returns a private u32 field: one field read, nothing to measure; a PooledBuffer is a worker's tile result (its constructor is crate-private; tests build one through the doc-hidden tiles::test_buffer)"
+
+[[exempt]]
+path = "pl_render::profiling::tracy_layer"
+reason = "exists only with the opt-in profiling feature, which bench builds never enable; it constructs a tracing layer once at start-up and measures nothing in the product's hot paths"
+
+[[exempt]]
+path = "pl_render::pool::tiles::test_buffer"
+reason = "test helper that wraps a zeroed Vec; it exists so integration tests can size cache entries without a render"
+
+[[exempt]]
+path = "pl_render::golden::calib::fit_pen"
+reason = "developer tool (calibration fit, run by hand with examples/calib_fit.rs); each evaluation is one render_page_cpu of the page, which has its own cases (render_page_cpu_dense, render_page_cpu_pdf), and its grid search alone renders a full page 81 times, far beyond the pl-render gungraun suite budget"
+
+[[exempt]]
+path = "pl_render::golden::calib::score_pen"
+reason = "developer tool (scores a pen file against device calibration pairs without fitting; Task C11b pre-review); each call is one render_page_cpu of every page with training or held-out crops at 1404 px, which has its own cases (render_page_cpu_dense, render_page_cpu_pdf), plus the crop scores; a full-page 1404 px render per page is beyond the pl-render gungraun suite budget"
+
+# --- pl-device ---
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::new"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_iface"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_host"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_silent_delay"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one field"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_name"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one entry"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::with_resolve_delay"
+reason = "test double behind the `fake` feature, never in a product build; a builder that stores one field"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::connects"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that copies a list"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::start_times"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that copies a list"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::peak_in_flight"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
+
+[[exempt]]
+path = "pl_device::discover::FakeNetwork::lookups"
+reason = "test double behind the `fake` feature, never in a product build; a test probe that loads one atomic"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::interfaces"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::resolve"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt]]
+path = "<pl_device::discover::FakeNetwork as pl_device::discover::Network>::banner"
+reason = "test double behind the `fake` feature, never in a product build; exercised by the pl_device::discover::scan case"
+
+[[exempt_macro]]
+file = "crates/pl-device/src/ssh/templates.rs"
+macro = "include"
+invocation = 1
+reason = "includes the generated backup_lines.rs from OUT_DIR: four constants (BUNDLED_ROOTS and three command lines) written by build.rs from tablet-backup-set.toml, no functions; the lines are checked by the ssh::templates unit tests and the readonly-gate R5 scan of build.rs"
+
+# --- pl-testkit ---
+# (none: pl-testkit is test support and skipped by crate, index CA13)

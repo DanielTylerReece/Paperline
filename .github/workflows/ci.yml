@@ -35,7 +35,10 @@ env:
 jobs:
   # Timeouts are about three to four times each job's cold run on the first CI run (test 8m22s, lint 4m54s,
   # sanitizers 3m49s, bench-gate 2m13s, fmt 1m07s, the rest under a minute), so a hung step fails instead of
-  # holding a runner for GitHub's six-hour default.
+  # holding a runner for GitHub's six-hour default. M1 raised test to 45 minutes (MuPDF, dbus, the pixel tests) and
+  # bench-gate and guardrails to 90 (MuPDF and Qt in every gungraun package, and the base revision's dependencies
+  # compiled cold on every run); protocol and coverage start at 45. scripts/ci-policy.sh (run by fmt) checks every
+  # workflow file against these conventions.
   fmt:
     timeout-minutes: 15
     if: github.event_name != 'schedule'
@@ -61,6 +64,9 @@ jobs:
       - run: git ls-files -z '*.cpp' '*.h' | xargs -0 --no-run-if-empty clang-format --dry-run -Werror
       - run: scripts/check-qmlformat.sh
       - run: scripts/check-spdx.sh
+      - run: scripts/tests/privacy-scan.test.sh
+      - run: scripts/tests/ci-policy.test.sh
+      - run: scripts/ci-policy.sh .github/workflows
       - name: pre-commit hook tests
         env:
           RUSTUP_TOOLCHAIN: "1.100.1" # its throwaway repositories lie outside the checkout and its rust-toolchain.toml
@@ -79,7 +85,7 @@ jobs:
       - name: Arch packages (frozen archive date)
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-          pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -92,7 +98,7 @@ jobs:
       - run: ctest --test-dir build --output-on-failure -L lint
 
   test:
-    timeout-minutes: 30
+    timeout-minutes: 45
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
@@ -100,25 +106,156 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /var/cache/pacman/pkg
-          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-test-m1b # -m1b: saves shellcheck (F5a); a key is never re-saved
       - name: Arch packages (frozen archive date)
+        # dbus: pl-secrets tests start a private dbus-daemon (CA18). xvfb, vulkan-swrast, mesa: the gpu-labelled pixel
+        # tests (spec §15.6: CI renders with a software rasterizer). clang: libclang for mupdf-sys bindgen. shellcheck:
+        # scripts/tests/fb-capture.test.sh lints the tablet commands it pins (F5a).
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa shellcheck
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed or cut-short run still leaves its dependency builds for the next one
       - run: cargo nextest run --workspace --locked
-      - run: cargo bench --locked -p pl-render --bench divan -- --test
+      - name: Calibration tool unit tests (example targets are outside nextest's default set)
+        run: cargo nextest run --locked -p pl-render --example calib_fb --example calib_collect
+      - name: Failpoint tests (compiled out of the default run, CA18)
+        run: cargo nextest run --locked -p pl-store -p pl-sync --features pl-store/failpoints,pl-sync/failpoints
+      - name: No workspace crate turns Tracy on in a default build (C13a)
+        # The proof test branches on cfg!(feature), so it cannot see a crate that enables `profiling` by default or
+        # through feature unification (pl_bridge, E1). The resolved workspace tree must not name Tracy at all.
+        shell: bash
+        run: |
+          cargo tree --locked --workspace -e normal,features > /tmp/workspace-tree.txt
+          test -s /tmp/workspace-tree.txt
+          if grep -qi tracy /tmp/workspace-tree.txt; then echo "a default workspace build pulls in Tracy:"; grep -i tracy /tmp/workspace-tree.txt; exit 1; fi
+      - name: The opt-in profiling build links Tracy, listens on loopback only and names zones by span (C13a, C13b)
+        # profiling-vm: GitHub runners may hide invariant TSC, which aborts the plain `profiling` client (spike #4).
+        # The filterset keeps every no_tracy_client test and, from the lib, only the profiling:: unit tests.
+        run: cargo nextest run --locked -p pl-render --features profiling-vm --test no_tracy_client --lib -E 'kind(test) | test(/^profiling::/)'
+      - name: Every crate's divan harness runs each case once
+        # One cargo call for every crate with benches/divan.rs (the package name read from its [package] table), so
+        # features are resolved and dependencies built once rather than once per crate.
+        run: |
+          pkgs=()
+          for harness in crates/*/benches/divan.rs; do
+            manifest=${harness%/benches/divan.rs}/Cargo.toml
+            pkg=$(awk -F'"' '/^\[/ { inpkg = ($0 ~ /^\[package\][[:space:]]*$/) } inpkg && /^name[[:space:]]*=/ { print $2; exit }' "$manifest")
+            test -n "$pkg"
+            pkgs+=(-p "$pkg")
+          done
+          echo "divan harnesses: ${pkgs[*]}"
+          cargo bench --locked "${pkgs[@]}" --bench divan -- --test
       - run: scripts/tests/check-identity.test.sh
       - run: scripts/tests/check-spdx.test.sh
       - run: scripts/tests/check-qmlformat.test.sh
+      - run: scripts/tests/protocol-tests.test.sh
+      - run: scripts/tests/wt.test.sh
+      - run: scripts/tests/backup-crosscheck.test.sh
+      - run: scripts/tests/tablet-facts.test.sh
+      - run: scripts/tests/fb-capture.test.sh
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
+
+  coverage:
+    # Spec §15.1: line coverage ≥ 90 % for pl-format, pl-sync and pl-store (pl-model arrives in M4). Pull requests
+    # only (spec §16.3). One leg per crate, fail-fast off, so a crate under 90 % never hides another's result. Each
+    # crate is measured with its own tests; every other workspace member is excluded from its report, so one crate's
+    # tests cannot count as coverage of another's lines (the list comes from cargo metadata each run and is keyed on
+    # package names, so neither a new dependency nor a renamed directory changes what a report holds). The report is
+    # llvm-cov's per-file table with a TOTAL row.
+    name: coverage (${{ matrix.crate }})
+    timeout-minutes: 45
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: pl-format
+            features: ""
+          - crate: pl-store
+            features: failpoints
+          - crate: pl-sync
+            features: fake,failpoints
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libclang (pl-sync's dev-dependency pl-testkit builds MuPDF, whose -sys crate runs bindgen)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - run: rustup toolchain install && rustup component add llvm-tools
+      - name: cargo-nextest 0.9.151 and cargo-llvm-cov 0.9.2 (checksum-verified release binaries)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz
+          echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check --strict -
+          curl -sSfL -o "$RUNNER_TEMP/llvm-cov.tar.gz" https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          echo "1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$RUNNER_TEMP/bin"
+          test -x "$RUNNER_TEMP/bin/cargo-nextest" && test -x "$RUNNER_TEMP/bin/cargo-llvm-cov"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.crate }} # one cache per leg: the legs build different crates and features
+          cache-on-failure: true # a leg under 90 % still keeps its instrumented dependency builds (MuPDF)
+      - name: ${{ matrix.crate }} ≥ 90 % lines
+        env:
+          CRATE: ${{ matrix.crate }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          jq -e --arg p "$CRATE" 'any(.packages[]; .name == $p)' <<<"$meta" >/dev/null || { echo "coverage: no workspace package $CRATE" >&2; exit 1; }
+          others=$(jq -r --arg p "$CRATE" '.workspace_root as $r | [.packages[] | select(.name != $p) | .manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($r + "/")] | join("|")' <<<"$meta")
+          IFS='|' read -ra dirs <<<"$others"
+          for d in "${dirs[@]}"; do
+            [[ "$d" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || { echo "coverage: unexpected member directory '$d'" >&2; exit 1; }
+          done
+          echo "excluded from the $CRATE report: $others"
+          cargo llvm-cov nextest --locked -p "$CRATE" ${FEATURES:+--features "$FEATURES"} --summary-only --ignore-filename-regex "/($others)/" --fail-under-lines 90
+
+  protocol:
+    # Spec §15.5: the container tests against the pinned rmfakecloud image, on the bare runner with docker (FakeCloud
+    # publishes on 127.0.0.1 and bind-mounts its data directory, so the engine and the tests share a host). The build
+    # host has no container engine (decision #21), so this job is where they run (scripts/protocol-tests.sh: the
+    # pl-sync protocol suite from B7 and pl-testkit's container tests from B1). F1a keeps the job.
+    timeout-minutes: 45
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    env:
+      # GitHub's Ubuntu runners also carry a rootless podman, which engine detection would try first.
+      PAPERLINE_CONTAINER_ENGINE: docker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libclang (pl-testkit builds MuPDF, whose -sys crate runs bindgen)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - run: rustup toolchain install
+      - name: cargo-nextest 0.9.151 (checksum-verified release binary)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz
+          echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: docker version --format '{{.Server.Version}}'
+      - name: Tests of the runner script (test doubles; no engine, no build)
+        run: scripts/tests/protocol-tests.test.sh
+      - name: Protocol suite and pl-testkit container tests (the script pulls the pinned image)
+        # scripts/protocol-tests.sh pulls pl-testkit's cloud::IMAGE (read from its source) with a deadline and three tries,
+        # then runs the pl-sync protocol suite and pl-testkit's container tests one test process at a time (B1 review: each
+        # process keeps its own registry of the loopback ports its containers hold).
+        run: scripts/protocol-tests.sh
 
   sanitizers:
     timeout-minutes: 30
@@ -130,8 +267,9 @@ jobs:
     env:
       ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-      # No CXXFLAGS here: PAPERLINE_SANITIZE hands the sanitizer flags to the bridge C++ that cargo
-      # compiles through CXXFLAGS_<target triple> (corrosion_set_env_vars in CMakeLists.txt).
+      # No CFLAGS or CXXFLAGS here: PAPERLINE_SANITIZE hands the sanitizer flags to what cargo compiles with
+      # the cc crate, the bridge C++ through CXXFLAGS_<target triple> and the C of the -sys crates (MuPDF)
+      # through CFLAGS_<target triple> (corrosion_set_env_vars in CMakeLists.txt).
     steps:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -140,7 +278,7 @@ jobs:
       - name: Arch packages (frozen archive date)
         run: |
           echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-          pacman -Syyuu --noconfirm --needed git rustup cmake ninja qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -151,27 +289,29 @@ jobs:
       - run: ctest --test-dir build-asan --output-on-failure -LE lint
 
   bench-gate:
-    timeout-minutes: 30
+    timeout-minutes: 90
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      # Valgrind turns ASLR off with personality(2); Docker's default seccomp profile refuses that call, and
+      # Callgrind counts can then differ between two runs of the same code.
+      options: --security-opt seccomp=unconfined
     steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-bench
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja clang valgrind dbus qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: valgrind, and GNU awk as awk
-        # scripts/bench-gate.sh reads Cargo.toml with POSIX bracket expressions ([[:space:]]); the runner's
-        # default awk is mawk, so put gawk first on PATH for the steps that follow.
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind gawk
-          mkdir -p "$RUNNER_TEMP/gawk-bin"
-          ln -sf /usr/bin/gawk "$RUNNER_TEMP/gawk-bin/awk"
-          echo "$RUNNER_TEMP/gawk-bin" >> "$GITHUB_PATH"
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - run: rustup toolchain install
-      # This also caches target/bench-gate-base, where scripts/bench-gate.sh builds the base revision. Kept on
-      # purpose: rust-cache keeps only external dependencies in nested target dirs, so the base build starts
-      # with its dependencies compiled, and workspace crates rebuild from the fresh worktree regardless. The
-      # cost is a second copy of those dependencies in the cache, never a wrong comparison.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install --locked gungraun-runner --version 0.20.1
       - name: Compare against the base commit
@@ -186,6 +326,9 @@ jobs:
             base=$(git rev-parse HEAD^)
           fi
           scripts/bench-gate.sh "$base"
+      - name: Keep the base revision's build out of the cache
+        if: always()
+        run: rm -rf target/bench-gate-base
 
   bench-coverage:
     timeout-minutes: 15
@@ -203,10 +346,21 @@ jobs:
     # The M0 exit criteria (spec §18.2) proven in a throwaway clone: every guard (pre-commit hook, history scan, bench
     # gate, bench coverage, identity check) passes good input and fails bad input, including a +5 % instruction
     # regression. The self-test commits only empty or refused changes, so it needs no formatter.
-    timeout-minutes: 30
+    timeout-minutes: 90
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --security-opt seccomp=unconfined # valgrind: see the bench-gate job
     steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-guardrails
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja clang valgrind dbus qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the self-test runs scripts/scan-history.sh, which refuses a shallow clone
@@ -214,13 +368,7 @@ jobs:
           # request's own head rather than GitHub's merge commit.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: valgrind, and GNU awk as awk
-        # scripts/bench-gate.sh, which the self-test runs, needs GNU awk: see the bench-gate job.
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind gawk
-          mkdir -p "$RUNNER_TEMP/gawk-bin"
-          ln -sf /usr/bin/gawk "$RUNNER_TEMP/gawk-bin/awk"
-          echo "$RUNNER_TEMP/gawk-bin" >> "$GITHUB_PATH"
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see the fmt job
       - name: bench-gate parsing tests (synthetic gungraun output and bench-removed.toml; bash and awk only)
         run: |
           [[ "$(awk --version 2>&1)" == "GNU Awk "* ]] || { echo "guardrails: awk on PATH is not GNU awk" >&2; exit 1; }
@@ -233,8 +381,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
           echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install
-      # This also caches target/guardrail-selftest, where the self-test builds its clone (and, under it, the bench
-      # gate's base revision): see the bench-gate job for why a nested target dir is safe to cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install --locked gungraun-runner --version 0.20.1
       - name: Local git identity
@@ -246,6 +392,9 @@ jobs:
         run: |
           [[ "$(awk --version 2>&1)" == "GNU Awk "* ]] || { echo "guardrails: awk on PATH is not GNU awk" >&2; exit 1; }
           scripts/guardrail-selftest.sh
+      - name: Keep the self-test's clone build out of the cache
+        if: always()
+        run: rm -rf target/guardrail-selftest
 
   secrets:
     timeout-minutes: 10
