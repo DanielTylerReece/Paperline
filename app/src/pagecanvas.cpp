@@ -812,11 +812,26 @@ void PageCanvas::refreshStatus()
     const QSizeF page = pageSize();
     if (page != m_lastPageSize) {
         const bool first = m_lastPageSize.isEmpty();
+        // E13: a view scrolled to the page's bottom edge (a backward page flip, or the user)
+        // keeps it when the page's size arrives late or changes, instead of refitting to the top.
+        const bool bottom = !first && showsBottomEdge(m_lastPageSize);
         m_lastPageSize = page;
         if (!first) {
             refit(); // the session described the page: its size changed
+            if (bottom) {
+                m_center.setY(page.height()); // clamped to the bottom edge
+                viewChanged(false);
+            }
         }
     }
+}
+
+bool PageCanvas::showsBottomEdge(QSizeF page) const
+{
+    // Scrolled down (the top edge is above the view) until the bottom edge sits at its padding.
+    const qreal top = pageToItem(QPointF(0.0, 0.0)).y();
+    const qreal bottom = pageToItem(QPointF(0.0, page.height())).y();
+    return top < kPadY - 0.5 && std::abs(bottom - (height() - kPadY)) < 0.5;
 }
 
 void PageCanvas::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
@@ -1216,6 +1231,12 @@ void PageCanvas::updatePolish()
 const TextLayoutEngine &PageCanvas::textLayout() const
 {
     return m_text;
+}
+
+bool PageCanvas::typedTextCurrent() const
+{
+    return m_textKey.present && !m_textKey.hidden && m_textKey.page == m_page
+        && m_textKey.session == m_sessionId && !m_text.layouts().empty();
 }
 
 QHash<std::int32_t, QPointF> PageCanvas::anchorOffsets() const
@@ -2139,8 +2160,7 @@ void PageCanvas::syncOverlays()
     // the GUI thread is blocked), at most 512 per page (E10).
     const rust::Vec<paperline::bridge::TextHitPod> typed
         = m_backend->text_find_hits(quint32(m_page));
-    const bool typedShown = !typed.empty() && m_textKey.present && !m_textKey.hidden
-        && m_textKey.page == m_page && m_textKey.session == m_sessionId;
+    const bool typedShown = !typed.empty() && typedTextCurrent();
     std::size_t findHash = hashQuads(find) ^ find.size();
     if (typedShown) {
         findHash = qHashMulti(findHash,

@@ -12,6 +12,7 @@
 
 #include "canvasinput.h"
 #include "pagecanvas.h"
+#include "pl_bridge/src/settings.cxxqt.h"
 #include "test_main.h"
 #include "textlayout.h"
 
@@ -24,6 +25,11 @@ namespace {
 // of "Paperline seam page <n>" (18 pt, 48 pt in, its baseline 72 pt below the top) and, on page 1,
 // an https link at 100-120 pt and a page link at 140-160 pt below the top, 48-300 pt across.
 const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
+// The dense-text PDF a seam library adds with the seed bit kWithDenseText (E13 review M10;
+// crates/pl_bridge/src/app_core/seams.rs pins both): one page of 260 lines of 1,000 characters,
+// just under CA46's 262,144 characters per page.
+constexpr quint64 kWithDenseText = quint64(1) << 60;
+const char *const kSeamDense = "73f77caf-2489-4acd-9457-7d9d50f37210";
 constexpr qreal kUnitsPerPt = 226.0 / 72.0;
 
 class InputCanvas : public PageCanvas
@@ -102,7 +108,7 @@ class BenchCanvasInput : public QObject
 private slots:
     void initTestCase()
     {
-        QVERIFY(paperline::bridge::seam_library(9, 1, 1, 0, 0));
+        QVERIFY(paperline::bridge::seam_library(9 | kWithDenseText, 1, 1, 0, 0));
         const quint64 pdf = paperline::bridge::seam_session(kSeamPdf9);
         QVERIFY(pdf != 0);
         m_window.resize(800, 600);
@@ -352,6 +358,107 @@ private slots:
             }
         }
         QCOMPARE(open, 4);
+    }
+
+    void bench_openableUrl()
+    {
+        const QUrl mail(QStringLiteral(
+            "mailto:x@example.org?attach=/a/b&subject=Hi&X-Unknown=1&body=b&cc=y@example.org"));
+        QUrl open;
+        QBENCHMARK {
+            open = CanvasInput::openableUrl(mail);
+        }
+        QCOMPARE(
+            open, QUrl(QStringLiteral("mailto:x@example.org?subject=Hi&body=b&cc=y@example.org")));
+    }
+
+    void bench_onCharacterBox()
+    {
+        const QRectF box(0, 0, 10, 20);
+        const std::array<QPointF, 4> points
+            = {QPointF(5, 10), QPointF(25, 10), QPointF(5, -9), QPointF(5, 40)};
+        int on = 0;
+        QBENCHMARK {
+            on = 0;
+            for (const QPointF &p : points) {
+                on += CanvasInput::onCharacterBox(p, box) ? 1 : 0;
+            }
+        }
+        QCOMPARE(on, 2);
+    }
+
+    void bench_navigationAction_chord()
+    {
+        // The second key of a two-chord binding, after its first (the defaults have none: the
+        // lookup through the effective bindings ends in "page-next" of "Ctrl+K, N").
+        auto *settings = paperline::bridge::SettingsModelBase::instance();
+        QVERIFY(settings != nullptr);
+        QCOMPARE(settings->setShortcut(QStringLiteral("page-next"), QStringLiteral("Ctrl+K, N")),
+            QString());
+        const QKeyEvent first(QEvent::KeyPress, Qt::Key_K, Qt::ControlModifier);
+        const QKeyEvent second(QEvent::KeyPress, Qt::Key_N, Qt::NoModifier);
+        QKeySequence chord;
+        QCOMPARE(CanvasInput::navigationAction(&first, &chord), QString());
+        QCOMPARE(chord.count(), 1);
+        QString action;
+        QBENCHMARK {
+            QKeySequence pressed = chord;
+            action = CanvasInput::navigationAction(&second, &pressed);
+        }
+        QCOMPARE(action, QStringLiteral("page-next"));
+        settings->resetShortcuts();
+    }
+
+    void bench_move_near_the_text_cap()
+    {
+        // E13 review M10: the head of a selection over a whole page of 260,000 characters (one
+        // text_hit and selection_quads over the range per move, on the GUI thread).
+        const quint64 dense = paperline::bridge::seam_session(kSeamDense);
+        QVERIFY(dense != 0);
+        QQuickWindow window;
+        window.resize(800, 600);
+        auto *canvas = new InputCanvas;
+        canvas->setParentItem(window.contentItem());
+        canvas->setSize(QSizeF(800, 600));
+        canvas->setSessionId(dense);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_VERIFY_WITH_TIMEOUT(canvas->backend()->page_geometry(0).valid, 10000);
+        const auto g = canvas->backend()->page_geometry(0);
+        const auto item = [&](qreal xPt, qreal yPt) {
+            return canvas->pageToItem(
+                QPointF(xPt * kUnitsPerPt - qreal(g.width) / 2.0, yPt * kUnitsPerPt));
+        };
+        // The first line's first character (1 pt text 12 pt below the top, 20 pt in), the last
+        // line's end and the middle of the page.
+        const QPointF first = item(20.3, 11.8);
+        const QPointF last = item(560, 11.8 + 2.9 * 259);
+        const QPointF middle = item(300, 11.8 + 2.9 * 130);
+        const QPointF firstPage = canvas->itemToPage(first);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            canvas->backend()->text_hit(0, float(firstPage.x()), float(firstPage.y())) >= 0, 30000);
+        const auto send
+            = [&](QEvent::Type type, QPointF at, Qt::MouseButton button, Qt::MouseButtons buttons) {
+                  QMouseEvent e(type, at, canvas->mapToScene(at), canvas->mapToGlobal(at), button,
+                      buttons, Qt::NoModifier);
+                  return type == QEvent::MouseButtonPress ? canvas->input()->press(&e)
+                                                          : canvas->input()->move(&e);
+              };
+        QVERIFY(send(QEvent::MouseButtonPress, first, Qt::LeftButton, Qt::LeftButton));
+        QVERIFY(send(QEvent::MouseMove, middle, Qt::NoButton, Qt::LeftButton));
+        bool whole = false;
+        bool consumed = true;
+        QBENCHMARK {
+            whole = !whole;
+            consumed = send(QEvent::MouseMove, whole ? last : middle, Qt::NoButton, Qt::LeftButton)
+                && consumed;
+        }
+        QVERIFY(consumed);
+        QVERIFY(canvas->input()->hasSelection());
+        QVERIFY(send(QEvent::MouseMove, last, Qt::NoButton, Qt::LeftButton));
+        QVERIFY(canvas->input()->selectedText().size() > 250000);
+        canvas->input()->cancel();
+        canvas->input()->clearSelection();
     }
 
     void bench_navigationAction()

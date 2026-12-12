@@ -11,6 +11,7 @@
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
+#include <QtGui/QKeySequence>
 #include <QtGui/QWindow>
 
 #include <compare>
@@ -19,6 +20,7 @@
 #include <vector>
 
 class PageCanvas;
+class QQuickWindow;
 class TextLayoutEngine;
 class QHoverEvent;
 class QKeyEvent;
@@ -33,20 +35,30 @@ class QWheelEvent;
 //
 // - Wheel: scrolls (pixelDelta, else 60 px per notch), Shift+wheel horizontally, Ctrl+wheel zooms
 //   about the pointer; a scroll the page edge refuses flips once to the next or previous page (the
-//   view at its top or bottom), and further refusals are ignored for 300 ms.
+//   view at its top or bottom), and refusals within 300 ms of the last flip or refusal are
+//   ignored, so one fling flips one page however long it lasts.
 // - Pinch (a touchpad's native zoom gesture, or two fingers on a touch screen) zooms about its
-//   centre; left or middle drag and one finger pan. With panLock, horizontal movement is dropped
-//   from every pan and scroll (OD-E13-1: vertical scrolling only).
+//   centre; left or middle drag and one finger pan. A one-finger tap is a click without hover (a
+//   URL is previewed first and opened by a second tap).
+// - Pan lock (OD-E13-1, vertical scrolling only): horizontal movement is dropped from every pan
+//   and scroll. A find hit beside the locked column is still shown (find wins); the view returns
+//   to the column when the find closes or the page changes, and until then a pan or scroll may
+//   move back towards the column, never past it.
 // - Keys: the §4.10 document actions page-prev, page-next, page-first, page-last, fullscreen, copy
-//   and leave-mode through the user's effective bindings (E14 adds no Shortcut for them); Up and
+//   and leave-mode through the user's effective bindings, matched as a QML Shortcut matches
+//   (multi-chord bindings, every combination the layout can mean); E14 adds no Shortcut for them.
+//   Auto-repeat pages and scrolls but never toggles fullscreen, leaves a mode or copies. Up and
 //   Down scroll 64 px and flip at the page edge like the wheel.
-// - Text: a left press on a character of the PDF text layer or of the typed text (E12's layout)
-//   starts a selection once the pointer moves 4 px; copy puts its text on the clipboard (typed text
-//   as export writes it: tabs and soft hyphens kept). Esc, a click elsewhere, a page change, a new
-//   session or a new typed-text layout clears it.
+// - Text: a left press on a character of the PDF text layer (within half its height of its box;
+//   a character without a box is none) or of the typed text (E12's layout) starts a selection
+//   once the pointer moves 4 px; copy puts its text on the clipboard (typed text as export writes
+//   it: tabs and soft hyphens kept). Esc, a click elsewhere, a page change, a new session or a new
+//   typed-text layout clears it.
 // - Links: hovering one shows the pointing hand, outlines it and reports linkHovered (the URL, or
 //   "page:<n>" with n the 1-based page number); a click (press and release within 4 px, no
-//   selection made) goes to an internal link's page or opens an http, https or mailto URL.
+//   selection made) goes to an internal link's page or opens an http, https or mailto URL (a mail
+//   link without attach or other extension fields).
+// - Fullscreen returns to the window's last windowed or maximized state, however it was entered.
 // - Find: when the session's current hit changes, the first hit of the shown page is scrolled
 //   into view (PDF quads, or typed-text rectangles from E12's layout), once that page is shown.
 class CanvasInput : public QObject
@@ -90,10 +102,21 @@ public:
 
     // Whether a link URL may be opened (CA27): http and https with a host, and mailto, only.
     static bool openable(const QUrl &url);
-    // The §4.10 document action whose effective key sequences match the event exactly:
+    // The URL a link click opens: `url` when openable, a mailto link with only its to, cc, bcc,
+    // subject and body fields (never attach or another client's extension), or empty.
+    static QUrl openableUrl(const QUrl &url);
+    // The §4.10 document action whose effective key sequences match the event exactly, as a QML
+    // Shortcut matches (every combination the keyboard layout can mean by it):
     // "page-prev", "page-next", "page-first", "page-last", "fullscreen", "copy", "leave-mode", or
     // "" (without a SettingsModel instance, the §4.10 defaults).
     static QString navigationAction(const QKeyEvent *event);
+    // The same after the keys in `chord` (the first keys of a multi-chord binding pressed so far):
+    // on a partial match `chord` becomes the keys so far and "" is returned; otherwise `chord` is
+    // cleared.
+    static QString navigationAction(const QKeyEvent *event, QKeySequence *chord);
+    // Whether a press at `point` is on the character whose box is `box` (page units): within half
+    // the box's height of it. No box (a zero-width character) is no character.
+    static bool onCharacterBox(QPointF point, const QRectF &box);
 
     // Typed text in E12's layout (page units). The character at `point`: with `nearest` false only
     // one under a laid-out line's text, with `nearest` true the nearest one (a drag's head).
@@ -136,6 +159,10 @@ private:
     };
 
     void afterPageChanged(int page);
+    void onWindowChanged(QQuickWindow *window);
+    void reveal(const QRectF &pageRect);
+    void returnToColumn();
+    qreal lockedDx(qreal dx);
     void begin(Source source);
     void end(Source source);
     void scroll(qreal dx, qreal dy);
@@ -145,13 +172,14 @@ private:
     int currentPage() const;
     int pageCount() const;
     void toggleFullscreen();
-    bool keyAction(const QString &action, bool act);
+    bool keyAction(const QString &action, bool act, bool repeat);
+    void tap(QPointF itemPoint);
 
     Link linkAt(QPointF itemPoint) const;
     void setHover(const Link &link);
+    void emitHover(const Link &link);
     void activate(const Link &link);
 
-    bool typedLaidOut() const;
     std::optional<TextPos> textAt(QPointF itemPoint, bool nearest, int domain) const;
     void setSelection(TextPos anchor, TextPos head);
 
@@ -161,7 +189,8 @@ private:
 
     std::uint8_t m_gestures = 0;
     QTimer m_wheelEnd;
-    QElapsedTimer m_lastFlip; // the last edge flip: refusals within 300 ms of it are ignored
+    // The last edge flip or ignored refusal: refusals within 300 ms of it are ignored.
+    QElapsedTimer m_lastFlip;
     int m_bottomOf = -1; // the page a backward flip shows at its bottom once it is current
 
     Drag m_drag = Drag::None;
@@ -181,10 +210,18 @@ private:
 
     bool m_pinching = false;
     bool m_touchPanning = false;
+    bool m_touchTap = false; // one finger down, not moved past the click slop
+    QPointF m_touchStart;
     qreal m_pinchDistance = 0.0;
     QPointF m_touchPoint;
 
+    // The window's last windowed or maximized state: what leaving fullscreen restores.
     QWindow::Visibility m_beforeFullscreen = QWindow::Windowed;
+    QMetaObject::Connection m_windowVisibility;
+
+    QKeySequence m_chord; // the first keys of a multi-chord binding pressed so far
+    // OD-E13-1: the pan-locked column (center x, page units) a find reveal moved the view off.
+    std::optional<qreal> m_lockColumn;
 
     bool m_revealPending = false;
     QElapsedTimer m_revealSince;

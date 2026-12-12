@@ -5,6 +5,7 @@
 #include <QtGui/QDesktopServices>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPointingDevice>
+#include <QtGui/QShortcut>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
 #include <QtTest/QSignalSpy>
@@ -196,6 +197,13 @@ class TestCanvasInput : public QObject
         return m_canvas->mapToScene(m_canvas->pageToItem(pagePoint)).toPoint();
     }
 
+    // Whether an item point is inside the canvas (a NaN point is not: QRectF::contains says it is).
+    static bool inView(QPointF itemPoint)
+    {
+        return std::isfinite(itemPoint.x()) && std::isfinite(itemPoint.y())
+            && QRectF(0, 0, kWidth, kHeight).contains(itemPoint);
+    }
+
     bool hasText(QPointF pagePoint) const
     {
         return m_canvas->backend()->text_hit(
@@ -252,6 +260,7 @@ private slots:
         if (auto *settings = paperline::bridge::SettingsModelBase::instance()) {
             settings->resetShortcuts();
         }
+        paperline::bridge::seam_canvas(rust::Str("{}"));
         delete m_canvas;
         m_windows->closeAll();
         QTRY_COMPARE(m_windows->openCount(), 0);
@@ -642,7 +651,7 @@ private slots:
             return m_canvas->pageToItem(
                 QPointF((p[0] + p[2] + p[4] + p[6]) / 4.0, (p[1] + p[3] + p[5] + p[7]) / 4.0));
         };
-        QTRY_VERIFY_WITH_TIMEOUT(QRectF(0, 0, kWidth, kHeight).contains(firstHit()), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(inView(firstHit()), 10000);
     }
 
     void typed_find_hits_are_drawn_and_scrolled_into_view()
@@ -756,6 +765,36 @@ private slots:
             QVERIFY2(!CanvasInput::openable(QUrl(QString::fromLatin1(no))), no);
         }
         QVERIFY(!CanvasInput::openable(QUrl()));
+        // A mail link opens with only its to, cc, bcc, subject and body fields (E13 review M3).
+        const auto opened = [](const char *url) {
+            return CanvasInput::openableUrl(QUrl(QString::fromLatin1(url))).toString();
+        };
+        QCOMPARE(opened("mailto:x@example.org?attach=/home/u/.ssh/id&subject=Hi&X-Unknown=1&BODY=b"
+                        "&cc=y@example.org"),
+            QStringLiteral("mailto:x@example.org?subject=Hi&BODY=b&cc=y@example.org"));
+        QCOMPARE(
+            opened("mailto:x@example.org?attach=a.pdf"), QStringLiteral("mailto:x@example.org"));
+        QCOMPARE(opened("mailto:x@example.org?Attachment=a&in-reply-to=z"),
+            QStringLiteral("mailto:x@example.org"));
+        QCOMPARE(opened("mailto:x@example.org"), QStringLiteral("mailto:x@example.org"));
+        QCOMPARE(
+            opened("https://a.example/p?attach=1"), QStringLiteral("https://a.example/p?attach=1"));
+        QCOMPARE(opened("javascript:alert(1)"), QString());
+    }
+
+    void a_press_needs_a_character_box()
+    {
+        // E13 review M4: within half the box's height of it; no box (a zero-width character) is
+        // no character, and a press there selects nothing.
+        const QRectF box(0, 0, 10, 20);
+        QVERIFY(CanvasInput::onCharacterBox({5, 10}, box));
+        QVERIFY(CanvasInput::onCharacterBox({19.9, 10}, box));
+        QVERIFY(!CanvasInput::onCharacterBox({20.1, 10}, box));
+        QVERIFY(CanvasInput::onCharacterBox({5, -9.9}, box));
+        QVERIFY(!CanvasInput::onCharacterBox({5, 30.1}, box));
+        QVERIFY(!CanvasInput::onCharacterBox({0, 0}, QRectF()));
+        QVERIFY(!CanvasInput::onCharacterBox({0, 0}, QRectF(0, 0, 0, 20)));
+        QVERIFY(!CanvasInput::onCharacterBox({qQNaN(), 0}, box));
     }
 
     void navigation_actions_name_the_bound_action()
@@ -778,6 +817,304 @@ private slots:
         QCOMPARE(action(Qt::Key_C), QString());
         QCOMPARE(action(Qt::Key_End, Qt::ShiftModifier), QString());
         QCOMPARE(action(Qt::Key_Down), QString());
+    }
+
+    void a_fling_flips_one_page_however_long_it_lasts()
+    {
+        // E13 review M1: at "page" fit every notch is refused; refusals 100 ms apart keep the
+        // quiet window open, so a one-second fling flips one page.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        QVERIFY(pageCount() >= 3);
+        QSignalSpy pages(m_session, SIGNAL(pageChanged()));
+        for (int i = 0; i < 10; ++i) {
+            wheel({400, 300}, {0, -120});
+            QTest::qWait(100);
+        }
+        QCOMPARE(pages.count(), 1);
+        QCOMPARE(sessionPage(), 1);
+        // After a pause past the window, the next fling flips again.
+        QTest::qWait(350);
+        wheel({400, 300}, {0, -120});
+        QCOMPARE(sessionPage(), 2);
+    }
+
+    void a_backward_flip_keeps_the_bottom_when_the_geometry_arrives_late()
+    {
+        // Review item 12: page 0 is not described yet when the flip shows it (the seam hides its
+        // geometry), so the view is placed at the bottom of a stand-in page; when the geometry
+        // arrives, the refit must keep the bottom edge, not jump to the top.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_canvas->fit(QStringLiteral("width"));
+        goToPage(1);
+        QTRY_COMPARE(m_canvas->page(), 1);
+        const qreal described = m_canvas->pageRect().height();
+        QVERIFY(paperline::bridge::seam_canvas(rust::Str(R"({"pageGeometryHidden": 0})")));
+        wheel({400, 300}, {0, 120}); // the top of page 1: flips back
+        QTRY_COMPARE(m_canvas->page(), 0);
+        QVERIFY(!m_canvas->backend()->page_geometry(0).valid);
+        const auto atBottom = [this] {
+            return m_canvas->pageRect().top() < 27.0
+                && std::abs(m_canvas->pageRect().bottom() - (m_canvas->height() - 28.0)) < 1.0;
+        };
+        QTRY_VERIFY(atBottom());
+        QVERIFY(std::abs(m_canvas->pageRect().height() - described) > 1.0); // the stand-in size
+        // The geometry arrives (the session's next renderReady refreshes the canvas).
+        QVERIFY(paperline::bridge::seam_canvas(rust::Str("{}")));
+        QVERIFY(QMetaObject::invokeMethod(m_canvas, "onRenderReady", Qt::DirectConnection));
+        QVERIFY(std::abs(m_canvas->pageRect().height() - described) < 1.0); // described now
+        QVERIFY(atBottom());
+        // A view that was not at the bottom still refits to the top.
+        QVERIFY(paperline::bridge::seam_canvas(rust::Str(R"({"pageGeometryHidden": 1})")));
+        goToPage(1);
+        QTRY_COMPARE(m_canvas->page(), 1);
+        QVERIFY(paperline::bridge::seam_canvas(rust::Str("{}")));
+        QVERIFY(QMetaObject::invokeMethod(m_canvas, "onRenderReady", Qt::DirectConnection));
+        QVERIFY(std::abs(m_canvas->pageRect().top() - 28.0) < 1.0);
+    }
+
+    void holding_a_key_repeats_paging_but_not_toggles_or_copies()
+    {
+        // E13 review M2: auto-repeat never toggles fullscreen, leaves a mode or copies.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        const auto press = [this](int key, Qt::KeyboardModifiers mods, bool repeat) {
+            QKeyEvent e(QEvent::KeyPress, key, mods, QString(), repeat);
+            QCoreApplication::sendEvent(m_canvas, &e);
+        };
+        const QWindow::Visibility before = m_window->visibility();
+        press(Qt::Key_F11, Qt::NoModifier, true);
+        QTest::qWait(50);
+        QCOMPARE(m_window->visibility(), before);
+        press(Qt::Key_F11, Qt::NoModifier, false);
+        QTRY_COMPARE(m_window->visibility(), QWindow::FullScreen);
+        press(Qt::Key_F11, Qt::NoModifier, true);
+        press(Qt::Key_Escape, Qt::NoModifier, true);
+        QTest::qWait(50);
+        QCOMPARE(m_window->visibility(), QWindow::FullScreen);
+        press(Qt::Key_Escape, Qt::NoModifier, false);
+        QTRY_COMPARE(m_window->visibility(), before);
+        // Copy and leave-mode with a selection.
+        const QPointF start = pdfPoint(49, 66);
+        QTRY_VERIFY_WITH_TIMEOUT(hasText(start), 10000);
+        QVERIFY(!selectBetween(start, pdfPoint(120, 66)).isEmpty());
+        QGuiApplication::clipboard()->setText(QStringLiteral("kept"));
+        press(Qt::Key_C, Qt::ControlModifier, true);
+        QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("kept"));
+        press(Qt::Key_Escape, Qt::NoModifier, true);
+        QVERIFY(m_canvas->input()->hasSelection());
+        press(Qt::Key_C, Qt::ControlModifier, false);
+        QVERIFY(QGuiApplication::clipboard()->text().startsWith(u"Paperline"));
+        // Paging repeats.
+        press(Qt::Key_PageDown, Qt::NoModifier, true);
+        press(Qt::Key_PageDown, Qt::NoModifier, true);
+        QCOMPARE(sessionPage(), 2);
+    }
+
+    void fullscreen_returns_to_the_state_it_was_entered_from()
+    {
+        // E13 review M6 and M10: fullscreen entered another way (E14, the window manager) still
+        // returns to the state before it, maximized included.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_window->showMaximized();
+        QTRY_COMPARE(m_window->visibility(), QWindow::Maximized);
+        m_window->showFullScreen();
+        QTRY_COMPARE(m_window->visibility(), QWindow::FullScreen);
+        QTest::keyClick(m_window, Qt::Key_Escape);
+        QTRY_COMPARE(m_window->visibility(), QWindow::Maximized);
+        QTest::keyClick(m_window, Qt::Key_F11);
+        QTRY_COMPARE(m_window->visibility(), QWindow::FullScreen);
+        QTest::keyClick(m_window, Qt::Key_F11);
+        QTRY_COMPARE(m_window->visibility(), QWindow::Maximized);
+        m_window->showNormal();
+        QTRY_COMPARE(m_window->visibility(), QWindow::Windowed);
+        m_window->showFullScreen();
+        QTRY_COMPARE(m_window->visibility(), QWindow::FullScreen);
+        QTest::keyClick(m_window, Qt::Key_F11);
+        QTRY_COMPARE(m_window->visibility(), QWindow::Windowed);
+    }
+
+    void pan_lock_lets_a_find_hit_show_and_returns_to_the_column()
+    {
+        // OD-E13-1 as ruled for E13 review M7: find wins over pan lock; the view returns to the
+        // locked column when the find closes or the page changes, and a pan may move back towards
+        // the column, never past it.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_canvas->fit(QStringLiteral("width"));
+        m_canvas->zoomAt(2.0, QPointF(400, 300));
+        m_canvas->scrollBy(1e6, 1e6); // the bottom right of page 1: the seam text is far away
+        QTRY_VERIFY_WITH_TIMEOUT(hasText(pdfPoint(100, 66)), 10000);
+        m_canvas->setProperty("panLock", true);
+        const qreal column = m_canvas->center().x();
+        const auto firstHit = [this] {
+            const auto quads = m_canvas->backend()->find_quads(0);
+            if (quads.empty()) {
+                return QPointF(qQNaN(), qQNaN());
+            }
+            const auto &p = quads[0].p;
+            return m_canvas->pageToItem(
+                QPointF((p[0] + p[2] + p[4] + p[6]) / 4.0, (p[1] + p[3] + p[5] + p[7]) / 4.0));
+        };
+        const auto find = [this] {
+            QMetaObject::invokeMethod(
+                m_session, "find", Q_ARG(QString, QStringLiteral("seam")), Q_ARG(bool, true));
+        };
+        const auto close = [this] { QMetaObject::invokeMethod(m_session, "closeFind"); };
+        // 1. The hit beside the column is shown.
+        find();
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->property("findIndex").toInt(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(inView(firstHit()), 10000);
+        const qreal off = m_canvas->center().x();
+        QVERIFY(off < column - 1.0);
+        // A pan further from the column is held; one back towards it stops at the column.
+        const QPoint paper(300, 450);
+        QVERIFY(!hasText(m_canvas->itemToPage(paper)));
+        drag(paper, paper + QPoint(200, 0));
+        QCOMPARE(m_canvas->center().x(), off);
+        drag(QPoint(750, 450), QPoint(20, 450));
+        QVERIFY(std::abs(m_canvas->center().x() - column) < 1e-6);
+        drag(QPoint(750, 450), QPoint(450, 450)); // locked again: no further
+        QVERIFY(std::abs(m_canvas->center().x() - column) < 1e-6);
+        // 2. Closing the find returns the view to the column.
+        close();
+        QTRY_COMPARE(m_session->property("findIndex").toInt(), 0);
+        find();
+        QTRY_VERIFY_WITH_TIMEOUT(m_canvas->center().x() < column - 1.0, 10000);
+        close();
+        QTRY_VERIFY(std::abs(m_canvas->center().x() - column) < 1e-6);
+        // 3. So does a page change.
+        find();
+        QTRY_VERIFY_WITH_TIMEOUT(m_canvas->center().x() < column - 1.0, 10000);
+        goToPage(1);
+        QTRY_COMPARE(m_canvas->page(), 1);
+        QTRY_VERIFY(std::abs(m_canvas->center().x() - column) < 1e-6);
+    }
+
+    void a_tap_clears_the_selection_and_follows_links()
+    {
+        // E13 review M8: a one-finger tap is a click without hover. An internal link is followed;
+        // a URL is previewed by the first tap and opened by a second.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        QPointingDevice *screen = QTest::createTouchDevice();
+        const auto tap = [&](QPoint at) {
+            QTest::touchEvent(m_window, screen).press(0, at);
+            QTest::touchEvent(m_window, screen).release(0, at);
+        };
+        const QPointF start = pdfPoint(49, 66);
+        QTRY_VERIFY_WITH_TIMEOUT(hasText(start), 10000);
+        QVERIFY(!selectBetween(start, pdfPoint(120, 66)).isEmpty());
+        tap(at(pdfPoint(300, 400)));
+        QVERIFY(!m_canvas->input()->hasSelection());
+        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        const QPoint uri = at(pdfPoint(174, 110));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_canvas->backend()
+                    ->link_at(0, float(pdfPoint(174, 110).x()), float(pdfPoint(174, 110).y()))
+                    .kind
+                == 2,
+            10000);
+        tap(uri);
+        QVERIFY(!hovered.isEmpty());
+        QCOMPARE(hovered.last().at(0).toString(), QStringLiteral("https://example.org/paperline"));
+        QVERIFY(m_urls.urls.isEmpty());
+        tap(uri);
+        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(QStringLiteral("https://example.org/paperline"))}));
+        tap(at(pdfPoint(174, 150)));
+        QTRY_COMPARE(sessionPage(), pageCount() - 1);
+    }
+
+    void two_fingers_after_one_keep_the_gesture_running()
+    {
+        // E13 review M8: one finger to two and back is one gesture for the canvas.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_canvas->fit(QStringLiteral("width"));
+        QPointingDevice *screen = QTest::createTouchDevice();
+        QSignalSpy gesture(m_canvas, &PageCanvas::gestureActiveChanged);
+        QTest::touchEvent(m_window, screen).press(0, {400, 400});
+        QTest::touchEvent(m_window, screen).move(0, {400, 350});
+        QTest::touchEvent(m_window, screen).stationary(0).press(1, {500, 350});
+        QTest::touchEvent(m_window, screen).move(0, {380, 350}).move(1, {520, 350});
+        QTest::touchEvent(m_window, screen).stationary(0).release(1, {520, 350});
+        QTest::touchEvent(m_window, screen).move(0, {380, 300});
+        QTest::touchEvent(m_window, screen).release(0, {380, 300});
+        QCOMPARE(gesture.count(), 2); // on once, off once
+        QVERIFY(!m_canvas->gestureActive());
+    }
+
+    void keys_match_as_a_qml_shortcut_does()
+    {
+        // E13 review M9: a two-chord binding, and shifted punctuation decided as a Shortcut on a
+        // window decides it on this platform (QKeyMapper's combinations).
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        auto *settings = paperline::bridge::SettingsModelBase::instance();
+        QCOMPARE(settings->setShortcut(QStringLiteral("page-next"), QStringLiteral("Ctrl+K, N")),
+            QString());
+        QTest::keyClick(m_window, Qt::Key_K, Qt::ControlModifier);
+        QCOMPARE(sessionPage(), 0);
+        QTest::keyClick(m_window, Qt::Key_N);
+        QCOMPARE(sessionPage(), 1);
+        // A key that continues nothing starts again: Ctrl+K, X, N is not the binding.
+        QTest::keyClick(m_window, Qt::Key_K, Qt::ControlModifier);
+        QTest::keyClick(m_window, Qt::Key_X);
+        QTest::keyClick(m_window, Qt::Key_N);
+        QCOMPARE(sessionPage(), 1);
+        // The other bindings of page-next are gone; the old ones of page-prev still work.
+        QTest::keyClick(m_window, Qt::Key_Left);
+        QCOMPARE(sessionPage(), 0);
+        // Shifted punctuation: the canvas acts exactly when a Shortcut with the same sequence
+        // fires for the same key event.
+        QWindow probe;
+        probe.resize(200, 200);
+        probe.show();
+        for (const char *binding : {"Shift+1", "!", "Shift+!"}) {
+            QCOMPARE(
+                settings->setShortcut(QStringLiteral("page-next"), QString::fromLatin1(binding)),
+                QString());
+            for (const auto &[key, mods] : {std::pair{Qt::Key_Exclam, Qt::ShiftModifier},
+                     std::pair{Qt::Key_1, Qt::ShiftModifier}}) {
+                QShortcut shortcut(QKeySequence::fromString(QString::fromLatin1(binding)), &probe);
+                QSignalSpy fired(&shortcut, &QShortcut::activated);
+                probe.requestActivate();
+                QVERIFY(QTest::qWaitForWindowActive(&probe));
+                QTest::keyClick(&probe, key, mods);
+                goToPage(0);
+                m_window->requestActivate();
+                QVERIFY(QTest::qWaitForWindowActive(m_window));
+                m_canvas->forceActiveFocus();
+                QTest::keyClick(m_window, key, mods);
+                QVERIFY2((sessionPage() == 1) == (fired.count() == 1),
+                    qPrintable(QStringLiteral("%1 with key %2: shortcut fired %3, canvas page %4")
+                            .arg(QLatin1String(binding))
+                            .arg(int(key))
+                            .arg(fired.count())
+                            .arg(sessionPage())));
+                goToPage(0);
+            }
+        }
+    }
+
+    void a_window_shortcut_never_takes_the_canvas_keys()
+    {
+        // E13 review M10: while the canvas has focus its own keys never reach a window Shortcut
+        // (E14 relies on it); keys it does not consume still do.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        QShortcut right(QKeySequence(Qt::Key_Right), m_window);
+        QShortcut esc(QKeySequence(Qt::Key_Escape), m_window);
+        QSignalSpy rightFired(&right, &QShortcut::activated);
+        QSignalSpy escFired(&esc, &QShortcut::activated);
+        QTest::keyClick(m_window, Qt::Key_Right);
+        QCOMPARE(sessionPage(), 1);
+        QCOMPARE(rightFired.count(), 0);
+        // Esc with nothing selected and no fullscreen to leave is not the canvas's.
+        QTest::keyClick(m_window, Qt::Key_Escape);
+        QCOMPARE(escFired.count(), 1);
+        // With a selection, Esc clears it and the Shortcut stays quiet.
+        goToPage(0);
+        QTRY_COMPARE(m_canvas->page(), 0);
+        const QPointF start = pdfPoint(49, 66);
+        QTRY_VERIFY_WITH_TIMEOUT(hasText(start), 10000);
+        QVERIFY(!selectBetween(start, pdfPoint(120, 66)).isEmpty());
+        QTest::keyClick(m_window, Qt::Key_Escape);
+        QVERIFY(!m_canvas->input()->hasSelection());
+        QCOMPARE(escFired.count(), 1);
     }
 };
 

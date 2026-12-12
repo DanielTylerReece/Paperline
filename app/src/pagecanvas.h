@@ -165,6 +165,9 @@ protected:
     virtual qreal tileDevicePixelRatio() const;
     // E12: the current page's typed-text layout (GUI thread; tests and E13's typed-text find hits).
     const TextLayoutEngine &textLayout() const;
+    // E13: whether textLayout() is the shown page's typed text, present and not hidden (the one
+    // test CanvasInput's typed selection and find, and the find overlay, use).
+    bool typedTextCurrent() const;
     // E12 test hooks: the anchor offsets the text layout set (GUI thread), and whether the last
     // frame drew the text node (false while hidden or without text).
     QHash<std::int32_t, QPointF> anchorOffsets() const;
@@ -209,7 +212,8 @@ private slots:
     void onSessionPageChanged();
 
 private:
-    // E13: CanvasInput reads the view and the typed-text layout state it acts on.
+    // E13: CanvasInput (owned by this canvas, not a subclass) reaches the protected hooks above
+    // (backend, setOverlay, textLayout, typedTextCurrent) and nothing else of this class.
     friend class CanvasInput;
     struct Nodes;
     struct MeshNode
@@ -226,6 +230,7 @@ private:
     void onSettled();
     void onWindowVisibility();
     void refreshStatus();
+    bool showsBottomEdge(QSizeF page) const;
     void refit();
     void clampCenter();
     void viewChanged(bool zoomChanged);

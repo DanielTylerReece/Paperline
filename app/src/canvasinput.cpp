@@ -4,11 +4,13 @@
 #include <QtCore/QLineF>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QStringList>
+#include <QtCore/QUrlQuery>
 #include <QtGui/QClipboard>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeySequence>
 #include <QtGui/QTextLayout>
+#include <QtGui/private/qkeymapper_p.h>
 #include <QtGui/qevent.h>
 #include <QtQuick/QQuickWindow>
 
@@ -17,7 +19,9 @@
 #include <climits>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "pagecanvas.h"
 #include "pl_bridge/src/settings.cxxqt.h"
@@ -178,8 +182,11 @@ CanvasInput::CanvasInput(PageCanvas *canvas)
     connect(canvas, &PageCanvas::pageChanged, this, &CanvasInput::onPageChanged);
     connect(canvas, &PageCanvas::centerChanged, this, &CanvasInput::onViewChanged);
     connect(canvas, &PageCanvas::zoomChanged, this, &CanvasInput::onViewChanged);
+    connect(canvas, &PageCanvas::panLockChanged, this, [this] { m_lockColumn.reset(); });
+    connect(canvas, &QQuickItem::windowChanged, this, &CanvasInput::onWindowChanged);
     connect(this, &CanvasInput::linkHovered, canvas, &PageCanvas::linkHovered);
     connect(this, &CanvasInput::selectionChanged, canvas, &PageCanvas::selectionChanged);
+    onWindowChanged(canvas->window());
 }
 
 // The canvas is its parent and is being destroyed: nothing here touches it.
@@ -236,6 +243,7 @@ void CanvasInput::afterPageChanged(int page)
         m_bottomOf = -1;
         m_canvas->scrollBy(0.0, kToBottom); // a backward flip shows the page's bottom edge
     }
+    returnToColumn(); // a page change ends a find's excursion from the pan-locked column
     if (m_pointerIn && m_drag == Drag::None) {
         setHover(linkAt(m_hoverPos));
     }
@@ -250,13 +258,27 @@ void CanvasInput::onViewChanged()
     }
     const Link link = linkAt(m_hoverPos);
     if (link == m_hover && link.kind != 0) {
-        const QRectF r(m_canvas->pageToItem(link.rect.topLeft()),
-            m_canvas->pageToItem(link.rect.bottomRight()));
-        emit linkHovered(link.kind == 1 ? QStringLiteral("page:%1").arg(link.page + 1) : link.uri,
-            r.normalized());
+        emitHover(link);
         return;
     }
     setHover(link);
+}
+
+void CanvasInput::onWindowChanged(QQuickWindow *window)
+{
+    disconnect(m_windowVisibility);
+    if (window == nullptr) {
+        return;
+    }
+    // The state fullscreen returns to, however fullscreen was entered (F11, E14, the window
+    // manager): the last windowed or maximized state the window had.
+    const auto track = [this](QWindow::Visibility v) {
+        if (v == QWindow::Windowed || v == QWindow::Maximized) {
+            m_beforeFullscreen = v;
+        }
+    };
+    track(window->visibility());
+    m_windowVisibility = connect(window, &QWindow::visibilityChanged, this, track);
 }
 
 // --- find (VIEW-15)
@@ -264,12 +286,57 @@ void CanvasInput::onViewChanged()
 void CanvasInput::onFindIndexChanged()
 {
     if (m_session == nullptr || m_session->property("findIndex").toInt() <= 0) {
+        // The find closed (or found nothing): the view goes back to the pan-locked column.
         m_revealPending = false;
+        returnToColumn();
         return;
     }
     m_revealPending = true;
     m_revealSince.start();
     tryReveal();
+}
+
+void CanvasInput::reveal(const QRectF &pageRect)
+{
+    // OD-E13-1: pan lock keeps the view in its column, but a find hit beside it is shown all the
+    // same (find wins). The column is remembered; the view returns to it when the find closes or
+    // the page changes, and a user pan or scroll may move back towards it (never past it).
+    const qreal x = m_canvas->center().x();
+    m_canvas->ensureVisible(pageRect);
+    if (m_canvas->panLock() && !m_lockColumn && m_canvas->center().x() != x) {
+        m_lockColumn = x;
+    }
+}
+
+void CanvasInput::returnToColumn()
+{
+    if (!m_lockColumn) {
+        return;
+    }
+    const qreal column = *std::exchange(m_lockColumn, std::nullopt);
+    if (m_canvas->panLock()) {
+        m_canvas->scrollBy((column - m_canvas->center().x()) * m_canvas->zoom(), 0.0);
+    }
+}
+
+qreal CanvasInput::lockedDx(qreal dx)
+{
+    if (!m_canvas->panLock()) {
+        return dx;
+    }
+    if (!m_lockColumn || dx == 0.0) {
+        return 0.0; // vertical scrolling only
+    }
+    // Off the column after a find: only a move back towards it, and no further.
+    const qreal toward = (*m_lockColumn - m_canvas->center().x()) * m_canvas->zoom();
+    if (toward == 0.0 || (dx > 0.0) != (toward > 0.0)) {
+        return 0.0;
+    }
+    if (std::abs(dx) >= std::abs(toward)) {
+        m_lockColumn.reset(); // back in the column
+        return toward;
+    }
+    return dx;
 }
 
 void CanvasInput::tryReveal()
@@ -289,10 +356,10 @@ void CanvasInput::tryReveal()
     const rust::Vec<QuadF> quads = m_canvas->backend()->find_quads(page);
     if (!quads.empty()) {
         m_revealPending = false;
-        m_canvas->ensureVisible(boundsOf(quads[0]));
+        reveal(boundsOf(quads[0]));
         return;
     }
-    if (!typedLaidOut()) {
+    if (!m_canvas->typedTextCurrent()) {
         return; // the typed hits' rectangles come with the layout (textLaidOut)
     }
     const auto hits = m_canvas->backend()->text_find_hits(page);
@@ -304,7 +371,7 @@ void CanvasInput::tryReveal()
         int(hits[0].paragraph), int(hits[0].start), int(hits[0].len));
     if (!rects.empty()) {
         m_revealPending = false;
-        m_canvas->ensureVisible(rects.front());
+        reveal(rects.front());
     }
 }
 
@@ -344,9 +411,7 @@ void CanvasInput::end(Source source)
 
 void CanvasInput::scroll(qreal dx, qreal dy)
 {
-    if (m_canvas->panLock()) {
-        dx = 0.0; // OD-E13-1: vertical scrolling only
-    }
+    dx = lockedDx(dx); // OD-E13-1: vertical scrolling only under pan lock
     if (dx == 0.0 && dy == 0.0) {
         return;
     }
@@ -360,6 +425,8 @@ void CanvasInput::scroll(qreal dx, qreal dy)
 void CanvasInput::edgeFlip(int direction)
 {
     if (m_lastFlip.isValid() && m_lastFlip.elapsed() < kFlipQuietMs) {
+        // The quiet window counts from the last refusal: a fling, however long, flips one page.
+        m_lastFlip.start();
         return;
     }
     const int target = currentPage() + direction;
@@ -373,7 +440,7 @@ void CanvasInput::edgeFlip(int direction)
 
 void CanvasInput::pan(QPointF delta)
 {
-    const qreal dx = m_canvas->panLock() ? 0.0 : -delta.x();
+    const qreal dx = lockedDx(-delta.x());
     const qreal dy = -delta.y();
     if (dx == 0.0 && dy == 0.0) {
         return;
@@ -429,11 +496,9 @@ void CanvasInput::toggleFullscreen()
         return;
     }
     if (w->visibility() == QWindow::FullScreen) {
-        // Back to the visibility it had before (VIEW-05).
-        const QWindow::Visibility before = m_beforeFullscreen;
-        w->setVisibility(before == QWindow::Maximized ? QWindow::Maximized : QWindow::Windowed);
+        // Back to the state it had before (VIEW-05), however fullscreen was entered.
+        w->setVisibility(m_beforeFullscreen);
     } else {
-        m_beforeFullscreen = w->visibility();
         w->setVisibility(QWindow::FullScreen);
     }
 }
@@ -501,30 +566,39 @@ bool CanvasInput::nativeGesture(QNativeGestureEvent *event)
 
 bool CanvasInput::touch(QTouchEvent *event)
 {
-    const bool over = event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel;
+    const bool cancelled = event->type() == QEvent::TouchCancel;
+    const bool over = event->type() == QEvent::TouchEnd || cancelled;
     QPointF down[2];
+    QPointF lifted; // where the last finger came up (a tap's place)
     int count = 0;
-    if (!over) {
-        for (const QEventPoint &p : event->points()) {
-            if (p.state() != QEventPoint::State::Released) {
-                if (count < 2) {
-                    down[count] = m_canvas->mapFromScene(p.scenePosition());
-                }
-                ++count;
-            }
+    for (const QEventPoint &p : event->points()) {
+        const QPointF at = m_canvas->mapFromScene(p.scenePosition());
+        if (over || p.state() == QEventPoint::State::Released) {
+            lifted = at;
+            continue;
         }
+        if (count < 2) {
+            down[count] = at;
+        }
+        ++count;
+    }
+    if (event->type() == QEvent::TouchBegin) {
+        m_touchTap = count == 1;
+        m_touchStart = down[0];
     }
     if (count >= 2) {
-        // Two fingers: the ratio of their distances zooms about their midpoint, which pans.
+        // Two fingers: the ratio of their distances zooms about their midpoint, which pans. The
+        // pinch begins before a one-finger pan ends, so the canvas's gesture runs on throughout.
+        m_touchTap = false;
         const qreal distance = QLineF(down[0], down[1]).length();
         const QPointF mid = (down[0] + down[1]) / 2.0;
-        if (m_touchPanning) {
-            m_touchPanning = false;
-            end(kTouchSource);
-        }
         if (!m_pinching) {
             m_pinching = true;
             begin(kPinchSource);
+            if (m_touchPanning) {
+                m_touchPanning = false;
+                end(kTouchSource);
+            }
         } else if (m_pinchDistance > 0.0 && distance > 0.0) {
             pan(mid - m_touchPoint);
             m_revealPending = false;
@@ -533,22 +607,52 @@ bool CanvasInput::touch(QTouchEvent *event)
         m_pinchDistance = distance;
         m_touchPoint = mid;
     } else if (count == 1) {
-        // One finger pans (from where it is when the pinch before it ended).
         if (m_pinching) {
-            m_pinching = false;
-            end(kPinchSource);
-        }
-        if (!m_touchPanning) {
+            // Two fingers to one: the pan begins before the pinch ends.
             m_touchPanning = true;
             begin(kTouchSource);
+            m_pinching = false;
+            end(kPinchSource);
+        } else if (!m_touchPanning) {
+            if (m_touchTap && QLineF(m_touchStart, down[0]).length() <= kClickSlop) {
+                return true; // not moved yet: perhaps a tap
+            }
+            // One finger pans, from where it went down.
+            m_touchTap = false;
+            m_touchPanning = true;
+            begin(kTouchSource);
+            pan(down[0] - m_touchStart);
         } else {
             pan(down[0] - m_touchPoint);
         }
         m_touchPoint = down[0];
     } else {
+        // Every finger is up, or the sequence was cancelled.
+        const bool tapped
+            = m_touchTap && !cancelled && QLineF(m_touchStart, lifted).length() <= kClickSlop;
         cancel();
+        if (tapped) {
+            tap(lifted);
+        }
     }
     return true;
+}
+
+void CanvasInput::tap(QPointF itemPoint)
+{
+    // A one-finger tap is a click without hover: it clears the selection and goes to an internal
+    // link's page. A URL is previewed first (linkHovered: VIEW-09 opens URLs after a preview) and
+    // opened by a second tap on the same link.
+    clearSelection();
+    const Link link = linkAt(itemPoint);
+    if (link.kind == 2 && !(link == m_hover)) {
+        setHover(link);
+        return;
+    }
+    if (link.kind != 0) {
+        activate(link);
+    }
+    setHover({});
 }
 
 // --- mouse
@@ -656,6 +760,7 @@ void CanvasInput::cancel()
     }
     m_pinching = false;
     m_touchPanning = false;
+    m_touchTap = false;
     m_pinchDistance = 0.0;
 }
 
@@ -705,11 +810,19 @@ void CanvasInput::setHover(const Link &link)
     if (link.kind == 0) {
         m_canvas->unsetCursor();
         m_canvas->setOverlay(PageCanvas::Overlay::LinkHover, {});
+    } else {
+        m_canvas->setCursor(Qt::PointingHandCursor);
+        m_canvas->setOverlay(PageCanvas::Overlay::LinkHover, {quadOf(link.rect)});
+    }
+    emitHover(link);
+}
+
+void CanvasInput::emitHover(const Link &link)
+{
+    if (link.kind == 0) {
         emit linkHovered(QString(), QRectF());
         return;
     }
-    m_canvas->setCursor(Qt::PointingHandCursor);
-    m_canvas->setOverlay(PageCanvas::Overlay::LinkHover, {quadOf(link.rect)});
     const QRectF r(
         m_canvas->pageToItem(link.rect.topLeft()), m_canvas->pageToItem(link.rect.bottomRight()));
     // E14's preview reads a page link as the page number the user sees (1-based).
@@ -725,8 +838,9 @@ void CanvasInput::activate(const Link &link)
         return;
     }
     const QUrl url(link.uri, QUrl::StrictMode);
-    if (openable(url)) {
-        QDesktopServices::openUrl(url);
+    const QUrl open = openableUrl(url);
+    if (!open.isEmpty()) {
+        QDesktopServices::openUrl(open);
     } else {
         // CA27: anything else is ignored; the log names the scheme only.
         qCInfo(lcCanvasInput, "a link was not opened (scheme \"%s\")",
@@ -736,34 +850,84 @@ void CanvasInput::activate(const Link &link)
 
 bool CanvasInput::openable(const QUrl &url)
 {
+    return !openableUrl(url).isEmpty();
+}
+
+QUrl CanvasInput::openableUrl(const QUrl &url)
+{
     if (!url.isValid() || url.isEmpty()) {
-        return false;
+        return {};
     }
     const QString scheme = url.scheme(); // QUrl keeps schemes in lower case
     if (scheme == u"http" || scheme == u"https") {
-        return !url.host().isEmpty();
+        return url.host().isEmpty() ? QUrl() : url;
     }
-    if (scheme == u"mailto") {
-        return !url.path().isEmpty();
+    if (scheme != u"mailto" || url.path().isEmpty()) {
+        return {};
     }
-    return false;
+    // A mail link keeps only the RFC 6068 fields a reader can see in the draft (to, cc, bcc,
+    // subject, body), never attach or a client's own extension.
+    static const QStringList kept = {QStringLiteral("to"), QStringLiteral("cc"),
+        QStringLiteral("bcc"), QStringLiteral("subject"), QStringLiteral("body")};
+    QList<std::pair<QString, QString>> items;
+    for (const auto &[name, value] : QUrlQuery(url).queryItems(QUrl::FullyEncoded)) {
+        if (kept.contains(QUrl::fromPercentEncoding(name.toUtf8()), Qt::CaseInsensitive)) {
+            items.append({name, value});
+        }
+    }
+    QUrl out = url;
+    out.setFragment(QString());
+    if (items.isEmpty()) {
+        out.setQuery(QString());
+    } else {
+        QUrlQuery query;
+        query.setQueryItems(items);
+        out.setQuery(query);
+    }
+    return out;
 }
 
 // --- keys (§4.10)
 
 QString CanvasInput::navigationAction(const QKeyEvent *event)
 {
+    QKeySequence chord;
+    return navigationAction(event, &chord);
+}
+
+QString CanvasInput::navigationAction(const QKeyEvent *event, QKeySequence *chord)
+{
+    QKeySequence none;
+    QKeySequence &prefix = chord != nullptr ? *chord : none;
     if (event == nullptr) {
+        prefix = {};
         return {};
     }
     const int key = event->key();
-    if (key == 0 || key == Qt::Key_unknown || key == Qt::Key_Shift || key == Qt::Key_Control
-        || key == Qt::Key_Alt || key == Qt::Key_Meta || key == Qt::Key_AltGr) {
-        return {};
+    if (key == Qt::Key_Shift || key == Qt::Key_Control || key == Qt::Key_Alt || key == Qt::Key_Meta
+        || key == Qt::Key_AltGr) {
+        return {}; // a modifier alone continues nothing and ends nothing
     }
-    // A keypad key counts as its main-keyboard twin.
-    const QKeySequence pressed(
-        QKeyCombination(event->modifiers() & ~Qt::KeypadModifier, Qt::Key(key)));
+    // As Qt's shortcut map matches a QML Shortcut: every key combination the layout can mean by
+    // the event (QKeyMapper::possibleKeys; a shifted symbol also as its key with Shift, a keypad
+    // key as its main-keyboard twin), after the keys of a multi-chord binding pressed so far.
+    QList<QKeyCombination> combinations = QKeyMapper::possibleKeys(event);
+    if (combinations.isEmpty() && key != 0 && key != Qt::Key_unknown) {
+        combinations.append(event->keyCombination());
+    }
+    for (qsizetype i = 0, n = combinations.size(); i < n; ++i) {
+        const QKeyCombination c = combinations.at(i);
+        if (c.keyboardModifiers() & Qt::KeypadModifier) {
+            combinations.append(
+                QKeyCombination(c.keyboardModifiers() & ~Qt::KeypadModifier, c.key()));
+        }
+    }
+    struct Bound
+    {
+        QString action;
+        QKeySequence keys;
+    };
+    std::vector<Bound> bound;
     auto *settings = paperline::bridge::SettingsModelBase::instance();
     for (const Binding &b : kNavigation) {
         const QString action = QString::fromLatin1(b.action);
@@ -778,11 +942,48 @@ QString CanvasInput::navigationAction(const QKeyEvent *event)
             }
         }
         for (const QString &k : std::as_const(keys)) {
-            const QKeySequence bound = QKeySequence::fromString(k, QKeySequence::PortableText);
-            if (!bound.isEmpty() && pressed.matches(bound) == QKeySequence::ExactMatch) {
-                return action;
+            const QKeySequence seq = QKeySequence::fromString(k, QKeySequence::PortableText);
+            if (!seq.isEmpty()) {
+                bound.push_back({action, seq});
             }
         }
+    }
+    // The keys so far plus this one; when that matches nothing, this key alone (the map starts a
+    // new sequence with it).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::optional<QKeySequence> partial;
+        for (const QKeyCombination c : std::as_const(combinations)) {
+            if (prefix.count() >= 4) {
+                break;
+            }
+            // An unused slot is combination 0 (a default QKeyCombination is Key_unknown, a key).
+            std::array<QKeyCombination, 4> keys;
+            keys.fill(QKeyCombination::fromCombined(0));
+            const int n = prefix.count();
+            for (int i = 0; i < n; ++i) {
+                keys.at(std::size_t(i)) = prefix[i];
+            }
+            keys.at(std::size_t(n)) = c;
+            const QKeySequence typed(keys[0], keys[1], keys[2], keys[3]);
+            for (const Bound &b : bound) {
+                const QKeySequence::SequenceMatch match = typed.matches(b.keys);
+                if (match == QKeySequence::ExactMatch) {
+                    prefix = {};
+                    return b.action;
+                }
+                if (match == QKeySequence::PartialMatch && !partial) {
+                    partial = typed;
+                }
+            }
+        }
+        if (partial) {
+            prefix = *partial; // the first keys of a multi-chord binding: wait for the rest
+            return {};
+        }
+        if (prefix.isEmpty()) {
+            break;
+        }
+        prefix = {};
     }
     return {};
 }
@@ -793,9 +994,15 @@ bool CanvasInput::key(QKeyEvent *event)
     if (!act && event->type() != QEvent::ShortcutOverride) {
         return false;
     }
-    const QString action = navigationAction(event);
+    // A ShortcutOverride only asks: the chord state moves on the press that follows it.
+    QKeySequence probe = m_chord;
+    QKeySequence &chord = act ? m_chord : probe;
+    const QString action = navigationAction(event, &chord);
     if (!action.isEmpty()) {
-        return keyAction(action, act);
+        return keyAction(action, act, event->isAutoRepeat());
+    }
+    if (!chord.isEmpty()) {
+        return true; // the first keys of a multi-chord binding
     }
     const Qt::KeyboardModifiers mods = event->modifiers() & ~Qt::KeypadModifier;
     if ((event->key() == Qt::Key_Up || event->key() == Qt::Key_Down) && mods == Qt::NoModifier) {
@@ -807,8 +1014,12 @@ bool CanvasInput::key(QKeyEvent *event)
     return false;
 }
 
-bool CanvasInput::keyAction(const QString &action, bool act)
+bool CanvasInput::keyAction(const QString &action, bool act, bool repeat)
 {
+    // Holding a key repeats paging and scrolling, never a toggle or a copy (E13 review M2).
+    if (repeat && (action == u"fullscreen" || action == u"leave-mode" || action == u"copy")) {
+        act = false;
+    }
     if (action == u"copy") {
         if (!m_selected) {
             return false; // nothing of the canvas's to copy
@@ -866,13 +1077,6 @@ bool CanvasInput::keyAction(const QString &action, bool act)
 
 // --- selection (VIEW-10)
 
-bool CanvasInput::typedLaidOut() const
-{
-    const PageCanvas::TextKey &k = m_canvas->m_textKey;
-    return k.present && !k.hidden && k.page == m_canvas->m_page
-        && k.session == m_canvas->m_sessionId && !m_canvas->m_text.layouts().empty();
-}
-
 std::optional<CanvasInput::TextPos> CanvasInput::textAt(
     QPointF itemPoint, bool nearest, int domain) const
 {
@@ -880,8 +1084,8 @@ std::optional<CanvasInput::TextPos> CanvasInput::textAt(
     if (!finite(p)) {
         return std::nullopt;
     }
-    if (domain != kPdfText && typedLaidOut()) {
-        if (auto hit = typedHit(m_canvas->m_text, p, nearest)) {
+    if (domain != kPdfText && m_canvas->typedTextCurrent()) {
+        if (auto hit = typedHit(m_canvas->textLayout(), p, nearest)) {
             return hit;
         }
     }
@@ -896,18 +1100,23 @@ std::optional<CanvasInput::TextPos> CanvasInput::textAt(
     }
     if (!nearest) {
         // A press on a character: text_hit also answers for a point level with a line far past
-        // its end, which is paper, not text. Within half the character's height of its box.
+        // its end, which is paper, not text. A character without a box (zero width) is none.
         const rust::Vec<QuadF> quads = backend->selection_quads(page, quint32(hit), quint32(hit));
-        if (!quads.empty()) {
-            const QRectF box = boundsOf(quads[0]);
-            const qreal slop = box.height() / 2.0;
-            if (outside(p.x(), box.left(), box.right()) > slop
-                || outside(p.y(), box.top(), box.bottom()) > slop) {
-                return std::nullopt;
-            }
+        if (!onCharacterBox(p, quads.empty() ? QRectF() : boundsOf(quads[0]))) {
+            return std::nullopt;
         }
     }
     return TextPos{-1, hit};
+}
+
+bool CanvasInput::onCharacterBox(QPointF point, const QRectF &box)
+{
+    if (!finite(point) || !finite(box) || box.isEmpty()) {
+        return false; // fails closed: no box, no character
+    }
+    const qreal slop = box.height() / 2.0;
+    return outside(point.x(), box.left(), box.right()) <= slop
+        && outside(point.y(), box.top(), box.bottom()) <= slop;
 }
 
 void CanvasInput::setSelection(TextPos anchor, TextPos head)
@@ -925,7 +1134,7 @@ void CanvasInput::setSelection(TextPos anchor, TextPos head)
             quint32(m_canvas->page()), quint32(anchor.offset), quint32(head.offset));
         quads.assign(pdf.begin(), pdf.end());
     } else {
-        for (const QRectF &r : typedRects(m_canvas->m_text, anchor, head)) {
+        for (const QRectF &r : typedRects(m_canvas->textLayout(), anchor, head)) {
             quads.push_back(quadOf(r));
         }
     }
@@ -947,7 +1156,7 @@ QString CanvasInput::selectedText() const
         return fromRust(m_canvas->backend()->copy_selection(
             quint32(m_canvas->page()), quint32(m_anchor.offset), quint32(m_head.offset)));
     }
-    return typedText(m_canvas->m_text, m_anchor, m_head);
+    return typedText(m_canvas->textLayout(), m_anchor, m_head);
 }
 
 void CanvasInput::clearSelection()

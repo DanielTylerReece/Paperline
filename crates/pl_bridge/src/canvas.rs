@@ -1489,6 +1489,16 @@ impl CanvasBackend {
         let Some(link) = &self.link else {
             return PageGeom::default();
         };
+        // Test seam (E13 fix round 1, item 12): `Seams.canvas({"pageGeometryHidden": n})` keeps
+        // page n undescribed, so a test can make its geometry arrive after the page is shown.
+        #[cfg(feature = "test-seams")]
+        if app_core::seams::canvas_override().and_then(|v| {
+            v.get("pageGeometryHidden")
+                .and_then(serde_json::Value::as_u64)
+        }) == Some(u64::from(page))
+        {
+            return PageGeom::default();
+        }
         let pages = link.pages.load();
         let Some(desc) = usize::try_from(page).ok().and_then(|i| pages.get(i)) else {
             return PageGeom::default();

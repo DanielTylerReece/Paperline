@@ -199,6 +199,69 @@ mod tests {
         assert!(text.ends_with("%%EOF\n"));
     }
 
+    #[test]
+    fn the_seam_pdf_bytes_are_the_ones_every_seam_test_was_written_against() {
+        // E13 review M11: the PDF writer moved into `stream`/`assemble`; the seam PDFs (and every
+        // golden or pinned value drawn from them, E5's thumbnails among them) must not move with
+        // it. The value is the sha256 of the 8d171f1 writer's output, worked out independently of
+        // this code.
+        let pdf = synthetic_pdf(3, 612.0, 792.0, true, true);
+        assert_eq!(pdf.len(), 1501);
+        assert_eq!(
+            pl_format::ids::Hash::of(&pdf).to_hex(),
+            "0a9d83641a430739bba816b9a4e3bd497f62ce00e53a00234b290cc06d5d2aab"
+        );
+    }
+
+    /// The text of page 1 of `pdf` as the render pool extracts it.
+    fn page_text_of(pdf: Vec<u8>) -> std::sync::Arc<pl_render::text::PageText> {
+        use pl_render::geom::DocKey;
+        use pl_render::pool::{RenderEvent, RenderPool};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e13-seam.pdf");
+        std::fs::write(&path, pdf).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let pool = RenderPool::new(1, 0, tx);
+        pool.open(DocKey(13), path, None);
+        pool.request_text(DocKey(13), 0, 1);
+        let text = loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                RenderEvent::Text { text, .. } => break text,
+                RenderEvent::PageError { .. } => panic!("the seam PDF did not render"),
+                _ => {}
+            }
+        };
+        pool.shutdown();
+        text
+    }
+
+    /// The dense-text document `tests/cpp/tst_canvasinput_bench.cpp` opens (E13 review M10).
+    const SEAM_DENSE: &str = "73f77caf-2489-4acd-9457-7d9d50f37210";
+
+    #[test]
+    fn the_dense_seam_page_holds_just_under_the_text_cap_and_the_bench_names_it() {
+        assert_eq!(dense_text_document().id.0.to_string(), SEAM_DENSE);
+        assert_eq!(WITH_DENSE_TEXT, 1 << 60);
+        let cpp = std::fs::read_to_string(format!(
+            "{}/../../tests/cpp/tst_canvasinput_bench.cpp",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert!(
+            cpp.contains(&format!("\"{SEAM_DENSE}\"")),
+            "the bench names it"
+        );
+        assert!(cpp.contains("kWithDenseText = ") && cpp.contains(") << 60;"));
+        // Every character is kept (CA46 keeps at most 262,144 per page), one line per text line.
+        let text = page_text_of(dense::dense_text_pdf());
+        let chars = u32::try_from(dense::LINES * dense::LINE_CHARS).unwrap();
+        assert_eq!(text.char_count(), chars);
+        assert!(chars <= 262_144 && chars > 250_000, "near the cap");
+        assert_eq!(text.selection_quads(0, u32::MAX).len(), dense::LINES);
+    }
+
     /// The right-to-left document `tests/cpp/tst_canvasinput.cpp` opens (E13): the one a seam
     /// library adds with [`WITH_RTL_TEXT`]. C++ cannot list the seam library, so the test names
     /// it; this fails when the fixture generator changes it.
@@ -232,27 +295,11 @@ mod tests {
 
     #[test]
     fn the_rtl_seam_pdf_reads_in_reading_order() {
-        use pl_render::geom::{DocKey, UNITS_PER_PT};
-        use pl_render::pool::{RenderEvent, RenderPool};
-        use std::time::Duration;
+        use pl_render::geom::UNITS_PER_PT;
 
         // MuPDF's text of the page holds both words in logical order, whichever order they were
         // drawn in, so a selection's characters run in reading order (the C++ test's premise).
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("e13-rtl.pdf");
-        std::fs::write(&path, rtl::rtl_pdf()).unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
-        let pool = RenderPool::new(1, 0, tx);
-        pool.open(DocKey(13), path, None);
-        pool.request_text(DocKey(13), 0, 1);
-        let text = loop {
-            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
-                RenderEvent::Text { text, .. } => break text,
-                RenderEvent::PageError { .. } => panic!("the right-to-left PDF did not render"),
-                _ => {}
-            }
-        };
-        pool.shutdown();
+        let text = page_text_of(rtl::rtl_pdf());
         assert_eq!(
             text.copy(0, u32::MAX),
             "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\n\u{5EA}\u{5D5}\u{5D3}\u{5D4}"
@@ -362,6 +409,8 @@ mod tests {
     }
 }
 
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) use dense::{WITH_DENSE_TEXT, dense_text_document};
 #[cfg(test)]
 pub(crate) use images::synthetic_png;
 #[cfg(any(test, feature = "test-seams"))]
@@ -434,6 +483,51 @@ mod rtl {
     /// A one-page PDF document around [`rtl_pdf`]; `tests/cpp/tst_canvasinput.cpp` opens it.
     pub(crate) fn rtl_document() -> FixtureDoc {
         pl_format::fixtures::pdf_shell(SEED, rtl_pdf(), 1, &[])
+    }
+}
+
+/// The dense-text PDF of the synthetic library (E13 review M10: a selection drag on a page near
+/// CA46's 262,144-character cap, benchmarked by `tests/cpp/tst_canvasinput_bench.cpp`).
+#[cfg(any(test, feature = "test-seams"))]
+mod dense {
+    use pl_format::fixtures::FixtureDoc;
+
+    /// The seed bit that adds [`dense_text_document`] to a synthetic library, as
+    /// [`super::WITH_IMAGES`] adds the image document: a library asked for without it is unchanged.
+    pub(crate) const WITH_DENSE_TEXT: u64 = 1 << 60;
+    /// The document's seed (its id follows from it).
+    const SEED: u64 = 0xE132;
+    /// Lines of the page and characters per line: 260,000 characters, just under CA46's 262,144.
+    pub(crate) const LINES: usize = 260;
+    pub(crate) const LINE_CHARS: usize = 1000;
+    /// The repeated words of every line (printable ASCII; no PDF string delimiter).
+    const WORDS: &str = "Paperline dense text 0123456789. ";
+
+    /// A one-page 612 x 792 pt PDF of [`LINES`] lines of [`LINE_CHARS`] characters of 1 pt
+    /// Helvetica (base-14, not embedded), 2.9 pt apart from 12 pt below the top, 20 pt in.
+    pub(crate) fn dense_text_pdf() -> Vec<u8> {
+        let line: String = WORDS.chars().cycle().take(LINE_CHARS).collect();
+        let mut content = String::with_capacity(LINES * (LINE_CHARS + 8) + 32);
+        content.push_str("0 g BT /F1 1 Tf 2.9 TL 20 780 Td\n");
+        for _ in 0..LINES {
+            content.push('(');
+            content.push_str(&line);
+            content.push_str(") Tj T*\n");
+        }
+        content.push_str("ET\n");
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            super::stream(&content),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        super::assemble(&objs)
+    }
+
+    /// A one-page PDF document around [`dense_text_pdf`].
+    pub(crate) fn dense_text_document() -> FixtureDoc {
+        pl_format::fixtures::pdf_shell(SEED, dense_text_pdf(), 1, &[])
     }
 }
 
@@ -736,8 +830,8 @@ mod synthetic {
     use super::super::render_router::RenderSink;
     use super::super::session_link::SessionLink;
     use super::{
-        ENCRYPTED_PDF, WITH_IMAGES, WITH_RTL_TEXT, WITH_TYPED_TEXT, image_document, rtl_document,
-        synthetic_pdf, typed_text_document,
+        ENCRYPTED_PDF, WITH_DENSE_TEXT, WITH_IMAGES, WITH_RTL_TEXT, WITH_TYPED_TEXT,
+        dense_text_document, image_document, rtl_document, synthetic_pdf, typed_text_document,
     };
 
     /// An empty ZIP archive (only the end-of-central-directory record): the seam's EPUB payload.
@@ -756,8 +850,9 @@ mod synthetic {
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
     /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`],
-    /// [`WITH_TYPED_TEXT`] or [`WITH_RTL_TEXT`] set in `seed`, the library of the seed without them
-    /// plus [`image_document`], [`typed_text_document`] or [`rtl_document`].
+    /// [`WITH_TYPED_TEXT`], [`WITH_RTL_TEXT`] or [`WITH_DENSE_TEXT`] set in `seed`, the library of
+    /// the seed without them plus [`image_document`], [`typed_text_document`], [`rtl_document`] or
+    /// [`dense_text_document`].
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -770,7 +865,7 @@ mod synthetic {
             format!("seam-{n}")
         };
         let mut docs = pl_format::fixtures::library(
-            seed & !(WITH_IMAGES | WITH_TYPED_TEXT | WITH_RTL_TEXT),
+            seed & !(WITH_IMAGES | WITH_TYPED_TEXT | WITH_RTL_TEXT | WITH_DENSE_TEXT),
             &shape,
             &|kind, _seed, pages| match kind {
                 PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
@@ -786,6 +881,9 @@ mod synthetic {
         }
         if seed & WITH_RTL_TEXT != 0 {
             docs.push(rtl_document());
+        }
+        if seed & WITH_DENSE_TEXT != 0 {
+            docs.push(dense_text_document());
         }
         install_docs(core, &AccountKey::derive("seam://library", &account), &docs)
     }
