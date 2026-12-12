@@ -1860,6 +1860,44 @@ fn an_unpaired_start_wakes_the_gui() {
 }
 
 #[test]
+fn the_engine_has_answered_once_its_first_publish_replaced_the_placeholder() {
+    // G21: E4's `EngineGate` holds a new engine back until `answered`. A current-thread runtime runs the engine only
+    // inside `block_on`, so right after `start` it has not published. Unpaired and manual, it sends no request
+    // (RFC 5737 server).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let handle = start(
+        rt.handle(),
+        config(
+            ServerKind::rmfakecloud("https://192.0.2.10").unwrap(),
+            dir.path(),
+            Arc::new(MemoryStore::new()),
+            MANUAL,
+        ),
+    );
+    let placeholder = handle.status();
+    assert!(!handle.answered(), "nothing published yet");
+    let events = handle.events();
+    rt.block_on(rt.spawn_blocking(move || {
+        wait(&events, Duration::from_secs(5), |e| {
+            *e == SyncEvent::Progress
+        })
+    }))
+    .unwrap();
+    assert!(handle.answered(), "the first publish answered");
+    let published = handle.status();
+    assert!(
+        !Arc::ptr_eq(&placeholder, &published),
+        "the status read after it is the engine's own"
+    );
+    assert_eq!(*published, *placeholder, "with the placeholder's values");
+    handle.shutdown();
+}
+
+#[test]
 fn a_start_whose_keyring_read_fails_wakes_the_gui_with_the_notice() {
     // G17 (B6f's start-up banner): a GUI that reads the status again on every event, as E4's `SyncStatus` does, sees
     // `KeyringUnreadable` without waiting for an unrelated wake (a focus change, a settings write).
