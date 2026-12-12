@@ -12,14 +12,14 @@
 // 1,800 in every other run; `session_describe_2400` +465,000), and under `--parallel` which
 // processes build would be a matter of timing. Under divan, the first case builds it.
 //
-// Every fixture lives under a root of fixed length, one per target directory (Task G12c):
-// `/tmp/pl-logic-e10-<16 hex digits of a hash of CARGO_TARGET_TMPDIR>`. The measured work allocates
-// paths below a case's copy (blob paths), so under CARGO_TARGET_TMPDIR itself scripts/bench-gate.sh's
-// base tree, built in `<target>/bench-gate-base`, would allocate 16 bytes more per path than the
-// working tree. It is `/tmp` itself, not the temporary directory of the environment: the group setup
-// runs with the inherited environment and the cases with a cleared one (no TMPDIR), and both must
-// find the same root. `/tmp` is a directory every user can write, so the root must be a directory
-// of this user, not a link, or the build panics.
+// Every fixture lives under the root e10_root.rs.in names, of fixed length and one per target
+// directory (Task G12c): `/tmp/pl-logic-e10-<16 hex digits of a hash of CARGO_TARGET_TMPDIR>`. The
+// measured work allocates paths below a case's copy (blob paths), so under CARGO_TARGET_TMPDIR itself
+// scripts/bench-gate.sh's base tree, built in `<target>/bench-gate-base`, would allocate 16 bytes more
+// per path than the working tree. It is `/tmp` itself, not the temporary directory of the environment:
+// the group setup runs with the inherited environment and the cases with a cleared one (no TMPDIR),
+// and both must find the same root. This closure only finds the root ("case"), except in its build
+// branch, which also sweeps stale roots ("setup"); the group teardown of cases.rs removes it.
 //
 // `big == false`: [0] a 3-page notebook with typed text and two layers, [1] a 3-page PDF document
 // (its PDF bytes are a placeholder: no case opens them in MuPDF; its Info is synthetic), [2] a
@@ -54,15 +54,12 @@
     }
     let kind = if big { "big" } else { "catalogue" };
     let prefix = format!("pl-logic-e10-{kind}-");
-    let root = std::path::Path::new("/tmp").join(format!("pl-logic-e10-{}", &pl_format::ids::Hash::of(env!("CARGO_TARGET_TMPDIR").as_bytes()).to_hex()[..16]));
-    // Made private to this user; a root that already exists must be this user's directory (/proc/self belongs to the
-    // process's user), never a link another user planted.
-    let _ = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&root);
-    let made = std::fs::symlink_metadata(&root).expect("the fixture root");
-    let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("/proc/self"));
-    assert!(made.is_dir() && std::os::unix::fs::MetadataExt::uid(&made) == me, "{} must be a directory of this user, not a link", root.display());
+    let root_of = include!("e10_root.rs.in");
+    let root = root_of(std::path::Path::new("/tmp"), "case");
     let fixture = root.join(format!("{prefix}{}", &pl_format::ids::Hash::of(&version).to_hex()[..16]));
     if rebuild || !fixture.join("complete").is_file() {
+        // The build branch, natively in the group setup (or in a divan case): it may sweep stale roots.
+        root_of(std::path::Path::new("/tmp"), "setup");
         // Built in a directory of this process and renamed into place once complete: a process building at the same
         // time keeps its own, and the later rename fails harmlessly. Older versions are removed, and so is the current
         // one when rebuilding.

@@ -5,8 +5,11 @@ macro_rules! cases {
     ($harness:ident) => {
         pl_bench::benches! { $harness;
             // gungraun builds region e10's catalogue fixtures once, natively, before the first case (Task G12c), so no
-            // case's Valgrind process builds one; divan ignores this line, and its first e10 case builds them.
-            group_setup: { let _ = (include!("e10_fixture.rs.in"))(false, false); let _ = (include!("e10_fixture.rs.in"))(true, false); };
+            // case's Valgrind process builds one, and sweeps stale fixture roots; after the last case it removes this
+            // run's root (Task G12 fix round 1: /tmp is memory). divan ignores both lines: its first e10 case builds the
+            // fixtures, and a later group setup sweeps them once the target directory is gone.
+            group_setup: { let _ = (include!("e10_root.rs.in"))(std::path::Path::new("/tmp"), "setup"); let _ = (include!("e10_fixture.rs.in"))(false, false); let _ = (include!("e10_fixture.rs.in"))(true, false); };
+            group_teardown: { let _ = (include!("e10_root.rs.in"))(std::path::Path::new("/tmp"), "teardown"); };
             // --- e1: core ---
             notify_new => pl_logic::notify::GuiNotifier::<u32>::new {
                 setup: (),
