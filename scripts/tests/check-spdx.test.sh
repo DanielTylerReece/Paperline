@@ -33,6 +33,11 @@ expect 0 "non-source files are skipped" notes.md
 expect 0 "a shader with a header passes" good.frag
 expect 1 "a shader without a header fails" bad.vert
 expect 1 "any failing file fails the run" good.rs bad.rs
+mkdir -p vendor/lib/src crates/a/vendor
+printf '// SPDX-License-Identifier: MIT\nfn main() {}\n' > vendor/lib/src/lib.rs
+printf 'fn main() {}\n' > crates/a/vendor/x.rs
+expect 0 "a file under the top-level vendor/ is skipped" vendor/lib/src/lib.rs
+expect 1 "only the top-level vendor/ is skipped" crates/a/vendor/x.rs
 
 mkdir -p .githooks sub
 printf '#!/bin/sh\necho hook\n' > .githooks/pre-x
@@ -57,6 +62,12 @@ git rm -q --cached 'src/café.rs'
 printf 'echo hi\n' > .githooks/pre-push
 git add -A
 expect 1 "no-argument mode rejects a .githooks file without a header"
+# The cases above leave café.rs and pre-push on disk; a clean tree apart from vendor/.
+rm -f 'src/café.rs' .githooks/pre-push
+mkdir -p vendor/lib
+printf '// SPDX-License-Identifier: MIT\n' > vendor/lib/lib.rs
+git add -A
+expect 0 "no-argument mode skips the top-level vendor/"
 cd ..
 
 [[ "$failures" == 0 ]] || { echo "$failures failing"; exit 1; }
