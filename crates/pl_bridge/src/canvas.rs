@@ -69,6 +69,16 @@ mod ffi {
         w: f32,
         h: f32,
     }
+    /// A typed-text find hit (E10's `TextHit`; Task E13): characters `start .. start + len` of
+    /// paragraph `paragraph`, in Unicode scalar values, which PageCanvas maps to rectangles with
+    /// the text layout's `rects`.
+    #[namespace = "paperline::bridge"]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct TextHitPod {
+        paragraph: u32,
+        start: u32,
+        len: u32,
+    }
     /// A highlight rectangle (GlyphRange), page units, colour `0xRRGGBBAA`.
     #[namespace = "paperline::bridge"]
     #[derive(Clone, Copy, Debug, Default)]
@@ -221,6 +231,8 @@ mod ffi {
         fn selection_quads(self: &CanvasBackend, page: u32, a: u32, b: u32) -> Vec<QuadF>;
         fn copy_selection(self: &CanvasBackend, page: u32, a: u32, b: u32) -> String;
         fn find_quads(self: &CanvasBackend, page: u32) -> Vec<QuadF>;
+        /// E13: the typed-text find hits of `page` (none while typed text is hidden).
+        fn text_find_hits(self: &CanvasBackend, page: u32) -> Vec<TextHitPod>;
         fn link_at(self: &CanvasBackend, page: u32, x: f32, y: f32) -> LinkHit;
         fn text_block(self: &CanvasBackend, page: u32) -> TextBlockDesc;
         /// E12: an identity of `page`'s text block and its hidden bit, 0 without a block: while
@@ -239,7 +251,8 @@ mod ffi {
 
 use ffi::{
     AnchorPos, AnchorReq, HighlightPod, ImagePod, InkMeshRef, InkVertexPod, LinkHit, PageGeom,
-    ParagraphDesc, QuadF, ReadyTile, RunDesc, TextBlockDesc, TextLineDesc, ViewportStatePod,
+    ParagraphDesc, QuadF, ReadyTile, RunDesc, TextBlockDesc, TextHitPod, TextLineDesc,
+    ViewportStatePod,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1476,6 +1489,16 @@ impl CanvasBackend {
         let Some(link) = &self.link else {
             return PageGeom::default();
         };
+        // Test seam (E13 fix round 1, item 12): `Seams.canvas({"pageGeometryHidden": n})` keeps
+        // page n undescribed, so a test can make its geometry arrive after the page is shown.
+        #[cfg(feature = "test-seams")]
+        if app_core::seams::canvas_override().and_then(|v| {
+            v.get("pageGeometryHidden")
+                .and_then(serde_json::Value::as_u64)
+        }) == Some(u64::from(page))
+        {
+            return PageGeom::default();
+        }
         let pages = link.pages.load();
         let Some(desc) = usize::try_from(page).ok().and_then(|i| pages.get(i)) else {
             return PageGeom::default();
@@ -1575,6 +1598,30 @@ impl CanvasBackend {
             .load()
             .get(&page)
             .map_or_else(Vec::new, |quads| quads.iter().map(quad_pod).collect())
+    }
+
+    /// The typed-text find hits of `page` (document page, as E10 keys `SessionLink::text_hits`),
+    /// none while typed text is hidden (a highlight would mark text that is not drawn). E10 keeps
+    /// at most 512 hits per typed page, so the copy is bounded.
+    fn text_find_hits(&self, page: u32) -> Vec<TextHitPod> {
+        let Some(link) = &self.link else {
+            return Vec::new();
+        };
+        if self.hidden() & HIDE_TEXT != 0 {
+            return Vec::new();
+        }
+        link.text_hits
+            .load()
+            .get(&page)
+            .map_or_else(Vec::new, |hits| {
+                hits.iter()
+                    .map(|h| TextHitPod {
+                        paragraph: h.paragraph,
+                        start: h.start,
+                        len: h.len,
+                    })
+                    .collect()
+            })
     }
 
     fn link_at(&self, page: u32, x: f32, y: f32) -> LinkHit {
@@ -3649,6 +3696,50 @@ mod tests {
         assert_eq!(hidden.paragraphs.len(), desc.paragraphs.len());
         link.hidden.store(HIDE_TEMPLATE, Ordering::Release);
         assert!(!b.text_block(1).hidden, "another hidden bit");
+    }
+
+    #[test]
+    fn text_find_hits_are_the_pages_typed_hits_unless_typed_text_is_hidden() {
+        use pl_render::text::find::TextHit;
+
+        // E13 draws E10's typed-text hits of the shown document page.
+        let link = pdf_link(3);
+        let b = backend(&link);
+        assert!(b.text_find_hits(1).is_empty(), "no find");
+        let hit = |paragraph, start, len| TextHit {
+            paragraph,
+            start,
+            len,
+        };
+        link.text_hits.store(Arc::new(HashMap::from([
+            (1, vec![hit(2, 1, 4), hit(9, 0, 3)]),
+            (2, vec![hit(0, 5, 1)]),
+        ])));
+        let of = |page| -> Vec<(u32, u32, u32)> {
+            b.text_find_hits(page)
+                .iter()
+                .map(|h| (h.paragraph, h.start, h.len))
+                .collect()
+        };
+        assert_eq!(of(1), vec![(2, 1, 4), (9, 0, 3)], "in E10's order");
+        assert_eq!(of(2), vec![(0, 5, 1)]);
+        assert!(of(0).is_empty(), "a page without hits");
+        // Hidden typed text shows no highlights; another hidden bit changes nothing.
+        link.hidden.store(HIDE_TEXT, Ordering::Release);
+        assert!(of(1).is_empty());
+        link.hidden
+            .store(HIDE_TEMPLATE | HIDE_HIGHLIGHTS, Ordering::Release);
+        assert_eq!(of(1).len(), 2);
+        // Closing the find empties the map.
+        link.text_hits.store(Arc::default());
+        assert!(of(1).is_empty());
+        // A canvas without a session has none.
+        let (cpu, meshes) = caches();
+        assert!(
+            CanvasBackend::new(None, cpu, meshes)
+                .text_find_hits(1)
+                .is_empty()
+        );
     }
 
     #[test]

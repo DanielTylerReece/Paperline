@@ -8,6 +8,7 @@
 #include <QtCore/QRunnable>
 #include <QtCore/QSet>
 #include <QtGui/QImage>
+#include <QtGui/qevent.h>
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGGeometry>
 #include <QtQuick/QSGGeometryNode>
@@ -21,11 +22,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <utility>
 
+#include "canvasinput.h"
 #include "inkmaterial.h"
 
 namespace {
@@ -349,6 +352,13 @@ PageCanvas::PageCanvas(QQuickItem *parent)
     m_recheck.setInterval(kRecheckMs);
     connect(&m_recheck, &QTimer::timeout, this, [this] { pushViewport(true, false); });
     m_layerNodes.assign(kLayerCount, nullptr);
+    // E13: view-mode input (wheel, drags, links, selection, pinch, touch, the document keys).
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
+    setAcceptHoverEvents(true);
+    setAcceptTouchEvents(true);
+    setFlag(ItemIsFocusScope);
+    setActiveFocusOnTab(true);
+    m_input = new CanvasInput(this);
 }
 
 PageCanvas::~PageCanvas()
@@ -802,11 +812,26 @@ void PageCanvas::refreshStatus()
     const QSizeF page = pageSize();
     if (page != m_lastPageSize) {
         const bool first = m_lastPageSize.isEmpty();
+        // E13: a view scrolled to the page's bottom edge (a backward page flip, or the user)
+        // keeps it when the page's size arrives late or changes, instead of refitting to the top.
+        const bool bottom = !first && showsBottomEdge(m_lastPageSize);
         m_lastPageSize = page;
         if (!first) {
             refit(); // the session described the page: its size changed
+            if (bottom) {
+                m_center.setY(page.height()); // clamped to the bottom edge
+                viewChanged(false);
+            }
         }
     }
+}
+
+bool PageCanvas::showsBottomEdge(QSizeF page) const
+{
+    // Scrolled down (the top edge is above the view) until the bottom edge sits at its padding.
+    const qreal top = pageToItem(QPointF(0.0, 0.0)).y();
+    const qreal bottom = pageToItem(QPointF(0.0, page.height())).y();
+    return top < kPadY - 0.5 && std::abs(bottom - (height() - kPadY)) < 0.5;
 }
 
 void PageCanvas::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
@@ -1196,6 +1221,8 @@ void PageCanvas::updatePolish()
             }
         }
     }
+    // E13: a typed selection names the old layout; a find hit waiting for its rectangle has one.
+    m_input->textLaidOut();
     m_textDirty = true;
     update();
     refreshStatus(); // a layout past the paragraph or line limits makes the page partial
@@ -1206,6 +1233,12 @@ const TextLayoutEngine &PageCanvas::textLayout() const
     return m_text;
 }
 
+bool PageCanvas::typedTextCurrent() const
+{
+    return m_textKey.present && !m_textKey.hidden && m_textKey.page == m_page
+        && m_textKey.session == m_sessionId && !m_text.layouts().empty();
+}
+
 QHash<std::int32_t, QPointF> PageCanvas::anchorOffsets() const
 {
     return m_anchorOffsets;
@@ -1214,6 +1247,135 @@ QHash<std::int32_t, QPointF> PageCanvas::anchorOffsets() const
 bool PageCanvas::textDrawn() const
 {
     return m_textBuilt;
+}
+
+CanvasInput *PageCanvas::input() const
+{
+    return m_input;
+}
+
+int PageCanvas::findOverlayQuads() const
+{
+    return m_findQuads;
+}
+
+void PageCanvas::ensureVisible(QRectF pageRect)
+{
+    const QRectF r = pageRect.normalized();
+    if (!std::isfinite(r.left()) || !std::isfinite(r.top()) || !std::isfinite(r.right())
+        || !std::isfinite(r.bottom())) {
+        return;
+    }
+    const QRectF view = visiblePageRect();
+    // Per axis: an edge outside the view comes to the view's edge; a rectangle larger than the
+    // view shows its start, unless it already covers the whole view.
+    const auto shift = [](qreal lo, qreal hi, qreal vlo, qreal vhi) {
+        if (hi - lo > vhi - vlo) {
+            return lo <= vlo && hi >= vhi ? 0.0 : lo - vlo;
+        }
+        if (lo < vlo) {
+            return lo - vlo;
+        }
+        return hi > vhi ? hi - vhi : 0.0;
+    };
+    const qreal dx = shift(r.left(), r.right(), view.left(), view.right());
+    const qreal dy = shift(r.top(), r.bottom(), view.top(), view.bottom());
+    if (dx == 0.0 && dy == 0.0) {
+        return;
+    }
+    m_center += QPointF(dx, dy);
+    viewChanged(false);
+}
+
+// --- input (E13): forwarded to CanvasInput
+
+bool PageCanvas::event(QEvent *event)
+{
+    if (event->type() == QEvent::NativeGesture) {
+        const bool used = m_input->nativeGesture(static_cast<QNativeGestureEvent *>(event));
+        event->setAccepted(used);
+        return used;
+    }
+    if (event->type() == QEvent::ShortcutOverride
+        && m_input->key(static_cast<QKeyEvent *>(event))) {
+        event->accept();
+        return true;
+    }
+    return QQuickItem::event(event);
+}
+
+void PageCanvas::wheelEvent(QWheelEvent *event)
+{
+    if (!m_input->wheel(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::mousePressEvent(QMouseEvent *event)
+{
+    forceActiveFocus(Qt::MouseFocusReason);
+    if (!m_input->press(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::mouseMoveEvent(QMouseEvent *event)
+{
+    if (!m_input->move(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (!m_input->release(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::mouseUngrabEvent()
+{
+    m_input->cancel();
+}
+
+void PageCanvas::hoverEnterEvent(QHoverEvent *event)
+{
+    if (!m_input->hover(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::hoverMoveEvent(QHoverEvent *event)
+{
+    if (!m_input->hover(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::hoverLeaveEvent(QHoverEvent *event)
+{
+    if (!m_input->hover(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::keyPressEvent(QKeyEvent *event)
+{
+    if (!m_input->key(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::touchEvent(QTouchEvent *event)
+{
+    if (!m_input->touch(event)) {
+        event->ignore();
+    }
+}
+
+void PageCanvas::touchUngrabEvent()
+{
+    m_input->cancel();
 }
 
 void PageCanvas::syncText()
@@ -1994,7 +2156,17 @@ void PageCanvas::syncHighlights()
 void PageCanvas::syncOverlays()
 {
     const rust::Vec<paperline::bridge::QuadF> find = m_backend->find_quads(quint32(m_page));
-    const std::size_t findHash = hashQuads(find) ^ find.size();
+    // E13: typed-text find hits, mapped with this page's text layout (read here, never changed:
+    // the GUI thread is blocked), at most 512 per page (E10).
+    const rust::Vec<paperline::bridge::TextHitPod> typed
+        = m_backend->text_find_hits(quint32(m_page));
+    const bool typedShown = !typed.empty() && typedTextCurrent();
+    std::size_t findHash = hashQuads(find) ^ find.size();
+    if (typedShown) {
+        findHash = qHashMulti(findHash,
+            qHashBits(typed.data(), typed.size() * sizeof(paperline::bridge::TextHitPod)),
+            m_textStamp, m_page);
+    }
     const bool dirty = m_overlaysDirty.exchange(false);
     if (dirty || findHash != m_findHash) {
         m_findHash = findHash;
@@ -2003,6 +2175,19 @@ void PageCanvas::syncOverlays()
         for (const auto &q : find) {
             quads.push_back(corners(q));
         }
+        if (typedShown) {
+            for (const auto &hit : typed) {
+                if (hit.paragraph > quint32(INT_MAX) || hit.start > quint32(INT_MAX)
+                    || hit.len > quint32(INT_MAX)) {
+                    continue;
+                }
+                for (const QRectF &r :
+                    m_text.rects(int(hit.paragraph), int(hit.start), int(hit.len))) {
+                    quads.push_back({r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()});
+                }
+            }
+        }
+        m_findQuads = int(quads.size());
         fillQuads(m_nodes->find, quads, rgbaOf(m_highlightColor));
     }
     if (dirty) {
