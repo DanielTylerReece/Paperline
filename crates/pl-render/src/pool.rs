@@ -314,6 +314,11 @@ impl RenderPool {
     /// 4 MiB (MuPDF reads 0 as unlimited); 0 means 192 MiB in total. A worker whose thread
     /// cannot start is left out, so [`RenderPool::workers`] is the real count; with none, every
     /// request is answered at once with an error.
+    ///
+    /// The first pool of the process also waits, before its first worker starts, until MuPDF's
+    /// shared context and its AES tables exist, built on a short-lived helper thread (on the
+    /// calling thread only if no thread can be started): MuPDF builds both lazily with unlocked
+    /// global writes, which must not race the workers (G15).
     pub fn new(workers: usize, store_total_bytes: usize, out: Sender<RenderEvent>) -> RenderPool {
         let k = if workers == 0 {
             std::thread::available_parallelism()
@@ -351,6 +356,8 @@ impl RenderPool {
             queue_drops: AtomicU64::new(0),
             lists_recorded: AtomicU64::new(0),
         });
+        // MuPDF's lazily built global state, before any worker exists (G15).
+        worker::prepare_mupdf();
         let mut handles = Vec::with_capacity(k);
         for i in 0..k {
             match spawn(i, (total / k).max(MIN_STORE_BYTES), Arc::clone(&shared)) {
@@ -983,6 +990,30 @@ mod tests {
             "never 0, which MuPDF reads as unlimited"
         );
         assert_eq!(shares(2, 1 << 20), vec![MIN_STORE_BYTES; 2]);
+    }
+
+    // --- G15: MuPDF's lazily built global state is built before any worker starts.
+
+    #[test]
+    fn the_shared_mupdf_context_exists_before_the_first_worker_is_spawned() {
+        let prepared = || worker::PREPARE_CALLS.with(std::cell::Cell::get);
+        let before = prepared();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let (tx, _rx) = bounded(1);
+        let record = |_: usize, _: usize, _: Arc<Shared>| {
+            let exists = matches!(
+                mupdf::set_store_max_size(0),
+                Err(mupdf::Error::AlreadyInitialized)
+            );
+            seen.lock().unwrap().push((prepared() - before, exists));
+            Err(std::io::Error::other("no threads"))
+        };
+        drop(RenderPool::start(2, 16 << 20, tx, record));
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [(1, true), (1, true)],
+            "start prepared MuPDF once, before its first spawn, and the shared context exists"
+        );
     }
 
     #[test]
