@@ -1846,6 +1846,95 @@ fn an_unreadable_keyring_keeps_the_cached_library_says_so_and_sync_now_reads_it_
 }
 
 #[test]
+fn an_unpaired_start_wakes_the_gui() {
+    // G17 fix round 1: with no account file and no device token, every status the engine publishes equals the
+    // placeholder `SyncEngine::start` stored; its first publish still replaces it and sends `Progress`, so the GUI
+    // learns that the engine has answered.
+    let rig = Rig::new(MANUAL);
+    wait(&rig.events, Duration::from_secs(5), |e| {
+        *e == SyncEvent::Progress
+    });
+    let status = rig.handle.status();
+    assert!(!status.paired && status.notice.is_none() && !status.unpair_pending);
+    assert_eq!(rig.requests(), 0, "nothing paired, nothing asked");
+}
+
+#[test]
+fn the_engine_has_answered_once_its_first_publish_replaced_the_placeholder() {
+    // G21: E4's `EngineGate` holds a new engine back until `answered`. A current-thread runtime runs the engine only
+    // inside `block_on`, so right after `start` it has not published. Unpaired and manual, it sends no request
+    // (RFC 5737 server).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let handle = start(
+        rt.handle(),
+        config(
+            ServerKind::rmfakecloud("https://192.0.2.10").unwrap(),
+            dir.path(),
+            Arc::new(MemoryStore::new()),
+            MANUAL,
+        ),
+    );
+    let placeholder = handle.status();
+    assert!(!handle.answered(), "nothing published yet");
+    let events = handle.events();
+    rt.block_on(rt.spawn_blocking(move || {
+        wait(&events, Duration::from_secs(5), |e| {
+            *e == SyncEvent::Progress
+        })
+    }))
+    .unwrap();
+    assert!(handle.answered(), "the first publish answered");
+    let published = handle.status();
+    assert!(
+        !Arc::ptr_eq(&placeholder, &published),
+        "the status read after it is the engine's own"
+    );
+    assert_eq!(*published, *placeholder, "with the placeholder's values");
+    handle.shutdown();
+}
+
+#[test]
+fn a_start_whose_keyring_read_fails_wakes_the_gui_with_the_notice() {
+    // G17 (B6f's start-up banner): a GUI that reads the status again on every event, as E4's `SyncStatus` does, sees
+    // `KeyringUnreadable` without waiting for an unrelated wake (a focus change, a settings write).
+    let rig = Rig::paired(MANUAL);
+    stop(&rig);
+    let keyring = Arc::new(TestKeyring::new(rig.secrets.clone()));
+    keyring.refuse_reads(true);
+    let handle = start(
+        rig.rt.handle(),
+        config(
+            rig_server(&rig.cloud),
+            rig.dir.path(),
+            keyring.clone(),
+            MANUAL,
+        ),
+    );
+    let events = handle.events();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("no event showed the keyring notice; saw {seen:?}"));
+        let Ok(event) = events.recv_timeout(left) else {
+            panic!("no event showed the keyring notice; saw {seen:?}");
+        };
+        seen.push(event);
+        if handle.status().notice == Some(SyncNotice::KeyringUnreadable) {
+            break;
+        }
+    }
+    assert!(seen.contains(&SyncEvent::Progress), "{seen:?}");
+    assert!(!handle.status().paired, "pairing is not known");
+    assert_eq!(keyring.reads(), 1);
+}
+
+#[test]
 fn a_pairing_ends_keyring_unreadable() {
     let rig = Rig::paired(MANUAL);
     let (keyring, handle, events) = restarted_with_an_unreadable_keyring(&rig, MANUAL);

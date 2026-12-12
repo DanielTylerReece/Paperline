@@ -111,7 +111,14 @@ pub enum SyncEvent {
     /// "Verify library" ended without a report: no account that can sync, a pairing in progress, a failure (the
     /// status says which), or the device token named another account (the engine switched to it).
     VerifyFailed,
-    /// `fetching` or `downloads` changed (at most every 100 ms; CR-B4).
+    /// The published status changed (read it again with `SyncHandle::status`). One per engine step that changed it
+    /// (a command, a finished job, a notification, a timer, the startup, the shutdown), sent at the end of the step,
+    /// after the step's other events: `Offline, Progress`; `Online, Paired(..), MirrorDone(..), Progress`. None for a
+    /// step that changed nothing. The engine's first publish counts as a change even when it equals the placeholder
+    /// `SyncEngine::start` stores, so the GUI learns that the engine has answered. It covers changes no other event
+    /// reports (whether the keyring holds a device token, `KeyringUnreadable`, `unpair_pending`, `ServerBusy`,
+    /// `CacheNotDeleted`, local data that did not open) and `fetching` and `downloads`, which change at most every
+    /// 100 ms (CR-B4). The status itself is stored before the events that report the same change.
     Progress,
 }
 
@@ -251,6 +258,9 @@ pub(crate) struct Local {
 /// keep-alive connections close when the engine stops, and the request counts stay readable.
 pub(crate) struct Shared {
     pub(crate) status: ArcSwap<SyncStatusSnapshot>,
+    /// The engine's first publish has replaced the placeholder in `status` ([`SyncHandle::answered`], G21). Only the
+    /// engine writes it, once, after storing that status (`Release`); the handle reads it with `Acquire`.
+    pub(crate) answered: AtomicBool,
     pub(crate) local: ArcSwapOption<Local>,
     /// The engine's client while it runs.
     pub(crate) http: Weak<Http>,
@@ -298,6 +308,7 @@ impl SyncEngine {
         };
         let shared = Arc::new(Shared {
             status: ArcSwap::from_pointee(status),
+            answered: AtomicBool::new(false),
             local: ArcSwapOption::empty(),
             http: http.as_ref().map(Arc::downgrade).unwrap_or_default(),
             counts: ArcSwap::from_pointee(MethodCounts::default()),
@@ -385,6 +396,15 @@ impl SyncHandle {
     /// The current status (arc-swap load).
     pub fn status(&self) -> Arc<SyncStatusSnapshot> {
         self.shared.status.load_full()
+    }
+
+    /// Whether the engine has answered: its first publish has replaced the placeholder status [`SyncEngine::start`]
+    /// stores (everything default but the server label), even when that publish has the same values (an unpaired
+    /// engine). Once `true` it stays `true`. Read it before [`SyncHandle::status`]: after a `true`, `status` returns the
+    /// engine's own status (that first publish or a later one), never the placeholder. The GUI holds a new engine's
+    /// status back until then (E4's `EngineGate`, G21).
+    pub fn answered(&self) -> bool {
+        self.shared.answered.load(Ordering::Acquire)
     }
 
     /// The open account's catalogue; `None` until paired.

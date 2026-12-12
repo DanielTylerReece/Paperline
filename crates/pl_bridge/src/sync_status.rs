@@ -3,13 +3,16 @@
 //! `logic::pairing` (Task E4).
 //!
 //! The engine's status snapshot is authoritative and its events are hints (pl-sync): every drain
-//! reads the running engine's snapshot again, whatever woke it. Until an engine has published its
-//! own status, the view shows the last known pairing (`sync.paired`), so a paired installation opens
-//! into its library before any network (P1).
+//! reads the running engine's snapshot again, whatever woke it. Until an engine has answered (its
+//! first publish, `SyncHandle::answered`), the view shows the last known pairing (`sync.paired`), so
+//! a paired installation opens into its library before any network (P1).
 use core::pin::Pin;
+use std::sync::Arc;
 
+use crossbeam_channel::Receiver;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use pl_sync::engine::{SyncEvent, SyncHandle, SyncStatusSnapshot};
 
 use crate::app_core::{self, seams};
 use crate::logic::SettingsAccess;
@@ -136,7 +139,7 @@ pub struct SyncStatusRust {
     notifier: Option<GuiNotifier<StatusMsg>>,
     /// What the view needs besides the snapshot; each drain refreshes the settings-backed fields.
     inputs: StatusInputs,
-    /// Holds a new engine's status back until the engine has published its own (`first_status`).
+    /// Holds a new engine's status back until the engine has answered.
     gate: EngineGate,
     /// `dismissCloudLimitWarning` was called (the setting may not be stored yet).
     warning_dismissed: bool,
@@ -144,6 +147,14 @@ pub struct SyncStatusRust {
     paired_cache: PairedCache,
     /// The view the properties show.
     shown: StatusView,
+}
+
+/// What [`EngineGate::observe`] needs of the running engine: its event channel, its status and
+/// whether it had answered. `answered` is read first, so a `true` vouches that the status read after
+/// it is the engine's own, never the placeholder `SyncEngine::start` stores (G21).
+fn running_engine(handle: &SyncHandle) -> (Receiver<SyncEvent>, Arc<SyncStatusSnapshot>, bool) {
+    let answered = handle.answered();
+    (handle.events(), handle.status(), answered)
 }
 
 /// A `bool` or `i32` property's storage in `SyncStatusRust`.
@@ -216,15 +227,17 @@ impl qobject::SyncStatus {
         let Some(core) = app_core::current() else {
             return;
         };
-        let engine = core.sync.handle().map(|h| (h.events(), h.status()));
+        let engine = core.sync.handle().map(|h| running_engine(&h));
         let settings = core.settings.snapshot();
         let mut verified = Vec::new();
         let (view, write) = {
             let mut pinned = self.as_mut().rust_mut();
             let rust: &mut SyncStatusRust = &mut pinned;
-            let (snapshot, new_engine) = rust
-                .gate
-                .observe(engine.as_ref().map(|(events, status)| (events, status)));
+            let (snapshot, new_engine) = rust.gate.observe(
+                engine
+                    .as_ref()
+                    .map(|(events, status, answered)| (events, status, *answered)),
+            );
             let inputs = &mut rust.inputs;
             if new_engine {
                 pairing::forget_engine(inputs);
@@ -422,5 +435,57 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::SyncStatus {
         seams::on_override(Box::new(move || on_seam.poke()));
         self.as_mut().rust_mut().notifier = Some(notifier);
         self.drain_gui();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::app_core::{Core, CoreConfig};
+
+    #[test]
+    fn an_engine_that_answered_unpaired_before_the_view_existed_corrects_a_stale_pairing() {
+        // G21 (E4's first-run routing): the engine starts, publishes (unpaired: the placeholder's values) and goes
+        // idle before a view exists, as it can while QML loads at app start. A view made after that shows the
+        // engine's status at once and corrects `sync.paired = true` from an earlier run.
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::start(CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir: "/nonexistent-paperline-fonts".into(),
+            memory_keyring: true,
+        })
+        .unwrap();
+        let (tx, progress) = crossbeam_channel::bounded(256);
+        core.sync.on_event(Box::new(move |event| {
+            if *event == SyncEvent::Progress {
+                let _ = tx.try_send(());
+            }
+        }));
+        core.settings.set_bool(pairing::PAIRED_KEY, true);
+        core.settings.set_str(pairing::KIND_KEY, "rmfakecloud");
+        // Never paired, so the engine sends nothing to it (RFC 5737).
+        core.settings
+            .set_str(pairing::URL_KEY, "https://192.0.2.10/");
+        core.sync.restart(&core);
+        progress
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the engine's first publish");
+        let handle = core.sync.handle().expect("an engine runs");
+        let (events, status, answered) = running_engine(&handle);
+        assert!(answered, "its first publish came before its Progress");
+        // A view made now: a gate that has seen no engine.
+        let mut gate = EngineGate::new();
+        let (shown, new) = gate.observe(Some((&events, &status, answered)));
+        assert!(new);
+        let shown = shown.expect("the engine answered: its status shows at once");
+        assert!(!shown.paired);
+        assert_eq!(
+            pairing::cached_paired_update(Some(&shown), true),
+            Some(false),
+            "the stale pairing is corrected"
+        );
+        core.shutdown(Duration::from_millis(500));
     }
 }
