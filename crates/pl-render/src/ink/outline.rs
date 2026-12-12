@@ -40,7 +40,7 @@ use lyon_tessellation::math::point;
 use lyon_tessellation::path::Path;
 use lyon_tessellation::{
     FillGeometryBuilder, FillOptions, FillRule, FillTessellator, FillVertex, GeometryBuilder,
-    GeometryBuilderError, VertexId,
+    GeometryBuilderError, Orientation, VertexId,
 };
 
 use crate::ink::builder::{
@@ -105,6 +105,9 @@ pub(crate) struct Limits {
     pub(crate) path_endpoints: usize,
     /// Most vertices one lyon call may produce.
     pub(crate) fill_vertices: usize,
+    /// Fill again with the horizontal sweep when lyon's fill was not exact (tests switch it off
+    /// to see lyon's own output).
+    pub(crate) refill: bool,
 }
 
 impl Limits {
@@ -113,6 +116,7 @@ impl Limits {
         mesh_vertices: MAX_MESH_VERTICES,
         path_endpoints: MAX_PATH_ENDPOINTS,
         fill_vertices: MAX_FILL_VERTICES,
+        refill: true,
     };
 }
 
@@ -491,6 +495,25 @@ enum Outcome {
     Failed,
 }
 
+/// What lyon reported about a fill: its error recoveries, and its largest move of a vertex onto
+/// an edge as a fraction of its snap radius (half its tolerance; observed, never a trigger).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Exactness {
+    recoveries: u32,
+    snap: f32,
+}
+
+impl Exactness {
+    /// No error recovery. A vertex moved onto an edge is lyon's designed tolerance (within half
+    /// the tolerance of the edge, so whatever it covers twice or leaves out lies that close to the
+    /// edge), and it is not a sign of trouble here: since fold discs are circumscribed and start a
+    /// quarter step past the normal, every outline offset point lies about a quarter tolerance
+    /// inside a disc's edge, and lyon snaps it there in nearly every fill (G20 round 4).
+    fn exact(self) -> bool {
+        self.recoveries == 0
+    }
+}
+
 /// One fill call's tessellator, reusable lists and what they hold of the budget.
 struct Work {
     tol: f32,
@@ -499,6 +522,8 @@ struct Work {
     options: FillOptions,
     tess: FillTessellator,
     sink: Sink,
+    /// Pieces of the current stroke that were not exact in either sweep (logged once per stroke).
+    inexact: u32,
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
     held_lyon: u64,
@@ -531,6 +556,7 @@ impl Work {
                 endpoints: 0,
                 refused: None,
             },
+            inexact: 0,
             held_work: 0,
             held_lyon: 0,
             held_remap: 0,
@@ -564,7 +590,12 @@ impl Work {
         refund(&self.budget, total);
     }
 
-    /// Fills `path` (`endpoints` endpoints, already charged) into the sink.
+    /// Fills `path` (`endpoints` endpoints, already charged) into the sink. lyon_tessellation
+    /// 1.0.23's recovery from an active edge found out of order keeps the spans by position and
+    /// pops the last one instead of the one that vanished, so its fill can overlap itself and drop
+    /// whole spans (G20 round 4; the vendored lyon counts recoveries). That depends on the order
+    /// of the sweep, so a fill that recovered is made again with the horizontal sweep. If that one
+    /// recovers too it is kept (two fills at most), counted, and logged once for the stroke.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -572,8 +603,52 @@ impl Work {
                 .filter(|e| !matches!(e, lyon_tessellation::path::Event::End { .. }))
                 .count(),
         );
+        let vertical = self.options;
+        let outcome = self.fill_once(path, corner, endpoints, &vertical);
+        if outcome != Outcome::Done || !self.limits.refill {
+            return outcome;
+        }
+        let first = self.exactness(&vertical);
+        #[cfg(test)]
+        sweeps::record(sweeps::Sweep::Vertical, first);
+        #[cfg(test)]
+        let forced = sweeps::forced();
+        #[cfg(not(test))]
+        let forced = false;
+        if first.exact() && !forced {
+            return outcome;
+        }
+        let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+        let outcome = self.fill_once(path, corner, endpoints, &horizontal);
+        if outcome == Outcome::Done {
+            let second = self.exactness(&horizontal);
+            #[cfg(test)]
+            sweeps::record(sweeps::Sweep::Horizontal, second);
+            if !second.exact() {
+                self.inexact = self.inexact.saturating_add(1);
+            }
+        }
+        outcome
+    }
+
+    /// How exact lyon's last fill was, made with `options`.
+    fn exactness(&self, options: &FillOptions) -> Exactness {
+        Exactness {
+            recoveries: self.tess.recoveries(),
+            snap: self.tess.largest_snap() / (options.tolerance * 0.5),
+        }
+    }
+
+    /// One lyon call: `path` into the sink with `options`.
+    fn fill_once(
+        &mut self,
+        path: &Path,
+        corner: u32,
+        endpoints: usize,
+        options: &FillOptions,
+    ) -> Outcome {
         self.sink.reset(corner, endpoints);
-        let options = self.options;
+        let options = *options;
         let (tess, sink) = (&mut self.tess, &mut self.sink);
         let result = catch_unwind(AssertUnwindSafe(|| {
             tess.tessellate_path(path, &options, sink)
@@ -613,6 +688,7 @@ impl Work {
     /// point after it and its last, so it fits: a dense lasso loses detail finer than `step` point
     /// spacings instead of not erasing at all. False when the budget refuses.
     fn area(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
+        self.inexact = 0;
         let Some(first) = g.segs.first() else {
             return true;
         };
@@ -652,7 +728,13 @@ impl Work {
         }
         b.end(true);
         let path = b.build();
-        match self.tessellate(&path, corner(CORNER_FILL, g.grain), kept) {
+        let outcome = self.tessellate(&path, corner(CORNER_FILL, g.grain), kept);
+        if self.inexact > 0 {
+            tracing::debug!(
+                "erase area fill not exact in either sweep; the horizontal fill is kept"
+            );
+        }
+        match outcome {
             Outcome::Done => self.emit(out),
             Outcome::Budget => false,
             Outcome::TooLarge | Outcome::Failed => {
@@ -665,6 +747,7 @@ impl Work {
     /// A translucent stroke: simplified, offset, capped, discs at folds, filled nonzero by one
     /// lyon call (pieces only past the call bounds). False when the budget refuses.
     fn stroke(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
+        self.inexact = 0;
         let points = g.segs.len() as u64 + 1;
         if !Work::hold(
             &self.budget,
@@ -715,6 +798,12 @@ impl Work {
                     tracing::debug!(points = hi - lo + 1, "outline piece not drawn");
                 }
             }
+        }
+        if self.inexact > 0 {
+            tracing::debug!(
+                pieces = self.inexact,
+                "outline fill not exact in either sweep; the horizontal fill is kept"
+            );
         }
         true
     }
@@ -1632,9 +1721,14 @@ mod tests {
 
     /// The fill of `g` at `tol`, every run of it (head and overflow) flattened into one list.
     fn fill_all(g: StrokeGeom, tol: f32) -> (Vec<InkVertex>, Vec<u16>, usize) {
+        fill_all_with(g, tol, Limits::DEFAULT)
+    }
+
+    /// [`fill_all`] with explicit limits.
+    fn fill_all_with(g: StrokeGeom, tol: f32, limits: Limits) -> (Vec<InkVertex>, Vec<u16>, usize) {
         let class = g.class;
         let blend = g.blend;
-        let mut run = fill(Run::pending(class, blend, vec![g]), tol);
+        let mut run = fill_with(Run::pending(class, blend, vec![g]), tol, limits);
         let overflow = std::mem::take(&mut run.overflow);
         let runs = overflow.len() + 1;
         assert!(overflow.is_empty(), "only small strokes here");
@@ -2666,7 +2760,504 @@ mod tests {
             "the point between the disc's chords and its circle"
         );
         let reach = reach_bound(&g, 5.942_075, tol);
-        assert_eq!(stroke_faults(&[a, b, c], g, tol, 4.7796, reach), None);
+        assert_eq!(stroke_faults(g, tol, reach), None);
+    }
+
+    /// The regions covered twice by the triangles `ix` over `v`: the intersection of every pair
+    /// of triangles whose boxes overlap (Sutherland–Hodgman in f64), keeping those of positive
+    /// area. Triangles sharing an edge or a corner meet in no area.
+    fn overlaps(v: &[InkVertex], ix: &[u16]) -> Vec<Vec<[f64; 2]>> {
+        let tris: Vec<[[f64; 2]; 3]> = ix
+            .chunks(3)
+            .map(|t| {
+                let c = [0, 1, 2].map(|k| v[t[k] as usize].p0.map(f64::from));
+                let turn = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1])
+                    - (c[1][1] - c[0][1]) * (c[2][0] - c[0][0]);
+                if turn < 0.0 { [c[0], c[2], c[1]] } else { c }
+            })
+            .collect();
+        let bbox = |t: &[[f64; 2]; 3]| {
+            let xs = t.map(|p| p[0]);
+            let ys = t.map(|p| p[1]);
+            [
+                xs.iter().copied().fold(f64::MAX, f64::min),
+                ys.iter().copied().fold(f64::MAX, f64::min),
+                xs.iter().copied().fold(f64::MIN, f64::max),
+                ys.iter().copied().fold(f64::MIN, f64::max),
+            ]
+        };
+        let boxes: Vec<[f64; 4]> = tris.iter().map(bbox).collect();
+        let mut out = Vec::new();
+        for i in 0..tris.len() {
+            for j in i + 1..tris.len() {
+                let (a, b) = (boxes[i], boxes[j]);
+                if a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1] {
+                    continue;
+                }
+                let mut poly = tris[i].to_vec();
+                for k in 0..3 {
+                    let (e0, e1) = (tris[j][k], tris[j][(k + 1) % 3]);
+                    let side = |p: [f64; 2]| {
+                        (e1[0] - e0[0]) * (p[1] - e0[1]) - (e1[1] - e0[1]) * (p[0] - e0[0])
+                    };
+                    let mut next = Vec::new();
+                    for (m, &p) in poly.iter().enumerate() {
+                        let q = poly[(m + 1) % poly.len()];
+                        let (sp, sq) = (side(p), side(q));
+                        if sp >= 0.0 {
+                            next.push(p);
+                        }
+                        if (sp >= 0.0) != (sq >= 0.0) {
+                            let t = sp / (sp - sq);
+                            next.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+                        }
+                    }
+                    poly = next;
+                    if poly.len() < 3 {
+                        break;
+                    }
+                }
+                if poly.len() >= 3 && polygon_area(&poly) > 1e-9 {
+                    out.push(poly);
+                }
+            }
+        }
+        out
+    }
+
+    /// The area of the simple polygon `poly`.
+    fn polygon_area(poly: &[[f64; 2]]) -> f64 {
+        (0..poly.len())
+            .map(|i| {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum::<f64>()
+            .abs()
+            / 2.0
+    }
+
+    /// The distance from `q` to the nearest edge of the closed subpaths `paths`.
+    fn distance_to_outline(paths: &[Vec<[f32; 2]>], q: [f64; 2]) -> f64 {
+        paths
+            .iter()
+            .flat_map(|poly| (0..poly.len()).map(move |i| (poly[i], poly[(i + 1) % poly.len()])))
+            .map(|(a, b)| {
+                let (a, b) = (a.map(f64::from), b.map(f64::from));
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 == 0.0 {
+                    0.0
+                } else {
+                    (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
+                };
+                (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy)
+            })
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// A round-cap walk the G20 soak drew (round 2, seed 2): vertex V (−4.157, −5.004) lies 0.0047
+    /// left of edge E from (−4.189, −5.821) to (−4.148, −4.907). lyon takes a vertex within its
+    /// snap radius s (half its tolerance, here 0.0695) of an active edge to lie on it (lyon's
+    /// `fill.rs`, "vertex on an edge"), so its fill follows E.from → V → E.to there and covers part
+    /// of the sliver between E and that path twice: a cell at (−4.159, −5.121) lies in 3
+    /// triangles. That is lyon's designed tolerance, not a fault. The bound it implies: what a
+    /// snap moves lies in the triangle (E.from, V, E.to), within s of E and of area at most
+    /// |E|·s/2. This test pins that bound (0.0318 here), not the absence of the snap.
+    #[test]
+    fn a_vertex_snapped_onto_an_edge_covers_at_most_its_tolerance_sliver_twice() {
+        let pts: [[f32; 2]; 16] = [
+            [0.0, 0.0],
+            [-3.0757883, 0.7390365],
+            [0.66653633, -2.1717627],
+            [2.382195, -4.6764855],
+            [2.377861, -3.9450026],
+            [2.6159687, -3.3997228],
+            [1.9843388, -7.143625],
+            [1.5758085, -4.740266],
+            [2.607544, -4.3058915],
+            [1.377675, -7.2871594],
+            [3.163308, -6.0249496],
+            [1.8901927, -3.1771266],
+            [4.224125, 0.4815941],
+            [6.1308956, -1.1718543],
+            [8.074913, -4.4559374],
+            [11.075254, -6.714879],
+        ];
+        let radii: [f32; 16] = [
+            4.9327917, 5.0499024, 5.1670127, 5.2841234, 5.401234, 5.5183444, 5.635455, 5.752566,
+            5.869676, 5.986787, 6.1038976, 6.2210083, 6.3381186, 6.4552293, 6.57234, 6.6894503,
+        ];
+        let segs = (0..15)
+            .map(|i| Seg {
+                p0: pts[i],
+                p1: pts[i + 1],
+                r0: radii[i],
+                r1: radii[i + 1],
+                rgba: 0x1234_564D,
+            })
+            .collect();
+        let g = StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::Multiply,
+            cap: Cap::Round,
+            grain: 0.5,
+            area: false,
+            segs,
+        };
+        let tol = 0.139_005_08;
+        let snap = f64::from(tol) / 2.0;
+        let (v, ix, _) = fill_all(g.clone(), tol);
+        let in_triangles = ix
+            .chunks(3)
+            .filter(|t| {
+                point_in_triangle(
+                    [-4.159_263_6, -5.120_635],
+                    v[t[0] as usize].p0,
+                    v[t[1] as usize].p0,
+                    v[t[2] as usize].p0,
+                )
+            })
+            .count();
+        assert_eq!(
+            in_triangles, 3,
+            "the premise: lyon's snap covers the cell twice"
+        );
+        let (a, b) = (
+            [-4.189_094_5_f64, -5.820_637],
+            [-4.147_828_f64, -4.906_727_3],
+        );
+        let bound = (b[0] - a[0]).hypot(b[1] - a[1]) * snap / 2.0;
+        let twice = overlaps(&v, &ix);
+        let area: f64 = twice.iter().map(|p| polygon_area(p)).sum();
+        assert!(
+            area > 0.0 && area <= bound,
+            "covered twice: {area} > {bound}"
+        );
+        // Everything covered twice lies within the snap radius of the outline lyon was given.
+        let outline = outline_subpaths(&g, tol).unwrap();
+        for p in &twice {
+            for &q in p {
+                let d = distance_to_outline(&outline, q);
+                assert!(d <= snap + 1e-4, "{q:?} is {d} from the outline");
+            }
+        }
+        assert_eq!(stroke_faults(g, tol, 6.958_475_6), None);
+    }
+
+    /// A segment as the soak prints it: start, end, their radii and the start's colour.
+    type RawSeg = ([f32; 2], [f32; 2], f32, f32, u32);
+
+    /// A translucent stroke from raw segments.
+    fn raw_stroke(cap: Cap, raw: &[RawSeg]) -> StrokeGeom {
+        StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::Multiply,
+            cap,
+            grain: 0.0,
+            area: false,
+            segs: raw
+                .iter()
+                .map(|&(p0, p1, r0, r1, rgba)| Seg {
+                    p0,
+                    p1,
+                    r0,
+                    r1,
+                    rgba,
+                })
+                .collect(),
+        }
+    }
+
+    /// The faults of the fill of `g` at `tol` (with the [`reach_bound`] at its largest radius)
+    /// made by lyon's vertical sweep alone and with the horizontal refill, and the sweeps' counts
+    /// of the refilled fill.
+    fn faults_both_ways(
+        g: &StrokeGeom,
+        tol: f32,
+    ) -> (Option<String>, Option<String>, sweeps::Counts) {
+        let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
+        let reach = reach_bound(g, r_max, tol);
+        let alone = Limits {
+            refill: false,
+            ..Limits::DEFAULT
+        };
+        let before = stroke_faults_with(g.clone(), tol, reach, alone);
+        sweeps::take();
+        let after = stroke_faults(g.clone(), tol, reach);
+        (before, after, sweeps::take())
+    }
+
+    /// A pencil stroke the G20 soak drew (round 2, seed 1) at (336.6, 1772.8): a crossing rounds
+    /// onto an edge end's f32 row 2 steps past it, too far for lyon's fixed snap radius at this
+    /// scale, so lyon extends the edge instead; a second edge ending there then breaks the active
+    /// edge order, and lyon's recovery drops the last span instead of the vanished one: 10 cells
+    /// twice and a 5.9 units² hole (G20 round 4). The vendored lyon's scale-aware `is_near` now
+    /// snaps that crossing, and a fill that still recovers is made again with the horizontal sweep.
+    #[test]
+    fn a_pencil_stroke_whose_fill_lyon_recovered_is_filled_again() {
+        let g = raw_stroke(
+            Cap::Round,
+            &[
+                (
+                    [336.58212, 1772.775],
+                    [341.53778, 1769.182],
+                    1.98254,
+                    0.25,
+                    305419888,
+                ),
+                (
+                    [341.53778, 1769.182],
+                    [341.55014, 1769.7902],
+                    0.25,
+                    3.047926,
+                    305419776,
+                ),
+                (
+                    [341.55014, 1769.7902],
+                    [340.73383, 1768.9392],
+                    3.047926,
+                    0.8570251,
+                    305419790,
+                ),
+                (
+                    [340.73383, 1768.9392],
+                    [335.15152, 1765.9141],
+                    0.8570251,
+                    1.21282,
+                    305419806,
+                ),
+                (
+                    [335.15152, 1765.9141],
+                    [335.27155, 1770.0735],
+                    1.21282,
+                    1.408567,
+                    305419896,
+                ),
+                (
+                    [335.27155, 1770.0735],
+                    [339.30362, 1767.2681],
+                    1.408567,
+                    3.1115472,
+                    305419933,
+                ),
+                (
+                    [339.30362, 1767.2681],
+                    [339.71423, 1764.3475],
+                    3.1115472,
+                    0.81472415,
+                    305419879,
+                ),
+                (
+                    [339.71423, 1764.3475],
+                    [345.78497, 1765.528],
+                    0.81472415,
+                    2.5353737,
+                    305419857,
+                ),
+                (
+                    [345.78497, 1765.528],
+                    [340.0351, 1760.6978],
+                    2.5353737,
+                    1.3898364,
+                    305419783,
+                ),
+                (
+                    [340.0351, 1760.6978],
+                    [342.54898, 1766.7417],
+                    1.3898364,
+                    4.277206,
+                    305419902,
+                ),
+                (
+                    [342.54898, 1766.7417],
+                    [342.48206, 1771.3275],
+                    4.277206,
+                    0.35268936,
+                    305419928,
+                ),
+                (
+                    [342.48206, 1771.3275],
+                    [336.2387, 1777.5504],
+                    0.35268936,
+                    4.277206,
+                    305419840,
+                ),
+                (
+                    [336.2387, 1777.5504],
+                    [330.18417, 1776.7892],
+                    4.277206,
+                    4.277206,
+                    305419893,
+                ),
+                (
+                    [330.18417, 1776.7892],
+                    [323.26065, 1775.5302],
+                    4.277206,
+                    3.2646942,
+                    305419953,
+                ),
+            ],
+        );
+        let (_, after, n) = faults_both_ways(&g, 0.015219092);
+        assert_eq!(after, None, "{n:?}");
+    }
+
+    /// A paintbrush stroke the G20 soak drew (round 2, seed 2) at (−507.5, 1123.0): the same
+    /// recovery after a crossing 1 f32 step past an edge end: 1 cell twice and a 7.1 units² hole.
+    /// Guarded the same two ways.
+    #[test]
+    fn a_paintbrush_stroke_whose_fill_lyon_recovered_is_filled_again() {
+        let g = raw_stroke(
+            Cap::Round,
+            &[
+                (
+                    [-507.50684, 1122.9706],
+                    [-507.8006, 1123.9886],
+                    7.174317,
+                    3.2449818,
+                    2375921407,
+                ),
+                (
+                    [-507.8006, 1123.9886],
+                    [-508.52368, 1121.9238],
+                    3.2449818,
+                    9.932952,
+                    4294967295,
+                ),
+                (
+                    [-508.52368, 1121.9238],
+                    [-508.3718, 1122.4332],
+                    9.932952,
+                    3.2002478,
+                    1197636863,
+                ),
+                (
+                    [-508.3718, 1122.4332],
+                    [-509.11874, 1124.0437],
+                    3.2002478,
+                    0.640077,
+                    305420031,
+                ),
+                (
+                    [-509.11874, 1124.0437],
+                    [-509.94083, 1125.695],
+                    0.640077,
+                    5.7959356,
+                    305420031,
+                ),
+                (
+                    [-509.94083, 1125.695],
+                    [-509.83902, 1125.5282],
+                    5.7959356,
+                    2.4345725,
+                    305420031,
+                ),
+                (
+                    [-509.83902, 1125.5282],
+                    [-509.3453, 1123.4619],
+                    2.4345725,
+                    0.6625476,
+                    4294967295,
+                ),
+                (
+                    [-509.3453, 1123.4619],
+                    [-508.19086, 1122.6815],
+                    0.6625476,
+                    0.7994461,
+                    2965161983,
+                ),
+                (
+                    [-508.19086, 1122.6815],
+                    [-506.8904, 1122.0903],
+                    0.7994461,
+                    5.3253736,
+                    1147108095,
+                ),
+                (
+                    [-506.8904, 1122.0903],
+                    [-507.07837, 1122.3036],
+                    5.3253736,
+                    4.9707413,
+                    557933055,
+                ),
+                (
+                    [-507.07837, 1122.3036],
+                    [-508.99548, 1122.8171],
+                    4.9707413,
+                    5.2848883,
+                    524247039,
+                ),
+                (
+                    [-508.99548, 1122.8171],
+                    [-506.89362, 1123.1243],
+                    5.2848883,
+                    8.020104,
+                    4294967295,
+                ),
+                (
+                    [-506.89362, 1123.1243],
+                    [-506.22473, 1124.0365],
+                    8.020104,
+                    0.34575844,
+                    305420031,
+                ),
+                (
+                    [-506.22473, 1124.0365],
+                    [-506.6575, 1123.5459],
+                    0.34575844,
+                    6.499924,
+                    1820432127,
+                ),
+                (
+                    [-506.6575, 1123.5459],
+                    [-505.19208, 1125.5785],
+                    6.499924,
+                    9.228146,
+                    305420031,
+                ),
+                (
+                    [-505.19208, 1125.5785],
+                    [-503.6868, 1127.6312],
+                    9.228146,
+                    2.5295448,
+                    3857313023,
+                ),
+                (
+                    [-503.6868, 1127.6312],
+                    [-505.6439, 1129.8126],
+                    2.5295448,
+                    3.5942824,
+                    4294967295,
+                ),
+                (
+                    [-505.6439, 1129.8126],
+                    [-503.68307, 1129.3921],
+                    3.5942824,
+                    2.440852,
+                    305420031,
+                ),
+            ],
+        );
+        let (_, after, n) = faults_both_ways(&g, 0.010314355);
+        assert_eq!(after, None, "{n:?}");
+    }
+
+    #[test]
+    fn a_fill_made_again_with_the_horizontal_sweep_is_as_good() {
+        // The refill path, forced (with the scale-aware `is_near` these strokes no longer recover
+        // in the vertical sweep): the horizontal fill of the same path is a valid partition with
+        // no fault, on the G20 double reversal (both caps) and a page-scale pencil stroke.
+        sweeps::force(true);
+        for square in [true, false] {
+            let (_, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, square);
+            let reach = reach_bound(&g, G20_R0 + G20_TAPER, G20_TOL);
+            sweeps::take();
+            assert_eq!(stroke_faults(g, G20_TOL, reach), None, "square {square}");
+            let n = sweeps::take();
+            assert!(n.vertical >= 1 && n.horizontal_recovered == 0, "{n:?}");
+        }
+        sweeps::force(false);
     }
 
     /// A pencil stroke the G20 soak drew (seed 7) around (−85, 1,388): the radius jumps between
@@ -2800,7 +3391,7 @@ mod tests {
         };
         let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
         let reach = reach_bound(&g, r_max, 0.145_833_84);
-        assert_eq!(stroke_faults(&pts, g, 0.145_833_84, 0.25, reach), None);
+        assert_eq!(stroke_faults(g, 0.145_833_84, reach), None);
     }
 
     /// What is wrong with lyon's fill of the simple polygon `poly` through [`Work::tessellate`] at
@@ -3066,27 +3657,184 @@ mod tests {
         })
     }
 
-    /// What is wrong with the fill of `g` at `tol` (`pts` its unsimplified centreline): an invalid
-    /// mesh, cells covered twice anywhere within `reach` of the centreline's box, holes within
-    /// `r_min − 0.75` of the centreline, or a vertex further than `reach` from it. `None` when
-    /// nothing is.
-    fn stroke_faults(
-        pts: &[[f32; 2]],
-        g: StrokeGeom,
-        tol: f32,
-        r_min: f32,
-        reach: f32,
-    ) -> Option<String> {
-        let (v, ix, _) = fill_all(g, tol);
-        if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
-            return Some(format!(
-                "invalid mesh: {} vertices, {} ids",
-                v.len(),
-                ix.len()
-            ));
+    /// What [`fault_counts`] found in a fill. **Failures:** a cell covered twice, or a cell inside
+    /// the outline lyon was given (nonzero winding) left unfilled, farther than lyon's tolerance
+    /// from every outline edge; a vertex past the reach bound; an invalid mesh. **Data only:** the
+    /// same within the tolerance, which lyon's fill is allowed to deviate from the path by
+    /// (`FillOptions::tolerance`): it takes a vertex within half the tolerance of an edge to lie on
+    /// it, and two such snaps can chain (seen: 3 cells 1.0-1.2 snap radii from the outline, no
+    /// recovery); and cells the capsules' union covers but the outline does not (the shape
+    /// question G37, decided with device captures).
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct Faults {
+        invalid: bool,
+        twice: usize,
+        dropped: usize,
+        twice_near_edges: usize,
+        dropped_near_edges: usize,
+        gaps: usize,
+        far: f32,
+    }
+
+    impl Faults {
+        fn failed(self, reach: f32) -> bool {
+            self.invalid || self.twice > 0 || self.dropped > 0 || self.far > reach
         }
-        let (twice, holes, _) = coverage_in(&v, &wide(&ix), pts, r_min, reach, 0.25);
-        let far = v
+
+        fn describe(self, reach: f32) -> Option<String> {
+            self.failed(reach).then(|| {
+                if self.invalid {
+                    return "invalid mesh".into();
+                }
+                format!(
+                    "{} cells twice, {} cells of the outline dropped, a vertex {} out (bound \
+                     {reach}); within lyon's tolerance {} twice and {} dropped; {} cells of the \
+                     capsules' union outside the outline",
+                    self.twice,
+                    self.dropped,
+                    self.far,
+                    self.twice_near_edges,
+                    self.dropped_near_edges,
+                    self.gaps
+                )
+            })
+        }
+    }
+
+    /// What is wrong with the fill of `g` at `tol` ([`Faults`], with `reach` its
+    /// [`reach_bound`]); `None` when nothing is.
+    fn stroke_faults(g: StrokeGeom, tol: f32, reach: f32) -> Option<String> {
+        stroke_faults_with(g, tol, reach, Limits::DEFAULT)
+    }
+
+    /// [`stroke_faults`] with explicit limits.
+    fn stroke_faults_with(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Option<String> {
+        fault_counts(g, tol, reach, limits).describe(reach)
+    }
+
+    /// The checks on the fill of `g` at `tol`, on a 0.25 grid over its centreline's box widened by
+    /// `reach`: each cell's triangles, its winding in the outline lyon was given, and (for a cell
+    /// that fails either) its distance to that outline's nearest edge ([`Faults`]).
+    fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+        let segs: Vec<([f32; 2], [f32; 2], f32, f32)> =
+            g.segs.iter().map(|s| (s.p0, s.p1, s.r0, s.r1)).collect();
+        let mut pts: Vec<[f32; 2]> = g.segs.iter().map(|s| s.p0).collect();
+        if let Some(last) = g.segs.last() {
+            pts.push(last.p1);
+        }
+        let outline = outline_subpaths(&g, tol).unwrap_or_default();
+        // lyon's tolerance, plus f32 rounding at page scale.
+        let near = f64::from(sane_tolerance(tol)) + 2e-4;
+        let (v, ix, _) = fill_all_with(g, tol, limits);
+        if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
+            return Faults {
+                invalid: true,
+                ..Faults::default()
+            };
+        }
+        let tris: Vec<Tri> = ix
+            .chunks(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    v[t[0] as usize].p0,
+                    v[t[1] as usize].p0,
+                    v[t[2] as usize].p0,
+                );
+                let bb = [
+                    a[0].min(b[0]).min(c[0]),
+                    a[1].min(b[1]).min(c[1]),
+                    a[0].max(b[0]).max(c[0]),
+                    a[1].max(b[1]).max(c[1]),
+                ];
+                (a, b, c, bb)
+            })
+            .collect();
+        let edges: Vec<([f64; 2], [f64; 2])> = outline
+            .iter()
+            .flat_map(|poly| (0..poly.len()).map(move |i| (poly[i], poly[(i + 1) % poly.len()])))
+            .map(|(a, b)| (a.map(f64::from), b.map(f64::from)))
+            .collect();
+        let capsules = |q: [f32; 2]| {
+            segs.iter().any(|&(a, b, r0, r1)| {
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 == 0.0 {
+                    0.0
+                } else {
+                    (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
+                };
+                let d = (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy);
+                d < r0 + t * (r1 - r0) - 0.75
+            })
+        };
+        let lo = pts
+            .iter()
+            .fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
+        let hi = pts
+            .iter()
+            .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
+        let step = 0.25;
+        let mut f = Faults::default();
+        let mut y = lo[1] - reach + step / 2.0;
+        while y < hi[1] + reach {
+            // The outline's crossings with this row: the winding at x is the sum over crossings
+            // right of x (+1 for an edge going up, −1 going down).
+            let yf = f64::from(y);
+            let mut crossings: Vec<(f64, i32)> = edges
+                .iter()
+                .filter_map(|&(a, b)| {
+                    let dir = if a[1] <= yf && yf < b[1] {
+                        1
+                    } else if b[1] <= yf && yf < a[1] {
+                        -1
+                    } else {
+                        return None;
+                    };
+                    Some((a[0] + (yf - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), dir))
+                })
+                .collect();
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: i32 = crossings.iter().map(|c| c.1).sum();
+            let (mut next, mut left) = (0, 0);
+            let mut x = lo[0] - reach + step / 2.0;
+            while x < hi[0] + reach {
+                let xf = f64::from(x);
+                while next < crossings.len() && crossings[next].0 <= xf {
+                    left += crossings[next].1;
+                    next += 1;
+                }
+                let winding = total - left;
+                let hits = tris
+                    .iter()
+                    .filter(|(a, b, c, bb)| {
+                        x >= bb[0]
+                            && x <= bb[2]
+                            && y >= bb[1]
+                            && y <= bb[3]
+                            && point_in_triangle([x, y], *a, *b, *c)
+                    })
+                    .count();
+                let deep = || distance_to_outline(&outline, [xf, yf]) > near;
+                if hits > 1 {
+                    if deep() {
+                        f.twice += 1;
+                    } else {
+                        f.twice_near_edges += 1;
+                    }
+                } else if hits == 0 && winding != 0 {
+                    if deep() {
+                        f.dropped += 1;
+                    } else {
+                        f.dropped_near_edges += 1;
+                    }
+                } else if hits == 0 && capsules([x, y]) {
+                    f.gaps += 1;
+                }
+                x += step;
+            }
+            y += step;
+        }
+        f.far = v
             .iter()
             .map(|vert| {
                 pts.windows(2)
@@ -3094,9 +3842,15 @@ mod tests {
                     .fold(f32::MAX, f32::min)
             })
             .fold(0.0, f32::max);
-        (twice > 0 || holes > 0 || far > reach).then(|| {
-            format!("{twice} cells twice, {holes} holes, a vertex {far} out (bound {reach})")
-        })
+        f
+    }
+
+    /// The subpaths of `g`'s whole outline at `tol` as the fill builds it (`None` for a dot).
+    fn outline_subpaths(g: &StrokeGeom, tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
+        let w = try_prepared(g, tol)?;
+        let end = End::from(g.cap);
+        let m = w.kept.len().checked_sub(1)?;
+        Some(subpath_points(&w.outline_path(0, m, end, end)))
     }
 
     /// One value of `strategy`, drawn with `runner`'s generator.
@@ -3108,21 +3862,22 @@ mod tests {
         strategy.new_tree(runner).unwrap().current()
     }
 
-    /// The G20 soak, seeded by `PL_SOAK_SEED` (default 1) so a failure can be re-run. Checks, each
-    /// as the proptests check theirs:
-    /// - `PL_SOAK_CASES` (default 20,000) random walks, the outline proptest's strokes, both caps,
-    ///   coverage checked over the fill's whole reach;
+    /// The G20 soak, seeded by `PL_SOAK_SEED` (default 1) so a failure can be re-run. It fills, and
+    /// checks with [`fault_counts`] (failures: overlap, area of the outline dropped, overreach):
+    /// - `PL_SOAK_CASES` (default 20,000) random walks, the outline proptest's strokes, both caps;
     /// - as many strokes drawn by the translucent pens' own models from random points anywhere on
-    ///   a page (pencil, paintbrush, highlighter with its square cap, shader: a quarter each), at
-    ///   tolerances from 1/256 to 1/4;
+    ///   a page (pencil, paintbrush, highlighter with its square cap, shader: a quarter each), each
+    ///   point's speed, width, tilt and pressure drawn at random, at tolerances from 1/256 to 1/4;
+    /// - a quarter as many again with smooth widths (each point's values a small step from the
+    ///   previous point's), as real pens give;
     /// - six times as many random monotone polygons through lyon alone.
     ///
-    /// The reach bound is the proptest's [`reach_bound`] (the stroke's largest radius for pens).
-    ///
-    /// Prints each class's count (with how many strokes had a disc, and a disc at an end) and the
-    /// first 20 failures, then fails if any stroke or polygon did.
+    /// Prints each class's counts (strokes, with a disc and a disc at an end, failures by kind,
+    /// lyon's recoveries per sweep, and as data the cells within lyon's tolerance and the
+    /// capsule-union gaps), the first 20 failures and any piece that recovered in both sweeps,
+    /// then fails if any stroke or polygon did.
     #[test]
-    #[ignore = "soak, minutes in release: PL_SOAK_CASES=20000 PL_SOAK_SEED=1 cargo nextest run \
+    #[ignore = "soak, an hour in release: PL_SOAK_CASES=20000 PL_SOAK_SEED=1 cargo nextest run \
                 --release -p pl-render --lib --run-ignored only -E 'test(soak)' --no-capture"]
     fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         use pl_format::rm::blocks::{Line, Point};
@@ -3140,35 +3895,56 @@ mod tests {
         key[..8].copy_from_slice(&seed.to_le_bytes());
         let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &key);
         let mut runner = TestRunner::new_with_rng(Config::default(), rng);
-        // Per class: strokes (or polygons), with a disc, with a disc at an end, failures.
-        let mut tally: Vec<(&str, [u64; 4])> = [
+        const CLASSES: [&str; 11] = [
             "walk, square cap",
             "walk, round cap",
             "pencil",
             "paintbrush",
             "highlighter (square cap)",
             "shader",
+            "pencil, smooth widths",
+            "paintbrush, smooth widths",
+            "highlighter, smooth widths",
+            "shader, smooth widths",
             "monotone polygon (lyon alone)",
-        ]
-        .into_iter()
-        .map(|c| (c, [0; 4]))
-        .collect();
+        ];
+        // Per class: strokes, with a disc, with a disc at an end, failures (twice, dropped,
+        // overreach or invalid), within lyon's tolerance (twice, dropped), with capsule-union gaps,
+        // gap cells, lyon fills, vertical recoveries, horizontal recoveries.
+        let mut tally = [[0_u64; 14]; 11];
         let mut failures = Vec::new();
-        let mut check = |class: usize, pts: &[[f32; 2]], g: StrokeGeom, tol: f32, reach: f32| {
-            let r_min = g
-                .segs
-                .iter()
-                .flat_map(|s| [s.r0, s.r1])
-                .fold(f32::MAX, f32::min);
+        let mut both = Vec::new();
+        let mut largest_snap = 0.0_f32;
+        let mut record = |t: &mut [u64; 14], what: &dyn Fn() -> String| {
+            let n = sweeps::take();
+            t[11] += n.vertical;
+            t[12] += n.vertical_recovered;
+            t[13] += n.horizontal_recovered;
+            largest_snap = largest_snap.max(n.largest_snap);
+            if n.horizontal_recovered > 0 {
+                both.push(what());
+            }
+        };
+        let mut check = |class: usize, g: StrokeGeom, tol: f32, reach: f32| {
             let discs = try_prepared(&g, tol).map_or(Vec::new(), |w| w.discs);
-            let (label, t) = (tally[class].0, &mut tally[class].1);
+            let t = &mut tally[class];
             t[0] += 1;
             t[1] += u64::from(discs.contains(&true));
             t[2] += u64::from(discs.first() == Some(&true) || discs.last() == Some(&true));
-            let what = format!("{:?}, tol {tol}, {:?}", g.cap, g.segs);
-            if let Some(f) = stroke_faults(pts, g, tol, r_min, reach) {
+            let what = format!("{}; {:?}, tol {tol}, {:?}", CLASSES[class], g.cap, g.segs);
+            sweeps::take();
+            let f = fault_counts(g, tol, reach, Limits::DEFAULT);
+            record(t, &|| what.clone());
+            t[4] += u64::from(f.twice > 0);
+            t[5] += u64::from(f.dropped > 0);
+            t[6] += u64::from(f.invalid || f.far > reach);
+            t[7] += u64::from(f.twice_near_edges > 0);
+            t[8] += u64::from(f.dropped_near_edges > 0);
+            t[9] += u64::from(f.gaps > 0);
+            t[10] += f.gaps as u64;
+            if let Some(m) = f.describe(reach) {
                 t[3] += 1;
-                failures.push(format!("{label}: {f}; {what}"));
+                failures.push(format!("{m}; {what}"));
             }
         };
         let walks = (
@@ -3180,9 +3956,9 @@ mod tests {
         );
         for _ in 0..cases {
             let (steps, r0, taper, square, tol) = draw(&mut runner, &walks);
-            let (pts, g) = walk(&steps, r0, taper, square);
+            let (_, g) = walk(&steps, r0, taper, square);
             let reach = reach_bound(&g, r0 + taper, tol);
-            check(usize::from(!square), &pts, g, tol, reach);
+            check(usize::from(!square), g, tol, reach);
         }
         // Each point: a step of up to `scale` in each axis, then speed, width (4 × pixels), tilt
         // and pressure; the line's thickness, its first point and a log2 tolerance.
@@ -3195,51 +3971,74 @@ mod tests {
             -8.0f32..-2.0,
         );
         let pens = crate::pens::PenRegistry::builtin();
-        for (class, tool) in [(2, 14), (3, 12), (4, 18), (5, 23)] {
-            for _ in 0..cases / 4 {
-                let (raw, scale, thickness, (x, y), log_tol) = draw(&mut runner, &lines);
-                let mut at = [x, y];
-                let points: Vec<Point> = raw
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ((dx, dy), (speed, width, direction, pressure)))| {
-                        if i > 0 {
-                            at = [at[0] + dx * scale, at[1] + dy * scale];
-                        }
-                        Point {
-                            x: at[0],
-                            y: at[1],
-                            speed: *speed,
-                            width: *width,
-                            direction: *direction,
-                            pressure: *pressure,
-                        }
-                    })
-                    .collect();
-                let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-                let line = Line {
-                    tool,
-                    color: 9,
-                    thickness_scale: thickness,
-                    starting_length: 0.0,
-                    points,
-                    argb: Some(0xFF12_3456),
-                    move_id: None,
-                };
-                let g = pens.geometry(&line).unwrap();
-                assert_eq!(g.class, InkClass::Translucent, "tool {tool}");
-                let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
-                let tol = log_tol.exp2();
-                let reach = reach_bound(&g, r_max, tol);
-                check(class, &pts, g, tol, reach);
+        for (smooth, count) in [(false, cases / 4), (true, cases / 16)] {
+            for (k, tool) in [14, 12, 18, 23].into_iter().enumerate() {
+                let class = 2 + k + if smooth { 4 } else { 0 };
+                for _ in 0..count {
+                    let (raw, scale, thickness, (x, y), log_tol) = draw(&mut runner, &lines);
+                    let mut at = [x, y];
+                    let mut prev: Option<Point> = None;
+                    let points: Vec<Point> = raw
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &((dx, dy), (speed, width, direction, pressure)))| {
+                            if i > 0 {
+                                at = [at[0] + dx * scale, at[1] + dy * scale];
+                            }
+                            let mut p = Point {
+                                x: at[0],
+                                y: at[1],
+                                speed,
+                                width,
+                                direction,
+                                pressure,
+                            };
+                            if let (true, Some(q)) = (smooth, prev) {
+                                // A small step from the previous point: speed ±5, width ±3 (in
+                                // quarter pixels), tilt ±4, pressure ±8.
+                                let near = |from: i32, draw: i32, span: i32, lo: i32, hi: i32| {
+                                    (from + draw * (2 * span + 1) / 256 - span).clamp(lo, hi)
+                                };
+                                p.speed =
+                                    near(q.speed.into(), (speed % 256).into(), 5, 0, 99) as u16;
+                                p.width =
+                                    near(q.width.into(), (width % 256).into(), 3, 4, 79) as u16;
+                                p.direction =
+                                    near(q.direction.into(), direction.into(), 4, 0, 255) as u8;
+                                p.pressure =
+                                    near(q.pressure.into(), pressure.into(), 8, 0, 255) as u8;
+                            }
+                            prev = Some(p);
+                            p
+                        })
+                        .collect();
+                    let line = Line {
+                        tool,
+                        color: 9,
+                        thickness_scale: thickness,
+                        starting_length: 0.0,
+                        points,
+                        argb: Some(0xFF12_3456),
+                        move_id: None,
+                    };
+                    let g = pens.geometry(&line).unwrap();
+                    assert_eq!(g.class, InkClass::Translucent, "tool {tool}");
+                    let r_max = g.segs.iter().flat_map(|s| [s.r0, s.r1]).fold(0.0, f32::max);
+                    let tol = log_tol.exp2();
+                    let reach = reach_bound(&g, r_max, tol);
+                    check(class, g, tol, reach);
+                }
             }
         }
         let mut polygons = SplitMix(seed);
         for _ in 0..cases * 6 {
             let poly = monotone_polygon(&mut polygons);
-            let t = &mut tally[6].1;
+            let t = &mut tally[10];
             t[0] += 1;
-            if let Some(f) = polygon_fill_faults(&poly, 1e-3) {
+            sweeps::take();
+            let fault = polygon_fill_faults(&poly, 1e-3);
+            record(t, &|| format!("monotone polygon; {poly:?}"));
+            if let Some(f) = fault {
                 t[3] += 1;
                 failures.push(format!("monotone polygon: {f}; {poly:?}"));
             }
@@ -3247,11 +4046,98 @@ mod tests {
         for f in failures.iter().take(20) {
             println!("FAIL {f}");
         }
-        println!("soak seed {seed}: class: strokes, with a disc, with an end disc, failures");
-        for (class, t) in &tally {
-            println!("  {class}: {} {} {} {}", t[0], t[1], t[2], t[3]);
+        for b in both.iter().take(20) {
+            println!("BOTH {b}");
         }
+        println!(
+            "soak seed {seed}: class: strokes, with a disc, with an end disc | failures (twice, \
+             dropped, overreach) | data: within lyon's tolerance (twice, dropped), with capsule-union \
+             gaps (cells) | lyon fills, recovered vertically, recovered horizontally too"
+        );
+        for (class, t) in CLASSES.iter().zip(&tally) {
+            println!(
+                "  {class}: {} {} {} | {} ({} {} {}) | ({} {}) {} ({}) | {} {} {}",
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                t[4],
+                t[5],
+                t[6],
+                t[7],
+                t[8],
+                t[9],
+                t[10],
+                t[11],
+                t[12],
+                t[13]
+            );
+        }
+        println!(
+            "  recovered in both sweeps: {}; largest snap (fraction of lyon's radius): {largest_snap}",
+            both.len()
+        );
         assert!(failures.is_empty(), "{} soak cases failed", failures.len());
+    }
+}
+
+/// What the fills of this thread reported (tests only): how often each sweep recovered, and the
+/// largest snap seen (G20 soak).
+#[cfg(test)]
+mod sweeps {
+    use std::cell::Cell;
+
+    /// Which sweep a fill was made with.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Sweep {
+        Vertical,
+        Horizontal,
+    }
+
+    /// Vertical fills, vertical fills that recovered, horizontal refills that recovered too, and
+    /// the largest move of a vertex onto an edge, as a fraction of lyon's snap radius.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    pub(super) struct Counts {
+        pub(super) vertical: u64,
+        pub(super) vertical_recovered: u64,
+        pub(super) horizontal_recovered: u64,
+        pub(super) largest_snap: f32,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = Cell::new(Counts::default());
+        static FORCED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes every fill of this thread be made again with the horizontal sweep (`true`), as if
+    /// lyon had recovered, to test that path.
+    pub(super) fn force(on: bool) {
+        FORCED.with(|f| f.set(on));
+    }
+
+    pub(super) fn forced() -> bool {
+        FORCED.with(Cell::get)
+    }
+
+    pub(super) fn record(sweep: Sweep, e: super::Exactness) {
+        COUNTS.with(|c| {
+            let mut n = c.get();
+            let recovered = u64::from(e.recoveries > 0);
+            match sweep {
+                Sweep::Vertical => {
+                    n.vertical += 1;
+                    n.vertical_recovered += recovered;
+                }
+                Sweep::Horizontal => n.horizontal_recovered += recovered,
+            }
+            n.largest_snap = n.largest_snap.max(e.snap);
+            c.set(n);
+        });
+    }
+
+    /// The counts since the last call, which resets them.
+    pub(super) fn take() -> Counts {
+        COUNTS.with(|c| c.replace(Counts::default()))
     }
 }
 
