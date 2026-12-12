@@ -314,6 +314,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install --locked gungraun-runner --version 0.20.1
+      # The gate runs each package's cases nproc at a time. On a pull request it benchmarks only the packages whose
+      # inputs changed (cargo xtask bench-affected); on a push to main, and any event but pull_request, every package:
+      # it reads GITHUB_EVENT_NAME, which Actions sets and a workflow cannot override. The push is the backstop.
       - name: Compare against the base commit
         env:
           EVENT: ${{ github.event_name }}
