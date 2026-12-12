@@ -118,11 +118,24 @@ pub(crate) fn synthetic_pdf(
             String::new()
         };
         objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width_pt:.1} {height_pt:.1}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R{annots} >>", 5 + 2 * i));
-        objs.push(format!(
-            "<< /Length {} >>\nstream\n{content}endstream",
-            content.len()
-        ));
+        objs.push(stream(&content));
     }
+    assemble(&objs)
+}
+
+/// A PDF stream object holding `content`.
+#[cfg(any(test, feature = "test-seams"))]
+fn stream(content: &str) -> String {
+    format!(
+        "<< /Length {} >>\nstream\n{content}endstream",
+        content.len()
+    )
+}
+
+/// A PDF file of `objs` (object `n` is `objs[n - 1]`, object 1 the catalog): the header, the
+/// objects, the cross-reference table and the trailer.
+#[cfg(any(test, feature = "test-seams"))]
+fn assemble(objs: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
     let mut offsets = Vec::with_capacity(objs.len());
     for (i, body) in objs.iter().enumerate() {
@@ -184,6 +197,79 @@ mod tests {
             );
         }
         assert!(text.ends_with("%%EOF\n"));
+    }
+
+    /// The right-to-left document `tests/cpp/tst_canvasinput.cpp` opens (E13): the one a seam
+    /// library adds with [`WITH_RTL_TEXT`]. C++ cannot list the seam library, so the test names
+    /// it; this fails when the fixture generator changes it.
+    const SEAM_RTL: &str = "725dc867-043f-43e0-9b9b-da918fde91cf";
+
+    #[test]
+    fn the_cpp_tests_name_the_rtl_seam_document() {
+        let doc = rtl_document();
+        assert_eq!(doc.id.0.to_string(), SEAM_RTL);
+        assert_eq!(
+            doc.files
+                .iter()
+                .filter(|(n, _)| n.ends_with(".pdf"))
+                .count(),
+            1,
+            "a PDF document"
+        );
+        assert_eq!(WITH_RTL_TEXT, 1 << 61);
+        let cpp = std::fs::read_to_string(format!(
+            "{}/../../tests/cpp/tst_canvasinput.cpp",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert!(
+            cpp.contains(&format!("\"{SEAM_RTL}\"")),
+            "the test names the document"
+        );
+        assert!(cpp.contains("kWithRtlText = "), "and its seed bit");
+        assert!(cpp.contains(") << 61;"), "the seed bit's value");
+    }
+
+    #[test]
+    fn the_rtl_seam_pdf_reads_in_reading_order() {
+        use pl_render::geom::{DocKey, UNITS_PER_PT};
+        use pl_render::pool::{RenderEvent, RenderPool};
+        use std::time::Duration;
+
+        // MuPDF's text of the page holds both words in logical order, whichever order they were
+        // drawn in, so a selection's characters run in reading order (the C++ test's premise).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e13-rtl.pdf");
+        std::fs::write(&path, rtl::rtl_pdf()).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let pool = RenderPool::new(1, 0, tx);
+        pool.open(DocKey(13), path, None);
+        pool.request_text(DocKey(13), 0, 1);
+        let text = loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                RenderEvent::Text { text, .. } => break text,
+                RenderEvent::PageError { .. } => panic!("the right-to-left PDF did not render"),
+                _ => {}
+            }
+        };
+        pool.shutdown();
+        assert_eq!(
+            text.copy(0, u32::MAX),
+            "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\n\u{5EA}\u{5D5}\u{5D3}\u{5D4}"
+        );
+        // Page units of a point given in points from the page's top-left corner (612 pt wide).
+        let at = |x: f32, y: f32| ((x - 306.0) * UNITS_PER_PT, y * UNITS_PER_PT);
+        let hit = |x: f32, y: f32| {
+            let (x, y) = at(x, y);
+            text.hit(x, y)
+        };
+        // Line 1 was drawn last letter first: its rightmost glyph is its first character.
+        assert_eq!(hit(127.6, 185.0), Some(0));
+        assert_eq!(hit(108.0, 185.0), Some(1));
+        assert_eq!(hit(74.0, 185.0), Some(3));
+        // Line 2 was drawn first letter first, right to left.
+        assert_eq!(hit(312.0, 285.0), Some(4));
+        assert_eq!(hit(259.0, 285.0), Some(7));
     }
 
     /// Writes `fixtures/seam-encrypted.pdf` again (then commit it). Ignored: it rewrites the
@@ -281,7 +367,75 @@ pub(crate) use images::synthetic_png;
 #[cfg(any(test, feature = "test-seams"))]
 pub(crate) use images::{WITH_IMAGES, image_document};
 #[cfg(any(test, feature = "test-seams"))]
+pub(crate) use rtl::{WITH_RTL_TEXT, rtl_document};
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) use typed::{WITH_TYPED_TEXT, typed_text_document};
+
+/// The right-to-left PDF of the synthetic library (E13: selection over right-to-left text is
+/// checked with a synthetic PDF only).
+#[cfg(any(test, feature = "test-seams"))]
+mod rtl {
+    use pl_format::fixtures::FixtureDoc;
+
+    /// The seed bit that adds [`rtl_document`] to a synthetic library, as [`super::WITH_IMAGES`]
+    /// adds the image document: a library asked for without it is unchanged.
+    pub(crate) const WITH_RTL_TEXT: u64 = 1 << 61;
+    /// The document's seed (its id follows from it).
+    const SEED: u64 = 0xE13;
+    /// The Hebrew letters the Type3 font's codes 1-7 map to: shin, lamed, vav, final mem, tav,
+    /// dalet, he.
+    const LETTERS: [u32; 7] = [0x05E9, 0x05DC, 0x05D5, 0x05DD, 0x05EA, 0x05D3, 0x05D4];
+
+    /// A one-page 612 x 792 pt PDF of right-to-left text without an RTL font: a Type3 font whose
+    /// glyphs are plain boxes (600 units wide: 14.4 pt at 24 pt), mapped to Hebrew by a ToUnicode
+    /// CMap. Line 1 is "shalom" (U+05E9 U+05DC U+05D5 U+05DD) drawn in visual order (its last
+    /// letter leftmost, as most producers write Hebrew) from x 72 pt on the baseline 192 pt below
+    /// the top; line 2 is "todah" (U+05EA U+05D5 U+05D3 U+05D4) drawn in logical order (each glyph
+    /// 14.4 pt left of the one before, the first at x 300 pt) on the baseline 292 pt below the top.
+    pub(crate) fn rtl_pdf() -> Vec<u8> {
+        let pairs: String = LETTERS
+            .iter()
+            .zip(1..)
+            .map(|(u, code)| format!("<{code:02X}> <{u:04X}>\n"))
+            .collect();
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /Paperline-Seam-UCS def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+             {} beginbfchar\n{pairs}endbfchar\nendcmap\n\
+             CMapName currentdict /CMap defineresource pop\nend\nend\n",
+            LETTERS.len()
+        );
+        let glyph = "600 0 60 0 540 680 d1 60 0 480 680 re f\n";
+        let content = "BT /F1 24 Tf 72 600 Td <04030201> Tj ET\n\
+                       BT /F1 24 Tf 300 500 Td <05> Tj -14.4 0 Td <03> Tj -14.4 0 Td <06> Tj \
+                       -14.4 0 Td <07> Tj ET\n";
+        let procs: String = (1..=LETTERS.len())
+            .map(|n| format!("/g{n} 7 0 R "))
+            .collect();
+        let names: String = (1..=LETTERS.len()).map(|n| format!("/g{n} ")).collect();
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            super::stream(content),
+            format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 680] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs}>> /Encoding << /Type /Encoding /Differences [1 {names}] >> /FirstChar 1 /LastChar {} /Widths [{}] /ToUnicode 6 0 R /Resources << >> >>",
+                LETTERS.len(),
+                vec!["600"; LETTERS.len()].join(" ")
+            ),
+            super::stream(&cmap),
+            super::stream(glyph),
+        ];
+        super::assemble(&objs)
+    }
+
+    /// A one-page PDF document around [`rtl_pdf`]; `tests/cpp/tst_canvasinput.cpp` opens it.
+    pub(crate) fn rtl_document() -> FixtureDoc {
+        pl_format::fixtures::pdf_shell(SEED, rtl_pdf(), 1, &[])
+    }
+}
 
 /// The typed-text document of the synthetic library (E12 review: the canvas's typed text end to
 /// end, its anchored groups and strike-out included).
@@ -582,8 +736,8 @@ mod synthetic {
     use super::super::render_router::RenderSink;
     use super::super::session_link::SessionLink;
     use super::{
-        ENCRYPTED_PDF, WITH_IMAGES, WITH_TYPED_TEXT, image_document, synthetic_pdf,
-        typed_text_document,
+        ENCRYPTED_PDF, WITH_IMAGES, WITH_RTL_TEXT, WITH_TYPED_TEXT, image_document, rtl_document,
+        synthetic_pdf, typed_text_document,
     };
 
     /// An empty ZIP archive (only the end-of-central-directory record): the seam's EPUB payload.
@@ -601,9 +755,9 @@ mod synthetic {
         Mutex::new(Vec::new());
 
     /// Installs a synthetic library (`pl_format::fixtures::library`, synthetic PDFs as payloads)
-    /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`] or
-    /// [`WITH_TYPED_TEXT`] set in `seed`, the library of the seed without them plus
-    /// [`image_document`] or [`typed_text_document`].
+    /// as the account's store, as if a mirror had finished; with [`WITH_IMAGES`],
+    /// [`WITH_TYPED_TEXT`] or [`WITH_RTL_TEXT`] set in `seed`, the library of the seed without them
+    /// plus [`image_document`], [`typed_text_document`] or [`rtl_document`].
     pub(crate) fn install_library(
         core: &Core,
         seed: u64,
@@ -616,7 +770,7 @@ mod synthetic {
             format!("seam-{n}")
         };
         let mut docs = pl_format::fixtures::library(
-            seed & !(WITH_IMAGES | WITH_TYPED_TEXT),
+            seed & !(WITH_IMAGES | WITH_TYPED_TEXT | WITH_RTL_TEXT),
             &shape,
             &|kind, _seed, pages| match kind {
                 PayloadKind::Pdf => synthetic_pdf(pages, 612.0, 792.0, true, true),
@@ -629,6 +783,9 @@ mod synthetic {
         }
         if seed & WITH_TYPED_TEXT != 0 {
             docs.push(typed_text_document()?);
+        }
+        if seed & WITH_RTL_TEXT != 0 {
+            docs.push(rtl_document());
         }
         install_docs(core, &AccountKey::derive("seam://library", &account), &docs)
     }

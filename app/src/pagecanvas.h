@@ -23,6 +23,7 @@
 #include "textlayout.h"
 #include "tilecache.h"
 
+class CanvasInput;
 class InkLayerNode;
 class QQuickWindow;
 class QSGClipNode;
@@ -102,6 +103,9 @@ public:
     Q_INVOKABLE void endGesture();
     Q_INVOKABLE QPointF itemToPage(QPointF itemPoint) const;
     Q_INVOKABLE QPointF pageToItem(QPointF pagePoint) const;
+    // E13: scrolls the smallest amount that brings `pageRect` (page units) into view (the start of
+    // a rectangle larger than the view); used for the current find hit.
+    Q_INVOKABLE void ensureVisible(QRectF pageRect);
 
 signals:
     void sessionChanged();
@@ -118,6 +122,11 @@ signals:
     void highlightColorChanged();
     void selectionColorChanged();
     void paperInkChanged();
+    // E13: the pointer entered a link (`target` its URL, or "page:<n>" with n the 1-based page
+    // number; `itemRect` its area in item coordinates) or left it (`target` empty).
+    void linkHovered(QString target, QRectF itemRect);
+    // E13: the text selection changed (each change), and whether one exists now.
+    void selectionChanged(bool hasSelection);
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
@@ -127,6 +136,22 @@ protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
     void releaseResources() override;
+
+    // E13: input, forwarded to CanvasInput; an event it does not consume is ignored, so it
+    // propagates. event() takes native gestures and accepts a ShortcutOverride for a key the
+    // canvas acts on itself (§4.10 document actions while it has focus).
+    bool event(QEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
+    void hoverEnterEvent(QHoverEvent *event) override;
+    void hoverMoveEvent(QHoverEvent *event) override;
+    void hoverLeaveEvent(QHoverEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void touchEvent(QTouchEvent *event) override;
+    void touchUngrabEvent() override;
 
     // Hooks for E13 (canvasinput.cpp).
     paperline::bridge::CanvasBackend *backend();
@@ -144,6 +169,10 @@ protected:
     // frame drew the text node (false while hidden or without text).
     QHash<std::int32_t, QPointF> anchorOffsets() const;
     bool textDrawn() const;
+    // E13 test hooks: the CanvasInput that handles this canvas's input, and the quads the last
+    // frame drew as find hits (PDF quads and typed-text rectangles).
+    CanvasInput *input() const;
+    int findOverlayQuads() const;
 
     // Test hooks: tile textures on the GPU after the last frame, the most tiles one frame
     // uploaded, every tile texture ever uploaded, how many times the GPU nodes were dropped and
@@ -180,6 +209,8 @@ private slots:
     void onSessionPageChanged();
 
 private:
+    // E13: CanvasInput reads the view and the typed-text layout state it acts on.
+    friend class CanvasInput;
     struct Nodes;
     struct MeshNode
     {
@@ -327,6 +358,8 @@ private:
     std::atomic<bool> m_textBuilt{false}; // render thread: the text container holds the text
     std::atomic<int> m_gpuTileCount{0};
     std::atomic<int> m_maxUploads{0};
+    std::atomic<int> m_findQuads{0}; // E13 test hook: find quads drawn by the last frame
+    CanvasInput *m_input = nullptr; // E13: a child of this canvas
     qreal m_hoverZoom = 0;
     // Guards m_tiles and m_imageTextures against the scene graph's invalidation, which runs on the
     // render thread while the GUI thread may be releasing resources.
