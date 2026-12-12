@@ -812,6 +812,14 @@ pub struct SessionView {
     /// More matches than shown: a page had more than were kept, or the document passed the
     /// total kept across it.
     pub find_truncated: bool,
+    /// The current hit: its page (0-based) and its place among that page's hits (0-based), which
+    /// is the index of its quad in `find_quads()` or of its typed-text hit in `find_text_hits()`
+    /// for that page (E14: the canvas scrolls to it; past what was kept it draws nothing).
+    pub find_hit: Option<(u32, u32)>,
+    /// Changes with every new find and every `find_next`/`find_prev`, a move to the same hit (the
+    /// only one) included, so the canvas shows the hit again even when the hit is the one it showed
+    /// last (a new query whose first hit sits where the old one's did); 0 without a find.
+    pub find_moves: u32,
     /// A page of the document has typed text (sticky once a parsed page had some).
     pub has_typed_text: bool,
     /// `page_info` of the current page.
@@ -860,6 +868,9 @@ struct FindRun {
     published_text: Arc<HashMap<u32, Vec<TextHit>>>,
     /// The scan ended and the hit maps moved into the published ones (no copy).
     finished: bool,
+    /// `SessionView::find_moves`: one more than the run before's at the start, one more per
+    /// `find_next`/`find_prev`.
+    moves: u32,
     /// Hits arrived on a page within `NEAR_PAGES` of the current one since the last publication.
     near_dirty: bool,
 }
@@ -896,6 +907,8 @@ pub struct SessionDriver {
     newer_page: bool,
     find: Option<FindRun>,
     finds: u64,
+    /// The last `FindRun::moves` (kept when a find closes), so a new run starts past it.
+    moves_seen: u32,
     /// `RecordOpen` was handed out (once per session).
     record_asked: bool,
     /// The current page's info and layer rows, and the document's info, rebuilt only when what
@@ -1212,6 +1225,7 @@ impl SessionDriver {
             newer_page: false,
             find: None,
             finds: 0,
+            moves_seen: 0,
             record_asked: false,
             page_info: Arc::default(),
             layers: Arc::default(),
@@ -1715,6 +1729,8 @@ impl SessionDriver {
         }
         let needle: String = needle.chars().take(MAX_NEEDLE_CHARS).collect();
         self.finds += 1;
+        // A new run moves the hit too: its first hit can sit where the last run's current hit did.
+        self.moves_seen = self.moves_seen.wrapping_add(1);
         let epoch = FIND_EPOCH_BASE.saturating_add(self.finds);
         let pages = Arc::clone(&self.pages);
         let count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
@@ -1734,6 +1750,7 @@ impl SessionDriver {
             published_text: Arc::clone(&self.no_text),
             finished: false,
             near_dirty: false,
+            moves: self.moves_seen,
         });
         let out = self.find_cmds(cmds);
         self.publish_find(false);
@@ -1889,14 +1906,20 @@ impl SessionDriver {
 
     /// Moves to the next hit and shows its page.
     pub fn find_next(&mut self) -> Option<u32> {
-        let page = self.find.as_mut()?.state.next()?;
+        let run = self.find.as_mut()?;
+        let page = run.state.next()?;
+        run.moves = run.moves.wrapping_add(1);
+        self.moves_seen = run.moves;
         self.go_to_page(page);
         Some(page)
     }
 
     /// Moves to the previous hit and shows its page.
     pub fn find_prev(&mut self) -> Option<u32> {
-        let page = self.find.as_mut()?.state.prev()?;
+        let run = self.find.as_mut()?;
+        let page = run.state.prev()?;
+        run.moves = run.moves.wrapping_add(1);
+        self.moves_seen = run.moves;
         self.go_to_page(page);
         Some(page)
     }
@@ -1964,6 +1987,8 @@ impl SessionDriver {
                 .find
                 .as_ref()
                 .is_some_and(|f| f.state.truncated() || f.dropped),
+            find_hit: self.find.as_ref().and_then(|f| f.state.current()),
+            find_moves: self.find.as_ref().map_or(0, |f| f.moves),
             has_typed_text: self.has_typed_text,
             page_info: Arc::clone(&self.page_info),
             doc_info: Arc::clone(&self.doc_info),
@@ -2094,6 +2119,162 @@ fn drain(shared: &Arc<SerialShared>) {
         drop(queue);
         let next = Arc::clone(shared);
         shared.pool.spawn(move || drain(&next));
+    }
+}
+
+/// Overlays the fields named in `json` on a session view (test seam, CR-E14-2: QML tests and the UI goldens show
+/// every editor state of spec §4.4.7 this way; only `ffi_core::seam_session_state` installs one). Unknown fields,
+/// values, keys and layer kinds are ignored, so the view only ever holds values the real session could produce; texts
+/// and rows are bounded as the session bounds them ([`MAX_TEXT_CHARS`], [`MAX_LABEL_CHARS`], [`MAX_LAYER_ROWS`] rows
+/// plus the "more layers" cue). `findIndex` 0 clears the current hit, `scanTotal` 0 the scan.
+pub fn apply_session_override(view: &mut SessionView, json: &serde_json::Value) {
+    use serde_json::Value;
+    const STATES: [&str; 6] = [
+        "loading",
+        "downloading",
+        "needsPassword",
+        "epubPending",
+        "ready",
+        "error",
+    ];
+    const MESSAGES: [&str; 11] = [
+        "",
+        "newerFormat",
+        "unreadable",
+        "incomplete",
+        "archived",
+        "downloadFailed",
+        "epubPending",
+        "passwordRejected",
+        "keyringLocked",
+        "notPaired",
+        "searching",
+    ];
+    const KINDS: [&str; 6] = ["layer", "more", "text", "highlights", "template", "pdf"];
+    const PAGE_KEYS: [&str; 9] = [
+        "number",
+        "pageId",
+        "kind",
+        "pdfPage",
+        "template",
+        "templateHidden",
+        "size",
+        "sizeMm",
+        "tags",
+    ];
+    const DOC_KEYS: [&str; 14] = [
+        "name",
+        "type",
+        "pages",
+        "sizeBytes",
+        "created",
+        "modified",
+        "lastOpened",
+        "tags",
+        "title",
+        "authors",
+        "approximateTextLayout",
+        "formatNote",
+        "archived",
+        "formatVersion",
+    ];
+    fn pick(list: &[&'static str], s: &str) -> Option<&'static str> {
+        list.iter().copied().find(|k| *k == s)
+    }
+    let Some(fields) = json.as_object() else {
+        return;
+    };
+    let text = |key: &str| fields.get(key).and_then(Value::as_str);
+    let number = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let flag = |key: &str| fields.get(key).and_then(Value::as_bool);
+    // The known keys of an object, in the session's order; every value cut to MAX_TEXT_CHARS.
+    let pairs = |key: &str, keys: &[&'static str]| {
+        fields.get(key).and_then(Value::as_object).map(|o| {
+            keys.iter()
+                .filter_map(|k| {
+                    o.get(*k)
+                        .and_then(Value::as_str)
+                        .map(|s| (*k, bounded(s, MAX_TEXT_CHARS)))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(s) = text("state").and_then(|s| pick(&STATES, s)) {
+        view.state = s;
+    }
+    if let Some(s) = text("messageId").and_then(|s| pick(&MESSAGES, s)) {
+        view.message = s;
+    }
+    if let Some(n) = number("pageCount") {
+        view.page_count = n;
+    }
+    if let Some(n) = number("currentPage") {
+        view.current_page = n;
+    }
+    if let (Some(done), Some(total)) = (number("downloadDone"), number("downloadTotal")) {
+        view.download = (done, total);
+    }
+    if let Some(n) = number("findCount") {
+        view.find_count = n;
+    }
+    if let Some(n) = number("findIndex") {
+        view.find_index = (n > 0).then_some(n);
+    }
+    if let (Some(page), Some(total)) = (number("scanPage"), number("scanTotal")) {
+        view.find_scanning = (total > 0).then_some((page, total));
+    }
+    if let Some(b) = flag("findTruncated") {
+        view.find_truncated = b;
+    }
+    // A new find or a move to the same hit (the canvas shows the current hit again).
+    if let Some(n) = number("findMoves") {
+        view.find_moves = n;
+    }
+    if let Some(b) = flag("hasTypedText") {
+        view.has_typed_text = b;
+    }
+    if let Some(p) = pairs("pageInfo", &PAGE_KEYS) {
+        view.page_info = Arc::new(p);
+    }
+    if let Some(d) = pairs("docInfo", &DOC_KEYS) {
+        view.doc_info = Arc::new(d);
+    }
+    if let Some(rows) = fields.get("layers").and_then(Value::as_array) {
+        // As many rows as the session lists: MAX_LAYER_ROWS layers, the "more layers" cue and the four
+        // view rows (typed text, highlights, template, PDF page).
+        let rows = rows
+            .iter()
+            .filter_map(|r| {
+                let kind = pick(&KINDS, r.get("kind")?.as_str()?)?;
+                Some(LayerRow {
+                    kind,
+                    name: bounded(
+                        r.get("name").and_then(Value::as_str).unwrap_or(""),
+                        MAX_LABEL_CHARS,
+                    ),
+                    visible: r.get("visible").and_then(Value::as_bool).unwrap_or(true),
+                    toggleable: r
+                        .get("toggleable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    count: if kind == "more" {
+                        r.get("count")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    },
+                })
+            })
+            .take(MAX_LAYER_ROWS + 5)
+            .collect();
+        view.layers = Arc::new(rows);
     }
 }
 
@@ -2773,5 +2954,107 @@ mod tests {
         assert_eq!(bounded(&"é".repeat(300), 256), "é".repeat(256));
         assert_eq!(bounded(&"é".repeat(256), 256), "é".repeat(256));
         assert_eq!(bounded("Layer 1", 256), "Layer 1");
+    }
+
+    #[test]
+    fn a_session_override_sets_only_known_fields_and_values() {
+        let mut v = SessionView::default();
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({
+                "state": "downloading", "downloadDone": 1, "downloadTotal": 3, "messageId": "bogus",
+                "findIndex": 2, "findCount": 4, "scanPage": 3, "scanTotal": 10,
+                "docInfo": {"approximateTextLayout": "true", "unknownKey": "x"},
+                "layers": [{"kind": "text", "name": "", "visible": false, "toggleable": true}, {"kind": "nonsense"}]
+            }),
+        );
+        assert_eq!(v.state, "downloading");
+        assert_eq!(v.download, (1, 3));
+        assert_eq!(v.message, "", "unknown message ids are ignored");
+        assert_eq!(
+            (v.find_index, v.find_count, v.find_scanning),
+            (Some(2), 4, Some((3, 10)))
+        );
+        assert_eq!(
+            *v.doc_info,
+            vec![("approximateTextLayout", "true".to_owned())],
+            "unknown keys are dropped"
+        );
+        assert_eq!(v.layers.len(), 1, "unknown layer kinds are dropped");
+        assert_eq!(
+            (
+                v.layers[0].kind,
+                v.layers[0].visible,
+                v.layers[0].toggleable
+            ),
+            ("text", false, true)
+        );
+        apply_session_override(&mut v, &serde_json::json!({"state": "nonsense"}));
+        assert_eq!(v.state, "downloading", "unknown states are ignored");
+        // Every message id the real session publishes is accepted, the keyring's and "not paired" included.
+        for id in ["keyringLocked", "notPaired", "passwordRejected", ""] {
+            apply_session_override(&mut v, &serde_json::json!({"messageId": id}));
+            assert_eq!(v.message, id);
+        }
+        // A "more layers" row keeps its count; other rows carry none.
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({"layers": [{"kind": "more", "count": 3}, {"kind": "layer", "name": "Layer 1", "count": 9}]}),
+        );
+        assert_eq!(
+            v.layers
+                .iter()
+                .map(|r| (r.kind, r.count))
+                .collect::<Vec<_>>(),
+            vec![("more", 3), ("layer", 0)]
+        );
+        // Not an object, or values of the wrong type: nothing changes.
+        let before = (v.state, v.download, v.find_count);
+        apply_session_override(&mut v, &serde_json::json!(["state", "ready"]));
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({"state": 3, "downloadDone": "1", "findCount": -1, "pageCount": 4_294_967_296_u64}),
+        );
+        assert_eq!((v.state, v.download, v.find_count), before);
+        assert_eq!(v.page_count, 0, "a count past u32 is ignored");
+        // findMoves is taken as it is.
+        apply_session_override(&mut v, &serde_json::json!({"findMoves": 7}));
+        assert_eq!(v.find_moves, 7);
+        // findIndex 0 and scanTotal 0 clear the current hit and the scan.
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({"findIndex": 0, "scanPage": 1, "scanTotal": 0}),
+        );
+        assert_eq!((v.find_index, v.find_scanning), (None, None));
+    }
+
+    #[test]
+    fn a_session_override_bounds_what_it_keeps() {
+        let mut v = SessionView::default();
+        let rows: Vec<serde_json::Value> = (0..1000)
+            .map(
+                |i| serde_json::json!({"kind": "layer", "name": format!("{i}{}", "n".repeat(600))}),
+            )
+            .collect();
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({
+                "layers": rows,
+                "docInfo": {"name": "d".repeat(5000)},
+                "pageInfo": {"template": "t".repeat(5000)}
+            }),
+        );
+        assert_eq!(
+            v.layers.len(),
+            MAX_LAYER_ROWS + 5,
+            "as many rows as the real session lists: the layers, the cue and four view rows"
+        );
+        assert!(
+            v.layers
+                .iter()
+                .all(|r| r.name.chars().count() <= MAX_LABEL_CHARS)
+        );
+        assert_eq!(v.doc_info[0].1.chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(v.page_info[0].1.chars().count(), MAX_TEXT_CHARS);
     }
 }

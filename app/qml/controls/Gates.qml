@@ -26,6 +26,9 @@ QtObject {
     readonly property string writeSchema: qsTr("Used once Paperline writes to the server (M3)")
     // DRAW-06/08: snapping, grid, guides and rulers are view tools of the M4 editor (spec §18.2 M4 row).
     readonly property string layoutTools: qsTr("Snapping, grid, guides and rulers arrive with editing (M4)")
+    // The library's Export controls until E15 connects the export dialog (controller ruling, E6 review M8: never a
+    // hollow control). Plan wording.
+    readonly property string exportUnavailable: qsTr("Export is not available yet.")
 
     // Message ids published by the bridge (part 1: E4's notice and pairing tables, E9's device table, E10's session
     // table) as translatable text (SET-02). Screens show these, never the bridge's English, so every visible string
@@ -178,6 +181,17 @@ QtObject {
         default:
             return "";
         }
+    }
+
+    // A page's template as the filmstrip and the Page tab name it: "Blank" without one, "Methods template" for a
+    // Methods template reference (`<uuid>:p`, CA24; the tablet's own form, lower case), else the stored name (plain
+    // text: it comes from the document).
+    function templateLabel(name: string): string {
+        if (name === "")
+            return qsTr("Blank");
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:p$/.test(name))
+            return qsTr("Methods template");
+        return name;
     }
 
     // The Layers panel's cue for a page with more ink layers than it lists: E10's `more` row, after the first 64, with

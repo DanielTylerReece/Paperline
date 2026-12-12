@@ -38,8 +38,10 @@ class QWheelEvent;
 //   view at its top or bottom), and refusals within 300 ms of the last flip or refusal are
 //   ignored, so one fling flips one page however long it lasts.
 // - Pinch (a touchpad's native zoom gesture, or two fingers on a touch screen) zooms about its
-//   centre; left or middle drag and one finger pan. A one-finger tap is a click without hover (a
-//   URL is previewed first and opened by a second tap).
+//   centre; left or middle drag and one finger pan. A one-finger tap is a click without hover: a
+//   page link is followed at once; a URL is previewed by the first tap (the window's LinkPreview
+//   shows where it goes, VIEW-09: a URL opens after a preview of its target) and opened by a
+//   second tap on the same link (E14 settled E13's interim choice).
 // - Pan lock (OD-E13-1, vertical scrolling only): horizontal movement is dropped from every pan
 //   and scroll. A find hit beside the locked column is still shown (find wins); the view returns
 //   to the column when the find closes or the page changes, and until then a pan or scroll may
@@ -59,8 +61,9 @@ class QWheelEvent;
 //   selection made) goes to an internal link's page or opens an http, https or mailto URL (a mail
 //   link without attach or other extension fields).
 // - Fullscreen returns to the window's last windowed or maximized state, however it was entered.
-// - Find: when the session's current hit changes, the first hit of the shown page is scrolled
-//   into view (PDF quads, or typed-text rectangles from E12's layout), once that page is shown.
+// - Find: when the session's current hit changes (or a Next/Previous moves to it again), that hit
+//   is scrolled into view (its PDF quad, or its typed-text rectangle from E12's layout; E10's
+//   findHitPage and findHitOrdinal name it), once its page is shown.
 class CanvasInput : public QObject
 {
     Q_OBJECT
@@ -136,7 +139,7 @@ private slots:
     void onSessionChanged();
     void onPageChanged();
     void onViewChanged();
-    void onFindIndexChanged();
+    void onFindChanged();
     void tryReveal();
 
 private:

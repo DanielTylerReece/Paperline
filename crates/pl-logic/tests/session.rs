@@ -900,3 +900,127 @@ fn typed_text_over_the_scan_limits_is_not_searched_and_says_so() {
     assert_eq!((view.find_count, kept), (512, 512));
     assert!(!view.find_truncated, "512 hits: all kept");
 }
+
+// --- E14: the current hit's place on its page (the canvas scrolls to it, E13 report concern 1). ---
+
+#[test]
+fn the_view_names_the_current_hit_and_its_place_on_its_page() {
+    let mut rig = Rig::with(vec![pdf_doc(65, 30)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 30);
+    assert_eq!(driver.view().find_hit, None, "no find, no hit");
+    let cmds = driver.find("x", false);
+    // Page 1 has three hits, page 6 two, every other page none.
+    answer_all(&mut driver, key, cmds, |page| match page {
+        1 => 3,
+        6 => 2,
+        _ => 0,
+    });
+    let view = driver.view();
+    assert_eq!((view.find_count, view.find_index), (5, Some(1)));
+    assert_eq!(
+        view.find_hit,
+        Some((1, 0)),
+        "the first hit from the page the find started on"
+    );
+    let moves = view.find_moves;
+    // Each move names the hit's place among its page's quads, so the canvas can show that one.
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        driver.find_next();
+        let v = driver.view();
+        seen.push((v.find_index, v.find_hit));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (Some(2), Some((1, 1))),
+            (Some(3), Some((1, 2))),
+            (Some(4), Some((6, 0))),
+            (Some(5), Some((6, 1))),
+            (Some(1), Some((1, 0))),
+        ]
+    );
+    driver.find_prev();
+    assert_eq!(
+        driver.view().find_hit,
+        Some((6, 1)),
+        "before the first: the last"
+    );
+    assert_eq!(driver.view().find_moves, moves + 6, "every move counts");
+    // The ordinal indexes the quads the page published.
+    let quads = driver.find_quads();
+    assert_eq!(quads.get(&6).map(Vec::len), Some(2));
+    driver.close_find();
+    let view = driver.view();
+    assert_eq!((view.find_hit, view.find_moves), (None, 0));
+}
+
+#[test]
+fn a_move_to_the_only_hit_counts_as_a_move() {
+    let mut rig = Rig::with(vec![pdf_doc(66, 3)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 3);
+    let cmds = driver.find("x", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 2));
+    let before = driver.view();
+    assert_eq!(before.find_hit, Some((2, 0)));
+    driver.find_next();
+    let after = driver.view();
+    assert_eq!(after.find_hit, Some((2, 0)), "the same hit");
+    assert_eq!(
+        after.find_moves,
+        before.find_moves + 1,
+        "but moved to again"
+    );
+}
+
+#[test]
+fn typed_text_hits_are_named_by_their_place_too() {
+    let mut rig = Rig::with(vec![text_notebook(67, 3, 1)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = rig.driver(doc);
+    let cmds = driver.open();
+    rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+    // Every page holds "Synthetic heading" and "Synthetic body text.": two hits a page.
+    let mut cmds = driver.find("synthetic", false);
+    while cmds.iter().any(|c| matches!(c, DriverCmd::ScanText)) {
+        cmds = driver.scan_text();
+    }
+    let view = driver.view();
+    assert_eq!(view.find_count, 6);
+    assert_eq!(view.find_hit, Some((0, 0)));
+    driver.find_next();
+    assert_eq!(driver.view().find_hit, Some((0, 1)));
+    assert_eq!(
+        driver.find_text_hits().get(&0).map(Vec::len),
+        Some(2),
+        "the ordinal indexes the page's typed-text hits"
+    );
+    driver.find_next();
+    assert_eq!(driver.view().find_hit, Some((1, 0)));
+}
+
+#[test]
+fn a_new_find_moves_the_hit_even_when_its_first_hit_is_the_old_one() {
+    // "Pap" then "Paperline": the new query's first hit is where the old one's current hit was. A
+    // GUI that only sees the new run's last view must still be told the hit moved (E14 review M2).
+    let mut rig = Rig::with(vec![pdf_doc(68, 3)]);
+    let doc = rig.docs[5];
+    let (mut driver, key) = ready_pdf(&mut rig, doc, 3);
+    let cmds = driver.find("pap", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    let old = driver.view();
+    assert_eq!(old.find_hit, Some((1, 0)));
+    let cmds = driver.find("paperline", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    let new = driver.view();
+    assert_eq!(new.find_hit, old.find_hit, "the same hit");
+    assert_ne!(new.find_moves, old.find_moves, "a new run counts as a move");
+    // Also after the find was closed in between.
+    driver.close_find();
+    let cmds = driver.find("paperline", false);
+    answer_all(&mut driver, key, cmds, |page| usize::from(page == 1));
+    assert_ne!(driver.view().find_moves, new.find_moves);
+    assert_ne!(driver.view().find_moves, 0);
+}

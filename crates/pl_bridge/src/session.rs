@@ -66,6 +66,11 @@ pub mod qobject {
         #[qproperty(QString, find_scanning, cxx_name = "findScanning", READ, NOTIFY)]
         // A page had more matches than shown (C4 round 2); a `//` comment, so it documents nothing else.
         #[qproperty(bool, find_truncated, cxx_name = "findTruncated", READ, NOTIFY)]
+        // The current hit (E14): its page (0-based) and its place among that page's hits, the index of its quad in
+        // the canvas's find quads or of its typed-text hit; -1 without one. findHitOrdinalChanged is also emitted
+        // when findNext/findPrev moves to the same hit again (one hit), so the canvas shows it again.
+        #[qproperty(i32, find_hit_page, cxx_name = "findHitPage", READ, NOTIFY)]
+        #[qproperty(i32, find_hit_ordinal, cxx_name = "findHitOrdinal", READ, NOTIFY)]
         #[qproperty(QList_QVariant, layers, READ, NOTIFY)]
         #[qproperty(QMap_QString_QVariant, page_info, cxx_name = "pageInfo", READ, NOTIFY)]
         #[qproperty(QMap_QString_QVariant, doc_info, cxx_name = "docInfo", READ, NOTIFY)]
@@ -247,6 +252,8 @@ pub struct DocumentSessionRust {
     find_index: i32,
     find_scanning: QString,
     find_truncated: bool,
+    find_hit_page: i32,
+    find_hit_ordinal: i32,
     layers: QList<QVariant>,
     page_info: QMap<QMapPair_QString_QVariant>,
     doc_info: QMap<QMapPair_QString_QVariant>,
@@ -268,6 +275,12 @@ pub struct DocumentSessionRust {
     /// Bumped by every page request of the GUI (`goToPage`, `findNext`, `findPrev`): a find's move
     /// to a hit is shown only if no later request came, so the page never jumps back.
     page_seq: u64,
+    /// Test seam (CR-E14-2): the driver's newest view as it came, before the override, and whether
+    /// the view shown now has one.
+    #[cfg(feature = "test-seams")]
+    driver_view: SessionView,
+    #[cfg(feature = "test-seams")]
+    overridden: bool,
 }
 
 /// One session's shared state: what its pool jobs, its render sink and its subscriptions use.
@@ -852,6 +865,18 @@ impl qobject::DocumentSession {
             sender,
             APP_STORE_WAIT,
         );
+        // Test seam (CR-E14-2): a change of the overrides wakes the drain, which shows the
+        // document's override (or, once cleared, the session's own view again).
+        #[cfg(feature = "test-seams")]
+        {
+            let weak = Arc::downgrade(&ctx);
+            crate::app_core::seams::on_override_while(Box::new(move || {
+                weak.upgrade()
+                    .filter(|c| !c.closed.load(Ordering::Acquire))
+                    .map(|c| c.sender.poke())
+                    .is_some()
+            }));
+        }
         self.as_mut().rust_mut().ctx = Some(ctx);
     }
 
@@ -1087,11 +1112,16 @@ impl qobject::DocumentSession {
                 SessMsg::Toast(id) => toasts.push(id),
             }
         }
-        if let Some(view) = view {
-            self.as_mut().apply_view(*view);
+        let (shown, seam_page) = self.as_mut().shown_view(view.map(|v| *v));
+        if let Some(view) = shown {
+            self.as_mut().apply_view(view);
         }
         if let Some(page) = page {
             self.as_mut().show_page(to_i32(page));
+        }
+        if let Some(page) = seam_page {
+            let last = (self.page_count - 1).max(0);
+            self.as_mut().show_page(to_i32(page).min(last));
         }
         if thumbs {
             let revision = self
@@ -1110,6 +1140,46 @@ impl qobject::DocumentSession {
             self.as_mut()
                 .toast(qstring(logic::message_text(id)), QString::default());
         }
+    }
+
+    /// The view to show: the newest one the driver sent, as it is. With the test seams, a
+    /// document's override goes on top of the driver's newest view (also when a change of the
+    /// overrides woke the drain without one), and the view is shown again once the override is
+    /// cleared; the second value is the override's `currentPage`, if it names one (CR-E14-2).
+    #[cfg(feature = "test-seams")]
+    fn shown_view(
+        mut self: Pin<&mut Self>,
+        newest: Option<SessionView>,
+    ) -> (Option<SessionView>, Option<u32>) {
+        if let Some(view) = &newest {
+            self.as_mut().rust_mut().driver_view = view.clone();
+        }
+        let seam = self.ctx.as_ref().and_then(|ctx| {
+            crate::app_core::seams::session_override(&ctx.doc.0.hyphenated().to_string())
+        });
+        let was = std::mem::replace(&mut self.as_mut().rust_mut().overridden, seam.is_some());
+        match seam {
+            Some(json) => {
+                let mut view = self.driver_view.clone();
+                logic::apply_session_override(&mut view, &json);
+                let page = json
+                    .get("currentPage")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                (Some(view), page)
+            }
+            None if was => (Some(self.driver_view.clone()), None),
+            None => (newest, None),
+        }
+    }
+
+    /// The view to show: the newest one the driver sent, as it is (no test seams).
+    #[cfg(not(feature = "test-seams"))]
+    fn shown_view(
+        self: Pin<&mut Self>,
+        newest: Option<SessionView>,
+    ) -> (Option<SessionView>, Option<u32>) {
+        (newest, None)
     }
 
     /// Sets every property the view changes and emits its signal. The info maps and the layer rows
@@ -1151,6 +1221,20 @@ impl qobject::DocumentSession {
         if self.download_total != total {
             self.as_mut().rust_mut().download_total = total;
             self.as_mut().download_total_changed();
+        }
+        let (hit_page, hit_ordinal) = view
+            .find_hit
+            .map_or((-1, -1), |(page, ordinal)| (to_i32(page), to_i32(ordinal)));
+        if self.find_hit_page != hit_page {
+            self.as_mut().rust_mut().find_hit_page = hit_page;
+            self.as_mut().find_hit_page_changed();
+        }
+        if self.find_hit_ordinal != hit_ordinal {
+            self.as_mut().rust_mut().find_hit_ordinal = hit_ordinal;
+            self.as_mut().find_hit_ordinal_changed();
+        } else if hit_ordinal >= 0 && view.find_moves != self.view.find_moves {
+            // findNext/findPrev moved to the same hit (the only one): the canvas shows it again.
+            self.as_mut().find_hit_ordinal_changed();
         }
         let found = to_i32(view.find_count);
         if self.find_count != found {
@@ -1210,6 +1294,8 @@ impl cxx_qt::Initialize for qobject::DocumentSession {
             rust.session_id = id;
             rust.core = Arc::downgrade(&core);
             rust.notifier = Some(notifier);
+            rust.find_hit_page = -1;
+            rust.find_hit_ordinal = -1;
         }
         self.as_mut().session_id_changed();
     }
