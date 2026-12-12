@@ -69,8 +69,11 @@ TestCase {
         LibraryModel.layoutMode = "grid";
         LibraryModel.selectedTags = [];
         LibraryModel.clearSelection();
-        // Later test files see the real (unpaired) sync status again.
+        // Later test files see the real (unpaired) sync status again, and an empty library: a later file that waits for
+        // rows of its own kind (tst_session waits for a PDF at the root) must not find this file's rows first.
         verify(Seams.syncStatus("{}"));
+        verify(Seams.library(1, 0, 0, 0, 0));
+        tryCompare(LibraryModel, "count", 0, 10000);
     }
 
     function grid(): var {
