@@ -3083,8 +3083,16 @@ mod tests {
     }
 
     /// The messages logged on this thread while [`Messages::capture`]'s guard lives.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct Messages(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Default for Messages {
+        /// A new capture, made after the process-wide interest floor (G9, `crate::test_log`).
+        fn default() -> Self {
+            crate::test_log::install_interest_floor();
+            Messages(Arc::default())
+        }
+    }
 
     impl Messages {
         fn capture(&self) -> tracing::subscriber::DefaultGuard {

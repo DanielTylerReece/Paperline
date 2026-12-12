@@ -156,22 +156,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib
       - name: ThreadSanitizer, pl-sync
-        # --lib and every integration test target except official (next step), read from cargo metadata so a new test
-        # file is included without editing this list.
+        # --lib and every integration test target, read from cargo metadata so a new test file is included without
+        # editing this list. The log captures run as parallel threads of one process here (official.rs included): the
+        # support code's interest floor keeps a capture's lines (G9; tests/log_capture.rs).
         if: ${{ !cancelled() }}
         run: |
           meta=$(cargo +"$NIGHTLY" metadata --locked --no-deps --format-version 1)
-          names=$(jq -r '.packages[] | select(.name == "pl-sync") | .targets[] | select(.kind == ["test"] and .name != "official") | .name' <<<"$meta")
+          names=$(jq -r '.packages[] | select(.name == "pl-sync") | .targets[] | select(.kind == ["test"]) | .name' <<<"$meta")
           test -n "$names"
           tests=()
           for t in $names; do tests+=(--test "$t"); done
           cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --lib "${tests[@]}"
-      - name: ThreadSanitizer, pl-sync official.rs (one test at a time until G9)
-        # Its tests capture logs with a thread-local tracing subscriber (tracing::subscriber::set_default) and lose lines
-        # when libtest runs them as parallel threads of one process; CI's nextest runs each test in its own process.
-        # Controller task G9 fixes the capture; then drop --test-threads=1 and fold official back into the step above.
-        if: ${{ !cancelled() }}
-        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-sync --test official -- --test-threads=1
   miri:
     timeout-minutes: 90 # miri --lib alone runs about 23 minutes under load
     if: github.event.schedule != '17 4 * * 0'

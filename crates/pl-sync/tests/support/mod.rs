@@ -604,8 +604,58 @@ impl pl_secrets::store::SecretStore for TestKeyring {
 /// minimal subscriber as the mirror and notify unit tests). [`Logs::capture_thread`] captures the calling
 /// thread (`#[tokio::test]` runs its async body there); [`Logs::runtime`] builds a runtime whose every
 /// thread, blocking pool included, reports here (the engine's events come from its workers).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl Default for Logs {
+    /// A new capture; installs the [`InterestFloor`] first (once per process), so every capture in
+    /// the process is registered after it.
+    fn default() -> Self {
+        install_interest_floor();
+        Logs(Arc::default())
+    }
+}
+
+/// The process-wide floor under every capture (G9). tracing-core works out a callsite's interest
+/// once, at its first use, and caches it for the whole process until a dispatcher next registers.
+/// While a single dispatcher is registered, that first use asks only the calling thread's default:
+/// a test thread with no subscriber answers `never`, and the cache then hides the callsite from
+/// every capture in the process, so a capturing test running beside it (plain `cargo test` runs
+/// the tests of a binary as threads of one process) lost its lines. This global subscriber never
+/// goes away, so once a capture exists at least two dispatchers are registered and a registration
+/// asks every one of them; it answers `sometimes`, so the cached interest is never `never` and
+/// each event asks its own thread's subscriber. It drops the events of threads without a capture.
+struct InterestFloor;
+
+impl tracing::Subscriber for InterestFloor {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Installs the [`InterestFloor`] as the global default, once per process. Nothing else in these
+/// test binaries sets one; if something did, every capture would be unprotected, so that fails here.
+fn install_interest_floor() {
+    static FLOOR: std::sync::Once = std::sync::Once::new();
+    FLOOR.call_once(|| {
+        tracing::subscriber::set_global_default(InterestFloor)
+            .expect("no other global tracing subscriber in pl-sync's test binaries");
+    });
+}
 
 impl Logs {
     /// Every line whose message is `message`.
