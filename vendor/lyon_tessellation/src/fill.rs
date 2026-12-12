@@ -130,6 +130,9 @@ struct ActiveEdgeScan {
     merge_split_event: bool,
     above: Range<ActiveEdgeIdx>,
     winding_before_point: WindingState,
+    // PAPERLINE PATCH (G20 round 4, 2026-12-12; vendor/README.md): the largest distance, this
+    // tessellation, between a vertex and an edge it was taken to lie on. Observation only.
+    largest_snap: f32,
 }
 
 impl ActiveEdgeScan {
@@ -143,6 +146,7 @@ impl ActiveEdgeScan {
             merge_split_event: false,
             above: 0..0,
             winding_before_point: WindingState::new(),
+            largest_snap: 0.0,
         }
     }
 
@@ -549,6 +553,9 @@ pub struct FillTessellator {
 
     scan: ActiveEdgeScan,
     events: EventQueue,
+    // PAPERLINE PATCH (G20 round 4, 2026-12-12; vendor/README.md): error recoveries, this
+    // tessellation. Observation only.
+    recoveries: u32,
 }
 
 impl Default for FillTessellator {
@@ -584,7 +591,22 @@ impl FillTessellator {
 
             scan: ActiveEdgeScan::new(),
             events: EventQueue::new(),
+            recoveries: 0,
         }
+    }
+
+    // PAPERLINE PATCH (G20 round 4, 2026-12-12; vendor/README.md): what the last tessellation
+    // could not do exactly, read by the caller to decide whether to tessellate again.
+    /// How many times the last tessellation fell back on error recovery. Its output may then
+    /// overlap itself or leave holes.
+    pub fn recoveries(&self) -> u32 {
+        self.recoveries
+    }
+
+    /// The largest distance, in the last tessellation, between a vertex and an active edge it
+    /// was taken to lie on (within half the tolerance); 0 when no vertex was moved onto an edge.
+    pub fn largest_snap(&self) -> f32 {
+        self.scan.largest_snap
     }
 
     /// Compute the tessellation from a path iterator.
@@ -772,6 +794,7 @@ impl FillTessellator {
         }
 
         self.reset();
+        self.recoveries = 0; // PAPERLINE PATCH (G20 round 4)
 
         if let Some(store) = attrib_store {
             self.attrib_buffer.resize(store.num_attributes(), 0.0);
@@ -793,6 +816,7 @@ impl FillTessellator {
         builder.begin_geometry();
 
         let mut scan = mem::replace(&mut self.scan, ActiveEdgeScan::new());
+        scan.largest_snap = 0.0; // PAPERLINE PATCH (G20 round 4)
 
         let result = self.tessellator_loop(attrib_store, &mut scan, builder);
 
@@ -1392,6 +1416,7 @@ impl FillTessellator {
                 active_edge.from,
                 active_edge.to
             );
+            scan.largest_snap = scan.largest_snap.max((ex - current_x).abs()); // PAPERLINE PATCH (G20 round 4)
             scan.edges_to_split.push(active_edge_idx);
             return Ok(true);
         }
@@ -2077,6 +2102,7 @@ fn consider_edges_for_intersection(
     #[inline(never)]
     fn recover_from_error(&mut self, _error: InternalError, output: &mut dyn FillGeometryBuilder) {
         tess_log!(self, "Attempt to recover error {:?}", _error);
+        self.recoveries += 1; // PAPERLINE PATCH (G20 round 4)
 
         self.sort_active_edges();
 
@@ -2280,7 +2306,17 @@ pub(crate) fn is_after(a: Point, b: Point) -> bool {
 
 #[inline]
 pub(crate) fn is_near(a: Point, b: Point) -> bool {
-    (a - b).square_length() < 0.000000001
+    let d = a - b;
+    if d.square_length() < 0.000000001 {
+        return true;
+    }
+    // PAPERLINE PATCH (G20 round 4, 2026-12-12; vendor/README.md): also within a few f32 steps
+    // at the points' magnitude, as the above-the-sweep-line fixup already is (next_after). The
+    // fixed radius is smaller than one f32 step past |c| = 512, so a crossing that rounds just
+    // past an edge's end was flipped instead of snapped, which could break the active edge order.
+    let m = a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+    let r = 4.0 * m * f32::EPSILON;
+    d.x.abs() <= r && d.y.abs() <= r
 }
 
 #[inline]
