@@ -202,6 +202,42 @@ TestCase {
         verify(findChild(card, "probeText").visible);
     }
 
+    // R2-M1 (ratified fix): the server-type picker on the shared test core. Unpaired, its engine sends nothing (B6); the
+    // one probe goes to loopback's closed discard port, as in tst_pairing. Official needs no URL; Self-hosted can be
+    // picked before a URL exists; a URL then hands the server to PairingController. cleanupTestCase restores the server.
+    function test_server_type_picker() {
+        const card = make("AccountCard");
+        verify(sync({
+            paired: false,
+            connected: false
+        }));
+        const type = findChild(card, "serverType");
+        const url = findChild(card, "serverUrl");
+        const pair = findChild(card, "pairButton");
+        tryVerify(() => type.enabled && url.enabled);
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        tryCompare(url, "text", "http://127.0.0.1:9");
+        mouseClick(findChild(type, "segment1"));
+        compare(PairingController.serverKind, "official");
+        compare(type.value, "official");
+        verify(!url.visible, "the official cloud needs no URL");
+        verify(card.serverShown);
+        compare(pair.disabledReason, Gates.pairing("codeIncomplete"), "only the code is missing");
+        mouseClick(findChild(type, "segment0"));
+        compare(type.value, "rmfakecloud", "Self-hosted before a URL exists");
+        compare(PairingController.serverKind, "official", "nothing to hand over yet");
+        verify(url.visible && url.enabled);
+        compare(url.text, "");
+        verify(!card.serverShown);
+        compare(pair.disabledReason, Gates.pairing("noServer"));
+        url.text = "http://127.0.0.1:9";
+        url.editingFinished();
+        compare(PairingController.serverKind, "rmfakecloud");
+        compare(PairingController.serverUrl, "http://127.0.0.1:9");
+        compare(card.pickedKind, "", "PairingController's server is shown again");
+        verify(card.serverShown);
+    }
+
     function test_advanced_shows_the_ca_and_a_disabled_write_schema() {
         const card = make("AccountCard");
         const advanced = findChild(card, "advanced");
