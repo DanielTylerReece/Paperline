@@ -728,6 +728,9 @@ expect 0 "and lists exactly its members" "" cmp members.got members.want
 # `<checkout> <package> <save|compare> <each --parallel argument, or none>`. It answers `xtask bench-affected <base>`
 # with the file FAKE_AFFECTED=<path> and the exit FAKE_AFFECTED_EXIT (default 0), else with a `run` line for every
 # package of its checkout that has a gungraun bench; FAKE_XTASK_CALLS=<path> gets `bench-affected <base>` per call.
+# Like cargo, it starts each bench "binary" (/usr/bin/true) through the runner a `--config target.'cfg(all())'.runner=
+# ['<path>']` names, unless FAKE_SKIP_RUNNER is set; FAKE_CARGO_RUNNER=<path> gets one line per `cargo bench`:
+# `<checkout> <package> <save|compare> <the runner's path, or none>`.
 # Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs, no gungraun.rs).
 mkdir -p e2e-bin
 cat >e2e-bin/cargo <<'EOF'
@@ -750,9 +753,11 @@ case "$args" in
     exit "${FAKE_AFFECTED_EXIT:-0}"
     ;;
   *" bench "*)
-    package="" previous="" limits="" parallel=""
+    package="" previous="" limits="" parallel="" runner=""
+    runner_re="^target\\.'cfg\\(all\\(\\)\\)'\\.runner=\\['(.+)'\\]\$"
     for a in "$@"; do
       if [[ "$previous" == -p ]]; then package=$a; fi
+      if [[ "$previous" == --config && "$a" =~ $runner_re ]]; then runner=${BASH_REMATCH[1]}; fi
       if [[ "$a" == --dhat-limits=* ]]; then limits=$a; fi
       if [[ "$a" == --parallel* ]]; then parallel="$parallel $a"; fi
       previous=$a
@@ -760,6 +765,9 @@ case "$args" in
     if [[ "$args" == *" --save-baseline=base "* ]]; then mode=save new=100 old=N/A; else mode=compare new=${FAKE_IR:-100} old=100; fi
     echo "bench $(basename "$PWD") $package $mode" >>"$FAKE_CARGO_CALLS"
     if [[ -n "${FAKE_CARGO_PARALLEL:-}" ]]; then echo "$(basename "$PWD") $package $mode${parallel:- none}" >>"$FAKE_CARGO_PARALLEL"; fi
+    if [[ -n "${FAKE_CARGO_RUNNER:-}" ]]; then echo "$(basename "$PWD") $package $mode ${runner:-none}" >>"$FAKE_CARGO_RUNNER"; fi
+    # As cargo does: start the bench binary (here /usr/bin/true) through the runner, unless FAKE_SKIP_RUNNER.
+    if [[ -n "$runner" && -z "${FAKE_SKIP_RUNNER:-}" ]]; then "$runner" /usr/bin/true --bench; fi
     if [[ -n "${FAKE_CARGO_LIMITS:-}" && "$mode" == compare ]]; then echo "$package ${limits:-none}" >>"$FAKE_CARGO_LIMITS"; fi
     if [[ -n "${FAKE_DHAT_FILE:-}" && "$mode" == compare ]]; then
       if [[ ! "$limits" =~ ^--dhat-limits=totalbytes=([0-9]+(\.[0-9]+)?)%,totalblocks=([0-9]+(\.[0-9]+)?)%$ ]]; then
@@ -1080,6 +1088,42 @@ cp out restricted.out
 expect 0 "first the restriction" "" test "$(sed -n 1p restricted.out)" == "$restricted_line"
 expect 0 "then the parallel line" "" test "$(sed -n 2p restricted.out)" == "bench-gate: gungraun runs 2 benchmarks at a time (--parallel=2)"
 rm -r gaterepo/crates/pl-e
+
+# --- the bench runner (write_runner): one fixed path for every bench binary ------------------------------------------
+# Cargo starts every bench binary through the gate's runner, which execs it from <work>/bench/gungraun, so the path a
+# binary starts from (argv[0], which a case's counts can depend on) has the same length at both revisions.
+mk_fake() { # <path>: a "binary" that prints the length of its argv[0], its argv[0] and its arguments, then exits FAKE_EXIT
+  # shellcheck disable=SC2016 # the fake's own source, expanded when it runs
+  printf '#!/usr/bin/env bash\necho "${#0} $0 $*"\nexit "${FAKE_EXIT:-0}"\n' >"$1"
+  chmod +x "$1"
+}
+mkdir -p runner-test/short runner-test/a/much/longer/directory/holding/the/same/binary
+short="$dir/runner-test/short/b" long="$dir/runner-test/a/much/longer/directory/holding/the/same/binary/b"
+mk_fake "$short" && mk_fake "$long"
+expect 0 "write_runner prints the runner's path" "" test "$(write_runner "$dir/runner-test/w")" == "$dir/runner-test/w/run-bench"
+expect 0 "the runner is executable" "" test -x runner-test/w/run-bench
+expect 0 "a binary started through the runner" "" runner-test/w/run-bench "$short" --bench x
+cp out runner-short.out
+expect 0 "the runner marked that it ran" "" test -e runner-test/w/bench/started
+rm runner-test/w/bench/started
+expect 0 "another binary, at a path 41 bytes longer" "" runner-test/w/run-bench "$long" --bench x
+cp out runner-long.out
+link="$dir/runner-test/w/bench/gungraun"
+expect 0 "starts from the link, with its arguments" "" test "$(cat runner-short.out)" == "${#link} $link --bench x"
+expect 0 "both start from the same path" "" cmp runner-short.out runner-long.out
+expect 0 "and the runner marked that it ran again" "" test -e runner-test/w/bench/started
+expect 7 "the binary's exit status is the runner's" "" env FAKE_EXIT=7 runner-test/w/run-bench "$short"
+expect 1 "a directory holding a single quote is refused" "holds a single quote, so it cannot name the bench runner" \
+  write_runner "$dir/runner-test/q'uote"
+printf 'bench base pl-a save\n' >first-only.calls
+: >runner.log
+expect 0 "the whole gate: every cargo bench starts its binary through the runner" "bench-gate: no regression against HEAD" \
+  whole_gate FAKE_CARGO_RUNNER="$dir/runner.log"
+expect 0 "four runs, base and working tree, each given a runner" "" test "$(grep -c ' /.*/run-bench$' runner.log)" == 4
+expect 0 "the same runner for all of them" "" test "$(awk '{ print $4 }' runner.log | sort -u | wc -l)" == 1
+expect 1 "a bench binary not started through the runner stops the gate" \
+  "bench-gate: pl-a at $(git -C gaterepo rev-parse --short HEAD) was not started through the gate's runner" whole_gate FAKE_SKIP_RUNNER=1
+expect 0 "right after that run" "" cmp calls.log first-only.calls
 
 # --- package selection (cargo xtask bench-affected), the whole gate ---------------------------------------------------
 # The stand-in answers bench-affected from FAKE_AFFECTED; the xtask's own rules are unit-tested in

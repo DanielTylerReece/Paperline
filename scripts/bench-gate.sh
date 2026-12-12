@@ -54,8 +54,15 @@
 # gungraun runs each package's benchmarks N at a time (--parallel=N): N is `nproc`, the CPUs this process may run on
 # (a run pinned with taskset uses its own), or BENCH_GATE_PARALLEL=<N>, a whole number from 1 to 9999 (anything else
 # is refused, exit 2, before anything is built). Each case still runs in Valgrind processes of its own, and gungraun
-# prints the results in the order it started the cases, so the output read below is a serial run's; a case's counts do
-# not depend on what runs beside it (Task G12 A/B: three serial and three parallel runs, identical values per case).
+# prints the results in the order it started the cases, so the output read below is a serial run's (Task G12 A/B, three
+# serial and three parallel runs of pl-logic and pl-device: every value matched its serial runs, or moved only in a case
+# whose threads interleave, by no more than its serial runs moved or within +2 %).
+# Cargo starts each bench binary through a runner that execs it from a link of one fixed path, <work dir>/bench/gungraun
+# (write_runner), at both revisions: the base's binary lives 16 bytes deeper (bench-gate-base/) than the working tree's,
+# and a case's counts can depend on the length of the path a binary is started from (argv[0] is in every case process's
+# heap; Task G12: pl-logic's notify_new measured 597 instructions from the base's path and 732 from the working tree's,
+# one binary). A run that did not go through the runner (a target.<triple>.runner in a cargo config wins over the
+# cfg(all()) runner this script passes) exits 1.
 # A package none of whose inputs changed is skipped at both revisions: `cargo xtask bench-affected <base-rev>` says, for
 # each gungraun package, whether a workspace member in its dependency closure (its own crate, its dependencies, its
 # dev-dependencies and theirs, transitively) differs between <base-rev> and the working tree, untracked files included;
@@ -743,6 +750,31 @@ parallel_jobs() {
   fi
 }
 
+# write_runner <dir>: writes <dir>/run-bench, the runner cargo starts every bench binary with (header comment), and
+# makes <dir>/bench for its link; prints the runner's path. The runner points <dir>/bench/gungraun at the binary it is
+# given, touches <dir>/bench/started (so the caller can tell it ran), and execs the link with the remaining arguments.
+# Returns 1 when <dir> holds a single quote (the path goes into a TOML literal string).
+write_runner() {
+  local dir=$1
+  if [[ "$dir" == *"'"* ]]; then
+    echo "bench-gate: $dir holds a single quote, so it cannot name the bench runner in a cargo --config value" >&2
+    return 1
+  fi
+  mkdir -p "$dir/bench"
+  cat >"$dir/run-bench" <<'EOF'
+#!/usr/bin/env bash
+# Written by scripts/bench-gate.sh: starts the bench binary $1 from the fixed-length link next to this script.
+set -euo pipefail
+link="$(dirname "$0")/bench/gungraun"
+ln -sfn -- "$1" "$link"
+: >"$(dirname "$0")/bench/started"
+shift
+exec "$link" "$@"
+EOF
+  chmod +x "$dir/run-bench"
+  echo "$dir/run-bench"
+}
+
 # selection_mode: whether this run benchmarks only the packages whose inputs changed (header comment). Prints
 # `affected` in a local run (GITHUB_ACTIONS and GITHUB_JOB both unset or empty) and in a CI run whose GITHUB_EVENT_NAME
 # is pull_request, else `full: <why>`; BENCH_GATE_FULL=1 always gives `full`. Returns 2, saying why on stderr, when
@@ -848,6 +880,16 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+# The bench runner (header comment), and the check that each cargo bench started its binary through it.
+runner=$(write_runner "$work") || exit 1
+runner_config="target.'cfg(all())'.runner=['$runner']"
+started_through_runner() { # <what>: exits 1 unless the last cargo bench started its binary through the runner
+  if [[ ! -e "$work/bench/started" ]]; then
+    echo "bench-gate: $1 was not started through the gate's runner, so its path is not the fixed one (a target.<triple>.runner in a cargo config wins over the cfg(all()) runner the gate passes)" >&2
+    exit 1
+  fi
+  rm -f -- "$work/bench/started"
+}
 
 # Deliberate removals, read from the working tree: the change that removes a case carries its entry. Read before
 # anything is built, so a malformed file fails at once.
@@ -952,10 +994,11 @@ for package in "${base_packages[@]}"; do
   echo "bench-gate: baseline $package at $base_sha"
   declared_cases "$work/base/${base_dir[$package]}/benches/cases.rs" "$work/$name.base.declared"
   if ! (cd "$work/base" && CARGO_TARGET_DIR="$base_target" CARGO_BUILD_BUILD_DIR="$base_target" \
-    cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$work/$name.base.log"; then
+    cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$work/$name.base.log"; then
     echo "bench-gate: $package failed to benchmark at $base_rev" >&2
     exit 1
   fi
+  started_through_runner "$package at $base_sha"
   if ! check_run "$package at $base_sha" "$work/$name.base.declared" "$work/$name.base.log"; then
     echo "bench-gate: the run of $package at $base_rev does not match its cases.rs, so nothing could be compared" >&2
     exit 1
@@ -975,10 +1018,11 @@ for package in "${head_packages[@]}"; do
     # No bench at <base-rev>: record a baseline without limits. A failure here is an error (exit 1),
     # never a regression (exit 3).
     echo "bench-gate: $package is new, not compared"
-    if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$log"; then
+    if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$log"; then
       echo "bench-gate: $package (new) failed to benchmark" >&2
       exit 1
     fi
+    started_through_runner "$package (new)"
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
@@ -995,7 +1039,7 @@ for package in "${head_packages[@]}"; do
   echo "bench-gate: compare $package (working tree) against base"
   noise_allowances "$package" "$noise"
   dhat_flag=$(dhat_limits_flag "$package" "$noise")
-  if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "$dhat_flag" "--parallel=$parallel") 2>&1 | tee "$log"; then
+  if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --baseline=base "$dhat_flag" "--parallel=$parallel") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
       status=3 # a DHAT limit; check_limits names it below
     else
@@ -1003,6 +1047,7 @@ for package in "${head_packages[@]}"; do
       exit 1
     fi
   fi
+  started_through_runner "$package (working tree)"
   verdict=0
   judge_run "$package" "$base_sha" "$work/$package.declared" "$work/$package.base.tsv" "$removed" "$log" "$noise" || verdict=$?
   case "$verdict" in
