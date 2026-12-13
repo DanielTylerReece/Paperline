@@ -138,7 +138,8 @@ pub struct BackupSummary {
     pub bytes: u64,
     /// True when `bytes` is a lower bound: the folder has no readable receipt and counting its
     /// files stopped short (the listing's walk budget was spent, a folder was deeper than the
-    /// walk's depth cap, or part of the tree could not be read).
+    /// walk's depth cap, a link was met, which is never followed, or part of the tree could not
+    /// be read).
     pub bytes_approximate: bool,
     /// True only for a finished backup whose receipt says verified.
     pub verified: bool,
@@ -894,13 +895,22 @@ struct Walk {
 
 /// Bytes of the regular files under `dir`, links not followed (a backup without a receipt), and
 /// whether that is a lower bound: the walk spent `walk`'s entry budget, met a folder deeper than
-/// `walk.depth` levels below `dir`, or could not read part of the tree. Only a missing `dir` is an
-/// exact 0 (the backup never copied a file); an entry removed while the walk runs is a real
-/// absence, not an error. One open folder per level is held (at most `walk.depth + 1`, each a
+/// `walk.depth` levels below `dir`, met a link (`dir` itself included: Paperline records the
+/// tablet's links in `manifest.tsv` and never makes one under `files/`, so what a link points at
+/// is not the backup's), or could not read part of the tree. Only a missing `dir` is an exact 0
+/// (the backup never copied a file); an entry removed while the walk runs is a real absence, not
+/// an error. One open folder per level is held (at most `walk.depth + 1`, each a
 /// descriptor and its read buffer), so the walk's memory and descriptors grow with the depth,
 /// never with the number of entries.
 fn disk_bytes(dir: &Path, walk: &mut Walk) -> (u64, bool) {
     let absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    // `read_dir` would follow a link at `dir`: only a real folder is walked.
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if absent(&error) => return (0, false),
+        // A link, another kind of file, or an error: the size is not known.
+        _ => return (0, true),
+    }
     let top = match std::fs::read_dir(dir) {
         Ok(top) => top,
         Err(error) => return (0, !absent(&error)),
@@ -943,6 +953,9 @@ fn disk_bytes(dir: &Path, walk: &mut Walk) -> (u64, bool) {
             }
         } else if meta.is_file() {
             total = total.saturating_add(meta.len());
+        } else if meta.file_type().is_symlink() {
+            // Not followed, and not made by Paperline: whatever it stands for is not counted.
+            approximate = true;
         }
     }
     (total, approximate)
@@ -1352,6 +1365,39 @@ mod tests {
         let empty = dir.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
         assert_eq!(disk_bytes(&empty, &mut walk(0, 8)), (0, false));
+    }
+
+    /// The walk follows no link: a backup whose `files` is a link to a tree outside it lists
+    /// `(0, approximate)`, never that tree's size as exact; a link met inside `files/` is not
+    /// followed either and also makes the size a lower bound (Paperline records tablet links in
+    /// `manifest.tsv` and never makes one under `files/`). A plain `files/` folder stays exact.
+    #[test]
+    fn the_size_walk_follows_no_link() {
+        let dest = tempfile::tempdir().unwrap();
+        let outside = dest.path().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        for name in ["a", "b", "deep/c"] {
+            std::fs::write(outside.join(name), vec![0u8; 1_000]).unwrap();
+        }
+        let root = dest.path().join("backups");
+        let linked = root.join(backup_name(2, 1));
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.join(FILES)).unwrap();
+        let inner = root.join(backup_name(1, 1)).join(FILES);
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("real"), [0u8; 5]).unwrap();
+        std::os::unix::fs::symlink(&outside, inner.join("link")).unwrap();
+        let plain = root.join(backup_name(0, 1)).join(FILES);
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("real"), [0u8; 10]).unwrap();
+
+        let listed: Vec<(u64, bool)> = list_backups(&root)
+            .into_iter()
+            .map(|s| (s.bytes, s.bytes_approximate))
+            .collect();
+        assert_eq!(listed, [(0, true), (5, true), (10, false)]);
+        // The outside tree itself, walked directly, is counted in full: the link is the cause.
+        assert_eq!(disk_bytes(&outside, &mut walk(100, 8)), (3_000, false));
     }
 
     /// A receipt is read through a descriptor without `O_NONBLOCK` (a filesystem that honours it
