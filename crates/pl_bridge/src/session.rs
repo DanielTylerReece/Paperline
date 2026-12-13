@@ -629,6 +629,8 @@ impl Ctx {
         let pages = driver.descriptors();
         if !Arc::ptr_eq(&pages, &link.pages.load()) {
             link.pdf_info.store(driver.pdf_info().map(Arc::new));
+            // CR-E15-2: an export of this open document uses the password it opened with.
+            *lock(&link.password) = driver.password();
             link.methods.store(driver.methods());
             link.pages.store(pages);
             changed = true;
@@ -661,6 +663,7 @@ impl Ctx {
         let link = &self.link;
         link.pages.store(Arc::new(Vec::new()));
         link.pdf_info.store(None);
+        *lock(&link.password) = None;
         link.find.store(Arc::default());
         link.text_hits.store(Arc::default());
         if let Some(canvas) = link.canvas() {

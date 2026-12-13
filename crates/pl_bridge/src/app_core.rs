@@ -139,6 +139,17 @@ impl SessionRegistry {
     pub(crate) fn remove(&self, id: u64) {
         lock(&self.map).remove(&id);
     }
+    /// The link of a live session showing document `doc`, if a window has it open (the export
+    /// reuses its PDF Info and its password, CR-E15-2). O(open sessions).
+    pub(crate) fn by_doc(
+        &self,
+        doc: pl_format::ids::DocId,
+    ) -> Option<Arc<session_link::SessionLink>> {
+        lock(&self.map)
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|link| link.doc == doc)
+    }
 }
 
 /// Everything that lives for the whole process.

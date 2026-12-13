@@ -1,10 +1,40 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `ExportController` (contract C7): exports documents to PDF, PNG, SVG or `.rmdoc` off
-//! the GUI thread. Thin shell over `logic::export` (Task E15 fills the bodies; this declaration is
-//! final).
+//! `ExportController` (contract C7 + CR-E15-1): exports documents to PDF, PNG, SVG or `.rmdoc` off
+//! the GUI thread (spec §4.9, §8.10). Thin shell over `logic::export` (Task E15): `start` checks the
+//! request and hands it to a run on the runtime's blocking pool, which downloads what is missing,
+//! asks for a PDF's password through `passwordNeeded`, plans each document with `ExportPlanner`
+//! (typed text laid out by Qt through `ExportLayoutPump`) and draws it with pl-render on the
+//! background pool; `drain_gui` shows its progress and its end on the GUI thread.
 use core::pin::Pin;
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::RecvTimeoutError;
+use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QString, QStringList, QVariant};
+use pl_format::ids::DocId;
+use pl_render::error::RenderError;
+use pl_render::export::{ExportJob, ExportedFile, export, export_rmdoc};
+use pl_render::geom::PdfInfo;
+use pl_render::pool::RenderEvent;
+use pl_store::blobs::BlobCache;
+use pl_store::catalogue::{CatalogueSnapshot, StoreHandle};
+use pl_sync::engine::{SyncEvent, SyncNotice};
+use zeroize::Zeroizing;
+
+use crate::app_core::render_router::RenderSink;
+use crate::app_core::{self, Core};
+use crate::logic::export::{
+    ExportPlanner, Format, Layout, MAX_DOCUMENTS, MAX_PAGES, PlanError, Request, RequestError,
+    error_id, fetch_failed_id, finish_id, layout_queue, parse_request, target_paths,
+};
+use crate::logic::session::store_still_ours;
+use crate::logic::textstyle::Block;
+use crate::notify::{GuiNotifier, GuiSender};
 
 // The parent type of the constructor below (cxx-qt declares it in the bridge; its constructor
 // declaration is expanded in this module).
@@ -42,6 +72,9 @@ pub mod qobject {
         #[qproperty(bool, running, READ, NOTIFY)]
         #[qproperty(i32, done, READ, NOTIFY)]
         #[qproperty(i32, total, READ, NOTIFY)]
+        // CR-E15-1: the document being exported, and the message id of the last finished export.
+        #[qproperty(QString, current_name, cxx_name = "currentName", READ, NOTIFY)]
+        #[qproperty(QString, message_id, cxx_name = "messageId", READ, NOTIFY)]
         type ExportController = super::ExportControllerRust;
 
         /// Exports `doc_ids` as `format` (`pages`: the page numbers, empty for all) into `dest`.
@@ -58,9 +91,22 @@ pub mod qobject {
         /// Stops the running export.
         #[qinvokable]
         fn cancel(self: Pin<&mut ExportController>);
+        /// The password of the protected document `doc_id` the export asked for (write-only: it
+        /// is kept for this export only and never read back; CR-E15-1, VIEW-11).
+        #[qinvokable]
+        #[cxx_name = "providePassword"]
+        fn provide_password(self: Pin<&mut ExportController>, doc_id: &QString, password: &QString);
+        /// Leaves the protected document `doc_id` out of the export (CR-E15-1).
+        #[qinvokable]
+        #[cxx_name = "skipPassword"]
+        fn skip_password(self: Pin<&mut ExportController>, doc_id: &QString);
         /// The export ended (`message`: a message id).
         #[qsignal]
         fn finished(self: Pin<&mut ExportController>, ok: bool, message: QString);
+        /// The export needs the password of document `doc_id`, named `name` (CR-E15-1).
+        #[qsignal]
+        #[cxx_name = "passwordNeeded"]
+        fn password_needed(self: Pin<&mut ExportController>, doc_id: QString, name: QString);
     }
 
     impl cxx_qt::Threading for ExportController {}
@@ -70,26 +116,274 @@ pub mod qobject {
     impl cxx_qt::Constructor<(*mut QObject,), BaseArguments = (*mut QObject,)> for ExportController {}
 }
 
-/// Rust state behind `ExportController` (Task E15 adds private fields).
+/// How long a run waits for a document's download (spec: a document that is not cached is
+/// fetched first, VIEW-02).
+const PAYLOAD_WAIT: Duration = Duration::from_secs(600);
+/// How long a run waits for a PDF's Info from the render pool.
+const INFO_WAIT: Duration = Duration::from_secs(120);
+/// How long a run waits for a password before it leaves the document out (nobody may be there to
+/// answer: the window that asked was closed).
+const PASSWORD_WAIT: Duration = Duration::from_secs(600);
+/// How long a run waits for one typed-text block's Qt layout (the brief's 5 s).
+const LAYOUT_WAIT: Duration = Duration::from_secs(5);
+/// How often a waiting run looks at its cancel flag.
+const TICK: Duration = Duration::from_millis(100);
+/// The least time between two progress messages.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// What a run tells the GUI thread.
+enum ExportMsg {
+    /// Pages exported so far, of how many, and the document being exported.
+    Progress { done: i32, total: i32, name: String },
+    /// The run waits for the password of `doc` (its id), named `name`.
+    NeedPassword { doc: String, name: String },
+    /// The run ended.
+    Finished { ok: bool, message: &'static str },
+}
+
+/// A password the run waits for.
+enum PasswordSlot {
+    /// Asked; no answer yet.
+    Waiting,
+    /// The user's answer (write-only: only the run reads it).
+    Given(Zeroizing<String>),
+    /// The user left the document out (or the export was cancelled).
+    Skipped,
+}
+
+/// The passwords a run asked for, and a condition variable that wakes the run on an answer.
+#[derive(Default)]
+struct Passwords {
+    slots: Mutex<HashMap<DocId, PasswordSlot>>,
+    answered: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Rust state behind `ExportController`.
 #[derive(Default)]
 pub struct ExportControllerRust {
     running: bool,
     done: i32,
     total: i32,
+    current_name: QString,
+    message_id: QString,
+    notifier: Option<GuiNotifier<ExportMsg>>,
+    cancel: Arc<AtomicBool>,
+    passwords: Arc<Passwords>,
+}
+
+/// The variant name of a render error (MuPDF's text can carry the file path, spec §13.3: never
+/// logged).
+fn render_error_kind(error: &RenderError) -> &'static str {
+    match error {
+        RenderError::MuPdf(_) => "MuPdf",
+        RenderError::Password => "Password",
+        RenderError::Io(_) => "Io",
+        RenderError::Format(_) => "Format",
+        RenderError::Cancelled => "Cancelled",
+        RenderError::BadPenFile(_) => "BadPenFile",
+        RenderError::Calibration(_) => "Calibration",
+    }
+}
+
+/// The message id a planning error ends the export with.
+fn plan_error_id(error: &PlanError) -> &'static str {
+    match error {
+        PlanError::NotCached(_) => "notCached",
+        PlanError::PageOutOfRange(_) => "pageOutOfRange",
+        PlanError::NotFound | PlanError::Unreadable => "failed",
+    }
+}
+
+/// The document id of a QString (`None` for anything that is not one).
+fn doc_of(text: &QString) -> Option<DocId> {
+    uuid::Uuid::parse_str(&String::from(text)).ok().map(DocId)
+}
+
+/// The arguments `start` was given as `parse_request` takes them. The lists are measured before
+/// anything is copied (MAX_DOCUMENTS, MAX_PAGES); a page that is not a whole number is -1, which
+/// the request refuses.
+fn request_of(
+    doc_ids: &QStringList,
+    format: &QString,
+    pages: &QList<QVariant>,
+    dest: &QString,
+    dpi: i32,
+    keep_password: bool,
+) -> Result<Request, RequestError> {
+    let ids: &QList<QString> = doc_ids;
+    if ids.len() > as_isize(MAX_DOCUMENTS) || pages.len() > as_isize(MAX_PAGES) {
+        return Err(RequestError::BadDocument);
+    }
+    let ids: Vec<String> = ids.iter().map(String::from).collect();
+    let pages: Vec<i64> = pages
+        .iter()
+        .map(|v| {
+            v.value::<f64>()
+                .filter(|p| p.is_finite() && p.fract() == 0.0 && p.abs() < 9.0e15)
+                .map_or(-1, |p| p as i64)
+        })
+        .collect();
+    parse_request(
+        &ids,
+        &String::from(format),
+        &pages,
+        &String::from(dest),
+        dpi,
+        keep_password,
+    )
+}
+
+fn as_isize(n: usize) -> isize {
+    isize::try_from(n).unwrap_or(isize::MAX)
 }
 
 impl qobject::ExportController {
     fn start(
-        self: Pin<&mut Self>,
-        _doc_ids: &QStringList,
-        _format: &QString,
-        _pages: &QList<QVariant>,
-        _dest: &QString,
-        _dpi: i32,
-        _keep_password: bool,
+        mut self: Pin<&mut Self>,
+        doc_ids: &QStringList,
+        format: &QString,
+        pages: &QList<QVariant>,
+        dest: &QString,
+        dpi: i32,
+        keep_password: bool,
     ) {
+        if self.running {
+            return;
+        }
+        let request = match request_of(doc_ids, format, pages, dest, dpi, keep_password) {
+            Ok(request) => request,
+            Err(error) => {
+                self.finish_now(error.message_id());
+                return;
+            }
+        };
+        let (Some(core), Some(sender)) = (
+            app_core::current(),
+            self.notifier.as_ref().map(GuiNotifier::sender),
+        ) else {
+            self.finish_now("failed");
+            return;
+        };
+        self.as_mut().show_progress(0, 0, String::new());
+        self.as_mut().set_message(QString::default());
+        self.as_mut().rust_mut().running = true;
+        self.as_mut().running_changed();
+        self.cancel.store(false, Ordering::Release);
+        lock(&self.passwords.slots).clear();
+        let run = Run {
+            core: Arc::clone(&core),
+            request,
+            sender: sender.clone(),
+            cancel: Arc::clone(&self.cancel),
+            passwords: Arc::clone(&self.passwords),
+            last_progress: std::cell::Cell::new(None),
+            gave_up: std::cell::Cell::new(false),
+        };
+        core.rt.spawn_blocking(move || {
+            // A panic in a run must not leave `running` set for good.
+            let (ok, message) = std::panic::catch_unwind(AssertUnwindSafe(|| run.run()))
+                .unwrap_or_else(|_| {
+                    tracing::error!("an export run panicked");
+                    (false, "failed")
+                });
+            sender.send(ExportMsg::Finished { ok, message });
+        });
     }
-    fn cancel(self: Pin<&mut Self>) {}
+
+    fn cancel(self: Pin<&mut Self>) {
+        self.cancel.store(true, Ordering::Release);
+        let mut slots = lock(&self.passwords.slots);
+        for slot in slots.values_mut() {
+            if matches!(slot, PasswordSlot::Waiting) {
+                *slot = PasswordSlot::Skipped;
+            }
+        }
+        drop(slots);
+        self.passwords.answered.notify_all();
+    }
+
+    fn provide_password(self: Pin<&mut Self>, doc_id: &QString, password: &QString) {
+        let secret = Zeroizing::new(password.to_string());
+        self.answer(doc_id, PasswordSlot::Given(secret));
+    }
+
+    fn skip_password(self: Pin<&mut Self>, doc_id: &QString) {
+        self.answer(doc_id, PasswordSlot::Skipped);
+    }
+
+    /// Answers the run's question for `doc_id`; nothing when the run is not waiting for it.
+    fn answer(&self, doc_id: &QString, answer: PasswordSlot) {
+        let Some(doc) = doc_of(doc_id) else {
+            return;
+        };
+        let mut slots = lock(&self.passwords.slots);
+        if let Some(slot) = slots.get_mut(&doc)
+            && matches!(slot, PasswordSlot::Waiting)
+        {
+            *slot = answer;
+            drop(slots);
+            self.passwords.answered.notify_all();
+        }
+    }
+
+    /// Ends an export that never started (a refused request): `finished` at once.
+    fn finish_now(mut self: Pin<&mut Self>, message: &'static str) {
+        self.as_mut().set_message(QString::from(message));
+        self.finished(false, QString::from(message));
+    }
+
+    fn set_message(mut self: Pin<&mut Self>, message: QString) {
+        if self.message_id != message {
+            self.as_mut().rust_mut().message_id = message;
+            self.message_id_changed();
+        }
+    }
+
+    fn show_progress(mut self: Pin<&mut Self>, done: i32, total: i32, name: String) {
+        if self.done != done {
+            self.as_mut().rust_mut().done = done;
+            self.as_mut().done_changed();
+        }
+        if self.total != total {
+            self.as_mut().rust_mut().total = total;
+            self.as_mut().total_changed();
+        }
+        let name = QString::from(&name);
+        if self.current_name != name {
+            self.as_mut().rust_mut().current_name = name;
+            self.as_mut().current_name_changed();
+        }
+    }
+
+    /// Shows what the run sent (queued by the notifier's waker): progress, password questions
+    /// and the end, in the order sent.
+    fn drain_gui(mut self: Pin<&mut Self>) {
+        let mut messages = Vec::new();
+        if let Some(notifier) = self.notifier.as_ref() {
+            notifier.drain_into(&mut messages);
+        }
+        for message in messages {
+            match message {
+                ExportMsg::Progress { done, total, name } => {
+                    self.as_mut().show_progress(done, total, name);
+                }
+                ExportMsg::NeedPassword { doc, name } => {
+                    self.as_mut()
+                        .password_needed(QString::from(&doc), QString::from(&name));
+                }
+                ExportMsg::Finished { ok, message } => {
+                    self.as_mut().rust_mut().running = false;
+                    self.as_mut().running_changed();
+                    self.as_mut().set_message(QString::from(message));
+                    self.as_mut().finished(ok, QString::from(message));
+                }
+            }
+        }
+    }
 }
 
 impl cxx_qt::Constructor<(*mut QObject,)> for qobject::ExportController {
@@ -111,6 +405,988 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::ExportController {
         ExportControllerRust::default()
     }
 
-    /// Runs once, right after construction (the owner task fills it).
-    fn initialize(self: Pin<&mut Self>, (): ()) {}
+    /// Runs once, right after construction: the notifier the runs report through.
+    fn initialize(mut self: Pin<&mut Self>, (): ()) {
+        let thread = self.qt_thread();
+        let notifier = GuiNotifier::new(Box::new(move || {
+            thread.queue(|object| object.drain_gui()).is_ok()
+        }));
+        self.as_mut().rust_mut().notifier = Some(notifier);
+    }
+}
+
+// --- The run (the runtime's blocking pool; the drawing itself on the background pool) ---
+
+/// One export: everything it needs, moved to its thread.
+struct Run {
+    core: Arc<Core>,
+    request: Request,
+    sender: GuiSender<ExportMsg>,
+    cancel: Arc<AtomicBool>,
+    passwords: Arc<Passwords>,
+    /// When the last progress message went (at most one per [`PROGRESS_EVERY`], so the GUI's ready
+    /// list never fills and `Finished` is never the message it drops).
+    last_progress: std::cell::Cell<Option<Instant>>,
+    /// A typed-text layout did not arrive in time (the window whose pump laid them out closed):
+    /// the rest of the run does not wait for layouts.
+    gave_up: std::cell::Cell<bool>,
+}
+
+/// What the run's subscriptions share with it: the store went away (B6), and the run ended (the
+/// subscriptions then drop themselves).
+#[derive(Default)]
+struct RunFlags {
+    store_gone: AtomicBool,
+    ended: AtomicBool,
+}
+
+/// Routes one document's render events to the run (the PDF's Info).
+struct ChannelSink(crossbeam_channel::Sender<RenderEvent>);
+
+impl RenderSink for ChannelSink {
+    fn on_render(&self, event: RenderEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// Why a PDF's Info could not be had.
+enum InfoError {
+    /// The PDF needs a (different) password.
+    Password,
+    /// It failed with this message id (or was cancelled: `cancelled`).
+    Failed(&'static str),
+}
+
+/// Ends the run's subscriptions however it returns.
+struct EndGuard(Arc<RunFlags>);
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
+    }
+}
+
+/// The name of `doc` in `snapshot` (`""` when it is not there).
+fn name_in(snapshot: &CatalogueSnapshot, doc: DocId) -> String {
+    snapshot
+        .docs
+        .binary_search_by(|d| d.id.cmp(&doc))
+        .ok()
+        .and_then(|i| snapshot.docs.get(i))
+        .map(|d| d.name.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+/// The cached path of `doc`'s own PDF (a PDF document, or an EPUB's generated PDF), if it has one.
+fn pdf_path(store: &StoreHandle, blobs: &BlobCache, doc: DocId) -> Option<PathBuf> {
+    store
+        .files_of(doc)
+        .ok()?
+        .into_iter()
+        .find(|f| !f.name.contains('/') && f.name.ends_with(".pdf"))
+        .map(|f| blobs.path_of(&f.hash))
+}
+
+impl Run {
+    /// Exports every document of the request; the finish: `(ok, message id)`.
+    fn run(self) -> (bool, &'static str) {
+        let core = Arc::clone(&self.core);
+        let (Some(captured), Some(store), Some(blobs)) = (
+            core.sync.account_paths(),
+            core.sync.store(),
+            core.sync.blobs(),
+        ) else {
+            return (false, "failed");
+        };
+        let flags = Arc::new(RunFlags::default());
+        let _end = EndGuard(Arc::clone(&flags));
+        // B6: the run drops its StoreHandle when the store goes away or changes account; the
+        // decision is E10's tested store_still_ours.
+        let watch = Arc::downgrade(&flags);
+        let cancel = Arc::clone(&self.cancel);
+        let hub: Weak<Core> = Arc::downgrade(&core);
+        core.sync.on_store_while(Box::new(move |store| {
+            let (Some(flags), Some(core)) = (watch.upgrade(), hub.upgrade()) else {
+                return false;
+            };
+            if flags.ended.load(Ordering::Acquire) {
+                return false;
+            }
+            if store_still_ours(
+                &captured,
+                core.sync.account_paths().as_ref(),
+                store.is_some(),
+            ) {
+                return true;
+            }
+            flags.store_gone.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Release);
+            false
+        }));
+        // Payload answers for this run's documents.
+        let (payload_tx, payloads) = crossbeam_channel::unbounded::<(DocId, bool)>();
+        let docs = self.request.docs.clone();
+        let listen = Arc::downgrade(&flags);
+        core.sync.on_event_while(Box::new(move |event| {
+            let Some(flags) = listen.upgrade() else {
+                return false;
+            };
+            if flags.ended.load(Ordering::Acquire) {
+                return false;
+            }
+            let answer = match event {
+                SyncEvent::PayloadReady(doc) => Some((*doc, true)),
+                SyncEvent::PayloadFailed(doc) => Some((*doc, false)),
+                _ => None,
+            };
+            if let Some((doc, ok)) = answer
+                && docs.contains(&doc)
+            {
+                let _ = payload_tx.send((doc, ok));
+            }
+            true
+        }));
+
+        let snapshot = store.snapshot();
+        let names: Vec<(DocId, String)> = self
+            .request
+            .docs
+            .iter()
+            .map(|d| (*d, name_in(&snapshot, *d)))
+            .collect();
+        drop(snapshot);
+        let targets = target_paths(&self.request, &names);
+        let planner = ExportPlanner::new(store.clone(), Arc::clone(&blobs), (*core.fonts).clone());
+        let mut counts: Vec<Option<u32>> = Vec::with_capacity(self.request.docs.len());
+        for doc in &self.request.docs {
+            if self.cancel.load(Ordering::Acquire) {
+                break;
+            }
+            counts.push(self.unit_count(&planner, *doc));
+        }
+        let mut progress = Progress {
+            done: 0,
+            total: counts.iter().map(|c| c.unwrap_or(0)).sum(),
+        };
+        let mut files: Vec<ExportedFile> = Vec::new();
+        let mut first_error: Option<&'static str> = None;
+        let mut stopped = false;
+        for (((doc, dest), (_, name)), count) in targets.into_iter().zip(&names).zip(counts) {
+            if self.cancel.load(Ordering::Acquire) {
+                stopped = true;
+                break;
+            }
+            self.send_progress(&progress, name);
+            // A document whose `.content` was not downloaded is counted once `document` fetched it.
+            let counted = count.is_some();
+            match self.document(
+                &planner,
+                &store,
+                &blobs,
+                (doc, name, dest, counted),
+                &payloads,
+                &mut progress,
+            ) {
+                Ok(mut written) => files.append(&mut written),
+                Err("cancelled") => {
+                    stopped = true;
+                    break;
+                }
+                Err(id) => {
+                    first_error.get_or_insert(id);
+                }
+            }
+        }
+        self.progress_message(&progress, "", true);
+        // The catalogue and the blob cache are let go before the run says it ended.
+        let text_skipped = planner.text_skipped();
+        drop(planner);
+        drop(store);
+        drop(blobs);
+        if flags.store_gone.load(Ordering::Acquire) {
+            return (false, "storeGone");
+        }
+        if stopped || self.cancel.load(Ordering::Acquire) {
+            return (false, "cancelled");
+        }
+        match first_error {
+            Some(id) => (false, id),
+            None => (true, finish_id(&files, text_skipped)),
+        }
+    }
+
+    /// How many progress units `doc` counts for: its selected pages (one `.rmdoc` counts 1);
+    /// `None` while its `.content` is not downloaded.
+    fn unit_count(&self, planner: &ExportPlanner, doc: DocId) -> Option<u32> {
+        if self.request.format == Format::Rmdoc {
+            return Some(1);
+        }
+        if let Some(pages) = &self.request.pages {
+            return Some(u32::try_from(pages.len()).unwrap_or(u32::MAX));
+        }
+        planner.page_count(doc, None).ok()
+    }
+
+    /// Sends the progress, at most once per [`PROGRESS_EVERY`] unless `force`d (the last one).
+    fn send_progress(&self, progress: &Progress, name: &str) {
+        self.progress_message(progress, name, false);
+    }
+
+    fn progress_message(&self, progress: &Progress, name: &str, force: bool) {
+        if !force
+            && self
+                .last_progress
+                .get()
+                .is_some_and(|t| t.elapsed() < PROGRESS_EVERY)
+        {
+            return;
+        }
+        self.last_progress.set(Some(Instant::now()));
+        self.sender.send(ExportMsg::Progress {
+            done: i32::try_from(progress.done).unwrap_or(i32::MAX),
+            total: i32::try_from(progress.total).unwrap_or(i32::MAX),
+            name: name.to_owned(),
+        });
+    }
+
+    /// Exports one document (`(id, name, destination, already counted in the progress)`); the
+    /// files written, or the message id it failed with (`cancelled` stops the run).
+    fn document(
+        &self,
+        planner: &ExportPlanner,
+        store: &StoreHandle,
+        blobs: &BlobCache,
+        (doc, name, dest, counted): (DocId, &str, PathBuf, bool),
+        payloads: &crossbeam_channel::Receiver<(DocId, bool)>,
+        progress: &mut Progress,
+    ) -> Result<Vec<ExportedFile>, &'static str> {
+        // VIEW-02: a document that is not downloaded is fetched first.
+        let missing = planner.missing_files(doc).map_err(|e| plan_error_id(&e))?;
+        if !missing.is_empty() {
+            self.fetch(doc, payloads)?;
+            if !planner
+                .missing_files(doc)
+                .map_err(|e| plan_error_id(&e))?
+                .is_empty()
+            {
+                return Err("notCached");
+            }
+            if !counted {
+                progress.total = progress
+                    .total
+                    .saturating_add(planner.page_count(doc, None).unwrap_or(0));
+                self.send_progress(progress, name);
+            }
+        }
+        if self.request.format == Format::Rmdoc {
+            let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
+            let written = self.on_background(move || export_rmdoc(&files, &dest).map(|()| dest));
+            let path = written.map_err(|e| self.render_failure(&e))?;
+            progress.done = progress.done.saturating_add(1);
+            self.send_progress(progress, name);
+            return Ok(vec![ExportedFile {
+                path,
+                approximated: false,
+            }]);
+        }
+        let (info, password) = match pdf_path(store, blobs, doc) {
+            Some(path) => self.pdf_info(doc, name, path)?,
+            None => (None, None),
+        };
+        let partial_before = planner.text_partial();
+        let layouts = |block: Block| self.layout(block);
+        let job = planner
+            .job(doc, &self.request, dest, info.as_ref(), password, &layouts)
+            .map_err(|e| plan_error_id(&e))?;
+        let partial = planner.text_partial() && !partial_before;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        let mut files = self.draw(job, progress, name)?;
+        if files.is_empty() {
+            // pl-render writes nothing for a document without pages (an EPUB never opened on the
+            // tablet has none, spec §8.7): never "Exported" with no file.
+            tracing::warn!("a document with no pages to export was left out");
+            return Err("failed");
+        }
+        if partial {
+            // Typed text past the layout's limits was cut, as on screen: the page is drawn in part.
+            for file in &mut files {
+                file.approximated = true;
+            }
+        }
+        Ok(files)
+    }
+
+    /// Draws `job` on the background pool, reporting each page.
+    fn draw(
+        &self,
+        job: ExportJob,
+        progress: &mut Progress,
+        name: &str,
+    ) -> Result<Vec<ExportedFile>, &'static str> {
+        let base = progress.done;
+        let total = progress.total;
+        let pages = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
+        let sender = self.sender.clone();
+        let cancel = Arc::clone(&self.cancel);
+        let pens = Arc::clone(&self.core.pens);
+        let name = name.to_owned();
+        let last = Mutex::new(None::<Instant>);
+        let result = self.on_background(move || {
+            let report = |done: u32, _of: u32| {
+                let mut last = lock(&last);
+                if last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+                    return;
+                }
+                *last = Some(Instant::now());
+                sender.send(ExportMsg::Progress {
+                    done: i32::try_from(base.saturating_add(done)).unwrap_or(i32::MAX),
+                    total: i32::try_from(total).unwrap_or(i32::MAX),
+                    name: name.clone(),
+                });
+            };
+            export(&job, &pens, &report, &cancel)
+        });
+        progress.done = base.saturating_add(pages);
+        result.map_err(|e| self.render_failure(&e))
+    }
+
+    /// The message id of a failed export call, logged by its kind only.
+    fn render_failure(&self, error: &RenderError) -> &'static str {
+        let id = error_id(error);
+        if id != "cancelled" {
+            tracing::warn!(
+                kind = render_error_kind(error),
+                id,
+                "a document could not be exported"
+            );
+        }
+        id
+    }
+
+    /// Runs `f` on the core's background pool (low priority: the drawing) and waits for it.
+    fn on_background<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, RenderError> + Send + 'static,
+    ) -> Result<T, RenderError> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.core.background.spawn(move || {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(f));
+            let _ = tx.send(result);
+        });
+        match rx.recv() {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) | Err(_) => {
+                tracing::error!("an export job panicked or was dropped");
+                Err(RenderError::MuPdf("the export job did not finish".into()))
+            }
+        }
+    }
+
+    /// Downloads `doc`'s payload and waits for the engine's answer (at most [`PAYLOAD_WAIT`]).
+    fn fetch(
+        &self,
+        doc: DocId,
+        payloads: &crossbeam_channel::Receiver<(DocId, bool)>,
+    ) -> Result<(), &'static str> {
+        let Some(handle) = self.core.sync.handle() else {
+            return Err(fetch_failed_id(false));
+        };
+        handle.fetch_payload(doc, Vec::new());
+        let deadline = Instant::now() + PAYLOAD_WAIT;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("cancelled");
+            }
+            match payloads.recv_timeout(TICK) {
+                Ok((d, true)) if d == doc => return Ok(()),
+                Ok((d, false)) if d == doc => break,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // B6f: while the keyring cannot be read, the failure says so (CA57).
+        let keyring = self
+            .core
+            .sync
+            .handle()
+            .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable));
+        Err(fetch_failed_id(keyring))
+    }
+
+    /// The Info and the password of PDF-backed document `doc`: an open window's (CR-E15-2), else
+    /// read by the render pool with the password the user gives when it asks (one retry).
+    #[allow(clippy::type_complexity)]
+    fn pdf_info(
+        &self,
+        doc: DocId,
+        name: &str,
+        path: PathBuf,
+    ) -> Result<(Option<PdfInfo>, Option<Zeroizing<String>>), &'static str> {
+        if let Some(link) = self.core.sessions.by_doc(doc)
+            && let Some(info) = link.pdf_info.load_full()
+        {
+            let password = lock(&link.password).clone();
+            return Ok((Some((*info).clone()), password));
+        }
+        match self.read_info(path.clone(), None) {
+            Ok(info) => return Ok((Some(info), None)),
+            Err(InfoError::Failed(id)) => return Err(id),
+            Err(InfoError::Password) => {}
+        }
+        let Some(password) = self.ask_password(doc, name) else {
+            return Err(if self.cancel.load(Ordering::Acquire) {
+                "cancelled"
+            } else {
+                "passwordNeeded"
+            });
+        };
+        match self.read_info(path, Some(password.clone())) {
+            Ok(info) => Ok((Some(info), Some(password))),
+            Err(InfoError::Password) => Err("passwordNeeded"),
+            Err(InfoError::Failed(id)) => Err(id),
+        }
+    }
+
+    /// Opens `path` on the render pool under a fresh key and waits for its Info.
+    fn read_info(
+        &self,
+        path: PathBuf,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<PdfInfo, InfoError> {
+        let render = &self.core.render;
+        let key = render.next_key();
+        let (tx, events) = crossbeam_channel::unbounded();
+        let sink: Arc<dyn RenderSink> = Arc::new(ChannelSink(tx));
+        render.route(key, Arc::downgrade(&sink));
+        let asked = render.with_pool(|pool| {
+            pool.open(key, path, password);
+            pool.request_info(key);
+        });
+        let deadline = Instant::now() + INFO_WAIT;
+        let result = loop {
+            if asked.is_none() {
+                break Err(InfoError::Failed("failed"));
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                break Err(InfoError::Failed("cancelled"));
+            }
+            match events.recv_timeout(TICK) {
+                Ok(RenderEvent::Info { info: Ok(info), .. }) => break Ok(info),
+                Ok(RenderEvent::Info {
+                    info: Err(RenderError::Password),
+                    ..
+                })
+                | Ok(RenderEvent::NeedsPassword { .. }) => break Err(InfoError::Password),
+                Ok(RenderEvent::Info { info: Err(e), .. }) => {
+                    break Err(InfoError::Failed(self.render_failure(&e)));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        tracing::warn!("a PDF's page boxes did not arrive in time for an export");
+                        break Err(InfoError::Failed("failed"));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break Err(InfoError::Failed("failed")),
+            }
+        };
+        render.with_pool(|pool| pool.close(key));
+        render.unroute(key);
+        result
+    }
+
+    /// Asks the GUI for `doc`'s password and waits for the answer: the password, or `None` when the
+    /// user left the document out, the export was cancelled or nobody answered in time.
+    fn ask_password(&self, doc: DocId, name: &str) -> Option<Zeroizing<String>> {
+        let passwords = &self.passwords;
+        lock(&passwords.slots).insert(doc, PasswordSlot::Waiting);
+        self.sender.send(ExportMsg::NeedPassword {
+            doc: doc.0.hyphenated().to_string(),
+            name: name.to_owned(),
+        });
+        let deadline = Instant::now() + PASSWORD_WAIT;
+        let mut slots = lock(&passwords.slots);
+        loop {
+            match slots.get(&doc) {
+                Some(PasswordSlot::Waiting) => {}
+                Some(PasswordSlot::Given(_)) => {
+                    return match slots.remove(&doc) {
+                        Some(PasswordSlot::Given(password)) => Some(password),
+                        _ => None,
+                    };
+                }
+                Some(PasswordSlot::Skipped) | None => {
+                    slots.remove(&doc);
+                    return None;
+                }
+            }
+            if self.cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                slots.remove(&doc);
+                return None;
+            }
+            slots = passwords
+                .answered
+                .wait_timeout(slots, TICK)
+                .map_or_else(|e| e.into_inner().0, |(guard, _)| guard);
+        }
+    }
+
+    /// The Qt layout of `block`, through the GUI thread's `ExportLayoutPump` (at most
+    /// [`LAYOUT_WAIT`]). Once one layout does not arrive (the window whose pump laid them out
+    /// closed), the rest of the run does not wait: its pages go without typed text (`textSkipped`).
+    fn layout(&self, block: Block) -> Option<Layout> {
+        if self.gave_up.get() || self.cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let reply = layout_queue().request(block);
+        let deadline = Instant::now() + LAYOUT_WAIT;
+        loop {
+            match reply.recv_timeout(TICK) {
+                Ok(layout) => return Some(layout),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            "a typed-text layout did not arrive in time; the export leaves typed text out"
+        );
+        self.gave_up.set(true);
+        None
+    }
+}
+
+/// Pages (units) exported so far, of how many.
+struct Progress {
+    done: u32,
+    total: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    //! The run without Qt: `Run::run` against a real core (render pool, sync hub, background and
+    //! blocking pools) and synthetic catalogues installed as the account's store (the test seams'
+    //! recipe, as E10's session tests). Every document is synthetic; nothing reaches a network.
+    use super::*;
+    use crate::app_core::CoreConfig;
+    use crossbeam_channel::Receiver;
+    use pl_format::fixtures::{FixtureDoc, PageSpec};
+    use pl_format::ids::Hash;
+    use pl_format::index::Schema;
+    use pl_format::json::{Content, Metadata};
+    use pl_store::catalogue::{
+        ContentRows, DocState, DocUpsert, FileRow, GenerationChange, MetadataRows, RootRow,
+    };
+    use pl_store::paths::{AccountKey, AccountPaths};
+
+    const PASSWORD: &str = "open-sesame";
+    const WAIT: Duration = Duration::from_secs(60);
+
+    fn core(root: &std::path::Path) -> Arc<Core> {
+        Core::start(CoreConfig {
+            root: Some(root.to_owned()),
+            font_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"),
+            memory_keyring: true,
+        })
+        .unwrap()
+    }
+
+    /// Installs `docs` as account `account`'s store (the files of `uncached` listed, not stored).
+    fn install(
+        core: &Arc<Core>,
+        account: &str,
+        docs: &[FixtureDoc],
+        uncached: &[DocId],
+    ) -> AccountPaths {
+        let paths = core
+            .paths
+            .account_dir(&AccountKey::derive("seam://export", account));
+        let store = StoreHandle::open(&paths).unwrap();
+        let blobs = BlobCache::open(&paths.blobs).unwrap();
+        let mut upserts = Vec::new();
+        for doc in docs {
+            let cache = !uncached.contains(&doc.id);
+            let mut files = Vec::new();
+            let (mut metadata, mut content) = (None, None);
+            for (name, bytes) in &doc.files {
+                let hash = Hash::of(bytes);
+                if cache {
+                    blobs.put_verified(&hash, bytes).unwrap();
+                }
+                if name.ends_with(".metadata") {
+                    metadata = Some(MetadataRows::from(&Metadata::parse(bytes).unwrap()));
+                } else if name.ends_with(".content") {
+                    content = Some(ContentRows::from(&Content::parse(bytes).unwrap()));
+                }
+                files.push(FileRow {
+                    name: name.clone(),
+                    hash,
+                    size: bytes.len() as u64,
+                    cached: cache,
+                });
+            }
+            upserts.push(DocUpsert {
+                id: doc.id,
+                index_hash: pl_format::fixtures::doc_index(doc, Schema::V3).0,
+                files,
+                metadata,
+                content,
+                state: DocState::Ready,
+                retry: None,
+            });
+        }
+        store
+            .apply_generation(GenerationChange {
+                root: RootRow {
+                    hash: None,
+                    generation: 1,
+                    schema: 3,
+                    fetched_ms: 1,
+                },
+                upserts,
+                removed: vec![],
+            })
+            .unwrap();
+        // The store and its account paths are the hub's at once; subscribers hear of it from the
+        // hub's pump.
+        core.sync
+            .install_seam_store(store, Arc::new(blobs), paths.clone());
+        paths
+    }
+
+    fn notebook(seed: u64, pages: u32, text: bool) -> FixtureDoc {
+        pl_format::fixtures::notebook(
+            seed,
+            pages,
+            &PageSpec {
+                strokes: 2,
+                points_per_stroke: 8,
+                layers: 1,
+                text,
+                template: "P Lines medium",
+            },
+        )
+    }
+
+    fn encrypted(seed: u64) -> FixtureDoc {
+        pl_format::fixtures::pdf_shell(seed, pl_testkit::pdf::encrypted_pdf(PASSWORD, seed), 2, &[])
+    }
+
+    /// A run of `request` and the notifier its messages arrive on.
+    fn run_of(
+        core: &Arc<Core>,
+        request: Request,
+    ) -> (Run, GuiNotifier<ExportMsg>, Receiver<()>, Arc<Passwords>) {
+        let (tx, wake) = crossbeam_channel::unbounded();
+        let notifier = GuiNotifier::new(Box::new(move || tx.send(()).is_ok()));
+        let passwords = Arc::new(Passwords::default());
+        let run = Run {
+            core: Arc::clone(core),
+            request,
+            sender: notifier.sender(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            passwords: Arc::clone(&passwords),
+            last_progress: std::cell::Cell::new(None),
+            gave_up: std::cell::Cell::new(false),
+        };
+        (run, notifier, wake, passwords)
+    }
+
+    fn request(docs: &[DocId], format: Format, pages: Option<Vec<u32>>, dest: PathBuf) -> Request {
+        Request {
+            docs: docs.to_vec(),
+            format,
+            pages,
+            dest,
+            dpi: crate::logic::export::DEFAULT_DPI,
+            keep_password: true,
+        }
+    }
+
+    /// Lays out every block the export queue gets (what ExportLayoutPump does on the GUI thread)
+    /// with one empty layout, until `stop` is set.
+    fn fake_pump(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            let mut laid = 0;
+            while !stop.load(Ordering::Acquire) {
+                match layout_queue().take() {
+                    Some((id, _block)) => {
+                        layout_queue().submit(id, Vec::new(), Vec::new());
+                        laid += 1;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            laid
+        })
+    }
+
+    #[test]
+    fn a_cached_notebook_exports_to_one_pdf() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(81, 3, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let dest = root.path().join("notes.pdf");
+        let (run, notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        assert_eq!(run.run(), (true, "exported"));
+        assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+        // Progress reached the whole document.
+        let mut messages = Vec::new();
+        notifier.drain_into(&mut messages);
+        let last = messages.iter().rev().find_map(|m| match m {
+            ExportMsg::Progress { done, total, .. } => Some((*done, *total)),
+            _ => None,
+        });
+        assert_eq!(last, Some((3, 3)));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn several_documents_go_into_the_folder_as_png_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let (a, b) = (notebook(82, 2, false), notebook(83, 1, false));
+        install(&core, "mine", &[a.clone(), b.clone()], &[]);
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[a.id, b.id], Format::Png, None, out.clone()),
+        );
+        assert_eq!(run.run(), (true, "exported"));
+        let mut written: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        written.sort();
+        assert_eq!(written.len(), 3, "one PNG per page: {written:?}");
+        assert!(written.iter().all(|n| n.ends_with(".png")));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn an_rmdoc_holds_the_cached_files() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(84, 2, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let dest = root.path().join("notes.rmdoc");
+        let (run, _notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Rmdoc, None, dest.clone()));
+        assert_eq!(run.run(), (true, "exported"));
+        assert!(std::fs::read(&dest).unwrap().starts_with(b"PK"));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn typed_text_is_laid_out_by_the_pump_and_left_out_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(85, 2, true);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = fake_pump(Arc::clone(&stop));
+        let dest = root.path().join("typed.pdf");
+        let (run, _notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        assert_eq!(run.run(), (true, "exported"));
+        stop.store(true, Ordering::Release);
+        assert_eq!(pump.join().unwrap(), 2, "one block per typed page");
+        // No pump (the window closed): the first page waits LAYOUT_WAIT, the rest do not wait.
+        let started = Instant::now();
+        let (run, _notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        assert_eq!(run.run(), (true, "textSkipped"));
+        assert!(started.elapsed() < LAYOUT_WAIT + Duration::from_secs(20));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_protected_pdf_asks_for_its_password_and_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = encrypted(86);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let dest = root.path().join("protected.pdf");
+        let (run, notifier, wake, passwords) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        let running = std::thread::spawn(move || run.run());
+        let asked = wait_for_question(&notifier, &wake);
+        assert_eq!(asked, doc.id.0.hyphenated().to_string());
+        answer(
+            &passwords,
+            doc.id,
+            PasswordSlot::Given(Zeroizing::new(PASSWORD.into())),
+        );
+        assert_eq!(running.join().unwrap(), (true, "exported"));
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            bytes.windows(8).any(|w| w == b"/Encrypt"),
+            "keep password protection (EXP-03)"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_skipped_password_leaves_the_document_out() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = encrypted(87);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let dest = root.path().join("protected.pdf");
+        let (run, notifier, wake, passwords) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        let running = std::thread::spawn(move || run.run());
+        wait_for_question(&notifier, &wake);
+        answer(&passwords, doc.id, PasswordSlot::Skipped);
+        assert_eq!(running.join().unwrap(), (false, "passwordNeeded"));
+        assert!(!dest.exists());
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn losing_the_store_mid_export_ends_it_and_lets_the_store_go() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = encrypted(88);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let (run, notifier, wake, _passwords) = run_of(
+            &core,
+            request(&[doc.id], Format::Pdf, None, root.path().join("x.pdf")),
+        );
+        let running = std::thread::spawn(move || run.run());
+        // The run waits for a password; the account changes (B6).
+        wait_for_question(&notifier, &wake);
+        install(&core, "other", &[], &[]);
+        assert_eq!(running.join().unwrap(), (false, "storeGone"));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_cancelled_export_finishes_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(89, 2, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[doc.id], Format::Pdf, None, root.path().join("x.pdf")),
+        );
+        run.cancel.store(true, Ordering::Release);
+        assert_eq!(run.run(), (false, "cancelled"));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn failures_have_their_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        // No store at all.
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(
+                &[DocId(uuid::Uuid::from_u128(1))],
+                Format::Pdf,
+                None,
+                root.path().join("x.pdf"),
+            ),
+        );
+        assert_eq!(run.run(), (false, "failed"));
+        let (cached, missing) = (notebook(90, 2, false), notebook(91, 2, false));
+        install(
+            &core,
+            "mine",
+            &[cached.clone(), missing.clone()],
+            &[missing.id],
+        );
+        // A page past the end.
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(
+                &[cached.id],
+                Format::Pdf,
+                Some(vec![7]),
+                root.path().join("x.pdf"),
+            ),
+        );
+        assert_eq!(run.run(), (false, "pageOutOfRange"));
+        // Not downloaded, and no sync engine to download it.
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[missing.id], Format::Pdf, None, root.path().join("y.pdf")),
+        );
+        assert_eq!(run.run(), (false, "notCached"));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_request_is_measured_before_it_is_copied() {
+        let id = QString::from("11111111-2222-4333-8444-555555555555");
+        let ids = QStringList::from(&id);
+        let page = |v: f64| QVariant::from(&v);
+        let mut pages: QList<QVariant> = QList::default();
+        pages.append(page(2.0));
+        pages.append(page(0.0));
+        let ok = request_of(
+            &ids,
+            &QString::from("pdf"),
+            &pages,
+            &QString::from("/nonexistent/out.pdf"),
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok.pages, Some(vec![0, 2]));
+        pages.append(page(1.5));
+        assert_eq!(
+            request_of(
+                &ids,
+                &QString::from("pdf"),
+                &pages,
+                &QString::from("/nonexistent/out.pdf"),
+                0,
+                true,
+            ),
+            Err(RequestError::BadDocument),
+            "a page that is not a whole number"
+        );
+    }
+
+    /// Waits for the run's password question; the document id asked about.
+    fn wait_for_question(notifier: &GuiNotifier<ExportMsg>, wake: &Receiver<()>) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let mut messages = Vec::new();
+            notifier.drain_into(&mut messages);
+            for message in messages {
+                if let ExportMsg::NeedPassword { doc, .. } = message {
+                    return doc;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(wake.recv_timeout(left).is_ok(), "no password question");
+        }
+    }
+
+    /// What `providePassword` / `skipPassword` do.
+    fn answer(passwords: &Passwords, doc: DocId, slot: PasswordSlot) {
+        let mut slots = lock(&passwords.slots);
+        assert!(matches!(slots.get(&doc), Some(PasswordSlot::Waiting)));
+        slots.insert(doc, slot);
+        drop(slots);
+        passwords.answered.notify_all();
+    }
 }

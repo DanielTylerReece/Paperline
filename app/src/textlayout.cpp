@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "textlayout.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QHashFunctions>
 #include <QtCore/QList>
 #include <QtCore/QTextBoundaryFinder>
@@ -959,4 +960,83 @@ void TextLayoutEngine::clear()
     m_anchors.clear();
     m_strikes.clear();
     m_truncated = false;
+}
+
+// --- ExportLayoutPump (Task E15) ---
+
+namespace {
+// The most milliseconds one pump call spends before it stops taking blocks (half a 60 Hz frame).
+constexpr qint64 kPumpBudgetMs = 8;
+// Blocks per timer tick and the tick (the brief's four per 16 ms).
+constexpr int kBlocksPerTick = 4;
+constexpr int kTickMs = 16;
+} // namespace
+
+ExportLayoutPump::ExportLayoutPump(QObject *parent)
+    : QObject(parent)
+{
+    m_timer.setInterval(kTickMs);
+    connect(&m_timer, &QTimer::timeout, this, [this] { pump(kBlocksPerTick); });
+}
+
+bool ExportLayoutPump::active() const
+{
+    return m_timer.isActive();
+}
+
+void ExportLayoutPump::setActive(bool active)
+{
+    if (active == m_timer.isActive()) {
+        return;
+    }
+    if (active) {
+        m_timer.start();
+    } else {
+        m_timer.stop();
+        // The last block's layouts can hold a page of text: nothing is kept between exports.
+        m_engine.clear();
+    }
+    emit activeChanged();
+}
+
+int ExportLayoutPump::laidOut() const
+{
+    return m_laidOut;
+}
+
+int ExportLayoutPump::pump(int maxBlocks)
+{
+    QElapsedTimer clock;
+    clock.start();
+    int count = 0;
+    while (count < maxBlocks) {
+        paperline::bridge::TextBlockDesc block;
+        const std::uint64_t id = paperline::bridge::export_layout_take(block);
+        if (id == 0) {
+            break;
+        }
+        m_engine.layout(block);
+        rust::Vec<paperline::bridge::TextLineDesc> lines;
+        lines.reserve(m_engine.lines().size());
+        for (const paperline::bridge::TextLineDesc &line : m_engine.lines()) {
+            lines.push_back(line);
+        }
+        rust::Vec<paperline::bridge::AnchorPos> anchors;
+        anchors.reserve(m_engine.anchors().size());
+        for (const paperline::bridge::AnchorPos &anchor : m_engine.anchors()) {
+            anchors.push_back(anchor);
+        }
+        // false: the export stopped waiting for this block (its window's time ran out); nothing to
+        // do.
+        paperline::bridge::export_layout_submit(id, std::move(lines), std::move(anchors));
+        ++count;
+        if (clock.elapsed() >= kPumpBudgetMs) {
+            break;
+        }
+    }
+    if (count > 0) {
+        m_laidOut += count;
+        emit laidOutChanged();
+    }
+    return count;
 }

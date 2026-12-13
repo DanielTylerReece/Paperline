@@ -2006,6 +2006,13 @@ impl SessionDriver {
         self.pdf_info.clone()
     }
 
+    /// The password the document was last opened with (VIEW-11: held for the session only): an
+    /// export of the open document uses it instead of asking again (CR-E15-2, Task E15). `None`
+    /// for a document opened without one.
+    pub fn password(&self) -> Option<Zeroizing<String>> {
+        self.flow.as_ref().and_then(|f| f.password.clone())
+    }
+
     /// Methods-template primitives by page (0-based), for the canvas (CA24).
     pub fn methods(&self) -> Arc<HashMap<u32, Arc<Vec<TemplatePrim>>>> {
         Arc::clone(&self.methods)

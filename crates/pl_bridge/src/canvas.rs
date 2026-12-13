@@ -246,6 +246,14 @@ mod ffi {
         );
         fn invalidate_gpu(self: &mut CanvasBackend);
         fn viewport_state(self: &CanvasBackend) -> ViewportStatePod;
+        /// Export (Task E15): the next typed-text block waiting for a Qt layout; 0 when none is pending.
+        fn export_layout_take(out: &mut TextBlockDesc) -> u64;
+        /// Export (Task E15): the layout of a block taken with export_layout_take; false when nobody waits any more.
+        fn export_layout_submit(
+            request: u64,
+            lines: Vec<TextLineDesc>,
+            anchors: Vec<AnchorPos>,
+        ) -> bool;
     }
 }
 
@@ -2071,6 +2079,48 @@ pub(crate) fn lines_from_desc(
         });
     }
     (lines, offsets)
+}
+
+/// The anchor requests of the export blocks `export_layout_take` handed to the layout and whose
+/// lines have not come back yet, by request id (Task E15): `lines_from_desc` needs them to convert
+/// the answer. The pump takes and submits a block in one call, so this holds one entry; it keeps
+/// at most [`MAX_EXPORT_TAKEN`], the oldest dropped first.
+static EXPORT_TAKEN: Mutex<VecDeque<(u64, Vec<AnchorRequest>)>> = Mutex::new(VecDeque::new());
+/// Most blocks taken and not yet answered that [`EXPORT_TAKEN`] remembers.
+const MAX_EXPORT_TAKEN: usize = 16;
+
+/// Export (Task E15, CR-E15-3): the oldest typed-text block an export waits on, as the C++ layout
+/// takes it (`block_desc`); its request id, or 0 when no block waits (`out` is left as it is).
+fn export_layout_take(out: &mut TextBlockDesc) -> u64 {
+    let Some((request, block)) = crate::logic::export::layout_queue().take() else {
+        return 0;
+    };
+    *out = block_desc(&block);
+    let mut taken = lock(&EXPORT_TAKEN);
+    while taken.len() >= MAX_EXPORT_TAKEN {
+        taken.pop_front();
+    }
+    taken.push_back((request, block.anchors));
+    request
+}
+
+/// Export (Task E15, CR-E15-3): the C++ layout of block `request` handed to the export waiting on
+/// it, converted as the screen's lines are (`lines_from_desc`: C++'s anchor x is not trusted, at
+/// most `MAX_TEXT_LINES` lines); false for a request that was not taken here or whose export
+/// stopped waiting.
+fn export_layout_submit(request: u64, lines: Vec<TextLineDesc>, anchors: Vec<AnchorPos>) -> bool {
+    let requests = {
+        let mut taken = lock(&EXPORT_TAKEN);
+        let Some(at) = taken.iter().position(|(id, _)| *id == request) else {
+            return false;
+        };
+        taken
+            .remove(at)
+            .map(|(_, requests)| requests)
+            .unwrap_or_default()
+    };
+    let (lines, anchors) = lines_from_desc(lines, anchors, &requests);
+    crate::logic::export::layout_queue().submit(request, lines, anchors)
 }
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread

@@ -248,10 +248,59 @@ TestCase {
         verify(findChild(findChild(screen, "breadcrumb"), "crumb0").visible, "there is room for the ancestors");
     }
 
-    function test_export_is_disabled_until_export_is_connected() {
-        // Never a hollow control: until E15's dialog is connected (exportAvailable), every Export says why it waits.
-        compare(Gates.exportUnavailable, "Export is not available yet.");
-        compare(screen.exportAvailable, false);
+    // Task E15: every Export entry of the library (context menu, inspector, both shortcuts) opens the export dialog
+    // with the selected documents and its format.
+    function test_every_export_entry_opens_the_export_dialog() {
+        compare(screen.exportAvailable, true, "export is connected (E15)");
+        const dialog = findChild(screen, "exportDialog");
+        verify(dialog !== null, "the library holds the export dialog");
+        const row = firstDocumentRow();
+        const docId = cardAt(row).model.docId;
+        // The context menu.
+        mouseClick(cardAt(row), 20, 20, Qt.RightButton);
+        const menu = findChild(screen, "contextMenu");
+        tryCompare(menu, "opened", true);
+        compare(menu.items[1].action, "export");
+        verify(menu.items[1].enabled);
+        compare(menu.items[1].reason, "");
+        menu.triggered(1);
+        menu.close();
+        tryCompare(dialog, "opened", true);
+        compare(dialog.docIds, [docId]);
+        compare(dialog.format, "pdf");
+        compare(dialog.pages, []);
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+        // The inspector's Export.
+        tryVerify(() => findChild(screen, "action-export").visible);
+        const action = findChild(screen, "action-export");
+        verify(action.enabled);
+        waitForRendering(screen);
+        mouseClick(action);
+        tryCompare(dialog, "opened", true);
+        compare(dialog.docIds, [docId]);
+        compare(dialog.format, "pdf");
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+        // Both shortcuts: Export (PDF) and Export as .rmdoc.
+        grid().forceActiveFocus();
+        keySequence(SettingsModel.shortcut("export"));
+        tryCompare(dialog, "opened", true);
+        compare(dialog.format, "pdf");
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+        grid().forceActiveFocus();
+        keySequence(SettingsModel.shortcut("export-rmdoc"));
+        tryCompare(dialog, "opened", true);
+        compare(dialog.docIds, [docId]);
+        compare(dialog.format, "rmdoc");
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+    }
+
+    function test_export_says_why_when_a_host_turns_it_off() {
+        // Never a hollow control: with exportAvailable off, every Export says why it waits.
+        screen.exportAvailable = false;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -273,6 +322,7 @@ TestCase {
         keySequence(SettingsModel.shortcut("export-rmdoc"));
         compare(spy.count, 0);
         tryCompare(findChild(screen, "libraryToasts"), "count", 2);
+        verify(!findChild(screen, "exportDialog").opened);
     }
 
     function test_the_inspector_reads_the_selection_only_when_it_changes() {
@@ -529,10 +579,10 @@ TestCase {
             compare(action.Accessible.description, Gates.library, id);
         }
         const exporting = findChild(screen, "action-export");
-        verify(!exporting.enabled, "export waits for its dialog (E15)");
+        verify(exporting.enabled, "export is read-only and works (E15)");
+        screen.exportAvailable = false;
+        verify(!exporting.enabled, "a host that cannot export turns it off");
         compare(exporting.disabledReason, Gates.exportUnavailable);
-        screen.exportAvailable = true;
-        verify(exporting.enabled, "export is read-only and works once connected");
         const addTag = findChild(screen, "addTag");
         verify(!addTag.enabled);
         compare(addTag.disabledReason, Gates.library);
@@ -728,7 +778,6 @@ TestCase {
     }
 
     function test_context_menu_keeps_read_only_items_active() {
-        screen.exportAvailable = true;
         const row = firstDocumentRow();
         mouseClick(cardAt(row), 20, 20, Qt.RightButton);
         const menu = findChild(screen, "contextMenu");
@@ -768,7 +817,6 @@ TestCase {
 
     function test_context_menu_open_needs_something_to_open() {
         // Two folders: nothing to open in a window and nothing to export, and the menu says why.
-        screen.exportAvailable = true;
         const first = firstRow(true, 0);
         const second = firstRow(true, first + 1);
         verify(second > first, "the root holds two folders");
@@ -795,7 +843,6 @@ TestCase {
     }
 
     function test_context_menu_export_carries_the_selected_documents() {
-        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -812,7 +859,6 @@ TestCase {
     }
 
     function test_export_of_folders_only_explains_itself() {
-        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"
@@ -950,7 +996,6 @@ TestCase {
     }
 
     function test_export_from_the_inspector_carries_the_selected_documents() {
-        screen.exportAvailable = true;
         const spy = createTemporaryObject(spyComponent, testCase, {
             target: screen,
             signalName: "exportRequested"

@@ -15,6 +15,7 @@ use pl_render::pool::RenderEvent;
 use pl_render::text::Quad;
 use pl_render::text::find::TextHit;
 use pl_render::vector::TextLine;
+use zeroize::Zeroizing;
 
 /// `SessionLink::hidden` bits (view-local toggles, VIEW-07, VIEW-08).
 #[allow(
@@ -63,6 +64,10 @@ pub(crate) struct SessionLink {
     /// `install_session` stores the Info it waited for). E11 passes it to `plan_tiles`/`plan_adjacent`
     /// (CA43: the planner plans nothing without Info). `None` for notebooks and before Info.
     pub pdf_info: ArcSwapOption<PdfInfo>,
+    /// The password the PDF opened with (CR-E15-2): E10's session sets it with the Info and drops
+    /// it with its driver; an export of the open document uses it instead of asking again (VIEW-11:
+    /// held in memory for the session only). `None` for an open PDF and before Info.
+    pub password: Mutex<Option<Zeroizing<String>>>,
     /// Methods-template primitives by page number, resolved by E10 (CA24); E11 draws built-ins itself.
     pub methods: ArcSwap<HashMap<u32, Arc<Vec<TemplatePrim>>>>,
     /// `HIDE_*` bits.
@@ -95,6 +100,7 @@ impl SessionLink {
             key,
             pages: ArcSwap::from_pointee(Vec::new()),
             pdf_info: ArcSwapOption::empty(),
+            password: Mutex::new(None),
             methods: ArcSwap::from_pointee(HashMap::new()),
             hidden: AtomicU8::new(0),
             current_page: AtomicU32::new(0),

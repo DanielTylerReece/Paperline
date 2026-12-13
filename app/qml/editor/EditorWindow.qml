@@ -9,10 +9,10 @@ import Paperline.Bridge
 
 // The document window in view mode (spec §4.4; the approved design, Final Editor tray, rail and focus screens).
 // WindowManager (E10) creates one per document with its session. Read-only in M1: tools and edit controls are present
-// and disabled with their edit class; viewing, find, links, the view-local layer toggles work, and export once E15
-// connects its dialog (until then every Export control says why it waits). The canvas owns page-prev, page-next,
-// page-first, page-last, fullscreen, copy and leave-mode while it has focus (E13), so this file declares no shortcut
-// for them; the find bar's next, previous and close are its own (active while it shows).
+// and disabled with their edit class; viewing, find, links, the view-local layer toggles and export (E15's dialog)
+// work. The canvas owns page-prev, page-next, page-first, page-last, fullscreen, copy and leave-mode while it has focus
+// (E13), so this file declares no shortcut for them; the find bar's next, previous and close are its own (active while
+// it shows).
 Window {
     id: window
 
@@ -29,9 +29,12 @@ Window {
     // VIEW-04 pan lock (the header's Fit menu): vertical scrolling only. Per window, off by default, not kept
     // (controller ruling for E14 review I2).
     property bool panLock: false
-    // Whether export is connected: E15 sets it when it connects exportRequested to its dialog. Until then every Export
-    // control is disabled and says why (never a hollow control; controller ruling for E6, carried to this window).
-    property bool exportAvailable: false
+    // Whether export is connected: E15 connected exportRequested to its dialog (below), so every Export control works.
+    // A host that cannot export sets it false: every Export control is then disabled and says why (never a hollow
+    // control; controller ruling for E6, carried to this window).
+    property bool exportAvailable: true
+    // The window's toasts, as the export dialog takes them.
+    readonly property alias toastHost: toasts
     // Bumped when a binding changes (the tools' key texts) and when the library changes (the Info tab's details).
     property int keysRevision: 0
     property int libraryRevision: 0
@@ -115,8 +118,10 @@ Window {
             "search-palette": Gates.search
         })
 
-    // Asks for an export of this document (E15 connects it to its dialog and sets exportAvailable).
+    // Asks for an export of this document; E15's dialog below answers it.
     signal exportRequested(var docIds, var pages, string format)
+
+    onExportRequested: (docIds, pages, format) => exportDialog.openFor(docIds, pages, format)
 
     // Spec §4.1: below 1100 px the inspector starts collapsed, below 960 px the tray starts as the slim rail.
     function panelDefaults(width: real): var {
@@ -173,7 +178,7 @@ Window {
         }
     }
 
-    // Export of `pages` (all when empty) as `format`: until E15 connects its dialog, a toast says why nothing opens.
+    // Export of `pages` (all when empty) as `format`: opens the export dialog (a toast says why when export is off).
     function openExport(pages: var, format: string) {
         if (!window.exportAvailable) {
             toasts.show(Gates.exportUnavailable, "", false, false);
@@ -767,6 +772,13 @@ Window {
                 onActivated: toasts.show(window.gatedActions[modelData], "", false, false)
             }
         }
+    }
+
+    ExportDialog {
+        id: exportDialog
+        objectName: "exportDialog"
+        // Through the window's alias: an id named like the dialog's property would shadow it.
+        toasts: window.toastHost
     }
 
     PasswordSheet {

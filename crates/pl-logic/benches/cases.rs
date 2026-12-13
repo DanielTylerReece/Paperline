@@ -1391,6 +1391,170 @@ macro_rules! cases {
             }
             // --- end e14 ---
             // --- e15: export ---
+            export_format_parse => pl_logic::logic::export::Format::parse {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::export::Format::parse("rmdoc") },
+            }
+            export_format_as_str => pl_logic::logic::export::Format::as_str {
+                setup: pl_logic::logic::export::Format::Svg,
+                run: |f: pl_logic::logic::export::Format| pl_logic::logic::export::Format::as_str(f),
+            }
+            export_format_extension => pl_logic::logic::export::Format::extension {
+                setup: pl_logic::logic::export::Format::Png,
+                run: |f: pl_logic::logic::export::Format| pl_logic::logic::export::Format::extension(f),
+            }
+            export_parse_request => pl_logic::logic::export::parse_request {
+                // Three documents to a folder (each id parsed and checked).
+                setup: (1..=3_u128).map(|n| uuid::Uuid::from_u128(n).hyphenated().to_string()).collect::<Vec<String>>(),
+                run: |ids: &Vec<String>| pl_logic::logic::export::parse_request(ids, "pdf", &[], "/nonexistent/out", 0, true),
+            }
+            export_parse_request_pages => pl_logic::logic::export::parse_request {
+                // One document and five selected pages (sorted and de-duplicated).
+                setup: (vec![uuid::Uuid::from_u128(1).hyphenated().to_string()], vec![9_i64, 3, 7, 3, 1]),
+                run: |p: &(Vec<String>, Vec<i64>)| pl_logic::logic::export::parse_request(&p.0, "png", &p.1, "/nonexistent/page.png", 300, false),
+            }
+            export_request_error_message_id => pl_logic::logic::export::RequestError::message_id {
+                setup: pl_logic::logic::export::RequestError::DpiTooLarge,
+                run: |e: pl_logic::logic::export::RequestError| pl_logic::logic::export::RequestError::message_id(e),
+            }
+            export_sanitize_file_name => pl_logic::logic::export::sanitize_file_name {
+                // A 300-character name with separators and control characters (cut to 200 bytes).
+                setup: "Notes/week\\1\u{7} ".repeat(20),
+                run: |name: &String| pl_logic::logic::export::sanitize_file_name(name),
+            }
+            export_target_paths => pl_logic::logic::export::target_paths {
+                // 50 documents into a folder, ten names each used five times (numbered (2) to (5)).
+                setup: {
+                    let docs: Vec<pl_format::ids::DocId> = (1..=50_u128).map(|n| pl_format::ids::DocId(uuid::Uuid::from_u128(n))).collect();
+                    let names: Vec<(pl_format::ids::DocId, String)> = docs.iter().enumerate().map(|(i, d)| (*d, format!("Synthetic notes {}", i % 10))).collect();
+                    (pl_logic::logic::export::Request { docs, format: pl_logic::logic::export::Format::Pdf, pages: None, dest: std::path::PathBuf::from("/nonexistent/out"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false }, names)
+                },
+                run: |p: &(pl_logic::logic::export::Request, Vec<(pl_format::ids::DocId, String)>)| pl_logic::logic::export::target_paths(&p.0, &p.1),
+            }
+            export_message_text => pl_logic::logic::export::message_text {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::export::message_text("keyringLocked") },
+            }
+            export_error_id => pl_logic::logic::export::error_id {
+                setup: pl_render::error::RenderError::MuPdf("this password cannot be kept on export: MuPDF stores at most 127 bytes".into()),
+                run: |e: &pl_render::error::RenderError| pl_logic::logic::export::error_id(e),
+            }
+            export_fetch_failed_id => pl_logic::logic::export::fetch_failed_id {
+                setup: true,
+                run: |keyring: bool| pl_logic::logic::export::fetch_failed_id(keyring),
+            }
+            export_finish_id => pl_logic::logic::export::finish_id {
+                // 100 files, only the last approximated: every one is looked at.
+                setup: (0..100_u32).map(|i| pl_render::export::ExportedFile { path: std::path::PathBuf::from(format!("/nonexistent/out-{i:03}.png")), approximated: i == 99 }).collect::<Vec<pl_render::export::ExportedFile>>(),
+                run: |files: &Vec<pl_render::export::ExportedFile>| pl_logic::logic::export::finish_id(files, false),
+            }
+            export_layout_queue_new => pl_logic::logic::export::LayoutQueue::new {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::export::LayoutQueue::new() },
+            }
+            export_layout_queue_request => pl_logic::logic::export::LayoutQueue::request {
+                // A one-paragraph block into an empty queue.
+                setup: (pl_logic::logic::export::LayoutQueue::new(), pl_logic::logic::textstyle::Block { x: -468.0, y: 234.0, width: 936.0, content_hash: 1, paragraphs: vec![pl_logic::logic::textstyle::ParagraphBlock { code: pl_logic::logic::textstyle::StyleCode::Body, level: 0, checked: false, runs: vec![("Synthetic paragraph".to_owned(), false, false)] }], anchors: Vec::new(), truncated: false }),
+                run: |p: (pl_logic::logic::export::LayoutQueue, pl_logic::logic::textstyle::Block)| { let (q, block) = p; let reply = pl_logic::logic::export::LayoutQueue::request(&q, block); (q, reply) },
+            }
+            export_layout_queue_take => pl_logic::logic::export::LayoutQueue::take {
+                // One block waiting: it is taken.
+                setup: { let q = pl_logic::logic::export::LayoutQueue::new(); let reply = q.request(pl_logic::logic::textstyle::Block { x: 0.0, y: 0.0, width: 936.0, content_hash: 2, paragraphs: Vec::new(), anchors: Vec::new(), truncated: false }); (q, reply) },
+                run: |p: &(pl_logic::logic::export::LayoutQueue, crossbeam_channel::Receiver<pl_logic::logic::export::Layout>)| pl_logic::logic::export::LayoutQueue::take(&p.0),
+            }
+            export_layout_queue_submit => pl_logic::logic::export::LayoutQueue::submit {
+                // A taken request answered with one line: the requester receives it.
+                setup: {
+                    let q = pl_logic::logic::export::LayoutQueue::new();
+                    let reply = q.request(pl_logic::logic::textstyle::Block { x: 0.0, y: 0.0, width: 936.0, content_hash: 3, paragraphs: Vec::new(), anchors: Vec::new(), truncated: false });
+                    let (id, _) = q.take().expect("the block");
+                    let line = pl_render::vector::TextLine { x: 0.0, baseline_y: 120.0, size_px: 32.0, font: pl_render::vector::FontFace::PlexRegular, text: "Synthetic line".to_owned(), strike: false };
+                    (q, reply, id, Some(vec![line]))
+                },
+                run: |p: &mut (pl_logic::logic::export::LayoutQueue, crossbeam_channel::Receiver<pl_logic::logic::export::Layout>, u64, Option<Vec<pl_render::vector::TextLine>>)| pl_logic::logic::export::LayoutQueue::submit(&p.0, p.2, p.3.take().expect("the lines"), Vec::new()),
+            }
+            export_layout_queue_pending => pl_logic::logic::export::LayoutQueue::pending {
+                setup: { let q = pl_logic::logic::export::LayoutQueue::new(); let replies: Vec<crossbeam_channel::Receiver<pl_logic::logic::export::Layout>> = (0..4_u64).map(|n| q.request(pl_logic::logic::textstyle::Block { x: 0.0, y: 0.0, width: 936.0, content_hash: n, paragraphs: Vec::new(), anchors: Vec::new(), truncated: false })).collect(); (q, replies) },
+                run: |p: &(pl_logic::logic::export::LayoutQueue, Vec<crossbeam_channel::Receiver<pl_logic::logic::export::Layout>>)| pl_logic::logic::export::LayoutQueue::pending(&p.0),
+            }
+            export_layout_queue_global => pl_logic::logic::export::layout_queue {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_logic::logic::export::layout_queue() },
+            }
+            export_planner_new => pl_logic::logic::export::ExportPlanner::new {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-planner-new", false));
+                    (store.clone(), std::sync::Arc::clone(blobs))
+                },
+                run: |p: (pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>)| pl_logic::logic::export::ExportPlanner::new(p.0, p.1, pl_render::vector::FontSet::default()),
+            }
+            export_planner_missing_files => pl_logic::logic::export::ExportPlanner::missing_files {
+                // The 2-page notebook whose pages are not downloaded: every file is looked at.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-missing", false));
+                    (pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default()), docs[2])
+                },
+                run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId)| { let missing = pl_logic::logic::export::ExportPlanner::missing_files(&p.0, p.1); assert!(missing.as_ref().is_ok_and(|m| !m.is_empty())); missing },
+            }
+            export_planner_rmdoc_files => pl_logic::logic::export::ExportPlanner::rmdoc_files {
+                // The 3-page notebook: its .content, .metadata and three pages.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-rmdoc", false));
+                    (pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default()), docs[0])
+                },
+                run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId)| { let files = pl_logic::logic::export::ExportPlanner::rmdoc_files(&p.0, p.1); assert!(files.as_ref().is_ok_and(|f| f.len() >= 5)); files },
+            }
+            export_planner_page_count => pl_logic::logic::export::ExportPlanner::page_count {
+                // Index "Scale": a 2,400-page notebook (only its .content is read).
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-page-count", true));
+                    (pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default()), docs[0])
+                },
+                run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId)| { let n = pl_logic::logic::export::ExportPlanner::page_count(&p.0, p.1, None); assert_eq!(n, Ok(2400)); n },
+            }
+            export_planner_job => pl_logic::logic::export::ExportPlanner::job {
+                // Two pages of the typed-text notebook, no layout (`no_text`): each page's .rm, template and block.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-job", false));
+                    let planner = pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default());
+                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0, 1]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false };
+                    (planner, docs[0], request)
+                },
+                run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId, pl_logic::logic::export::Request)| { let job = pl_logic::logic::export::ExportPlanner::job(&p.0, p.1, &p.2, p.2.dest.clone(), None, None, &|_| None); assert!(job.as_ref().is_ok_and(|j| j.pages.len() == 2)); job },
+            }
+            export_planner_text_skipped => pl_logic::logic::export::ExportPlanner::text_skipped {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-text-skipped", false));
+                    let planner = pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default());
+                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false };
+                    let _ = planner.job(docs[0], &request, request.dest.clone(), None, None, &|_| None);
+                    planner
+                },
+                run: |p: &pl_logic::logic::export::ExportPlanner| { let skipped = pl_logic::logic::export::ExportPlanner::text_skipped(p); assert!(skipped); skipped },
+            }
+            export_planner_text_partial => pl_logic::logic::export::ExportPlanner::text_partial {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-text-partial", false));
+                    pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default())
+                },
+                run: |p: &pl_logic::logic::export::ExportPlanner| pl_logic::logic::export::ExportPlanner::text_partial(p),
+            }
+            session_driver_password => pl_logic::logic::session::SessionDriver::password {
+                // CR-E15-2: the password an open session hands to an export (none for a notebook).
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("driver-password", false));
+                    pl_logic::logic::session::SessionDriver::new(docs[0], pl_render::geom::DocKey(1), store.clone(), std::sync::Arc::clone(blobs), std::sync::Arc::clone(cpu))
+                },
+                run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::password(d),
+            }
             // --- end e15 ---
         }
     };

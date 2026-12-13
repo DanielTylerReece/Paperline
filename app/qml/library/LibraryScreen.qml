@@ -33,9 +33,12 @@ Item {
     readonly property bool listed: LibraryModel.layoutMode === "list"
     // The most document windows one Open command opens (plan value).
     property int openLimit: 10
-    // Whether export is connected: E15 sets it when it connects exportRequested to its dialog. Until then every Export
-    // control is disabled and says why (controller ruling, E6 review M8: never a hollow control).
-    property bool exportAvailable: false
+    // Whether export is connected: E15 connected exportRequested to its dialog (below), so every Export control works.
+    // A host that cannot export sets it false: every Export control is then disabled and says why (controller ruling,
+    // E6 review M8: never a hollow control).
+    property bool exportAvailable: true
+    // The screen's toasts, as the export dialog takes them.
+    readonly property alias toastHost: toasts
     // Where the list is. Entering another folder, view, filter, tag tab or tag selection starts with no current row
     // (none rather than the first row: the brief's keyboard rules land the first arrow move on row 0, and nothing in
     // the new list is focused or scrolled to the old list's index). A new screen keeps the model's current row, so
@@ -48,6 +51,8 @@ Item {
     signal settingsRequested
     signal exportRequested(var docIds, string format)
 
+    // Export (Task E15): the inspector, the context menu and both shortcuts open the dialog for the selected documents.
+    onExportRequested: (docIds, format) => exportDialog.openFor(docIds, [], format)
     onPlaceChanged: {
         if (root.placeSeen !== "" && root.place !== root.placeSeen)
             LibraryModel.currentRow = -1;
@@ -321,6 +326,12 @@ Item {
         id: toasts
         objectName: "libraryToasts"
         z: 2
+    }
+
+    ExportDialog {
+        id: exportDialog
+        // Through the screen's alias: an id named like the dialog's property would shadow it.
+        toasts: root.toastHost
     }
 
     RowLayout {

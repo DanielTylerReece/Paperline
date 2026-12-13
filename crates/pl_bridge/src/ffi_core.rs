@@ -58,6 +58,11 @@ mod ffi {
         fn seam_device_id() -> String;
         fn seam_transport_counts() -> TransportCountsPod;
         fn seam_account_id() -> String;
+        /// Export (Task E15): queues a one-paragraph Body block for the export layout; a handle for
+        /// `seam_export_layout_answered`, 0 without the seams.
+        fn seam_export_layout_request(paragraph_text: &str) -> u64;
+        /// Export (Task E15): whether the layout of the block behind `handle` has arrived.
+        fn seam_export_layout_answered(handle: u64) -> bool;
     }
 }
 
@@ -312,6 +317,81 @@ fn seam_transport_counts() -> ffi::TransportCountsPod {
 
 fn seam_account_id() -> String {
     String::new()
+}
+
+/// The export layout requests the seams made (Task E15): handle -> the reply channel and whether
+/// the reply came. At most `MAX_SEAM_EXPORT` (the oldest handle dropped first).
+#[cfg(feature = "test-seams")]
+type SeamExports = std::collections::BTreeMap<
+    u64,
+    (
+        crossbeam_channel::Receiver<crate::logic::export::Layout>,
+        bool,
+    ),
+>;
+
+#[cfg(feature = "test-seams")]
+static SEAM_EXPORT: std::sync::Mutex<(u64, SeamExports)> =
+    std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+
+#[cfg(feature = "test-seams")]
+const MAX_SEAM_EXPORT: usize = 64;
+
+/// Queues `paragraph_text` as one Body paragraph for the export layout (`logic::export::layout_queue`,
+/// read by `ExportLayoutPump`) and returns a handle (never 0) for `seam_export_layout_answered`.
+#[cfg(feature = "test-seams")]
+fn seam_export_layout_request(paragraph_text: &str) -> u64 {
+    use crate::logic::textstyle::{Block, DEFAULT_WIDTH, ParagraphBlock, StyleCode};
+    let block = Block {
+        x: -DEFAULT_WIDTH / 2.0,
+        y: 234.0,
+        width: DEFAULT_WIDTH,
+        content_hash: paragraph_text.len() as u64,
+        paragraphs: vec![ParagraphBlock {
+            code: StyleCode::Body,
+            level: 0,
+            checked: false,
+            runs: vec![(paragraph_text.to_owned(), false, false)],
+        }],
+        anchors: Vec::new(),
+        truncated: false,
+    };
+    let reply = crate::logic::export::layout_queue().request(block);
+    let mut seams = SEAM_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seams.0 += 1;
+    let handle = seams.0;
+    seams.1.insert(handle, (reply, false));
+    while seams.1.len() > MAX_SEAM_EXPORT {
+        seams.1.pop_first();
+    }
+    handle
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_layout_request(_paragraph_text: &str) -> u64 {
+    0
+}
+
+/// Whether the layout of the block behind `handle` arrived (false for an unknown handle).
+#[cfg(feature = "test-seams")]
+fn seam_export_layout_answered(handle: u64) -> bool {
+    let mut seams = SEAM_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((reply, answered)) = seams.1.get_mut(&handle) else {
+        return false;
+    };
+    if !*answered && reply.try_recv().is_ok() {
+        *answered = true;
+    }
+    *answered
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_layout_answered(_handle: u64) -> bool {
+    false
 }
 
 #[cfg(test)]
