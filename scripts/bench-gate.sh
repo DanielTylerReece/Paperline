@@ -57,7 +57,9 @@
 # anything is built). Each case still runs in Valgrind processes of its own, and gungraun
 # prints the results in the order it started the cases, so the output read below is a serial run's (Task G12 A/B, three
 # serial and three parallel runs of pl-logic and pl-device: every value matched its serial runs, or moved only in a case
-# whose threads interleave, by no more than its serial runs moved or within +2 %).
+# whose threads interleave, by no more than its serial runs moved or within +2 %). The packages serial_packages lists
+# (pl-store, pl-sync) run their cases one at a time at both revisions instead: their DHAT counts moved under --parallel
+# alone (the list says why, and when to add a package).
 # Cargo starts each bench binary through a runner that execs it from a link of one fixed path, <work dir>/bench/gungraun
 # (write_runner), at both revisions: the base's binary lives 16 bytes deeper (bench-gate-base/) than the working tree's,
 # and a case's counts can depend on the length of the path a binary is started from (argv[0] is in every case process's
@@ -751,6 +753,35 @@ parallel_jobs() {
   fi
 }
 
+# The packages whose cases run one at a time (--parallel=1), at both revisions, while every other package keeps the
+# parallel pool. Their cases allocate on threads of their own (pl-store's catalogue writer, pl-sync's tokio runtime), and
+# how valgrind interleaves those threads changes when other cases' Valgrind processes compete for the CPUs: three serial
+# and three --parallel=2 runs of one build each (Task G12 fix round 1) held catalogue_wipe at 25 DHAT total blocks,
+# catalogue_apply_one_beside_2400_pages at 82 and mirror_fetch_payload at 24,756 bytes and 213 blocks in every serial run,
+# and moved them to 24-27, 82-84 and 25,299 / 220 under --parallel. A bench-noise.toml allowance would not do: it could
+# not cover a 12.5 % spread, and it would hide real growth. Add a package here when its cases allocate on threads whose
+# interleaving changes under load (an A/B like that one shows it), with a sentence here saying so.
+serial_packages=(pl-store pl-sync)
+
+# is_serial <package>: true when serial_packages lists <package>.
+is_serial() {
+  local listed
+  for listed in "${serial_packages[@]}"; do
+    if [[ "$listed" == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# jobs_for <package>: the --parallel value <package>'s cargo bench gets: 1 when serial_packages lists it, else $parallel.
+jobs_for() {
+  if is_serial "$1"; then echo 1; else echo "$parallel"; fi
+}
+
+# say_serial <package>: says so when <package> runs its cases one at a time.
+say_serial() {
+  if is_serial "$1"; then echo "bench-gate: $1 runs its cases one at a time (serial_packages in scripts/bench-gate.sh)"; fi
+}
+
 # write_runner <dir>: writes <dir>/run-bench, the runner cargo starts every bench binary with (header comment), and
 # makes <dir>/bench for its link; prints the runner's path. The runner points <dir>/bench/gungraun at the binary it is
 # given, touches <dir>/bench/started (so the caller can tell it ran), and execs the link with the remaining arguments.
@@ -993,9 +1024,10 @@ for package in "${base_packages[@]}"; do
   fi
   has_base[$name]=1
   echo "bench-gate: baseline $package at $base_sha"
+  say_serial "$name"
   declared_cases "$work/base/${base_dir[$package]}/benches/cases.rs" "$work/$name.base.declared"
   if ! (cd "$work/base" && CARGO_TARGET_DIR="$base_target" CARGO_BUILD_BUILD_DIR="$base_target" \
-    cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$work/$name.base.log"; then
+    cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$(jobs_for "$name")") 2>&1 | tee "$work/$name.base.log"; then
     echo "bench-gate: $package failed to benchmark at $base_rev" >&2
     exit 1
   fi
@@ -1019,7 +1051,8 @@ for package in "${head_packages[@]}"; do
     # No bench at <base-rev>: record a baseline without limits. A failure here is an error (exit 1),
     # never a regression (exit 3).
     echo "bench-gate: $package is new, not compared"
-    if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$parallel") 2>&1 | tee "$log"; then
+    say_serial "$package"
+    if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$(jobs_for "$package")") 2>&1 | tee "$log"; then
       echo "bench-gate: $package (new) failed to benchmark" >&2
       exit 1
     fi
@@ -1038,9 +1071,10 @@ for package in "${head_packages[@]}"; do
     continue
   fi
   echo "bench-gate: compare $package (working tree) against base"
+  say_serial "$package"
   noise_allowances "$package" "$noise"
   dhat_flag=$(dhat_limits_flag "$package" "$noise")
-  if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --baseline=base "$dhat_flag" "--parallel=$parallel") 2>&1 | tee "$log"; then
+  if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --baseline=base "$dhat_flag" "--parallel=$(jobs_for "$package")") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
       status=3 # a DHAT limit; check_limits names it below
     else

@@ -1108,7 +1108,43 @@ expect 0 "restricted: the parallel line follows the restriction line" "" \
 cp out restricted.out
 expect 0 "first the restriction" "" test "$(sed -n 1p restricted.out)" == "$restricted_line"
 expect 0 "then the parallel line" "" test "$(sed -n 2p restricted.out)" == "bench-gate: gungraun runs 2 benchmarks at a time (--parallel=2)"
+
+# --- serial_packages: packages whose cases run one at a time --------------------------------------------------------
+# A package the gate's serial_packages lists runs its cases with --parallel=1, at both revisions and when it is new; every
+# other package keeps the pool. The whole-gate runs use a copy of the gate whose list names stand-in packages.
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: a listed package runs one case at a time" "" \
+  test "$(serial_packages=(pl-x pl-y) parallel=4 && jobs_for pl-y)" == 1
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: an unlisted package gets the pool" "" test "$(serial_packages=(pl-x pl-y) parallel=4 && jobs_for pl-z)" == 4
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: an empty list leaves every package in the pool" "" test "$(serial_packages=() parallel=4 && jobs_for pl-x)" == 4
+expect 0 "the gate names its serial list on exactly one line" "" test "$(grep -c '^serial_packages=(' "$gate_script")" == 1
+serial_gate="$dir/serial-gate.sh"
+sed 's/^serial_packages=(.*)$/serial_packages=(pl-b pl-e)/' "$gate_script" >"$serial_gate"
+expect 0 "the copy lists pl-b and pl-e" "" grep -qx 'serial_packages=(pl-b pl-e)' "$serial_gate"
+serial_whole_gate() { local gate_script=$serial_gate; whole_gate "$@"; } # whole_gate, with the copy
+printf 'base pl-a save --parallel=3\nbase pl-b save --parallel=1\ngaterepo pl-a compare --parallel=3\n' >serial.want
+printf 'gaterepo pl-b compare --parallel=1\ngaterepo pl-e save --parallel=1\n' >>serial.want
+: >parallel.log
+expect 0 "a listed package runs one case at a time at both revisions, and so does a listed new one" \
+  "bench-gate: pl-b runs its cases one at a time (serial_packages in scripts/bench-gate.sh)" \
+  serial_whole_gate FAKE_CARGO_PARALLEL="$dir/parallel.log" BENCH_GATE_PARALLEL=3
+cp out serial.out
+expect 0 "and an unlisted package keeps the pool" "" cmp parallel.log serial.want
+expect 0 "the new listed package says so too" "" \
+  grep -qxF "bench-gate: pl-e runs its cases one at a time (serial_packages in scripts/bench-gate.sh)" serial.out
+lacks "the pooled package says nothing of the kind" "pl-a runs its cases one at a time"
 rm -r gaterepo/crates/pl-e
+# The real list: pl-store and pl-sync (Task G12 fix round 1 A/B: DHAT counts of their writer-thread cases move under
+# --parallel), each a gungraun package of this repository.
+read -r -a real_serial <<<"$(sed -n 's/^serial_packages=(\(.*\))$/\1/p' "$gate_script")"
+expect 0 "the gate runs pl-store and pl-sync one case at a time" "" test "${real_serial[*]}" == "pl-store pl-sync"
+# shellcheck disable=SC2034 # gungraun_packages fills repo_names through a nameref; only repo_dirs is read
+repo_names=() && declare -A repo_dirs=() && gungraun_packages "$(dirname "$gate_script")/.." repo_names repo_dirs
+for p in "${real_serial[@]}"; do
+  expect 0 "$p is a gungraun package of the repository" "" test -n "${repo_dirs[$p]:-}"
+done
 
 # --- the bench runner (write_runner): one fixed path for every bench binary ------------------------------------------
 # Cargo starts every bench binary through the gate's runner, which execs it from <work>/bench/gungraun, so the path a
