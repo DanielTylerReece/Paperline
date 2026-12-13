@@ -11,17 +11,20 @@ import Paperline.Bridge
 Window {
     id: root
 
-    // "firstrun" | "library" | "settings"
-    property string route: SyncStatus.paired ? "library" : "firstrun"
+    // "firstrun" | "library" | "settings"; "" until the window is complete. Chosen once at creation (CR-E7-1): a pairing
+    // made during first run keeps first run open for its tablet and paired steps until it finishes, and only an unpair
+    // returns to first run.
+    property string route: ""
 
     width: 1100
     height: 800
-    minimumWidth: 840
-    minimumHeight: 640
+    minimumWidth: Theme.minWindowWidth
+    minimumHeight: Theme.minWindowHeight
     visible: true
     title: qsTr("Paperline")
     color: Theme.bg
 
+    Component.onCompleted: root.route = SyncStatus.paired ? "library" : "firstrun"
     onActiveChanged: {
         if (root.active)
             SyncStatus.windowFocused();
@@ -36,7 +39,8 @@ Window {
     Connections {
         target: SyncStatus
         function onPairedChanged() {
-            root.route = SyncStatus.paired ? "library" : "firstrun";
+            if (!SyncStatus.paired)
+                root.route = "firstrun";
         }
     }
 
@@ -44,7 +48,8 @@ Window {
         id: screen
         objectName: "screen"
         anchors.fill: parent
-        sourceComponent: root.route === "firstrun" ? firstRun : (root.route === "settings" ? settings : library)
+        // Nothing before the route is chosen (a library screen built and dropped at once would be wasted work).
+        sourceComponent: root.route === "firstrun" ? firstRun : (root.route === "settings" ? settings : (root.route === "library" ? library : null))
     }
 
     Component {
