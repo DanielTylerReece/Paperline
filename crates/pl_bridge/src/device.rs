@@ -200,8 +200,9 @@ fn candidate_list(candidates: &[CandidateView]) -> QList<QVariant> {
     list
 }
 
-/// The backup folders as a QVariantList of `{path, model, taken, bytes, verified}` (the model as
-/// its product name where the slug names one).
+/// The backup folders as a QVariantList of `{path, model, taken, bytes, bytesApproximate,
+/// verified}` (the model as its product name where the slug names one; `bytesApproximate` when
+/// `bytes` is a lower bound, to be shown as "at least").
 fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> {
     let mut list = QList::<QVariant>::default();
     for backup in backups {
@@ -219,6 +220,10 @@ fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> 
         item.insert(
             QString::from("bytes"),
             QVariant::from(&(backup.bytes as f64)),
+        );
+        item.insert(
+            QString::from("bytesApproximate"),
+            QVariant::from(&backup.bytes_approximate),
         );
         item.insert(QString::from("verified"), QVariant::from(&backup.verified));
         list.append(QVariant::from(&item));
@@ -534,5 +539,37 @@ mod release_tests {
         // environment while this one writes it.
         unsafe { std::env::set_var("PAPERLINE_SEAM_SSH_PORT", "2222") };
         assert_eq!(super::ssh_port(), 22);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pl_device::backup::BackupSummary;
+
+    /// Each listed backup's map carries whether its size is a lower bound (`bytesApproximate`),
+    /// beside the other five keys, so the screen that renders the list can say "at least".
+    #[test]
+    fn the_backup_list_says_which_sizes_are_lower_bounds() {
+        let summary = |bytes: u64, bytes_approximate: bool| BackupSummary {
+            path: std::path::PathBuf::from("/backups/rm2-20231114-221320"),
+            model: "rm2".to_owned(),
+            taken: "2023-11-14T22:13:20Z".to_owned(),
+            bytes,
+            bytes_approximate,
+            verified: false,
+        };
+        let list = backup_list(&[summary(10, true), summary(42, false)]);
+        let item = |index: isize| {
+            list.get(index)
+                .and_then(|item| item.value::<QMap<QMapPair_QString_QVariant>>())
+                .unwrap()
+        };
+        let field = |index: isize, key: &str| item(index).get(&QString::from(key)).unwrap();
+        assert_eq!(field(0, "bytesApproximate").value::<bool>(), Some(true));
+        assert_eq!(field(0, "bytes").value::<f64>(), Some(10.0));
+        assert_eq!(field(1, "bytesApproximate").value::<bool>(), Some(false));
+        assert_eq!(field(1, "bytes").value::<f64>(), Some(42.0));
+        assert_eq!(item(0).len(), 6);
     }
 }

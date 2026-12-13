@@ -53,9 +53,9 @@ const MANIFEST_TSV: &str = "manifest.tsv";
 const FILES: &str = "files";
 const INCOMPLETE_TEXT: &str =
     "This backup did not finish and is not verified. Paperline never deletes it.\n";
-/// The most backup folders [`list_backups`] returns, the newest. The device page shows the newest
-/// 256 (`pl_logic::logic::device::MAX_BACKUPS`, checked against this in pl-logic's tests), so the
-/// listing reads the folders it shows and none it would drop.
+/// The most backup folders [`list_backups`] returns, the newest. It is the device page's bound
+/// (`pl_logic::logic::device::MAX_BACKUPS` is this constant), so the listing reads the folders the
+/// page shows and none it would drop.
 pub const LIST_MAX: usize = 256;
 /// The most bytes of a receipt [`list_backups`] reads; a larger one is unreadable, as a malformed
 /// one is. A verified receipt has no mismatches and stays under 1 KiB (its longest field is the
@@ -64,14 +64,16 @@ pub const LIST_MAX: usize = 256;
 /// only the source of the size changes: the folder lists unverified, as it would anyway, sized
 /// from its files.
 const RECEIPT_CAP: u64 = 1024 * 1024;
-/// The size walk of a backup without a receipt (one that did not finish). A large library is on
-/// the order of 10^5 files (a page file and a thumbnail per page; an estimate, not a measurement):
-/// 2^18 entries covers that with room, at one `lstat` per entry. The
-/// tablet's own files sit at most about seven folders below `files/` (a document's pages under
-/// `home/root/.local/share/remarkable/xochitl/<id>/`); 64 levels leave room for deeper trees a user
-/// keeps under `home/root`. Past either cap the size is a lower bound, marked approximate.
-const WALK: WalkCaps = WalkCaps {
-    entries: 262_144,
+/// The size walks of one listing, for the backups without a receipt (ones that did not finish).
+/// One entry budget is shared by every walk of the listing, newest backup first, so a refresh
+/// costs at most 2^20 `lstat` calls however many such backups there are. A large library is on the
+/// order of 10^5 files (a page file and a thumbnail per page; an estimate, not a measurement), so
+/// the budget sizes several of them in full. The tablet's own files sit at most about seven
+/// folders below `files/` (a document's pages under `home/root/.local/share/remarkable/xochitl/<id>/`);
+/// 64 levels per walk leave room for deeper trees a user keeps under `home/root`. A size the
+/// budget or the depth cut short is a lower bound, marked approximate.
+const WALK: Walk = Walk {
+    entries_left: 1 << 20,
     depth: 64,
 };
 
@@ -135,7 +137,8 @@ pub struct BackupSummary {
     /// Bytes in the backup.
     pub bytes: u64,
     /// True when `bytes` is a lower bound: the folder has no readable receipt and counting its
-    /// files stopped at a cap of the walk (entries or depth).
+    /// files stopped short (the listing's walk budget was spent, a folder was deeper than the
+    /// walk's depth cap, or part of the tree could not be read).
     pub bytes_approximate: bool,
     /// True only for a finished backup whose receipt says verified.
     pub verified: bool,
@@ -200,9 +203,14 @@ pub async fn backup(
 /// and folders are ignored. The folder is read once and only the newest `LIST_MAX` names are kept
 /// while it is read; receipts are read, and sizes counted, for those alone.
 pub fn list_backups(dest_root: &Path) -> Vec<BackupSummary> {
+    list_with(dest_root, WALK)
+}
+
+/// [`list_backups`] with the walk budget `walk`, spent on the folders in the order they are listed.
+fn list_with(dest_root: &Path, mut walk: Walk) -> Vec<BackupSummary> {
     newest_backups(dest_root)
         .into_iter()
-        .map(summarize)
+        .map(|found| summarize(found, &mut walk))
         .collect()
 }
 
@@ -259,8 +267,8 @@ fn newest_backups(dest_root: &Path) -> Vec<Found> {
 }
 
 /// One folder as the listing shows it: from its receipt when one can be read, else unverified
-/// with the size of its files.
-fn summarize(found: Found) -> BackupSummary {
+/// with the size of its files, walked within what is left of `walk`.
+fn summarize(found: Found, walk: &mut Walk) -> BackupSummary {
     let Found {
         taken, path, model, ..
     } = found;
@@ -268,7 +276,7 @@ fn summarize(found: Found) -> BackupSummary {
     let (bytes, bytes_approximate, verified) = match read_receipt(&path.join(RECEIPT)) {
         Some(receipt) => (receipt.bytes, false, receipt.verified && !incomplete),
         None => {
-            let (bytes, approximate) = disk_bytes(&path.join(FILES), WALK);
+            let (bytes, approximate) = disk_bytes(&path.join(FILES), walk);
             (bytes, approximate, false)
         }
     };
@@ -283,27 +291,44 @@ fn summarize(found: Found) -> BackupSummary {
 }
 
 /// A backup's receipt, or `None` when there is none to read: missing, a link (not followed), not
-/// a regular file, over [`RECEIPT_CAP`] bytes, or not a receipt. Opening never waits
-/// (`O_NONBLOCK`: a FIFO without a writer would otherwise block it), and at most
+/// a regular file, over [`RECEIPT_CAP`] bytes, or not a receipt ([`open_regular`]). At most
 /// `RECEIPT_CAP + 1` bytes are read, so a file that grows after it was measured stays bounded.
 fn read_receipt(path: &Path) -> Option<ReceiptFile> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > RECEIPT_CAP {
-        return None;
-    }
-    let mut text = String::with_capacity(usize::try_from(meta.len()).ok()?);
+    let (file, len) = open_regular(path, RECEIPT_CAP)?;
+    let mut text = String::with_capacity(usize::try_from(len).ok()?);
     file.take(RECEIPT_CAP + 1).read_to_string(&mut text).ok()?;
     if text.len() as u64 > RECEIPT_CAP {
         return None;
     }
     manifest::parse_receipt(&text)
+}
+
+/// `path` opened for reading, with its size, when it is a regular file of at most `cap` bytes.
+/// The open follows no link (`O_NOFOLLOW`), never waits (`O_NONBLOCK`: a FIFO without a writer
+/// would block it) and never makes a terminal the controlling one (`O_NOCTTY`). Type and size are
+/// read from the open descriptor, so nothing can be swapped between the check and the read; then
+/// `O_NONBLOCK` is cleared, so a filesystem that honours it (FUSE) never answers a read EAGAIN.
+fn open_regular(path: &Path, cap: u64) -> Option<(std::fs::File, u64)> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open for as long as `file` lives; F_GETFL only reads its status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above; F_SETFL changes only the status flags of this open file.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    Some((file, meta.len()))
 }
 
 /// One running backup: the session, the folder and the caller's progress and cancel hooks.
@@ -858,27 +883,29 @@ fn hash_file(path: &Path, buf: &mut [u8]) -> std::io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// Caps of `disk_bytes`' walk.
+/// The size walks of one listing: an entry budget every walk spends from, and a depth cap per walk.
 #[derive(Debug, Clone, Copy)]
-struct WalkCaps {
-    /// Folder entries examined over the whole walk.
-    entries: usize,
-    /// Folder levels opened below the walked folder.
+struct Walk {
+    /// Folder entries the listing's walks may still examine.
+    entries_left: usize,
+    /// Folder levels a walk opens below the folder it sizes.
     depth: usize,
 }
 
 /// Bytes of the regular files under `dir`, links not followed (a backup without a receipt), and
-/// whether that is a lower bound because the walk stopped at a cap: it examines at most
-/// `caps.entries` entries and opens no folder more than `caps.depth` levels below `dir`. A
-/// missing or unreadable folder counts nothing. One open folder per level is held (at most
-/// `caps.depth + 1`, each a descriptor and its read buffer), so the walk's memory and descriptors
-/// grow with the depth, never with the number of entries.
-fn disk_bytes(dir: &Path, caps: WalkCaps) -> (u64, bool) {
-    let Ok(top) = std::fs::read_dir(dir) else {
-        return (0, false);
+/// whether that is a lower bound: the walk spent `walk`'s entry budget, met a folder deeper than
+/// `walk.depth` levels below `dir`, or could not read part of the tree. Only a missing `dir` is an
+/// exact 0 (the backup never copied a file); an entry removed while the walk runs is a real
+/// absence, not an error. One open folder per level is held (at most `walk.depth + 1`, each a
+/// descriptor and its read buffer), so the walk's memory and descriptors grow with the depth,
+/// never with the number of entries.
+fn disk_bytes(dir: &Path, walk: &mut Walk) -> (u64, bool) {
+    let absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let top = match std::fs::read_dir(dir) {
+        Ok(top) => top,
+        Err(error) => return (0, !absent(&error)),
     };
     let mut total = 0u64;
-    let mut examined = 0usize;
     let mut approximate = false;
     let mut open = vec![top];
     while let Some(level) = open.last_mut() {
@@ -886,24 +913,33 @@ fn disk_bytes(dir: &Path, caps: WalkCaps) -> (u64, bool) {
             open.pop();
             continue;
         };
+        // A folder that fails part-way ends there (`ReadDir` stops after an error).
         let Ok(entry) = next else {
+            approximate = true;
             continue;
         };
-        if examined == caps.entries {
+        let Some(left) = walk.entries_left.checked_sub(1) else {
             approximate = true;
             break;
-        }
-        examined += 1;
+        };
+        walk.entries_left = left;
         // `DirEntry::metadata` does not follow links.
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                approximate |= !absent(&error);
+                continue;
+            }
         };
         if meta.is_dir() {
             // The folder is `open.len()` levels below `dir`.
-            if open.len() > caps.depth {
+            if open.len() > walk.depth {
                 approximate = true;
-            } else if let Ok(sub) = std::fs::read_dir(entry.path()) {
-                open.push(sub);
+            } else {
+                match std::fs::read_dir(entry.path()) {
+                    Ok(sub) => open.push(sub),
+                    Err(error) => approximate |= !absent(&error),
+                }
             }
         } else if meta.is_file() {
             total = total.saturating_add(meta.len());
@@ -1188,33 +1224,34 @@ mod tests {
         assert_eq!(listed, [(42, true), (10, false), (10, false)]);
     }
 
-    /// The size walk examines at most `caps.entries` entries: exactly that many is an exact
-    /// size, one more makes it a lower bound.
+    fn walk(entries_left: usize, depth: usize) -> Walk {
+        Walk {
+            entries_left,
+            depth,
+        }
+    }
+
+    /// A walk examines entries only while the budget lasts: exactly the budget is an exact size
+    /// (and spends it all), one entry more makes it a lower bound.
     #[test]
-    fn the_size_walk_stops_at_its_entry_cap() {
+    fn the_size_walk_stops_when_its_budget_is_spent() {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path();
         std::fs::write(files.join("a"), [0u8; 3]).unwrap();
         std::fs::create_dir(files.join("sub")).unwrap();
         std::fs::write(files.join("sub/b"), [0u8; 5]).unwrap();
         std::fs::write(files.join("sub/c"), [0u8; 7]).unwrap();
-        let caps = WalkCaps {
-            entries: 4,
-            depth: 8,
-        };
-        assert_eq!(disk_bytes(files, caps), (15, false));
+        let mut budget = walk(4, 8);
+        assert_eq!(disk_bytes(files, &mut budget), (15, false));
+        assert_eq!(budget.entries_left, 0);
         std::fs::write(files.join("d"), [0u8; 11]).unwrap();
-        let (bytes, approximate) = disk_bytes(files, caps);
+        let (bytes, approximate) = disk_bytes(files, &mut walk(4, 8));
         assert!(approximate);
         assert!(bytes < 26, "{bytes}");
-        let room = WalkCaps {
-            entries: 5,
-            depth: 8,
-        };
-        assert_eq!(disk_bytes(files, room), (26, false));
+        assert_eq!(disk_bytes(files, &mut walk(5, 8)), (26, false));
     }
 
-    /// The size walk opens no folder deeper than `caps.depth` below the walked one: a file at
+    /// The size walk opens no folder deeper than `walk.depth` below the walked one: a file at
     /// that depth counts, a folder below it makes the size a lower bound.
     #[test]
     fn the_size_walk_stops_at_its_depth_cap() {
@@ -1222,20 +1259,117 @@ mod tests {
         let files = dir.path();
         std::fs::create_dir_all(files.join("x/y")).unwrap();
         std::fs::write(files.join("x/y/f"), [0u8; 3]).unwrap();
-        let caps = WalkCaps {
-            entries: 100,
-            depth: 2,
-        };
-        assert_eq!(disk_bytes(files, caps), (3, false));
+        assert_eq!(disk_bytes(files, &mut walk(100, 2)), (3, false));
         std::fs::create_dir(files.join("x/y/z")).unwrap();
         std::fs::write(files.join("x/y/z/g"), [0u8; 5]).unwrap();
-        assert_eq!(disk_bytes(files, caps), (3, true));
-        let room = WalkCaps {
-            entries: 100,
-            depth: 3,
+        assert_eq!(disk_bytes(files, &mut walk(100, 2)), (3, true));
+        assert_eq!(disk_bytes(files, &mut walk(100, 3)), (8, false));
+    }
+
+    /// One budget serves the whole listing, newest backup first: when the newer backup spends
+    /// it, the older one is a lower bound (here nothing of it is counted). With room for both,
+    /// both are exact.
+    #[test]
+    fn one_walk_budget_is_shared_by_the_whole_listing() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path();
+        for (secs, size) in [(1, 3), (0, 5)] {
+            let files = root.join(backup_name(secs, 1)).join(FILES);
+            std::fs::create_dir_all(&files).unwrap();
+            for name in ["a", "b"] {
+                std::fs::write(files.join(name), vec![0u8; size]).unwrap();
+            }
+        }
+        let sizes = |budget: usize| -> Vec<(u64, bool)> {
+            list_with(root, walk(budget, 8))
+                .into_iter()
+                .map(|s| (s.bytes, s.bytes_approximate))
+                .collect()
         };
-        assert_eq!(disk_bytes(files, room), (8, false));
-        assert_eq!(disk_bytes(&files.join("missing"), caps), (0, false));
+        assert_eq!(sizes(2), [(6, false), (0, true)]);
+        assert_eq!(sizes(3).first(), Some(&(6, false)));
+        assert!(sizes(3).get(1).is_some_and(|older| older.1 && older.0 < 10));
+        assert_eq!(sizes(4), [(6, false), (10, false)]);
+    }
+
+    /// Makes `levels` nested folders, each named `name`, under `top` through descriptors
+    /// (`mkdirat`), so the chain's path may pass PATH_MAX (4,096 bytes), which a path-based call
+    /// refuses; writes a 5-byte file `f` in the deepest one.
+    fn chain_by_descriptor(top: &Path, name: &str, levels: usize) {
+        use std::io::Write as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let name = std::ffi::CString::new(name).unwrap();
+        let mut dir = OwnedFd::from(std::fs::File::open(top).unwrap());
+        for _ in 0..levels {
+            // SAFETY: `dir` is an open folder and `name` a NUL-terminated name.
+            let made = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
+            assert_eq!(made, 0);
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+            // SAFETY: as above.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+            assert!(fd >= 0);
+            // SAFETY: `fd` is a descriptor just opened, owned by nothing else.
+            dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        }
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+        // SAFETY: as above; `c"f"` is a NUL-terminated name.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c"f".as_ptr(), flags, 0o600) };
+        assert!(fd >= 0);
+        // SAFETY: `fd` is a descriptor just opened, owned by nothing else.
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        file.write_all(&[0u8; 5]).unwrap();
+    }
+
+    /// A folder the walk cannot open makes the size a lower bound. Here its path is longer than
+    /// PATH_MAX (a refusal even root gets, unlike a mode-0 folder); the same tree with short
+    /// names is counted in full.
+    #[test]
+    fn a_folder_the_walk_cannot_read_makes_the_size_approximate() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path();
+        std::fs::write(files.join("top"), [0u8; 3]).unwrap();
+        // 24 levels of 200-byte names: over 4,800 bytes, far below the depth cap.
+        std::fs::create_dir(files.join("long")).unwrap();
+        chain_by_descriptor(&files.join("long"), &"n".repeat(200), 24);
+        assert_eq!(disk_bytes(files, &mut walk(1 << 20, 64)), (3, true));
+
+        let short = tempfile::tempdir().unwrap();
+        std::fs::write(short.path().join("top"), [0u8; 3]).unwrap();
+        chain_by_descriptor(short.path(), "n", 24);
+        assert_eq!(disk_bytes(short.path(), &mut walk(1 << 20, 64)), (8, false));
+    }
+
+    /// A backup that never made its `files/` folder holds nothing: an exact 0. A `files` the
+    /// walk cannot read as a folder (here a plain file) is an unknown size: 0, approximate.
+    #[test]
+    fn only_a_missing_files_folder_is_an_exact_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert_eq!(disk_bytes(&missing, &mut walk(100, 8)), (0, false));
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, [0u8; 7]).unwrap();
+        assert_eq!(disk_bytes(&plain, &mut walk(100, 8)), (0, true));
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(disk_bytes(&empty, &mut walk(0, 8)), (0, false));
+    }
+
+    /// A receipt is read through a descriptor without `O_NONBLOCK` (a filesystem that honours it
+    /// could answer a read with EAGAIN): the flag only keeps the open from waiting on a FIFO.
+    /// The size check still applies.
+    #[test]
+    fn a_receipt_is_read_without_o_nonblock() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECEIPT);
+        std::fs::write(&path, receipt(42, true)).unwrap();
+        let (file, len) = open_regular(&path, RECEIPT_CAP).unwrap();
+        assert_eq!(len, receipt(42, true).len() as u64);
+        // SAFETY: `file` owns an open descriptor; F_GETFL only reads its status flags.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "flags {flags:#o}");
+        assert!(open_regular(&path, len - 1).is_none());
     }
 
     /// The listing sizes a backup without a receipt with `WALK`: a file `WALK.depth` folders

@@ -18,10 +18,6 @@ use pl_testkit::ssh::{SshFixture, tablet_tree};
 const PASSWORD: &str = "fixture-password";
 const OLD_KEY: &str = "SHA256:previous-key-from-before-an-update";
 
-// pl-device lists at most `LIST_MAX` backups, the newest (G26): never fewer than the device page
-// shows, or the page would lose backups it has room for. Checked when this file compiles.
-const _: () = assert!(pl_device::backup::LIST_MAX >= pl_logic::logic::device::MAX_BACKUPS);
-
 /// A memory keyring that can be made to fail (a locked keyring whose unlock prompt was dismissed),
 /// to answer slowly, or to hold a read until the test releases it; it counts reads.
 #[derive(Default)]
