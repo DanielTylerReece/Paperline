@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Fails when a source file lacks `SPDX-License-Identifier: AGPL-3.0-or-later` in its first 3 lines.
+# Fails when a source file lacks `SPDX-License-Identifier: AGPL-3.0-or-later` in its first 3 lines. Files under the
+# top-level vendor/ are skipped: third-party crates kept under their own licences (vendor/README.md), never relabelled.
 #   scripts/check-spdx.sh            check every tracked source file
 #   scripts/check-spdx.sh FILE...    check only these files (non-source files are skipped)
 set -euo pipefail
@@ -23,6 +24,7 @@ fi
 
 status=0
 for file in "${files[@]}"; do
+  [[ "$file" == vendor/* ]] && continue
   is_source "$file" || continue
   [[ -f "$file" ]] || continue
   if ! head -n 3 -- "$file" | grep -q 'SPDX-License-Identifier: AGPL-3.0-or-later'; then

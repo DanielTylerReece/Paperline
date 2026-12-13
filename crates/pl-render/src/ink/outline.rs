@@ -40,11 +40,11 @@ use lyon_tessellation::math::point;
 use lyon_tessellation::path::Path;
 use lyon_tessellation::{
     FillGeometryBuilder, FillOptions, FillRule, FillTessellator, FillVertex, GeometryBuilder,
-    GeometryBuilderError, VertexId,
+    GeometryBuilderError, Orientation, VertexId,
 };
 
 use crate::ink::builder::{
-    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated,
+    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated, try_charge,
 };
 use crate::ink::{CORNER_FILL, InkVertex, MAX_MESH_VERTICES, corner};
 use crate::pens::models::{Cap, StrokeGeom};
@@ -105,6 +105,9 @@ pub(crate) struct Limits {
     pub(crate) path_endpoints: usize,
     /// Most vertices one lyon call may produce.
     pub(crate) fill_vertices: usize,
+    /// Fill again with the horizontal sweep when lyon's fill was not exact (tests switch it off
+    /// to see lyon's own output).
+    pub(crate) refill: bool,
 }
 
 impl Limits {
@@ -113,6 +116,7 @@ impl Limits {
         mesh_vertices: MAX_MESH_VERTICES,
         path_endpoints: MAX_PATH_ENDPOINTS,
         fill_vertices: MAX_FILL_VERTICES,
+        refill: true,
     };
 }
 
@@ -139,11 +143,15 @@ pub(crate) fn fill_with(mut run: Run, tolerance: f32, limits: Limits) -> Run {
     let mut go = true;
     for g in pending {
         if go && !truncated(&budget) {
+            work.inexact = 0;
             go = if g.area {
                 work.area(&g, &mut out)
             } else {
                 work.stroke(&g, &mut out)
             };
+            if work.inexact > 0 {
+                log_inexact(work.inexact, g.area);
+            }
         }
         // Charged when it was queued (`MeshBuilder::push_outline`): drawn or left out, it goes.
         let bytes = queued_bytes(&g);
@@ -154,6 +162,15 @@ pub(crate) fn fill_with(mut run: Run, tolerance: f32, limits: Limits) -> Run {
     let Out { mut head, tail, .. } = out;
     head.overflow = tail;
     head
+}
+
+/// Logs, once for a stroke or erase area, how many of its fills were kept although lyon recovered
+/// in them (counts only, no coordinates). Out of line and cold: it runs only after a recovery, and
+/// kept out of `fill_with` it leaves the fill loop's code (and its inlining) as it was.
+#[cold]
+#[inline(never)]
+fn log_inexact(fills: u32, area: bool) {
+    tracing::debug!(fills, area, "fill kept although lyon recovered in it");
 }
 
 /// `t` if finite and positive (within the honoured range), else the default.
@@ -382,6 +399,9 @@ struct Sink {
     cap: usize,
     endpoints: usize,
     refused: Option<Refusal>,
+    /// A refused charge does not mark the ink truncated: set for the horizontal refill, which
+    /// falls back to the vertical fill the sink already holds memory for.
+    quiet: bool,
 }
 
 impl Sink {
@@ -395,7 +415,11 @@ impl Sink {
 
     /// Takes `bytes` more for this sink.
     fn take(&mut self, bytes: u64) -> bool {
-        let ok = charge(&self.budget, bytes);
+        let ok = if self.quiet {
+            try_charge(&self.budget, bytes)
+        } else {
+            charge(&self.budget, bytes)
+        };
         if ok {
             self.held += bytes;
         }
@@ -499,6 +523,9 @@ struct Work {
     options: FillOptions,
     tess: FillTessellator,
     sink: Sink,
+    /// Fills of the current stroke or erase area kept although lyon recovered in them (logged
+    /// once for it by [`fill_with`]).
+    inexact: u32,
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
     held_lyon: u64,
@@ -530,7 +557,9 @@ impl Work {
                 cap: limits.fill_vertices,
                 endpoints: 0,
                 refused: None,
+                quiet: false,
             },
+            inexact: 0,
             held_work: 0,
             held_lyon: 0,
             held_remap: 0,
@@ -564,7 +593,15 @@ impl Work {
         refund(&self.budget, total);
     }
 
-    /// Fills `path` (`endpoints` endpoints, already charged) into the sink.
+    /// Fills `path` (`endpoints` endpoints, already charged) into the sink. lyon_tessellation
+    /// 1.0.23's recovery from an active edge found out of order keeps the spans by position and
+    /// pops the last one instead of the one that vanished, so its fill can overlap itself and drop
+    /// whole spans (G20 round 4; the vendored lyon counts recoveries). That depends on the order
+    /// of the sweep, so a fill that recovered is made again with the horizontal sweep, and that
+    /// one is kept even if it recovers too. If the horizontal fill does not complete (lyon fails,
+    /// or it needs more vertices or memory than the vertical one held), the vertical fill is made
+    /// again and kept: lyon is deterministic, so it is the same fill and fits in what the first
+    /// one already holds. A kept fill that recovered is counted and logged once for the stroke.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -572,8 +609,68 @@ impl Work {
                 .filter(|e| !matches!(e, lyon_tessellation::path::Event::End { .. }))
                 .count(),
         );
+        let vertical = self.options;
+        let outcome = self.fill_once(path, corner, endpoints, &vertical);
+        #[cfg(test)]
+        if outcome == Outcome::Done {
+            sweeps::record(sweeps::Sweep::Vertical, &self.tess, &vertical);
+        }
+        if outcome != Outcome::Done || !self.limits.refill {
+            return outcome;
+        }
+        #[cfg(test)]
+        let (forced, fail) = sweeps::forced();
+        #[cfg(not(test))]
+        let (forced, fail) = (false, false);
+        let exact = self.exact();
+        if exact && !forced {
+            return outcome;
+        }
+        let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+        self.sink.quiet = true;
+        let mut outcome = self.fill_once(path, corner, endpoints, &horizontal);
+        self.sink.quiet = false;
+        if fail {
+            outcome = Outcome::Failed;
+        }
+        #[cfg(test)]
+        sweeps::record(
+            sweeps::Sweep::Horizontal(outcome == Outcome::Done),
+            &self.tess,
+            &horizontal,
+        );
+        if outcome == Outcome::Done {
+            if !self.exact() {
+                self.inexact = self.inexact.saturating_add(1);
+            }
+            return outcome;
+        }
+        if !exact {
+            self.inexact = self.inexact.saturating_add(1);
+        }
+        self.fill_once(path, corner, endpoints, &vertical)
+    }
+
+    /// Whether lyon's last fill was made without an error recovery. A vertex moved onto an edge
+    /// is not counted: that is lyon's designed tolerance (a vertex within half the tolerance of
+    /// an edge is taken to lie on it, so whatever it covers twice or leaves out lies that close to
+    /// the edge), and not a sign of trouble here: since fold discs are circumscribed and start a
+    /// quarter step past the normal, every outline offset point lies about a quarter tolerance
+    /// inside a disc's edge, and lyon snaps it there in nearly every fill (G20 round 4).
+    fn exact(&self) -> bool {
+        self.tess.recoveries() == 0
+    }
+
+    /// One lyon call: `path` into the sink with `options`.
+    fn fill_once(
+        &mut self,
+        path: &Path,
+        corner: u32,
+        endpoints: usize,
+        options: &FillOptions,
+    ) -> Outcome {
         self.sink.reset(corner, endpoints);
-        let options = self.options;
+        let options = *options;
         let (tess, sink) = (&mut self.tess, &mut self.sink);
         let result = catch_unwind(AssertUnwindSafe(|| {
             tess.tessellate_path(path, &options, sink)
@@ -655,8 +752,12 @@ impl Work {
         match self.tessellate(&path, corner(CORNER_FILL, g.grain), kept) {
             Outcome::Done => self.emit(out),
             Outcome::Budget => false,
-            Outcome::TooLarge | Outcome::Failed => {
+            Outcome::TooLarge => {
                 tracing::debug!(kept, "erase area too complex for one mesh; not drawn");
+                true
+            }
+            Outcome::Failed => {
+                tracing::debug!(kept, "erase area not tessellated; not drawn");
                 true
             }
         }
@@ -973,7 +1074,7 @@ impl Work {
             let tan = tangent(nrm);
             match end {
                 End::Round => {
-                    for p in arc(n.p, n.r, nrm, PI, self.tol, false) {
+                    for p in arc(n.p, n.r, nrm, PI, self.tol) {
                         emit(&mut b, p, n.rgba);
                     }
                 }
@@ -1000,7 +1101,7 @@ impl Work {
             let tan = tangent(nrm);
             match start {
                 End::Round => {
-                    for p in arc(n.p, n.r, scale(nrm, -1.0), PI, self.tol, false) {
+                    for p in arc(n.p, n.r, scale(nrm, -1.0), PI, self.tol) {
                         emit(&mut b, p, n.rgba);
                     }
                 }
@@ -1015,14 +1116,15 @@ impl Work {
             b.end(true);
         }
         // Discs, turning the same way as the outline (clockwise in the `x × y` sense) so the
-        // winding adds up. A split point's disc belongs to the piece that ends there.
+        // winding adds up, circumscribed so they cover their circle ([`fold_disc_radius`]). A
+        // split point's disc belongs to the piece that ends there.
         let first_disc = if start == End::Butt { lo + 1 } else { lo };
         for i in first_disc..=hi {
             if self.discs.get(i) != Some(&true) {
                 continue;
             }
             if let (Some(n), Some(nrm)) = (self.kept.get(i), self.normals.get(i)) {
-                disc(&mut b, n, *nrm, self.tol);
+                disc(&mut b, n, fold_disc_radius(n.r, self.tol), *nrm, self.tol);
             }
         }
         b.build()
@@ -1047,7 +1149,8 @@ impl Work {
             b.end(true);
             4
         } else {
-            disc(&mut b, &centre, [0.0, 1.0], self.tol);
+            // A dot's own outline: inscribed, like a round cap.
+            disc(&mut b, &centre, r, [0.0, 1.0], self.tol);
             disc_points(r, self.tol)
         };
         if !self.hold_lyon(n) {
@@ -1153,17 +1256,9 @@ fn cap_segments(r: f32, tol: f32) -> u32 {
 
 /// The points strictly between the ends of an arc of `angle` radians around `c` at radius `r`,
 /// starting at direction `from` (unit) and turning clockwise in the `x × y` sense (the outline's
-/// sense), with [`cap_segments`] segments per half turn. With `closed`, the whole circle's points
-/// after the first.
-fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) -> Vec<[f32; 2]> {
-    let per_half = cap_segments(r, tol);
-    let n = if closed {
-        // A full circle: the half-turn count, even so both offset points are vertices (the
-        // half-turn formula already has twice the segments the tolerance needs).
-        disc_points(r, tol) as u32
-    } else {
-        per_half
-    };
+/// sense), with [`cap_segments`] segments per half turn: a round cap.
+fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32) -> Vec<[f32; 2]> {
+    let n = cap_segments(r, tol);
     let step = angle / n as f32;
     let (s, co) = step.sin_cos();
     let mut v = from;
@@ -1175,19 +1270,52 @@ fn arc(c: [f32; 2], r: f32, from: [f32; 2], angle: f32, tol: f32, closed: bool) 
     points
 }
 
-/// Endpoints of a disc subpath at radius `r` and tolerance `tol` (see [`arc`]).
+/// Corners (endpoints) of a disc subpath around a point of radius `r` at tolerance `tol`: the
+/// half-turn count of [`cap_segments`], rounded up to even and at least 4 (the half-turn formula
+/// already has twice the segments the tolerance needs).
 fn disc_points(r: f32, tol: f32) -> usize {
     let per_half = cap_segments(r, tol);
     (per_half + per_half % 2).max(4) as usize
 }
 
-/// Adds a closed disc subpath of `n`'s radius around it, starting at its normal `nrm`, turning
-/// the outline's way.
-fn disc(b: &mut lyon_tessellation::path::BuilderWithAttributes, n: &Node, nrm: [f32; 2], tol: f32) {
+/// The corner radius of a fold disc around a point of radius `r`: circumscribed, `r / cos(π/N)`
+/// for its [`disc_points`] N corners, so its edges touch the circle from outside and it covers the
+/// whole circle. An inscribed disc left a fold's cancelled winding uncovered between its chords
+/// and the circle, up to the sagitta deep (a hole the G20 soak found). Its corners reach
+/// `r / cos(π/N) − r` past the radius: about the tolerance, more only where
+/// [`MAX_ARC_SEGMENTS`] caps N (very wide pens at fine tolerances), as it does the caps' sagitta.
+fn fold_disc_radius(r: f32, tol: f32) -> f32 {
+    r / (PI / disc_points(r, tol) as f32).cos()
+}
+
+/// Adds a closed disc subpath of [`disc_points`] corners at radius `reach` around `n` (whose own
+/// radius sets the count), turning the outline's way, its first corner a quarter step past the
+/// normal `nrm`. Started on the normal, a disc at a stroke end had a corner on the + offset point,
+/// its half-turn corner µm from the − one (f32 rotation drift) and, with an even round cap, every
+/// other corner µm from a cap corner. lyon snaps a crossing near an edge's end onto that end (3.2e-5
+/// in 1.0.23; the vendored copy also within 4·m·`f32::EPSILON` per axis at magnitude m, a few f32
+/// steps), which could lead to its `IncorrectActiveEdgeOrder` recovery and holes or double cover
+/// (G20 soak). The quarter step keeps every corner a quarter step off the offset points
+/// and the cap's corners; nothing relies on the offset points being corners.
+fn disc(
+    b: &mut lyon_tessellation::path::BuilderWithAttributes,
+    n: &Node,
+    reach: f32,
+    nrm: [f32; 2],
+    tol: f32,
+) {
     let attrs = channels(n.rgba);
-    let start = add(n.p, scale(nrm, n.r));
+    let corners = disc_points(n.r, tol);
+    let step = 2.0 * PI / corners as f32;
+    // Clockwise in the `x × y` sense, as `arc` turns.
+    let (s, co) = (step / 4.0).sin_cos();
+    let mut v = [nrm[0] * co + nrm[1] * s, -nrm[0] * s + nrm[1] * co];
+    let (s, co) = step.sin_cos();
+    let start = add(n.p, scale(v, reach));
     b.begin(point(start[0], start[1]), &attrs);
-    for p in arc(n.p, n.r, nrm, 2.0 * PI, tol, true) {
+    for _ in 1..corners {
+        v = [v[0] * co + v[1] * s, -v[0] * s + v[1] * co];
+        let p = add(n.p, scale(v, reach));
         b.line_to(point(p[0], p[1]), &attrs);
     }
     b.end(true);
@@ -1277,6 +1405,7 @@ mod tests {
             cap: MAX_FILL_VERTICES,
             endpoints: 0,
             refused: None,
+            quiet: false,
         }
     }
 
@@ -1606,9 +1735,14 @@ mod tests {
 
     /// The fill of `g` at `tol`, every run of it (head and overflow) flattened into one list.
     fn fill_all(g: StrokeGeom, tol: f32) -> (Vec<InkVertex>, Vec<u16>, usize) {
+        fill_all_with(g, tol, Limits::DEFAULT)
+    }
+
+    /// [`fill_all`] with explicit limits.
+    fn fill_all_with(g: StrokeGeom, tol: f32, limits: Limits) -> (Vec<InkVertex>, Vec<u16>, usize) {
         let class = g.class;
         let blend = g.blend;
-        let mut run = fill(Run::pending(class, blend, vec![g]), tol);
+        let mut run = fill_with(Run::pending(class, blend, vec![g]), tol, limits);
         let overflow = std::mem::take(&mut run.overflow);
         let runs = overflow.len() + 1;
         assert!(overflow.is_empty(), "only small strokes here");
@@ -1626,6 +1760,19 @@ mod tests {
         ix: &[u32],
         pts: &[[f32; 2]],
         r_min: f32,
+        step: f32,
+    ) -> (usize, usize, usize) {
+        coverage_in(v, ix, pts, r_min, r_min, step)
+    }
+
+    /// [`coverage_fast`] on a grid reaching `extent` past the chain's box (a fill whose radius
+    /// varies, or with square caps, reaches further than `r_min`).
+    fn coverage_in(
+        v: &[InkVertex],
+        ix: &[u32],
+        pts: &[[f32; 2]],
+        r_min: f32,
+        extent: f32,
         step: f32,
     ) -> (usize, usize, usize) {
         let tris: Vec<Tri> = ix
@@ -1652,10 +1799,10 @@ mod tests {
             .iter()
             .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         let (mut twice, mut holes, mut inside) = (0, 0, 0);
-        let mut y = lo[1] - r_min + step / 2.0;
-        while y < hi[1] + r_min {
-            let mut x = lo[0] - r_min + step / 2.0;
-            while x < hi[0] + r_min {
+        let mut y = lo[1] - extent + step / 2.0;
+        while y < hi[1] + extent {
+            let mut x = lo[0] - extent + step / 2.0;
+            while x < hi[0] + extent {
                 let hits = tris
                     .iter()
                     .filter(|(a, b, c, bb)| {
@@ -1850,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn discs_turn_the_same_way_as_the_outline_and_lie_on_their_circle() {
+    fn discs_turn_the_same_way_as_the_outline_and_cover_their_circle() {
         let pts: Vec<[f32; 2]> = (0..40)
             .map(|i| [i as f32 * 1.5, if (i / 4) % 2 == 0 { 0.0 } else { 6.0 }])
             .collect();
@@ -1878,13 +2025,27 @@ mod tests {
             areas.iter().all(|&a| a < 0.0),
             "every subpath clockwise in the x × y sense: {areas:?}"
         );
-        // A disc's points are on its circle (an inscribed polygon), even in number.
-        let ring = arc([3.0, 4.0], 7.5, [0.0, 1.0], 2.0 * PI, 0.25, true);
-        assert_eq!((ring.len() + 1) % 2, 0);
-        assert!(
-            ring.iter()
-                .all(|p| ((p[0] - 3.0).hypot(p[1] - 4.0) - 7.5).abs() < 1e-3)
-        );
+        // Each fold disc: an even number of corners on the circumscribed radius, and every edge
+        // touching the point's circle from outside (its middle no nearer than the radius), so the
+        // disc covers the circle.
+        let subpaths = subpath_points(&w.outline_path(0, m, End::Round, End::Round));
+        let centres = w.kept.iter().zip(&w.discs).filter(|(_, d)| **d);
+        for (disc, (n, _)) in subpaths[1..].iter().zip(centres) {
+            assert_eq!(disc.len(), disc_points(n.r, w.tol));
+            assert_eq!(disc.len() % 2, 0);
+            let reach = fold_disc_radius(n.r, w.tol);
+            let from = |p: [f32; 2]| (p[0] - n.p[0]).hypot(p[1] - n.p[1]);
+            assert!(disc.iter().all(|&p| (from(p) - reach).abs() < 1e-3));
+            for (k, &a) in disc.iter().enumerate() {
+                let b = disc[(k + 1) % disc.len()];
+                let mid = from(scale(add(a, b), 0.5));
+                assert!(
+                    mid > n.r - 1e-3 && mid < n.r + 1e-3,
+                    "{mid} against {}",
+                    n.r
+                );
+            }
+        }
     }
 
     #[test]
@@ -2392,10 +2553,12 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 48, ..proptest::prelude::ProptestConfig::default() })]
 
-        /// Random walks with sharp turns, back-tracking and tapering radii: the fill never covers a
-        /// cell twice, leaves no hole within `r_min − 0.75` of the centreline (the brief's margin,
-        /// three tolerances), never reaches further than `r_max` (plus rounding) from it, and is a
-        /// valid mesh.
+        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no area
+        /// twice farther than lyon's tolerance from the outline it was given (lyon takes a vertex
+        /// within half its tolerance of an edge to lie on it, and may cover that sliver twice: its
+        /// designed tolerance, accepted in G20; the soak saw it in 1 of 40,000 walks), leaves no
+        /// hole within `r_min − 0.75` of the centreline (the brief's margin, three tolerances),
+        /// never reaches further than [`reach_bound`] from it, and is a valid mesh.
         #[test]
         fn random_strokes_fill_without_holes_overlap_or_overreach(
             steps in proptest::collection::vec((-4.0f32..4.0, -4.0f32..4.0), 1..16),
@@ -2404,30 +2567,111 @@ mod tests {
             square in proptest::prelude::any::<bool>(),
             tol in 0.05f32..0.25,
         ) {
-            let mut pts = vec![[0.0f32, 0.0]];
-            for (dx, dy) in &steps {
-                let [x, y] = *pts.last().unwrap();
-                pts.push([x + dx, y + dy]);
-            }
-            let n = pts.len();
-            let radius = |i: usize| r0 + taper * i as f32 / n as f32;
-            let segs = pts.windows(2).enumerate().map(|(i, w)| Seg { p0: w[0], p1: w[1], r0: radius(i), r1: radius(i + 1), rgba: 0x1234_564D }).collect();
-            let cap = if square { Cap::Square } else { Cap::Round };
-            let g = StrokeGeom { class: InkClass::Translucent, blend: Blend::Multiply, cap, grain: 0.5, area: false, segs };
-            let (v, ix, _) = fill_all(g, tol);
+            let (pts, g) = walk(&steps, r0, taper, square);
+            let reach = reach_bound(&g, r0 + taper, tol);
+            let (v, ix, _) = fill_all(g.clone(), tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
             let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
-            proptest::prop_assert_eq!((twice, holes), (0, 0));
-            // A square cap reaches r·√2 diagonally from the end point.
-            let reach = (r0 + taper) * if square { std::f32::consts::SQRT_2 } else { 1.0 } + 0.01;
+            proptest::prop_assert_eq!(holes, 0);
+            if twice > 0 {
+                // Every corner of every area covered twice lies within lyon's tolerance (plus f32
+                // rounding) of the outline.
+                let outline = outline_subpaths(&g, tol).unwrap_or_default();
+                let near = f64::from(sane_tolerance(tol)) + 2e-4;
+                for &q in overlaps(&v, &ix).iter().flatten() {
+                    let d = distance_to_outline(&outline, q);
+                    proptest::prop_assert!(d <= near, "{:?} covered twice, {} from the outline", q, d);
+                }
+            }
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
             }
         }
     }
+
+    /// The proptest's random walk as a stroke: its centreline (from the origin, one point after
+    /// each step) and its geometry, a highlighter-like translucent stroke whose radius grows from
+    /// `r0` by `taper·i/n` at point `i` of `n`.
+    fn walk(
+        steps: &[(f32, f32)],
+        r0: f32,
+        taper: f32,
+        square: bool,
+    ) -> (Vec<[f32; 2]>, StrokeGeom) {
+        let mut pts = vec![[0.0f32, 0.0]];
+        for (dx, dy) in steps {
+            let [x, y] = *pts.last().unwrap();
+            pts.push([x + dx, y + dy]);
+        }
+        let n = pts.len();
+        let radius = |i: usize| r0 + taper * i as f32 / n as f32;
+        let segs = pts
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Seg {
+                p0: w[0],
+                p1: w[1],
+                r0: radius(i),
+                r1: radius(i + 1),
+                rgba: 0x1234_564D,
+            })
+            .collect();
+        let cap = if square { Cap::Square } else { Cap::Round };
+        let g = StrokeGeom {
+            class: InkClass::Translucent,
+            blend: Blend::Multiply,
+            cap,
+            grain: 0.5,
+            area: false,
+            segs,
+        };
+        (pts, g)
+    }
+
+    /// How far the fill of `g` may reach from its unsimplified centreline: `r_hi` (no less than
+    /// any of its radii) times √2 with square caps, whose corners lie r·√2 diagonally from the end
+    /// point, plus 0.01 for rounding, widened by exactly the fold discs' circumscription (G20
+    /// round 2): the largest [`fold_disc_radius`]`(r, tol) − r` over the stroke's radii, since a
+    /// fold disc's corners lie that far past its point's radius.
+    fn reach_bound(g: &StrokeGeom, r_hi: f32, tol: f32) -> f32 {
+        let corner = if g.cap == Cap::Square {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
+        let circumscription = g
+            .segs
+            .iter()
+            .flat_map(|s| [s.r0, s.r1])
+            .map(|r| fold_disc_radius(r, tol) - r)
+            .fold(0.0, f32::max);
+        r_hi * corner + 0.01 + circumscription
+    }
+
+    mod fill_checks;
+    use fill_checks::{
+        SplitMix, distance_to_outline, monotone_polygon, outline_subpaths, overlaps,
+        polygon_fill_faults, subpath_points,
+    };
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 1024, ..proptest::prelude::ProptestConfig::default() })]
+
+        /// lyon fills random simple y-monotone polygons exactly (the fuzz that found G20's lyon
+        /// defect: 0.7 % of them failed in lyon_tessellation 1.0.23 as shipped).
+        #[test]
+        fn lyon_fills_random_monotone_polygons_exactly(seed in proptest::prelude::any::<u64>()) {
+            let poly = monotone_polygon(&mut SplitMix(seed));
+            let faults = polygon_fill_faults(&poly, 1e-3);
+            proptest::prop_assert!(faults.is_none(), "{:?}: {:?}", faults, poly);
+        }
+    }
 }
+
+#[cfg(test)]
+mod sweeps;
 
 /// What the lyon calls of this thread were given (tests only): calls and the most path endpoints.
 #[cfg(test)]

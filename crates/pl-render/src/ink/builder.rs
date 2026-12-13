@@ -197,6 +197,13 @@ pub(crate) fn charge(budget: &Budget, bytes: u64) -> bool {
     budget.as_ref().is_none_or(|b| b.charge(bytes))
 }
 
+/// [`charge`] for memory whose refusal has a fallback: a refusal takes nothing and does not mark
+/// the ink truncated (the horizontal refill of a fill, `outline::Work::tessellate`). Always true
+/// without a budget.
+pub(crate) fn try_charge(budget: &Budget, bytes: u64) -> bool {
+    budget.as_ref().is_none_or(|b| b.take(bytes))
+}
+
 /// True once the budget left something out; never without one.
 pub(crate) fn truncated(budget: &Budget) -> bool {
     budget.as_ref().is_some_and(|b| b.truncated())
