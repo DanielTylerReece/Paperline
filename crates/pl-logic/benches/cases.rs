@@ -1392,8 +1392,9 @@ macro_rules! cases {
             // --- end e14 ---
             // --- e15: export ---
             export_format_parse => pl_logic::logic::export::Format::parse {
-                setup: (),
-                run: |unit: ()| { let () = unit; pl_logic::logic::export::Format::parse("rmdoc") },
+                // The last of the four names (every arm compared); the name comes from setup, so it is not folded.
+                setup: "rmdoc".to_owned(),
+                run: |name: &String| pl_logic::logic::export::Format::parse(name),
             }
             export_format_as_str => pl_logic::logic::export::Format::as_str {
                 setup: pl_logic::logic::export::Format::Svg,
@@ -1432,8 +1433,9 @@ macro_rules! cases {
                 run: |p: &(pl_logic::logic::export::Request, Vec<(pl_format::ids::DocId, String)>)| pl_logic::logic::export::target_paths(&p.0, &p.1),
             }
             export_message_text => pl_logic::logic::export::message_text {
-                setup: (),
-                run: |unit: ()| { let () = unit; pl_logic::logic::export::message_text("keyringLocked") },
+                // The last id of the table (from setup, so it is not folded).
+                setup: "keyringLocked".to_owned(),
+                run: |id: &String| pl_logic::logic::export::message_text(id),
             }
             export_error_id => pl_logic::logic::export::error_id {
                 setup: pl_render::error::RenderError::MuPdf("this password cannot be kept on export: MuPDF stores at most 127 bytes".into()),

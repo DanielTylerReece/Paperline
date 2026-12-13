@@ -5,7 +5,7 @@
 //! cached document into pl-render's `ExportJob`, and the message ids the export finishes with.
 //! Nothing here touches Qt; the planner runs off the GUI thread (O(pages)).
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -233,16 +233,17 @@ pub fn sanitize_file_name(name: &str) -> String {
 
 /// Where each document of `req` is written: a single document to `req.dest` itself, several into
 /// the folder `req.dest` as `<name>.<extension>`, a repeated name numbered `<name> (2)`, `(3)`, …
-/// (`names` gives the documents' names; a document without one is `Untitled`). O(documents).
+/// (`names` gives the documents' names; a document without one is `Untitled`). O(documents ×
+/// log documents), with ordered maps so the work is the same on every run.
 pub fn target_paths(req: &Request, names: &[(DocId, String)]) -> Vec<(DocId, PathBuf)> {
     if let [only] = req.docs.as_slice() {
         return vec![(*only, req.dest.clone())];
     }
-    let by_doc: HashMap<&DocId, &str> = names.iter().map(|(d, n)| (d, n.as_str())).collect();
+    let by_doc: BTreeMap<&DocId, &str> = names.iter().map(|(d, n)| (d, n.as_str())).collect();
     let extension = req.format.extension();
-    let mut used = HashSet::new();
+    let mut used = BTreeSet::new();
     // The next number to try for each name, so a name repeated n times costs O(n), not O(n²).
-    let mut next: HashMap<String, u32> = HashMap::new();
+    let mut next: BTreeMap<String, u32> = BTreeMap::new();
     req.docs
         .iter()
         .map(|doc| {
