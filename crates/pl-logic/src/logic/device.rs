@@ -76,8 +76,9 @@ pub const WITHDRAWN_KEY: &str = "tablet.password_withdrawn";
 /// Most discovered hosts kept: a scan of a wide subnet may report more SSH servers with the
 /// tablet's banner than a list of choices should hold.
 pub const MAX_CANDIDATES: usize = 64;
-/// Most backup folders kept (newest first).
-pub const MAX_BACKUPS: usize = 256;
+/// Most backup folders kept (newest first): pl-device's listing bound, so the list holds every
+/// folder `list_backups` returns (G26).
+pub const MAX_BACKUPS: usize = backup::LIST_MAX;
 
 /// Longest stored fingerprint used (an `SHA256:` fingerprint has 50 characters); a longer one, or
 /// one that is not printable ASCII, counts as none (the settings file is user-editable).
@@ -851,12 +852,8 @@ impl DeviceCore {
         let dest = self.backup_root();
         let core = Arc::clone(self);
         self.env.rt.spawn(async move {
-            let listed = tokio::task::spawn_blocking(move || {
-                let mut found = backup::list_backups(&dest);
-                found.truncate(MAX_BACKUPS);
-                found
-            })
-            .await;
+            // At most `MAX_BACKUPS` (= `backup::LIST_MAX`), the newest.
+            let listed = tokio::task::spawn_blocking(move || backup::list_backups(&dest)).await;
             let Ok(found) = listed else {
                 return;
             };
