@@ -44,7 +44,7 @@ use lyon_tessellation::{
 };
 
 use crate::ink::builder::{
-    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated,
+    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated, try_charge,
 };
 use crate::ink::{CORNER_FILL, InkVertex, MAX_MESH_VERTICES, corner};
 use crate::pens::models::{Cap, StrokeGeom};
@@ -143,11 +143,15 @@ pub(crate) fn fill_with(mut run: Run, tolerance: f32, limits: Limits) -> Run {
     let mut go = true;
     for g in pending {
         if go && !truncated(&budget) {
+            work.inexact = 0;
             go = if g.area {
                 work.area(&g, &mut out)
             } else {
                 work.stroke(&g, &mut out)
             };
+            if work.inexact > 0 {
+                log_inexact(work.inexact, g.area);
+            }
         }
         // Charged when it was queued (`MeshBuilder::push_outline`): drawn or left out, it goes.
         let bytes = queued_bytes(&g);
@@ -158,6 +162,15 @@ pub(crate) fn fill_with(mut run: Run, tolerance: f32, limits: Limits) -> Run {
     let Out { mut head, tail, .. } = out;
     head.overflow = tail;
     head
+}
+
+/// Logs, once for a stroke or erase area, how many of its fills were kept although lyon recovered
+/// in them (counts only, no coordinates). Out of line and cold: it runs only after a recovery, and
+/// kept out of `fill_with` it leaves the fill loop's code (and its inlining) as it was.
+#[cold]
+#[inline(never)]
+fn log_inexact(fills: u32, area: bool) {
+    tracing::debug!(fills, area, "fill kept although lyon recovered in it");
 }
 
 /// `t` if finite and positive (within the honoured range), else the default.
@@ -386,6 +399,9 @@ struct Sink {
     cap: usize,
     endpoints: usize,
     refused: Option<Refusal>,
+    /// A refused charge does not mark the ink truncated: set for the horizontal refill, which
+    /// falls back to the vertical fill the sink already holds memory for.
+    quiet: bool,
 }
 
 impl Sink {
@@ -399,7 +415,11 @@ impl Sink {
 
     /// Takes `bytes` more for this sink.
     fn take(&mut self, bytes: u64) -> bool {
-        let ok = charge(&self.budget, bytes);
+        let ok = if self.quiet {
+            try_charge(&self.budget, bytes)
+        } else {
+            charge(&self.budget, bytes)
+        };
         if ok {
             self.held += bytes;
         }
@@ -495,25 +515,6 @@ enum Outcome {
     Failed,
 }
 
-/// What lyon reported about a fill: its error recoveries, and its largest move of a vertex onto
-/// an edge as a fraction of its snap radius (half its tolerance; observed, never a trigger).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Exactness {
-    recoveries: u32,
-    snap: f32,
-}
-
-impl Exactness {
-    /// No error recovery. A vertex moved onto an edge is lyon's designed tolerance (within half
-    /// the tolerance of the edge, so whatever it covers twice or leaves out lies that close to the
-    /// edge), and it is not a sign of trouble here: since fold discs are circumscribed and start a
-    /// quarter step past the normal, every outline offset point lies about a quarter tolerance
-    /// inside a disc's edge, and lyon snaps it there in nearly every fill (G20 round 4).
-    fn exact(self) -> bool {
-        self.recoveries == 0
-    }
-}
-
 /// One fill call's tessellator, reusable lists and what they hold of the budget.
 struct Work {
     tol: f32,
@@ -522,7 +523,8 @@ struct Work {
     options: FillOptions,
     tess: FillTessellator,
     sink: Sink,
-    /// Pieces of the current stroke that were not exact in either sweep (logged once per stroke).
+    /// Fills of the current stroke or erase area kept although lyon recovered in them (logged
+    /// once for it by [`fill_with`]).
     inexact: u32,
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
@@ -555,6 +557,7 @@ impl Work {
                 cap: limits.fill_vertices,
                 endpoints: 0,
                 refused: None,
+                quiet: false,
             },
             inexact: 0,
             held_work: 0,
@@ -594,8 +597,11 @@ impl Work {
     /// 1.0.23's recovery from an active edge found out of order keeps the spans by position and
     /// pops the last one instead of the one that vanished, so its fill can overlap itself and drop
     /// whole spans (G20 round 4; the vendored lyon counts recoveries). That depends on the order
-    /// of the sweep, so a fill that recovered is made again with the horizontal sweep. If that one
-    /// recovers too it is kept (two fills at most), counted, and logged once for the stroke.
+    /// of the sweep, so a fill that recovered is made again with the horizontal sweep, and that
+    /// one is kept even if it recovers too. If the horizontal fill does not complete (lyon fails,
+    /// or it needs more vertices or memory than the vertical one held), the vertical fill is made
+    /// again and kept: lyon is deterministic, so it is the same fill and fits in what the first
+    /// one already holds. A kept fill that recovered is counted and logged once for the stroke.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -605,38 +611,54 @@ impl Work {
         );
         let vertical = self.options;
         let outcome = self.fill_once(path, corner, endpoints, &vertical);
+        #[cfg(test)]
+        if outcome == Outcome::Done {
+            sweeps::record(sweeps::Sweep::Vertical, &self.tess, &vertical);
+        }
         if outcome != Outcome::Done || !self.limits.refill {
             return outcome;
         }
-        let first = self.exactness(&vertical);
         #[cfg(test)]
-        sweeps::record(sweeps::Sweep::Vertical, first);
-        #[cfg(test)]
-        let forced = sweeps::forced();
+        let (forced, fail) = sweeps::forced();
         #[cfg(not(test))]
-        let forced = false;
-        if first.exact() && !forced {
+        let (forced, fail) = (false, false);
+        let exact = self.exact();
+        if exact && !forced {
             return outcome;
         }
         let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
-        let outcome = self.fill_once(path, corner, endpoints, &horizontal);
+        self.sink.quiet = true;
+        let mut outcome = self.fill_once(path, corner, endpoints, &horizontal);
+        self.sink.quiet = false;
+        if fail {
+            outcome = Outcome::Failed;
+        }
+        #[cfg(test)]
+        sweeps::record(
+            sweeps::Sweep::Horizontal(outcome == Outcome::Done),
+            &self.tess,
+            &horizontal,
+        );
         if outcome == Outcome::Done {
-            let second = self.exactness(&horizontal);
-            #[cfg(test)]
-            sweeps::record(sweeps::Sweep::Horizontal, second);
-            if !second.exact() {
+            if !self.exact() {
                 self.inexact = self.inexact.saturating_add(1);
             }
+            return outcome;
         }
-        outcome
+        if !exact {
+            self.inexact = self.inexact.saturating_add(1);
+        }
+        self.fill_once(path, corner, endpoints, &vertical)
     }
 
-    /// How exact lyon's last fill was, made with `options`.
-    fn exactness(&self, options: &FillOptions) -> Exactness {
-        Exactness {
-            recoveries: self.tess.recoveries(),
-            snap: self.tess.largest_snap() / (options.tolerance * 0.5),
-        }
+    /// Whether lyon's last fill was made without an error recovery. A vertex moved onto an edge
+    /// is not counted: that is lyon's designed tolerance (a vertex within half the tolerance of
+    /// an edge is taken to lie on it, so whatever it covers twice or leaves out lies that close to
+    /// the edge), and not a sign of trouble here: since fold discs are circumscribed and start a
+    /// quarter step past the normal, every outline offset point lies about a quarter tolerance
+    /// inside a disc's edge, and lyon snaps it there in nearly every fill (G20 round 4).
+    fn exact(&self) -> bool {
+        self.tess.recoveries() == 0
     }
 
     /// One lyon call: `path` into the sink with `options`.
@@ -688,7 +710,6 @@ impl Work {
     /// point after it and its last, so it fits: a dense lasso loses detail finer than `step` point
     /// spacings instead of not erasing at all. False when the budget refuses.
     fn area(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
-        self.inexact = 0;
         let Some(first) = g.segs.first() else {
             return true;
         };
@@ -728,17 +749,15 @@ impl Work {
         }
         b.end(true);
         let path = b.build();
-        let outcome = self.tessellate(&path, corner(CORNER_FILL, g.grain), kept);
-        if self.inexact > 0 {
-            tracing::debug!(
-                "erase area fill not exact in either sweep; the horizontal fill is kept"
-            );
-        }
-        match outcome {
+        match self.tessellate(&path, corner(CORNER_FILL, g.grain), kept) {
             Outcome::Done => self.emit(out),
             Outcome::Budget => false,
-            Outcome::TooLarge | Outcome::Failed => {
+            Outcome::TooLarge => {
                 tracing::debug!(kept, "erase area too complex for one mesh; not drawn");
+                true
+            }
+            Outcome::Failed => {
+                tracing::debug!(kept, "erase area not tessellated; not drawn");
                 true
             }
         }
@@ -747,7 +766,6 @@ impl Work {
     /// A translucent stroke: simplified, offset, capped, discs at folds, filled nonzero by one
     /// lyon call (pieces only past the call bounds). False when the budget refuses.
     fn stroke(&mut self, g: &StrokeGeom, out: &mut Out) -> bool {
-        self.inexact = 0;
         let points = g.segs.len() as u64 + 1;
         if !Work::hold(
             &self.budget,
@@ -798,12 +816,6 @@ impl Work {
                     tracing::debug!(points = hi - lo + 1, "outline piece not drawn");
                 }
             }
-        }
-        if self.inexact > 0 {
-            tracing::debug!(
-                pieces = self.inexact,
-                "outline fill not exact in either sweep; the horizontal fill is kept"
-            );
         }
         true
     }
@@ -1280,9 +1292,10 @@ fn fold_disc_radius(r: f32, tol: f32) -> f32 {
 /// radius sets the count), turning the outline's way, its first corner a quarter step past the
 /// normal `nrm`. Started on the normal, a disc at a stroke end had a corner on the + offset point,
 /// its half-turn corner µm from the − one (f32 rotation drift) and, with an even round cap, every
-/// other corner µm from a cap corner. lyon snaps a crossing within 3.2e-5 of an edge's end onto
-/// that end, which could lead to its `IncorrectActiveEdgeOrder` recovery and holes or double
-/// cover (G20 soak). The quarter step keeps every corner a quarter step off the offset points
+/// other corner µm from a cap corner. lyon snaps a crossing near an edge's end onto that end (3.2e-5
+/// in 1.0.23; the vendored copy also within 4·m·`f32::EPSILON` per axis at magnitude m, a few f32
+/// steps), which could lead to its `IncorrectActiveEdgeOrder` recovery and holes or double cover
+/// (G20 soak). The quarter step keeps every corner a quarter step off the offset points
 /// and the cap's corners; nothing relies on the offset points being corners.
 fn disc(
     b: &mut lyon_tessellation::path::BuilderWithAttributes,
@@ -1392,6 +1405,7 @@ mod tests {
             cap: MAX_FILL_VERTICES,
             endpoints: 0,
             refused: None,
+            quiet: false,
         }
     }
 
@@ -2539,10 +2553,12 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 48, ..proptest::prelude::ProptestConfig::default() })]
 
-        /// Random walks with sharp turns, back-tracking and tapering radii: the fill never covers a
-        /// cell twice, leaves no hole within `r_min − 0.75` of the centreline (the brief's margin,
-        /// three tolerances), never reaches further than [`reach_bound`] from it, and is a
-        /// valid mesh.
+        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no area
+        /// twice farther than lyon's tolerance from the outline it was given (lyon takes a vertex
+        /// within half its tolerance of an edge to lie on it, and may cover that sliver twice: its
+        /// designed tolerance, accepted in G20; the soak saw it in 1 of 40,000 walks), leaves no
+        /// hole within `r_min − 0.75` of the centreline (the brief's margin, three tolerances),
+        /// never reaches further than [`reach_bound`] from it, and is a valid mesh.
         #[test]
         fn random_strokes_fill_without_holes_overlap_or_overreach(
             steps in proptest::collection::vec((-4.0f32..4.0, -4.0f32..4.0), 1..16),
@@ -2553,11 +2569,21 @@ mod tests {
         ) {
             let (pts, g) = walk(&steps, r0, taper, square);
             let reach = reach_bound(&g, r0 + taper, tol);
-            let (v, ix, _) = fill_all(g, tol);
+            let (v, ix, _) = fill_all(g.clone(), tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
             let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
-            proptest::prop_assert_eq!((twice, holes), (0, 0));
+            proptest::prop_assert_eq!(holes, 0);
+            if twice > 0 {
+                // Every corner of every area covered twice lies within lyon's tolerance (plus f32
+                // rounding) of the outline.
+                let outline = outline_subpaths(&g, tol).unwrap_or_default();
+                let near = f64::from(sane_tolerance(tol)) + 2e-4;
+                for &q in overlaps(&v, &ix).iter().flatten() {
+                    let d = distance_to_outline(&outline, q);
+                    proptest::prop_assert!(d <= near, "{:?} covered twice, {} from the outline", q, d);
+                }
+            }
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
@@ -2625,7 +2651,10 @@ mod tests {
     }
 
     mod fill_checks;
-    use fill_checks::{SplitMix, monotone_polygon, polygon_fill_faults, subpath_points};
+    use fill_checks::{
+        SplitMix, distance_to_outline, monotone_polygon, outline_subpaths, overlaps,
+        polygon_fill_faults, subpath_points,
+    };
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 1024, ..proptest::prelude::ProptestConfig::default() })]
@@ -2641,65 +2670,8 @@ mod tests {
     }
 }
 
-/// What the fills of this thread reported (tests only): how often each sweep recovered, and the
-/// largest snap seen (G20 soak).
 #[cfg(test)]
-mod sweeps {
-    use std::cell::Cell;
-
-    /// Which sweep a fill was made with.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Sweep {
-        Vertical,
-        Horizontal,
-    }
-
-    /// Vertical fills, vertical fills that recovered, horizontal refills that recovered too, and
-    /// the largest move of a vertex onto an edge, as a fraction of lyon's snap radius.
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    pub(super) struct Counts {
-        pub(super) vertical: u64,
-        pub(super) vertical_recovered: u64,
-        pub(super) horizontal_recovered: u64,
-        pub(super) largest_snap: f32,
-    }
-
-    thread_local! {
-        static COUNTS: Cell<Counts> = Cell::new(Counts::default());
-        static FORCED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Makes every fill of this thread be made again with the horizontal sweep (`true`), as if
-    /// lyon had recovered, to test that path.
-    pub(super) fn force(on: bool) {
-        FORCED.with(|f| f.set(on));
-    }
-
-    pub(super) fn forced() -> bool {
-        FORCED.with(Cell::get)
-    }
-
-    pub(super) fn record(sweep: Sweep, e: super::Exactness) {
-        COUNTS.with(|c| {
-            let mut n = c.get();
-            let recovered = u64::from(e.recoveries > 0);
-            match sweep {
-                Sweep::Vertical => {
-                    n.vertical += 1;
-                    n.vertical_recovered += recovered;
-                }
-                Sweep::Horizontal => n.horizontal_recovered += recovered,
-            }
-            n.largest_snap = n.largest_snap.max(e.snap);
-            c.set(n);
-        });
-    }
-
-    /// The counts since the last call, which resets them.
-    pub(super) fn take() -> Counts {
-        COUNTS.with(|c| c.replace(Counts::default()))
-    }
-}
+mod sweeps;
 
 /// What the lyon calls of this thread were given (tests only): calls and the most path endpoints.
 #[cfg(test)]

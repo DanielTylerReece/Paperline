@@ -80,7 +80,8 @@ russh-sftp = "=4.0.0"
 if-addrs = "=0.15.0"
 rayon = "=1.12.0"
 quick_cache = "=0.7.0"
-# Patched below ([patch.crates-io]): the vendored 1.0.23 with a monotone-stage fix (G20).
+# Patched below ([patch.crates-io]): the vendored 1.0.23 with G20's monotone-stage fix, recovery
+# counter and scale-aware `is_near`.
 lyon_tessellation = "=1.0.23"
 rstar = "=0.14.0"
 arc-swap = "=1.9.5"
@@ -115,8 +116,10 @@ rustls-native-certs = "=0.8.5"
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620fa03816fccf02ab4b7db7a1b", default-features = false, features = ["base14-fonts"] }
 
 # lyon_tessellation 1.0.23 plus a five-line fix to its monotone stage, which can emit overlapping
-# triangles (G20, a leftover case of lyon issue #623): vendor/README.md has the diff, and the removal
-# trigger (a lyon_tessellation release with an equivalent fix: then delete this entry and vendor/).
+# triangles (G20, a leftover case of lyon issue #623), a count of its error recoveries (pl-render
+# fills a piece lyon recovered in again) and a scale-aware `is_near` (G20 round 4). vendor/README.md
+# has the diff and the removal trigger: a lyon_tessellation release that fixes the monotone stage and
+# the error recovery and reports a recovery; then delete this entry and vendor/.
 [patch.crates-io]
 lyon_tessellation = { path = "vendor/lyon_tessellation" }
 
