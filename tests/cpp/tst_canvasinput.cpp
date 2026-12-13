@@ -99,6 +99,9 @@ class TestCanvasInput : public QObject
     QPointer<QObject> m_session;
     QPointer<QQuickWindow> m_window;
     UrlCatcher m_urls;
+    // QTest::createTouchDevice's caller owns the device: one for the class, made in initTestCase
+    // and deleted in cleanupTestCase.
+    std::unique_ptr<QPointingDevice> m_touchScreen;
 
     static QAbstractItemModel *library()
     {
@@ -252,6 +255,7 @@ private slots:
                 && listed(QString::fromLatin1(kSeamRtl)) && listed(QString::fromLatin1(kSeamDense)),
             10000);
         m_windows = std::make_unique<WindowManager>(&m_engine, nullptr);
+        m_touchScreen.reset(QTest::createTouchDevice());
     }
 
     void cleanupTestCase()
@@ -259,6 +263,7 @@ private slots:
         for (const char *scheme : {"http", "https", "mailto"}) {
             QDesktopServices::unsetUrlHandler(QString::fromLatin1(scheme));
         }
+        m_touchScreen.reset();
     }
 
     void cleanup()
@@ -373,7 +378,7 @@ private slots:
     {
         QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
         m_canvas->fit(QStringLiteral("width"));
-        QPointingDevice *screen = QTest::createTouchDevice();
+        QPointingDevice *screen = m_touchScreen.get();
         const qreal zoom = m_canvas->zoom();
         const QPointF mid(400, 300);
         const QPointF anchor = m_canvas->itemToPage(mid);
@@ -1135,7 +1140,7 @@ private slots:
         // E13 review M8: a one-finger tap is a click without hover. An internal link is followed;
         // a URL is previewed by the first tap and opened by a second.
         QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
-        QPointingDevice *screen = QTest::createTouchDevice();
+        QPointingDevice *screen = m_touchScreen.get();
         const auto tap = [&](QPoint at) {
             QTest::touchEvent(m_window, screen).press(0, at);
             QTest::touchEvent(m_window, screen).release(0, at);
@@ -1168,7 +1173,7 @@ private slots:
         // E13 review M8: one finger to two and back is one gesture for the canvas.
         QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
         m_canvas->fit(QStringLiteral("width"));
-        QPointingDevice *screen = QTest::createTouchDevice();
+        QPointingDevice *screen = m_touchScreen.get();
         QSignalSpy gesture(m_canvas, &PageCanvas::gestureActiveChanged);
         QTest::touchEvent(m_window, screen).press(0, {400, 400});
         QTest::touchEvent(m_window, screen).move(0, {400, 350});
