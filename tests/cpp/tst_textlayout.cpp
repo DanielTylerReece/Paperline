@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -779,21 +780,33 @@ private slots:
         // Review R3-M2: Qt shapes text item by item and font run by font run, so 262,144
         // characters alternating scripts, bidi classes or fonts cost one shaping call each (up to
         // 1.5 s, measured). The engine counts stretches as Rust's fit() does: the whole paragraphs
-        // given to C++ directly are cut exactly where Rust cuts them (logic::textstyle's
-        // alternating_scripts_count_against_the_run_limit expects the same numbers).
+        // given to C++ directly are cut exactly where Rust cuts them. The rows are
+        // logic::textstyle's SHARED_CUTS: its alternating_scripts_count_against_the_run_limit
+        // expects the same cuts and checks that the rows between the markers are its own. Lengths
+        // count code points (Rust's characters), not UTF-16 units.
         const auto layoutOf = [](const QString &pattern, int chars) {
+            const std::u32string unit = pattern.toStdU32String();
+            std::u32string text;
+            text.reserve(std::size_t(chars));
+            for (int i = 0; i < chars; ++i) {
+                text += unit[std::size_t(i) % unit.size()];
+            }
             auto engine = std::make_unique<TextLayoutEngine>();
             TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
-            b.paragraphs[0].runs[0].text = rust::String(
-                pattern.repeated(chars / int(pattern.size()) + 1).left(chars).toStdString());
+            b.paragraphs[0].runs[0].text
+                = rust::String(QString::fromStdU32String(text).toStdString());
             engine->layout(b);
             return engine;
+        };
+        const auto keptOf = [](const TextLayoutEngine &engine) {
+            return engine.layouts().at(0)->text().toUcs4().size();
         };
         const struct
         {
             const char16_t *pattern;
             int kept;
         } cases[] = {
+            // BEGIN SHARED CUTS
             {u"a\u05D0", 65536},
             {u"a\u4E2D", 65536},
             {u"a\u0628", 65536},
@@ -807,24 +820,87 @@ private slots:
             {u"a1\u05D02 b", 98302},
             {u"ab", 262144},
             {u"a b", 262144},
+            {u"a\u0301", 262144},
+            {u"a\u0301\u0305", 98304},
+            {u"\U0001F468\u200D\U0001F469", 65536},
+            {u"a\uFE0F", 65536},
+            {u"ab\uFE0F ", 131071},
+            {u"\U0001F600a", 65536},
+            {u"\U00020000\U0002A6D6", 262144},
+            {u"\U00020000\u4E2D", 65536},
+            {u"\u202Ea\u202C", 65536},
+            {u"\u2066ab c\u2069 ", 114688},
+            {u"\u2067\u20681\u2069\u2069 ", 78643},
+            // END SHARED CUTS
         };
         QElapsedTimer timer;
         timer.start();
         for (const auto &c : cases) {
             const QString pattern = QString::fromUtf16(c.pattern);
             const auto engine = layoutOf(pattern, 262144);
-            QCOMPARE(engine->layouts().at(0)->text().size(), qsizetype(c.kept));
+            QStringList codePoints;
+            for (const char32_t cp : pattern.toStdU32String()) {
+                codePoints << QStringLiteral("U+%1").arg(uint(cp), 4, 16, QLatin1Char('0'));
+            }
+            QVERIFY2(keptOf(*engine) == qsizetype(c.kept),
+                qPrintable(QStringLiteral("%1: C++ keeps %2 characters, Rust %3")
+                        .arg(codePoints.join(u' '))
+                        .arg(keptOf(*engine))
+                        .arg(c.kept)));
             QCOMPARE(engine->truncated(), c.kept < 262144);
             // No tab: one format range, whatever the stretches (rendering is unchanged).
             QCOMPARE(engine->layouts().at(0)->formats().size(), qsizetype(1));
         }
-        // What Rust hands over is laid out whole.
-        for (const char16_t *pattern : {u"a\u05D0", u"a1\u05D02"}) {
-            const auto engine = layoutOf(QString::fromUtf16(pattern), 65536);
-            QCOMPARE(engine->layouts().at(0)->text().size(), qsizetype(65536));
+        // What Rust hands over is laid out whole: cuts between pairs (one of them astral, stepped
+        // over in surrogate pairs) and inside a pattern.
+        const std::pair<const char16_t *, int> passedOn[] = {
+            {u"a\u05D0", 65536},
+            {u"a1\u05D02", 65536},
+            {u"\U0001F600a", 65536},
+            {u"ab\uFE0F ", 131071},
+        };
+        for (const auto &[pattern, kept] : passedOn) {
+            const auto engine = layoutOf(QString::fromUtf16(pattern), kept);
+            QCOMPARE(keptOf(*engine), qsizetype(kept));
             QVERIFY(!engine->truncated());
         }
-        qInfo("15 layouts of mixed-script paragraphs: %lld ms", timer.elapsed());
+        qInfo("28 layouts of mixed-script paragraphs: %lld ms", timer.elapsed());
+    }
+
+    void stretch_classes_of_representative_characters()
+    {
+        // The classes the shared cuts above depend on, and bench_stretchClass's rows (review
+        // R4-M1). The numbers are logic::textstyle's SCRIPTS classes.
+        constexpr std::uint32_t each = 16777216;
+        const std::pair<char32_t, std::uint32_t> classes[] = {
+            {U'a', 3},
+            {0x00E9, 3}, // é: a covered Latin letter past ASCII
+            {0x05D0, 7}, // Hebrew
+            {0x4E2D, 43}, // Han
+            {0x0301, 0}, // a combining mark the faces map: neutral
+            {0x0305, each | 0x0305}, // one they lack: a class of its own
+            {0x200D, each | 0x200D}, // ZWJ
+            {0xFE0F, each | 0xFE0F}, // variation selector 16
+            {0x202C, each | 0x202C}, // bidi controls
+            {0x202E, each | 0x202E},
+            {0x2066, each | 0x2066},
+            {0x2067, each | 0x2067},
+            {0x2068, each | 0x2068},
+            {0x2069, each | 0x2069},
+            {0x1F600, each | 0x1F600}, // an astral emoji
+            {0x1F468, each | 0x1F468},
+            {0x20000, 46}, // Han, plane 2
+            {0x2A6D6, 46},
+            {0x30000, 47}, // Han, plane 3
+            {0x10FFFF, each | 0x10FFFF}, // past the last row
+        };
+        for (const auto &[c, cls] : classes) {
+            QVERIFY2(TextLayoutEngine::stretchClass(c) == cls,
+                qPrintable(QStringLiteral("U+%1: class %2, not %3")
+                        .arg(uint(c), 4, 16, QLatin1Char('0'))
+                        .arg(TextLayoutEngine::stretchClass(c))
+                        .arg(cls)));
+        }
     }
 
     void the_stretch_table_matches_the_bundled_faces()

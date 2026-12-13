@@ -1304,7 +1304,7 @@ mod tests {
     fn between<'s>(src: &'s str, begin: &str, end: &str) -> &'s str {
         let from = src
             .find(begin)
-            .unwrap_or_else(|| panic!("{begin} in textlayout.cpp"))
+            .unwrap_or_else(|| panic!("{begin} in the C++ source"))
             + begin.len();
         let to = from
             + src[from..]
@@ -1785,6 +1785,95 @@ mod tests {
         assert_eq!(count("\t "), 2);
     }
 
+    /// The shared cuts (reviews R3-M2, R4-M2): a paragraph of `pattern` repeated to
+    /// `MAX_TEXT_CHARS` characters keeps its first `kept` characters (it is truncated when that is
+    /// fewer). tst_textlayout's `alternating_scripts_cost_bounded_stretches_as_rust_counts_them`
+    /// expects the same cuts from the C++ count, from the same rows (`cpp_shared_cuts`).
+    const SHARED_CUTS: [(&str, usize); 24] = [
+        // Alternating scripts or bidi classes: one stretch per character.
+        ("aא", 65_536),
+        ("a中", 65_536),
+        ("aب", 65_536),
+        ("א1", 65_536),
+        ("a1א2", 65_536),
+        ("aα", 65_536),
+        ("中か", 65_536),
+        ("a★", 65_536),
+        // Mixed text, cut where its stretches reach the limit.
+        ("שלום עולם ", 163_840),
+        ("Ωa ★1", 81_920),
+        ("a1א2 b", 98_302),
+        // One script throughout: whole (positive controls).
+        ("ab", 262_144),
+        ("a b", 262_144),
+        // Combining marks (review R4-M2): U+0301 is neutral and joins the letter; U+0305, which
+        // the faces lack, is a class of its own.
+        ("a\u{301}", 262_144),
+        ("a\u{301}\u{305}", 98_304),
+        // A ZWJ sequence: two emoji and the joiner, each a class of its own.
+        ("\u{1F468}\u{200D}\u{1F469}", 65_536),
+        // Variation selector 16, a class of its own; a space after it opens a neutral stretch,
+        // which the next letter takes over.
+        ("a\u{FE0F}", 65_536),
+        ("ab\u{FE0F} ", 131_071),
+        // Astral code points, read whole: an emoji, and plane-2 Han (one class with itself, another
+        // than BMP Han).
+        ("\u{1F600}a", 65_536),
+        ("\u{20000}\u{2A6D6}", 262_144),
+        ("\u{20000}中", 65_536),
+        // Bidi controls, each a class of its own (paired in each pattern, as GCC's -Wbidi-chars
+        // wants of the C++ literals; the classes do not depend on it).
+        ("\u{202E}a\u{202C}", 65_536),
+        ("\u{2066}ab c\u{2069} ", 114_688),
+        ("\u{2067}\u{2068}1\u{2069}\u{2069} ", 78_643),
+    ];
+
+    /// The rows between the `SHARED CUTS` markers of tst_textlayout.cpp, `{u"<pattern>", <kept>},`,
+    /// the pattern's `\uXXXX` and `\UXXXXXXXX` escapes decoded.
+    fn cpp_shared_cuts() -> Vec<(String, usize)> {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cpp/tst_textlayout.cpp"
+        ))
+        .expect("tests/cpp/tst_textlayout.cpp");
+        let unescape = |literal: &str| {
+            let mut out = String::new();
+            let mut chars = literal.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    out.push(c);
+                    continue;
+                }
+                let digits = match chars.next() {
+                    Some('u') => 4,
+                    Some('U') => 8,
+                    other => panic!("escape {other:?} in u\"{literal}\""),
+                };
+                let hex: String = chars.by_ref().take(digits).collect();
+                let cp = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| hex.len() == digits)
+                    .and_then(char::from_u32)
+                    .unwrap_or_else(|| panic!("escape {hex:?} in u\"{literal}\""));
+                out.push(cp);
+            }
+            out
+        };
+        between(&src, "// BEGIN SHARED CUTS", "// END SHARED CUTS")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(|l| {
+                let (literal, kept) = l
+                    .strip_prefix("{u\"")
+                    .and_then(|r| r.strip_suffix("},"))
+                    .and_then(|r| r.rsplit_once("\", "))
+                    .unwrap_or_else(|| panic!("a shared-cut row: {l}"));
+                (unescape(literal), kept.parse().expect("a character count"))
+            })
+            .collect()
+    }
+
     #[test]
     fn alternating_scripts_count_against_the_run_limit() {
         // Review R3-M2: 262,144 characters alternating scripts or bidi classes cost one shaping
@@ -1801,18 +1890,19 @@ mod tests {
             );
             (kept.chars().count(), block.truncated)
         };
-        for pattern in ["aא", "a中", "aب", "א1", "a1א2", "aα", "中か", "a★"] {
-            assert_eq!(kept_chars(pattern), (MAX_RUNS, true), "{pattern}");
+        for (pattern, kept) in SHARED_CUTS {
+            assert_eq!(
+                kept_chars(pattern),
+                (kept, kept < MAX_TEXT_CHARS),
+                "{pattern:?}"
+            );
         }
-        // One script throughout: whole (positive control).
-        assert_eq!(kept_chars("ab"), (MAX_TEXT_CHARS, false));
-        assert_eq!(kept_chars("a b"), (MAX_TEXT_CHARS, false));
-        // Mixed text, cut where its stretches reach the limit. tst_textlayout's
-        // alternating_scripts_cost_bounded_stretches_as_rust_counts_them expects the same cuts
-        // from the C++ count.
-        assert_eq!(kept_chars("שלום עולם "), (163_840, true));
-        assert_eq!(kept_chars("Ωa ★1"), (81_920, true));
-        assert_eq!(kept_chars("a1א2 b"), (98_302, true));
+        // The C++ count is checked against the same rows (review R4-M2).
+        let rows: Vec<(String, usize)> = SHARED_CUTS
+            .iter()
+            .map(|&(pattern, kept)| (pattern.to_owned(), kept))
+            .collect();
+        assert_eq!(cpp_shared_cuts(), rows, "tst_textlayout's shared cuts");
     }
 
     #[test]
