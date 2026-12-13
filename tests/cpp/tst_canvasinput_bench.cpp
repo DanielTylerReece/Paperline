@@ -9,6 +9,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <memory>
 
 #include "canvasinput.h"
 #include "pagecanvas.h"
@@ -65,7 +66,13 @@ class BenchCanvasInput : public QObject
     Q_OBJECT
 
     QQuickWindow m_window;
-    InputCanvas *m_canvas = nullptr;
+    // Declared after the window, so destroyed before it: a visual parent does not own an item (the
+    // window's content item only un-parents its children when it goes). cleanupTestCase deletes
+    // it first.
+    std::unique_ptr<InputCanvas> m_canvas;
+    // QTest::createTouchDevice's caller owns the device: one for the class, deleted in
+    // cleanupTestCase.
+    std::unique_ptr<QPointingDevice> m_touchScreen;
     TextLayoutEngine m_layout;
 
     CanvasInput *input() const
@@ -111,8 +118,9 @@ private slots:
         QVERIFY(paperline::bridge::seam_library(9 | kWithDenseText, 1, 1, 0, 0));
         const quint64 pdf = paperline::bridge::seam_session(kSeamPdf9);
         QVERIFY(pdf != 0);
+        m_touchScreen.reset(QTest::createTouchDevice());
         m_window.resize(800, 600);
-        m_canvas = new InputCanvas;
+        m_canvas = std::make_unique<InputCanvas>();
         m_canvas->setParentItem(m_window.contentItem());
         m_canvas->setSize(QSizeF(800, 600));
         m_canvas->setSessionId(pdf);
@@ -128,6 +136,14 @@ private slots:
             m_canvas->backend()->link_at(0, float(link.x()), float(link.y())).kind == 2, 10000);
         m_layout.layout(typedBlock());
         QCOMPARE(m_layout.layouts().size(), std::size_t(3));
+    }
+
+    void cleanupTestCase()
+    {
+        // The canvas while its window is still up (as tst_canvasinput's cleanup() does), then the
+        // touch screen.
+        m_canvas.reset();
+        m_touchScreen.reset();
     }
 
     void bench_wheel()
@@ -201,7 +217,7 @@ private slots:
 
     void bench_hover()
     {
-        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        QSignalSpy hovered(m_canvas.get(), &PageCanvas::linkHovered);
         const QPointF link = item(174, 110);
         const QPointF paper = item(300, 400);
         bool on = false;
@@ -258,7 +274,7 @@ private slots:
     void bench_touch()
     {
         // A two-finger pinch step (the first event starts it, outside the measurement).
-        const QPointingDevice *screen = QTest::createTouchDevice();
+        const QPointingDevice *screen = m_touchScreen.get();
         const auto points = [](qreal half) {
             QList<QEventPoint> p;
             p.append(QEventPoint(0, QEventPoint::State::Updated, QPointF(400 - half, 300),
@@ -417,7 +433,9 @@ private slots:
         QVERIFY(dense != 0);
         QQuickWindow window;
         window.resize(800, 600);
-        auto *canvas = new InputCanvas;
+        // Declared after the window, so destroyed before it on every way out of the slot (which
+        // runs once per benchmark pass).
+        const auto canvas = std::make_unique<InputCanvas>();
         canvas->setParentItem(window.contentItem());
         canvas->setSize(QSizeF(800, 600));
         canvas->setSessionId(dense);
