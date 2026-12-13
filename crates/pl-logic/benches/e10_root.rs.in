@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Region e10 of cases.rs: the root directory of the catalogue fixtures, as one closure expression,
+// `(include!("e10_root.rs.in"))(base, mode)`, `base` being `/tmp` (a temporary directory in
+// pl-logic's tests/e10_root.rs). Not a `.rs` file: it is one expression, which rustfmt cannot format
+// as a module.
+//
+// The root is `<base>/pl-logic-e10-<16 hex digits of a hash of CARGO_TARGET_TMPDIR>`: one per target
+// directory, and of the same length for every target (Task G12c; e10_fixture.rs.in says why). It is
+// not under the target directory: no path there has the same length at both revisions of
+// scripts/bench-gate.sh (the base's target directory is 16 bytes deeper), and padding one to a fixed
+// length would add as many bytes to every path the measured work allocates. `base` is a directory
+// every user can write, so the root must be a directory of this user, not a link, or this panics.
+//
+// `/tmp` is memory on many systems, so roots do not outlive their use (Task G12 fix round 1):
+// - "setup" (the group setup of cases.rs, natively before the first case, and the build branch of
+//   e10_fixture.rs.in): records the target's CARGO_TARGET_TMPDIR in `<root>/owner`; removes every
+//   other `pl-logic-e10-*` directory of this user in `base` whose recorded directory no longer exists
+//   (its target directory was deleted), or that records none and was last changed over a day ago;
+//   and removes the `pl-logic-e10-building-<kind>-<pid>` directories in the root whose process is
+//   gone (a build that panicked or was killed). Links and other users' directories are left alone.
+// - "teardown" (the group teardown of cases.rs, natively after the last case): removes the root.
+// - "case" (a case's own setup): neither. A case only finds the root, so that nothing more runs in
+//   its Valgrind process (work there moves the counts).
+// Returns the root.
+|base: &std::path::Path, mode: &str| -> std::path::PathBuf {
+    let name = format!("pl-logic-e10-{}", &pl_format::ids::Hash::of(env!("CARGO_TARGET_TMPDIR").as_bytes()).to_hex()[..16]);
+    let root = base.join(&name);
+    // /proc/self belongs to the process's user.
+    let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("/proc/self"));
+    // A directory of this user, never a link (symlink_metadata does not follow one).
+    let ours = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) == me);
+    if mode == "teardown" {
+        if ours(&root) {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        return root;
+    }
+    assert!(mode == "setup" || mode == "case", "e10_root.rs.in: unknown mode {mode}");
+    // Made private to this user; a root that already exists must be this user's directory.
+    let _ = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&root);
+    assert!(ours(&root), "{} must be a directory of this user, not a link", root.display());
+    if mode == "setup" {
+        std::fs::write(root.join("owner"), env!("CARGO_TARGET_TMPDIR")).expect("the fixture root's owner record");
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in std::fs::read_dir(base).expect("the directory of the fixture roots").flatten() {
+            let path = entry.path();
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if !file.starts_with("pl-logic-e10-") || file == name || !ours(&path) {
+                continue;
+            }
+            let stale = match std::fs::read_to_string(path.join("owner")) {
+                Ok(target) => !std::path::Path::new(&target).exists(),
+                Err(_) => std::fs::symlink_metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day),
+            };
+            if stale {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+        for entry in std::fs::read_dir(&root).expect("the fixture root").flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let pid = file.strip_prefix("pl-logic-e10-building-").and_then(|rest| rest.rsplit('-').next()).and_then(|pid| pid.parse::<u32>().ok());
+            if let Some(pid) = pid
+                && !std::path::Path::new(&format!("/proc/{pid}")).exists()
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    root
+}

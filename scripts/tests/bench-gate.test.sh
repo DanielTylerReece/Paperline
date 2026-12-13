@@ -724,7 +724,13 @@ expect 0 "and lists exactly its members" "" cmp members.got members.want
 # 100.0, in floating point (src/util.rs percentage_diff), is over the percentage of its own
 # --dhat-limits=totalbytes=<B>%,totalblocks=<K>% argument (a whole or decimal number), and any regression makes the
 # summary `Gungraun result: Regressed. ...` and the exit 3. FAKE_CARGO_LIMITS=<path> gets one line per compare run:
-# `<package> <its --dhat-limits= argument, or none>`.
+# `<package> <its --dhat-limits= argument, or none>`. FAKE_CARGO_PARALLEL=<path> gets one line per `cargo bench`:
+# `<checkout> <package> <save|compare> <each --parallel argument, or none>`. It answers `xtask bench-affected <base>`
+# with the file FAKE_AFFECTED=<path> and the exit FAKE_AFFECTED_EXIT (default 0), else with a `run` line for every
+# package of its checkout that has a gungraun bench; FAKE_XTASK_CALLS=<path> gets `bench-affected <base>` per call.
+# Like cargo, it starts each bench "binary" (/usr/bin/true) through the runner a `--config target.'cfg(all())'.runner=
+# ['<path>']` names, unless FAKE_SKIP_RUNNER is set; FAKE_CARGO_RUNNER=<path> gets one line per `cargo bench`:
+# `<checkout> <package> <save|compare> <the runner's path, or none>`.
 # Members: pl-a (two cases), pl-b (one case), pl-c (no benches), pl-d (cases.rs, no gungraun.rs).
 mkdir -p e2e-bin
 cat >e2e-bin/cargo <<'EOF'
@@ -734,15 +740,34 @@ args=" $* "
 case "$args" in
   *" -p xtask -- bench-cases "*) cat "${@: -1}" ;;
   *" -p xtask -- worker-calls "*) ;;
+  *" -p xtask -- bench-affected "*)
+    if [[ -n "${FAKE_XTASK_CALLS:-}" ]]; then echo "bench-affected ${*: -1}" >>"$FAKE_XTASK_CALLS"; fi
+    if [[ -n "${FAKE_AFFECTED:-}" ]]; then
+      cat "$FAKE_AFFECTED"
+    else
+      for bench in crates/*/benches/gungraun.rs; do
+        crate=$(dirname "$(dirname "$bench")")
+        printf 'run\t%s\tstand-in: every package runs\n' "$(sed -n 's/^name = "\(.*\)"$/\1/p' "$crate/Cargo.toml")"
+      done
+    fi
+    exit "${FAKE_AFFECTED_EXIT:-0}"
+    ;;
   *" bench "*)
-    package="" previous="" limits=""
+    package="" previous="" limits="" parallel="" runner=""
+    runner_re="^target\\.'cfg\\(all\\(\\)\\)'\\.runner=\\['(.+)'\\]\$"
     for a in "$@"; do
       if [[ "$previous" == -p ]]; then package=$a; fi
+      if [[ "$previous" == --config && "$a" =~ $runner_re ]]; then runner=${BASH_REMATCH[1]}; fi
       if [[ "$a" == --dhat-limits=* ]]; then limits=$a; fi
+      if [[ "$a" == --parallel* ]]; then parallel="$parallel $a"; fi
       previous=$a
     done
     if [[ "$args" == *" --save-baseline=base "* ]]; then mode=save new=100 old=N/A; else mode=compare new=${FAKE_IR:-100} old=100; fi
     echo "bench $(basename "$PWD") $package $mode" >>"$FAKE_CARGO_CALLS"
+    if [[ -n "${FAKE_CARGO_PARALLEL:-}" ]]; then echo "$(basename "$PWD") $package $mode${parallel:- none}" >>"$FAKE_CARGO_PARALLEL"; fi
+    if [[ -n "${FAKE_CARGO_RUNNER:-}" ]]; then echo "$(basename "$PWD") $package $mode ${runner:-none}" >>"$FAKE_CARGO_RUNNER"; fi
+    # As cargo does: start the bench binary (here /usr/bin/true) through the runner, unless FAKE_SKIP_RUNNER.
+    if [[ -n "$runner" && -z "${FAKE_SKIP_RUNNER:-}" ]]; then "$runner" /usr/bin/true --bench; fi
     if [[ -n "${FAKE_CARGO_LIMITS:-}" && "$mode" == compare ]]; then echo "$package ${limits:-none}" >>"$FAKE_CARGO_LIMITS"; fi
     if [[ -n "${FAKE_DHAT_FILE:-}" && "$mode" == compare ]]; then
       if [[ ! "$limits" =~ ^--dhat-limits=totalbytes=([0-9]+(\.[0-9]+)?)%,totalblocks=([0-9]+(\.[0-9]+)?)%$ ]]; then
@@ -800,7 +825,8 @@ rmdir gaterepo/crates/pl-c/benches
 )
 whole_gate() { # [<VAR=value>...]: scripts/bench-gate.sh HEAD in the throwaway repository, its cargo calls in calls.log
   : >calls.log
-  (cd gaterepo && env -u GITHUB_JOB -u GITHUB_ACTIONS -u BENCH_GATE_ONLY_PACKAGE PATH="$dir/e2e-bin:$PATH" \
+  (cd gaterepo && env -u GITHUB_JOB -u GITHUB_ACTIONS -u GITHUB_EVENT_NAME -u BENCH_GATE_ONLY_PACKAGE -u BENCH_GATE_FULL \
+    -u BENCH_GATE_PARALLEL PATH="$dir/e2e-bin:$PATH" \
     FAKE_CARGO_CALLS="$dir/calls.log" CARGO_TARGET_DIR="$dir/target" GIT_CONFIG_GLOBAL="$dir/e2e.gitconfig" "$@" \
     bash "$gate_script" HEAD)
 }
@@ -1020,6 +1046,234 @@ expect 0 "set to another package: compared alone" "bench-gate: pl-a: 2 of 2 benc
 lacks "and the rename of a package not compared is not reported" "pl-b2"
 expect 0 "only that package is built" "" cmp calls.log only-a.calls
 git -C gaterepo checkout -q -- crates/pl-b/Cargo.toml
+
+# --- --parallel and BENCH_GATE_PARALLEL -----------------------------------------------------------------------------
+# gungraun runs each package's cases as many at a time as the process's CPU affinity mask has CPUs, unless
+# BENCH_GATE_PARALLEL says how many; every `cargo bench` (a base run, a compare run, a package new in the working tree)
+# gets the same --parallel=<n>, and a refused value stops the gate before anything is built. OMP_NUM_THREADS and
+# OMP_THREAD_LIMIT, which `nproc` would follow, are ignored.
+jobs_with() { local BENCH_GATE_PARALLEL=$1; export BENCH_GATE_PARALLEL; parallel_jobs; } # <value>
+cpus=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)
+expect 0 "BENCH_GATE_PARALLEL unset or empty: the CPUs of the affinity mask" "" test "$(jobs_with "")" == "$cpus"
+# parallel_jobs in a fresh bash with the given environment (and, with a CPU list, under taskset).
+jobs_in() { # <taskset CPU list, or ""> <VAR=value>...
+  local cpu=$1
+  shift
+  if [[ -n "$cpu" ]]; then
+    taskset -c "$cpu" env -u BENCH_GATE_PARALLEL "$@" bash -c 'source "$1"; parallel_jobs' _ "$gate_script"
+  else
+    env -u BENCH_GATE_PARALLEL "$@" bash -c 'source "$1"; parallel_jobs' _ "$gate_script"
+  fi
+}
+first_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, r, "[,-]"); print r[1] }' /proc/self/status)
+expect 0 "OMP_NUM_THREADS=7 on one CPU: 1 (nproc alone would say 7)" "" \
+  test "$(jobs_in "$first_cpu" OMP_NUM_THREADS=7 OMP_THREAD_LIMIT=9)" == 1
+expect 0 "and nproc alone would indeed say 7" "" test "$(taskset -c "$first_cpu" env OMP_NUM_THREADS=7 nproc)" == 7
+if ((cpus > 1)); then
+  expect 0 "OMP_THREAD_LIMIT=1 does not shrink a mask of $cpus CPUs" "" \
+    test "$(jobs_in "" OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1)" == "$cpus"
+else
+  echo "skip OMP_THREAD_LIMIT=1 against a mask of more than one CPU (this process has one)"
+fi
+for n in 1 2 16 9999; do
+  expect 0 "BENCH_GATE_PARALLEL=$n: $n" "" test "$(jobs_with "$n")" == "$n"
+done
+for bad in 0 00 01 -1 +2 1.5 2x x auto " 2" "2 " 10000; do
+  expect 2 "BENCH_GATE_PARALLEL='$bad' is refused" "bench-gate: BENCH_GATE_PARALLEL=$bad is refused: it must be a whole number from 1 to 9999" \
+    jobs_with "$bad"
+done
+mk_crate gaterepo pl-e pl-e && printf 'gungraun::benches::one case\n' >gaterepo/crates/pl-e/benches/cases.rs
+parallel_lines() { # <n>: the --parallel argument the stand-in should see in every cargo bench call
+  printf 'base pl-a save --parallel=%s\nbase pl-b save --parallel=%s\ngaterepo pl-a compare --parallel=%s\n' "$1" "$1" "$1"
+  printf 'gaterepo pl-b compare --parallel=%s\ngaterepo pl-e save --parallel=%s\n' "$1" "$1"
+}
+parallel_lines "$cpus" >parallel-nproc.want
+parallel_lines 3 >parallel-3.want
+: >parallel.log
+expect 0 "every cargo bench gets --parallel=nproc, the new package's too" "bench-gate: pl-e is new, not compared" \
+  whole_gate FAKE_CARGO_PARALLEL="$dir/parallel.log"
+expect 0 "the first line says how many" "" \
+  test "$(head -n 1 out)" == "bench-gate: gungraun runs $cpus benchmarks at a time (--parallel=$cpus)"
+expect 0 "one --parallel argument per call, nproc" "" cmp parallel.log parallel-nproc.want
+: >parallel.log
+expect 0 "BENCH_GATE_PARALLEL=3: every cargo bench gets --parallel=3" "bench-gate: gungraun runs 3 benchmarks at a time (--parallel=3)" \
+  whole_gate FAKE_CARGO_PARALLEL="$dir/parallel.log" BENCH_GATE_PARALLEL=3
+expect 0 "one --parallel argument per call, 3" "" cmp parallel.log parallel-3.want
+: >parallel.log
+expect 2 "BENCH_GATE_PARALLEL=0 stops the gate" "bench-gate: BENCH_GATE_PARALLEL=0 is refused" \
+  whole_gate FAKE_CARGO_PARALLEL="$dir/parallel.log" BENCH_GATE_PARALLEL=0
+expect 1 "before anything is built" "" test -s calls.log
+expect 0 "restricted: the parallel line follows the restriction line" "" \
+  whole_gate BENCH_GATE_ONLY_PACKAGE=pl-b BENCH_GATE_PARALLEL=2
+cp out restricted.out
+expect 0 "first the restriction" "" test "$(sed -n 1p restricted.out)" == "$restricted_line"
+expect 0 "then the parallel line" "" test "$(sed -n 2p restricted.out)" == "bench-gate: gungraun runs 2 benchmarks at a time (--parallel=2)"
+
+# --- serial_packages: packages whose cases run one at a time --------------------------------------------------------
+# A package the gate's serial_packages lists runs its cases with --parallel=1, at both revisions and when it is new; every
+# other package keeps the pool. The whole-gate runs use a copy of the gate whose list names stand-in packages.
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: a listed package runs one case at a time" "" \
+  test "$(serial_packages=(pl-x pl-y) parallel=4 && jobs_for pl-y)" == 1
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: an unlisted package gets the pool" "" test "$(serial_packages=(pl-x pl-y) parallel=4 && jobs_for pl-z)" == 4
+# shellcheck disable=SC2034 # jobs_for reads serial_packages and parallel
+expect 0 "jobs_for: an empty list leaves every package in the pool" "" test "$(serial_packages=() parallel=4 && jobs_for pl-x)" == 4
+expect 0 "the gate names its serial list on exactly one line" "" test "$(grep -c '^serial_packages=(' "$gate_script")" == 1
+serial_gate="$dir/serial-gate.sh"
+sed 's/^serial_packages=(.*)$/serial_packages=(pl-b pl-e)/' "$gate_script" >"$serial_gate"
+expect 0 "the copy lists pl-b and pl-e" "" grep -qx 'serial_packages=(pl-b pl-e)' "$serial_gate"
+serial_whole_gate() { local gate_script=$serial_gate; whole_gate "$@"; } # whole_gate, with the copy
+printf 'base pl-a save --parallel=3\nbase pl-b save --parallel=1\ngaterepo pl-a compare --parallel=3\n' >serial.want
+printf 'gaterepo pl-b compare --parallel=1\ngaterepo pl-e save --parallel=1\n' >>serial.want
+: >parallel.log
+expect 0 "a listed package runs one case at a time at both revisions, and so does a listed new one" \
+  "bench-gate: pl-b runs its cases one at a time (serial_packages in scripts/bench-gate.sh)" \
+  serial_whole_gate FAKE_CARGO_PARALLEL="$dir/parallel.log" BENCH_GATE_PARALLEL=3
+cp out serial.out
+expect 0 "and an unlisted package keeps the pool" "" cmp parallel.log serial.want
+expect 0 "the new listed package says so too" "" \
+  grep -qxF "bench-gate: pl-e runs its cases one at a time (serial_packages in scripts/bench-gate.sh)" serial.out
+lacks "the pooled package says nothing of the kind" "pl-a runs its cases one at a time"
+rm -r gaterepo/crates/pl-e
+# The real list: pl-store and pl-sync (Task G12 fix round 1 A/B: DHAT counts of their writer-thread cases move under
+# --parallel), each a gungraun package of this repository.
+read -r -a real_serial <<<"$(sed -n 's/^serial_packages=(\(.*\))$/\1/p' "$gate_script")"
+expect 0 "the gate runs pl-store and pl-sync one case at a time" "" test "${real_serial[*]}" == "pl-store pl-sync"
+# shellcheck disable=SC2034 # gungraun_packages fills repo_names through a nameref; only repo_dirs is read
+repo_names=() && declare -A repo_dirs=() && gungraun_packages "$(dirname "$gate_script")/.." repo_names repo_dirs
+for p in "${real_serial[@]}"; do
+  expect 0 "$p is a gungraun package of the repository" "" test -n "${repo_dirs[$p]:-}"
+done
+
+# --- the bench runner (write_runner): one fixed path for every bench binary ------------------------------------------
+# Cargo starts every bench binary through the gate's runner, which execs it from <work>/bench/gungraun, so the path a
+# binary starts from (argv[0], which a case's counts can depend on) has the same length at both revisions.
+mk_fake() { # <path>: a "binary" that prints the length of its argv[0], its argv[0] and its arguments, then exits FAKE_EXIT
+  # shellcheck disable=SC2016 # the fake's own source, expanded when it runs
+  printf '#!/usr/bin/env bash\necho "${#0} $0 $*"\nexit "${FAKE_EXIT:-0}"\n' >"$1"
+  chmod +x "$1"
+}
+mkdir -p runner-test/short runner-test/a/much/longer/directory/holding/the/same/binary
+short="$dir/runner-test/short/b" long="$dir/runner-test/a/much/longer/directory/holding/the/same/binary/b"
+mk_fake "$short" && mk_fake "$long"
+expect 0 "write_runner prints the runner's path" "" test "$(write_runner "$dir/runner-test/w")" == "$dir/runner-test/w/run-bench"
+expect 0 "the runner is executable" "" test -x runner-test/w/run-bench
+expect 0 "a binary started through the runner" "" runner-test/w/run-bench "$short" --bench x
+cp out runner-short.out
+expect 0 "the runner marked that it ran" "" test -e runner-test/w/bench/started
+rm runner-test/w/bench/started
+expect 0 "another binary, at a path 41 bytes longer" "" runner-test/w/run-bench "$long" --bench x
+cp out runner-long.out
+link="$dir/runner-test/w/bench/gungraun"
+expect 0 "starts from the link, with its arguments" "" test "$(cat runner-short.out)" == "${#link} $link --bench x"
+expect 0 "both start from the same path" "" cmp runner-short.out runner-long.out
+expect 0 "and the runner marked that it ran again" "" test -e runner-test/w/bench/started
+expect 7 "the binary's exit status is the runner's" "" env FAKE_EXIT=7 runner-test/w/run-bench "$short"
+expect 1 "a directory holding a single quote is refused" "holds a single quote, so it cannot name the bench runner" \
+  write_runner "$dir/runner-test/q'uote"
+printf 'bench base pl-a save\n' >first-only.calls
+: >runner.log
+expect 0 "the whole gate: every cargo bench starts its binary through the runner" "bench-gate: no regression against HEAD" \
+  whole_gate FAKE_CARGO_RUNNER="$dir/runner.log"
+expect 0 "four runs, base and working tree, each given a runner" "" test "$(grep -c ' /.*/run-bench$' runner.log)" == 4
+expect 0 "the same runner for all of them" "" test "$(awk '{ print $4 }' runner.log | sort -u | wc -l)" == 1
+expect 1 "a bench binary not started through the runner stops the gate" \
+  "bench-gate: pl-a at $(git -C gaterepo rev-parse --short HEAD) was not started through the gate's runner" whole_gate FAKE_SKIP_RUNNER=1
+expect 0 "right after that run" "" cmp calls.log first-only.calls
+
+# --- package selection (cargo xtask bench-affected), the whole gate ---------------------------------------------------
+# The stand-in answers bench-affected from FAKE_AFFECTED; the xtask's own rules are unit-tested in
+# xtask/src/bench_affected.rs. A skipped package is built at neither revision, and the verdict line names it.
+affected() { printf '%s\n' "$@" >affected.tsv; } # <line>...: the stand-in's bench-affected answer
+select_gate() { : >xtask.calls; whole_gate FAKE_AFFECTED="$dir/affected.tsv" FAKE_XTASK_CALLS="$dir/xtask.calls" "$@"; }
+printf 'bench base pl-a save\nbench gaterepo pl-a compare\n' >only-a-selected.calls
+printf 'bench-affected HEAD\n' >asked.want
+affected $'run\tpl-a\tcrates/pl-a/src/lib.rs changed in its own crate' $'skip\tpl-b\tno input changed; its inputs: crates/pl-b'
+expect 0 "local: a package whose inputs did not change is skipped" \
+  "bench-gate: pl-b skipped: no input changed; its inputs: crates/pl-b" select_gate
+cp out select.out
+expect 0 "the other one runs, and says why" "" \
+  grep -qxF "bench-gate: pl-a runs: crates/pl-a/src/lib.rs changed in its own crate" select.out
+expect 0 "the skipped package is built at neither revision" "" cmp calls.log only-a-selected.calls
+expect 0 "bench-affected was asked about the base revision" "" cmp xtask.calls asked.want
+expect 0 "the verdict names the skipped package" "" \
+  test "$(tail -n 1 select.out)" == "bench-gate: no regression against HEAD (skipped, no input changed: pl-b)"
+expect 3 "a regression in a package that runs still fails" "bench-gate: pl-a: REGRESSION" select_gate FAKE_IR=200
+expect 0 "and its verdict names the skipped package" "" \
+  test "$(tail -n 1 out)" == "bench-gate: REGRESSION against HEAD (skipped, no input changed: pl-b)"
+affected $'skip\tpl-b\tno input changed; its inputs: crates/pl-b' $'skip\tpl-a\tno input changed; its inputs: crates/pl-a'
+expect 0 "every package skipped: nothing is built" "" select_gate
+cp out select.out
+expect 1 "nothing is built" "" test -s calls.log
+expect 0 "and the verdict names them all, sorted" "" \
+  test "$(tail -n 1 select.out)" == "bench-gate: no regression against HEAD (skipped, no input changed: pl-a, pl-b)"
+
+# Where the gate selects: locally and in a CI pull_request run. Every other CI run, BENCH_GATE_FULL=1 and a restricted
+# run benchmark every package without asking bench-affected.
+affected $'run\tpl-a\tchanged' $'skip\tpl-b\tno input changed'
+expect 0 "CI pull_request: selects" "bench-gate: pl-b skipped: no input changed" \
+  select_gate GITHUB_ACTIONS=true GITHUB_JOB=bench-gate GITHUB_EVENT_NAME=pull_request
+expect 0 "the skipped package is built at neither revision" "" cmp calls.log only-a-selected.calls
+for event in push workflow_dispatch schedule merge_group ""; do
+  expect 0 "CI ${event:-run with no event name}: every package is benchmarked" \
+    "bench-gate: every package is benchmarked (a CI ${event:-run with no event name}${event:+ run}, not a pull request)" \
+    select_gate GITHUB_ACTIONS=true GITHUB_JOB=bench-gate GITHUB_EVENT_NAME="$event"
+  expect 0 "every package built at base and head (${event:-no event})" "" cmp calls.log every.calls
+  expect 1 "bench-affected not asked (${event:-no event})" "" test -s xtask.calls
+  lacks "nothing skipped (${event:-no event})" "skipped"
+done
+expect 0 "GITHUB_JOB without GITHUB_ACTIONS is CI too: push benchmarks every package" \
+  "bench-gate: every package is benchmarked (a CI push run, not a pull request)" \
+  select_gate GITHUB_JOB=bench-gate GITHUB_EVENT_NAME=push
+expect 0 "every package built" "" cmp calls.log every.calls
+expect 0 "GITHUB_ACTIONS without GITHUB_JOB is CI too" "bench-gate: every package is benchmarked (a CI push run" \
+  select_gate GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push
+expect 0 "a local run ignores GITHUB_EVENT_NAME and selects" "bench-gate: pl-b skipped" select_gate GITHUB_EVENT_NAME=push
+expect 0 "BENCH_GATE_FULL=1 locally: every package is benchmarked" \
+  "bench-gate: every package is benchmarked (BENCH_GATE_FULL=1)" select_gate BENCH_GATE_FULL=1
+expect 0 "every package built" "" cmp calls.log every.calls
+expect 1 "bench-affected not asked" "" test -s xtask.calls
+expect 0 "BENCH_GATE_FULL=1 in a CI pull_request run: every package" "bench-gate: every package is benchmarked (BENCH_GATE_FULL=1)" \
+  select_gate BENCH_GATE_FULL=1 GITHUB_ACTIONS=true GITHUB_JOB=bench-gate GITHUB_EVENT_NAME=pull_request
+expect 0 "every package built" "" cmp calls.log every.calls
+for bad in 0 yes true 2 " 1"; do
+  expect 2 "BENCH_GATE_FULL='$bad' is refused" "bench-gate: BENCH_GATE_FULL=$bad is refused: set it to 1" \
+    select_gate BENCH_GATE_FULL="$bad"
+  expect 1 "before anything is built" "" test -s calls.log
+done
+expect 0 "a restricted run does not select" "$restricted_line" select_gate BENCH_GATE_ONLY_PACKAGE=pl-b
+expect 0 "the restricted package is built although bench-affected would skip it" "" cmp calls.log only-b.calls
+expect 1 "bench-affected not asked" "" test -s xtask.calls
+lacks "no selection line" "every package is benchmarked"
+
+# An answer the gate cannot trust stops it before anything is built.
+expect 1 "bench-affected failing stops the gate" \
+  "bench-gate: cannot tell which packages' inputs changed since HEAD (cargo xtask bench-affected); BENCH_GATE_FULL=1 benchmarks every package" \
+  select_gate FAKE_AFFECTED_EXIT=2
+expect 1 "before anything is built" "" test -s calls.log
+untrusted() { # <description> <text of the finding> <line>...: that answer stops the gate, before anything is built
+  local what=$1 text=$2
+  shift 2
+  affected "$@"
+  expect 1 "$what" "$text" select_gate
+  expect 1 "before anything is built ($what)" "" test -s calls.log
+  lacks "and no decision is printed ($what)" "runs:"
+}
+untrusted "a decision other than run or skip" "printed a line that is not run|skip, a package and a reason: maybe" \
+  $'maybe\tpl-a\tx' $'run\tpl-b\tx'
+untrusted "a line without a reason" "printed a line that is not run|skip" $'run\tpl-a' $'run\tpl-b\tx'
+untrusted "an empty reason" "printed a line that is not run|skip" $'run\tpl-a\t' $'run\tpl-b\tx'
+untrusted "an extra field" "printed a line that is not run|skip" $'run\tpl-a\tx\ty' $'run\tpl-b\tx'
+untrusted "an unknown package" "names pl-z, which is not a gungraun package of the working tree" \
+  $'run\tpl-a\tx' $'run\tpl-b\tx' $'skip\tpl-z\tx'
+untrusted "a package with no gungraun bench" "names pl-c, which is not a gungraun package" \
+  $'run\tpl-a\tx' $'run\tpl-b\tx' $'skip\tpl-c\tx'
+untrusted "a package named twice" "names pl-a twice" $'run\tpl-a\tx' $'skip\tpl-a\tx' $'run\tpl-b\tx'
+untrusted "a package left out" "says nothing about pl-b" $'skip\tpl-a\tx'
+: >affected.tsv
+expect 1 "no answer at all" "says nothing about pl-a" select_gate
+expect 1 "before anything is built" "" test -s calls.log
 
 # --- the self-test's bench: keep_cases (scripts/guardrail-selftest.sh) ----------------------------------------------
 # The self-test runs its bench-gate probes on pl-render with only the cases level_scale and level_for left in cases.rs;

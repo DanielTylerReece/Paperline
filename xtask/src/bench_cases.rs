@@ -21,6 +21,12 @@
 //! literals, macro invocations (`stringify!(..)`, `format!(..)`) and paths that are only named do
 //! not count.
 //!
+//! The list may start with one `group_setup: <expr>;`, then one `group_teardown: <expr>;`, which
+//! `pl_bench::benches!` makes the gungraun group's `setup` and `teardown`: they run natively, once,
+//! before the first case and after the last, outside Valgrind, so nothing they call is measured and
+//! the worker check below does not apply to them; their `include!`s are read like a setup's. They
+//! are not cases, and they may stand nowhere else and in no other order (exit 2).
+//!
 //! A setup may pull an expression in from a file next to `cases.rs` with `include!("<file>")` (a
 //! name in the same directory, no path separator): read through [`cases_in`], the setup checks
 //! below see that file's code as the compiler does (included files may include others, at most
@@ -97,6 +103,14 @@ pub fn cases_in(source: &str, dir: Option<&std::path::Path>) -> Result<Vec<Case>
             "cases.rs: `benches!` must take the harness `${metavar}`, not `${}`",
             list.harness
         ));
+    }
+    // The group setup and teardown run natively, once, before and after the group (no Valgrind): no worker check
+    // applies, but their includes must be readable expression files like a setup's.
+    if let Some(group_setup) = list.group_setup {
+        expand_includes(group_setup, dir, 0).map_err(|e| format!("group setup: {e}"))?;
+    }
+    if let Some(group_teardown) = list.group_teardown {
+        expand_includes(group_teardown, dir, 0).map_err(|e| format!("group teardown: {e}"))?;
     }
     let mut setups = Vec::with_capacity(list.setups.len());
     for (id, setup) in list.setups {
@@ -442,12 +456,51 @@ fn rule(input: ParseStream) -> syn::Result<(Ident, TokenStream)> {
     Ok((metavar, body))
 }
 
-/// `$harness; (id => path { setup: expr, run: |arg: Ty| expr [,] })*`
+/// `$harness; [group_setup: expr;] [group_teardown: expr;] (id => path { setup: expr, run: |arg: Ty|
+/// expr [,] })*`
 struct CaseList {
     harness: Ident,
+    /// The group setup's and teardown's expressions, checked by `cases_in` once their `include!`s
+    /// are read.
+    group_setup: Option<TokenStream>,
+    group_teardown: Option<TokenStream>,
     cases: Vec<Case>,
     /// Each case's setup, checked by `cases_in` once its `include!`s are read.
     setups: Vec<(Ident, TokenStream)>,
+}
+
+/// A group clause (`group_setup: expr;`) starts here: an identifier followed by `:` (a case is
+/// `id => ..`).
+fn at_clause(input: ParseStream) -> bool {
+    input.peek(Ident) && input.peek2(Token![:])
+}
+
+/// The refusal of a group clause anywhere but at the head of the case list, in order, once each.
+const GROUP_CLAUSES_FIRST: &str = "the group setup and teardown come first, before every case: `group_setup:` then `group_teardown:`, each at most once";
+
+/// Reads the group clause `<name>: expr;` when the list continues with `name:`, nothing when it
+/// continues with the other clause or a case; refuses any other clause name.
+fn group_clause(input: ParseStream, name: &str) -> syn::Result<Option<TokenStream>> {
+    if !at_clause(input) {
+        return Ok(None);
+    }
+    let found: Ident = input.fork().parse()?;
+    if found != "group_setup" && found != "group_teardown" {
+        return Err(syn::Error::new(
+            found.span(),
+            format!(
+                "expected `group_setup: <expr>;`, `group_teardown: <expr>;` or a case `<id> => <path> {{ .. }}`, found `{found}:`"
+            ),
+        ));
+    }
+    if found != name {
+        return Ok(None);
+    }
+    input.parse::<Ident>()?;
+    input.parse::<Token![:]>()?;
+    let expr: syn::Expr = input.parse()?;
+    input.parse::<Token![;]>()?;
+    Ok(Some(expr.to_token_stream()))
 }
 
 impl Parse for CaseList {
@@ -455,9 +508,17 @@ impl Parse for CaseList {
         input.parse::<Token![$]>()?;
         let harness = input.call(Ident::parse_any)?;
         input.parse::<Token![;]>()?;
+        let group_setup = group_clause(input, "group_setup")?;
+        let group_teardown = group_clause(input, "group_teardown")?;
+        if (group_setup.is_some() || group_teardown.is_some()) && input.is_empty() {
+            return Err(input.error("a group setup or teardown needs at least one case after it"));
+        }
         let mut cases = Vec::new();
         let mut setups = Vec::new();
         while !input.is_empty() {
+            if at_clause(input) {
+                return Err(input.error(GROUP_CLAUSES_FIRST));
+            }
             let id: Ident = input.parse()?;
             input.parse::<Token![=>]>()?;
             let path: syn::Path = input.parse()?;
@@ -495,6 +556,8 @@ impl Parse for CaseList {
         }
         Ok(CaseList {
             harness,
+            group_setup,
+            group_teardown,
             cases,
             setups,
         })
@@ -1293,6 +1356,124 @@ mod tests {
         refused("include!(\"self.rs.in\")", "nest more than");
         // Without a directory (`cases`), an include cannot be checked: refused.
         let err = cases(&worker_case("include!(\"item.rs.in\")")).unwrap_err();
+        assert!(err.contains("with its directory"), "{err}");
+    }
+
+    #[test]
+    fn a_group_setup_comes_first_and_is_not_a_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("build.rs.in"), "|big: bool| big").unwrap();
+        // It runs natively, once, before any case's Valgrind process, so it may call what a
+        // worker case benchmarks (here `run`), and its include is read like a setup's.
+        let source = wrap(
+            "group_setup: { (include!(\"build.rs.in\"))(true); let mut t = pl_x::T::new(); t.run(); };\n\
+             w => pl_x::T::run { setup: pl_x::T::new(), run: |t: &mut pl_x::T| pl_x::T::run(t), worker: \"*::pl_x::job\" }\n\
+             group_setup => pl_x::group_setup { setup: (), run: |u: ()| pl_x::group_setup() }",
+        );
+        let ids: Vec<String> = cases_in(&source, Some(dir.path()))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["w", "group_setup"],
+            "a case may still be named group_setup"
+        );
+        assert_eq!(
+            gungraun_ids(&source, Some(dir.path())).unwrap(),
+            [
+                "gungraun::benches::w case",
+                "gungraun::benches::group_setup case"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_setup_anywhere_but_first_or_without_cases_is_refused() {
+        let case = "a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }";
+        let refused = |body: &str, why: &str| {
+            let err = cases(&wrap(body)).unwrap_err();
+            assert!(err.contains(why), "{body}: {err}");
+        };
+        let first = "the group setup and teardown come first, before every case: `group_setup:` then `group_teardown:`, each at most once";
+        refused(&format!("{case}\ngroup_setup: ();"), first);
+        refused(
+            &format!("group_setup: ();\ngroup_setup: ();\n{case}"),
+            first,
+        );
+        refused(&format!("{case}\ngroup_teardown: ();"), first);
+        refused(
+            &format!("group_teardown: ();\ngroup_setup: ();\n{case}"),
+            first,
+        );
+        refused(
+            &format!("group_setup: ();\ngroup_teardown: ();\ngroup_teardown: ();\n{case}"),
+            first,
+        );
+        let needs_a_case = "a group setup or teardown needs at least one case after it";
+        refused("group_setup: ();", needs_a_case);
+        refused("group_teardown: ();", needs_a_case);
+        refused("group_setup: ();\ngroup_teardown: ();", needs_a_case);
+        let expected = "expected `group_setup: <expr>;`, `group_teardown: <expr>;` or a case `<id> => <path> { .. }`, found `setup:`";
+        refused(&format!("setup: ();\n{case}"), expected);
+        refused(&format!("group_setup: ()\n{case}"), "expected `;`");
+        refused(&format!("group_teardown: ()\n{case}"), "expected `;`");
+    }
+
+    #[test]
+    fn a_group_teardown_follows_the_setup_or_stands_alone_and_is_not_a_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("root.rs.in"), "|mode: &str| mode.len()").unwrap();
+        let case = "a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }";
+        for head in [
+            "group_setup: { (include!(\"root.rs.in\"))(\"setup\"); };\ngroup_teardown: { (include!(\"root.rs.in\"))(\"teardown\"); };",
+            "group_teardown: { (include!(\"root.rs.in\"))(\"teardown\"); };",
+        ] {
+            let source = wrap(&format!("{head}\n{case}"));
+            let ids: Vec<String> = cases_in(&source, Some(dir.path()))
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            assert_eq!(ids, ["a"], "{head}");
+            assert_eq!(
+                gungraun_ids(&source, Some(dir.path())).unwrap(),
+                ["gungraun::benches::a case"]
+            );
+        }
+        let err = cases_in(
+            &wrap(&format!(
+                "group_teardown: include!(\"missing.rs.in\");\n{case}"
+            )),
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("group teardown: "), "{err}");
+        assert!(err.contains("missing.rs.in"), "{err}");
+    }
+
+    #[test]
+    fn a_group_setup_include_is_checked_like_a_setup_include() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("item.rs.in"), "fn helper() {}").unwrap();
+        let case = "a => pl_x::a { setup: (), run: |u: ()| pl_x::a() }";
+        for (setup, why) in [
+            ("include!(\"item.rs.in\")", "must be one expression"),
+            ("include!(\"missing.rs.in\")", "missing.rs.in"),
+        ] {
+            let err = cases_in(
+                &wrap(&format!("group_setup: {setup};\n{case}")),
+                Some(dir.path()),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("group setup: "), "{setup}: {err}");
+            assert!(err.contains(why), "{setup}: {err}");
+        }
+        let err = cases(&wrap(&format!(
+            "group_setup: include!(\"item.rs.in\");\n{case}"
+        )))
+        .unwrap_err();
         assert!(err.contains("with its directory"), "{err}");
     }
 

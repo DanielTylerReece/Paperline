@@ -16,6 +16,12 @@
 //! `--save-baseline=<name>` recorded (`scripts/bench-gate.sh` runs it after each working-tree
 //! run). Exit codes: 0, 1 findings (`WORKER` lines), 2 errors.
 //!
+//! `cargo xtask bench-affected <base-rev>` prints, for each gungraun package, whether
+//! `scripts/bench-gate.sh` must benchmark it to compare `<base-rev>` with the working tree: it
+//! must when a workspace member in its dependency closure changed, and every package must when a
+//! changed path lies in no member or in xtask (Task G12b, `bench_affected.rs`). Exit codes: 0, 2
+//! errors.
+//!
 //! `cargo xtask readonly-gate` proves M1's read-only rule from the sources: `reqwest` named only
 //! in `crates/pl-sync/src/http.rs` and listed only by `crates/pl-sync/Cargo.toml`, no other HTTP
 //! client, no write verb in product code, no generic request in `http.rs`, and `pl-testkit` only
@@ -32,6 +38,7 @@
 //! Reserved (index CA26), each answering exit 2 until its task fills it: `gen-library` (Task
 //! F2b), `perf-report` (Task F2d).
 
+mod bench_affected;
 mod bench_cases;
 mod coverage;
 mod exemptions;
@@ -71,6 +78,7 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
         {
             worker_calls(cwd, file, dir, Some(name))
         }
+        [command, base] if command == "bench-affected" => bench_affected(cwd, base),
         [command] if command == "readonly-gate" => readonly_gate(cwd),
         [command, ..] if matches!(command.as_str(), "render-demo" | "golden" | "calib-scrub") => {
             render::run(args, cwd)
@@ -79,6 +87,15 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
         [command, ..] if command == "gen-library" => reflib::run(args),
         [command, ..] if command == "perf-report" => perf_report::run(args),
         _ => usage(),
+    }
+}
+
+/// `bench-affected <base-rev>`, for the workspace containing `cwd`: one `run|skip\t<package>\t<why>`
+/// line per gungraun package.
+fn bench_affected(cwd: &Path, base: &str) -> (u8, String, String) {
+    match bench_affected::run(cwd, base) {
+        Ok(lines) => (0, lines, String::new()),
+        Err(error) => (2, String::new(), format!("bench-affected: {error}\n")),
     }
 }
 
@@ -177,7 +194,7 @@ fn worker_calls(
 }
 
 /// Every command, the reserved ones included; the tasks that fill them keep this text.
-const USAGE: &str = "usage: cargo xtask <bench-coverage | bench-cases <cases.rs> | worker-calls [--saved-baseline <name>] <cases.rs> <benches-dir> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
+const USAGE: &str = "usage: cargo xtask <bench-coverage | bench-cases <cases.rs> | worker-calls [--saved-baseline <name>] <cases.rs> <benches-dir> | bench-affected <base-rev> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
 
 fn usage() -> (u8, String, String) {
     (2, String::new(), USAGE.to_owned())
@@ -333,6 +350,27 @@ mod tests {
             .0,
             2
         );
+    }
+
+    #[test]
+    fn bench_affected_needs_one_base_and_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, out, err) = cli(
+            &["bench-affected".to_owned(), "HEAD".to_owned()],
+            dir.path(),
+        );
+        assert_eq!((code, out.as_str()), (2, ""));
+        assert!(
+            err.starts_with("bench-affected: cargo locate-project failed:"),
+            "{err}"
+        );
+        assert_eq!(
+            cli(&["bench-affected".to_owned()], dir.path()),
+            (2, String::new(), USAGE.to_owned())
+        );
+        let too_many = ["bench-affected", "HEAD", "HEAD"].map(str::to_owned);
+        assert_eq!(cli(&too_many, dir.path()).0, 2);
+        assert!(USAGE.contains("bench-affected <base-rev>"));
     }
 
     #[test]

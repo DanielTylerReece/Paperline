@@ -51,6 +51,30 @@
 # the bench-gate job however it is named, and in a CI step with no GITHUB_JOB, it is refused (exit 2), so the real
 # gate is never narrowed. It is also refused for a package that is not a workspace member with a benches/cases.rs and
 # a gungraun bench.
+# gungraun runs each package's benchmarks N at a time (--parallel=N): N is the number of CPUs in this process's affinity
+# mask (a run pinned with taskset uses its own; OMP_NUM_THREADS and OMP_THREAD_LIMIT, which `nproc` would follow, are
+# ignored), or BENCH_GATE_PARALLEL=<N>, a whole number from 1 to 9999 (anything else is refused, exit 2, before
+# anything is built). Each case still runs in Valgrind processes of its own, and gungraun
+# prints the results in the order it started the cases, so the output read below is a serial run's (Task G12 A/B, three
+# serial and three parallel runs of pl-logic and pl-device: every value matched its serial runs, or moved only in a case
+# whose threads interleave, by no more than its serial runs moved or within +2 %). The packages serial_packages lists
+# (pl-store, pl-sync) run their cases one at a time at both revisions instead: their DHAT counts moved under --parallel
+# alone (the list says why, and when to add a package).
+# Cargo starts each bench binary through a runner that execs it from a link of one fixed path, <work dir>/bench/gungraun
+# (write_runner), at both revisions: the base's binary lives 16 bytes deeper (bench-gate-base/) than the working tree's,
+# and a case's counts can depend on the length of the path a binary is started from (argv[0] is in every case process's
+# heap; Task G12: pl-logic's notify_new measured 597 instructions from the base's path and 732 from the working tree's,
+# one binary). A run that did not go through the runner (a target.<triple>.runner in a cargo config wins over the
+# cfg(all()) runner this script passes) exits 1.
+# A package none of whose inputs changed is skipped at both revisions: `cargo xtask bench-affected <base-rev>` says, for
+# each gungraun package, whether a workspace member in its dependency closure (its own crate, its dependencies, its
+# dev-dependencies and theirs, transitively) differs between <base-rev> and the working tree, untracked files included;
+# a changed path that lies in no member, or in xtask, runs every package (xtask/src/bench_affected.rs has the rules).
+# The gate prints each decision, and its verdict line names the skipped packages. It selects in a local run and in a CI
+# pull_request run only: a CI run of any other event (a push to main: the backstop that benchmarks everything) and a
+# run with BENCH_GATE_FULL=1 benchmark every package (any other non-empty BENCH_GATE_FULL is refused, exit 2, before
+# anything is built), and a run restricted by BENCH_GATE_ONLY_PACKAGE does not select. bench-affected must answer for
+# each gungraun package exactly once, else the gate exits 1 before anything is built.
 # Usage: scripts/bench-gate.sh <base-rev>
 # Exit: 0 = no regression, 3 = regression, other = error. A benchmark of <base-rev> that was not compared
 # exits 1, even when another one regressed. Needs valgrind and gungraun-runner 0.20.1.
@@ -714,6 +738,148 @@ only_package() {
   fi
 }
 
+# parallel_jobs: how many benchmarks gungraun runs at a time (header comment): BENCH_GATE_PARALLEL when set and not
+# empty, else the number of CPUs in the affinity mask. Returns 2, saying why on stderr, when BENCH_GATE_PARALLEL is not
+# a whole number from 1 to 9999 written plainly (no sign, no leading zero, no spaces).
+parallel_jobs() {
+  local value=${BENCH_GATE_PARALLEL:-}
+  if [[ -z "$value" ]]; then
+    env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc # the affinity mask only: nproc would follow these two
+  elif [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    echo "$value"
+  else
+    echo "bench-gate: BENCH_GATE_PARALLEL=$value is refused: it must be a whole number from 1 to 9999, how many benchmarks gungraun runs at a time" >&2
+    return 2
+  fi
+}
+
+# The packages whose cases run one at a time (--parallel=1), at both revisions, while every other package keeps the
+# parallel pool. Their cases allocate on threads of their own (pl-store's catalogue writer, pl-sync's tokio runtime), and
+# how valgrind interleaves those threads changes when other cases' Valgrind processes compete for the CPUs: three serial
+# and three --parallel=2 runs of one build each (Task G12 fix round 1) held catalogue_wipe at 25 DHAT total blocks,
+# catalogue_apply_one_beside_2400_pages at 82 and mirror_fetch_payload at 24,756 bytes and 213 blocks in every serial run,
+# and moved them to 24-27, 82-84 and 25,299 / 220 under --parallel. A bench-noise.toml allowance would not do: it could
+# not cover a 12.5 % spread, and it would hide real growth. Add a package here when its cases allocate on threads whose
+# interleaving changes under load (an A/B like that one shows it), with a sentence here saying so.
+serial_packages=(pl-store pl-sync)
+
+# is_serial <package>: true when serial_packages lists <package>.
+is_serial() {
+  local listed
+  for listed in "${serial_packages[@]}"; do
+    if [[ "$listed" == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# jobs_for <package>: the --parallel value <package>'s cargo bench gets: 1 when serial_packages lists it, else $parallel.
+jobs_for() {
+  if is_serial "$1"; then echo 1; else echo "$parallel"; fi
+}
+
+# say_serial <package>: says so when <package> runs its cases one at a time.
+say_serial() {
+  if is_serial "$1"; then echo "bench-gate: $1 runs its cases one at a time (serial_packages in scripts/bench-gate.sh)"; fi
+}
+
+# write_runner <dir>: writes <dir>/run-bench, the runner cargo starts every bench binary with (header comment), and
+# makes <dir>/bench for its link; prints the runner's path. The runner points <dir>/bench/gungraun at the binary it is
+# given, touches <dir>/bench/started (so the caller can tell it ran), and execs the link with the remaining arguments.
+# Returns 1 when <dir> holds a single quote (the path goes into a TOML literal string).
+write_runner() {
+  local dir=$1
+  if [[ "$dir" == *"'"* ]]; then
+    echo "bench-gate: $dir holds a single quote, so it cannot name the bench runner in a cargo --config value" >&2
+    return 1
+  fi
+  mkdir -p "$dir/bench"
+  cat >"$dir/run-bench" <<'EOF'
+#!/usr/bin/env bash
+# Written by scripts/bench-gate.sh: starts the bench binary $1 from the fixed-length link next to this script.
+set -euo pipefail
+link="$(dirname "$0")/bench/gungraun"
+ln -sfn -- "$1" "$link"
+: >"$(dirname "$0")/bench/started"
+shift
+exec "$link" "$@"
+EOF
+  chmod +x "$dir/run-bench"
+  echo "$dir/run-bench"
+}
+
+# selection_mode: whether this run benchmarks only the packages whose inputs changed (header comment). Prints
+# `affected` in a local run (GITHUB_ACTIONS and GITHUB_JOB both unset or empty) and in a CI run whose GITHUB_EVENT_NAME
+# is pull_request, else `full: <why>`; BENCH_GATE_FULL=1 always gives `full`. Returns 2, saying why on stderr, when
+# BENCH_GATE_FULL is set to anything but 1.
+selection_mode() {
+  local full=${BENCH_GATE_FULL:-} event=${GITHUB_EVENT_NAME:-}
+  if [[ -n "$full" && "$full" != 1 ]]; then
+    echo "bench-gate: BENCH_GATE_FULL=$full is refused: set it to 1 to benchmark every package, or leave it empty" >&2
+    return 2
+  fi
+  if [[ "$full" == 1 ]]; then
+    echo "full: BENCH_GATE_FULL=1"
+  elif [[ -z "${GITHUB_ACTIONS:-}" && -z "${GITHUB_JOB:-}" ]]; then
+    echo affected
+  elif [[ "$event" == pull_request ]]; then
+    echo affected
+  else
+    echo "full: a CI ${event:-run with no event name}${event:+ run}, not a pull request"
+  fi
+}
+
+# read_affected <bench-affected output> <associative array> <working-tree gungraun package>...: checks the output of
+# `cargo xtask bench-affected` (one `run|skip<TAB><package><TAB><why>` line per gungraun package) against the packages
+# given, prints each decision, and sets the array to each skipped package's reason. Returns 1, naming each finding and
+# printing no decision, when a line is malformed or names a package that is not given or is already named, or a given
+# package has no line: the selection is not trusted then.
+read_affected() {
+  local tsv=$1 line package bad=0 re=$'^(run|skip)\t([^\t]+)\t([^\t]+)$'
+  local -n skipped_out=$2
+  shift 2
+  local -A known=() decided=() why=()
+  local -a order=()
+  for package in "$@"; do
+    known[$package]=1
+  done
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ ! "$line" =~ $re ]]; then
+      echo "bench-gate: cargo xtask bench-affected printed a line that is not run|skip, a package and a reason: $line"
+      bad=1
+      continue
+    fi
+    package=${BASH_REMATCH[2]}
+    if [[ -z "${known[$package]:-}" ]]; then
+      echo "bench-gate: cargo xtask bench-affected names $package, which is not a gungraun package of the working tree"
+      bad=1
+    elif [[ -n "${decided[$package]:-}" ]]; then
+      echo "bench-gate: cargo xtask bench-affected names $package twice"
+      bad=1
+    else
+      decided[$package]=${BASH_REMATCH[1]}
+      why[$package]=${BASH_REMATCH[3]}
+      order+=("$package")
+    fi
+  done <"$tsv"
+  for package in "$@"; do
+    if [[ -z "${decided[$package]:-}" ]]; then
+      echo "bench-gate: cargo xtask bench-affected says nothing about $package"
+      bad=1
+    fi
+  done
+  if ((bad)); then return 1; fi
+  skipped_out=()
+  for package in "${order[@]}"; do
+    if [[ "${decided[$package]}" == skip ]]; then
+      echo "bench-gate: $package skipped: ${why[$package]}"
+      # shellcheck disable=SC2034,SC2004 # skipped_out is a nameref to the caller's associative array
+      skipped_out[$package]=${why[$package]}
+    else
+      echo "bench-gate: $package runs: ${why[$package]}"
+    fi
+  done
+}
+
 # Sourced by scripts/tests/bench-gate.test.sh: define the functions above, run nothing.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
@@ -734,6 +900,10 @@ if [[ -n "$only" ]]; then
   only_package "$root" "$only" || exit 2
   echo "bench-gate: restricted to $only (guardrail self-test only)"
 fi
+parallel=$(parallel_jobs) || exit 2
+echo "bench-gate: gungraun runs $parallel benchmarks at a time (--parallel=$parallel)"
+selection="full: restricted to $only"
+if [[ -z "$only" ]]; then selection=$(selection_mode) || exit 2; fi
 work=$(mktemp -d)
 # shellcheck disable=SC2329 # invoked by trap EXIT; shellcheck 0.11 misses trap use when the script ends in exit
 cleanup() {
@@ -742,6 +912,16 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+# The bench runner (header comment), and the check that each cargo bench started its binary through it.
+runner=$(write_runner "$work") || exit 1
+runner_config="target.'cfg(all())'.runner=['$runner']"
+started_through_runner() { # <what>: exits 1 unless the last cargo bench started its binary through the runner
+  if [[ ! -e "$work/bench/started" ]]; then
+    echo "bench-gate: $1 was not started through the gate's runner, so its path is not the fixed one (a target.<triple>.runner in a cargo config wins over the cfg(all()) runner the gate passes)" >&2
+    exit 1
+  fi
+  rm -f -- "$work/bench/started"
+}
 
 # Deliberate removals, read from the working tree: the change that removes a case carries its entry. Read before
 # anything is built, so a malformed file fails at once.
@@ -796,6 +976,25 @@ while IFS= read -r package; do
 done < <(cut -f1 "$noise" | sort -u)
 check_noise "$noise" "$work/noise-declared" || exit 1
 if [[ -n "$only" ]]; then head_packages=("$only"); fi # after the check above, which needs every package
+# The packages whose inputs did not change, skipped at both revisions (header comment); after the checks above, which
+# cover every package.
+declare -A skipped=()
+if [[ "$selection" == affected ]]; then
+  if ! (cd "$root" && cargo run --locked --quiet -p xtask -- bench-affected "$base_rev") >"$work/affected.tsv"; then
+    echo "bench-gate: cannot tell which packages' inputs changed since $base_rev (cargo xtask bench-affected); BENCH_GATE_FULL=1 benchmarks every package" >&2
+    exit 1
+  fi
+  read_affected "$work/affected.tsv" skipped "${head_packages[@]}" || exit 1
+  if ((${#skipped[@]} > 0)); then
+    kept=()
+    for package in "${head_packages[@]}"; do
+      if [[ -z "${skipped[$package]:-}" ]]; then kept+=("$package"); fi
+    done
+    head_packages=("${kept[@]}")
+  fi
+elif [[ -z "$only" ]]; then
+  echo "bench-gate: every package is benchmarked (${selection#full: })"
+fi
 
 git -C "$root" worktree add --quiet --detach "$work/base" "$base_rev"
 base_sha=$(git -C "$work/base" rev-parse --short HEAD)
@@ -818,18 +1017,21 @@ declare -A has_base=() # working-tree package -> 1 when <base-rev> has its bench
 for package in "${base_packages[@]}"; do
   name=${head_name[$package]:-}
   if [[ -n "$only" && "$name" != "$only" ]]; then continue; fi # restricted: built at neither revision
+  if [[ -n "$name" && -n "${skipped[$name]:-}" ]]; then continue; fi # no input changed: built at neither revision
   if [[ -z "$name" ]]; then
     echo "bench-gate: $package has no gungraun bench in the working tree, not compared"
     continue
   fi
   has_base[$name]=1
   echo "bench-gate: baseline $package at $base_sha"
+  say_serial "$name"
   declared_cases "$work/base/${base_dir[$package]}/benches/cases.rs" "$work/$name.base.declared"
   if ! (cd "$work/base" && CARGO_TARGET_DIR="$base_target" CARGO_BUILD_BUILD_DIR="$base_target" \
-    cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base) 2>&1 | tee "$work/$name.base.log"; then
+    cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$(jobs_for "$name")") 2>&1 | tee "$work/$name.base.log"; then
     echo "bench-gate: $package failed to benchmark at $base_rev" >&2
     exit 1
   fi
+  started_through_runner "$package at $base_sha"
   if ! check_run "$package at $base_sha" "$work/$name.base.declared" "$work/$name.base.log"; then
     echo "bench-gate: the run of $package at $base_rev does not match its cases.rs, so nothing could be compared" >&2
     exit 1
@@ -849,10 +1051,12 @@ for package in "${head_packages[@]}"; do
     # No bench at <base-rev>: record a baseline without limits. A failure here is an error (exit 1),
     # never a regression (exit 3).
     echo "bench-gate: $package is new, not compared"
-    if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --save-baseline=base) 2>&1 | tee "$log"; then
+    say_serial "$package"
+    if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --save-baseline=base "--parallel=$(jobs_for "$package")") 2>&1 | tee "$log"; then
       echo "bench-gate: $package (new) failed to benchmark" >&2
       exit 1
     fi
+    started_through_runner "$package (new)"
     if ! check_run "$package (working tree)" "$work/$package.declared" "$log"; then
       incomplete=1
     fi
@@ -867,9 +1071,10 @@ for package in "${head_packages[@]}"; do
     continue
   fi
   echo "bench-gate: compare $package (working tree) against base"
+  say_serial "$package"
   noise_allowances "$package" "$noise"
   dhat_flag=$(dhat_limits_flag "$package" "$noise")
-  if ! (cd "$root" && cargo bench --locked -p "$package" --bench gungraun -- --baseline=base "$dhat_flag") 2>&1 | tee "$log"; then
+  if ! (cd "$root" && cargo bench --locked --config "$runner_config" -p "$package" --bench gungraun -- --baseline=base "$dhat_flag" "--parallel=$(jobs_for "$package")") 2>&1 | tee "$log"; then
     if grep -q 'Gungraun result: Regressed' "$log"; then
       status=3 # a DHAT limit; check_limits names it below
     else
@@ -877,6 +1082,7 @@ for package in "${head_packages[@]}"; do
       exit 1
     fi
   fi
+  started_through_runner "$package (working tree)"
   verdict=0
   judge_run "$package" "$base_sha" "$work/$package.declared" "$work/$package.base.tsv" "$removed" "$log" "$noise" || verdict=$?
   case "$verdict" in
@@ -887,9 +1093,13 @@ for package in "${head_packages[@]}"; do
   esac
   check_worker_calls "$root" "$package" "$root/${head_dir[$package]}/benches/cases.rs" "$GUNGRAUN_HOME/$package/gungraun/benches" || incomplete=1
 done
-# A restricted run says so again in its verdict, so the end of its log does not read as a full comparison.
+# A restricted run, and one that skipped packages, says so again in its verdict, so the end of its log does not read as
+# a full comparison.
 scope=""
 if [[ -n "$only" ]]; then scope=" (restricted to $only)"; fi
+if ((${#skipped[@]} > 0)); then
+  scope=" (skipped, no input changed: $(printf '%s\n' "${!skipped[@]}" | sort | paste -sd, - | sed 's/,/, /g'))"
+fi
 if ((status == 3)); then
   echo "bench-gate: REGRESSION against $base_rev$scope" >&2
 fi

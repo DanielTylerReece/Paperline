@@ -102,6 +102,23 @@ pub fn block_on<F: std::future::Future>(rt: &tokio::runtime::Runtime, fut: F) ->
 /// rules above apply to DHAT. Other cases and crates are unchanged. divan measures wall time,
 /// which already includes the wait.
 ///
+/// **Group setup (gungraun only).** A case list may start with `group_setup: <expr>;`. gungraun
+/// evaluates the expression once, before the first case, in a native process of the bench
+/// binary (no Valgrind; the inherited environment, where the cases' Valgrind processes get a
+/// cleared one); divan never evaluates it. Use it to prepare on-disk state that the cases'
+/// setups would otherwise build in whichever case's Valgrind process came first: building there
+/// leaves that process's heap in another state, and its counts move with it (Task G12c measured
+/// 1,709 against 1,800 instructions for one case), and under `--parallel` which processes build
+/// becomes a matter of timing. A case's setup must still be able to build the state itself
+/// (divan, or a fixture the group setup left incomplete), so the group setup only makes sure it
+/// never has to under gungraun. Nothing it does is measured.
+///
+/// **Group teardown (gungraun only).** After the group setup, or first without one, a list may
+/// have `group_teardown: <expr>;`: gungraun evaluates it once, natively, after the last case
+/// (when every case ran without an error), and divan never does. Use it to remove what the group
+/// setup left that the next run rebuilds anyway (pl-logic removes its fixture root from `/tmp`,
+/// which is memory on many systems).
+///
 /// Every gungraun case also runs DHAT. Each case `id` prints as `gungraun::benches::id case`
 /// (`cargo xtask bench-cases`, `scripts/bench-gate.sh`).
 #[macro_export]
@@ -217,9 +234,14 @@ macro_rules! benches {
             .tool(gungraun::Dhat::default().frames([$worker]))
     };
 
-    (@main divan $($id:ident)+) => {};
-    (@main gungraun $($id:ident)+) => {
-        gungraun::library_benchmark_group!(name = benches, benchmarks = [$($id),+]);
+    (@main divan [$($group_setup:expr)?] [$($group_teardown:expr)?] $($id:ident)+) => {};
+    (@main gungraun [$($group_setup:expr)?] [$($group_teardown:expr)?] $($id:ident)+) => {
+        gungraun::library_benchmark_group!(
+            name = benches,
+            $(setup = $group_setup,)?
+            $(teardown = $group_teardown,)?
+            benchmarks = [$($id),+]
+        );
         gungraun::main!(
             config = gungraun::LibraryBenchmarkConfig::default().tool(gungraun::Dhat::default()),
             library_benchmark_groups = benches
@@ -235,9 +257,22 @@ macro_rules! benches {
         }
     };
     // Each case is expanded on its own (not recursively), so the macro recursion depth does not
-    // grow with the number of cases.
+    // grow with the number of cases. A list may start with `group_setup: <expr>;`, then
+    // `group_teardown: <expr>;` (doc comment).
+    ($h:ident; group_setup: $group_setup:expr; group_teardown: $group_teardown:expr; $( $id:ident => $path:path { $($case:tt)* } )+ ) => {
+        $( $crate::benches!(@case $h $id $path { $($case)* }); )+
+        $crate::benches!(@main $h [$group_setup] [$group_teardown] $($id)+);
+    };
+    ($h:ident; group_setup: $group_setup:expr; $( $id:ident => $path:path { $($case:tt)* } )+ ) => {
+        $( $crate::benches!(@case $h $id $path { $($case)* }); )+
+        $crate::benches!(@main $h [$group_setup] [] $($id)+);
+    };
+    ($h:ident; group_teardown: $group_teardown:expr; $( $id:ident => $path:path { $($case:tt)* } )+ ) => {
+        $( $crate::benches!(@case $h $id $path { $($case)* }); )+
+        $crate::benches!(@main $h [] [$group_teardown] $($id)+);
+    };
     ($h:ident; $( $id:ident => $path:path { $($case:tt)* } )+ ) => {
         $( $crate::benches!(@case $h $id $path { $($case)* }); )+
-        $crate::benches!(@main $h $($id)+);
+        $crate::benches!(@main $h [] [] $($id)+);
     };
 }
