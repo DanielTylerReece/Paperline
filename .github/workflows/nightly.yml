@@ -208,8 +208,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-logic --lib --tests
       - name: ThreadSanitizer, pl-store
+        # --test first_open: the process's first SQLite connections, opened on several threads at once (G44).
         if: ${{ !cancelled() }}
-        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib --test first_open
       - name: ThreadSanitizer, pl-sync
         # --lib and every integration test target, read from cargo metadata so a new test file is included without
         # editing this list. The log captures run as parallel threads of one process here (official.rs included): the
