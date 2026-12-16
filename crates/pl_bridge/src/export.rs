@@ -320,8 +320,8 @@ pub struct ExportControllerRust {
 
 impl Drop for ExportControllerRust {
     /// The app quits (the singletons go before `core_shutdown`): a running export stops at its next
-    /// page and removes its `.part` files (E15 review I2). Documented residual: `core_shutdown`
-    /// waits only a moment for it, so a page that takes longer to draw can leave `.part` files.
+    /// page and removes its `.part` files (E15 review I2). `core_shutdown` waits only a moment for
+    /// it; then it removes the files of a page that takes longer itself (`export::abandon`).
     fn drop(&mut self) {
         self.control.stop();
     }
@@ -1840,6 +1840,52 @@ mod tests {
             "the run stopped at a page boundary"
         );
         assert_eq!(names(&out), Vec::<String>::new());
+    }
+
+    #[test]
+    fn quitting_during_a_long_page_leaves_no_file_and_keeps_finished_ones() {
+        // E15 re-review R2: a page at 600 dpi takes longer than the moment core_shutdown waits.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        app_core::install(Arc::clone(&core));
+        let doc = notebook(116, 12, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // A finished export.
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(
+                &[doc.id],
+                Format::Svg,
+                Some(vec![0, 1]),
+                out.join("done.svg"),
+            ),
+        );
+        assert_eq!(end(run), (true, "exported"));
+        let done = ["done-001.svg", "done-002.svg"];
+        assert_eq!(names(&out), done);
+        // One that is at its second page.
+        let mut long = request(&[doc.id], Format::Png, None, out.join("notes.png"));
+        long.dpi = crate::logic::export::MAX_DPI;
+        let (run, _notifier, _wake, control) = run_of(&core, long);
+        let mut controller = ExportControllerRust::default();
+        controller.control = control;
+        let (tx, ended) = crossbeam_channel::bounded(1);
+        core.rt.spawn_blocking(move || {
+            let _ = tx.send(end(run));
+        });
+        let deadline = Instant::now() + WAIT;
+        while !out.join("notes-002.png.part").exists() {
+            assert!(Instant::now() < deadline, "no second page");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // What main.cpp does: the singletons go, then the core stops, then the process ends.
+        drop(controller);
+        crate::ffi_core::core_shutdown();
+        assert_eq!(names(&out), done, "at the end of the process");
+        assert_eq!(ended.recv_timeout(WAIT).unwrap(), (false, "cancelled"));
+        assert_eq!(names(&out), done);
     }
 
     #[test]

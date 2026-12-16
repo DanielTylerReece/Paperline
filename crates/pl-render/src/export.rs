@@ -228,7 +228,7 @@ pub fn render_page_cpu(
 /// [`render_page_cpu`] (also a dpi of 0, a PNG over 36 Mi pixels, a destination without a file
 /// name, and for PDF a session password over 127 bytes that `keep_password` asks to keep: a
 /// `MuPdf` error whose message starts with "this password cannot be kept on export", the text
-/// the UI matches). The call's `.part` files are removed before it returns an error.
+/// the UI matches); `Cancelled` also after [`abandon`]. The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -246,6 +246,23 @@ pub fn export(
     }
 }
 
+/// Stops every export of this process for good, as the app quits: removes every output file that is
+/// not complete yet, the one being written included, and lets no export create or name a file any
+/// more (it ends with [`RenderError::Cancelled`]). A page set is complete as a whole, so either all
+/// of its files stay or none. Files of finished exports, and files an unfinished one was to replace,
+/// stay as they are. It does not wait for an export that is drawing: the process may end right
+/// after it. Only a crash or a kill leaves `.part` files behind.
+///
+/// Files on a disk that hangs make it wait as long as any other file operation would.
+pub fn abandon() {
+    place::abandon();
+}
+
+/// Lets exports write files again after [`abandon`] (a core that starts again in the same process).
+pub fn resume() {
+    place::resume();
+}
+
 /// Writes `files` (`(name in the bundle, file on disk)`, in the given order) into a `.rmdoc`
 /// bundle at `dest` (spec §8.10, EXP-05): the files' bytes unchanged, through
 /// `pl_format::rmdoc`; the path written. Before anything is read, the total size and count are
@@ -256,7 +273,7 @@ pub fn export(
 ///
 /// # Errors
 ///
-/// `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
+/// `Cancelled` after [`abandon`]; `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
 /// read or a bundle that cannot be written; `Format` for a name `pl_format::rmdoc` refuses;
 /// `MuPdf` for a destination without a file name.
 pub fn export_rmdoc(

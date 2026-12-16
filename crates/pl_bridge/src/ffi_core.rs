@@ -113,6 +113,7 @@ fn core_start(cfg: &CoreStartConfig) -> CoreStartResult {
     match Core::start(config) {
         Ok(core) => {
             let reopen = reopen_list(&core);
+            pl_render::export::resume();
             app_core::install(core);
             CoreStartResult {
                 ok: true,
@@ -128,9 +129,11 @@ fn core_start(cfg: &CoreStartConfig) -> CoreStartResult {
     }
 }
 
-fn core_shutdown() {
+pub(crate) fn core_shutdown() {
     if let Some(core) = app_core::take() {
         core.shutdown(Duration::from_millis(500));
+        // An export that still draws goes on until the process ends: its files go now (E15).
+        pl_render::export::abandon();
     }
 }
 

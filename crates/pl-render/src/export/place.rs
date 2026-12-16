@@ -20,12 +20,13 @@
     )
 )]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use crate::error::RenderError;
@@ -63,16 +64,51 @@ impl FileIdentity {
     }
 }
 
-/// A file this export created: first its `.part`, later the name it got. Dropping it removes the
-/// file (an error, a cancel, a panic), unless [`Part::keep`] was called.
-pub(crate) struct Part {
-    /// Where the file is now; `None` once it is kept.
-    at: Option<PathBuf>,
+/// The output files this process is writing: each a `.part` or, in a page set that is being named,
+/// already under its name. A file leaves the list when its output is complete. So when the app quits
+/// while an export draws, [`abandon`] knows every unfinished file (E15 re-review R2).
+struct Live {
+    /// The app quits: nothing is created or named any more.
+    closed: bool,
+    /// The last number given.
+    last: u64,
+    files: BTreeMap<u64, PathBuf>,
 }
+
+static LIVE: Mutex<Live> = Mutex::new(Live {
+    closed: false,
+    last: 0,
+    files: BTreeMap::new(),
+});
+
+/// The list, locked. Every step that creates, names or removes an output file holds the lock, so
+/// `abandon` never meets one halfway. No [`Part`] may be dropped meanwhile: its `Drop` locks too.
+fn live() -> MutexGuard<'static, Live> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// See `crate::export::abandon`.
+pub(crate) fn abandon() {
+    let mut live = live();
+    live.closed = true;
+    for at in std::mem::take(&mut live.files).into_values() {
+        let _ = std::fs::remove_file(at);
+    }
+}
+
+/// See `crate::export::resume`.
+pub(crate) fn resume() {
+    live().closed = false;
+}
+
+/// A file this export created, by its number in the list of [`Live`] files. Dropping it removes the
+/// file (an error, a cancel, a panic) unless its output was completed.
+pub(crate) struct Part(u64);
 
 impl Drop for Part {
     fn drop(&mut self) {
-        if let Some(at) = &self.at {
+        let mut live = live();
+        if let Some(at) = live.files.remove(&self.0) {
             let _ = std::fs::remove_file(at);
         }
     }
@@ -86,9 +122,13 @@ fn no_file_name() -> RenderError {
 impl Part {
     /// A new, empty file beside `dest`: `<name>.part`, or `<name>.2.part`, `<name>.3.part`, …
     /// while that exists (a browser names an unfinished download the same way: it is never opened
-    /// or replaced).
+    /// or replaced). `Cancelled` after [`abandon`].
     pub(crate) fn create(dest: &Path) -> Result<(Part, File), RenderError> {
         let name = dest.file_name().ok_or_else(no_file_name)?;
+        let mut live = live();
+        if live.closed {
+            return Err(RenderError::Cancelled);
+        }
         let mut n = 1_u64;
         loop {
             let mut part = name.to_owned();
@@ -98,7 +138,12 @@ impl Part {
             part.push(".part");
             let at = dest.with_file_name(part);
             match OpenOptions::new().write(true).create_new(true).open(&at) {
-                Ok(file) => return Ok((Part { at: Some(at) }, file)),
+                Ok(file) => {
+                    live.last += 1;
+                    let id = live.last;
+                    live.files.insert(id, at);
+                    return Ok((Part(id), file));
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
                 Err(e) => return Err(e.into()),
             }
@@ -107,32 +152,39 @@ impl Part {
 
     /// Names the complete file `dest` and keeps it; its path. A file that has the name is replaced
     /// only when it is `agreed`, the one the user said yes to; beside any other (one that came
-    /// since, one swapped for another) the export takes the next free name.
+    /// since, one swapped for another) the export takes the next free name. `Cancelled` after
+    /// [`abandon`].
     pub(crate) fn finish(
         self,
         dest: &Path,
         agreed: Option<FileIdentity>,
     ) -> Result<PathBuf, RenderError> {
+        let mut live = live();
         // Looked at immediately before the rename: what is left is the instant between the two.
-        if agreed.is_some() && FileIdentity::of(dest) == agreed {
-            self.replace(dest)
+        let path = if agreed.is_some() && FileIdentity::of(dest) == agreed {
+            std::fs::rename(live.at(self.0)?, dest)?;
+            dest.to_path_buf()
         } else {
-            self.place(dest)
-        }
+            live.place(self.0, dest)?
+        };
+        // Complete, under the same lock as its name: `abandon` never removes it, nor what it
+        // replaced with it.
+        live.files.remove(&self.0);
+        Ok(path)
+    }
+}
+
+impl Live {
+    /// Where file `id` is now; `Cancelled` when [`abandon`] removed it.
+    fn at(&self, id: u64) -> Result<&Path, RenderError> {
+        self.files
+            .get(&id)
+            .map(PathBuf::as_path)
+            .ok_or(RenderError::Cancelled)
     }
 
-    /// Gives the file the name `dest` and keeps it, replacing the file that has the name.
-    fn replace(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
-        if let Some(at) = &self.at {
-            std::fs::rename(at, dest)?;
-        }
-        self.at = None;
-        Ok(dest.to_path_buf())
-    }
-
-    /// Gives the file the name `dest`, or the next free one (`<stem> (2).<extension>`, …), and
-    /// keeps it; its path.
-    fn place(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
+    /// Gives file `id` the name `dest`, or the next free one (`<stem> (2).<extension>`, …); its path.
+    fn place(&mut self, id: u64, dest: &Path) -> Result<PathBuf, RenderError> {
         let stem = dest.file_stem().ok_or_else(no_file_name)?;
         let (base, mut n) = numbered(stem);
         loop {
@@ -142,59 +194,45 @@ impl Part {
                 name.push(extension);
             }
             let path = dest.with_file_name(name);
-            match self.rename_new(&path) {
-                Ok(()) => {
-                    self.at = None;
-                    return Ok(path);
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(e.into()),
+            if self.rename_new(id, &path)? {
+                return Ok(path);
             }
+            n += 1;
         }
     }
 
-    /// Gives the file the name `to` unless something has that name (`AlreadyExists`): decided by
-    /// the file system in one step, so a name taken a moment ago is seen.
-    fn rename_new(&mut self, to: &Path) -> io::Result<()> {
-        let Some(from) = &self.at else {
-            return Ok(());
-        };
-        match std::fs::hard_link(from, to) {
+    /// Gives file `id` the name `to`; `false` when something has that name: decided by the file
+    /// system in one step, so a name taken a moment ago is seen.
+    fn rename_new(&mut self, id: u64, to: &Path) -> Result<bool, RenderError> {
+        let from = self.at(id)?.to_path_buf();
+        match std::fs::hard_link(&from, to) {
             Ok(()) => {
                 // Two names for one file: the old one goes.
-                if let Some(old) = self.at.replace(to.to_path_buf()) {
-                    let _ = std::fs::remove_file(old);
-                }
-                Ok(())
+                self.files.insert(id, to.to_path_buf());
+                let _ = std::fs::remove_file(from);
+                Ok(true)
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             // No hard links here (FAT, exFAT, some network and FUSE file systems).
-            Err(_) => self.rename_over_placeholder(to),
+            Err(_) => self.rename_over_placeholder(id, to),
         }
     }
 
-    /// [`Part::rename_new`] without hard links: `to` is created as a new empty file, which fails
+    /// [`Live::rename_new`] without hard links: `to` is created as a new empty file, which fails
     /// when it exists, and the file is renamed over that placeholder of its own.
-    fn rename_over_placeholder(&mut self, to: &Path) -> io::Result<()> {
-        let Some(from) = &self.at else {
-            return Ok(());
-        };
-        drop(OpenOptions::new().write(true).create_new(true).open(to)?);
-        match std::fs::rename(from, to) {
-            Ok(()) => {
-                self.at = Some(to.to_path_buf());
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(to);
-                Err(e)
-            }
+    fn rename_over_placeholder(&mut self, id: u64, to: &Path) -> Result<bool, RenderError> {
+        let from = self.at(id)?;
+        match OpenOptions::new().write(true).create_new(true).open(to) {
+            Ok(placeholder) => drop(placeholder),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e.into()),
         }
-    }
-
-    /// The file stays; its path.
-    fn keep(mut self) -> PathBuf {
-        self.at.take().unwrap_or_default()
+        if let Err(e) = std::fs::rename(from, to) {
+            let _ = std::fs::remove_file(to);
+            return Err(e.into());
+        }
+        self.files.insert(id, to.to_path_buf());
+        Ok(true)
     }
 }
 
@@ -222,7 +260,8 @@ fn with_number(base: &OsStr, n: u64) -> OsString {
 /// Names the page files `parts` (in page order) `<stem>-<NNN>.<extension>` in `dest`'s folder,
 /// `NNN` the 1-based page number with at least `digits` digits, and keeps them; their paths. When
 /// any `<stem>-<digits>.<extension>` exists the whole set takes the next free `<stem> (2)`, `(3)`,
-/// …: never a mix with the pages of another export. On an error every part is removed.
+/// …: never a mix with the pages of another export. On an error every part is removed, and after
+/// [`abandon`] the set is `Cancelled` as a whole.
 pub(crate) fn place_pages(
     parts: Vec<Part>,
     dest: &Path,
@@ -241,7 +280,7 @@ pub(crate) fn place_pages(
 /// [`place_pages`] for the sets `base`, `base (2)`, … from number `n` on, of which `taken` exist
 /// as far as is known: one that turns out to be taken (a file that came since) is skipped too.
 fn place_pages_past(
-    mut parts: Vec<Part>,
+    parts: Vec<Part>,
     dest: &Path,
     extension: &str,
     digits: usize,
@@ -252,20 +291,26 @@ fn place_pages_past(
         while taken.contains(&n) {
             n += 1;
         }
-        for (i, part) in parts.iter_mut().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let mut name = with_number(&base, n);
             name.push(format!("-{:0digits$}.{extension}", i + 1));
-            match part.rename_new(&dest.with_file_name(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    // The pages named so far move on with the rest.
-                    n += 1;
-                    continue 'sets;
-                }
-                Err(e) => return Err(e.into()),
+            // Locked for one page at a time: a set can be long, and quitting waits for the lock.
+            if !live().rename_new(part.0, &dest.with_file_name(name))? {
+                // The pages named so far move on with the rest.
+                n += 1;
+                continue 'sets;
             }
         }
-        return Ok(parts.into_iter().map(Part::keep).collect());
+        // The whole set is complete at once, or (the app quits) none of it.
+        let mut live = live();
+        let paths = parts
+            .iter()
+            .map(|part| live.at(part.0).map(Path::to_path_buf))
+            .collect::<Result<Vec<_>, _>>()?;
+        for part in &parts {
+            live.files.remove(&part.0);
+        }
+        return Ok(paths);
     }
 }
 
@@ -357,8 +402,8 @@ mod tests {
         let dest = dir.path().join("a.pdf");
         drop(part(&dest, b"one"));
         assert!(names(dir.path()).is_empty());
-        assert_eq!(part(&dest, b"one").place(&dest).unwrap(), dest);
-        let second = part(&dest, b"two").place(&dest).unwrap();
+        assert_eq!(part(&dest, b"one").finish(&dest, None).unwrap(), dest);
+        let second = part(&dest, b"two").finish(&dest, None).unwrap();
         assert_eq!(second, dir.path().join("a (2).pdf"));
         let agreed = FileIdentity::of(&dest);
         assert_eq!(part(&dest, b"three").finish(&dest, agreed).unwrap(), dest);
@@ -369,7 +414,7 @@ mod tests {
         let bare = dir.path().join("README");
         std::fs::write(&bare, b"mine").unwrap();
         assert_eq!(
-            part(&bare, b"x").place(&bare).unwrap(),
+            part(&bare, b"x").finish(&bare, None).unwrap(),
             dir.path().join("README (2)")
         );
     }
@@ -418,7 +463,7 @@ mod tests {
         let dest = dir.path().join("a.pdf");
         std::os::unix::fs::symlink(dir.path().join("nowhere"), &dest).unwrap();
         assert_eq!(
-            part(&dest, b"x").place(&dest).unwrap(),
+            part(&dest, b"x").finish(&dest, None).unwrap(),
             dir.path().join("a (2).pdf")
         );
         assert!(!dir.path().join("nowhere").exists());
@@ -429,24 +474,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mine, free) = (dir.path().join("mine.pdf"), dir.path().join("free.pdf"));
         std::fs::write(&mine, b"mine").unwrap();
-        let mut p = part(&mine, b"new");
-        assert_eq!(
-            p.rename_over_placeholder(&mine).unwrap_err().kind(),
-            ErrorKind::AlreadyExists
-        );
+        let p = part(&mine, b"new");
+        assert!(!live().rename_over_placeholder(p.0, &mine).unwrap());
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
-        p.rename_over_placeholder(&free).unwrap();
-        assert_eq!(p.keep(), free);
+        assert!(live().rename_over_placeholder(p.0, &free).unwrap());
         assert_eq!(std::fs::read(&free).unwrap(), b"new");
         assert_eq!(names(dir.path()), ["free.pdf", "mine.pdf"]);
+        // Named, and not complete yet (a page of a set): it goes with the rest.
+        drop(p);
+        assert_eq!(names(dir.path()), ["mine.pdf"]);
         // A rename that fails takes its placeholder away again.
-        let mut gone = part(&mine, b"lost");
+        let gone = part(&mine, b"lost");
         std::fs::remove_file(dir.path().join("mine.pdf.part")).unwrap();
-        assert!(
-            gone.rename_over_placeholder(&dir.path().join("x.pdf"))
-                .is_err()
-        );
-        assert_eq!(names(dir.path()), ["free.pdf", "mine.pdf"]);
+        let failed = live().rename_over_placeholder(gone.0, &dir.path().join("x.pdf"));
+        assert!(failed.is_err());
+        assert_eq!(names(dir.path()), ["mine.pdf"]);
     }
 
     #[test]

@@ -873,6 +873,16 @@ macro_rules! cases {
                 },
                 run: |s: &(tempfile::TempDir, Vec<(String, std::path::PathBuf)>, std::path::PathBuf, Option<pl_render::export::FileIdentity>)| pl_render::export::export_rmdoc(&s.1, &s.2, s.3),
             }
+            // Nothing is being written (the usual quit): the list is locked, closed and opened again, so
+            // the other export cases of this process still run.
+            export_abandon => pl_render::export::abandon {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::export::abandon(); pl_render::export::resume() },
+            }
+            export_resume => pl_render::export::resume {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::export::resume() },
+            }
             // The identity of one existing file (two stat calls).
             export_file_identity_of => pl_render::export::FileIdentity::of {
                 setup: { let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("notes.pdf"); std::fs::write(&path, b"synthetic").unwrap(); (dir, path) },
