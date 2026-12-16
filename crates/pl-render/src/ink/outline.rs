@@ -2553,12 +2553,13 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 48, ..proptest::prelude::ProptestConfig::default() })]
 
-        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no area
-        /// twice farther than lyon's tolerance from the outline it was given (lyon takes a vertex
-        /// within half its tolerance of an edge to lie on it, and may cover that sliver twice: its
-        /// designed tolerance, accepted in G20; the soak saw it in 1 of 40,000 walks), leaves no
-        /// hole within `r_min − 0.75` of the centreline (the brief's margin, three tolerances),
-        /// never reaches further than [`reach_bound`] from it, and is a valid mesh.
+        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no
+        /// 0.25 grid cell twice whose centre lies farther than lyon's tolerance from the outline it
+        /// was given ([`fault_counts`]; lyon takes a vertex within half its tolerance of an edge to
+        /// lie on it, and may cover that sliver twice: its designed tolerance, accepted in G20; the
+        /// soak saw it in 1 of 40,000 walks), leaves no hole within `r_min − 0.75` of the
+        /// centreline (the brief's margin, three tolerances), never reaches further than
+        /// [`reach_bound`] from it, and is a valid mesh.
         #[test]
         fn random_strokes_fill_without_holes_overlap_or_overreach(
             steps in proptest::collection::vec((-4.0f32..4.0, -4.0f32..4.0), 1..16),
@@ -2572,18 +2573,12 @@ mod tests {
             let (v, ix, _) = fill_all(g.clone(), tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
-            let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
+            let (_, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
             proptest::prop_assert_eq!(holes, 0);
-            if twice > 0 {
-                // Every corner of every area covered twice lies within lyon's tolerance (plus f32
-                // rounding) of the outline.
-                let outline = outline_subpaths(&g, tol).unwrap_or_default();
-                let near = f64::from(sane_tolerance(tol)) + 2e-4;
-                for &q in overlaps(&v, &ix).iter().flatten() {
-                    let d = distance_to_outline(&outline, q);
-                    proptest::prop_assert!(d <= near, "{:?} covered twice, {} from the outline", q, d);
-                }
-            }
+            // Cell centres, not the corners of the overlaps: lyon's vertices all lie on the outline,
+            // so a triangle drawn twice or inside another has its corners there however deep it is.
+            let f = fault_counts(&g, tol, reach, Limits::DEFAULT);
+            proptest::prop_assert_eq!(f.twice, 0, "{:?}", f);
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
@@ -2652,8 +2647,7 @@ mod tests {
 
     mod fill_checks;
     use fill_checks::{
-        SplitMix, distance_to_outline, monotone_polygon, outline_subpaths, overlaps,
-        polygon_fill_faults, subpath_points,
+        SplitMix, fault_counts, monotone_polygon, polygon_fill_faults, subpath_points,
     };
 
     proptest::proptest! {

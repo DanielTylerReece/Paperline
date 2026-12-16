@@ -150,7 +150,7 @@ fn a_fold_disc_covers_the_whole_circle_of_its_point() {
 /// The regions covered twice by the triangles `ix` over `v`: the intersection of every pair
 /// of triangles whose boxes overlap (Sutherland–Hodgman in f64), keeping those of positive
 /// area. Triangles sharing an edge or a corner meet in no area.
-pub(super) fn overlaps(v: &[InkVertex], ix: &[u16]) -> Vec<Vec<[f64; 2]>> {
+fn overlaps(v: &[InkVertex], ix: &[u16]) -> Vec<Vec<[f64; 2]>> {
     let tris: Vec<[[f64; 2]; 3]> = ix
         .chunks(3)
         .map(|t| {
@@ -222,7 +222,7 @@ fn polygon_area(poly: &[[f64; 2]]) -> f64 {
 }
 
 /// The distance from `q` to the nearest edge of the closed subpaths `paths`.
-pub(super) fn distance_to_outline(paths: &[Vec<[f32; 2]>], q: [f64; 2]) -> f64 {
+fn distance_to_outline(paths: &[Vec<[f32; 2]>], q: [f64; 2]) -> f64 {
     paths
         .iter()
         .flat_map(|poly| (0..poly.len()).map(move |i| (poly[i], poly[(i + 1) % poly.len()])))
@@ -1194,9 +1194,9 @@ fn try_prepared(g: &StrokeGeom, tol: f32) -> Option<Work> {
 /// within the band above; and cells the capsules' union covers but the outline does not (the
 /// shape question G37, decided with device captures).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Faults {
+pub(super) struct Faults {
     invalid: bool,
-    twice: usize,
+    pub(super) twice: usize,
     dropped: usize,
     twice_near_edges: usize,
     dropped_near_edges: usize,
@@ -1237,23 +1237,29 @@ fn stroke_faults(g: StrokeGeom, tol: f32, reach: f32) -> Option<String> {
 
 /// [`stroke_faults`] with explicit limits.
 fn stroke_faults_with(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Option<String> {
-    fault_counts(g, tol, reach, limits).describe(reach)
+    fault_counts(&g, tol, reach, limits).describe(reach)
 }
 
-/// The checks on the fill of `g` at `tol`, on a 0.25 grid over its centreline's box widened by
-/// `reach`: each cell's triangles, its winding in the outline lyon was given, and (for a cell
-/// that fails either) its distance to that outline's nearest edge ([`Faults`]).
-fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+/// What is wrong with the fill of `g` at `tol` as `limits` make it ([`mesh_faults`]).
+pub(super) fn fault_counts(g: &StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+    let (v, ix, _) = fill_all_with(g.clone(), tol, limits);
+    mesh_faults(g, tol, reach, &v, &ix)
+}
+
+/// The checks on the triangles `ix` over `v` as the fill of `g` at `tol`, on a 0.25 grid over its
+/// centreline's box widened by `reach`: each cell's triangles, its winding in the outline lyon was
+/// given, and (for a cell that fails either) its distance to that outline's nearest edge
+/// ([`Faults`]).
+fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]) -> Faults {
     let segs: Vec<([f32; 2], [f32; 2], f32, f32)> =
         g.segs.iter().map(|s| (s.p0, s.p1, s.r0, s.r1)).collect();
     let mut pts: Vec<[f32; 2]> = g.segs.iter().map(|s| s.p0).collect();
     if let Some(last) = g.segs.last() {
         pts.push(last.p1);
     }
-    let outline = outline_subpaths(&g, tol).unwrap_or_default();
+    let outline = outline_subpaths(g, tol).unwrap_or_default();
     // lyon's tolerance, plus f32 rounding at page scale.
     let near = f64::from(sane_tolerance(tol)) + 2e-4;
-    let (v, ix, _) = fill_all_with(g, tol, limits);
     if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
         return Faults {
             invalid: true,
@@ -1398,8 +1404,44 @@ fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f
     toward >= w.unsigned_abs() as usize
 }
 
+/// The oracle (and with it the outline proptest) sees a triangle drawn twice deep inside the
+/// stroke. Its corners, as every vertex lyon emits, lie on the outline, so the proptest's check
+/// before G20b (each corner of each overlap within lyon's tolerance of the outline) passed it.
+#[test]
+fn a_triangle_drawn_twice_is_a_fault_although_its_corners_lie_on_the_outline() {
+    let (_, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, true);
+    let reach = reach_bound(&g, G20_R0 + G20_TAPER, G20_TOL);
+    let (v, ix, _) = fill_all(g.clone(), G20_TOL);
+    let clean = mesh_faults(&g, G20_TOL, reach, &v, &ix);
+    assert_eq!(clean.describe(reach), None, "the premise: an exact fill");
+    let outline = outline_subpaths(&g, G20_TOL).unwrap();
+    let corners = |t: &[u16]| [0, 1, 2].map(|k| v[usize::from(t[k])].p0.map(f64::from));
+    let depth = |t: &[u16]| {
+        let [a, b, c] = corners(t);
+        let centre = [0, 1].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+        distance_to_outline(&outline, centre)
+    };
+    let deepest = ix
+        .chunks(3)
+        .max_by(|a, b| depth(a).total_cmp(&depth(b)))
+        .unwrap();
+    let mut doubled = ix.clone();
+    doubled.extend_from_slice(deepest);
+    for q in corners(deepest) {
+        let d = distance_to_outline(&outline, q);
+        assert!(
+            d < 1e-5,
+            "the premise: corner {q:?} is {d} from the outline"
+        );
+    }
+    let f = mesh_faults(&g, G20_TOL, reach, &v, &doubled);
+    assert!(f.twice > 0 && f.describe(reach).is_some(), "{f:?}");
+    // Nothing else differs from the clean fill.
+    assert_eq!(Faults { twice: 0, ..f }, clean);
+}
+
 /// The subpaths of `g`'s whole outline at `tol` as the fill builds it (`None` for a dot).
-pub(super) fn outline_subpaths(g: &StrokeGeom, tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
+fn outline_subpaths(g: &StrokeGeom, tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
     let w = try_prepared(g, tol)?;
     let end = End::from(g.cap);
     let m = w.kept.len().checked_sub(1)?;
@@ -1490,7 +1532,7 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         t[2] += u64::from(discs.first() == Some(&true) || discs.last() == Some(&true));
         let what = format!("{}; {:?}, tol {tol}, {:?}", CLASSES[class], g.cap, g.segs);
         sweeps::take();
-        let f = fault_counts(g, tol, reach, Limits::DEFAULT);
+        let f = fault_counts(&g, tol, reach, Limits::DEFAULT);
         record(t, &|| what.clone());
         t[4] += u64::from(f.twice > 0);
         t[5] += u64::from(f.dropped > 0);
