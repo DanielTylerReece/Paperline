@@ -141,7 +141,7 @@ macro_rules! cases {
                     // The 2,400-page document goes in with SQL, not apply_generation: a writer job run in setup
                     // would be counted with the measured one (worker:).
                     drop(pl_store::catalogue::StoreHandle::open(&paths).unwrap());
-                    let mut conn = rusqlite::Connection::open(&paths.catalogue).unwrap();
+                    let mut conn = pl_store::sqlite::open(&paths.catalogue, rusqlite::OpenFlags::default()).unwrap();
                     let tx = conn.transaction().unwrap();
                     tx.execute("INSERT INTO documents (id, index_hash, name, file_type, page_count) VALUES (?1, ?2, 'Big', 1, 2400)", rusqlite::params![uuid::Uuid::from_u128(1).as_bytes(), pl_format::ids::Hash::of(b"big").0]).unwrap();
                     for i in 0..2400u32 { tx.execute("INSERT INTO pages (doc_id, ord, page_id, idx) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![uuid::Uuid::from_u128(1).as_bytes(), i, uuid::Uuid::from_u128(u128::from(i)).as_bytes(), format!("a{i:06}")]).unwrap(); }
@@ -162,7 +162,7 @@ macro_rules! cases {
                     // The documents go in with SQL, not apply_generation: a writer job run in setup would be
                     // counted with the measured one (worker:).
                     drop(pl_store::catalogue::StoreHandle::open(&paths).unwrap());
-                    let mut conn = rusqlite::Connection::open(&paths.catalogue).unwrap();
+                    let mut conn = pl_store::sqlite::open(&paths.catalogue, rusqlite::OpenFlags::default()).unwrap();
                     let tx = conn.transaction().unwrap();
                     for i in 1..=1000u128 { tx.execute("INSERT INTO documents (id, index_hash, name, size_bytes, modified_ms) VALUES (?1, ?2, ?3, 300, 1700000000000)", rusqlite::params![uuid::Uuid::from_u128(i).as_bytes(), pl_format::ids::Hash::of(&i.to_le_bytes()).0, format!("Doc {i}")]).unwrap(); }
                     tx.execute("INSERT INTO root (id, hash, generation, index_schema, fetched_ms) VALUES (1, ?1, 1, 4, 1)", [pl_format::ids::Hash::of(b"root").0]).unwrap();
@@ -181,7 +181,7 @@ macro_rules! cases {
                     // The documents go in with SQL, not apply_generation: a writer job run in setup would be
                     // counted with the measured one (worker:).
                     drop(pl_store::catalogue::StoreHandle::open(&paths).unwrap());
-                    let mut conn = rusqlite::Connection::open(&paths.catalogue).unwrap();
+                    let mut conn = pl_store::sqlite::open(&paths.catalogue, rusqlite::OpenFlags::default()).unwrap();
                     let tx = conn.transaction().unwrap();
                     for i in 1..=1000u128 { tx.execute("INSERT INTO documents (id, index_hash, name, size_bytes, modified_ms) VALUES (?1, ?2, ?3, 300, 1700000000000)", rusqlite::params![uuid::Uuid::from_u128(i).as_bytes(), pl_format::ids::Hash::of(&i.to_le_bytes()).0, format!("Doc {i}")]).unwrap(); }
                     tx.execute("INSERT INTO root (id, hash, generation, index_schema, fetched_ms) VALUES (1, ?1, 1, 4, 1)", [pl_format::ids::Hash::of(b"root").0]).unwrap();

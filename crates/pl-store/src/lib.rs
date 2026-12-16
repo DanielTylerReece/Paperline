@@ -24,3 +24,5 @@ pub mod error;
 pub(crate) mod fsutil;
 pub mod paths;
 pub mod settings;
+#[doc(hidden)]
+pub mod sqlite;

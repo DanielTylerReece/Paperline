@@ -24,6 +24,7 @@ use super::{
 };
 use crate::error::StoreError;
 use crate::fsutil::sync_dir;
+use crate::sqlite;
 
 /// Migration `i` takes the schema from version `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
@@ -230,7 +231,7 @@ fn tables_match(conn: &Connection, expected: &[&str]) -> Result<bool, rusqlite::
 /// 1..=`SCHEMA_VERSION`, so a negative version is a foreign file, and so is a known version
 /// whose tables are not that version's.
 fn inspect(path: &Path) -> Result<Health, StoreError> {
-    let conn = Connection::open_with_flags(
+    let conn = sqlite::open(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
@@ -368,7 +369,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 /// The writer connection of a file `inspect` accepted: WAL and the pragmas, migrations, and
 /// `Downloading` (transient) reset to `MetadataOnly`.
 fn open_connection(path: &Path) -> Result<Connection, StoreError> {
-    let mut conn = Connection::open_with_flags(
+    let mut conn = sqlite::open(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX

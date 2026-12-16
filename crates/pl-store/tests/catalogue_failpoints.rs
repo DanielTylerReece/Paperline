@@ -14,6 +14,7 @@ use pl_store::catalogue::{
 };
 use pl_store::error::StoreError;
 use pl_store::paths::{AccountKey, AccountPaths, Paths};
+use pl_store::sqlite;
 
 fn account() -> (tempfile::TempDir, AccountPaths) {
     let dir = tempfile::tempdir().unwrap();
@@ -158,7 +159,7 @@ fn an_interrupted_move_aside_never_leaves_a_wal_beside_another_file() {
     }
     // Damage that only the WAL holds: the main file is the last checkpointed catalogue.
     {
-        let conn = rusqlite::Connection::open(&paths.catalogue).unwrap();
+        let conn = sqlite::open(&paths.catalogue, rusqlite::OpenFlags::default()).unwrap();
         conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
