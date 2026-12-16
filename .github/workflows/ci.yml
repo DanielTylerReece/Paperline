@@ -94,8 +94,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy on the failpoint tests (compiled out of the default run, CA18)
-        # clippy.toml's list of refused SQLite constructors (G44) sees only code that is compiled.
-        run: cargo clippy --locked -p pl-store -p pl-sync --all-targets --features pl-store/failpoints,pl-sync/failpoints -- -D warnings
+        # clippy.toml's list of refused SQLite constructors (G44) sees only code that is compiled. --workspace keeps
+        # the dependency features of the run above, so MuPDF and AWS-LC are not built a second time.
+        run: cargo clippy --workspace --all-targets --locked --features pl-store/failpoints,pl-sync/failpoints -- -D warnings
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure -L lint

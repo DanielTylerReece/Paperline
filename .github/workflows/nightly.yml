@@ -208,9 +208,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-logic --lib --tests
       - name: ThreadSanitizer, pl-store
-        # --test first_open: the process's first SQLite connections, opened on several threads at once (G44).
         if: ${{ !cancelled() }}
-        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib --test first_open
+        run: cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast -p pl-store --lib
+      - name: ThreadSanitizer, pl-store's first connections (20 processes)
+        # A process opens its first SQLite connections once, so each run is one try (G44). Without pl_store::sqlite's
+        # preparation 30 of 30 runs failed; without only its sqlite3_randomness call 12 of 80 did, so 20 runs see that
+        # about 96 times in 100.
+        if: ${{ !cancelled() }}
+        run: |
+          built=$(cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked -p pl-store --test first_open --no-run --message-format=json)
+          bin=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "first_open") | .executable // empty' <<<"$built")
+          [ -x "$bin" ] || { echo "::error::no single first_open test binary in cargo's output"; exit 1; }
+          for i in {1..20}; do echo "process $i of 20"; "$bin"; done
       - name: ThreadSanitizer, pl-sync
         # --lib and every integration test target, read from cargo metadata so a new test file is included without
         # editing this list. The log captures run as parallel threads of one process here (official.rs included): the
