@@ -400,8 +400,16 @@ struct Sink {
     endpoints: usize,
     refused: Option<Refusal>,
     /// A refused charge does not mark the ink truncated: set for the horizontal refill, which
-    /// falls back to the vertical fill the sink already holds memory for.
+    /// falls back to the vertical fill the sink already holds memory for ([`Sink::back_to`]).
     quiet: bool,
+}
+
+/// The capacity of a [`Sink`]'s lists and what it held of the budget, at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Size {
+    vertices: usize,
+    indices: usize,
+    held: u64,
 }
 
 impl Sink {
@@ -411,6 +419,34 @@ impl Sink {
         self.corner = corner;
         self.endpoints = endpoints;
         self.refused = None;
+    }
+
+    /// What the lists can hold and what the sink has charged, for [`Sink::back_to`].
+    fn size(&self) -> Size {
+        Size {
+            vertices: self.vertices.capacity(),
+            indices: self.indices.capacity(),
+            held: self.held,
+        }
+    }
+
+    /// Gives back what the sink took since it had `size`; the fill in it is lost. A list that grew
+    /// is freed before it is allocated again as large as it was: the two never exist at once, so
+    /// cutting it back needs no memory that is not charged.
+    fn back_to(&mut self, size: Size) {
+        fn cut<T>(list: &mut Vec<T>, capacity: usize) {
+            list.clear();
+            if list.capacity() > capacity {
+                *list = Vec::new();
+                // Already charged. Should the allocator refuse, the next fill grows the list from
+                // nothing (and charges that again, until the sink is released).
+                list.try_reserve_exact(capacity).ok();
+            }
+        }
+        cut(&mut self.vertices, size.vertices);
+        cut(&mut self.indices, size.indices);
+        refund(&self.budget, self.held.saturating_sub(size.held));
+        self.held = size.held;
     }
 
     /// Takes `bytes` more for this sink.
@@ -606,9 +642,12 @@ impl Work {
     /// whole spans (G20 round 4; the vendored lyon counts recoveries). That depends on the order
     /// of the sweep, so a fill that recovered is made again with the horizontal sweep, and that
     /// one is kept even if it recovers too. If the horizontal fill does not complete (lyon fails,
-    /// or it needs more vertices or memory than the vertical one held), the vertical fill is made
-    /// again and kept: lyon is deterministic, so it is the same fill and fits in what the first
-    /// one already holds. A kept fill that recovered is counted and logged once for the stroke.
+    /// or it needs more vertices or memory than the vertical one held), what it took of the budget
+    /// is given back and the vertical fill is made again and kept: lyon is deterministic, so it is
+    /// the same fill in the memory the first one held, and its mesh finds the budget as the first
+    /// one left it (but for what the page's other chunks took meanwhile): such a refill never costs
+    /// a stroke that its vertical fill alone would draw. A kept fill that recovered is counted and
+    /// logged once for the stroke.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -634,6 +673,7 @@ impl Work {
             return outcome;
         }
         let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+        let size = self.sink.size();
         self.sink.quiet = true;
         let mut outcome = self.fill_once(path, corner, endpoints, &horizontal);
         self.sink.quiet = false;
@@ -651,6 +691,7 @@ impl Work {
         if !exact {
             self.inexact = self.inexact.saturating_add(1);
         }
+        self.sink.back_to(size);
         self.fill_once(path, corner, endpoints, &vertical)
     }
 
@@ -685,8 +726,16 @@ impl Work {
             (Ok(Err(_)), None) => Outcome::Failed,
             (Err(_), None) => {
                 // Defence in depth: the inputs are finite and bounded, so lyon should never
-                // panic. Start from a fresh tessellator; the piece is left out.
-                tracing::warn!("outline tessellation panicked; the stroke is not drawn");
+                // panic. Start from a fresh tessellator; the piece is left out, unless this was
+                // the horizontal refill: then its vertical fill is made again and kept.
+                if self.sink.quiet {
+                    tracing::warn!(
+                        "outline tessellation panicked in a refill; the stroke is drawn with its \
+                         first fill"
+                    );
+                } else {
+                    tracing::warn!("outline tessellation panicked; the stroke is not drawn");
+                }
                 self.tess = FillTessellator::new();
                 self.sink.reset(corner, endpoints);
                 Outcome::Failed

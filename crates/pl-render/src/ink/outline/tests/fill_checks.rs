@@ -809,17 +809,58 @@ impl tracing::Subscriber for Logs {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// A stroke filled on a budget of its own ([`fill_on`]): its mesh, whether the budget was marked
+/// truncated, and what the sweeps counted.
+struct Filled {
+    mesh: (Vec<InkVertex>, Vec<u16>),
+    truncated: bool,
+    counts: sweeps::Counts,
+}
+
+/// Fills `g` at `tol` on a budget of `bytes` that already holds its segment list, as a queued
+/// stroke's does, with `force`. Once the mesh is released, the budget must have back exactly what
+/// it gave, whatever became of the fill.
+fn fill_on(g: &StrokeGeom, tol: f32, bytes: u64, limits: Limits, force: sweeps::Force) -> Filled {
+    let budget = Some(crate::ink::builder::InkBudget::new(bytes));
+    let mut run = Run::new(g.class, g.blend, &budget);
+    run.pending = vec![g.clone()];
+    assert!(charge(&budget, queued_bytes(&run.pending[0])));
+    sweeps::take();
+    let run = {
+        let _forced = sweeps::force(force);
+        fill_with(run, tol, limits)
+    };
+    assert!(run.overflow.is_empty(), "only small strokes here");
+    let filled = Filled {
+        mesh: (run.vertices.clone(), run.indices.clone()),
+        truncated: truncated(&budget),
+        counts: sweeps::take(),
+    };
+    release(&budget, run.vertices);
+    release(&budget, run.indices);
+    let what = format!("{force:?} on {bytes} bytes");
+    assert!(
+        charge(&budget, bytes),
+        "{what}: a charge was not given back"
+    );
+    assert!(
+        !charge(&budget, 1),
+        "{what}: more was given back than taken"
+    );
+    filled
+}
+
 /// A refill stopped halfway keeps the vertical fill too (G20b): the budget refuses the refill more
 /// vertices after granting some, or the refill panics after such a grant. The mesh is exactly the
 /// one the vertical sweep alone makes, the budget is not marked truncated and gets every byte back,
-/// the refill's grants included, and a fill kept although lyon recovered in it is logged once (the
-/// panic has its own warning).
+/// and a fill kept although lyon recovered in it is logged once. A panic has its own warning, which
+/// says that the stroke is drawn.
 #[test]
 fn a_refill_refused_or_panicking_halfway_keeps_the_vertical_fill() {
-    /// Room for these strokes and the refill's first growths, not for it to double for long. What
-    /// a refused refill was granted stays charged until the call ends, so there are budgets (about
-    /// 1 in 25 of those up to 2 MiB) that hold the vertical fill alone but not its mesh as well as
-    /// those growths, and then the stroke is left out; this one is not among them.
+    const KEPT: &str = "DEBUG message=fill kept although lyon recovered in it fills=1 area=false";
+    const PANICKED: &str = "WARN message=outline tessellation panicked in a refill; the stroke is \
+                            drawn with its first fill";
+    /// Room for these strokes and the refill's first growths, not for it to double for long.
     const BUDGET: u64 = 1 << 20;
     let alone = Limits {
         refill: false,
@@ -828,25 +869,17 @@ fn a_refill_refused_or_panicking_halfway_keeps_the_vertical_fill() {
     let mut recoveries = 0;
     let forced = refill_cases().into_iter().map(|(g, tol, _)| (g, tol));
     for (g, tol) in forced.chain([recovering_paintbrush()]) {
-        let (v, ix, _) = fill_all_with(g.clone(), tol, alone);
-        assert!(!ix.is_empty());
+        let first = fill_on(&g, tol, BUDGET, alone, sweeps::Force::Off);
+        assert!(!first.mesh.1.is_empty() && !first.truncated);
         for fault in [sweeps::Force::RefusedRefill, sweeps::Force::PanickedRefill] {
             let panics = u64::from(fault == sweeps::Force::PanickedRefill);
-            let budget = Some(crate::ink::builder::InkBudget::new(BUDGET));
-            let mut run = Run::new(g.class, g.blend, &budget);
-            run.pending = vec![g.clone()];
-            assert!(charge(&budget, queued_bytes(&run.pending[0])));
             let logs = Logs::default();
-            sweeps::take();
-            let run = {
-                let _forced = sweeps::force(fault);
+            let kept = {
                 let _capture = tracing::subscriber::set_default(logs.clone());
-                fill_with(run, tol, Limits::DEFAULT)
+                fill_on(&g, tol, BUDGET, Limits::DEFAULT, fault)
             };
-            let n = sweeps::take();
+            let n = kept.counts;
             let what = format!("{fault:?}, tol {tol}, {n:?}");
-            let recovered = n.vertical_recovered;
-            recoveries += recovered;
             assert_eq!(
                 (
                     n.vertical,
@@ -858,36 +891,128 @@ fn a_refill_refused_or_panicking_halfway_keeps_the_vertical_fill() {
                 (1, 1, 1, 1 - panics, panics),
                 "{what}"
             );
-            assert!(run.overflow.is_empty(), "{what}");
             assert!(
-                run.vertices == v && run.indices == ix,
+                kept.mesh == first.mesh,
                 "{what}: the kept fill is not the vertical one"
             );
-            assert!(!truncated(&budget), "{what}: marked truncated");
-            release(&budget, run.vertices);
-            release(&budget, run.indices);
-            assert!(
-                charge(&budget, BUDGET),
-                "{what}: a charge was not given back"
-            );
-            assert!(
-                !charge(&budget, 1),
-                "{what}: more was given back than taken"
-            );
-            let logs = logs.0.lock().unwrap();
-            let count = |level: &str| logs.iter().filter(|l| l.starts_with(level)).count() as u64;
-            assert_eq!(
-                (
-                    count("DEBUG message=fill kept"),
-                    count("WARN"),
-                    logs.len() as u64
-                ),
-                (recovered, panics, recovered + panics),
-                "{what}: {logs:?}"
-            );
+            assert!(!kept.truncated, "{what}: marked truncated");
+            recoveries += n.vertical_recovered;
+            let mut expected = Vec::new();
+            expected.extend((panics > 0).then_some(PANICKED));
+            expected.extend((n.vertical_recovered > 0).then_some(KEPT));
+            assert_eq!(*logs.0.lock().unwrap(), expected, "{what}");
         }
     }
     assert!(recoveries > 0, "the premise: a kept fill lyon recovered in");
+}
+
+/// A refill that does not complete never costs its stroke the budget (G20b round 2): on every
+/// budget that holds the stroke filled by the vertical sweep alone, in steps of 1 KiB up to about
+/// 2 MiB, the stroke is drawn just the same, and nothing is marked truncated, when its refill is
+/// refused or panics after the budget granted it more. Before, what the refill was granted stayed
+/// charged while the kept fill was copied into the mesh, and 75 of these budgets then refused the
+/// copy.
+#[test]
+fn every_budget_that_holds_the_vertical_fill_keeps_it_when_the_refill_does_not_complete() {
+    let (g, tol) = recovering_paintbrush();
+    let alone = Limits {
+        refill: false,
+        ..Limits::DEFAULT
+    };
+    let whole = fill_on(&g, tol, 1 << 24, alone, sweeps::Force::Off).mesh;
+    assert!(!whole.1.is_empty());
+    let (mut fits, mut refused, mut panicked, mut lost) = (0, 0, 0, [0, 0]);
+    for kib in 1..2000 {
+        let bytes = kib << 10;
+        let first = fill_on(&g, tol, bytes, alone, sweeps::Force::Off);
+        if first.truncated {
+            continue;
+        }
+        assert!(first.mesh == whole, "{kib} KiB");
+        fits += 1;
+        let faults = [sweeps::Force::RefusedRefill, sweeps::Force::PanickedRefill];
+        for (fault, lost) in faults.into_iter().zip(&mut lost) {
+            let kept = fill_on(&g, tol, bytes, Limits::DEFAULT, fault);
+            assert_eq!(kept.counts.horizontal_incomplete, 1, "{kib} KiB, {fault:?}");
+            refused += kept.counts.horizontal_refused;
+            panicked += kept.counts.horizontal_panicked;
+            *lost += u64::from(kept.truncated || kept.mesh != whole);
+        }
+    }
+    assert!(
+        fits > 1000 && refused > 1000 && panicked > 1000,
+        "the premise: {fits} budgets, {refused} refills refused, {panicked} panicked"
+    );
+    assert_eq!(
+        lost,
+        [0, 0],
+        "of {fits} budgets that hold the vertical fill, lost to a refused and a panicking refill"
+    );
+}
+
+/// A sink cut back holds what it held before, list by list and byte by byte, and the budget gets the
+/// rest; one that has not grown keeps its lists.
+#[test]
+fn a_sink_cut_back_holds_what_it_held_before() {
+    const BUDGET: u64 = 1 << 22;
+    let budget = Some(crate::ink::builder::InkBudget::new(BUDGET));
+    let mut s = sink(0, &[]);
+    s.budget = budget.clone();
+    let vertex = sink(1, &[]).vertices[0];
+    let grow = |s: &mut Sink, vertices: usize| {
+        while s.vertices.len() < vertices {
+            assert!(s.room_for_vertex());
+            s.vertices.push(vertex);
+            s.add_triangle(VertexId(0), VertexId(0), VertexId(0));
+        }
+        assert_eq!(s.refused, None);
+    };
+    grow(&mut s, 1500);
+    let before = s.size();
+    grow(&mut s, 5000);
+    let grown = s.size();
+    assert!(
+        grown.vertices > before.vertices
+            && grown.indices > before.indices
+            && grown.held > before.held,
+        "the premise: both lists grew ({before:?}, {grown:?})"
+    );
+    s.back_to(before);
+    assert_eq!(s.size(), before);
+    assert!(s.vertices.is_empty() && s.indices.is_empty());
+    let left = BUDGET - before.held;
+    assert!(charge(&budget, left) && !charge(&budget, 1));
+    refund(&budget, left);
+    let lists = (s.vertices.as_ptr(), s.indices.as_ptr());
+    s.back_to(before);
+    assert_eq!((s.vertices.as_ptr(), s.indices.as_ptr()), lists);
+    assert_eq!(s.size(), before);
+}
+
+/// A panic in the first fill leaves no fill to keep: the stroke is not drawn, the warning says so
+/// (not what a refill's says), and the budget gets everything back ([`fill_on`]).
+#[test]
+fn a_fill_that_panics_is_not_drawn_and_says_so() {
+    let (g, tol) = recovering_paintbrush();
+    let logs = Logs::default();
+    let lost = {
+        let _capture = tracing::subscriber::set_default(logs.clone());
+        fill_on(
+            &g,
+            tol,
+            1 << 20,
+            Limits::DEFAULT,
+            sweeps::Force::PanickedFill,
+        )
+    };
+    assert!(lost.mesh.0.is_empty() && lost.mesh.1.is_empty() && !lost.truncated);
+    assert_eq!((lost.counts.vertical, lost.counts.horizontal), (0, 0));
+    let logs = logs.0.lock().unwrap();
+    let warned: Vec<_> = logs.iter().filter(|l| l.starts_with("WARN")).collect();
+    assert_eq!(
+        warned,
+        ["WARN message=outline tessellation panicked; the stroke is not drawn"]
+    );
 }
 
 #[test]

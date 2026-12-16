@@ -5,6 +5,7 @@
 //! paths without a recovering stroke.
 
 use std::cell::Cell;
+use std::panic::resume_unwind;
 
 use lyon_tessellation::{FillOptions, FillTessellator};
 
@@ -48,6 +49,8 @@ pub(super) enum Force {
     RefusedRefill,
     /// The same, but the refill panics at the vertex after the first such growth.
     PanickedRefill,
+    /// The vertical fill panics at its second vertex: no fill is kept.
+    PanickedFill,
 }
 
 thread_local! {
@@ -79,7 +82,7 @@ impl Drop for Forced {
 /// `(refill whatever lyon reported, take the refill as not completed)`.
 pub(super) fn forced() -> (bool, bool) {
     match FORCE.with(Cell::get) {
-        Force::Off => (false, false),
+        Force::Off | Force::PanickedFill => (false, false),
         Force::Refill | Force::RefusedRefill | Force::PanickedRefill => (true, false),
         Force::FailedRefill => (true, true),
     }
@@ -89,13 +92,17 @@ pub(super) fn forced() -> (bool, bool) {
 /// after the first `made` of a fill (`refill`: the horizontal one): the faults of
 /// [`Force::RefusedRefill`] and [`Force::PanickedRefill`], from the vertex on at which the refill
 /// has made half as many as the vertical fill. The growth that follows, its charge and its refusal
-/// are the sink's own.
+/// are the sink's own. Also where the forced panics happen, [`Force::PanickedFill`]'s too. They
+/// unwind as a panic does, without its message and backtrace (a test makes thousands).
 pub(super) fn full(refill: bool, made: usize) -> bool {
+    let force = FORCE.with(Cell::get);
     if !refill {
+        if force == Force::PanickedFill && made > 0 {
+            resume_unwind(Box::new("forced in a fill"));
+        }
         REFILL.with(|r| r.set((made + 1, 0)));
         return false;
     }
-    let force = FORCE.with(Cell::get);
     let (vertical, grown) = REFILL.with(Cell::get);
     if !matches!(force, Force::RefusedRefill | Force::PanickedRefill) || made < vertical / 2 {
         return false;
@@ -108,7 +115,7 @@ pub(super) fn full(refill: bool, made: usize) -> bool {
                 ..n
             });
         });
-        panic!("forced in the middle of a refill");
+        resume_unwind(Box::new("forced in the middle of a refill"));
     }
     REFILL.with(|r| r.set((vertical, grown + 1)));
     true
