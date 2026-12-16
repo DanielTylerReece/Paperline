@@ -462,6 +462,23 @@ TestCase {
             dialog.close();
         }
 
+        // Two questions in a row: the second one comes while the first prompt still fades out.
+        function test_the_next_question_is_asked_while_the_last_prompt_closes() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.protectedPdf, runs.protectedPdf, runs.protectedPdf], "pdf", runs.folder);
+            runs.give(dialog, "open-sesame");
+            tryVerify(() => dialog.passwordDoc !== "", 10000, "asked for the second one");
+            tryVerify(() => dialog.prompting && dialog.opened, 5000);
+            compare(findChild(dialog, "exportPassword").text, "");
+            dialog.close();
+            tryVerify(() => dialog.passwordDoc !== "", 10000, "asked for the third one");
+            wait(2 * Theme.fadeMs);
+            verify(dialog.prompting && dialog.opened, "the prompt stays, whatever the last one's closing still does");
+            runs.give(dialog, "open-sesame");
+            compare(runs.ending(1), "passwordNeeded");
+            compare(Seams.files(runs.folder).length, 2);
+        }
+
         // I5: a form the user had open comes back after the question.
         function test_a_question_returns_to_the_open_form() {
             const dialog = runs.libraryDialog();
