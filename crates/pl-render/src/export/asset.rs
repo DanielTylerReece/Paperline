@@ -71,13 +71,69 @@ pub fn decode_asset(bytes: &[u8], max_pixels: u64) -> DecodedAsset {
     }
 }
 
-/// Whether an image asset has the header of an image but not all of its pixels. One without even
-/// that, or over the per-image cap, is not decoded here: the drawing counts those (`ReplayStats`).
+/// Whether an image asset has the header of an image but not all of its pixels: MuPDF cannot decode
+/// it, or it ends early and MuPDF draws the part that is there without an error (E15 round 3 review
+/// M3). One without even a header, or over the per-image cap, is not decoded here: the drawing
+/// counts those (`ReplayStats`).
+///
+/// Not found: pixels damaged inside a JPEG that has its end marker (its decoder guesses them and
+/// only warns, and MuPDF's Rust interface does not pass warnings on), and a file of another format
+/// than PNG and JPEG that ends early (the tablet writes none).
 pub(crate) fn damaged(bytes: &[u8]) -> bool {
     Image::from_bytes(bytes).is_ok_and(|image| {
         u64::from(image.width()) * u64::from(image.height()) <= MAX_ASSET_PIXELS
-            && image.to_pixmap().is_err()
+            && (image.to_pixmap().is_err() || ends_early(bytes))
     })
+}
+
+/// Whether a PNG has fewer rows than its header says, or a JPEG no end marker.
+fn ends_early(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x89PNG") {
+        png_ends_early(bytes)
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        jpeg_ends_early(bytes)
+    } else {
+        false
+    }
+}
+
+/// Reads every row of a PNG, one at a time. A wrong checksum alone costs no pixel and does not count.
+fn png_ends_early(bytes: &[u8]) -> bool {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.ignore_checksums(true);
+    let Ok(mut reader) = decoder.read_info() else {
+        return true;
+    };
+    loop {
+        match reader.next_interlaced_row() {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Walks a JPEG from marker to marker to its end marker. Segments are skipped by their length, so the
+/// end marker of a preview inside one does not count.
+fn jpeg_ends_early(bytes: &[u8]) -> bool {
+    let mut rest = bytes.get(2..).unwrap_or_default();
+    while let Some(marker) = rest.iter().position(|b| *b == 0xFF) {
+        rest = rest.get(marker..).unwrap_or_default();
+        let skip = match rest.get(1) {
+            Some(0xD9) => return false,
+            // A fill byte before a marker.
+            Some(0xFF) => 1,
+            // Inside pixel data: a byte FF, a restart marker.
+            Some(0x00 | 0x01 | 0xD0..=0xD7) => 2,
+            Some(_) => match rest.get(2..4) {
+                Some(&[high, low]) => 2 + usize::from(u16::from_be_bytes([high, low])),
+                _ => return true,
+            },
+            None => return true,
+        };
+        rest = rest.get(skip..).unwrap_or_default();
+    }
+    true
 }
 
 /// `image` drawn 1:1 into a transparent DeviceRGB pixmap with alpha, as RGBA.
@@ -123,6 +179,32 @@ mod tests {
     use pl_format::rm::blocks::{BlockView, LineItem, Point, encode_block};
     use pl_format::rm::file::RmFile;
     use std::sync::Arc;
+
+    #[test]
+    fn a_jpeg_ends_at_its_own_end_marker() {
+        let segment = |marker: u8, data: &[u8]| {
+            let mut out = vec![0xFF, marker];
+            out.extend(u16::try_from(data.len() + 2).unwrap().to_be_bytes());
+            out.extend(data);
+            out
+        };
+        // A preview with an end marker of its own in an APP1 segment, two scans, restart markers and
+        // a stuffed FF in their data, a fill byte before the end marker.
+        let mut whole = vec![0xFF, 0xD8];
+        whole.extend(segment(0xE1, &[1, 2, 0xFF, 0xD8, 3, 0xFF, 0xD9]));
+        for scan in 0..2 {
+            whole.extend(segment(0xDA, &[scan; 10]));
+            whole.extend([7, 0xFF, 0x00, 8, 0xFF, 0xD0, 9]);
+        }
+        whole.extend([0xFF, 0xFF, 0xD9]);
+        assert!(!jpeg_ends_early(&whole));
+        let mut padded = whole.clone();
+        padded.extend([0; 4]);
+        assert!(!jpeg_ends_early(&padded), "bytes after the end");
+        for end in 0..whole.len() {
+            assert!(jpeg_ends_early(&whole[..end]), "cut to {end} bytes");
+        }
+    }
 
     // --- synthetic fixtures
 

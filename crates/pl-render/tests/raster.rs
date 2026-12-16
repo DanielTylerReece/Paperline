@@ -371,19 +371,45 @@ fn an_exported_page_without_its_damaged_image_says_so() {
     let scene = file.scene().unwrap();
     let asset =
         pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0).images[0].asset;
-    // A whole image; its first half; one whose pixel data is broken after a good header, which MuPDF
-    // notices only when it draws.
-    let whole = {
-        let mut pix =
-            mupdf::Pixmap::new_with_w_h(&mupdf::Colorspace::device_rgb(), 64, 64, false).unwrap();
+    // Whole images; their first part; one whose pixel data is broken after a good header, which MuPDF
+    // notices only when it draws; and ones MuPDF draws in part without a word (round 3 review M3).
+    let pixels = |height: i32| {
+        let device_rgb = mupdf::Colorspace::device_rgb();
+        let mut pix = mupdf::Pixmap::new_with_w_h(&device_rgb, 64, height, false).unwrap();
         pix.clear_with(40).unwrap();
         for (i, byte) in pix.samples_mut().iter_mut().enumerate() {
             *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
         }
+        pix
+    };
+    let png_of = |height| {
         let mut png = Vec::new();
-        pix.write_to(&mut png, mupdf::ImageFormat::PNG).unwrap();
+        pixels(height)
+            .write_to(&mut png, mupdf::ImageFormat::PNG)
+            .unwrap();
         png
     };
+    let whole = png_of(64);
+    let jpeg = {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        pixels(64)
+            .save_as_jpeg(file.path().to_str().unwrap(), 90)
+            .unwrap();
+        std::fs::read(file.path()).unwrap()
+    };
+    // 16 rows of pixels under a header that says 64: the height and the header's checksum.
+    let mut quarter = png_of(16);
+    quarter[20..24].copy_from_slice(&64_u32.to_be_bytes());
+    let crc = quarter[12..29].iter().fold(!0_u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |c, _| {
+            if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            }
+        })
+    });
+    quarter[29..33].copy_from_slice(&(!crc).to_be_bytes());
     let mut broken = whole.clone();
     let middle = broken.len() / 2;
     broken[middle..middle + 64].fill(0xFF);
@@ -403,6 +429,10 @@ fn an_exported_page_without_its_damaged_image_says_so() {
             ("no image", format, &b"synthetic image placeholder"[..]),
             ("half an image", format, &whole[..whole.len() / 2]),
             ("broken data", format, &broken[..]),
+            ("a quarter of the pixels", format, &quarter[..]),
+            ("only a header", format, &whole[..33]),
+            ("half a JPEG", format, &jpeg[..jpeg.len() / 2]),
+            ("a JPEG without its end", format, &jpeg[..jpeg.len() - 2]),
         ]
     }) {
         let dir = tempfile::tempdir().unwrap();
@@ -422,8 +452,10 @@ fn an_exported_page_without_its_damaged_image_says_so() {
             file.incomplete && !file.approximated,
             "{what}, {format:?}: {file:?}"
         );
-        let file = of(&of_image(&whole));
-        assert!(!file.incomplete && !file.approximated, "{format:?}");
+        for image in [&whole, &jpeg] {
+            let file = of(&of_image(image));
+            assert!(!file.incomplete && !file.approximated, "{format:?}");
+        }
     }
 }
 
