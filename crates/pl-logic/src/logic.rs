@@ -18,10 +18,17 @@ pub mod shortcuts;
 pub mod textstyle;
 pub mod thumbs;
 
+/// A change of the settings ([`SettingsAccess::write`], [`SettingsAccess::write_key`]).
+pub type SettingsWrite = Box<dyn FnOnce(&mut Settings) + Send>;
+
+/// Told whether the settings file holds a write ([`SettingsAccess::write_key`]).
+pub type SavedFn = Box<dyn FnOnce(bool) + Send>;
+
 /// Settings as `logic` types see them: the app's settings actor in production
 /// (pl_bridge's `app_core::settings_actor::SettingsHandle`), [`MemorySettings`] in tests and
 /// benches.
-/// Getters apply the spec defaults (CA17); writes are fire-and-forget.
+/// Getters apply the spec defaults (CA17); writes are fire-and-forget, except a
+/// [`write_key`](Self::write_key) that asks whether it was saved.
 pub trait SettingsAccess: Send + Sync {
     /// A string setting.
     fn get_str(&self, key: &str) -> Option<String>;
@@ -42,8 +49,22 @@ pub trait SettingsAccess: Send + Sync {
     /// Runs `f` on the current settings, read-only (for helpers that take `&Settings`, e.g.
     /// `pl_device::ssh::info::load_cached`).
     fn read(&self, f: &mut dyn FnMut(&Settings));
-    /// Applies `f` to the settings (for helpers that take `&mut Settings`, e.g. `save_cached`).
-    fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>);
+    /// Applies `f` to the settings (for helpers that take `&mut Settings`, e.g. `save_cached`, and
+    /// for a change of several keys that must land as one). The app's settings drop it, with a
+    /// warning, when too many such changes wait; a change of one key goes through
+    /// [`write_key`](Self::write_key) or a setter above, which are never dropped for that.
+    fn write(&self, f: SettingsWrite);
+    /// Applies `f`, which sets `key` and nothing else, as the newest write of `key`: an older one
+    /// that still waits is dropped unrun, so however many writes wait, the newest of each key is
+    /// kept. `false` when the write was not taken (the settings have stopped, or writes of too
+    /// many different keys wait); `f` and `saved` are then dropped.
+    ///
+    /// With `saved` the settings file is saved at once, not after the usual quiet time:
+    /// `saved(true)` once the file holds this write or a newer one of `key`, `saved(false)` when
+    /// that save failed (the write still applies, and a later save may store it). `saved` runs on
+    /// the settings' thread, or before this returns; it is dropped unanswered when the settings
+    /// stop first or too many callers wait.
+    fn write_key(&self, key: &str, f: SettingsWrite, saved: Option<SavedFn>) -> bool;
 }
 
 /// Settings held in memory: writes are visible at once. For tests and benches.
@@ -95,8 +116,17 @@ impl SettingsAccess for MemorySettings {
     fn read(&self, f: &mut dyn FnMut(&Settings)) {
         self.with(|s| f(s))
     }
-    fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
+    fn write(&self, f: SettingsWrite) {
         self.with(|s| f(s))
+    }
+    /// Applied at once. There is no file: the memory is all a restart of these settings reads, so
+    /// the write counts as saved.
+    fn write_key(&self, _key: &str, f: SettingsWrite, saved: Option<SavedFn>) -> bool {
+        self.with(|s| f(s));
+        if let Some(saved) = saved {
+            saved(true);
+        }
+        true
     }
 }
 
@@ -112,5 +142,14 @@ mod tests {
         assert_eq!(s.get_i64("sync.interval_min"), Some(15));
         s.set_shortcut("find", Some("Ctrl+Shift+F"));
         assert_eq!(s.shortcut("find").as_deref(), Some("Ctrl+Shift+F"));
+        let saved = std::sync::Arc::new(Mutex::new(None));
+        let told = std::sync::Arc::clone(&saved);
+        assert!(s.write_key(
+            "ui.theme",
+            Box::new(|s| s.set_str("ui.theme", "dark")),
+            Some(Box::new(move |ok| *told.lock().unwrap() = Some(ok))),
+        ));
+        assert_eq!(s.get_str("ui.theme").as_deref(), Some("dark"));
+        assert_eq!(*saved.lock().unwrap(), Some(true), "told before it returns");
     }
 }

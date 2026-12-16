@@ -524,7 +524,8 @@ pub struct WriteTracker {
 
 #[derive(Default)]
 struct WriteCounts {
-    /// Writes handed out, less those dropped without running (a full settings queue).
+    /// Writes handed out, less those dropped without running (a full settings queue, or a newer
+    /// write of the same key took the place of one that still waited).
     issued: AtomicU64,
     /// Writes that ran.
     applied: AtomicU64,
@@ -588,7 +589,8 @@ impl WriteTracker {
 
     /// How many tracked writes were dropped without running so far. The settings actor drops a
     /// write on its caller's thread when its queue is full, so comparing this before and after
-    /// `SettingsAccess::write` tells the caller whether its write was enqueued.
+    /// `SettingsAccess::write` tells the caller whether its write was enqueued. (It also counts a
+    /// keyed write a newer one replaced; [`write_key`](Self::write_key) has its own answer.)
     pub fn dropped(&self) -> u64 {
         self.counts.dropped.load(Ordering::SeqCst)
     }
@@ -606,12 +608,24 @@ impl WriteTracker {
         settings.write(self.track(f));
         self.dropped() == dropped
     }
+
+    /// Tracks `f`, which sets `key` and nothing else, and writes it to `settings` as the newest
+    /// write of `key` ([`SettingsAccess::write_key`]); answers whether it was taken. The older
+    /// write it replaces, if one still waits, counts as dropped, not as this one's loss.
+    pub fn write_key(
+        &self,
+        settings: &dyn SettingsAccess,
+        key: &str,
+        f: Box<dyn FnOnce(&mut Settings) + Send>,
+    ) -> bool {
+        settings.write_key(key, self.track(f), None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logic::MemorySettings;
+    use crate::logic::{MemorySettings, SettingsWrite};
     use std::sync::atomic::AtomicUsize;
 
     /// `MemorySettings` that counts `write` and `set_shortcut` calls and, with `drop_writes`, drops
@@ -662,11 +676,20 @@ mod tests {
         fn read(&self, f: &mut dyn FnMut(&Settings)) {
             self.inner.read(f);
         }
-        fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
+        fn write(&self, f: SettingsWrite) {
             self.writes.fetch_add(1, Ordering::SeqCst);
             if !self.drop_writes {
                 self.inner.write(f);
             }
+        }
+        fn write_key(
+            &self,
+            key: &str,
+            f: SettingsWrite,
+            saved: Option<crate::logic::SavedFn>,
+        ) -> bool {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            !self.drop_writes && self.inner.write_key(key, f, saved)
         }
     }
 
@@ -1174,6 +1197,29 @@ mod tests {
         );
         t.publish();
         assert!(t.settled(), "the dropped write does not hold the tracker");
+    }
+
+    #[test]
+    fn a_tracked_keyed_write_reports_whether_it_was_taken() {
+        let t = WriteTracker::new();
+        let s = MemorySettings::new();
+        let dark = || -> SettingsWrite { Box::new(|v| v.set_str("ui.theme", "dark")) };
+        assert!(t.write_key(&s, "ui.theme", dark()));
+        assert_eq!(s.get_str("ui.theme").as_deref(), Some("dark"));
+        // A newer write took the place of one that still waited: dropped unrun, while this one was
+        // taken. The answer is this write's own, whatever `dropped` counts meanwhile.
+        let waiting = t.track(dark());
+        drop(waiting);
+        assert_eq!(t.dropped(), 1);
+        t.publish();
+        assert!(t.settled());
+        let refusing = Counting {
+            drop_writes: true,
+            ..Counting::default()
+        };
+        assert!(!t.write_key(&refusing, "ui.theme", dark()));
+        assert_eq!(refusing.get_str("ui.theme").as_deref(), Some("system"));
+        assert!(t.settled(), "the refused write does not hold the tracker");
     }
 
     // The drain shows a free-string setting from the file only when `set` would accept it (fix

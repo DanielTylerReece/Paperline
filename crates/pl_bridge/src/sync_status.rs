@@ -18,7 +18,6 @@ use crate::app_core::{self, seams};
 use crate::logic::SettingsAccess;
 use crate::logic::pairing::flow::PairedCache;
 use crate::logic::pairing::{self, EngineGate, StatusEvent, StatusInputs, StatusView};
-use crate::logic::shortcuts::WriteTracker;
 use crate::notify::GuiNotifier;
 
 // The parent type of the constructor below (cxx-qt declares it in the bridge; its constructor
@@ -269,9 +268,10 @@ impl qobject::SyncStatus {
             (view, write)
         };
         if let Some(paired) = write
-            && WriteTracker::new().write(
-                &core.settings,
+            && core.settings.write_key(
+                pairing::PAIRED_KEY,
                 Box::new(move |s| s.set_bool(pairing::PAIRED_KEY, paired)),
+                None,
             )
         {
             self.as_mut().rust_mut().paired_cache.wrote(paired);

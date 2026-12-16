@@ -296,7 +296,7 @@ impl Core {
     pub(crate) fn shutdown(&self, budget: Duration) {
         self.sync.shutdown();
         self.settings.flush(budget / 2);
-        self.settings.stop(budget / 4);
+        self.settings.stop();
         self.render.shutdown();
         if let Some(rt) = lock(&self.runtime).take() {
             rt.shutdown_timeout(budget / 4);

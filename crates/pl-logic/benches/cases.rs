@@ -81,6 +81,10 @@ macro_rules! cases {
                 setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_bool("sync.at_startup", false)); (pl_logic::logic::MemorySettings::new(), f) },
                 run: |p: (pl_logic::logic::MemorySettings, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (s, f) = p; pl_logic::logic::MemorySettings::write(&s, f); s },
             }
+            memory_settings_write_key => pl_logic::logic::MemorySettings::write_key {
+                setup: pl_logic::logic::MemorySettings::new(),
+                run: |s: &pl_logic::logic::MemorySettings| pl_logic::logic::MemorySettings::write_key(s, "ui.theme", Box::new(|v| v.set_str("ui.theme", "dark")), Some(Box::new(|saved| { std::hint::black_box(saved); }))),
+            }
             // --- end e1 ---
             // --- e3: settings and shortcuts ---
             shortcuts_action => pl_logic::logic::shortcuts::action {
@@ -180,6 +184,11 @@ macro_rules! cases {
                 // tracker and the settings are returned with the answer, so dropping them is not measured.
                 setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_str("ui.theme", "dark")); (pl_logic::logic::shortcuts::WriteTracker::new(), pl_logic::logic::MemorySettings::new(), f) },
                 run: |p: (pl_logic::logic::shortcuts::WriteTracker, pl_logic::logic::MemorySettings, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (t, s, f) = p; let enqueued = pl_logic::logic::shortcuts::WriteTracker::write(&t, &s, f); (t, s, enqueued) },
+            }
+            write_tracker_write_key => pl_logic::logic::shortcuts::WriteTracker::write_key {
+                // As `write`: the boxed write is consumed, everything else is returned.
+                setup: { let f: Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send> = Box::new(|v| v.set_str("ui.theme", "dark")); (pl_logic::logic::shortcuts::WriteTracker::new(), pl_logic::logic::MemorySettings::new(), f) },
+                run: |p: (pl_logic::logic::shortcuts::WriteTracker, pl_logic::logic::MemorySettings, Box<dyn FnOnce(&mut pl_store::settings::Settings) + Send>)| { let (t, s, f) = p; let taken = pl_logic::logic::shortcuts::WriteTracker::write_key(&t, &s, "ui.theme", f); (t, s, taken) },
             }
             // --- end e3 ---
             // --- e4: sync status and pairing ---

@@ -15,10 +15,10 @@ use pl_store::settings::Settings;
 
 use crate::app_core::settings_actor::{SAVE_ERROR, SettingsHandle};
 use crate::app_core::{self, seams};
-use crate::logic::SettingsAccess;
 use crate::logic::shortcuts::{
     self, ACTIONS, Action, MAX_KEYS_LEN, MAX_SETTING_BYTES, Registry, SettingValue, WriteTracker,
 };
+use crate::logic::{SavedFn, SettingsAccess, SettingsWrite};
 use crate::notify::GuiNotifier;
 
 // The parent type of the constructor below (cxx-qt declares it in the bridge; its constructor
@@ -172,18 +172,20 @@ impl qobject::SettingsModel {
         };
         self.as_mut().apply_local(&key, &value);
         // A value this object wrote last, or that the settings hold, is not written again: nothing
-        // would change, over an unreadable settings.toml it would arm a save, and a burst of the
-        // same write (QML's benchmark loop) would fill the actor's queue.
+        // would change, and over an unreadable settings.toml it would arm a save.
         if self.writes.settled() {
             self.as_mut().rust_mut().pending.clear();
         }
-        // A write the actor's full queue drops (`write` answers false) stores nothing: the engine
-        // keeps its schedule, the value is not recorded as pending (so a repeat of it is written
-        // again), and the drain queued below shows the stored value.
+        // A write the actor refuses (`write_key` answers false: it has stopped, or writes of too
+        // many different keys wait) stores nothing: the engine keeps its schedule, the value is not
+        // recorded as pending (so a repeat of it is written again), and the drain queued below
+        // shows the stored value.
         if !shortcuts::setting_unchanged(&core.settings, self.pending.get(&key), &key, &value)
-            && self
-                .writes
-                .write(&core.settings, value_write(key.clone(), value.clone()))
+            && self.writes.write_key(
+                &core.settings,
+                &key,
+                value_write(key.clone(), value.clone()),
+            )
         {
             let is_sync = matches!(key.as_str(), "sync.interval_min" | "sync.at_startup");
             self.as_mut().rust_mut().pending.insert(key, value);
@@ -507,7 +509,7 @@ fn own_id(action: &QString) -> QString {
 }
 
 /// The settings write that stores `value` at `key`.
-fn value_write(key: String, value: SettingValue) -> Box<dyn FnOnce(&mut Settings) + Send> {
+fn value_write(key: String, value: SettingValue) -> SettingsWrite {
     match value {
         SettingValue::Str(text) => Box::new(move |s| s.set_str(&key, &text)),
         SettingValue::Int(number) => Box::new(move |s| s.set_i64(&key, number)),
@@ -542,7 +544,7 @@ fn seam_store(settings: &SettingsHandle, store: &serde_json::Value) {
         if shortcuts::setting_allowed(key, &value)
             && !shortcuts::setting_unchanged(settings, None, key, &value)
         {
-            settings.write(value_write(key.clone(), value));
+            settings.write_key(key, value_write(key.clone(), value), None);
         }
     }
 }
@@ -590,15 +592,15 @@ impl SettingsAccess for View<'_> {
     }
     fn set_str(&self, key: &str, value: &str) {
         let (k, v) = (key.to_owned(), value.to_owned());
-        self.write(Box::new(move |s| s.set_str(&k, &v)));
+        self.write_key(key, Box::new(move |s| s.set_str(&k, &v)), None);
     }
     fn set_bool(&self, key: &str, value: bool) {
         let k = key.to_owned();
-        self.write(Box::new(move |s| s.set_bool(&k, value)));
+        self.write_key(key, Box::new(move |s| s.set_bool(&k, value)), None);
     }
     fn set_i64(&self, key: &str, value: i64) {
         let k = key.to_owned();
-        self.write(Box::new(move |s| s.set_i64(&k, value)));
+        self.write_key(key, Box::new(move |s| s.set_i64(&k, value)), None);
     }
     fn shortcut(&self, action: &str) -> Option<String> {
         self.shortcuts
@@ -607,15 +609,22 @@ impl SettingsAccess for View<'_> {
     }
     fn set_shortcut(&self, action: &str, keys: Option<&str>) {
         let (a, k) = (action.to_owned(), keys.map(str::to_owned));
-        self.write(Box::new(move |s| s.set_shortcut(&a, k.as_deref())));
+        self.write_key(
+            &format!("shortcuts.{action}"),
+            Box::new(move |s| s.set_shortcut(&a, k.as_deref())),
+            None,
+        );
     }
     fn read(&self, f: &mut dyn FnMut(&Settings)) {
         f(self.snapshot);
     }
-    fn write(&self, f: Box<dyn FnOnce(&mut Settings) + Send>) {
+    fn write(&self, f: SettingsWrite) {
         // A dropped write needs no handling here: the caller pokes, and the drain shows what is
         // stored.
         let _enqueued = self.writes.write(self.handle, f);
+    }
+    fn write_key(&self, key: &str, f: SettingsWrite, saved: Option<SavedFn>) -> bool {
+        self.handle.write_key(key, self.writes.track(f), saved)
     }
 }
 
@@ -676,7 +685,7 @@ mod tests {
     use crate::logic::shortcuts::{Registry, WriteTracker};
 
     const WAIT: Duration = Duration::from_secs(5);
-    /// The actor's command queue (`settings_actor`: bounded 256).
+    /// The updates of several keys that may wait (`settings_actor`'s `MAX_UPDATES`).
     const QUEUE: usize = 256;
 
     /// An actor on `dir/settings.toml` and a tracker published by its listeners.
@@ -689,7 +698,7 @@ mod tests {
     }
 
     /// Parks the actor inside an update until the returned sender sends (or drops); returns once it
-    /// is parked, so its queue is empty and takes exactly `QUEUE` more commands.
+    /// is parked, so its queue is empty and takes exactly `QUEUE` more updates.
     fn park(handle: &SettingsHandle) -> mpsc::Sender<()> {
         let (parked_tx, parked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -729,7 +738,7 @@ mod tests {
                 .unwrap()
                 .contains("theme = \"dark\"")
         );
-        h.stop(WAIT);
+        h.stop();
     }
 
     #[test]
@@ -739,7 +748,7 @@ mod tests {
         h.write(t.track(Box::new(|_| {})));
         assert!(h.barrier(WAIT));
         assert!(t.settled());
-        h.stop(WAIT);
+        h.stop();
     }
 
     #[test]
@@ -759,7 +768,7 @@ mod tests {
         assert!(h.barrier(WAIT));
         assert!(t.settled(), "the dropped write does not hold the tracker");
         assert_eq!(h.get_i64("library.grid_zoom"), Some(100 + zoom(QUEUE - 1)));
-        h.stop(WAIT);
+        h.stop();
     }
 
     /// `WriteTracker::write` (what `set` acts on): `true` while the actor's queue takes the write,
@@ -784,7 +793,33 @@ mod tests {
         assert!(h.barrier(WAIT));
         assert!(t.settled());
         assert_eq!(h.get_i64("library.grid_zoom"), Some(100 + zoom(QUEUE - 1)));
-        h.stop(WAIT);
+        h.stop();
+    }
+
+    /// A burst of keyed writes (`set`, a shortcut): each is taken whatever waits, the ones a newer
+    /// one replaced do not hold the tracker, and the last value is the one stored.
+    #[test]
+    fn a_burst_of_tracked_writes_of_one_key_keeps_the_newest_and_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, t) = wired(&dir);
+        let release = park(&h);
+        for _ in 0..QUEUE {
+            h.update(|_| {});
+        }
+        let key = "library.grid_zoom";
+        for i in 0..10 * QUEUE {
+            let v = 100 + zoom(i);
+            assert!(
+                t.write_key(&h, key, Box::new(move |s| s.set_i64(key, v))),
+                "write {i} taken"
+            );
+        }
+        assert!(!t.settled(), "the newest still waits");
+        release.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        assert!(t.settled(), "the replaced writes do not hold the tracker");
+        assert_eq!(h.get_i64(key), Some(100 + zoom(10 * QUEUE - 1)));
+        h.stop();
     }
 
     /// Two overrides, applied and visible in the snapshot.
@@ -815,7 +850,7 @@ mod tests {
         assert!(h.barrier(WAIT));
         assert_eq!(h.shortcut("search-palette"), None);
         assert_eq!(h.shortcut("find"), None);
-        h.stop(WAIT);
+        h.stop();
     }
 
     #[test]
@@ -836,7 +871,7 @@ mod tests {
             "all or nothing"
         );
         assert_eq!(h.shortcut("find").as_deref(), Some(""));
-        h.stop(WAIT);
+        h.stop();
     }
 
     #[test]
@@ -847,6 +882,6 @@ mod tests {
         Registry::new(&h).reset_all();
         assert!(h.flush(WAIT));
         assert!(!path.exists(), "no write, so nothing was saved");
-        h.stop(WAIT);
+        h.stop();
     }
 }

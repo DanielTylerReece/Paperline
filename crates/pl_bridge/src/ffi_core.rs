@@ -230,7 +230,7 @@ fn seam_session_state(doc_id: &str, json: &str) -> bool {
 /// Forgets the saved window state of document `doc_id` (its geometry and panel states, E10's
 /// `window.<id>.*` keys): each holds `""`, which `WindowManager` and `DocumentSession` read as
 /// never saved. Test seams only: a QML test leaves the windows it opened as it found them. Waits
-/// for the settings queue to drain first (a full queue drops an update) and checks the result.
+/// until the settings took what was written before, and checks the result.
 /// `false` without the seams, for an id that is not a document id, or when the settings did not
 /// answer in time (2 s per wait) or do not hold `""`.
 #[cfg(feature = "test-seams")]
