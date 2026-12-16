@@ -246,7 +246,7 @@ pub(crate) fn export_pages(
 
 /// One page recorded and written to `file`: PNG at its dpi (eraser masks as deep as its raster
 /// allows), SVG with masks [`MAX_MASKS`] deep. True when the drawing is approximated
-/// (`RgbaImage::approximated`).
+/// (`ExportedFile::approximated`).
 fn write_page(
     vp: &VectorPage,
     fonts: &mut Fonts<'_>,
@@ -274,7 +274,7 @@ fn write_page(
             stats
         }
     };
-    Ok(vp.truncated || stats.approximated())
+    Ok(vp.truncated || stats.incomplete())
 }
 
 #[cfg(test)]

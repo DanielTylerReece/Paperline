@@ -121,6 +121,8 @@ pub(crate) struct ReplayStats {
     pub(crate) merged_layers: usize,
     /// Image assets left out for declaring more than [`MAX_IMAGE_PX`] pixels.
     pub(crate) oversized_images: usize,
+    /// Image assets left out because they do not decode.
+    pub(crate) undecodable_images: usize,
 }
 
 impl ReplayStats {
@@ -128,6 +130,13 @@ impl ReplayStats {
     /// oversized image): with `VectorPage::truncated`, the result's `approximated` flag.
     pub(crate) fn approximated(&self) -> bool {
         self.merged_layers > 0 || self.oversized_images > 0
+    }
+
+    /// What an exported file says of itself ([`crate::export::ExportedFile::approximated`]): also
+    /// true for an image that does not decode. Thumbnails keep [`ReplayStats::approximated`]: a
+    /// damaged image is no reason to draw them again each time.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.approximated() || self.undecodable_images > 0
     }
 }
 
@@ -495,7 +504,8 @@ impl Replay<'_> {
     }
 
     /// An image placed on the parallelogram of its quad's first three corners. One that does not
-    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged);
+    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged; the
+    /// first kind is counted);
     /// one that declares more than [`MAX_IMAGE_PX`] pixels is left out, counted in
     /// `oversized_images` and logged as a warning with its size only.
     fn image(&mut self, quad: &[[f32; 2]; 4], png: &[u8]) -> Result<(), RenderError> {
@@ -505,6 +515,7 @@ impl Replay<'_> {
             return Ok(());
         }
         let Ok(image) = Image::from_bytes(png) else {
+            self.stats.undecodable_images += 1;
             tracing::debug!("image asset does not decode; not drawn");
             return Ok(());
         };
@@ -631,14 +642,17 @@ mod tests {
             to_pt: [k, 0.0, 0.0, k, 100.0 * k, 0.0],
             items: vec![
                 VItem::Paper,
-                VItem::Prims(vec![TemplatePrim::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 200.0,
-                    h: 200.0,
-                    stroke: None,
-                    fill: Some(0x0000_FFFF),
-                }]),
+                VItem::Prims(
+                    vec![TemplatePrim::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 200.0,
+                        h: 200.0,
+                        stroke: None,
+                        fill: Some(0x0000_FFFF),
+                    }]
+                    .into(),
+                ),
                 VItem::Layer(LayerItems { index: 0, items }),
             ],
             truncated: false,

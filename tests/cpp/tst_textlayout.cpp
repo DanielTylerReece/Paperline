@@ -1049,6 +1049,25 @@ private slots:
         QCOMPARE(laid.count(), 1);
     }
 
+    void export_pump_says_when_the_layout_left_text_out()
+    {
+        // E15 review I9: the C++ layout has limits of its own (MAX_RUNS format ranges here), so the
+        // export learns of text only Qt's side cut.
+        ExportLayoutPump pump;
+        const std::string cut = QStringLiteral("a\t").repeated(131072).toStdString();
+        const std::uint64_t handle = paperline::bridge::seam_export_layout_request(rust::Str(cut));
+        if (handle == 0) {
+            QSKIP("built without the test seams");
+        }
+        const std::uint64_t whole
+            = paperline::bridge::seam_export_layout_request(rust::Str("Synthetic paragraph"));
+        QTRY_VERIFY(pump.pump(4) == 0);
+        QVERIFY(paperline::bridge::seam_export_layout_answered(handle));
+        QVERIFY(paperline::bridge::seam_export_layout_truncated(handle));
+        QVERIFY(paperline::bridge::seam_export_layout_answered(whole));
+        QVERIFY(!paperline::bridge::seam_export_layout_truncated(whole));
+    }
+
     void export_pump_is_idle_without_requests()
     {
         ExportLayoutPump pump;

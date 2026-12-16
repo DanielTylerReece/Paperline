@@ -516,7 +516,7 @@ fn thumbnail_view(page: &ExportPage) -> ExportPage {
     let g = &page.desc.geometry;
     let template = match &page.desc.background {
         Background::Template(TemplateRef::Builtin(name)) => {
-            Some(builtin_template(name, g.width, g.height))
+            Some(builtin_template(name, g.width, g.height).into())
         }
         _ => None,
     };
@@ -1242,7 +1242,7 @@ mod tests {
         let mut page = ExportPage {
             desc: desc(),
             rm_bytes: None,
-            template: Some(builtin_template("P Grid small", NOTE_W, NOTE_H)),
+            template: Some(builtin_template("P Grid small", NOTE_W, NOTE_H).into()),
             text: vec![TextLine {
                 x: 0.0,
                 baseline_y: 100.0,
@@ -1270,7 +1270,7 @@ mod tests {
         page.desc.background = Background::Template(TemplateRef::Builtin("P Lines small".into()));
         assert_eq!(
             thumbnail_view(&page).template,
-            Some(builtin_template("P Lines small", NOTE_W, NOTE_H)),
+            Some(builtin_template("P Lines small", NOTE_W, NOTE_H).into()),
             "the descriptor's built-in template, at its size"
         );
         page.desc.background = Background::Template(TemplateRef::Methods(Hash::of(b"m")));

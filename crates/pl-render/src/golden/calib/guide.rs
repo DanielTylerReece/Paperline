@@ -254,7 +254,7 @@ pub fn guide_pages() -> Vec<ExportPage> {
             }
             let mut out = note_page_with(None);
             out.desc.number = page + 1;
-            out.template = Some(prims);
+            out.template = Some(prims.into());
             out.text = text;
             out
         })

@@ -335,7 +335,7 @@ fn golden_calib_guide_highlighter() {
     // The premise: the page is the highlighter's, with five boxes per row.
     let (page, _, _) = case_page("calib_guide_highlighter");
     assert_eq!(page.text[0].text, "Paperline pen calibration · Highlighter");
-    assert_eq!(page.template.as_ref().map(Vec::len), Some(15));
+    assert_eq!(page.template.as_ref().map(|t| t.len()), Some(15));
     check("calib_guide_highlighter", img);
 }
 

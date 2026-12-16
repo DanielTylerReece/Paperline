@@ -67,6 +67,8 @@ mod ffi {
         fn seam_export_layout_request(paragraph_text: &str) -> u64;
         /// Export (Task E15): whether the layout of the block behind `handle` has arrived.
         fn seam_export_layout_answered(handle: u64) -> bool;
+        /// Export (Task E15): whether that layout arrived and said it left text out.
+        fn seam_export_layout_truncated(handle: u64) -> bool;
     }
 }
 
@@ -342,14 +344,14 @@ fn seam_account_id() -> String {
     String::new()
 }
 
-/// The export layout requests the seams made (Task E15): handle -> the reply channel and whether
-/// the reply came. At most `MAX_SEAM_EXPORT` (the oldest handle dropped first).
+/// The export layout requests the seams made (Task E15): handle -> the reply channel and, once the
+/// reply came, whether it was truncated. At most `MAX_SEAM_EXPORT` (the oldest handle dropped first).
 #[cfg(feature = "test-seams")]
 type SeamExports = std::collections::BTreeMap<
     u64,
     (
         crossbeam_channel::Receiver<crate::logic::export::Layout>,
-        bool,
+        Option<bool>,
     ),
 >;
 
@@ -385,7 +387,7 @@ fn seam_export_layout_request(paragraph_text: &str) -> u64 {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     seams.0 += 1;
     let handle = seams.0;
-    seams.1.insert(handle, (reply, false));
+    seams.1.insert(handle, (reply, None));
     while seams.1.len() > MAX_SEAM_EXPORT {
         seams.1.pop_first();
     }
@@ -397,24 +399,33 @@ fn seam_export_layout_request(_paragraph_text: &str) -> u64 {
     0
 }
 
-/// Whether the layout of the block behind `handle` arrived (false for an unknown handle).
+/// The layout of the block behind `handle`: `None` until it arrives (and for an unknown handle),
+/// then whether it left text out.
 #[cfg(feature = "test-seams")]
-fn seam_export_layout_answered(handle: u64) -> bool {
+fn seam_export_layout(handle: u64) -> Option<bool> {
     let mut seams = SEAM_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((reply, answered)) = seams.1.get_mut(&handle) else {
-        return false;
-    };
-    if !*answered && reply.try_recv().is_ok() {
-        *answered = true;
+    let (reply, truncated) = seams.1.get_mut(&handle)?;
+    if truncated.is_none() {
+        *truncated = reply.try_recv().ok().map(|layout| layout.truncated);
     }
-    *answered
+    *truncated
 }
 
 #[cfg(not(feature = "test-seams"))]
-fn seam_export_layout_answered(_handle: u64) -> bool {
-    false
+fn seam_export_layout(_handle: u64) -> Option<bool> {
+    None
+}
+
+/// Whether the layout of the block behind `handle` arrived (false for an unknown handle).
+fn seam_export_layout_answered(handle: u64) -> bool {
+    seam_export_layout(handle).is_some()
+}
+
+/// Whether the layout of the block behind `handle` arrived and left text out.
+fn seam_export_layout_truncated(handle: u64) -> bool {
+    seam_export_layout(handle) == Some(true)
 }
 
 #[cfg(test)]

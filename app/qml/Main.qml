@@ -70,9 +70,22 @@ Window {
         }
     }
 
-    ExportDialog {
+    // Made when the first export starts, which takes time the app's start does not have to spend, and kept.
+    Loader {
+        id: exportHost
         objectName: "exportHost"
-        toasts: root.toastHost
+        active: false
+        sourceComponent: ExportDialog {
+            toasts: root.toastHost
+        }
+    }
+
+    Connections {
+        target: ExportController
+        function onRunningChanged() {
+            if (ExportController.running)
+                exportHost.active = true;
+        }
     }
 
     Component {

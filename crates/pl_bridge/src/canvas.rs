@@ -248,11 +248,13 @@ mod ffi {
         fn viewport_state(self: &CanvasBackend) -> ViewportStatePod;
         /// Export (Task E15): the next typed-text block waiting for a Qt layout; 0 when none is pending.
         fn export_layout_take(out: &mut TextBlockDesc) -> u64;
-        /// Export (Task E15): the layout of a block taken with export_layout_take; false when nobody waits any more.
+        /// Export (Task E15): the layout of a block taken with export_layout_take (truncated: it left text out);
+        /// false when nobody waits any more.
         fn export_layout_submit(
             request: u64,
             lines: Vec<TextLineDesc>,
             anchors: Vec<AnchorPos>,
+            truncated: bool,
         ) -> bool;
     }
 }
@@ -2106,9 +2108,15 @@ fn export_layout_take(out: &mut TextBlockDesc) -> u64 {
 
 /// Export (Task E15, CR-E15-3): the C++ layout of block `request` handed to the export waiting on
 /// it, converted as the screen's lines are (`lines_from_desc`: C++'s anchor x is not trusted, at
-/// most `MAX_TEXT_LINES` lines); false for a request that was not taken here or whose export
-/// stopped waiting.
-fn export_layout_submit(request: u64, lines: Vec<TextLineDesc>, anchors: Vec<AnchorPos>) -> bool {
+/// most `MAX_TEXT_LINES` lines); `truncated` when the layout left text out, which the export then
+/// says (as it does for lines cut here). False for a request that was not taken here or whose
+/// export stopped waiting.
+fn export_layout_submit(
+    request: u64,
+    lines: Vec<TextLineDesc>,
+    anchors: Vec<AnchorPos>,
+    truncated: bool,
+) -> bool {
     let requests = {
         let mut taken = lock(&EXPORT_TAKEN);
         let Some(at) = taken.iter().position(|(id, _)| *id == request) else {
@@ -2119,8 +2127,9 @@ fn export_layout_submit(request: u64, lines: Vec<TextLineDesc>, anchors: Vec<Anc
             .map(|(_, requests)| requests)
             .unwrap_or_default()
     };
+    let truncated = truncated || lines.len() > MAX_TEXT_LINES;
     let (lines, anchors) = lines_from_desc(lines, anchors, &requests);
-    crate::logic::export::layout_queue().submit(request, lines, anchors)
+    crate::logic::export::layout_queue().submit(request, lines, anchors, truncated)
 }
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread

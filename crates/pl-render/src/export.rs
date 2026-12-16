@@ -50,8 +50,9 @@ pub struct ExportPage {
     pub desc: PageDescriptor,
     /// Its `.rm` file, if it has one.
     pub rm_bytes: Option<Arc<[u8]>>,
-    /// Its template evaluated for its size (C8); `None` draws no template.
-    pub template: Option<Vec<TemplatePrim>>,
+    /// Its template evaluated for its size (C8), shared by the pages that draw the same; `None`
+    /// draws no template.
+    pub template: Option<Arc<[TemplatePrim]>>,
     /// Its typed text, laid out (E12).
     pub text: Vec<TextLine>,
     /// The template is hidden locally (VIEW-08).
@@ -142,7 +143,8 @@ impl std::fmt::Debug for RgbaImage {
 pub struct ExportedFile {
     /// Where.
     pub path: PathBuf,
-    /// Its drawing is not exact, as [`RgbaImage::approximated`].
+    /// Its drawing is not exact, as [`RgbaImage::approximated`], or an image it places does not
+    /// decode and was left out.
     pub approximated: bool,
 }
 

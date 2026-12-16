@@ -1473,7 +1473,7 @@ macro_rules! cases {
                     let line = pl_render::vector::TextLine { x: 0.0, baseline_y: 120.0, size_px: 32.0, font: pl_render::vector::FontFace::PlexRegular, text: "Synthetic line".to_owned(), strike: false };
                     (q, reply, id, Some(vec![line]))
                 },
-                run: |p: &mut (pl_logic::logic::export::LayoutQueue, crossbeam_channel::Receiver<pl_logic::logic::export::Layout>, u64, Option<Vec<pl_render::vector::TextLine>>)| pl_logic::logic::export::LayoutQueue::submit(&p.0, p.2, p.3.take().expect("the lines"), Vec::new()),
+                run: |p: &mut (pl_logic::logic::export::LayoutQueue, crossbeam_channel::Receiver<pl_logic::logic::export::Layout>, u64, Option<Vec<pl_render::vector::TextLine>>)| pl_logic::logic::export::LayoutQueue::submit(&p.0, p.2, p.3.take().expect("the lines"), Vec::new(), false),
             }
             export_layout_queue_pending => pl_logic::logic::export::LayoutQueue::pending {
                 setup: { let q = pl_logic::logic::export::LayoutQueue::new(); let replies: Vec<crossbeam_channel::Receiver<pl_logic::logic::export::Layout>> = (0..4_u64).map(|n| q.request(pl_logic::logic::textstyle::Block { x: 0.0, y: 0.0, width: 936.0, content_hash: n, paragraphs: Vec::new(), anchors: Vec::new(), truncated: false })).collect(); (q, replies) },
@@ -1540,13 +1540,30 @@ macro_rules! cases {
                 },
                 run: |p: &pl_logic::logic::export::ExportPlanner| { let skipped = pl_logic::logic::export::ExportPlanner::text_skipped(p); assert!(skipped); skipped },
             }
-            export_planner_text_partial => pl_logic::logic::export::ExportPlanner::text_partial {
+            export_planner_take_incomplete => pl_logic::logic::export::ExportPlanner::take_incomplete {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-text-partial", false));
+                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-take-incomplete", false));
                     pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default())
                 },
-                run: |p: &pl_logic::logic::export::ExportPlanner| pl_logic::logic::export::ExportPlanner::text_partial(p),
+                run: |p: &pl_logic::logic::export::ExportPlanner| pl_logic::logic::export::ExportPlanner::take_incomplete(p),
+            }
+            export_planner_limited => pl_logic::logic::export::ExportPlanner::limited {
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-limited", false));
+                    (pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default()), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                },
+                run: |p: (pl_logic::logic::export::ExportPlanner, std::sync::Arc<std::sync::atomic::AtomicBool>)| pl_logic::logic::export::ExportPlanner::limited(p.0, p.1, pl_logic::logic::export::JOB_BUDGET),
+            }
+            export_planner_missing_templates => pl_logic::logic::export::ExportPlanner::missing_templates {
+                // Every page of the 3-page notebook on a built-in template: each is looked at, none names a document.
+                setup: {
+                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-missing-templates", false));
+                    (pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default()), docs[0])
+                },
+                run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId)| { let wanted = pl_logic::logic::export::ExportPlanner::missing_templates(&p.0, p.1, None); assert!(wanted.as_ref().is_ok_and(Vec::is_empty)); wanted },
             }
             session_driver_password => pl_logic::logic::session::SessionDriver::password {
                 // CR-E15-2: the password an open session hands to an export (none for a notebook).

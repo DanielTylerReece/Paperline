@@ -182,6 +182,7 @@ TestCase {
         compare(dialog.finishText("storeGone"), "Export stopped: this library was unpaired.");
         compare(dialog.finishText("textSkipped"), "Some typed text was left out because the window closed during the export");
         compare(dialog.finishText("wrongPassword"), "That password did not open the document.");
+        compare(dialog.finishText("tooLarge"), "This document is too large to export at once. Export fewer pages.");
         compare(dialog.finishText("bogus"), "Export failed");
     }
 
@@ -230,6 +231,7 @@ TestCase {
             runs.main = component.createObject(null, {});
             verify(runs.main !== null);
             compare(runs.main.route, "library");
+            compare(runs.mainDialog(), null, "made with the first export, not with the window");
             runs.main.requestActivate();
             tryVerify(() => runs.main.active, 5000);
             runs.folder = Seams.tempDir();
@@ -251,12 +253,12 @@ TestCase {
             }
         }
 
-        // The export dialog of the library screen, of Main itself, and of a document window.
+        // The export dialog of the library screen, and Main's own (there from the first export on).
         function libraryDialog(): var {
             return findChild(findChild(runs.main.contentItem, "library"), "exportDialog");
         }
         function mainDialog(): var {
-            return findChild(runs.main.contentItem, "exportHost");
+            return findChild(runs.main.contentItem, "exportHost").item;
         }
 
         function startIn(dialog: var, ids: var, format: string, dest: string) {

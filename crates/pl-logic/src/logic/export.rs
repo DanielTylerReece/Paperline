@@ -4,9 +4,10 @@
 //! Qt layout on the GUI thread (index deviation "Qt lays out lines"), the planner that turns a
 //! cached document into pl-render's `ExportJob`, and the message ids the export finishes with.
 //! Nothing here touches Qt; the planner runs off the GUI thread (O(pages)).
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pl_format::crdt::CrdtId;
@@ -14,7 +15,7 @@ use pl_format::ids::{DocId, Hash};
 use pl_format::json::Content;
 use pl_format::rm::file::RmFile;
 use pl_format::rm::scene::{ItemView, SceneView};
-use pl_format::template::{Template, TemplatePrim};
+use pl_format::template::{Template, TemplateEnv, TemplatePrim};
 use pl_render::error::RenderError;
 use pl_render::export::{AnchorOffset, ExportFormat, ExportJob, ExportPage, ExportedFile};
 use pl_render::geom::{
@@ -291,6 +292,7 @@ pub fn message_text(id: &str) -> &'static str {
             "This page is too large to export at this resolution; choose a lower resolution."
         }
         "resourcesTooLarge" => "This document's PDF resources are too large to export.",
+        "tooLarge" => "This document is too large to export at once. Export fewer pages.",
         "keyringLocked" => {
             "Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now."
         }
@@ -298,8 +300,16 @@ pub fn message_text(id: &str) -> &'static str {
     }
 }
 
-/// What a typed-text block's layout is: the positioned lines and the anchor positions.
-pub type Layout = (Vec<TextLine>, Vec<AnchorOffset>);
+/// A typed-text block laid out by Qt. Not `Debug`: it holds what the user typed.
+#[derive(Clone, Default, PartialEq)]
+pub struct Layout {
+    /// The positioned lines.
+    pub lines: Vec<TextLine>,
+    /// The anchor positions.
+    pub anchors: Vec<AnchorOffset>,
+    /// The layout left text out (a limit of the C++ engine, as on screen): the page is incomplete.
+    pub truncated: bool,
+}
 
 /// The most blocks waiting to be taken: an export waits for one block at a time, so only blocks
 /// whose export stopped waiting pile up; past this the oldest is dropped (its requester gets no
@@ -362,11 +372,22 @@ impl LayoutQueue {
         self.lock().blocks.pop_front()
     }
 
-    /// Hands the layout of `request` to its requester; `false` when it was answered before, is
-    /// unknown, or its requester stopped waiting.
-    pub fn submit(&self, request: u64, lines: Vec<TextLine>, anchors: Vec<AnchorOffset>) -> bool {
+    /// Hands the layout of `request` to its requester (`truncated`: the layout left text out);
+    /// `false` when it was answered before, is unknown, or its requester stopped waiting.
+    pub fn submit(
+        &self,
+        request: u64,
+        lines: Vec<TextLine>,
+        anchors: Vec<AnchorOffset>,
+        truncated: bool,
+    ) -> bool {
         let reply = self.lock().waiting.remove(&request);
-        reply.is_some_and(|tx| tx.try_send((lines, anchors)).is_ok())
+        let layout = Layout {
+            lines,
+            anchors,
+            truncated,
+        };
+        reply.is_some_and(|tx| tx.try_send(layout).is_ok())
     }
 
     /// How many blocks wait to be taken.
@@ -393,11 +414,71 @@ pub enum PlanError {
     Unreadable,
     /// A selected page (0-based) is not in the document.
     PageOutOfRange(u32),
+    /// The selected pages need more memory than one export may hold ([`JOB_BUDGET`]).
+    TooLarge,
+    /// The export was cancelled while it was planned.
+    Cancelled,
+}
+
+/// The most memory the planned pages of one document may hold (E15 review I8): their `.rm` files,
+/// images and template primitives, each counted once however many pages share it, and every page's
+/// own typed-text lines. 1 GiB: far over any real notebook, far under what a hostile one can ask
+/// for (a small `.content` with thousands of pages that name a template of 100,000 primitives).
+pub const JOB_BUDGET: u64 = 1 << 30;
+
+/// Memory still allowed for one job.
+struct Budget(u64);
+
+impl Budget {
+    /// Takes `bytes`; `TooLarge` when they are not left.
+    fn charge(&mut self, bytes: usize) -> Result<(), PlanError> {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.0 = self.0.checked_sub(bytes).ok_or(PlanError::TooLarge)?;
+        Ok(())
+    }
+
+    /// Takes what `prims` hold.
+    fn charge_prims(&mut self, prims: &[TemplatePrim]) -> Result<(), PlanError> {
+        let text: usize = prims
+            .iter()
+            .map(|p| match p {
+                TemplatePrim::Text { text, .. } => text.len(),
+                _ => 0,
+            })
+            .sum();
+        self.charge(size_of_val(prims).saturating_add(text))
+    }
+
+    /// Takes what `page` holds for itself: its lines, its anchors, and its place and image list (the
+    /// images, the `.rm` file and the template are shared, and charged where they are read).
+    fn charge_page(&mut self, page: &ExportPage) -> Result<(), PlanError> {
+        let text: usize = page.text.iter().map(|l| l.text.len()).sum();
+        self.charge(
+            size_of::<ExportPage>()
+                .saturating_add(size_of_val(&page.text[..]))
+                .saturating_add(size_of_val(&page.anchors[..]))
+                .saturating_add(size_of_val(&page.images[..]))
+                .saturating_add(text),
+        )
+    }
 }
 
 /// A file of the document itself (`<doc>.<ext>`), not of one of its pages.
 fn is_top_level(name: &str, ext: &str) -> bool {
     !name.contains('/') && name.ends_with(ext)
+}
+
+/// The directory of a document's page previews, `<doc>.thumbnails/`. The tablet and the apps draw
+/// them from the pages; the mirror never downloads them, so a `.rmdoc` goes without them (controller
+/// ruling, E15 review I6).
+const PREVIEWS: &str = ".thumbnails/";
+
+/// Whether `name` is one of `doc`'s page previews ([`PREVIEWS`]).
+fn is_preview(doc: &DocId, name: &str) -> bool {
+    let mut buf = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+    let id: &str = doc.0.hyphenated().encode_lower(&mut buf);
+    name.strip_prefix(id)
+        .is_some_and(|rest| rest.starts_with(PREVIEWS))
 }
 
 /// Whether exporting `doc` reads its file `name`: the `.content`, `.metadata` and `.pdf`, every
@@ -424,6 +505,77 @@ fn missing_in(doc: &DocId, files: &[FileRow]) -> Vec<String> {
 struct PageExtras {
     text: Option<Block>,
     assets: Vec<[u8; 16]>,
+    /// The scene shows its template layer.
+    template_shown: bool,
+}
+
+/// What a page's `.rm` gave the first page that has it: later pages with the same file (a hostile
+/// document can name one file on every page) take it from there instead of reading, parsing and
+/// laying it out again.
+struct SeenRm {
+    bytes: Arc<[u8]>,
+    /// The place of that page in the job.
+    page: usize,
+    template_shown: bool,
+}
+
+/// A template as pages draw it: its primitives, shared by every page of one size.
+#[derive(Clone)]
+struct PageTemplate {
+    prims: Arc<[TemplatePrim]>,
+    /// The template shows more than this.
+    incomplete: bool,
+}
+
+impl PageTemplate {
+    /// A template that is not there: nothing is drawn.
+    fn missing() -> PageTemplate {
+        PageTemplate {
+            prims: Arc::default(),
+            incomplete: true,
+        }
+    }
+
+    /// The look-alike of built-in template `name`. A name Paperline has no drawing for (or a page
+    /// it does not fit on) gives none, as on screen, and the page is incomplete.
+    fn builtin(name: &str, width: f32, height: f32) -> PageTemplate {
+        let prims = builtin_template(name, width, height);
+        PageTemplate {
+            incomplete: prims.is_empty() && name != "Blank",
+            prims: prims.into(),
+        }
+    }
+
+    /// Methods template `template` evaluated for a page: incomplete when it fails to evaluate or
+    /// holds text, which Paperline does not draw.
+    fn methods(template: &Template, width: f32, height: f32) -> PageTemplate {
+        let prims = methods_prims(template, width, height);
+        // `methods_prims` draws nothing for a template that fails to evaluate; an empty template
+        // is told from a failed one by evaluating it here.
+        let failed = prims.is_empty()
+            && template
+                .evaluate(&TemplateEnv {
+                    template_width: f64::from(width),
+                    template_height: f64::from(height),
+                    parent_width: f64::from(width),
+                })
+                .is_err();
+        let text = prims.iter().any(|p| matches!(p, TemplatePrim::Text { .. }));
+        PageTemplate {
+            incomplete: failed || text,
+            prims: prims.into(),
+        }
+    }
+}
+
+/// The template document a page names (`<uuid>:p`, CA24), whether or not the library has it.
+fn methods_doc(desc: &PageDescriptor) -> Option<DocId> {
+    let found = Cell::new(None);
+    resolve_methods(desc, |id| {
+        found.set(uuid::Uuid::try_parse(id).ok().map(DocId));
+        None
+    });
+    found.get()
 }
 
 /// The anchored groups (one per anchor character and x origin, in first-seen order, at most
@@ -474,6 +626,7 @@ fn page_extras(rm: &[u8]) -> PageExtras {
     let none = || PageExtras {
         text: None,
         assets: Vec::new(),
+        template_shown: true,
     };
     let Ok(file) = RmFile::parse(rm) else {
         return none();
@@ -488,18 +641,24 @@ fn page_extras(rm: &[u8]) -> PageExtras {
         // A page without paragraphs has nothing to lay out: its groups sit at (origin_x, 0),
         // where pl-render puts a character without a position anyway.
         .filter(|b| !b.paragraphs.is_empty());
-    PageExtras { text, assets }
+    PageExtras {
+        text,
+        assets,
+        template_shown: scene.background_visible(),
+    }
 }
 
 /// Turns a cached document into pl-render's `ExportJob` (or the file list of a `.rmdoc`). One per
 /// export run; it records typed text it had to leave out ([`ExportPlanner::text_skipped`]) and
-/// text past the layout's limits ([`ExportPlanner::text_partial`]).
+/// pages that miss something they show ([`ExportPlanner::take_incomplete`]).
 pub struct ExportPlanner {
     store: StoreHandle,
     blobs: Arc<BlobCache>,
     fonts: FontSet,
+    cancel: Arc<AtomicBool>,
+    budget: u64,
     text_skipped: Cell<bool>,
-    text_partial: Cell<bool>,
+    incomplete: Cell<bool>,
 }
 
 impl ExportPlanner {
@@ -509,9 +668,20 @@ impl ExportPlanner {
             store,
             blobs,
             fonts,
+            cancel: Arc::default(),
+            budget: JOB_BUDGET,
             text_skipped: Cell::new(false),
-            text_partial: Cell::new(false),
+            incomplete: Cell::new(false),
         }
+    }
+
+    /// The planner with limits of its own: [`ExportPlanner::job`] stops at the next page once
+    /// `cancel` is set (`Cancelled`), and refuses a document whose pages need more than `budget`
+    /// bytes (`TooLarge`; [`JOB_BUDGET`] without this call).
+    pub fn limited(mut self, cancel: Arc<AtomicBool>, budget: u64) -> ExportPlanner {
+        self.cancel = cancel;
+        self.budget = budget;
+        self
     }
 
     /// The document's files; `NotFound` for none, `Unreadable` when the catalogue cannot be read.
@@ -574,14 +744,16 @@ impl ExportPlanner {
         Ok(missing_in(&doc, &self.files(doc)?))
     }
 
-    /// Every file of `doc` in the catalogue's order, as `(name, cached blob path)` (EXP-05).
+    /// Every file of `doc` in the catalogue's order, as `(name, cached blob path)` (EXP-05), but
+    /// its page previews (`<doc>.thumbnails/…`): they are drawn from the pages and never downloaded.
     ///
     /// # Errors
     ///
-    /// `NotCached` with the names of the files that are not downloaded; `NotFound`, `Unreadable`
-    /// as [`ExportPlanner::missing_files`].
+    /// `NotCached` with the names of the files that are not downloaded (any of them: more than the
+    /// ones a drawing needs, [`ExportPlanner::missing_files`]); `NotFound`, `Unreadable` as there.
     pub fn rmdoc_files(&self, doc: DocId) -> Result<Vec<(String, PathBuf)>, PlanError> {
-        let files = self.files(doc)?;
+        let mut files = self.files(doc)?;
+        files.retain(|f| !is_preview(&doc, &f.name));
         let missing: Vec<String> = files
             .iter()
             .filter(|f| !f.cached)
@@ -612,18 +784,49 @@ impl ExportPlanner {
         Ok(u32::try_from(pages).unwrap_or(u32::MAX))
     }
 
+    /// The template documents the pages of `doc` (`pages`: these, else all) name whose `.template`
+    /// is not downloaded: the export asks for them too (E15 review I9). A template document the
+    /// library does not have is not listed, there is nothing to ask for.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExportPlanner::page_count`].
+    pub fn missing_templates(
+        &self,
+        doc: DocId,
+        pages: Option<&[u32]>,
+    ) -> Result<Vec<DocId>, PlanError> {
+        let files = self.files(doc)?;
+        let described = Self::describe(&files, &self.content(&files)?, None);
+        let named: BTreeSet<DocId> = match pages {
+            Some(list) => list
+                .iter()
+                .filter_map(|&p| described.get(usize::try_from(p).ok()?))
+                .filter_map(methods_doc)
+                .collect(),
+            None => described.iter().filter_map(methods_doc).collect(),
+        };
+        Ok(named
+            .into_iter()
+            .filter(|id| matches!(self.template_file(*id), Some(file) if !file.cached))
+            .collect())
+    }
+
     /// The job exporting `req`'s pages of `doc` to `dest`: each page with its `.rm`, its template
     /// (built in, or Methods through its template document), its image assets and its typed text
     /// laid out by `layouts` (`None`: the page goes without its typed text, recorded in
     /// [`ExportPlanner::text_skipped`]). `pdf` is the document's PDF Info (PDF and EPUB documents);
     /// `password` its session password. The template follows the file (M1-OPEN-DECISIONS #28:
-    /// `hide_template` is never set). O(selected pages); each `.rm` and image asset is copied once.
+    /// `hide_template` is never set). A page that misses something it shows (its template, an image,
+    /// text past a limit) is planned all the same and recorded ([`ExportPlanner::take_incomplete`]).
+    /// O(selected pages); pages that share a `.rm` file, an image or a template share its bytes.
     ///
     /// # Errors
     ///
     /// `NotCached` when a needed file is not downloaded; `PageOutOfRange` for the first selected
-    /// page past the document's end; `Unreadable` for an unreadable `.content`, catalogue or blob,
-    /// and for the `.rmdoc` format (which [`ExportPlanner::rmdoc_files`] serves); `NotFound` as
+    /// page past the document's end; `TooLarge` and `Cancelled` as [`ExportPlanner::limited`];
+    /// `Unreadable` for an unreadable `.content`, catalogue or blob, and for the `.rmdoc` format
+    /// (which [`ExportPlanner::rmdoc_files`] serves); `NotFound` as
     /// [`ExportPlanner::missing_files`].
     pub fn job(
         &self,
@@ -660,67 +863,76 @@ impl ExportPlanner {
             }
             None => (0..described.len()).collect(),
         };
-        let methods = self.resolve_templates(&mut described, &selected);
-        let mut builtins: HashMap<(String, u32, u32), Vec<TemplatePrim>> = HashMap::new();
-        let mut images: HashMap<[u8; 16], Arc<[u8]>> = HashMap::new();
-        let mut pages = Vec::with_capacity(selected.len());
+        let mut budget = Budget(self.budget);
+        let mut templates = Templates::default();
+        let mut images: HashMap<[u8; 16], Option<Arc<[u8]>>> = HashMap::new();
+        let mut seen: HashMap<Hash, SeenRm> = HashMap::new();
+        let mut pages: Vec<ExportPage> = Vec::new();
         for i in selected {
-            let Some(desc) = described.get(i).cloned() else {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(PlanError::Cancelled);
+            }
+            let Some(slot) = described.get_mut(i) else {
                 return Err(PlanError::PageOutOfRange(
                     u32::try_from(i).unwrap_or(u32::MAX),
                 ));
             };
-            let rm_bytes = desc.rm.map(|hash| self.blob(&hash)).transpose()?;
-            let template = match &desc.background {
-                Background::Template(TemplateRef::Builtin(name)) => {
-                    let (w, h) = (desc.geometry.width, desc.geometry.height);
-                    Some(
-                        builtins
-                            .entry((name.clone(), w.to_bits(), h.to_bits()))
-                            .or_insert_with(|| builtin_template(name, w, h))
-                            .clone(),
-                    )
-                }
-                Background::Template(TemplateRef::Methods(_)) => {
-                    methods.get(&i).map(|prims| (**prims).clone())
-                }
-                Background::None | Background::Pdf { .. } => None,
-            };
-            let extras = rm_bytes.as_deref().map(page_extras);
-            let (mut text, mut anchors) = (Vec::new(), Vec::new());
-            let mut page_images = Vec::new();
-            if let Some(extras) = extras {
-                for asset in extras.assets {
-                    if let Some(bytes) = images.get(&asset) {
-                        page_images.push((asset, Arc::clone(bytes)));
-                    } else if let Some(file) = asset_file(&files, &asset) {
-                        let bytes = self.blob(&file.hash)?;
-                        images.insert(asset, Arc::clone(&bytes));
-                        page_images.push((asset, bytes));
-                    }
-                }
-                if let Some(block) = extras.text {
-                    if block.truncated {
-                        self.text_partial.set(true);
-                    }
-                    match layouts(block) {
-                        Some((lines, offsets)) => {
-                            text = lines;
-                            anchors = offsets;
-                        }
-                        None => self.text_skipped.set(true),
-                    }
-                }
-            }
-            pages.push(ExportPage {
-                desc,
-                rm_bytes,
-                template,
-                text,
+            let template = self.page_template(slot, &mut templates, &mut budget)?;
+            let mut page = ExportPage {
+                desc: slot.clone(),
+                rm_bytes: None,
+                template: template
+                    .as_ref()
+                    .filter(|t| !t.prims.is_empty())
+                    .map(|t| Arc::clone(&t.prims)),
+                text: Vec::new(),
                 hide_template: false,
-                anchors,
-                images: page_images,
-            });
+                anchors: Vec::new(),
+                images: Vec::new(),
+            };
+            let mut template_shown = true;
+            if let Some(hash) = page.desc.rm {
+                if let Some(first) = seen.get(&hash) {
+                    page.rm_bytes = Some(Arc::clone(&first.bytes));
+                    template_shown = first.template_shown;
+                    if let Some(of) = pages.get(first.page) {
+                        // Before the copy: this page holds as much as that one.
+                        budget.charge_page(of)?;
+                        page.text.clone_from(&of.text);
+                        page.anchors.clone_from(&of.anchors);
+                        page.images.clone_from(&of.images);
+                    }
+                } else {
+                    let bytes = self.charged_blob(&hash, &mut budget)?;
+                    let extras = page_extras(&bytes);
+                    page.rm_bytes = Some(Arc::clone(&bytes));
+                    template_shown = extras.template_shown;
+                    for asset in extras.assets {
+                        if let Some(bytes) = self.image(asset, &files, &mut images, &mut budget)? {
+                            page.images.push((asset, bytes));
+                        }
+                    }
+                    if let Some(block) = extras.text {
+                        self.lay_out(block, &mut page, layouts)?;
+                    }
+                    budget.charge_page(&page)?;
+                    seen.insert(
+                        hash,
+                        SeenRm {
+                            bytes,
+                            page: pages.len(),
+                            template_shown,
+                        },
+                    );
+                }
+            } else {
+                budget.charge_page(&page)?;
+            }
+            // A page whose own scene hides the template misses nothing.
+            if template_shown && template.is_some_and(|t| t.incomplete) {
+                self.incomplete.set(true);
+            }
+            pages.push(page);
         }
         let source_pdf = files
             .iter()
@@ -740,59 +952,124 @@ impl ExportPlanner {
         })
     }
 
-    /// Points each selected page whose template is a Methods reference at the template document's
-    /// `.template` (CA24, as E10's session does) and evaluates it once per template and page size;
-    /// the primitives by page index. A template whose document is not downloaded draws none.
-    fn resolve_templates(
-        &self,
-        pages: &mut [PageDescriptor],
-        selected: &[usize],
-    ) -> HashMap<usize, Arc<Vec<TemplatePrim>>> {
-        let mut out = HashMap::new();
-        let files: RefCell<HashMap<String, Option<Hash>>> = RefCell::new(HashMap::new());
-        let lookup = |id: &str| -> Option<Hash> {
-            if let Some(found) = files.borrow().get(id) {
-                return *found;
+    /// A cached blob's bytes, taken from the budget before they are copied.
+    fn charged_blob(&self, hash: &Hash, budget: &mut Budget) -> Result<Arc<[u8]>, PlanError> {
+        match self.blobs.get(hash) {
+            Ok(Some(bytes)) => {
+                budget.charge(bytes.len())?;
+                Ok(Arc::from(&bytes[..]))
             }
-            let found = self.template_file(id);
-            files.borrow_mut().insert(id.to_owned(), found);
-            found
+            Ok(None) | Err(_) => Err(PlanError::Unreadable),
+        }
+    }
+
+    /// The bytes of image asset `asset`, read once per job. An image the document has no file for is
+    /// left out, and the page that places it is incomplete.
+    fn image(
+        &self,
+        asset: [u8; 16],
+        files: &[FileRow],
+        images: &mut HashMap<[u8; 16], Option<Arc<[u8]>>>,
+        budget: &mut Budget,
+    ) -> Result<Option<Arc<[u8]>>, PlanError> {
+        let found = match images.get(&asset) {
+            Some(found) => found.clone(),
+            None => {
+                let bytes = asset_file(files, &asset)
+                    .map(|file| self.charged_blob(&file.hash, budget))
+                    .transpose()?;
+                images.insert(asset, bytes.clone());
+                bytes
+            }
         };
-        let mut parsed: HashMap<Hash, Option<Arc<Template>>> = HashMap::new();
-        let mut prims: HashMap<(Hash, u32, u32), Arc<Vec<TemplatePrim>>> = HashMap::new();
-        for &i in selected {
-            let Some(desc) = pages.get_mut(i) else {
-                continue;
-            };
-            let Some(hash) = resolve_methods(desc, lookup) else {
-                continue;
+        if found.is_none() {
+            self.incomplete.set(true);
+        }
+        Ok(found)
+    }
+
+    /// Lays `block` out through `layouts` onto `page`.
+    fn lay_out(
+        &self,
+        block: Block,
+        page: &mut ExportPage,
+        layouts: &dyn Fn(Block) -> Option<Layout>,
+    ) -> Result<(), PlanError> {
+        // Text past the limits of the block (Rust) or of the layout (C++) is cut, as on screen.
+        let cut = block.truncated;
+        let Some(layout) = layouts(block) else {
+            // A cancelled export gets no layout; that is not a page without its text.
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(PlanError::Cancelled);
+            }
+            self.text_skipped.set(true);
+            return Ok(());
+        };
+        if cut || layout.truncated {
+            self.incomplete.set(true);
+        }
+        page.text = layout.lines;
+        page.anchors = layout.anchors;
+        Ok(())
+    }
+
+    /// The template `desc`'s page draws, evaluated once per template and page size; `None` for a
+    /// page without one. A Methods reference (CA24) is pointed at the template document's
+    /// `.template`, as E10's session does; one that is not there or does not parse draws nothing and
+    /// is incomplete.
+    fn page_template(
+        &self,
+        desc: &mut PageDescriptor,
+        templates: &mut Templates,
+        budget: &mut Budget,
+    ) -> Result<Option<PageTemplate>, PlanError> {
+        let (w, h) = (desc.geometry.width, desc.geometry.height);
+        let size = (w.to_bits(), h.to_bits());
+        if let Some(id) = methods_doc(desc) {
+            let hash = *templates
+                .files
+                .entry(id)
+                .or_insert_with(|| self.template_file(id).filter(|f| f.cached).map(|f| f.hash));
+            let Some(hash) = hash else {
+                return Ok(Some(PageTemplate::missing()));
             };
             desc.background = Background::Template(TemplateRef::Methods(hash));
-            let template = parsed
+            if let Some(known) = templates.methods.get(&(hash, size)) {
+                return Ok(Some(known.clone()));
+            }
+            let parsed = templates
+                .parsed
                 .entry(hash)
                 .or_insert_with(|| self.parse_template(hash))
                 .clone();
-            let Some(template) = template else {
-                continue;
+            let template = match parsed {
+                Some(template) => PageTemplate::methods(&template, w, h),
+                None => PageTemplate::missing(),
             };
-            let (w, h) = (desc.geometry.width, desc.geometry.height);
-            let shared = prims
-                .entry((hash, w.to_bits(), h.to_bits()))
-                .or_insert_with(|| Arc::new(methods_prims(&template, w, h)));
-            out.insert(i, Arc::clone(shared));
+            budget.charge_prims(&template.prims)?;
+            templates.methods.insert((hash, size), template.clone());
+            return Ok(Some(template));
         }
-        out
+        let Background::Template(TemplateRef::Builtin(name)) = &desc.background else {
+            return Ok(None);
+        };
+        let key = (name.clone(), size);
+        if let Some(known) = templates.builtin.get(&key) {
+            return Ok(Some(known.clone()));
+        }
+        let template = PageTemplate::builtin(name, w, h);
+        budget.charge_prims(&template.prims)?;
+        templates.builtin.insert(key, template.clone());
+        Ok(Some(template))
     }
 
-    /// The cached `.template` file of template document `id`.
-    fn template_file(&self, id: &str) -> Option<Hash> {
-        let doc = DocId(uuid::Uuid::try_parse(id).ok()?);
+    /// The `.template` file of template document `doc`, downloaded or not.
+    fn template_file(&self, doc: DocId) -> Option<FileRow> {
         self.store
             .files_of(doc)
             .ok()?
-            .iter()
-            .find(|f| f.cached && is_top_level(&f.name, ".template"))
-            .map(|f| f.hash)
+            .into_iter()
+            .find(|f| is_top_level(&f.name, ".template"))
     }
 
     /// A `.template` blob parsed (pl-format bounds its size and evaluation).
@@ -813,11 +1090,23 @@ impl ExportPlanner {
         self.text_skipped.get()
     }
 
-    /// Whether a page's typed text was past the layout's limits (`Block::truncated`): the export
-    /// then shows the page in part, as the screen does, and finishes `approximated`.
-    pub fn text_partial(&self) -> bool {
-        self.text_partial.get()
+    /// Whether a page planned since the last call misses something it shows: its template (not
+    /// downloaded, unreadable, or one Paperline does not draw whole), an image the document has no
+    /// file for, or typed text past a limit. The document's files are then `approximated`, so the
+    /// export never says plain "Exported" (E15 review I9).
+    pub fn take_incomplete(&self) -> bool {
+        self.incomplete.take()
     }
+}
+
+/// The templates of one job, by what they are and the page size they were evaluated for.
+#[derive(Default)]
+struct Templates {
+    /// The downloaded `.template` of each template document named.
+    files: HashMap<DocId, Option<Hash>>,
+    parsed: HashMap<Hash, Option<Arc<Template>>>,
+    methods: HashMap<(Hash, (u32, u32)), PageTemplate>,
+    builtin: HashMap<(String, (u32, u32)), PageTemplate>,
 }
 
 /// The message id of an export error (CA45, CA57): `cancelled`; C10b's unkeepable password
@@ -993,20 +1282,19 @@ mod tests {
         let (request, taken) = q.take().unwrap();
         assert_eq!(taken.content_hash, 7);
         assert!(q.take().is_none(), "taken once");
-        assert!(q.submit(request, vec![], vec![]));
+        assert!(q.submit(request, vec![], vec![], true));
+        let layout = reply
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
+        assert!(layout.truncated, "the flag reaches the requester");
         assert!(
-            reply
-                .recv_timeout(std::time::Duration::from_millis(100))
-                .is_ok()
-        );
-        assert!(
-            !q.submit(request, vec![], vec![]),
+            !q.submit(request, vec![], vec![], false),
             "a request is answered once"
         );
         drop(q.request(block(8)));
         let (late, _) = q.take().unwrap();
         assert!(
-            !q.submit(late, vec![], vec![]),
+            !q.submit(late, vec![], vec![], false),
             "a requester that gave up gets nothing"
         );
     }
@@ -1030,6 +1318,7 @@ mod tests {
             "resourcesTooLarge",
             "keyringLocked",
             "wrongPassword",
+            "tooLarge",
         ] {
             assert!(!message_text(id).is_empty(), "{id}");
         }

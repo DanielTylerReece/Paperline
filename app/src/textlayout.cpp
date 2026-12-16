@@ -1028,7 +1028,8 @@ int ExportLayoutPump::pump(int maxBlocks)
         }
         // false: the export stopped waiting for this block (its window's time ran out); nothing to
         // do.
-        paperline::bridge::export_layout_submit(id, std::move(lines), std::move(anchors));
+        paperline::bridge::export_layout_submit(
+            id, std::move(lines), std::move(anchors), m_engine.truncated());
         ++count;
         if (clock.elapsed() >= kPumpBudgetMs) {
             break;

@@ -97,11 +97,8 @@ fn the_pen_matrix_draws_ink_and_the_template_draws_lines() {
     .unwrap();
     assert!(dark(&ink, 0, 0, 702, 936) > 2000);
     let mut lined = note_page(None, Background::None);
-    lined.template = Some(pl_render::template_draw::builtin_template(
-        "P Lines medium",
-        NOTE_W,
-        NOTE_H,
-    ));
+    lined.template =
+        Some(pl_render::template_draw::builtin_template("P Lines medium", NOTE_W, NOTE_H).into());
     let img = render_page_cpu(
         &lined,
         &PenRegistry::builtin(),
@@ -365,6 +362,39 @@ fn an_image_asset_that_does_not_decode_is_skipped_not_an_error() {
     );
 }
 
+#[test]
+fn an_exported_page_without_its_damaged_image_says_so() {
+    // E15 review I9: the file misses something the page shows, in every format. (The thumbnail
+    // path above does not: the same page would be drawn again and again.)
+    let rm = fixtures::image_page(5);
+    let file = pl_format::rm::file::RmFile::parse(&rm).unwrap();
+    let scene = file.scene().unwrap();
+    let asset =
+        pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0).images[0].asset;
+    let mut damaged = note_page(Some(rm), Background::None);
+    damaged.images = vec![(asset, Arc::from(&b"synthetic image placeholder"[..]))];
+    for format in [
+        ExportFormat::Png { dpi: 72 },
+        ExportFormat::Svg,
+        ExportFormat::Pdf,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |page: &ExportPage| {
+            export(
+                &job(dir.path(), format, vec![page.clone()]),
+                &PenRegistry::builtin(),
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .remove(0)
+            .approximated
+        };
+        assert!(of(&damaged), "{format:?}");
+        assert!(!of(&note_page(None, Background::None)), "{format:?}");
+    }
+}
+
 /// One synthetic `.rm` built on an empty fixture page (`pen_page` with no strokes, layer `0:11`):
 /// `lines` then `glyphs` appended to layer 1 in that z-order, layer 1 hidden when `hide`.
 fn synthetic_rm(
@@ -495,14 +525,17 @@ fn an_eraser_line_reveals_the_template_below_its_layer_and_a_hidden_layer_draws_
         )
     };
     let mut page = note_page(Some(rm(false)), Background::None);
-    page.template = Some(vec![pl_format::template::TemplatePrim::Rect {
-        x: 0.0,
-        y: 0.0,
-        w: 1404.0,
-        h: 1872.0,
-        stroke: None,
-        fill: Some(0x0000_FFFF),
-    }]);
+    page.template = Some(
+        vec![pl_format::template::TemplatePrim::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1404.0,
+            h: 1872.0,
+            stroke: None,
+            fill: Some(0x0000_FFFF),
+        }]
+        .into(),
+    );
     // rmc's pinned values (highlighter opacity 0.3, the numbers below): a calibration of the
     // bundled file must not break this test (Task C11b).
     let pens = PenRegistry::from_toml(include_str!("data/pen-models-rmc.toml")).unwrap();

@@ -873,6 +873,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>This document is too large to export at once. Export fewer pages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Paperline can&apos;t read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.</source>
         <translation type="unfinished"></translation>
     </message>

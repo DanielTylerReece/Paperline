@@ -1083,31 +1083,34 @@ fn a_rich_note_page_rasterises_like_the_cpu_path() {
             argb: Some(0xFF12_3456),
         }],
     )));
-    p.template = Some(vec![
-        pl_format::template::TemplatePrim::Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1404.0,
-            h: 1872.0,
-            stroke: None,
-            fill: Some(0xC0D8_FFFF),
-        },
-        pl_format::template::TemplatePrim::Line {
-            x0: 100.0,
-            y0: 140.0,
-            x1: 1304.0,
-            y1: 140.0,
-            width: 3.0,
-            rgba: 0x4060_80FF,
-        },
-        pl_format::template::TemplatePrim::Circle {
-            cx: 702.0,
-            cy: 1780.0,
-            r: 30.0,
-            stroke: Some((2.0, 0x0000_0080)),
-            fill: Some(0xFF80_00FF),
-        },
-    ]);
+    p.template = Some(
+        vec![
+            pl_format::template::TemplatePrim::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1404.0,
+                h: 1872.0,
+                stroke: None,
+                fill: Some(0xC0D8_FFFF),
+            },
+            pl_format::template::TemplatePrim::Line {
+                x0: 100.0,
+                y0: 140.0,
+                x1: 1304.0,
+                y1: 140.0,
+                width: 3.0,
+                rgba: 0x4060_80FF,
+            },
+            pl_format::template::TemplatePrim::Circle {
+                cx: 702.0,
+                cy: 1780.0,
+                r: 30.0,
+                stroke: Some((2.0, 0x0000_0080)),
+                fill: Some(0xFF80_00FF),
+            },
+        ]
+        .into(),
+    );
     p.text = vec![TextLine {
         x: -600.0,
         baseline_y: 900.0,

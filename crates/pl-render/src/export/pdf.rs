@@ -298,7 +298,7 @@ fn write_part(
         };
         let mut overlay = Overlay::new(&vp, &pg, &mut copies)?;
         overlay.draw(&mut out, &mut fonts, &vp)?;
-        approximated |= vp.truncated || overlay.stats.approximated();
+        approximated |= vp.truncated || overlay.stats.incomplete();
         overlay.attach(&mut out, &mut pg, &mut fonts, &mut font_objs, &mut copies)?;
         progress(index + 1, total);
     }
@@ -873,6 +873,7 @@ impl Overlay {
             return Ok(());
         }
         let Ok(image) = Image::from_bytes(png) else {
+            self.stats.undecodable_images += 1;
             tracing::debug!("image asset does not decode; not drawn");
             return Ok(());
         };

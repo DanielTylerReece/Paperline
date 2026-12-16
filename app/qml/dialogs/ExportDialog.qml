@@ -133,6 +133,7 @@ Sheet {
                 dpiTooLarge: qsTr("That resolution is too large to export; choose 600 dpi or less."),
                 pageTooLarge: qsTr("This page is too large to export at this resolution; choose a lower resolution."),
                 resourcesTooLarge: qsTr("This document's PDF resources are too large to export."),
+                tooLarge: qsTr("This document is too large to export at once. Export fewer pages."),
                 keyringLocked: qsTr("Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.")
             })[message];
         return text ?? qsTr("Export failed");

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <QtCore/QObject>
 #include <QtCore/QPointF>
 #include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtCore/QTimer>
 #include <QtGui/QFont>
 #include <QtGui/QTextLayout>
+#include <QtQml/qqmlregistration.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -86,10 +89,6 @@ private:
     int m_hits = 0;
     int m_misses = 0;
 };
-
-#include <QtCore/QObject>
-#include <QtCore/QTimer>
-#include <QtQml/qqmlregistration.h>
 
 // Lays out, on the GUI thread, the typed-text blocks an export is waiting for (Task E15; the index
 // deviation "Qt lays out lines"): at most maxBlocks per call, four per 16 ms tick while active. A

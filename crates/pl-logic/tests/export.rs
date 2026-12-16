@@ -1,19 +1,80 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! ExportPlanner and pl-render's export against a synthetic cached library (Task E15). No GUI: typed-text layouts
 //! come from a stub that returns one line per block.
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use pl_logic::logic::export::{DEFAULT_DPI, ExportPlanner, Format, PlanError, Request};
+use pl_format::fixtures::{FixtureDoc, PageSpec};
+use pl_format::ids::{DocId, Hash};
+use pl_logic::logic::export::{
+    DEFAULT_DPI, ExportPlanner, Format, JOB_BUDGET, Layout, PlanError, Request,
+};
 use pl_render::export::{ExportFormat, export, export_rmdoc};
 use pl_render::pens::PenRegistry;
 use pl_render::vector::{FontFace, FontSet, TextLine};
 
 mod rig; // the helper moved from session.rs, in crates/pl-logic/tests/rig/mod.rs shared by both files
 
-fn no_text(
-    _: pl_logic::logic::textstyle::Block,
-) -> Option<(Vec<TextLine>, Vec<pl_render::export::AnchorOffset>)> {
+fn no_text(_: pl_logic::logic::textstyle::Block) -> Option<Layout> {
     None
+}
+
+fn text_line(text: &str) -> TextLine {
+    TextLine {
+        x: 0.0,
+        baseline_y: 120.0,
+        size_px: 32.0,
+        font: FontFace::PlexRegular,
+        text: text.to_owned(),
+        strike: false,
+    }
+}
+
+/// A planner over `r`'s library.
+fn planner(r: &rig::Rig) -> ExportPlanner {
+    ExportPlanner::new(r.store.clone(), r.blobs.clone(), FontSet::default())
+}
+
+/// A notebook of `pages` pages without typed text on template `template`.
+fn on_template(seed: u64, pages: u32, template: &str) -> FixtureDoc {
+    // `PageSpec::template` is `&'static str`: a test leaks one short name.
+    let template: &'static str = Box::leak(template.to_owned().into_boxed_str());
+    pl_format::fixtures::notebook(
+        seed,
+        pages,
+        &PageSpec {
+            strokes: 1,
+            points_per_stroke: 4,
+            layers: 1,
+            text: false,
+            template,
+        },
+    )
+}
+
+/// A template document whose `.template` is `json`, and the name its pages use.
+fn template_doc(seed: u64, json: &str) -> (FixtureDoc, String) {
+    let mut doc = on_template(seed, 1, "Blank");
+    let id = doc.id.0;
+    doc.files
+        .push((format!("{id}.template"), json.as_bytes().to_vec()));
+    (doc, format!("{id}:p"))
+}
+
+/// Takes the cached file `name` ends with out of `doc`'s cache, as if it had never been downloaded;
+/// its bytes, to put back.
+fn forget(r: &rig::Rig, doc: DocId, name: &str) -> (Hash, Vec<u8>) {
+    let file = r
+        .store
+        .files_of(doc)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.ends_with(name))
+        .unwrap();
+    let path = r.blobs.path_of(&file.hash);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    (file.hash, bytes)
 }
 
 fn request(
@@ -70,17 +131,10 @@ fn typed_text_pages_carry_the_qt_layout_lines() {
     let planner = ExportPlanner::new(r.store.clone(), r.blobs.clone(), FontSet::default());
     let req = request(&r, r.typed_notebook, Format::Pdf, None);
     let line = |_b| {
-        Some((
-            vec![TextLine {
-                x: 0.0,
-                baseline_y: 120.0,
-                size_px: 32.0,
-                font: FontFace::PlexRegular,
-                text: "Synthetic line".into(),
-                strike: false,
-            }],
-            vec![],
-        ))
+        Some(Layout {
+            lines: vec![text_line("Synthetic line")],
+            ..Layout::default()
+        })
     };
     let job = planner
         .job(
@@ -195,7 +249,7 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
             .is_ok()
     );
     assert_eq!(asked.get(), 0);
-    assert!(!planner.text_skipped() && !planner.text_partial());
+    assert!(!planner.text_skipped() && !planner.take_incomplete());
     // Typed text whose layout does not come is left out, and recorded.
     let req = request(&r, r.typed_notebook, Format::Pdf, None);
     let job = planner
@@ -211,12 +265,12 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
     assert_eq!(asked.get(), 2, "one block per typed page");
     assert!(job.pages.iter().all(|p| p.text.is_empty()));
     assert!(planner.text_skipped());
-    assert!(!planner.text_partial());
+    assert!(!planner.take_incomplete());
     // Text past the limits is cut, as on screen: the block says so and the planner records it.
     let doc = r.extra[0];
     let cut = |b: pl_logic::logic::textstyle::Block| {
         assert!(b.truncated, "the block is cut at the limits");
-        Some((Vec::new(), Vec::new()))
+        Some(Layout::default())
     };
     let req = request(&r, doc, Format::Pdf, None);
     assert!(
@@ -224,7 +278,29 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
             .job(doc, &req, r.out.join("c.pdf"), None, None, &cut)
             .is_ok()
     );
-    assert!(planner.text_partial());
+    assert!(planner.take_incomplete());
+    assert!(!planner.take_incomplete(), "told once, for that document");
+    // Lines the C++ layout cut (its own limit) count too (E15 review I9).
+    let req = request(&r, r.typed_notebook, Format::Pdf, None);
+    let cut_by_qt = |_b: pl_logic::logic::textstyle::Block| {
+        Some(Layout {
+            truncated: true,
+            ..Layout::default()
+        })
+    };
+    assert!(
+        planner
+            .job(
+                r.typed_notebook,
+                &req,
+                r.out.join("d.pdf"),
+                None,
+                None,
+                &cut_by_qt
+            )
+            .is_ok()
+    );
+    assert!(planner.take_incomplete());
 }
 
 #[test]
@@ -358,4 +434,292 @@ fn a_selection_keeps_the_page_order_and_rmdoc_is_not_a_job() {
             .map(|e| matches!(e, PlanError::NotCached(_))),
         Some(true)
     );
+}
+
+#[test]
+fn an_rmdoc_needs_every_file_but_the_page_previews() {
+    // E15 review I6: a drawing needs neither the .pagedata nor an unknown file; the bundle does.
+    let mut doc = on_template(962, 1, "Blank");
+    let id = doc.id.0;
+    for (name, bytes) in [
+        (format!("{id}.pagedata"), &b"Blank\n"[..]),
+        (format!("{id}.surprise"), &b"unknown entry"[..]),
+        (format!("{id}.thumbnails/0.jpg"), &b"preview"[..]),
+    ] {
+        doc.files.push((name, bytes.to_vec()));
+    }
+    let r = rig::Rig::with(62, vec![doc]);
+    let doc = r.extra[0];
+    let planner = planner(&r);
+    forget(&r, doc, ".thumbnails/0.jpg");
+    let names: Vec<String> = planner
+        .rmdoc_files(doc)
+        .unwrap()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(names.contains(&format!("{id}.pagedata")));
+    assert!(names.contains(&format!("{id}.surprise")));
+    assert!(
+        !names.iter().any(|n| n.contains(".thumbnails/")),
+        "previews are never downloaded, so they cannot hold the bundle up: {names:?}"
+    );
+    forget(&r, doc, ".pagedata");
+    assert_eq!(planner.missing_files(doc), Ok(vec![]), "a drawing is ready");
+    assert_eq!(
+        planner.rmdoc_files(doc).err(),
+        Some(PlanError::NotCached(vec![format!("{id}.pagedata")]))
+    );
+}
+
+#[test]
+fn pages_share_what_they_have_in_common() {
+    // E15 review I8: one .rm on three pages is read, parsed and laid out once; one template is
+    // evaluated once and shared.
+    let same = rig::text_rm("Synthetic text");
+    let shared = rig::notebook_with_rms(963, vec![same.clone(), same.clone(), same]);
+    let r = rig::Rig::with(63, vec![shared]);
+    let planner = planner(&r);
+    let asked = std::cell::Cell::new(0);
+    let lay = |_b| {
+        asked.set(asked.get() + 1);
+        Some(Layout {
+            lines: vec![text_line("Synthetic text")],
+            ..Layout::default()
+        })
+    };
+    let req = request(&r, r.extra[0], Format::Pdf, None);
+    let job = planner
+        .job(r.extra[0], &req, r.out.join("a.pdf"), None, None, &lay)
+        .unwrap();
+    assert_eq!(asked.get(), 1, "laid out once");
+    let [first, rest @ ..] = &job.pages[..] else {
+        panic!("no page")
+    };
+    assert_eq!(rest.len(), 2);
+    for page in rest {
+        assert!(Arc::ptr_eq(
+            page.rm_bytes.as_ref().unwrap(),
+            first.rm_bytes.as_ref().unwrap()
+        ));
+        assert!(page.text == first.text, "every page has its text");
+        assert_eq!(page.text.len(), 1);
+    }
+    // Different pages on one template.
+    let req = request(&r, r.notebook, Format::Pdf, None);
+    let job = planner
+        .job(r.notebook, &req, r.out.join("b.pdf"), None, None, &no_text)
+        .unwrap();
+    let templates: Vec<_> = job.pages.iter().map(|p| p.template.as_ref()).collect();
+    assert_eq!(templates.len(), 3);
+    for template in &templates {
+        assert!(Arc::ptr_eq(template.unwrap(), templates[0].unwrap()));
+    }
+}
+
+#[test]
+fn a_document_over_the_memory_budget_is_refused() {
+    // A small template document of 20,000 lines, named by every page.
+    let (template, name) = template_doc(
+        964,
+        r#"{"items":[{"type":"group","repeat":{"rows":10000},"children":[{"type":"path","data":["M",0,0,"L",1,0,"L",2,0]}]}]}"#,
+    );
+    let r = rig::Rig::with(64, vec![template, on_template(965, 40, &name)]);
+    let doc = r.extra[1];
+    let req = request(&r, doc, Format::Pdf, None);
+    let plan = |budget| {
+        planner(&r)
+            .limited(Arc::default(), budget)
+            .job(doc, &req, r.out.join("x.pdf"), None, None, &no_text)
+            .map(|job| {
+                let drawn = job.pages[0].template.as_ref().map(|t| t.len());
+                assert_eq!(drawn, Some(20_000), "the template evaluates");
+                job.pages.len()
+            })
+    };
+    let one = 20_000 * size_of::<pl_format::template::TemplatePrim>() as u64;
+    assert_eq!(plan(one / 2), Err(PlanError::TooLarge));
+    assert_eq!(plan(2 * one), Ok(40), "40 pages hold the template once");
+    assert_eq!(plan(JOB_BUDGET), Ok(40));
+    // Typed text is every page's own.
+    let req = request(&r, r.typed_notebook, Format::Pdf, None);
+    let long = |_b| {
+        Some(Layout {
+            lines: vec![text_line(&"x".repeat(200_000))],
+            ..Layout::default()
+        })
+    };
+    let typed = |budget| {
+        planner(&r)
+            .limited(Arc::default(), budget)
+            .job(
+                r.typed_notebook,
+                &req,
+                r.out.join("y.pdf"),
+                None,
+                None,
+                &long,
+            )
+            .map(|job| job.pages.len())
+    };
+    assert_eq!(typed(300_000), Err(PlanError::TooLarge));
+    assert_eq!(typed(1_000_000), Ok(2));
+}
+
+#[test]
+fn a_cancelled_export_stops_planning_at_the_next_page() {
+    let r = rig::Rig::new(66);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let planner = planner(&r).limited(Arc::clone(&cancel), JOB_BUDGET);
+    let asked = std::cell::Cell::new(0);
+    let lay = |_b| {
+        asked.set(asked.get() + 1);
+        cancel.store(true, Ordering::Release);
+        Some(Layout::default())
+    };
+    let req = request(&r, r.typed_notebook, Format::Pdf, None);
+    assert_eq!(
+        planner
+            .job(
+                r.typed_notebook,
+                &req,
+                r.out.join("x.pdf"),
+                None,
+                None,
+                &lay
+            )
+            .err(),
+        Some(PlanError::Cancelled)
+    );
+    assert_eq!(asked.get(), 1, "the second page was never read");
+    assert!(!planner.text_skipped(), "cancelled, not left out");
+}
+
+#[test]
+fn a_page_that_misses_something_it_shows_is_recorded() {
+    let line = r#"{"items":[{"type":"path","data":["M",0,100,"L",1404,100]}]}"#;
+    let (drawn, drawn_name) = template_doc(970, line);
+    let (text, text_name) = template_doc(
+        971,
+        r#"{"items":[{"type":"text","text":"Monday"},{"type":"path","data":["M",0,100,"L",1404,100]}]}"#,
+    );
+    let (broken, broken_name) = template_doc(972, "not a template");
+    // More repeats than the evaluator allows (10,000): it parses and does not evaluate.
+    let (huge, huge_name) = template_doc(
+        973,
+        r#"{"items":[{"type":"group","repeat":{"rows":100001},"children":[{"type":"path","data":["M",0,0,"L",1,0]}]}]}"#,
+    );
+    let (empty, empty_name) = template_doc(974, r#"{"items":[]}"#);
+    let unknown = format!("{}:p", uuid::Uuid::from_u128(0x5ee));
+    // The image page with its asset gone from the document (not only from the cache).
+    let mut no_asset = pl_format::fixtures::library(
+        975,
+        &pl_format::fixtures::LibraryShape {
+            notebooks: 1,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        },
+        &|_, _, _| Vec::new(),
+    )
+    .remove(0);
+    no_asset.files.retain(|(name, _)| !name.ends_with(".png"));
+    let mut hidden = rig::notebook_with_rms(976, vec![hidden_template_rm()]);
+    rename_template(&mut hidden, "P Cornell");
+    let cases = [
+        ("a built-in", on_template(980, 1, "P Lines medium"), false),
+        ("Blank", on_template(981, 1, "Blank"), false),
+        (
+            "a built-in Paperline does not draw",
+            on_template(982, 1, "P Cornell"),
+            true,
+        ),
+        (
+            "a Methods template",
+            on_template(983, 1, &drawn_name),
+            false,
+        ),
+        (
+            "one that draws nothing",
+            on_template(984, 1, &empty_name),
+            false,
+        ),
+        ("one with text", on_template(985, 1, &text_name), true),
+        (
+            "one that does not parse",
+            on_template(986, 1, &broken_name),
+            true,
+        ),
+        ("one over its limits", on_template(987, 1, &huge_name), true),
+        ("one the library lacks", on_template(988, 1, &unknown), true),
+        ("an image without its file", no_asset, true),
+        ("a hidden template layer", hidden, false),
+    ];
+    let mut docs = vec![drawn, text, broken, huge, empty];
+    let templates = docs.len();
+    docs.extend(cases.iter().map(|(_, doc, _)| doc.clone()));
+    let r = rig::Rig::with(67, docs);
+    let planner = planner(&r);
+    let empty_layout = |_b| Some(Layout::default());
+    let plan = |doc: DocId| {
+        let req = request(&r, doc, Format::Svg, Some(vec![0]));
+        planner
+            .job(doc, &req, r.out.join("x.svg"), None, None, &empty_layout)
+            .unwrap();
+        planner.take_incomplete()
+    };
+    for (i, (what, _, incomplete)) in cases.iter().enumerate() {
+        let doc = r.extra[templates + i];
+        assert_eq!(plan(doc), *incomplete, "{what}");
+        assert_eq!(planner.missing_templates(doc, None), Ok(vec![]), "{what}");
+    }
+    // A template that is in the library and not downloaded: asked for, and missed until it is there.
+    let (template, page) = (r.extra[0], r.extra[templates + 3]);
+    let (hash, bytes) = forget(&r, template, ".template");
+    assert_eq!(planner.missing_templates(page, None), Ok(vec![template]));
+    assert_eq!(
+        planner.missing_templates(page, Some(&[0])),
+        Ok(vec![template])
+    );
+    assert_eq!(
+        planner.missing_templates(page, Some(&[7])),
+        Ok(vec![]),
+        "only the selected pages' templates"
+    );
+    assert!(plan(page));
+    r.blobs.put_verified(&hash, &bytes).unwrap();
+    assert_eq!(planner.missing_templates(page, None), Ok(vec![]));
+    assert!(!plan(page));
+}
+
+/// A `.rm` with typed text whose scene hides its template layer.
+fn hidden_template_rm() -> Vec<u8> {
+    use pl_format::crdt::{CrdtId, Lww};
+    use pl_format::rm::blocks::{BlockView, SceneInfo, encode_block};
+    let mut rm = rig::text_rm("Synthetic text");
+    let info = SceneInfo {
+        current_layer: None,
+        background_visible: Some(Lww {
+            ts: CrdtId {
+                author: 1,
+                counter: 900,
+            },
+            value: false,
+        }),
+        root_document_visible: None,
+        paper_size: None,
+    };
+    rm.extend(encode_block(&BlockView::SceneInfo(info), 0x0d, 0, 1).unwrap());
+    rm
+}
+
+/// Puts every page of `doc` on template `name`.
+fn rename_template(doc: &mut FixtureDoc, name: &str) {
+    for (file, bytes) in &mut doc.files {
+        if file.ends_with(".content") {
+            let json = String::from_utf8(bytes.clone()).unwrap();
+            assert!(json.contains("P Lines medium"));
+            *bytes = json.replace("P Lines medium", name).into_bytes();
+        }
+    }
 }

@@ -3,8 +3,10 @@
 //! the GUI thread (spec §4.9, §8.10). Thin shell over `logic::export` (Task E15): `start` checks the
 //! request and hands it to a run on the runtime's blocking pool, which downloads what is missing,
 //! asks for a PDF's password through `passwordNeeded`, plans each document with `ExportPlanner`
-//! (typed text laid out by Qt through `ExportLayoutPump`) and draws it with pl-render on the
-//! background pool; `drain_gui` shows its progress and its end on the GUI thread.
+//! (typed text laid out by Qt through `ExportLayoutPump`) and draws it with pl-render, all on its
+//! one thread: the background pool, which has one thread on a small machine, stays free for the
+//! document sessions and the thumbnails (E15 review I10). `drain_gui` shows the run's progress and
+//! its end on the GUI thread.
 //!
 //! Who shows a run (E15 review I1): an export outlives the window that started it, so the window
 //! showing it holds a ticket (`claim`, `release`). When that window goes, another one claims the
@@ -34,8 +36,8 @@ use zeroize::Zeroizing;
 use crate::app_core::render_router::RenderSink;
 use crate::app_core::{self, Core};
 use crate::logic::export::{
-    ExportPlanner, Format, Layout, MAX_DOCUMENTS, MAX_PAGES, PlanError, Request, RequestError,
-    error_id, fetch_failed_id, finish_id, layout_queue, parse_request, target_paths,
+    ExportPlanner, Format, JOB_BUDGET, Layout, MAX_DOCUMENTS, MAX_PAGES, PlanError, Request,
+    RequestError, error_id, fetch_failed_id, finish_id, layout_queue, parse_request, target_paths,
 };
 use crate::logic::session::store_still_ours;
 use crate::logic::textstyle::Block;
@@ -151,6 +153,15 @@ const INFO_WAIT: Duration = Duration::from_secs(120);
 const PASSWORD_WAIT: Duration = Duration::from_secs(600);
 /// How long a run waits for one typed-text block's Qt layout (the brief's 5 s).
 const LAYOUT_WAIT: Duration = Duration::from_secs(5);
+/// How often a run that waits for a download looks at the files themselves: the engine's events are
+/// hints, and one can be dropped while the GUI is busy.
+const RECHECK: Duration = Duration::from_secs(2);
+/// How long a run waits for an answer before it asks again: a request can be lost with an engine
+/// that was replaced.
+const ASK_AGAIN: Duration = Duration::from_secs(30);
+/// How many answers in a row that brought no missing file end the wait for a download
+/// (`await_files`; a failed one counts twice).
+const FRUITLESS: u32 = 4;
 /// How often a waiting run looks at its cancel flag.
 const TICK: Duration = Duration::from_millis(100);
 /// The least time between two progress messages.
@@ -306,6 +317,8 @@ fn plan_error_id(error: &PlanError) -> &'static str {
     match error {
         PlanError::NotCached(_) => "notCached",
         PlanError::PageOutOfRange(_) => "pageOutOfRange",
+        PlanError::TooLarge => "tooLarge",
+        PlanError::Cancelled => "cancelled",
         PlanError::NotFound | PlanError::Unreadable => "failed",
     }
 }
@@ -393,6 +406,7 @@ impl qobject::ExportController {
             request,
             sender: sender.clone(),
             control,
+            ask: ask_engine(&core),
             last_progress: std::cell::Cell::new(None),
             gave_up: std::cell::Cell::new(false),
         };
@@ -576,7 +590,22 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::ExportController {
     }
 }
 
-// --- The run (the runtime's blocking pool; the drawing itself on the background pool) ---
+// --- The run (the runtime's blocking pool) ---
+
+/// Asks for the download of a document's payload; false when nobody can download it.
+type Ask = Box<dyn Fn(DocId) -> bool + Send>;
+
+/// The running sync engine's `fetch_payload` (the whole document).
+fn ask_engine(core: &Arc<Core>) -> Ask {
+    let core = Arc::downgrade(core);
+    Box::new(move |doc| {
+        let handle = core.upgrade().and_then(|core| core.sync.handle());
+        handle.is_some_and(|handle| {
+            handle.fetch_payload(doc, Vec::new());
+            true
+        })
+    })
+}
 
 /// One export: everything it needs, moved to its thread.
 struct Run {
@@ -584,6 +613,7 @@ struct Run {
     request: Request,
     sender: GuiSender<ExportMsg>,
     control: Arc<Control>,
+    ask: Ask,
     /// When the last progress message went (at most one per [`PROGRESS_EVERY`], so the GUI's ready
     /// list never fills and `Finished` is never the message it drops).
     last_progress: std::cell::Cell<Option<Instant>>,
@@ -592,12 +622,91 @@ struct Run {
     gave_up: std::cell::Cell<bool>,
 }
 
-/// What the run's subscriptions share with it: the store went away (B6), and the run ended (the
-/// subscriptions then drop themselves).
+/// What the run's subscriptions share with it: the store went away (B6), the run ended (the
+/// subscriptions then drop themselves), and the document whose download it waits for.
 #[derive(Default)]
 struct RunFlags {
     store_gone: AtomicBool,
     ended: AtomicBool,
+    fetching: Mutex<Option<DocId>>,
+}
+
+/// The engine's answers about the document the run waits for: whether a download of it ended well.
+struct Answers {
+    flags: Arc<RunFlags>,
+    events: crossbeam_channel::Receiver<(DocId, bool)>,
+}
+
+/// Why the files a run waited for did not come.
+#[derive(Debug, PartialEq, Eq)]
+enum FetchEnd {
+    /// The export was cancelled.
+    Cancelled,
+    /// They cannot be downloaded (now).
+    Failed,
+    /// The catalogue says no (a message id).
+    Plan(&'static str),
+}
+
+/// Waits until `missing` (how many files are still to come) is 0, at most `wait`. An answer is a
+/// reason to look, never the result (E15 review I7): the engine also answers for a document
+/// window's own request, which asks for a few pages only, holds the export's back while that one
+/// runs, and may drop it for the window's next one. So the run asks again while files are missing,
+/// and gives up after [`FRUITLESS`] answers in a row that brought none.
+fn await_files(
+    doc: DocId,
+    missing: &dyn Fn() -> Result<usize, &'static str>,
+    ask: &dyn Fn(DocId) -> bool,
+    answers: &Answers,
+    control: &Control,
+    wait: Duration,
+) -> Result<(), FetchEnd> {
+    let deadline = Instant::now() + wait;
+    *lock(&answers.flags.fetching) = Some(doc);
+    let mut left = missing().map_err(FetchEnd::Plan)?;
+    let mut fruitless = 0;
+    while left > 0 {
+        // What was answered before the question is not about it.
+        while answers.events.try_recv().is_ok() {}
+        if !ask(doc) {
+            return Err(FetchEnd::Failed);
+        }
+        let asked = Instant::now();
+        let mut looked = asked;
+        let strikes = loop {
+            if control.stopped() {
+                return Err(FetchEnd::Cancelled);
+            }
+            match answers.events.recv_timeout(TICK) {
+                Ok((of, ok)) if of == doc => break if ok { 1 } else { 2 },
+                Err(RecvTimeoutError::Disconnected) => return Err(FetchEnd::Failed),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(FetchEnd::Failed);
+            }
+            if looked.elapsed() >= RECHECK {
+                looked = Instant::now();
+                if missing().map_err(FetchEnd::Plan)? == 0 {
+                    return Ok(());
+                }
+            }
+            if asked.elapsed() >= ASK_AGAIN {
+                break 0;
+            }
+        };
+        let now = missing().map_err(FetchEnd::Plan)?;
+        if now < left {
+            fruitless = 0;
+        } else {
+            fruitless += strikes;
+            if fruitless >= FRUITLESS {
+                return Err(FetchEnd::Failed);
+            }
+        }
+        left = now;
+    }
+    Ok(())
 }
 
 /// Routes one document's render events to the run (the PDF's Info).
@@ -683,9 +792,8 @@ impl Run {
             control.stop();
             false
         }));
-        // Payload answers for this run's documents.
-        let (payload_tx, payloads) = crossbeam_channel::unbounded::<(DocId, bool)>();
-        let docs = self.request.docs.clone();
+        // The engine's answers about the document the run waits for.
+        let (payload_tx, events) = crossbeam_channel::unbounded::<(DocId, bool)>();
         let listen = Arc::downgrade(&flags);
         core.sync.on_event_while(Box::new(move |event| {
             let Some(flags) = listen.upgrade() else {
@@ -699,13 +807,17 @@ impl Run {
                 SyncEvent::PayloadFailed(doc) => Some((*doc, false)),
                 _ => None,
             };
-            if let Some((doc, ok)) = answer
-                && docs.contains(&doc)
+            if let Some(answer) = answer
+                && *lock(&flags.fetching) == Some(answer.0)
             {
-                let _ = payload_tx.send((doc, ok));
+                let _ = payload_tx.send(answer);
             }
             true
         }));
+        let answers = Answers {
+            flags: Arc::clone(&flags),
+            events,
+        };
 
         let snapshot = store.snapshot();
         let names: Vec<(DocId, String)> = self
@@ -716,7 +828,8 @@ impl Run {
             .collect();
         drop(snapshot);
         let targets = target_paths(&self.request, &names);
-        let planner = ExportPlanner::new(store.clone(), Arc::clone(&blobs), (*core.fonts).clone());
+        let planner = ExportPlanner::new(store.clone(), Arc::clone(&blobs), (*core.fonts).clone())
+            .limited(Arc::clone(&self.control.cancel), JOB_BUDGET);
         let mut counts: Vec<Option<u32>> = Vec::with_capacity(self.request.docs.len());
         for doc in &self.request.docs {
             if self.control.stopped() {
@@ -745,7 +858,7 @@ impl Run {
                 &store,
                 &blobs,
                 (doc, name, dest, counted),
-                &payloads,
+                &answers,
                 &mut progress,
             ) {
                 Ok(mut written) => {
@@ -845,63 +958,49 @@ impl Run {
         store: &StoreHandle,
         blobs: &BlobCache,
         (doc, name, dest, counted): (DocId, &str, PathBuf, bool),
-        payloads: &crossbeam_channel::Receiver<(DocId, bool)>,
+        answers: &Answers,
         progress: &mut Progress,
     ) -> Result<Vec<ExportedFile>, &'static str> {
-        // VIEW-02: a document that is not downloaded is fetched first.
-        let missing = planner.missing_files(doc).map_err(|e| plan_error_id(&e))?;
-        if !missing.is_empty() {
-            self.fetch(doc, payloads)?;
-            if !planner
-                .missing_files(doc)
-                .map_err(|e| plan_error_id(&e))?
-                .is_empty()
-            {
-                return Err("notCached");
-            }
-            if !counted {
-                progress.total = progress
-                    .total
-                    .saturating_add(planner.page_count(doc, None).unwrap_or(0));
-                self.send_progress(progress, name);
-            }
-        }
         if self.request.format == Format::Rmdoc {
-            let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
-            // Only a single document's file was chosen in a save dialog (it asks before it names a
-            // file that exists); nothing in a folder is ever replaced (E15 review C1).
-            let replace = self.request.docs.len() == 1;
-            let written = self.on_background(move || export_rmdoc(&files, &dest, replace));
-            let path = written.map_err(|e| self.render_failure(&e))?;
-            progress.done = progress.done.saturating_add(1);
-            self.send_progress(progress, name);
-            return Ok(vec![ExportedFile {
-                path,
-                approximated: false,
-            }]);
+            return self.bundle(planner, (doc, name, dest), answers, progress);
         }
+        // VIEW-02: a document that is not downloaded is fetched first.
+        let missing = || {
+            planner
+                .missing_files(doc)
+                .map(|m| m.len())
+                .map_err(|e| plan_error_id(&e))
+        };
+        if missing()? > 0 {
+            self.fetch(doc, &missing, answers)?;
+        }
+        if !counted {
+            progress.total = progress
+                .total
+                .saturating_add(planner.page_count(doc, None).unwrap_or(0));
+            self.send_progress(progress, name);
+        }
+        self.fetch_templates(planner, doc, answers)?;
         let (info, password) = match pdf_path(store, blobs, doc) {
             Some(path) => self.pdf_info(doc, name, path)?,
             None => (None, None),
         };
-        let partial_before = planner.text_partial();
         let layouts = |block: Block| self.layout(block);
+        // What an earlier document that failed left behind is not this one's.
+        planner.take_incomplete();
         let job = planner
             .job(doc, &self.request, dest, info.as_ref(), password, &layouts)
             .map_err(|e| plan_error_id(&e))?;
-        let partial = planner.text_partial() && !partial_before;
-        if self.control.stopped() {
-            return Err("cancelled");
-        }
-        let mut files = self.draw(job, progress, name)?;
+        let incomplete = planner.take_incomplete();
+        let mut files = self.draw(&job, progress, name)?;
         if files.is_empty() {
             // pl-render writes nothing for a document without pages (an EPUB never opened on the
             // tablet has none, spec §8.7): never "Exported" with no file.
             tracing::warn!("a document with no pages to export was left out");
             return Err("failed");
         }
-        if partial {
-            // Typed text past the layout's limits was cut, as on screen: the page is drawn in part.
+        if incomplete {
+            // A page misses a template, an image or cut text: never plain "Exported" (I9).
             for file in &mut files {
                 file.approximated = true;
             }
@@ -909,38 +1008,87 @@ impl Run {
         Ok(files)
     }
 
-    /// Draws `job` on the background pool, reporting each page.
+    /// Exports document `doc` as a `.rmdoc`: every file it has is fetched first, not only the ones a
+    /// drawing needs (E15 review I6).
+    fn bundle(
+        &self,
+        planner: &ExportPlanner,
+        (doc, name, dest): (DocId, &str, PathBuf),
+        answers: &Answers,
+        progress: &mut Progress,
+    ) -> Result<Vec<ExportedFile>, &'static str> {
+        let missing = || match planner.rmdoc_files(doc) {
+            Ok(_) => Ok(0),
+            Err(PlanError::NotCached(files)) => Ok(files.len()),
+            Err(e) => Err(plan_error_id(&e)),
+        };
+        if missing()? > 0 {
+            self.fetch(doc, &missing, answers)?;
+        }
+        let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
+        // Only a single document's file was chosen in a save dialog (it asks before it names a file
+        // that exists); nothing in a folder is ever replaced (E15 review C1).
+        let replace = self.request.docs.len() == 1;
+        let path = unpanicked(|| export_rmdoc(&files, &dest, replace))
+            .map_err(|e| self.render_failure(&e))?;
+        progress.done = progress.done.saturating_add(1);
+        self.send_progress(progress, name);
+        Ok(vec![ExportedFile {
+            path,
+            approximated: false,
+        }])
+    }
+
+    /// Fetches the template documents `doc`'s pages name and the library has not downloaded: nothing
+    /// else in the app asks for them. One that does not come is left out (the pages that miss it
+    /// make the export `approximated`).
+    fn fetch_templates(
+        &self,
+        planner: &ExportPlanner,
+        doc: DocId,
+        answers: &Answers,
+    ) -> Result<(), &'static str> {
+        let pages = self.request.pages.as_deref();
+        let wanted = planner
+            .missing_templates(doc, pages)
+            .map_err(|e| plan_error_id(&e))?;
+        for template in wanted {
+            let missing = || {
+                planner
+                    .missing_templates(doc, pages)
+                    .map(|left| usize::from(left.contains(&template)))
+                    .map_err(|e| plan_error_id(&e))
+            };
+            match self.fetch(template, &missing, answers) {
+                Ok(()) => {}
+                Err("cancelled") => return Err("cancelled"),
+                Err(_) => tracing::info!("a template could not be downloaded for an export"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws `job` on this thread, reporting each page. MuPDF's shared state is ready: the core
+    /// started its render pool first, which prepares it before any thread uses it (G15).
     fn draw(
         &self,
-        job: ExportJob,
+        job: &ExportJob,
         progress: &mut Progress,
         name: &str,
     ) -> Result<Vec<ExportedFile>, &'static str> {
         let base = progress.done;
         let total = progress.total;
         let pages = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
-        let sender = self.sender.clone();
-        let cancel = Arc::clone(&self.control.cancel);
-        let pens = Arc::clone(&self.core.pens);
-        let name = name.to_owned();
-        let last = Mutex::new(None::<Instant>);
-        let result = self.on_background(move || {
-            let report = |done: u32, _of: u32| {
-                let mut last = lock(&last);
-                if last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
-                    return;
-                }
-                *last = Some(Instant::now());
-                sender.send(ExportMsg::Progress {
-                    done: i32::try_from(base.saturating_add(done)).unwrap_or(i32::MAX),
-                    total: i32::try_from(total).unwrap_or(i32::MAX),
-                    name: name.clone(),
-                });
+        let report = |done: u32, _of: u32| {
+            let so_far = Progress {
+                done: base.saturating_add(done),
+                total,
             };
-            export(&job, &pens, &report, &cancel)
-        });
+            self.send_progress(&so_far, name);
+        };
+        let drawn = unpanicked(|| export(job, &self.core.pens, &report, &self.control.cancel));
         progress.done = base.saturating_add(pages);
-        result.map_err(|e| self.render_failure(&e))
+        drawn.map_err(|e| self.render_failure(&e))
     }
 
     /// The message id of a failed export call, logged by its kind only.
@@ -956,58 +1104,36 @@ impl Run {
         id
     }
 
-    /// Runs `f` on the core's background pool (low priority: the drawing) and waits for it.
-    fn on_background<T: Send + 'static>(
-        &self,
-        f: impl FnOnce() -> Result<T, RenderError> + Send + 'static,
-    ) -> Result<T, RenderError> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.core.background.spawn(move || {
-            let result = std::panic::catch_unwind(AssertUnwindSafe(f));
-            let _ = tx.send(result);
-        });
-        match rx.recv() {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) | Err(_) => {
-                tracing::error!("an export job panicked or was dropped");
-                Err(RenderError::MuPdf("the export job did not finish".into()))
-            }
-        }
-    }
-
-    /// Downloads `doc`'s payload and waits for the engine's answer (at most [`PAYLOAD_WAIT`]).
+    /// Downloads what `missing` counts of `doc` ([`await_files`]); the message id when it does not
+    /// come.
     fn fetch(
         &self,
         doc: DocId,
-        payloads: &crossbeam_channel::Receiver<(DocId, bool)>,
+        missing: &dyn Fn() -> Result<usize, &'static str>,
+        answers: &Answers,
     ) -> Result<(), &'static str> {
-        let Some(handle) = self.core.sync.handle() else {
-            return Err(fetch_failed_id(false));
-        };
-        handle.fetch_payload(doc, Vec::new());
-        let deadline = Instant::now() + PAYLOAD_WAIT;
-        loop {
-            if self.control.stopped() {
-                return Err("cancelled");
-            }
-            match payloads.recv_timeout(TICK) {
-                Ok((d, true)) if d == doc => return Ok(()),
-                Ok((d, false)) if d == doc => break,
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
+        let ended = await_files(
+            doc,
+            missing,
+            &self.ask,
+            answers,
+            &self.control,
+            PAYLOAD_WAIT,
+        );
+        match ended {
+            Ok(()) => Ok(()),
+            Err(FetchEnd::Cancelled) => Err("cancelled"),
+            Err(FetchEnd::Plan(id)) => Err(id),
+            Err(FetchEnd::Failed) => {
+                // B6f: while the keyring cannot be read, the failure says so (CA57).
+                let keyring = self
+                    .core
+                    .sync
+                    .handle()
+                    .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable));
+                Err(fetch_failed_id(keyring))
             }
         }
-        // B6f: while the keyring cannot be read, the failure says so (CA57).
-        let keyring = self
-            .core
-            .sync
-            .handle()
-            .is_some_and(|h| h.status().notice == Some(SyncNotice::KeyringUnreadable));
-        Err(fetch_failed_id(keyring))
     }
 
     /// The Info and the password of PDF-backed document `doc`: an open window's (CR-E15-2), else
@@ -1155,6 +1281,14 @@ impl Run {
     }
 }
 
+/// Runs a pl-render call; a panic in it fails this document only.
+fn unpanicked<T>(f: impl FnOnce() -> Result<T, RenderError>) -> Result<T, RenderError> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        tracing::error!("an export job panicked");
+        Err(RenderError::MuPdf("the export job did not finish".into()))
+    })
+}
+
 /// Pages (units) exported so far, of how many.
 struct Progress {
     done: u32,
@@ -1284,6 +1418,7 @@ mod tests {
             request,
             sender: notifier.sender(),
             control: Arc::clone(&control),
+            ask: ask_engine(core),
             last_progress: std::cell::Cell::new(None),
             gave_up: std::cell::Cell::new(false),
         };
@@ -1308,14 +1443,14 @@ mod tests {
     }
 
     /// Lays out every block the export queue gets (what ExportLayoutPump does on the GUI thread)
-    /// with one empty layout, until `stop` is set.
-    fn fake_pump(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<usize> {
+    /// with one empty layout (`truncated`: one that left text out), until `stop` is set.
+    fn fake_pump(stop: Arc<AtomicBool>, truncated: bool) -> std::thread::JoinHandle<usize> {
         std::thread::spawn(move || {
             let mut laid = 0;
             while !stop.load(Ordering::Acquire) {
                 match layout_queue().take() {
                     Some((id, _block)) => {
-                        layout_queue().submit(id, Vec::new(), Vec::new());
+                        layout_queue().submit(id, Vec::new(), Vec::new(), truncated);
                         laid += 1;
                     }
                     None => std::thread::sleep(Duration::from_millis(5)),
@@ -1471,7 +1606,7 @@ mod tests {
         let doc = notebook(85, 2, true);
         install(&core, "mine", std::slice::from_ref(&doc), &[]);
         let stop = Arc::new(AtomicBool::new(false));
-        let pump = fake_pump(Arc::clone(&stop));
+        let pump = fake_pump(Arc::clone(&stop), false);
         let dest = root.path().join("typed.pdf");
         let (run, _notifier, _wake, _) =
             run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
@@ -1748,6 +1883,320 @@ mod tests {
             Err(RequestError::BadDocument),
             "a page that is not a whole number"
         );
+    }
+
+    /// Puts the files of `doc` that `which` names in the cache, as if they had been downloaded.
+    fn download(core: &Core, doc: &FixtureDoc, which: impl Fn(&str) -> bool) {
+        let blobs = core.sync.blobs().unwrap();
+        for (_, bytes) in doc.files.iter().filter(|(name, _)| which(name)) {
+            blobs.put_verified(&Hash::of(bytes), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_partial_download_is_not_taken_for_the_whole_document() {
+        // E15 review I7: a document window's own request, for its first page, is answered while the
+        // export's is held back.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(110, 3, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[doc.id]);
+        let dest = root.path().join("notes.pdf");
+        let (mut run, _notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        run.ask = {
+            let (core, doc, asks) = (Arc::clone(&core), doc.clone(), Arc::clone(&asks));
+            let first = doc
+                .files
+                .iter()
+                .find(|(name, _)| name.ends_with(".rm"))
+                .unwrap()
+                .0
+                .clone();
+            Box::new(move |asked| {
+                assert_eq!(asked, doc.id);
+                let whole = asks.fetch_add(1, Ordering::AcqRel) > 0;
+                download(&core, &doc, |name| {
+                    whole || !name.ends_with(".rm") || name == first
+                });
+                core.sync.inject_event(SyncEvent::PayloadReady(asked));
+                true
+            })
+        };
+        assert_eq!(end(run), (true, "exported"));
+        assert_eq!(asks.load(Ordering::Acquire), 2, "asked again for the rest");
+        assert!(dest.exists());
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_download_ends_with_the_files_never_with_an_answer() {
+        let doc = DocId(uuid::Uuid::from_u128(7));
+        let other = DocId(uuid::Uuid::from_u128(8));
+        let wait = Duration::from_secs(20);
+        // Runs one wait: `steps[n]` is what the n-th question brings (files that came, the engine's
+        // answer); past the end the last step repeats. The result and how often it asked.
+        let play = |files: usize, steps: &[(usize, Option<bool>)]| {
+            let (tx, events) = crossbeam_channel::unbounded();
+            let answers = Answers {
+                flags: Arc::default(),
+                events,
+            };
+            // Old answers, from before the first question.
+            tx.send((doc, false)).unwrap();
+            tx.send((doc, false)).unwrap();
+            let (left, asks) = (std::cell::Cell::new(files), std::cell::Cell::new(0));
+            let ask = |asked: DocId| {
+                assert_eq!(asked, doc);
+                let (came, answer) = steps[asks.get().min(steps.len() - 1)];
+                asks.set(asks.get() + 1);
+                left.set(left.get() - came);
+                tx.send((other, false)).unwrap();
+                if let Some(ok) = answer {
+                    tx.send((doc, ok)).unwrap();
+                }
+                true
+            };
+            let missing = || Ok(left.get());
+            let control = Control::default();
+            let ended = await_files(doc, &missing, &ask, &answers, &control, wait);
+            (ended, asks.get())
+        };
+        assert_eq!(play(0, &[(0, None)]), (Ok(()), 0), "nothing to wait for");
+        assert_eq!(play(3, &[(3, Some(true))]), (Ok(()), 1));
+        assert_eq!(
+            play(3, &[(1, Some(true)), (2, Some(true))]),
+            (Ok(()), 2),
+            "a partial answer"
+        );
+        assert_eq!(
+            play(3, &[(0, Some(false)), (3, Some(true))]),
+            (Ok(()), 2),
+            "the window's own request failed, the export's did not"
+        );
+        assert_eq!(
+            play(3, &[(1, Some(false))]).0,
+            Ok(()),
+            "every failure brought files: it goes on"
+        );
+        assert_eq!(
+            play(3, &[(0, Some(false))]),
+            (Err(FetchEnd::Failed), 2),
+            "twice in a row without a file"
+        );
+        assert_eq!(
+            play(3, &[(0, Some(true))]),
+            (Err(FetchEnd::Failed), 4),
+            "\"ready\" without the files is not trusted for ever"
+        );
+        assert_eq!(
+            play(3, &[(3, None)]),
+            (Ok(()), 1),
+            "an answer that was dropped: the files are looked at"
+        );
+        // Nobody to ask, a cancelled export, a catalogue that cannot be read.
+        let (_tx, events) = crossbeam_channel::unbounded();
+        let answers = Answers {
+            flags: Arc::default(),
+            events,
+        };
+        let control = Control::default();
+        let one = || Ok(1);
+        assert_eq!(
+            await_files(doc, &one, &|_| false, &answers, &control, wait),
+            Err(FetchEnd::Failed)
+        );
+        assert_eq!(
+            await_files(doc, &|| Err("failed"), &|_| true, &answers, &control, wait),
+            Err(FetchEnd::Plan("failed"))
+        );
+        control.stop();
+        assert_eq!(
+            await_files(doc, &one, &|_| true, &answers, &control, wait),
+            Err(FetchEnd::Cancelled)
+        );
+        // The limit on the whole wait.
+        let control = Control::default();
+        assert_eq!(
+            await_files(
+                doc,
+                &one,
+                &|_| true,
+                &answers,
+                &control,
+                Duration::from_millis(1)
+            ),
+            Err(FetchEnd::Failed)
+        );
+    }
+
+    #[test]
+    fn an_rmdoc_fetches_files_a_drawing_does_not_need() {
+        // E15 review I6: only the .pagedata is missing, which no drawing reads.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let mut doc = notebook(111, 1, false);
+        let pagedata = format!("{}.pagedata", doc.id.0);
+        let preview = format!("{}.thumbnails/0.jpg", doc.id.0);
+        doc.files.push((pagedata.clone(), b"Blank\n".to_vec()));
+        doc.files.push((preview.clone(), b"preview".to_vec()));
+        install(&core, "mine", std::slice::from_ref(&doc), &[doc.id]);
+        download(&core, &doc, |name| name != pagedata && name != preview);
+        let dest = root.path().join("notes.rmdoc");
+        let (mut run, _notifier, _wake, _) =
+            run_of(&core, request(&[doc.id], Format::Rmdoc, None, dest.clone()));
+        run.ask = {
+            let (core, doc, pagedata) = (Arc::clone(&core), doc.clone(), pagedata.clone());
+            Box::new(move |asked| {
+                download(&core, &doc, |name| name == pagedata);
+                core.sync.inject_event(SyncEvent::PayloadReady(asked));
+                true
+            })
+        };
+        assert_eq!(end(run), (true, "exported"));
+        let bundle = pl_format::rmdoc::read_rmdoc(&std::fs::read(&dest).unwrap()).unwrap();
+        let names: Vec<&String> = bundle.iter().map(|(name, _)| name).collect();
+        assert!(names.contains(&&pagedata), "{names:?}");
+        assert!(
+            !names.contains(&&preview),
+            "previews are left out: {names:?}"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn an_export_leaves_the_background_pool_to_the_sessions() {
+        // E15 review I10: below 8 cores that pool has one thread, which document sessions need.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(112, 2, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let (release, held) = crossbeam_channel::bounded::<()>(0);
+        for _ in 0..core.background.current_num_threads() {
+            let held = held.clone();
+            core.background.spawn(move || {
+                let _ = held.recv();
+            });
+        }
+        let (tx, ended) = crossbeam_channel::bounded(1);
+        let runs: Vec<Run> = [
+            (Format::Pdf, "a.pdf"),
+            (Format::Png, "a.png"),
+            (Format::Rmdoc, "a.rmdoc"),
+        ]
+        .into_iter()
+        .map(|(format, name)| {
+            run_of(
+                &core,
+                request(&[doc.id], format, None, root.path().join(name)),
+            )
+            .0
+        })
+        .collect();
+        std::thread::spawn(move || {
+            for run in runs {
+                let _ = tx.send(end(run));
+            }
+        });
+        for _ in 0..3 {
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(20)),
+                Ok((true, "exported")),
+                "an export waits for the background pool"
+            );
+        }
+        drop(release);
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_template_is_fetched_and_one_that_does_not_come_is_said() {
+        // E15 review I9: nothing else in the app downloads a template document.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let mut template = notebook(113, 1, false);
+        template.files.push((
+            format!("{}.template", template.id.0),
+            br#"{"items":[{"type":"path","data":["M",0,100,"L",1404,100]}]}"#.to_vec(),
+        ));
+        // `PageSpec::template` is `&'static str`: the test leaks one short name.
+        let name: &'static str = Box::leak(format!("{}:p", template.id.0).into_boxed_str());
+        let page = pl_format::fixtures::notebook(
+            114,
+            1,
+            &PageSpec {
+                strokes: 1,
+                points_per_stroke: 4,
+                layers: 1,
+                text: false,
+                template: name,
+            },
+        );
+        install(
+            &core,
+            "mine",
+            &[template.clone(), page.clone()],
+            &[template.id],
+        );
+        let export = |ask: Option<Ask>| {
+            let (mut run, _notifier, _wake, _) = run_of(
+                &core,
+                request(&[page.id], Format::Pdf, None, root.path().join("x.pdf")),
+            );
+            if let Some(ask) = ask {
+                run.ask = ask;
+            }
+            end(run)
+        };
+        assert_eq!(
+            export(None),
+            (true, "approximated"),
+            "no engine: the page goes without its template, and the result says so"
+        );
+        let ask: Ask = {
+            let (core, template) = (Arc::clone(&core), template.clone());
+            Box::new(move |asked| {
+                assert_eq!(asked, template.id, "the template document, nothing else");
+                download(&core, &template, |_| true);
+                core.sync.inject_event(SyncEvent::PayloadReady(asked));
+                true
+            })
+        };
+        assert_eq!(export(Some(ask)), (true, "exported"));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn text_the_layout_cut_is_said() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(115, 1, true);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = fake_pump(Arc::clone(&stop), true);
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[doc.id], Format::Pdf, None, root.path().join("x.pdf")),
+        );
+        assert_eq!(end(run), (true, "approximated"));
+        stop.store(true, Ordering::Release);
+        assert_eq!(pump.join().unwrap(), 1);
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn planning_errors_have_their_message_ids() {
+        for (error, id) in [
+            (PlanError::NotFound, "failed"),
+            (PlanError::NotCached(vec![]), "notCached"),
+            (PlanError::Unreadable, "failed"),
+            (PlanError::PageOutOfRange(3), "pageOutOfRange"),
+            (PlanError::TooLarge, "tooLarge"),
+            (PlanError::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(plan_error_id(&error), id, "{error:?}");
+        }
     }
 
     /// Waits for the run's password question; the document id asked about.

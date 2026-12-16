@@ -98,7 +98,7 @@ pub fn template(name: &str) -> ExportPage {
     let mut page = note(None);
     let prims = builtin_template(name, NOTE_W, NOTE_H);
     assert!(!prims.is_empty(), "{name} is a drawn built-in");
-    page.template = Some(prims);
+    page.template = Some(prims.into());
     page
 }
 
