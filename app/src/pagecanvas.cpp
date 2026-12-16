@@ -1123,8 +1123,12 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         m_nodes->view = view;
         m_nodes->root->setMatrix(view);
     }
-    const int uploaded = uploadTiles();
+    // A tile delivered again replaces the texture its nodes draw: layoutTiles re-points or removes
+    // every such node, so the replaced textures (at most kMaxUploads) live until it returns (G42).
+    std::vector<std::unique_ptr<QSGTexture>> replaced;
+    const int uploaded = uploadTiles(replaced);
     layoutTiles();
+    replaced.clear();
     syncInk();
     if (m_anchorsDirty.exchange(false)) {
         applyAnchors();
@@ -1496,7 +1500,7 @@ void PageCanvas::updatePaper()
     m_nodes->templateSpace->setMatrix(templateSpace);
 }
 
-int PageCanvas::uploadTiles()
+int PageCanvas::uploadTiles(std::vector<std::unique_ptr<QSGTexture>> &replaced)
 {
     QQuickWindow *win = window();
     if (win == nullptr) {
@@ -1526,8 +1530,12 @@ int PageCanvas::uploadTiles()
             continue;
         }
         texture->setFiltering(QSGTexture::Linear);
-        m_tiles->insert(TileId{m_sessionId, t.page, t.level, t.tx, t.ty}, std::move(texture),
-            std::int64_t(t.width) * t.height * 4);
+        std::unique_ptr<QSGTexture> old
+            = m_tiles->insert(TileId{m_sessionId, t.page, t.level, t.tx, t.ty}, std::move(texture),
+                std::int64_t(t.width) * t.height * 4);
+        if (old) {
+            replaced.push_back(std::move(old));
+        }
         ++m_tilesUploaded;
     }
     return int(ready.size());

@@ -247,7 +247,9 @@ private:
     Nodes *buildTree();
     void dropGpuNodes();
     void updatePaper();
-    int uploadTiles();
+    // Adds the textures the uploads replaced to `replaced`: tile nodes may point at them until
+    // layoutTiles() has run.
+    int uploadTiles(std::vector<std::unique_ptr<QSGTexture>> &replaced);
     void layoutTiles();
     void syncInk();
     void syncImages(const rust::Vec<paperline::bridge::ImagePod> &pods);
