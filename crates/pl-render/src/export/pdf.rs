@@ -122,7 +122,7 @@ pub(crate) fn write(
     // Removed again if anything below fails.
     let (part, mut file) = Part::create(&job.dest)?;
     let flaws = write_part(job, pens, progress, cancel, &mut file)?;
-    let path = part.finish(&job.dest, job.replace)?;
+    let path = part.complete(file)?.finish(&job.dest, job.replace)?;
     Ok(Some(flaws.file(path)))
 }
 

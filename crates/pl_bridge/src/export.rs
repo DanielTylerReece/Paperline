@@ -2045,6 +2045,8 @@ mod tests {
         assert_eq!(names(&out), done, "at the end of the process");
         assert_eq!(ended.recv_timeout(WAIT).unwrap(), (false, "cancelled"));
         assert_eq!(names(&out), done);
+        // Other tests of this process (plain `cargo test`) export too.
+        pl_render::export::resume();
     }
 
     #[test]

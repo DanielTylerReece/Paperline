@@ -177,25 +177,102 @@ fn quitting_keeps_every_finished_file_and_refuses_new_ones() {
     assert!(bundle("late.rmdoc").is_ok());
 }
 
+/// Puts another program's file at `name` in `dir`, over the export's own `.part` file.
+fn take_over(dir: &Path, name: &str) {
+    std::fs::remove_file(dir.join(name)).unwrap();
+    std::fs::write(dir.join(name), THEIRS).unwrap();
+}
+
+const THEIRS: &[u8] = b"another program's file";
+
 #[test]
-fn a_file_that_took_the_name_since_is_not_removed() {
+fn quitting_or_cancelling_leaves_a_file_that_took_a_part_name_alone() {
+    // E15 round 3 review I1: somebody removed or replaced our `.part` file while the export draws.
     let _turn = Turn::take();
-    let dir = tempfile::tempdir().unwrap();
-    let theirs = dir.path().join("notes-001.png.part");
-    let ended = run(
-        &job(
-            dir.path().join("notes.png"),
-            ExportFormat::Png { dpi: 72 },
-            2,
-        ),
-        &|n| {
-            if n == 1 {
-                abandon();
-                std::fs::write(&theirs, b"a download that started since").unwrap();
+    for (format, name, part) in [
+        (ExportFormat::Png { dpi: 72 }, "n.png", "n-001.png.part"),
+        (ExportFormat::Svg, "n.svg", "n-001.svg.part"),
+        (ExportFormat::Pdf, "n.pdf", "n.pdf.part"),
+    ] {
+        for quit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = AtomicBool::new(false);
+            let ended = export(
+                &job(dir.path().join(name), format, 3),
+                &PenRegistry::builtin(),
+                &|n, _| {
+                    if n == 1 {
+                        take_over(dir.path(), part);
+                    } else if quit {
+                        abandon();
+                    } else {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                &cancel,
+            );
+            assert!(matches!(ended, Err(RenderError::Cancelled)), "{format:?}");
+            assert_eq!(names(dir.path()), [part], "{format:?}, quit: {quit}");
+            assert!(std::fs::read(dir.path().join(part)).unwrap() == THEIRS);
+            resume();
+        }
+    }
+}
+
+#[test]
+fn a_file_that_took_a_part_name_is_never_exported() {
+    // It would get the export's name, over a file the user agreed to replace, as a plain success.
+    let _turn = Turn::take();
+    for (format, name, part) in [
+        (ExportFormat::Png { dpi: 72 }, "n.png", "n-002.png.part"),
+        (ExportFormat::Svg, "n.svg", "n-002.svg.part"),
+        (ExportFormat::Pdf, "n.pdf", "n.pdf.part"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(name);
+        std::fs::write(&dest, b"the user's own file").unwrap();
+        let ended = run(&job(dest.clone(), format, 3), &|n| {
+            if n == 2 {
+                take_over(dir.path(), part);
             }
-        },
-    );
-    assert!(matches!(ended, Err(RenderError::Cancelled)));
-    assert_eq!(names(dir.path()), ["notes-001.png.part"]);
-    assert!(std::fs::read(&theirs).unwrap() == b"a download that started since");
+        });
+        assert!(
+            matches!(&ended, Err(e) if !matches!(e, RenderError::Cancelled)),
+            "{format:?}: {ended:?}"
+        );
+        let mut want = [name, part];
+        want.sort();
+        assert_eq!(names(dir.path()), want, "what was written is gone again");
+        assert!(std::fs::read(&dest).unwrap() == b"the user's own file");
+        assert!(std::fs::read(dir.path().join(part)).unwrap() == THEIRS);
+    }
+}
+
+#[test]
+fn a_folder_renamed_during_an_export_keeps_no_unfinished_file() {
+    // E15 round 3 review M1.
+    let _turn = Turn::take();
+    for (format, name) in [
+        (ExportFormat::Png { dpi: 72 }, "n.png"),
+        (ExportFormat::Pdf, "n.pdf"),
+    ] {
+        for quit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (before, after) = (dir.path().join("before"), dir.path().join("after"));
+            std::fs::create_dir(&before).unwrap();
+            std::fs::write(before.join("keep.txt"), b"the user's").unwrap();
+            let ended = run(&job(before.join(name), format, 2), &|n| {
+                if n == 2 {
+                    std::fs::rename(&before, &after).unwrap();
+                    if quit {
+                        abandon();
+                    }
+                }
+            });
+            assert!(ended.is_err(), "{format:?}");
+            assert_eq!(names(dir.path()), ["after"]);
+            assert_eq!(names(&after), ["keep.txt"], "{format:?}, quit: {quit}");
+            resume();
+        }
+    }
 }

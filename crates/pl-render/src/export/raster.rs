@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixmap, Rect};
 
 use crate::error::RenderError;
-use crate::export::place::{Part, place_pages};
+use crate::export::place::{Part, Whole, place_pages};
 use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck, RgbaImage};
 use crate::pens::PenRegistry;
 use crate::vector::device::ReplayStats;
@@ -206,7 +206,7 @@ pub(crate) fn export_pages(
     let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
     let digits = total.to_string().len().max(3);
     // In page order; a part still here when the function returns early removes its file.
-    let mut parts: Vec<Part> = Vec::new();
+    let mut parts: Vec<Whole> = Vec::new();
     let mut flaws: Vec<Flaws> = Vec::new();
     let mut images = ImageCheck::default();
     let mut fonts = Fonts::new(&job.fonts);
@@ -229,7 +229,7 @@ pub(crate) fn export_pages(
         let (part, mut file) = Part::create(&job.dest.with_file_name(name))?;
         let stats = write_page(&vp, &mut fonts, doc.as_ref(), format, &mut file)?;
         flaws.push(Flaws::of(&vp, &stats, &mut images));
-        parts.push(part);
+        parts.push(part.complete(file)?);
         progress(u32::try_from(n).unwrap_or(u32::MAX), total);
     }
     let paths = place_pages(parts, &job.dest, format.extension(), digits)?;

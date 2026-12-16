@@ -22,11 +22,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use crate::error::RenderError;
@@ -64,15 +65,97 @@ impl FileIdentity {
     }
 }
 
+/// What the file system says of a file, to tell one this export made from another one that took its
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stat {
+    device: u64,
+    inode: u64,
+    /// When it was made, where that is recorded.
+    born: Option<SystemTime>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stat {
+    fn of(file: &Metadata) -> Stat {
+        Stat {
+            device: file.dev(),
+            inode: file.ino(),
+            born: file.created().ok(),
+            len: file.len(),
+            modified: file.modified().ok(),
+        }
+    }
+}
+
+/// Whether `found`, at a name of ours, is the file we made (`made`: as its open file said last;
+/// `whole`: it is written and closed).
+///
+/// The inode number and the birth time name a file. But some file systems make inode numbers up and
+/// may give a closed file a new one (FAT, exFAT, some FUSE and network disks). An open file keeps
+/// its number, so until the file is whole another number is another file. Afterwards a file with
+/// another number is still ours when it was made at the same moment (where that is recorded), and
+/// its length and the time of its last change are what we left: nobody else's file has all of that
+/// by accident. A file whose number stays but whose birth time differs got the number of ours after
+/// it was deleted.
+fn is_ours(made: &Stat, whole: bool, found: &Stat) -> bool {
+    made.device == found.device
+        && made.born == found.born
+        && (made.inode == found.inode
+            || (whole && made.len == found.len && made.modified == found.modified))
+}
+
+/// An unfinished output file.
+struct Made {
+    /// Its name now.
+    at: PathBuf,
+    /// Its folder, held open: the way to the file when the folder is renamed or moved meanwhile.
+    /// `None` when the folder cannot be opened for reading: then only the name leads there.
+    folder: Option<Arc<File>>,
+    stat: Stat,
+    whole: bool,
+}
+
+impl Made {
+    /// Whether the file at `at` is this one.
+    fn is_at(&self, at: &Path) -> bool {
+        std::fs::symlink_metadata(at).is_ok_and(|m| is_ours(&self.stat, self.whole, &Stat::of(&m)))
+    }
+
+    /// Removes the file, through its open folder or else by its name; never a file of somebody else
+    /// that has the name now.
+    fn remove(&self) {
+        let through = self
+            .folder
+            .as_ref()
+            .zip(self.at.file_name())
+            .map(|(dir, name)| {
+                // The kernel's own path to an open folder, whatever the folder is called now. (`unlinkat`
+                // would do without /proc, and needs a dependency and unsafe code.)
+                let mut path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+                path.push(name);
+                path
+            });
+        for at in through.iter().chain([&self.at]) {
+            if self.is_at(at) && std::fs::remove_file(at).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
 /// The output files this process is writing: each a `.part` or, in a page set that is being named,
 /// already under its name. A file leaves the list when its output is complete. So when the app quits
-/// while an export draws, [`abandon`] knows every unfinished file (E15 re-review R2).
+/// while an export draws, [`abandon`] knows every unfinished file (E15 re-review R2). The list holds
+/// files, not names: one that somebody else put at a name of ours is never removed, nor named as an
+/// export (E15 round 3 review I1).
 struct Live {
     /// The app quits: nothing is created or named any more.
     closed: bool,
     /// The last number given.
     last: u64,
-    files: BTreeMap<u64, PathBuf>,
+    files: BTreeMap<u64, Made>,
 }
 
 static LIVE: Mutex<Live> = Mutex::new(Live {
@@ -91,8 +174,8 @@ fn live() -> MutexGuard<'static, Live> {
 pub(crate) fn abandon() {
     let mut live = live();
     live.closed = true;
-    for at in std::mem::take(&mut live.files).into_values() {
-        let _ = std::fs::remove_file(at);
+    for file in std::mem::take(&mut live.files).into_values() {
+        file.remove();
     }
 }
 
@@ -108,8 +191,8 @@ pub(crate) struct Part(u64);
 impl Drop for Part {
     fn drop(&mut self) {
         let mut live = live();
-        if let Some(at) = live.files.remove(&self.0) {
-            let _ = std::fs::remove_file(at);
+        if let Some(file) = live.files.remove(&self.0) {
+            file.remove();
         }
     }
 }
@@ -139,9 +222,24 @@ impl Part {
             let at = dest.with_file_name(part);
             match OpenOptions::new().write(true).create_new(true).open(&at) {
                 Ok(file) => {
+                    let stat = match file.metadata() {
+                        Ok(metadata) => Stat::of(&metadata),
+                        Err(e) => {
+                            // Made a moment ago: nobody else's.
+                            let _ = std::fs::remove_file(&at);
+                            return Err(e.into());
+                        }
+                    };
+                    let folder = live.folder_of(&at);
                     live.last += 1;
                     let id = live.last;
-                    live.files.insert(id, at);
+                    let made = Made {
+                        at,
+                        folder,
+                        stat,
+                        whole: false,
+                    };
+                    live.files.insert(id, made);
                     return Ok((Part(id), file));
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
@@ -150,7 +248,24 @@ impl Part {
         }
     }
 
-    /// Names the complete file `dest` and keeps it; its path. A file that has the name is replaced
+    /// The file is written: closes it.
+    pub(crate) fn complete(self, file: File) -> Result<Whole, RenderError> {
+        let stat = Stat::of(&file.metadata()?);
+        drop(file);
+        let mut live = live();
+        let made = live.files.get_mut(&self.0).ok_or(RenderError::Cancelled)?;
+        made.stat = stat;
+        made.whole = true;
+        drop(live);
+        Ok(Whole(self))
+    }
+}
+
+/// A [`Part`] that is written and closed: only such a file gets its name.
+pub(crate) struct Whole(Part);
+
+impl Whole {
+    /// Names the file `dest` and keeps it; its path. A file that has the name is replaced
     /// only when it is `agreed`, the one the user said yes to; beside any other (one that came
     /// since, one swapped for another) the export takes the next free name. `Cancelled` after
     /// [`abandon`].
@@ -160,27 +275,48 @@ impl Part {
         agreed: Option<FileIdentity>,
     ) -> Result<PathBuf, RenderError> {
         let mut live = live();
+        let from = live.at(self.0.0)?;
         // Looked at immediately before the rename: what is left is the instant between the two.
         let path = if agreed.is_some() && FileIdentity::of(dest) == agreed {
-            std::fs::rename(live.at(self.0)?, dest)?;
+            std::fs::rename(from, dest)?;
             dest.to_path_buf()
         } else {
-            live.place(self.0, dest)?
+            live.place(self.0.0, dest)?
         };
         // Complete, under the same lock as its name: `abandon` never removes it, nor what it
         // replaced with it.
-        live.files.remove(&self.0);
+        live.files.remove(&self.0.0);
         Ok(path)
     }
 }
 
 impl Live {
-    /// Where file `id` is now; `Cancelled` when [`abandon`] removed it.
+    /// Where file `id` is now, looked at immediately before it is named; `Cancelled` when
+    /// [`abandon`] removed it, an error when it is gone or another file has its name.
     fn at(&self, id: u64) -> Result<&Path, RenderError> {
-        self.files
-            .get(&id)
-            .map(PathBuf::as_path)
-            .ok_or(RenderError::Cancelled)
+        let made = self.files.get(&id).ok_or(RenderError::Cancelled)?;
+        std::fs::symlink_metadata(&made.at)?;
+        if !made.is_at(&made.at) {
+            return Err(io::Error::other("another program replaced an output file").into());
+        }
+        Ok(&made.at)
+    }
+
+    /// File `id` is at `to` now.
+    fn moved(&mut self, id: u64, to: &Path) {
+        if let Some(made) = self.files.get_mut(&id) {
+            made.at = to.to_path_buf();
+        }
+    }
+
+    /// The open folder of a new file at `at`: the one of the file made last when that is the same,
+    /// so a set of many pages holds one open folder and not one per page.
+    fn folder_of(&self, at: &Path) -> Option<Arc<File>> {
+        let dir = folder(at);
+        match self.files.last_key_value() {
+            Some((_, last)) if folder(&last.at) == dir => last.folder.clone(),
+            _ => File::open(dir).ok().map(Arc::new),
+        }
     }
 
     /// Gives file `id` the name `dest`, or the next free one (`<stem> (2).<extension>`, …); its path.
@@ -208,8 +344,10 @@ impl Live {
         match std::fs::hard_link(&from, to) {
             Ok(()) => {
                 // Two names for one file: the old one goes.
-                self.files.insert(id, to.to_path_buf());
-                let _ = std::fs::remove_file(from);
+                self.moved(id, to);
+                if self.files.get(&id).is_some_and(|made| made.is_at(&from)) {
+                    let _ = std::fs::remove_file(from);
+                }
                 Ok(true)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -222,17 +360,30 @@ impl Live {
     /// when it exists, and the file is renamed over that placeholder of its own.
     fn rename_over_placeholder(&mut self, id: u64, to: &Path) -> Result<bool, RenderError> {
         let from = self.at(id)?;
-        match OpenOptions::new().write(true).create_new(true).open(to) {
-            Ok(placeholder) => drop(placeholder),
+        let placeholder = match OpenOptions::new().write(true).create_new(true).open(to) {
+            Ok(file) => Made {
+                at: to.to_path_buf(),
+                folder: None,
+                stat: Stat::of(&file.metadata()?),
+                whole: true,
+            },
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(e) => return Err(e.into()),
-        }
+        };
         if let Err(e) = std::fs::rename(from, to) {
-            let _ = std::fs::remove_file(to);
+            placeholder.remove();
             return Err(e.into());
         }
-        self.files.insert(id, to.to_path_buf());
+        self.moved(id, to);
         Ok(true)
+    }
+}
+
+/// The folder of the file `at`.
+fn folder(at: &Path) -> &Path {
+    match at.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
     }
 }
 
@@ -263,7 +414,7 @@ fn with_number(base: &OsStr, n: u64) -> OsString {
 /// …: never a mix with the pages of another export. On an error every part is removed, and after
 /// [`abandon`] the set is `Cancelled` as a whole.
 pub(crate) fn place_pages(
-    parts: Vec<Part>,
+    parts: Vec<Whole>,
     dest: &Path,
     extension: &str,
     digits: usize,
@@ -280,7 +431,7 @@ pub(crate) fn place_pages(
 /// [`place_pages`] for the sets `base`, `base (2)`, … from number `n` on, of which `taken` exist
 /// as far as is known: one that turns out to be taken (a file that came since) is skipped too.
 fn place_pages_past(
-    parts: Vec<Part>,
+    parts: Vec<Whole>,
     dest: &Path,
     extension: &str,
     digits: usize,
@@ -295,7 +446,7 @@ fn place_pages_past(
             let mut name = with_number(&base, n);
             name.push(format!("-{:0digits$}.{extension}", i + 1));
             // Locked for one page at a time: a set can be long, and quitting waits for the lock.
-            if !live().rename_new(part.0, &dest.with_file_name(name))? {
+            if !live().rename_new(part.0.0, &dest.with_file_name(name))? {
                 // The pages named so far move on with the rest.
                 n += 1;
                 continue 'sets;
@@ -305,10 +456,10 @@ fn place_pages_past(
         let mut live = live();
         let paths = parts
             .iter()
-            .map(|part| live.at(part.0).map(Path::to_path_buf))
+            .map(|part| live.at(part.0.0).map(Path::to_path_buf))
             .collect::<Result<Vec<_>, _>>()?;
         for part in &parts {
-            live.files.remove(&part.0);
+            live.files.remove(&part.0.0);
         }
         return Ok(paths);
     }
@@ -323,11 +474,7 @@ fn place_pages_past(
 /// (controller ruling, E15 re-review R8). Nothing is replaced: the disk itself says a name is taken,
 /// whatever its case, and the set moves on.
 fn taken_sets(dest: &Path, base: &OsStr, extension: &str) -> HashSet<u64> {
-    let dir = match dest.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(folder(dest)) else {
         return HashSet::new();
     };
     entries
@@ -353,10 +500,10 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn part(dest: &Path, bytes: &[u8]) -> Part {
+    fn part(dest: &Path, bytes: &[u8]) -> Whole {
         let (part, mut file) = Part::create(dest).unwrap();
         file.write_all(bytes).unwrap();
-        part
+        part.complete(file).unwrap()
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -458,6 +605,111 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_ours_is_told_from_one_that_took_its_name() {
+        // E15 round 3 review I1, the decision on its own: what we made, and what is at its name now.
+        let at = |seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let ours = Stat {
+            device: 1,
+            inode: 10,
+            born: Some(at(100)),
+            len: 500,
+            modified: Some(at(200)),
+        };
+        let unborn = Stat { born: None, ..ours };
+        for (what, made, whole, found, want) in [
+            ("itself, open", ours, false, ours, true),
+            ("itself, closed", ours, true, ours, true),
+            (
+                "itself, while it grows",
+                ours,
+                false,
+                Stat {
+                    len: 900,
+                    modified: Some(at(300)),
+                    ..ours
+                },
+                true,
+            ),
+            (
+                "a new inode number after it was closed (FAT)",
+                ours,
+                true,
+                Stat { inode: 77, ..ours },
+                true,
+            ),
+            (
+                "the same where no birth time is recorded (some FUSE disks)",
+                unborn,
+                true,
+                Stat {
+                    inode: 77,
+                    ..unborn
+                },
+                true,
+            ),
+            (
+                "another number while ours is open: an open file keeps its number",
+                ours,
+                false,
+                Stat { inode: 77, ..ours },
+                false,
+            ),
+            (
+                "another file, made at another time",
+                ours,
+                true,
+                Stat {
+                    inode: 77,
+                    born: Some(at(101)),
+                    ..ours
+                },
+                false,
+            ),
+            (
+                "another file with our old inode number",
+                ours,
+                true,
+                Stat {
+                    born: Some(at(101)),
+                    ..ours
+                },
+                false,
+            ),
+            (
+                "another length",
+                ours,
+                true,
+                Stat {
+                    inode: 77,
+                    len: 501,
+                    ..ours
+                },
+                false,
+            ),
+            (
+                "another change time, no birth time",
+                unborn,
+                true,
+                Stat {
+                    inode: 77,
+                    modified: Some(at(201)),
+                    ..unborn
+                },
+                false,
+            ),
+            (
+                "the same number on another disk",
+                ours,
+                true,
+                Stat { device: 2, ..ours },
+                false,
+            ),
+        ] {
+            assert_eq!(is_ours(&made, whole, &found), want, "{what}");
+        }
+    }
+
+    #[test]
     fn a_dangling_link_is_a_taken_name() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a.pdf");
@@ -475,18 +727,18 @@ mod tests {
         let (mine, free) = (dir.path().join("mine.pdf"), dir.path().join("free.pdf"));
         std::fs::write(&mine, b"mine").unwrap();
         let p = part(&mine, b"new");
-        assert!(!live().rename_over_placeholder(p.0, &mine).unwrap());
+        assert!(!live().rename_over_placeholder(p.0.0, &mine).unwrap());
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
-        assert!(live().rename_over_placeholder(p.0, &free).unwrap());
+        assert!(live().rename_over_placeholder(p.0.0, &free).unwrap());
         assert_eq!(std::fs::read(&free).unwrap(), b"new");
         assert_eq!(names(dir.path()), ["free.pdf", "mine.pdf"]);
         // Named, and not complete yet (a page of a set): it goes with the rest.
         drop(p);
         assert_eq!(names(dir.path()), ["mine.pdf"]);
-        // A rename that fails takes its placeholder away again.
+        // A file that is gone takes no name, and leaves no placeholder.
         let gone = part(&mine, b"lost");
         std::fs::remove_file(dir.path().join("mine.pdf.part")).unwrap();
-        let failed = live().rename_over_placeholder(gone.0, &dir.path().join("x.pdf"));
+        let failed = live().rename_over_placeholder(gone.0.0, &dir.path().join("x.pdf"));
         assert!(failed.is_err());
         assert_eq!(names(dir.path()), ["mine.pdf"]);
     }

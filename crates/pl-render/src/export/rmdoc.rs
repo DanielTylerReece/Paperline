@@ -66,7 +66,7 @@ pub(crate) fn write(
     let (part, mut file) = Part::create(dest)?;
     file.write_all(&zip)?;
     file.sync_all()?;
-    part.finish(dest, replace)
+    part.complete(file)?.finish(dest, replace)
 }
 
 /// Refuses `count` files of the given sizes when they pass the bundle limits, before anything is
