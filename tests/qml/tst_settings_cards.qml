@@ -553,7 +553,7 @@ TestCase {
     // E9: device messages are shown through Gates.device, one text per id.
     function test_device_messages_are_shown() {
         const card = make("TabletCard");
-        for (const id of ["keyringNotChanged", "busy", "withdrawalsFull", "refused", "notATablet", "keyringLocked", "authFailed", "unreachable", "passwordNeeded", "noAddress"]) {
+        for (const id of ["keyringNotChanged", "busy", "withdrawalsFull", "withdrawalNotSaved", "oldPasswordKept", "refused", "notATablet", "keyringLocked", "authFailed", "unreachable", "passwordNeeded", "noAddress"]) {
             verify(device({
                 message: id,
                 hasPassword: id === "keyringNotChanged"

@@ -22,10 +22,22 @@
 //! counted in `has_password`, is never read or sent, and is deleted at the next sign-in
 //! (`keyringNotChanged` until then); a refused Forget keeps the key. The withdrawal is a settings
 //! marker ([`WITHDRAWN_KEY`], host and key, no secret), so it survives a restart. A removed
-//! password never becomes readable again silently: a marker goes only with a successful delete
-//! (retried at the next sign-in with that key, when the key is replaced, and for the oldest marker
-//! from [`MAX_WITHDRAWN`] on); with [`MAX_WITHDRAWN_HARD`] markers waiting, a new removal is
-//! refused visibly (`withdrawalsFull`).
+//! password never becomes readable again silently: a marker goes only with a successful delete or
+//! with a new password the keyring stored for that key; with [`MAX_WITHDRAWN_HARD`] markers
+//! waiting, a new removal is refused visibly (`withdrawalsFull`).
+//!
+//! **A marker is written before the delete is tried and counts until the file holds it (G29).** The
+//! keyring may ask the user to unlock it and answer minutes later, or never; the app may be quit
+//! meanwhile. The settings answer whether the file holds the markers; until they say so, the
+//! lane's own copy is the one that counts, and it is sent again ([`MARKER_RESEND`], then every
+//! [`MARKER_RESEND_SLOW`]). When the short waits are used up, the view says `withdrawalNotSaved`.
+//!
+//! **Pending deletes are tried again** at the end of every command in which the keyring worked, and
+//! of every Check and Backup that did not find it locked or gone: the oldest first, at most
+//! [`MAX_WITHDRAWN`] a time, stopping at a locked keyring (each try may ask the user again). So what
+//! waits goes away once the keyring accepts deletes, whichever key is confirmed by then. A delete
+//! that waits for an earlier key is `oldPasswordKept`: Remove acts on the confirmed key, a Check
+//! helps.
 //!
 //! **Identity (spec §11.3 step 2).** A device whose model is not a known reMarkable is shown with
 //! `notATablet` and never backed up (no estimate either).
@@ -56,7 +68,7 @@ use pl_device::ssh::info::{load_cached, save_cached};
 use pl_device::ssh::{SshConfig, SshSession, TabletInfo, TabletModel};
 use pl_secrets::secret::{Secret, SecretKey, SecretKind};
 use pl_secrets::store::{BoxFuture, SecretError, SecretStore};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::SettingsAccess;
@@ -69,9 +81,9 @@ pub const HOST_KEY_KEY: &str = "tablet.host_key_fp";
 pub const BACKUP_DIR_KEY: &str = "tablet.backup_dir";
 /// Settings key of the withdrawal markers (fix round 2, controller ruling): `host fingerprint`
 /// pairs separated by `;`, one per tablet key whose password the user asked to delete while the
-/// keyring refused. No secret is ever written here. While a marker names a key, the password
-/// stored for it is never read for a sign-in, and the delete is retried at the next Check or
-/// Backup; it survives a restart.
+/// keyring refused (or has not answered yet). No secret is ever written here. While a marker names
+/// a key, the password stored for it is never read for a sign-in, and the delete is retried (see
+/// the module's "Pending deletes"); it survives a restart.
 pub const WITHDRAWN_KEY: &str = "tablet.password_withdrawn";
 /// Most discovered hosts kept: a scan of a wide subnet may report more SSH servers with the
 /// tablet's banner than a list of choices should hold.
@@ -85,12 +97,26 @@ pub const MAX_BACKUPS: usize = backup::LIST_MAX;
 const MAX_FINGERPRINT_LEN: usize = 128;
 /// Longest host name (RFC 1035).
 const MAX_HOST_LEN: usize = 253;
-/// Withdrawal markers kept before the oldest one's delete is retried: a marker is removed only
-/// when its delete succeeded, never dropped while its password may still be in the keyring.
+/// Withdrawal markers kept before a new withdrawal retries the oldest one's delete: a marker is
+/// removed only when its delete succeeded, never dropped while its password may still be in the
+/// keyring. Also the most deletes one command retries.
 const MAX_WITHDRAWN: usize = 8;
 /// Most withdrawal markers held when the keyring keeps refusing deletes: past it a new withdrawal
 /// is refused visibly (`withdrawalsFull`): the removal did not happen, and the user is told.
 const MAX_WITHDRAWN_HARD: usize = 64;
+/// How long the settings may take to say whether the file holds the markers; then they are sent
+/// again (a disk that hangs).
+const MARKER_ANSWER: Duration = Duration::from_secs(2);
+/// The waits before markers the file does not hold are sent again. When the last of them did not
+/// help either, the view says `withdrawalNotSaved`.
+const MARKER_RESEND: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+/// The wait between two sends after that, until the file holds the markers.
+const MARKER_RESEND_SLOW: Duration = Duration::from_secs(10);
 /// Longest backup folder setting used.
 const MAX_DIR_LEN: usize = 4096;
 /// Commands waiting for the lane. A command that finds the queue full is not run: the view says
@@ -104,7 +130,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The message table (plan wording unless the plan cites the spec; `%1` = the fingerprint). E2's
 /// `Gates.device` holds the same texts (`tst_device.qml` compares every id).
-const MESSAGES: [(&str, &str); 18] = [
+const MESSAGES: [(&str, &str); 20] = [
     ("noAddress", "Enter the tablet's address or press Discover."),
     (
         "notFound",
@@ -155,6 +181,15 @@ const MESSAGES: [(&str, &str); 18] = [
         "withdrawalsFull",
         "Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.",
     ),
+    // G29: a withdrawal the settings file does not hold, and one that waits for an earlier key.
+    (
+        "withdrawalNotSaved",
+        "The system keyring refused to delete the tablet's password, and Paperline could not save the removal in its settings. Until you quit, Paperline does not use the password; after a restart it may use it again. Unlock the keyring, then check the tablet again.",
+    ),
+    (
+        "oldPasswordKept",
+        "Paperline could not delete the password stored for the tablet's previous SSH key: the system keyring refused. Paperline does not use that password. Unlock the keyring, then check the tablet again.",
+    ),
 ];
 
 /// Every message id, in table order. `tst_device.qml` mirrors this list and compares each text
@@ -178,6 +213,8 @@ pub const MESSAGE_IDS: &[&str] = &[
     "keyringNotChanged",
     "busy",
     "withdrawalsFull",
+    "withdrawalNotSaved",
+    "oldPasswordKept",
 ];
 
 /// The values of each view field that holds an id.
@@ -375,6 +412,8 @@ enum Op {
     RemovePassword,
     /// A backup asked for, with the cancel token `DeviceCore::backup` created.
     Backup(CancellationToken),
+    /// The keyring answered the start-up read: what waits to be deleted is tried again.
+    RetryWithdrawn,
 }
 
 impl Op {
@@ -389,6 +428,7 @@ impl Op {
             Op::SetPassword(_) => "setPassword",
             Op::RemovePassword => "removePassword",
             Op::Backup(_) => "backup",
+            Op::RetryWithdrawn => "retryWithdrawn",
         }
     }
 }
@@ -406,11 +446,77 @@ struct Lane {
     password_gen: u64,
     /// The address, fingerprint and password generation of the last sign-in the tablet refused.
     refused: Option<(String, String, u64)>,
-    /// This core's last `tablet.password_withdrawn` write until the settings show it.
-    withdrawn_written: Option<String>,
+    /// The withdrawal markers, while the settings file is not known to hold them: they count, not
+    /// the setting.
+    unsaved: Option<UnsavedMarkers>,
+    /// The keys the markers in the settings file surely name: they are in the last value it was
+    /// known to hold and in every one sent since (any of those may have reached it).
+    surely_saved: Vec<String>,
+    /// The short waits for a save were used up; until a save succeeds.
+    save_failed: bool,
+    /// What the keyring did in the command that runs.
+    keyring: KeyringAnswers,
     /// The address and fingerprint of a device whose model the last information read did not
     /// know (`notATablet`): a backup there is refused without signing in (spec §11.3 step 2).
     unconfirmed: Option<(String, String)>,
+}
+
+/// What the keyring answered during one lane command (the retries of pending deletes aside).
+#[derive(Default)]
+struct KeyringAnswers {
+    /// A read, a store or a delete worked.
+    worked: bool,
+    /// One found it locked (the user may just have dismissed its prompt) or not there.
+    shut: bool,
+}
+
+impl KeyringAnswers {
+    fn note<T>(&mut self, answer: &Result<T, SecretError>) {
+        match answer {
+            Ok(_) => self.worked = true,
+            Err(error) => self.shut |= keyring_shut(error),
+        }
+    }
+}
+
+/// Withdrawal markers sent to the settings whose file is not known to hold them yet.
+struct UnsavedMarkers {
+    /// The value of `tablet.password_withdrawn`.
+    value: String,
+    /// How often a send of this value did not get it into the file.
+    failed: usize,
+    wait: MarkerWait,
+}
+
+/// What [`UnsavedMarkers`] wait for.
+enum MarkerWait {
+    /// The settings' answer, at the latest until the instant.
+    Answer(oneshot::Receiver<bool>, tokio::time::Instant),
+    /// The next send.
+    Resend(tokio::time::Instant),
+}
+
+/// What happened to [`UnsavedMarkers`].
+enum MarkerEvent {
+    /// The settings said whether the file holds them (`false` also without an answer in time).
+    Saved(bool),
+    /// They are due to be sent again.
+    Due,
+}
+
+/// The next event of `unsaved`; never completes when there is none. Safe to drop unfinished.
+async fn marker_event(unsaved: Option<&mut UnsavedMarkers>) -> MarkerEvent {
+    match unsaved.map(|unsaved| &mut unsaved.wait) {
+        Some(MarkerWait::Answer(answer, until)) => {
+            let saved = tokio::time::timeout_at(*until, answer).await;
+            MarkerEvent::Saved(matches!(saved, Ok(Ok(true))))
+        }
+        Some(MarkerWait::Resend(at)) => {
+            tokio::time::sleep_until(*at).await;
+            MarkerEvent::Due
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// How a check (or a backup's sign-in) ended.
@@ -529,6 +635,12 @@ fn secret_kind(error: &SecretError) -> &'static str {
     }
 }
 
+/// Whether `error` is about the keyring, not about one password in it: the next call would fail the
+/// same way, or ask the user to unlock it once more.
+fn keyring_shut(error: &SecretError) -> bool {
+    matches!(error, SecretError::Locked | SecretError::Unavailable)
+}
+
 /// The phase id of a backup phase.
 fn phase_id(phase: BackupPhase) -> &'static str {
     match phase {
@@ -602,6 +714,11 @@ fn parse_withdrawn(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The keys the withdrawal markers in `raw` name.
+fn marker_keys(raw: &str) -> Vec<String> {
+    parse_withdrawn(raw).into_iter().map(|(_, f)| f).collect()
+}
+
 /// The settings value of `markers` (`parse_withdrawn`'s format).
 fn format_withdrawn(markers: &[(String, String)]) -> String {
     markers
@@ -650,11 +767,11 @@ impl DeviceCore {
         }
         // A password withdrawn before the restart: still counted (the keyring may hold it) and
         // never read, and the view says the removal has not happened yet.
+        let markers = env.settings.get_str(WITHDRAWN_KEY).unwrap_or_default();
         let withdrawn = !fingerprint.is_empty()
-            && env
-                .settings
-                .get_str(WITHDRAWN_KEY)
-                .is_some_and(|raw| parse_withdrawn(&raw).iter().any(|(_, f)| *f == fingerprint));
+            && parse_withdrawn(&markers)
+                .iter()
+                .any(|(_, f)| *f == fingerprint);
         if withdrawn {
             view.has_password = true;
             view.message = "keyringNotChanged";
@@ -674,7 +791,12 @@ impl DeviceCore {
             discover_epoch: AtomicU64::new(0),
             backups_epoch: AtomicU64::new(0),
         });
-        core.env.rt.spawn(run_lane(Arc::downgrade(&core), rx));
+        // The core starts with what the settings read from the file.
+        let lane = Lane {
+            surely_saved: marker_keys(&markers),
+            ..Lane::default()
+        };
+        core.env.rt.spawn(run_lane(Arc::downgrade(&core), rx, lane));
         if !withdrawn {
             core.load_has_password(fingerprint);
         }
@@ -966,7 +1088,7 @@ impl DeviceCore {
     }
 
     /// At start: whether the keyring holds a password for `fingerprint` (unless a password command
-    /// answered first).
+    /// answered first). The keyring works then, so pending deletes are tried again.
     fn load_has_password(self: &Arc<Self>, fingerprint: String) {
         if fingerprint.is_empty() {
             return;
@@ -986,6 +1108,11 @@ impl DeviceCore {
                     v.has_password = has;
                 }
             });
+            let markers = core.env.settings.get_str(WITHDRAWN_KEY);
+            if markers.is_some_and(|raw| !raw.is_empty()) {
+                // Best effort: a queue that is full already runs commands that retry too.
+                let _ = core.lane.try_send(Op::RetryWithdrawn);
+            }
         });
     }
 
@@ -998,8 +1125,15 @@ impl DeviceCore {
         });
     }
 
-    /// Runs one lane command.
+    /// Runs one lane command, then tries pending deletes again if the keyring may take them (see
+    /// the module's "Pending deletes"). The command's own result is shown first: a keyring that
+    /// asks the user to unlock it can take minutes.
     async fn run(self: &Arc<Self>, lane: &mut Lane, op: Op) {
+        lane.keyring = KeyringAnswers::default();
+        let retries = matches!(
+            op,
+            Op::Check | Op::Choose { .. } | Op::Backup(_) | Op::RetryWithdrawn
+        );
         match op {
             Op::Check => {
                 self.check_queued.store(false, Ordering::SeqCst);
@@ -1020,6 +1154,12 @@ impl DeviceCore {
             Op::SetPassword(password) => self.store_password(lane, password).await,
             Op::RemovePassword => self.drop_password(lane).await,
             Op::Backup(token) => self.start_backup(lane, token).await,
+            Op::RetryWithdrawn => {}
+        }
+        self.settle_removal_message(lane);
+        if lane.keyring.worked || (retries && !lane.keyring.shut) {
+            self.retry_withdrawn(lane).await;
+            self.settle_removal_message(lane);
         }
     }
 
@@ -1053,7 +1193,8 @@ impl DeviceCore {
     }
 
     /// Writes `tablet.address`; the write itself records the value as seen, on the settings'
-    /// thread, before the settings' change listeners run.
+    /// thread, before the settings' change listeners run. So it must run: not a `write_key`, which
+    /// an address typed in Settings meanwhile would replace unrun.
     fn write_address(&self, lane: &mut Lane, address: &str) {
         lane.address_written = Some(address.to_owned());
         let known = Arc::clone(&self.known_address);
@@ -1155,9 +1296,9 @@ impl DeviceCore {
     }
 
     /// Signs in at `address` with the key `fingerprint` confirmed and the password for it.
-    /// - A password the user asked to delete (a withdrawal marker, [`WITHDRAWN_KEY`]) is never read
-    ///   or sent: the delete is tried again first, and the sign-in stops with `keyringNotChanged`
-    ///   if it fails again (unless a new password is kept in memory).
+    /// - A password the user asked to delete (a withdrawal marker, [`WITHDRAWN_KEY`], saved or
+    ///   not) is never read or sent: the delete is tried again first, and the sign-in stops with
+    ///   `keyringNotChanged` if it fails again (unless a new password is kept in memory).
     /// - A keyring that cannot be read stops it with `keyringLocked` (never "no password").
     /// - No retry loop (spec §13.1): a password refused at this address and key is not sent again.
     /// - `cancel` fired before the password goes out keeps it from being sent. Once `connect` has
@@ -1171,9 +1312,8 @@ impl DeviceCore {
         cancel: &CancellationToken,
     ) -> Result<SshSession, SignInError> {
         if self.is_withdrawn(lane, fingerprint) {
-            match self.env.secrets.delete(&password_key(fingerprint)).await {
+            match self.delete_password(lane, fingerprint).await {
                 Ok(()) => {
-                    self.clear_withdrawn(lane, fingerprint);
                     let pending = lock(&self.pending_password).is_some();
                     self.show_has_password(pending);
                     tracing::info!("withdrawn tablet password deleted");
@@ -1193,7 +1333,7 @@ impl DeviceCore {
                 }
             }
         }
-        let password = match self.password_for(fingerprint).await {
+        let password = match self.password_for(lane, fingerprint).await {
             Ok(Some(password)) => password,
             Ok(None) => return Err(SignInError::Failed(Checked::NoPassword)),
             Err(_) => return Err(SignInError::Failed(Checked::KeyringLocked)),
@@ -1253,12 +1393,16 @@ impl DeviceCore {
     /// The password for `fingerprint`: the one kept in memory, else the keyring's (which also
     /// refreshes `has_password`). `Ok(None)` when there is none; the keyring's error when it
     /// cannot be read (`has_password` then stays as it was).
-    async fn password_for(&self, fingerprint: &str) -> Result<Option<Secret>, SecretError> {
+    async fn password_for(
+        &self,
+        lane: &mut Lane,
+        fingerprint: &str,
+    ) -> Result<Option<Secret>, SecretError> {
         let pending = lock(&self.pending_password).as_ref().map(copy_secret);
         if pending.is_some() {
             return Ok(pending);
         }
-        match self.env.secrets.get(&password_key(fingerprint)).await {
+        match self.read_password(lane, fingerprint).await {
             Ok(found) => {
                 self.show_has_password(found.is_some());
                 Ok(found)
@@ -1339,11 +1483,8 @@ impl DeviceCore {
         let mut old_kept = false;
         if !old.is_empty() && old != new {
             if self.is_withdrawn(lane, &old) {
-                match self.env.secrets.delete(&password_key(&old)).await {
-                    Ok(()) => {
-                        self.clear_withdrawn(lane, &old);
-                        tracing::info!("withdrawn password of the replaced key deleted");
-                    }
+                match self.delete_password(lane, &old).await {
+                    Ok(()) => tracing::info!("withdrawn password of the replaced key deleted"),
                     Err(error) => {
                         old_kept = true;
                         tracing::warn!(
@@ -1353,19 +1494,20 @@ impl DeviceCore {
                     }
                 }
             } else {
-                self.move_password(&old, &new).await;
+                self.move_password(lane, &old, &new).await;
             }
         }
         let pending = lock(&self.pending_password).is_some();
         if pending {
-            self.store_pending(&new).await;
+            self.store_pending(lane, &new).await;
         }
         tracing::info!(changed = !old.is_empty(), "host key accepted");
         self.update(|v| {
             v.host_key_fingerprint.clone_from(&new);
             v.previous_host_key_fingerprint.clear();
             v.ssh = "notChecked";
-            v.message = if old_kept { "keyringNotChanged" } else { "" };
+            // Not `keyringNotChanged`: Remove acts on the new key from now on.
+            v.message = if old_kept { "oldPasswordKept" } else { "" };
             if old_kept {
                 // The new key has no stored password (the withdrawn one is not moved).
                 self.password_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1380,9 +1522,10 @@ impl DeviceCore {
         self.do_check(lane).await;
     }
 
-    /// Moves the password stored for `old` to `new` (get, set, delete).
-    async fn move_password(&self, old: &str, new: &str) {
-        let found = match self.env.secrets.get(&password_key(old)).await {
+    /// Moves the password stored for `old` to `new` (get, set, delete). A copy the keyring keeps
+    /// under `old` is withdrawn: a later removal acts on `new`, and must not leave one readable.
+    async fn move_password(&self, lane: &mut Lane, old: &str, new: &str) {
+        let found = match self.read_password(lane, old).await {
             Ok(Some(found)) => found,
             Ok(None) => return,
             Err(error) => {
@@ -1393,58 +1536,159 @@ impl DeviceCore {
                 return;
             }
         };
-        if let Err(error) = self.env.secrets.set(&password_key(new), found).await {
+        if let Err(error) = self.write_password(lane, new, found).await {
             tracing::warn!(
                 kind = secret_kind(&error),
                 "tablet password not moved: not stored"
             );
             return;
         }
-        if let Err(error) = self.env.secrets.delete(&password_key(old)).await {
+        if let Err(error) = self.delete_password(lane, old).await {
+            let recorded = self.record_withdrawal(lane, old);
             tracing::warn!(
                 kind = secret_kind(&error),
-                "old tablet password not deleted"
+                recorded,
+                "old tablet password not deleted; it is not used"
             );
         }
     }
 
     /// Stores the password kept in memory for `fingerprint`; it stays in memory (for this session)
-    /// when the keyring does not take it. `true` when the keyring took it (or none was kept).
-    async fn store_pending(&self, fingerprint: &str) -> bool {
+    /// when the keyring does not take it.
+    async fn store_pending(&self, lane: &mut Lane, fingerprint: &str) {
         let Some(copy) = lock(&self.pending_password).as_ref().map(copy_secret) else {
-            return true;
+            return;
         };
-        match self.env.secrets.set(&password_key(fingerprint), copy).await {
-            Ok(()) => {
-                *lock(&self.pending_password) = None;
-                true
+        match self.write_password(lane, fingerprint, copy).await {
+            Ok(()) => *lock(&self.pending_password) = None,
+            Err(error) => tracing::warn!(
+                kind = secret_kind(&error),
+                "tablet password not stored; kept for this session"
+            ),
+        }
+    }
+
+    /// Reads the password the keyring holds for `fingerprint`.
+    async fn read_password(
+        &self,
+        lane: &mut Lane,
+        fingerprint: &str,
+    ) -> Result<Option<Secret>, SecretError> {
+        let found = self.env.secrets.get(&password_key(fingerprint)).await;
+        lane.keyring.note(&found);
+        found
+    }
+
+    /// Stores `password` for `fingerprint`. It replaces a withdrawn one there, so the marker goes
+    /// with it: a delete tried again later would take the new password.
+    async fn write_password(
+        &self,
+        lane: &mut Lane,
+        fingerprint: &str,
+        password: Secret,
+    ) -> Result<(), SecretError> {
+        let stored = self
+            .env
+            .secrets
+            .set(&password_key(fingerprint), password)
+            .await;
+        lane.keyring.note(&stored);
+        if stored.is_ok() {
+            self.clear_withdrawn(lane, &[fingerprint]);
+        }
+        stored
+    }
+
+    /// Deletes the password stored for `fingerprint`, and its marker with it.
+    async fn delete_password(&self, lane: &mut Lane, fingerprint: &str) -> Result<(), SecretError> {
+        let deleted = self.env.secrets.delete(&password_key(fingerprint)).await;
+        lane.keyring.note(&deleted);
+        if deleted.is_ok() {
+            self.clear_withdrawn(lane, &[fingerprint]);
+        }
+        deleted
+    }
+
+    /// Tries the deletes that wait again (the module's "Pending deletes").
+    async fn retry_withdrawn(&self, lane: &mut Lane) {
+        let mut waiting = self.withdrawn(lane);
+        waiting.truncate(MAX_WITHDRAWN);
+        let mut deleted: Vec<&str> = Vec::new();
+        for (_, fingerprint) in &waiting {
+            match self.env.secrets.delete(&password_key(fingerprint)).await {
+                Ok(()) => deleted.push(fingerprint),
+                Err(error) => {
+                    tracing::warn!(
+                        kind = secret_kind(&error),
+                        "a withdrawn tablet password still not deleted; its marker stays"
+                    );
+                    if keyring_shut(&error) {
+                        break;
+                    }
+                }
             }
+        }
+        if deleted.is_empty() {
+            return;
+        }
+        tracing::info!(count = deleted.len(), "withdrawn tablet passwords deleted");
+        self.clear_withdrawn(lane, &deleted);
+        if deleted.contains(&self.current_fingerprint(lane).as_str()) {
+            let pending = lock(&self.pending_password).is_some();
+            self.show_has_password(pending);
+        }
+    }
+
+    /// Removes the password for `fingerprint`, as the user asked: the marker first, so that the
+    /// removal holds even when the app is quit before the keyring answers, then the delete. A
+    /// refusal withdraws the password (see [`withdraw`](Self::withdraw)); `true` when it is gone.
+    async fn remove_stored(&self, lane: &mut Lane, fingerprint: &str) -> bool {
+        self.record_withdrawal(lane, fingerprint);
+        match self.delete_password(lane, fingerprint).await {
+            Ok(()) => true,
             Err(error) => {
-                tracing::warn!(
-                    kind = secret_kind(&error),
-                    "tablet password not stored; kept for this session"
-                );
+                self.withdraw(lane, fingerprint, &error).await;
                 false
             }
         }
     }
 
     /// The keyring refused to delete the password for `fingerprint` that the user asked to delete:
-    /// it is withdrawn (never sent; the next sign-in tries the delete again), `has_password` stays
-    /// true (the keyring may still hold it), and the view says `keyringNotChanged`. When no
-    /// further withdrawal can be recorded ([`MAX_WITHDRAWN_HARD`] markers whose deletes keep
-    /// failing), the removal is refused visibly instead: `withdrawalsFull`, and the password stays
-    /// as it was.
-    async fn withdraw(&self, lane: &mut Lane, fingerprint: String, error: &SecretError) {
+    /// it is withdrawn (never sent; the delete is tried again later), `has_password` stays true
+    /// (the keyring may still hold it), and the view says `keyringNotChanged`. From
+    /// [`MAX_WITHDRAWN`] earlier markers on, the oldest one's delete is retried, and only a
+    /// successful delete removes it. When no further withdrawal can be recorded
+    /// ([`MAX_WITHDRAWN_HARD`] markers whose deletes keep failing), the removal is refused visibly
+    /// instead: `withdrawalsFull`, and the password stays as it was.
+    async fn withdraw(&self, lane: &mut Lane, fingerprint: &str, error: &SecretError) {
         tracing::warn!(
             kind = secret_kind(error),
             "tablet password not deleted; it is not used until the delete succeeds"
         );
-        let host = lock(&self.view).address.clone();
-        let recorded = self.mark_withdrawn(lane, &host, &fingerprint).await;
-        let message = if recorded {
+        let mut earlier = self.withdrawn(lane);
+        earlier.retain(|(_, f)| f != fingerprint);
+        if earlier.len() >= MAX_WITHDRAWN
+            && let Some((_, oldest)) = earlier.first()
+        {
+            match self.env.secrets.delete(&password_key(oldest)).await {
+                Ok(()) => {
+                    self.clear_withdrawn(lane, &[oldest.as_str()]);
+                    tracing::info!("an older withdrawn tablet password deleted");
+                }
+                Err(error) => tracing::warn!(
+                    kind = secret_kind(&error),
+                    count = earlier.len(),
+                    "an older withdrawn tablet password still not deleted; its marker stays"
+                ),
+            }
+        }
+        let message = if self.record_withdrawal(lane, fingerprint) {
             "keyringNotChanged"
         } else {
+            tracing::warn!(
+                max = MAX_WITHDRAWN_HARD,
+                "tablet password withdrawal refused: too many removals waiting for the keyring"
+            );
             "withdrawalsFull"
         };
         self.update(|v| {
@@ -1454,74 +1698,165 @@ impl DeviceCore {
         });
     }
 
-    /// The withdrawal markers: this core's own write until the settings show it, else the setting.
-    fn withdrawn(&self, lane: &mut Lane) -> Vec<(String, String)> {
-        let stored = self.env.settings.get_str(WITHDRAWN_KEY).unwrap_or_default();
-        if lane.withdrawn_written.as_deref() == Some(stored.as_str()) {
-            lane.withdrawn_written = None;
+    /// The withdrawal markers: this core's own until the settings file holds them, else the
+    /// setting.
+    fn withdrawn(&self, lane: &Lane) -> Vec<(String, String)> {
+        match &lane.unsaved {
+            Some(unsaved) => parse_withdrawn(&unsaved.value),
+            None => parse_withdrawn(&self.env.settings.get_str(WITHDRAWN_KEY).unwrap_or_default()),
         }
-        parse_withdrawn(lane.withdrawn_written.as_deref().unwrap_or(&stored))
     }
 
     /// Whether the password stored for `fingerprint` is withdrawn (whatever the host: the keyring
     /// keeps it per key, so the safe reading).
-    fn is_withdrawn(&self, lane: &mut Lane, fingerprint: &str) -> bool {
+    fn is_withdrawn(&self, lane: &Lane, fingerprint: &str) -> bool {
         !fingerprint.is_empty() && self.withdrawn(lane).iter().any(|(_, f)| f == fingerprint)
     }
 
-    /// Writes the withdrawal markers through the settings (`""` when none is left).
-    fn write_withdrawn(&self, lane: &mut Lane, markers: &[(String, String)]) {
-        let value = format_withdrawn(markers);
-        lane.withdrawn_written = Some(value.clone());
-        self.env
-            .settings
-            .write(Box::new(move |s| s.set_str(WITHDRAWN_KEY, &value)));
-    }
-
-    /// Adds (or renews) the marker of `fingerprint` at `host`; `false` when it cannot be recorded.
-    /// A marker is never dropped while its password may still be in the keyring: from
-    /// [`MAX_WITHDRAWN`] markers on, the oldest one's delete is retried and only a successful
-    /// delete removes it; with [`MAX_WITHDRAWN_HARD`] markers left (every delete refused), the new
-    /// withdrawal is refused.
-    async fn mark_withdrawn(&self, lane: &mut Lane, host: &str, fingerprint: &str) -> bool {
+    /// Records that the password for `fingerprint` is withdrawn (a marker it has already stays as
+    /// it is); `false` with [`MAX_WITHDRAWN_HARD`] other markers.
+    fn record_withdrawal(&self, lane: &mut Lane, fingerprint: &str) -> bool {
         let mut markers = self.withdrawn(lane);
-        markers.retain(|(_, f)| f != fingerprint);
-        if markers.len() >= MAX_WITHDRAWN
-            && let Some((_, oldest)) = markers.first().cloned()
-        {
-            match self.env.secrets.delete(&password_key(&oldest)).await {
-                Ok(()) => {
-                    markers.remove(0);
-                    tracing::info!("an older withdrawn tablet password deleted");
-                }
-                Err(error) => tracing::warn!(
-                    kind = secret_kind(&error),
-                    count = markers.len(),
-                    "an older withdrawn tablet password still not deleted; its marker stays"
-                ),
-            }
+        if markers.iter().any(|(_, f)| f == fingerprint) {
+            return true;
         }
         if markers.len() >= MAX_WITHDRAWN_HARD {
-            tracing::warn!(
-                max = MAX_WITHDRAWN_HARD,
-                "tablet password withdrawal refused: too many removals waiting for the keyring"
-            );
             return false;
         }
-        markers.push((host.to_owned(), fingerprint.to_owned()));
+        let host = lock(&self.view).address.clone();
+        markers.push((host, fingerprint.to_owned()));
         self.write_withdrawn(lane, &markers);
         true
     }
 
-    /// Removes the marker of `fingerprint`: the keyring deleted that password, or a new one
-    /// replaced it there.
-    fn clear_withdrawn(&self, lane: &mut Lane, fingerprint: &str) {
+    /// Removes the markers of `fingerprints`: the keyring deleted those passwords, or holds a new
+    /// one.
+    fn clear_withdrawn(&self, lane: &mut Lane, fingerprints: &[&str]) {
         let mut markers = self.withdrawn(lane);
         let before = markers.len();
-        markers.retain(|(_, f)| f != fingerprint);
+        markers.retain(|(_, f)| !fingerprints.contains(&f.as_str()));
         if markers.len() != before {
             self.write_withdrawn(lane, &markers);
             tracing::info!("tablet password withdrawal cleared");
+        }
+    }
+
+    /// Takes `markers` (none: `""`) as the ones that count, and sends them to the settings until
+    /// the file holds them.
+    fn write_withdrawn(&self, lane: &mut Lane, markers: &[(String, String)]) {
+        lane.surely_saved
+            .retain(|saved| markers.iter().any(|(_, f)| f == saved));
+        lane.unsaved = Some(UnsavedMarkers {
+            value: format_withdrawn(markers),
+            failed: 0,
+            wait: MarkerWait::Resend(tokio::time::Instant::now()),
+        });
+        self.send_markers(lane);
+    }
+
+    /// Sends the unsaved markers to the settings, which answer whether the file holds them.
+    fn send_markers(&self, lane: &mut Lane) {
+        let Some(unsaved) = lane.unsaved.as_mut() else {
+            return;
+        };
+        let (tell, mut answer) = oneshot::channel();
+        let value = unsaved.value.clone();
+        self.env.settings.write_key(
+            WITHDRAWN_KEY,
+            Box::new(move |s| s.set_str(WITHDRAWN_KEY, &value)),
+            Some(Box::new(move |saved| {
+                let _ = tell.send(saved);
+            })),
+        );
+        match answer.try_recv() {
+            Ok(saved) => self.markers_answered(lane, saved),
+            // The write was refused: the settings dropped it, and `tell` with it.
+            Err(oneshot::error::TryRecvError::Closed) => self.markers_answered(lane, false),
+            Err(oneshot::error::TryRecvError::Empty) => {
+                unsaved.wait =
+                    MarkerWait::Answer(answer, tokio::time::Instant::now() + MARKER_ANSWER);
+            }
+        }
+    }
+
+    /// The settings said whether the file holds the unsaved markers. If not, they are sent again
+    /// later; after the last of the short waits the view says so.
+    fn markers_answered(&self, lane: &mut Lane, saved: bool) {
+        let Some(unsaved) = lane.unsaved.as_mut() else {
+            return;
+        };
+        // What was saved is what the settings show: read back, so nothing but these markers counts.
+        let shown = self.env.settings.get_str(WITHDRAWN_KEY).unwrap_or_default();
+        if saved && shown == unsaved.value {
+            lane.surely_saved = marker_keys(&shown);
+            lane.unsaved = None;
+            lane.save_failed = false;
+            return;
+        }
+        let wait = MARKER_RESEND.get(unsaved.failed);
+        if unsaved.failed <= MARKER_RESEND.len() {
+            tracing::warn!(
+                failed = unsaved.failed + 1,
+                "tablet password withdrawals not saved; they count in this session and are sent again"
+            );
+        }
+        unsaved.failed = unsaved.failed.saturating_add(1);
+        unsaved.wait =
+            MarkerWait::Resend(tokio::time::Instant::now() + *wait.unwrap_or(&MARKER_RESEND_SLOW));
+        let used_up = unsaved.failed == MARKER_RESEND.len() + 1;
+        if used_up {
+            lane.save_failed = true;
+            if self.unsaved_withdrawal(lane) {
+                // Whatever the view says now: this is the one thing a restart would undo.
+                self.update(|v| v.message = "withdrawalNotSaved");
+            }
+        }
+    }
+
+    /// Whether a password is withdrawn that the settings file may not name: after a restart it
+    /// would be used again. (A marker the file holds too many of only costs another delete.)
+    fn unsaved_withdrawal(&self, lane: &Lane) -> bool {
+        self.withdrawn(lane)
+            .iter()
+            .any(|(_, f)| !lane.surely_saved.contains(f))
+    }
+
+    /// Keeps a message about removals true once the markers or their save changed. It never takes
+    /// the place of a message about something else the user has to do.
+    fn settle_removal_message(&self, lane: &mut Lane) {
+        let current = self.current_fingerprint(lane);
+        let (here, earlier): (Vec<_>, Vec<_>) = self
+            .withdrawn(lane)
+            .into_iter()
+            .partition(|(_, f)| *f == current);
+        // Only once this very value failed: one just sent may be saved a moment later.
+        let failed = lane
+            .unsaved
+            .as_ref()
+            .is_some_and(|unsaved| unsaved.failed > 0);
+        let not_saved = lane.save_failed && failed && self.unsaved_withdrawal(lane);
+        let waiting = if !here.is_empty() {
+            "keyringNotChanged"
+        } else if !earlier.is_empty() {
+            "oldPasswordKept"
+        } else {
+            ""
+        };
+        let message = lock(&self.view).message;
+        let settled = match message {
+            "" | "keyringNotChanged" | "oldPasswordKept" if not_saved => "withdrawalNotSaved",
+            "withdrawalNotSaved" if !not_saved => waiting,
+            "keyringNotChanged" if here.is_empty() => waiting,
+            "oldPasswordKept" if earlier.is_empty() => waiting,
+            other => other,
+        };
+        if settled != message {
+            self.update(|v| {
+                // Not over a message another task (a backup's end, a discovery) showed meanwhile.
+                if v.message == message {
+                    v.message = settled;
+                }
+            });
         }
     }
 
@@ -1532,12 +1867,8 @@ impl DeviceCore {
         lane.password_gen += 1;
         lane.refused = None;
         *lock(&self.pending_password) = None;
-        if !old.is_empty() {
-            if let Err(error) = self.env.secrets.delete(&password_key(&old)).await {
-                self.withdraw(lane, old, &error).await;
-                return;
-            }
-            self.clear_withdrawn(lane, &old);
+        if !old.is_empty() && !self.remove_stored(lane, &old).await {
+            return;
         }
         self.write_fingerprint(lane, "");
         lane.presented.clear();
@@ -1564,10 +1895,7 @@ impl DeviceCore {
             tracing::info!("tablet password kept until a host key is accepted");
             return;
         }
-        // A new password the keyring took replaces a withdrawn one there.
-        if self.store_pending(&fingerprint).await {
-            self.clear_withdrawn(lane, &fingerprint);
-        }
+        self.store_pending(lane, &fingerprint).await;
         self.do_check(lane).await;
     }
 
@@ -1578,15 +1906,18 @@ impl DeviceCore {
         lane.refused = None;
         *lock(&self.pending_password) = None;
         let fingerprint = self.current_fingerprint(lane);
-        if !fingerprint.is_empty() {
-            if let Err(error) = self.env.secrets.delete(&password_key(&fingerprint)).await {
-                self.withdraw(lane, fingerprint, &error).await;
-                return;
-            }
-            self.clear_withdrawn(lane, &fingerprint);
+        if !fingerprint.is_empty() && !self.remove_stored(lane, &fingerprint).await {
+            return;
         }
         tracing::info!("tablet password removed");
-        self.show_has_password(false);
+        self.update(|v| {
+            self.password_epoch.fetch_add(1, Ordering::SeqCst);
+            v.has_password = false;
+            if v.message == "withdrawalsFull" {
+                // An earlier try was refused; this one was not.
+                v.message = "";
+            }
+        });
     }
 
     /// Runs a backup asked for by [`DeviceCore::backup`] (already `estimating`, `token` its
@@ -1777,14 +2108,30 @@ impl DeviceCore {
     }
 }
 
-/// The lane: runs one command at a time, in call order, until the core is gone.
-async fn run_lane(core: Weak<DeviceCore>, mut rx: mpsc::Receiver<Op>) {
-    let mut lane = Lane::default();
-    while let Some(op) = rx.recv().await {
+/// The lane: runs one command at a time, in call order, until the core is gone; between commands it
+/// follows the withdrawal markers until the settings file holds them.
+async fn run_lane(core: Weak<DeviceCore>, mut rx: mpsc::Receiver<Op>, mut lane: Lane) {
+    loop {
+        let (op, event) = tokio::select! {
+            biased;
+            op = rx.recv() => match op {
+                Some(op) => (Some(op), None),
+                None => break,
+            },
+            event = marker_event(lane.unsaved.as_mut()) => (None, Some(event)),
+        };
         let Some(core) = core.upgrade() else {
             break;
         };
-        core.run(&mut lane, op).await;
+        if let Some(op) = op {
+            core.run(&mut lane, op).await;
+        }
+        match event {
+            Some(MarkerEvent::Saved(saved)) => core.markers_answered(&mut lane, saved),
+            Some(MarkerEvent::Due) => core.send_markers(&mut lane),
+            None => continue,
+        }
+        core.settle_removal_message(&mut lane);
     }
 }
 

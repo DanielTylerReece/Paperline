@@ -154,6 +154,12 @@ QtObject {
             return qsTr("Paperline is still busy with the tablet. Try again in a moment.");
         case "withdrawalsFull":
             return qsTr("Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.");
+        // G29: a removal the settings file does not hold, and one that waits for an earlier key (Remove acts on the
+        // confirmed key, so the text names the check, which tries the delete again).
+        case "withdrawalNotSaved":
+            return qsTr("The system keyring refused to delete the tablet's password, and Paperline could not save the removal in its settings. Until you quit, Paperline does not use the password; after a restart it may use it again. Unlock the keyring, then check the tablet again.");
+        case "oldPasswordKept":
+            return qsTr("Paperline could not delete the password stored for the tablet's previous SSH key: the system keyring refused. Paperline does not use that password. Unlock the keyring, then check the tablet again.");
         default:
             return "";
         }
