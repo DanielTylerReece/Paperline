@@ -166,6 +166,10 @@ const LAYOUT_WAIT: Duration = Duration::from_secs(5);
 /// After how many layouts in a row that did not arrive a run stops waiting for more (controller
 /// ruling, E15 re-review R4): one can fall on a moment in which the GUI is busy.
 const LAYOUT_MISSES: u32 = 3;
+/// How long a run waits for template documents, all of them together (controller ruling, E15
+/// re-review R5): a template is only the background, and the engine can hold a request back without
+/// an answer (an open keyring question). The pages go without the ones that did not come.
+const TEMPLATE_WAIT: Duration = Duration::from_secs(30);
 /// How often a run that waits for a download looks at the files themselves: the engine's events are
 /// hints, and one can be dropped while the GUI is busy.
 const RECHECK: Duration = Duration::from_secs(2);
@@ -450,6 +454,7 @@ impl qobject::ExportController {
             last_progress: std::cell::Cell::new(None),
             layout_wait: LAYOUT_WAIT,
             missed_layouts: std::cell::Cell::new(0),
+            template_wait: std::cell::Cell::new(TEMPLATE_WAIT),
         };
         core.rt.spawn_blocking(move || {
             // A panic in a run must not leave `running` set for good.
@@ -676,6 +681,8 @@ struct Run {
     missed_layouts: std::cell::Cell<u32>,
     /// [`LAYOUT_WAIT`] (tests wait less).
     layout_wait: Duration,
+    /// What is left of [`TEMPLATE_WAIT`].
+    template_wait: std::cell::Cell<Duration>,
 }
 
 /// What the run's subscriptions share with it: the store went away (B6), the run ended (the
@@ -1035,7 +1042,7 @@ impl Run {
                 .map_err(|e| plan_error_id(&e))
         };
         if missing()? > 0 {
-            self.fetch(doc, &missing, answers)?;
+            self.fetch(doc, &missing, answers, PAYLOAD_WAIT)?;
         }
         if !counted {
             progress.total = progress
@@ -1082,7 +1089,7 @@ impl Run {
             Err(e) => Err(plan_error_id(&e)),
         };
         if missing()? > 0 {
-            self.fetch(doc, &missing, answers)?;
+            self.fetch(doc, &missing, answers, PAYLOAD_WAIT)?;
         }
         let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
         // Only a single document's file was chosen in a save dialog; nothing in a folder is ever
@@ -1102,7 +1109,8 @@ impl Run {
 
     /// Fetches the template documents `doc`'s pages name and the library has not downloaded: nothing
     /// else in the app asks for them. One that does not come is left out (the pages that miss it
-    /// make the export end with `templateLeftOut`).
+    /// make the export end with `templateLeftOut`), and so are all the others once the run waited
+    /// [`TEMPLATE_WAIT`] for templates.
     fn fetch_templates(
         &self,
         planner: &ExportPlanner,
@@ -1120,7 +1128,16 @@ impl Run {
                     .map(|left| usize::from(left.contains(&template)))
                     .map_err(|e| plan_error_id(&e))
             };
-            match self.fetch(template, &missing, answers) {
+            let left = self.template_wait.get();
+            if left.is_zero() {
+                tracing::info!("templates did not arrive in time for an export");
+                break;
+            }
+            let started = Instant::now();
+            let fetched = self.fetch(template, &missing, answers, left);
+            self.template_wait
+                .set(left.saturating_sub(started.elapsed()));
+            match fetched {
                 Ok(()) => {}
                 Err("cancelled") => return Err("cancelled"),
                 Err(_) => tracing::info!("a template could not be downloaded for an export"),
@@ -1165,22 +1182,16 @@ impl Run {
         id
     }
 
-    /// Downloads what `missing` counts of `doc` ([`await_files`]); the message id when it does not
-    /// come.
+    /// Downloads what `missing` counts of `doc` ([`await_files`], at most `wait`); the message id
+    /// when it does not come.
     fn fetch(
         &self,
         doc: DocId,
         missing: &dyn Fn() -> Result<usize, &'static str>,
         answers: &Answers,
+        wait: Duration,
     ) -> Result<(), &'static str> {
-        let ended = await_files(
-            doc,
-            missing,
-            &self.ask,
-            answers,
-            &self.control,
-            PAYLOAD_WAIT,
-        );
+        let ended = await_files(doc, missing, &self.ask, answers, &self.control, wait);
         match ended {
             Ok(()) => Ok(()),
             Err(FetchEnd::Cancelled) => Err("cancelled"),
@@ -1489,6 +1500,7 @@ mod tests {
             last_progress: std::cell::Cell::new(None),
             layout_wait: LAYOUT_WAIT,
             missed_layouts: std::cell::Cell::new(0),
+            template_wait: std::cell::Cell::new(TEMPLATE_WAIT),
         };
         (run, notifier, wake, control)
     }
@@ -1785,6 +1797,69 @@ mod tests {
             ("textSkipped", 4),
             "nobody lays out any more: the rest does not wait"
         );
+    }
+
+    #[test]
+    fn templates_that_do_not_come_hold_an_export_up_once_and_shortly() {
+        // E15 re-review R5: an engine that holds the request back and answers nothing.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let template = |seed| {
+            let mut doc = notebook(seed, 1, false);
+            let name = format!("{}.template", doc.id.0);
+            let json = format!(r#"{{"items":[],"seed":{seed}}}"#);
+            doc.files.push((name, json.into_bytes()));
+            doc
+        };
+        let templates = [template(124), template(125), template(126)];
+        let pages = [0, 1, 2].map(|i| {
+            // `PageSpec::template` is `&'static str`: the test leaks three short names.
+            let name: &'static str = Box::leak(format!("{}:p", templates[i].id.0).into_boxed_str());
+            let spec = PageSpec {
+                strokes: 1,
+                points_per_stroke: 4,
+                layers: 1,
+                text: false,
+                template: name,
+            };
+            pl_format::fixtures::notebook(127 + i as u64, 1, &spec)
+        });
+        let docs: Vec<FixtureDoc> = templates.iter().chain(&pages).cloned().collect();
+        install(&core, "mine", &docs, &[0, 1, 2].map(|i| templates[i].id));
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let (mut run, _notifier, _wake, _) = run_of(
+            &core,
+            request(
+                &pages.each_ref().map(|d| d.id),
+                Format::Pdf,
+                None,
+                out.clone(),
+            ),
+        );
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        run.ask = {
+            let asked = Arc::clone(&asked);
+            Box::new(move |doc| {
+                lock(&asked).push(doc);
+                true
+            })
+        };
+        run.template_wait.set(Duration::from_millis(600));
+        let (tx, ended) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || tx.send(end(run)));
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(20)),
+            Ok((true, "templateLeftOut")),
+            "the documents are complete, only their backgrounds are missing"
+        );
+        assert_eq!(names(&out).len(), 3);
+        assert_eq!(
+            *lock(&asked),
+            [templates[0].id],
+            "the time is the run's, not each template's"
+        );
+        core.shutdown(Duration::from_millis(500));
     }
 
     #[test]
