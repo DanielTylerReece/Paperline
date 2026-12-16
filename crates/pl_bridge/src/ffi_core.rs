@@ -51,6 +51,7 @@ mod ffi {
         fn seam_device(json: &str) -> bool;
         fn seam_settings(json: &str) -> bool;
         fn seam_canvas(json: &str) -> bool;
+        fn seam_pairing(json: &str) -> bool;
         fn seam_session_state(doc_id: &str, json: &str) -> bool;
         fn seam_forget_window(doc_id: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
@@ -205,6 +206,10 @@ fn seam_settings(json: &str) -> bool {
 
 fn seam_canvas(json: &str) -> bool {
     seams::set_override(seams::Which::Canvas, json)
+}
+
+fn seam_pairing(json: &str) -> bool {
+    seams::set_override(seams::Which::Pairing, json)
 }
 
 /// Overrides the `DocumentSession` view of document `doc_id` with a JSON object (CR-E14-2); `""` clears it. `false`

@@ -362,7 +362,7 @@ TestCase {
         compare(findChild(card, "serverName").textFormat, Text.PlainText);
         compare(findChild(card, "serverKind").text, "rmfakecloud");
         verify(findChild(card, "fetchBar").visible);
-        verify(Seams.syncStatus('{"paired": true, "fetchDone": 5, "fetchTotal": 5, "lastSyncMs": 0}'));
+        verify(Seams.syncStatus('{"paired": true, "serverKind": "rmfakecloud", "fetchDone": 5, "fetchTotal": 5, "lastSyncMs": 0}'));
         tryVerify(() => findChild(card, "syncLine").text.indexOf("Fetching") < 0);
         verify(!findChild(card, "fetchBar").visible);
         verify(Seams.syncStatus('{"paired": true, "serverKind": "official"}'));

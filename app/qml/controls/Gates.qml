@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pragma Singleton
 import QtQuick
+import Paperline.Bridge
 
 // Why a control is present but disabled in M1 (spec §3: a write requirement whose edit class is not enabled keeps its
 // control, disabled, with an explanation; §4.3 "Edit class disabled"; §4.4.7). Screens set disabledReason from here,
@@ -224,6 +225,23 @@ QtObject {
 
     function dataSize(bytes: real): string {
         return Qt.locale().formattedDataSize(Math.max(0, bytes));
+    }
+
+    // The path of a file dialog's URL (first run and Settings hand it to the bridge, which takes paths).
+    function localPath(fileUrl: url): string {
+        return decodeURIComponent(fileUrl.toString().replace(/^file:\/\//, ""));
+    }
+
+    // Stores the tablet address typed in first run or Settings. Returns "" when it is stored (or was already), else
+    // the trimmed address SettingsModel refused (E3's tablet.address rule): the field shows it as invalid until it
+    // changes.
+    function storeTabletAddress(typed: string): string {
+        const address = typed.trim();
+        if (address === SettingsModel.tabletAddress)
+            return "";
+        SettingsModel.set("tablet.address", address);
+        // SettingsModel shows an accepted value at once; a refused one leaves the stored address.
+        return SettingsModel.tabletAddress === address ? "" : address;
     }
 
     // A control's disabledReason, or undefined; the parameter is untyped because the property is not on Item.

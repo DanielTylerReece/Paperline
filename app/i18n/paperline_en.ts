@@ -1012,6 +1012,25 @@
     </message>
 </context>
 <context>
+    <name>FirstRun</name>
+    <message>
+        <source>STEP 1 OF 4 · SERVER</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>STEP 2 OF 4 · PAIR</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>STEP 3 OF 4 · TABLET · OPTIONAL</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DONE</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Gates</name>
     <message>
         <source>Library changes are disabled until validated with a tablet (§7.4)</source>
@@ -2276,6 +2295,328 @@
     </message>
     <message>
         <source>Clear</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>StepCode</name>
+    <message>
+        <source>Create it on your reMarkable account&apos;s device page. It works once.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Create it on your sync server&apos;s device page. It works once.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline is paired with this server, but your account could not be loaded yet. Open the library to see the sync status.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Back</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open library</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pairing…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pair</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>StepPaired</name>
+    <message>
+        <source>%1 of %2 documents</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not synced yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last full sync %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n document(s)</source>
+        <translation>
+            <numerusform>%n document</numerusform>
+            <numerusform>%n documents</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>not found, set it later in Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · not a reMarkable tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · SSH reachable</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · SSH waiting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · SSH authentication needed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · confirm the host key in Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · host key changed: confirm it in Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · SSH not checked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paired with %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>First sync</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tablet over Wi-Fi</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open library</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>StepServer</name>
+    <message>
+        <source>Checking the server…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connect to your sync server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sync server type</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Self-hosted</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Official reMarkable cloud</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server URL</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server URL, for example https://sync.example.com</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Certificate fingerprint %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Trust CA certificate…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Back</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Continue</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose the CA certificate</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Certificates (*.pem *.crt)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>All files (*)</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>StepTablet</name>
+    <message>
+        <source>Local network scan</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Entered manually</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>—</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not checked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waiting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reachable</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>authentication needed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>confirm the host key in Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>host key changed: confirm it in Settings</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Searching the local network…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found %1 at %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>a tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not found</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose your tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter the tablet&apos;s SSH password in Settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find your tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Reached over Wi-Fi for tablet backups, and to reconnect the tablet to your sync server after a tablet software update.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tablet address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>IP or hostname · leave empty to discover</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discovering</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discover again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Try again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discover</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stop</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter an IP address or a host name (letters, digits, dots and hyphens).</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found by</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>SSH</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Skip for now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Continue</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Wait until discovery has finished</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>StepWelcome</name>
+    <message>
+        <source>Paperline</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Notebooks, PDFs and EPUBs from your tablet, editable and searchable on your Linux desktop.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open source · AGPL-3.0</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Set up</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

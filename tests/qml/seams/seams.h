@@ -28,6 +28,9 @@ public:
     Q_INVOKABLE bool settings(const QString &json);
     // Overrides the canvas's page state with a JSON object (E11 reads it).
     Q_INVOKABLE bool canvas(const QString &json);
+    // Overrides PairingController's probe and pairing lines with a JSON object (E7's fix round 1:
+    // pairing.rs names the fields). Nothing is probed or paired by it.
+    Q_INVOKABLE bool pairing(const QString &json);
     // Overrides the DocumentSession view of document docId with a JSON object, "" clears it
     // (CR-E14-2: logic::session::apply_session_override names the fields).
     Q_INVOKABLE bool sessionState(const QString &docId, const QString &json);
