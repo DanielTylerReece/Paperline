@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The one place that opens SQLite connections (G44).
 //!
-//! SQLite builds two pieces of process-wide state inside the first calls that need them, and reads
-//! both without a lock:
+//! SQLite builds three pieces of process-wide state inside the first calls that need them, and uses
+//! all three without a lock:
 //!
 //! - whether it is initialised (`sqlite3_initialize`): a plain `int` ordered by bare memory barriers;
+//! - the table of mutex functions (`sqlite3MutexInit`, inside `sqlite3_initialize`): two threads may
+//!   both fill it, with the same pointers, and the one that is tested is written last, after a barrier;
 //! - the process id its random generator was seeded in (`unixOpen`), where SQLite's own comment says
 //!   that two threads opening at the same instant may both reseed, and that this is harmless.
 //!
-//! Both work as compiled, and `sqlite3_initialize` is documented as threadsafe
+//! All three work as compiled, and `sqlite3_initialize` is documented as threadsafe
 //! (<https://www.sqlite.org/c3ref/initialize.html>). By C11's rules they are data races all the same,
 //! and ThreadSanitizer reports them when two threads open the process's first connections at once. So
-//! [`open`] builds both once, before the first connection. The same page recommends the explicit
+//! [`open`] builds all three once, before the first connection. The same page recommends the explicit
 //! `sqlite3_initialize` anyway, "directly prior to using any other SQLite interface".
 //!
 //! Hidden from the documentation: callers open a catalogue with `StoreHandle`. The module is public
@@ -61,5 +63,41 @@ mod tests {
         assert!(PREPARED.is_completed());
         let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
         assert_eq!(one, 1);
+    }
+
+    /// The ban in clippy.toml is as good as its list, and a new rusqlite can add a constructor. So
+    /// the file names the version it was checked against: after an upgrade, read `Connection`'s
+    /// constructors again, then change the version there.
+    #[test]
+    fn clippy_refuses_every_constructor_of_the_pinned_rusqlite() {
+        let manifest: toml_edit::DocumentMut = include_str!("../../../Cargo.toml").parse().unwrap();
+        let pin = manifest["workspace"]["dependencies"]["rusqlite"]["version"]
+            .as_str()
+            .unwrap();
+        let version = pin.strip_prefix('=').expect("an exact pin");
+        let text = include_str!("../../../clippy.toml");
+        assert!(
+            text.contains(&format!("rusqlite {version}'s")),
+            "clippy.toml was not checked against rusqlite {version}"
+        );
+        let clippy: toml_edit::DocumentMut = text.parse().unwrap();
+        let listed: Vec<&str> = clippy["disallowed-methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|method| method.as_inline_table()?.get("path")?.as_str())
+            .collect();
+        for path in [
+            "rusqlite::Connection::open",
+            "rusqlite::Connection::open_in_memory",
+            "rusqlite::Connection::open_in_memory_with_flags",
+            "rusqlite::Connection::open_in_memory_with_flags_and_vfs",
+            "rusqlite::Connection::open_with_flags",
+            "rusqlite::Connection::open_with_flags_and_vfs",
+            "rusqlite::ffi::sqlite3_open",
+            "rusqlite::ffi::sqlite3_open_v2",
+        ] {
+            assert!(listed.contains(&path), "clippy.toml does not refuse {path}");
+        }
     }
 }
