@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::{DocRetry, DocRow, DocState, DocUpsert, FileRow, RootRow};
 use crate::error::StoreError;
+use crate::sqlite;
 
 /// Namespace of Paperline author UUIDs (spec §7.2 W5, R3 §3.3): the v5 UUID of the URL
 /// `https://github.com/DanielTylerReece/Paperline#author-namespace` in the URL namespace (a test
@@ -443,7 +444,7 @@ pub(super) fn load_entries(
 
 /// A reader connection: read-write open (WAL needs the `-shm`), `query_only` on.
 pub(super) fn open_reader(path: &Path) -> Result<Connection, StoreError> {
-    let conn = Connection::open_with_flags(
+    let conn = sqlite::open(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX

@@ -186,6 +186,10 @@ reason = "drives a future inside a benchmark case; it runs inside every async ca
 path = "pl_store::paths::Paths::from_env"
 reason = "reads the process environment and creates the user's real XDG directories, which a benchmark must not do; its logic is the crate-private Paths::from_vars (tested with injected variables) plus four fsutil::private_dir calls"
 
+[[exempt]]
+path = "pl_store::sqlite::open"
+reason = "one Once check in front of rusqlite's own open; StoreHandle::open opens every connection through it and is measured by the catalogue_open cases"
+
 # --- pl-secrets ---
 [[exempt]]
 path = "pl_secrets::store::open_default"

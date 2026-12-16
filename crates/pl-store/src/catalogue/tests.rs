@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::paths::{AccountKey, Paths};
+use crate::sqlite;
+use rusqlite::OpenFlags;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
@@ -149,7 +151,7 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn raw(paths: &AccountPaths) -> rusqlite::Connection {
-    rusqlite::Connection::open(&paths.catalogue).unwrap()
+    sqlite::open(&paths.catalogue, OpenFlags::default()).unwrap()
 }
 
 fn count_for(paths: &AccountPaths, table: &str, doc: u128) -> i64 {
@@ -855,7 +857,7 @@ fn a_file_that_is_not_sqlite_is_moved_aside_and_rebuilt() {
 fn a_foreign_sqlite_file_is_moved_aside_not_reused() {
     let (_dir, paths) = account();
     fs::create_dir_all(&paths.data_dir).unwrap();
-    rusqlite::Connection::open(&paths.catalogue)
+    sqlite::open(&paths.catalogue, OpenFlags::default())
         .unwrap()
         .execute_batch("CREATE TABLE notes (body TEXT)")
         .unwrap();
@@ -1366,7 +1368,7 @@ fn a_retry_is_stored_only_with_a_download_failure() {
 #[test]
 fn the_expected_tables_are_the_ones_the_migrations_create() {
     for version in 1..=SCHEMA_VERSION {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = sqlite::open(":memory:", OpenFlags::default()).unwrap();
         for sql in writer::MIGRATIONS
             .iter()
             .take(usize::try_from(version).unwrap())
@@ -1456,7 +1458,7 @@ fn open_waits_for_a_lock_another_process_holds() {
     if let Some(catalogue) = std::env::var_os(CHILD_LOCK) {
         // The child: hold an exclusive SQLite lock on the catalogue until the parent closes this
         // process's stdin (or exits).
-        let conn = rusqlite::Connection::open(catalogue).unwrap();
+        let conn = sqlite::open(catalogue, OpenFlags::default()).unwrap();
         conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 1;")
             .unwrap();
         println!("child-lock: held");

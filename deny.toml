@@ -57,6 +57,9 @@ allow-wildcard-paths = true
 deny = [
     { crate = "openssl", use-instead = "rustls" },
     { crate = "openssl-sys", use-instead = "rustls" },
+    # SQLite connections are opened only by pl_store::sqlite::open (G44, clippy.toml), so no other crate depends on it.
+    { crate = "rusqlite", wrappers = ["pl-store"] },
+    { crate = "libsqlite3-sys", wrappers = ["rusqlite"] },
 ]
 
 [sources]
