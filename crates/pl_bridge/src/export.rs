@@ -163,6 +163,9 @@ const INFO_WAIT: Duration = Duration::from_secs(120);
 const PASSWORD_WAIT: Duration = Duration::from_secs(600);
 /// How long a run waits for one typed-text block's Qt layout (the brief's 5 s).
 const LAYOUT_WAIT: Duration = Duration::from_secs(5);
+/// After how many layouts in a row that did not arrive a run stops waiting for more (controller
+/// ruling, E15 re-review R4): one can fall on a moment in which the GUI is busy.
+const LAYOUT_MISSES: u32 = 3;
 /// How often a run that waits for a download looks at the files themselves: the engine's events are
 /// hints, and one can be dropped while the GUI is busy.
 const RECHECK: Duration = Duration::from_secs(2);
@@ -445,7 +448,8 @@ impl qobject::ExportController {
             control,
             ask: ask_engine(&core),
             last_progress: std::cell::Cell::new(None),
-            gave_up: std::cell::Cell::new(false),
+            layout_wait: LAYOUT_WAIT,
+            missed_layouts: std::cell::Cell::new(0),
         };
         core.rt.spawn_blocking(move || {
             // A panic in a run must not leave `running` set for good.
@@ -667,9 +671,11 @@ struct Run {
     /// When the last progress message went (at most one per [`PROGRESS_EVERY`], so the GUI's ready
     /// list never fills and `Finished` is never the message it drops).
     last_progress: std::cell::Cell<Option<Instant>>,
-    /// A typed-text layout did not arrive in time (the window whose pump laid them out closed):
-    /// the rest of the run does not wait for layouts.
-    gave_up: std::cell::Cell<bool>,
+    /// How many typed-text layouts in a row did not arrive in time: at [`LAYOUT_MISSES`] the rest of
+    /// the run does not wait for any.
+    missed_layouts: std::cell::Cell<u32>,
+    /// [`LAYOUT_WAIT`] (tests wait less).
+    layout_wait: Duration,
 }
 
 /// What the run's subscriptions share with it: the store went away (B6), the run ended (the
@@ -1306,17 +1312,22 @@ impl Run {
     }
 
     /// The Qt layout of `block`, through the GUI thread's `ExportLayoutPump` (at most
-    /// [`LAYOUT_WAIT`]). Once one layout does not arrive (the window whose pump laid them out
-    /// closed), the rest of the run does not wait: its pages go without typed text (`textSkipped`).
+    /// [`LAYOUT_WAIT`]). A layout that does not arrive in time (the GUI was busy) costs its page its
+    /// typed text (`textSkipped`); after [`LAYOUT_MISSES`] of them in a row the GUI lays out nothing
+    /// any more, and the rest of the run does not wait.
     fn layout(&self, block: Block) -> Option<Layout> {
-        if self.gave_up.get() || self.control.stopped() {
+        let missed = self.missed_layouts.get();
+        if missed >= LAYOUT_MISSES || self.control.stopped() {
             return None;
         }
         let reply = layout_queue().request(block);
-        let deadline = Instant::now() + LAYOUT_WAIT;
+        let deadline = Instant::now() + self.layout_wait;
         loop {
             match reply.recv_timeout(TICK) {
-                Ok(layout) => return Some(layout),
+                Ok(layout) => {
+                    self.missed_layouts.set(0);
+                    return Some(layout);
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if self.control.stopped() {
@@ -1328,10 +1339,11 @@ impl Run {
                 }
             }
         }
+        self.missed_layouts.set(missed + 1);
         tracing::warn!(
-            "a typed-text layout did not arrive in time; the export leaves typed text out"
+            in_a_row = missed + 1,
+            "a typed-text layout did not arrive in time; its page goes without typed text"
         );
-        self.gave_up.set(true);
         None
     }
 }
@@ -1475,7 +1487,8 @@ mod tests {
             control: Arc::clone(&control),
             ask: ask_engine(core),
             last_progress: std::cell::Cell::new(None),
-            gave_up: std::cell::Cell::new(false),
+            layout_wait: LAYOUT_WAIT,
+            missed_layouts: std::cell::Cell::new(0),
         };
         (run, notifier, wake, control)
     }
@@ -1712,13 +1725,66 @@ mod tests {
         assert_eq!(end(run), (true, "exported"));
         stop.store(true, Ordering::Release);
         assert_eq!(pump.join().unwrap(), 2, "one block per typed page");
-        // No pump (the window closed): the first page waits LAYOUT_WAIT, the rest do not wait.
-        let started = Instant::now();
-        let (run, _notifier, _wake, _) =
+        // Nobody lays anything out: the pages go without their text, and the result says so.
+        let (mut run, _notifier, _wake, _) =
             run_of(&core, request(&[doc.id], Format::Pdf, None, dest.clone()));
+        run.layout_wait = Duration::from_millis(200);
         assert_eq!(end(run), (true, "textSkipped"));
-        assert!(started.elapsed() < LAYOUT_WAIT + Duration::from_secs(20));
         core.shutdown(Duration::from_millis(500));
+    }
+
+    /// Exports a typed notebook of `answers.len()` pages while a pump answers the n-th layout request
+    /// only if `answers[n]`; the message id, and how many requests there were.
+    fn with_answers(seed: u64, answers: &'static [bool]) -> (&'static str, usize) {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let pages = u32::try_from(answers.len()).unwrap();
+        let doc = notebook(seed, pages, true);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut asked = 0;
+                while !stop.load(Ordering::Acquire) {
+                    if let Some((id, _block)) = layout_queue().take() {
+                        if answers[asked] {
+                            layout_queue().submit(id, Vec::new(), Vec::new(), false);
+                        }
+                        asked += 1;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                asked
+            })
+        };
+        let (mut run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[doc.id], Format::Svg, None, root.path().join("typed.svg")),
+        );
+        run.layout_wait = Duration::from_millis(400);
+        let (ok, message) = end(run);
+        assert!(ok);
+        stop.store(true, Ordering::Release);
+        let asked = pump.join().unwrap();
+        core.shutdown(Duration::from_millis(500));
+        (message, asked)
+    }
+
+    #[test]
+    fn a_run_gives_up_on_layouts_only_after_three_misses_in_a_row() {
+        // E15 re-review R4: a busy moment of the GUI costs the pages it fell on, not the rest.
+        assert_eq!(
+            with_answers(122, &[false, false, true, false, false, true, true]),
+            ("textSkipped", 7),
+            "every page is asked for"
+        );
+        assert_eq!(
+            with_answers(123, &[true, false, false, false, true, true]),
+            ("textSkipped", 4),
+            "nobody lays out any more: the rest does not wait"
+        );
     }
 
     #[test]
