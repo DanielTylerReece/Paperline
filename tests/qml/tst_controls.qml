@@ -448,6 +448,24 @@ TestCase {
         compare(host.count, 3, "at most three toasts");
     }
 
+    // A path or a reason longer than one line is shown whole (E15 review I3).
+    function test_a_long_toast_wraps() {
+        const host = make("ToastHost", {
+            width: 800,
+            height: 600
+        });
+        host.show("Exported", "", true, false);
+        const one = findChild(host, "toastText");
+        compare(one.parent.parent.height, 44, "one line keeps the spec's height");
+        host.dismiss(1);
+        host.show("Exported to /nonexistent/" + "a-long-folder-name/".repeat(8) + "notes.pdf\nSome erasing was approximated or a page was drawn in part.", "", true, false);
+        const label = findChild(host, "toastText");
+        verify(label.lineCount >= 4, "wrapped: " + label.lineCount);
+        verify(!label.truncated);
+        verify(label.width <= 400);
+        verify(label.parent.parent.height >= label.implicitHeight + 24);
+    }
+
     function test_toast_action_reports_its_id() {
         const host = make("ToastHost", {
             width: 800,

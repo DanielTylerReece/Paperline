@@ -7,13 +7,14 @@ import Paperline.Bridge
 
 // Export (spec §4.9; EXP-01..05; §8.10): format PDF / PNG / SVG / RMDOC, scope (document or selected pages),
 // destination (a file for one document, a folder for several; PNG and SVG write one file per page beside the
-// chosen name), "Keep password protection", PNG DPI (default 226, at most 600: OD-E15-3). Progress is a toast with Cancel; the dialog can
-// close while the export runs. The layout pump lays out typed text for the export on this window's GUI thread.
+// chosen name), "Keep password protection", PNG DPI (default 226, at most 600: OD-E15-3). Progress is a toast with
+// Cancel; the dialog can close while the export runs.
 //
-// Several windows each hold one of these dialogs (the library and every document window). The dialog that started
-// the running export (`owner`) shows its progress toast, its result and its password prompts; a dialog the user has
-// open shows a password prompt too. When the owner goes away mid-export (its window closed), the export goes on: a
-// prompt it showed is answered "skip" so the export never waits on a window that is gone.
+// Who shows a running export (E15 review I1): the library, every document window and Main each hold one of these
+// dialogs. The one that starts an export claims it and is its `owner`: it shows the progress toast, the password prompt
+// and the result. An export outlives the window that started it, so an owner whose window or screen goes gives the
+// claim back, and any other dialog on screen takes it over, with a question still open. Main's dialog is there until the
+// app quits. (Main also holds the ExportLayoutPump, which lays out typed text for every export.)
 Sheet {
     id: dialog
 
@@ -21,19 +22,40 @@ Sheet {
     property var docIds: []
     property var pages: []
     property string format: "pdf"
+    // The scope chosen: "document" or "pages".
+    property string pageScope: "document"
     property string dest: ""
     property int progressToast: 0
+    // The document whose password the prompt asks for ("" once it is answered).
     property string passwordDoc: ""
     property string passwordName: ""
-    // This dialog started the running export.
-    property bool owner: false
+    // The dialog shows the password prompt instead of the form (until it has closed, so it does not change its look
+    // while it fades).
+    property bool prompting: false
+    // The user has the form open: it comes back after a prompt.
+    property bool formOpen: false
+    // This dialog's claim on the running export (ExportController.claim), 0 without one.
+    property int ticket: 0
+    readonly property bool owner: dialog.ticket !== 0 && ExportController.host === dialog.ticket
+    // Whether a toast shown here can be seen.
+    readonly property bool onScreen: dialog.toasts !== null && dialog.toasts.Window.window !== null && dialog.toasts.Window.window.visible
+    property bool gone: false
     readonly property bool several: dialog.docIds.length > 1
 
+    // Opens the form with nothing left over from its last use (E15 review I4).
     function openFor(docIds: var, pages: var, format: string) {
         dialog.docIds = docIds;
         dialog.pages = pages;
+        dialog.pageScope = pages.length > 0 ? "pages" : "document";
         dialog.format = format;
         dialog.dest = "";
+        keep.checked = true;
+        dpi.text = "226";
+        dialog.formOpen = true;
+        // An open question is answered first; the form follows.
+        if (dialog.passwordDoc !== "")
+            return;
+        dialog.prompting = false;
         dialog.open();
     }
 
@@ -41,7 +63,7 @@ Sheet {
         return {
             docIds: dialog.docIds,
             format: dialog.format,
-            pages: scope.value === "pages" ? dialog.pages : [],
+            pages: dialog.pageScope === "pages" ? dialog.pages : [],
             dest: dialog.dest,
             dpi: dialog.format === "png" ? Number(dpi.text) : 0,
             keepPassword: dialog.format === "pdf" && keep.checked
@@ -52,24 +74,59 @@ Sheet {
         if (ExportController.running)
             return;
         const a = dialog.arguments();
-        dialog.owner = true;
-        // A request the controller refuses finishes at once (onFinished below shows why and clears owner).
+        dialog.ticket = ExportController.claim();
+        // A request the controller refuses finishes at once (onFinished below shows why).
         ExportController.start(a.docIds, a.format, a.pages, a.dest, a.dpi, a.keepPassword);
-        if (dialog.owner && ExportController.running && dialog.toasts)
-            dialog.progressToast = dialog.toasts.show(qsTr("Exporting…"), qsTr("Cancel"), true, false);
+        if (dialog.owner && ExportController.running)
+            dialog.showProgress();
         dialog.close();
+    }
+
+    function showProgress() {
+        if (dialog.toasts)
+            dialog.progressToast = dialog.toasts.show(qsTr("Exporting…"), qsTr("Cancel"), true, false);
+    }
+
+    function dismissProgress() {
+        if (dialog.toasts && dialog.progressToast !== 0)
+            dialog.toasts.dismiss(dialog.progressToast);
+        dialog.progressToast = 0;
+    }
+
+    // Shows the running export here when no other window does.
+    function takeOver() {
+        if (dialog.gone || !dialog.onScreen || !ExportController.running || ExportController.host !== 0)
+            return;
+        dialog.ticket = ExportController.claim();
+        dialog.showProgress();
+        if (ExportController.waitingDoc !== "")
+            dialog.ask(ExportController.waitingDoc, ExportController.waitingName);
+    }
+
+    // This window or screen goes: the export runs on and another dialog shows it, an open question included.
+    function handOver() {
+        if (!dialog.owner)
+            return;
+        const ticket = dialog.ticket;
+        dialog.ticket = 0;
+        if (!dialog.gone) {
+            dialog.dropPrompt();
+            dialog.dismissProgress();
+        }
+        ExportController.release(ticket);
     }
 
     // The finish message ids of E15's `message_text` as catalogue text (SET-02); an unknown id reads "Export failed".
     function finishText(message: string): string {
         const text = ({
-                exported: qsTr("Exported to %1").arg(dialog.dest),
+                exported: dialog.placeText() !== "" ? dialog.placeText() : qsTr("Exported"),
                 cancelled: qsTr("Export cancelled"),
                 failed: qsTr("Export failed"),
                 notCached: qsTr("Some files could not be downloaded, so the export stopped."),
                 textSkipped: qsTr("Some typed text was left out because the window closed during the export"),
                 pageOutOfRange: qsTr("A selected page no longer exists."),
                 passwordNeeded: qsTr("Export failed"),
+                wrongPassword: qsTr("That password did not open the document."),
                 approximated: qsTr("Exported. Some erasing was approximated or a page was drawn in part."),
                 passwordNotKept: qsTr("This password cannot be kept on export: use a shorter one or export without protection."),
                 storeGone: qsTr("Export stopped: this library was unpaired."),
@@ -81,56 +138,126 @@ Sheet {
         return text ?? qsTr("Export failed");
     }
 
-    // Answers the shown password prompt with `password`, or skips the document when it is empty and `skip` is set.
+    // What the last export wrote, as the controller recorded it ("" for nothing): never from the form, which may
+    // already hold the next export (E15 review I3). Some of several documents are counted (M7).
+    function placeText(): string {
+        const written = ExportController.result;
+        const place = written.place ?? "";
+        if (place === "")
+            return "";
+        if (written.documents < written.requested)
+            return qsTr("Exported %1 of %n documents to %2", "", written.requested).arg(written.documents).arg(place);
+        return written.files > 1 ? qsTr("Exported %n files to %1", "", written.files).arg(place) : qsTr("Exported to %1").arg(place);
+    }
+
+    // The result toast: where the files are, then what is wrong with them or why there are no more. "Export failed"
+    // says nothing the count does not.
+    function resultText(message: string): string {
+        const place = dialog.placeText();
+        const reason = dialog.finishText(message);
+        if (message === "exported" || place === "")
+            return reason;
+        if (message === "approximated")
+            return place + "\n" + qsTr("Some erasing was approximated or a page was drawn in part.");
+        return reason === dialog.finishText("failed") ? place : place + "\n" + reason;
+    }
+
+    // Asks for the password of `docId`, named `name`.
+    function ask(docId: string, name: string) {
+        dialog.passwordDoc = docId;
+        dialog.passwordName = name;
+        dialog.prompting = true;
+        dialog.open();
+        password.forceActiveFocus();
+    }
+
+    // Answers the open question, once: `password`, or with `skip` "leave this document out" (the export goes on with
+    // the others).
     function answerPassword(password: string, skip: bool) {
-        if (dialog.passwordDoc === "")
+        const docId = dialog.passwordDoc;
+        if (docId === "")
             return;
-        if (skip)
-            ExportController.skipPassword(dialog.passwordDoc);
-        else
-            ExportController.providePassword(dialog.passwordDoc, password);
         dialog.passwordDoc = "";
-        dialog.passwordName = "";
+        if (skip)
+            ExportController.skipPassword(docId);
+        else
+            ExportController.providePassword(docId, password);
+    }
+
+    function submitPassword() {
+        if (password.text === "") {
+            password.forceActiveFocus();
+            return;
+        }
+        dialog.answerPassword(password.text, false);
+        dialog.endPrompt();
+    }
+
+    // The prompt goes: back to the form if the user had it open, else the dialog closes.
+    function endPrompt() {
+        password.text = "";
+        if (!dialog.formOpen) {
+            dialog.close();
+            return;
+        }
+        dialog.prompting = false;
+        dialog.forceActiveFocus();
+    }
+
+    // The question is no longer this dialog's: the prompt goes without an answer.
+    function dropPrompt() {
+        dialog.passwordDoc = "";
+        if (dialog.prompting)
+            dialog.endPrompt();
     }
 
     objectName: "exportDialog"
-    title: dialog.passwordDoc !== "" ? qsTr("Password needed") : qsTr("Export")
+    title: dialog.prompting ? qsTr("Password needed") : qsTr("Export")
 
-    Component.onDestruction: {
-        // The window closed mid-export: the export goes on, but never waits on a prompt nobody can answer.
-        if (dialog.owner && dialog.passwordDoc !== "")
-            ExportController.skipPassword(dialog.passwordDoc);
+    onOpened: {
+        if (dialog.prompting)
+            password.forceActiveFocus();
     }
-
-    ExportLayoutPump {
-        objectName: "layoutPump"
-        active: ExportController.running
+    // However the prompt closes (Escape too), a question still open is answered "leave it out" at once, so the export
+    // never waits for an answer nobody can give any more (E15 review I5).
+    onAboutToHide: {
+        dialog.formOpen = false;
+        dialog.answerPassword("", true);
+    }
+    onClosed: {
+        dialog.prompting = false;
+        password.text = "";
+    }
+    onOnScreenChanged: dialog.onScreen ? dialog.takeOver() : dialog.handOver()
+    Component.onCompleted: dialog.takeOver()
+    Component.onDestruction: {
+        dialog.gone = true;
+        dialog.handOver();
     }
 
     Connections {
         target: ExportController
 
         function onPasswordNeeded(docId: string, name: string) {
-            if (!dialog.owner && !dialog.visible)
-                return;
-            dialog.passwordDoc = docId;
-            dialog.passwordName = name;
-            dialog.open();
+            // The owner asks. With no owner (a run nobody claimed) a dialog the user has open does.
+            if (dialog.owner || (ExportController.host === 0 && dialog.visible))
+                dialog.ask(docId, name);
         }
         function onFinished(ok: bool, message: string) {
+            // No question outlives its export, in any dialog.
+            dialog.dropPrompt();
             if (!dialog.owner)
                 return;
-            dialog.owner = false;
-            if (dialog.passwordDoc !== "") {
-                dialog.passwordDoc = "";
-                dialog.passwordName = "";
-                dialog.close();
-            }
-            if (!dialog.toasts)
-                return;
-            dialog.toasts.dismiss(dialog.progressToast);
-            dialog.progressToast = 0;
-            dialog.toasts.show(dialog.finishText(message), "", !ok, !ok);
+            dialog.dismissProgress();
+            // Anything but a plain success stays until it is closed.
+            if (dialog.toasts)
+                dialog.toasts.show(dialog.resultText(message), "", message !== "exported", !ok);
+        }
+        function onHostChanged() {
+            dialog.takeOver();
+        }
+        function onRunningChanged() {
+            dialog.takeOver();
         }
     }
 
@@ -146,7 +273,7 @@ Sheet {
 
     PlSelect {
         objectName: "formatSelect"
-        visible: dialog.passwordDoc === ""
+        visible: !dialog.prompting
         label: qsTr("Format")
         value: dialog.format
         options: [
@@ -174,11 +301,10 @@ Sheet {
     }
 
     Segmented {
-        id: scope
         objectName: "scopeSelect"
-        visible: dialog.passwordDoc === "" && !dialog.several && dialog.format !== "rmdoc"
+        visible: !dialog.prompting && !dialog.several && dialog.format !== "rmdoc"
         accessibleName: qsTr("Pages to export")
-        value: dialog.pages.length > 0 ? "pages" : "document"
+        value: dialog.pageScope
         options: [
             {
                 value: "document",
@@ -190,11 +316,11 @@ Sheet {
                 text: qsTr("Selected pages (%1)").arg(dialog.pages.length)
             }
         ] : [])
-        onActivated: value => scope.value = value
+        onActivated: value => dialog.pageScope = value
     }
 
     Row {
-        visible: dialog.passwordDoc === ""
+        visible: !dialog.prompting
         width: parent.width
         spacing: 8
 
@@ -221,13 +347,13 @@ Sheet {
     PlCheckBox {
         id: keep
         objectName: "keepPassword"
-        visible: dialog.passwordDoc === "" && dialog.format === "pdf"
+        visible: !dialog.prompting && dialog.format === "pdf"
         checked: true
         text: qsTr("Keep password protection")
     }
 
     Row {
-        visible: dialog.passwordDoc === "" && dialog.format === "png"
+        visible: !dialog.prompting && dialog.format === "png"
         spacing: 8
 
         Text {
@@ -253,7 +379,7 @@ Sheet {
     // CA41's 36 Mi pixel raster cap: a resolution over 600 dpi is refused with its own message (CA57).
     Text {
         objectName: "dpiTooLarge"
-        visible: dialog.passwordDoc === "" && dialog.format === "png" && Number(dpi.text) > 600
+        visible: !dialog.prompting && dialog.format === "png" && Number(dpi.text) > 600
         width: parent.width
         wrapMode: Text.Wrap
         text: qsTr("That resolution is too large to export; choose 600 dpi or less.")
@@ -266,7 +392,7 @@ Sheet {
 
     Column {
         objectName: "passwordRow"
-        visible: dialog.passwordDoc !== ""
+        visible: dialog.prompting
         width: parent.width
         spacing: 8
 
@@ -286,11 +412,7 @@ Sheet {
             echoMode: TextInput.Password
             placeholderText: qsTr("Password")
             accessibleName: qsTr("Password")
-            onAccepted: {
-                dialog.answerPassword(password.text, false);
-                password.text = "";
-                dialog.close();
-            }
+            onAccepted: dialog.submitPassword()
         }
     }
 
@@ -301,26 +423,24 @@ Sheet {
             onClicked: {
                 // A prompt's Cancel leaves this document out; the export goes on with the others.
                 dialog.answerPassword("", true);
-                password.text = "";
-                dialog.close();
+                if (dialog.prompting)
+                    dialog.endPrompt();
+                else
+                    dialog.close();
             }
         },
         PlButton {
             objectName: "submitPassword"
-            visible: dialog.passwordDoc !== ""
+            visible: dialog.prompting
             kind: "primary"
             text: qsTr("Export")
             enabled: password.text !== ""
             disabledReason: qsTr("Enter the password")
-            onClicked: {
-                dialog.answerPassword(password.text, false);
-                password.text = "";
-                dialog.close();
-            }
+            onClicked: dialog.submitPassword()
         },
         PlButton {
             objectName: "startExport"
-            visible: dialog.passwordDoc === ""
+            visible: !dialog.prompting
             kind: "primary"
             text: qsTr("Export")
             enabled: dialog.dest !== "" && !ExportController.running && (dialog.format !== "png" || dpi.acceptableInput)

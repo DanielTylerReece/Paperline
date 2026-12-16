@@ -55,6 +55,10 @@ mod ffi {
         fn seam_forget_window(doc_id: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
         fn seam_encrypted_pdf() -> String;
+        /// Export (Task E15): installs a library of three documents as the account's store: the
+        /// protected PDF, the typed-text notebook and a plain three-page notebook; their ids, joined
+        /// by commas, `""` on failure or without the seams.
+        fn seam_export_library() -> String;
         fn seam_device_id() -> String;
         fn seam_transport_counts() -> TransportCountsPod;
         fn seam_account_id() -> String;
@@ -297,6 +301,25 @@ fn seam_encrypted_pdf() -> String {
 
 #[cfg(not(feature = "test-seams"))]
 fn seam_encrypted_pdf() -> String {
+    String::new()
+}
+
+#[cfg(feature = "test-seams")]
+fn seam_export_library() -> String {
+    let Some(core) = app_core::current() else {
+        return String::new();
+    };
+    seams::install_export_library(&core).map_or_else(
+        |step| {
+            eprintln!("seam_export_library failed at: {step}");
+            String::new()
+        },
+        |ids| ids.join(","),
+    )
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_library() -> String {
     String::new()
 }
 

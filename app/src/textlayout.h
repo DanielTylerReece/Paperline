@@ -94,8 +94,8 @@ private:
 // Lays out, on the GUI thread, the typed-text blocks an export is waiting for (Task E15; the index
 // deviation "Qt lays out lines"): at most maxBlocks per call, four per 16 ms tick while active. A
 // call stops early once it has used kPumpBudgetMs (a block at the text limits takes a good part of
-// a frame, so a tick lays out one large block or a few small ones). An ExportDialog keeps one
-// alive.
+// a frame, so a tick lays out one large block or a few small ones). The main window holds the one
+// that runs, so it lives as long as the app (E15 review I1).
 class ExportLayoutPump : public QObject
 {
     Q_OBJECT

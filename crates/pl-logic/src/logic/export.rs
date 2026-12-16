@@ -277,6 +277,7 @@ pub fn message_text(id: &str) -> &'static str {
         "cancelled" => "Export cancelled",
         "failed" => "Export failed",
         "passwordNeeded" => "This document is protected. Enter its password to export it.",
+        "wrongPassword" => "That password did not open the document.",
         "notCached" => "Some files could not be downloaded, so the export stopped.",
         "textSkipped" => "Some typed text was left out because the window closed during the export",
         "pageOutOfRange" => "A selected page no longer exists.",
@@ -1028,6 +1029,7 @@ mod tests {
             "pageTooLarge",
             "resourcesTooLarge",
             "keyringLocked",
+            "wrongPassword",
         ] {
             assert!(!message_text(id).is_empty(), "{id}");
         }

@@ -825,6 +825,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Exported</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Export failed</source>
         <translation type="unfinished"></translation>
     </message>
@@ -838,6 +842,10 @@
     </message>
     <message>
         <source>A selected page no longer exists.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>That password did not open the document.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -866,6 +874,24 @@
     </message>
     <message>
         <source>Paperline can&apos;t read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Exported %1 of %n documents to %2</source>
+        <translation>
+            <numerusform>Exported %1 of %n document to %2</numerusform>
+            <numerusform>Exported %1 of %n documents to %2</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Exported %n files to %1</source>
+        <translation>
+            <numerusform>Exported %n file to %1</numerusform>
+            <numerusform>Exported %n files to %1</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Some erasing was approximated or a page was drawn in part.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

@@ -3,10 +3,16 @@
 
 #include <QtCore/QObject>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
+#include <QtCore/QTemporaryDir>
 #include <QtQml/qqmlregistration.h>
 
+#include <memory>
+#include <vector>
+
 // The test seams for QML tests (Paperline.TestSeams): each call forwards to
-// paperline::bridge::seam_*. Holds no state, so QML may construct it.
+// paperline::bridge::seam_*. Its only state is the directories tempDir() made, so QML may construct
+// it.
 class Seams : public QObject
 {
     Q_OBJECT
@@ -37,4 +43,19 @@ public:
     // Installs a library of one password-protected two-page PDF (password "open-sesame") as the
     // account's store; its document id, "" on failure (E10's password flow test).
     Q_INVOKABLE QString encryptedPdf();
+    // Export (Task E15): installs a library of three documents as the account's store: the
+    // password-protected PDF, the typed-text notebook (two pages) and a three-page notebook; their
+    // ids in that order, empty on failure.
+    Q_INVOKABLE QStringList exportLibrary();
+    // A new empty directory, removed with this object.
+    Q_INVOKABLE QString tempDir();
+    // The names of the files in `dir`, sorted.
+    Q_INVOKABLE QStringList files(const QString &dir) const;
+    // Writes `text` to `path`, over what is there; whether it could.
+    Q_INVOKABLE bool writeFile(const QString &path, const QString &text) const;
+    // The first `bytes` bytes of `path` as Latin-1 text, "" when it cannot be read.
+    Q_INVOKABLE QString readFile(const QString &path, int bytes) const;
+
+private:
+    std::vector<std::unique_ptr<QTemporaryDir>> m_dirs;
 };

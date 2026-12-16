@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtTest
 import Paperline
 import Paperline.Style
 import Paperline.Bridge
+import Paperline.TestSeams
 
-// The export dialog's choices and the arguments it hands to ExportController (spec §4.9; Task E15). The export itself
-// is tested in Rust (crates/pl-logic/tests/export.rs).
+// The export dialog's choices and the arguments it hands to ExportController (spec §4.9; Task E15); then, in the
+// ExportRuns case, whole exports through ExportController as the app's windows start and show them (E15 review I11).
+// What the files hold is tested in Rust (crates/pl-logic/tests/export.rs, crates/pl-render/tests).
 TestCase {
     id: testCase
     name: "ExportDialog"
@@ -77,6 +80,28 @@ TestCase {
         compare(dialog.arguments().pages, []);
     }
 
+    // E15 review I4: nothing the user chose for one export carries over to the next.
+    function test_each_use_starts_afresh() {
+        dialog.openFor([testCase.doc], [2, 4], "pdf");
+        tryCompare(dialog, "opened", true);
+        mouseClick(findChild(findChild(dialog, "scopeSelect"), "segment0"));
+        mouseClick(findChild(dialog, "keepPassword"));
+        dialog.dest = "/nonexistent/out.pdf";
+        compare(dialog.arguments().pages, []);
+        compare(dialog.arguments().keepPassword, false);
+        findChild(dialog, "dpiField").text = "600";
+        dialog.close();
+        tryCompare(dialog, "visible", false);
+        dialog.openFor([testCase.doc], [7, 8], "pdf");
+        compare(findChild(dialog, "scopeSelect").value, "pages");
+        compare(dialog.arguments().pages, [7, 8], "the pages asked for now, not the whole document");
+        compare(dialog.arguments().keepPassword, true, "a protected document stays protected");
+        compare(dialog.dest, "");
+        dialog.openFor([testCase.doc], [], "png");
+        compare(dialog.arguments().pages, []);
+        compare(dialog.arguments().dpi, 226);
+    }
+
     function test_several_documents_go_to_a_folder() {
         dialog.openFor([testCase.doc, "22222222-0000-4000-8000-000000000001"], [], "pdf");
         verify(!findChild(dialog, "scopeSelect").visible);
@@ -99,11 +124,13 @@ TestCase {
         tryVerify(() => findChild(dialog, "passwordRow").visible);
         verify(!findChild(dialog, "startExport").visible);
         compare(findChild(dialog, "exportPassword").echoMode, TextInput.Password);
-        // Nothing waits for this password (no export runs): the answer is dropped and the prompt goes.
+        // Nothing waits for this password (no export runs): the answer is dropped, and the form the user had open is
+        // back.
         tryCompare(dialog, "opened", true);
         findChild(dialog, "exportPassword").text = "not-kept";
         mouseClick(findChild(dialog, "submitPassword"));
-        tryCompare(dialog, "opened", false);
+        verify(!findChild(dialog, "passwordRow").visible);
+        verify(findChild(dialog, "startExport").visible);
         compare(dialog.passwordDoc, "");
         compare(findChild(dialog, "exportPassword").text, "", "the field is cleared after use");
     }
@@ -154,17 +181,8 @@ TestCase {
         compare(dialog.finishText("passwordNotKept"), "This password cannot be kept on export: use a shorter one or export without protection.");
         compare(dialog.finishText("storeGone"), "Export stopped: this library was unpaired.");
         compare(dialog.finishText("textSkipped"), "Some typed text was left out because the window closed during the export");
-        dialog.dest = "/nonexistent/out.pdf";
-        compare(dialog.finishText("exported"), "Exported to /nonexistent/out.pdf");
+        compare(dialog.finishText("wrongPassword"), "That password did not open the document.");
         compare(dialog.finishText("bogus"), "Export failed");
-    }
-
-    function test_the_layout_pump_follows_the_export() {
-        verify(!ExportController.running);
-        const pump = findChild(dialog, "layoutPump");
-        verify(pump !== null, "the dialog holds an ExportLayoutPump");
-        verify(!pump.active, "idle while no export runs");
-        compare(pump.pump(4), 0, "nothing waits");
     }
 
     Component {
@@ -177,8 +195,310 @@ TestCase {
         SignalSpy {}
     }
 
-    function benchmark_ExportDialog_open() {
-        dialog.openFor([testCase.doc], [], "pdf");
-        dialog.close();
+    // Whole exports, shown by the app's main window and document windows.
+    TestCase {
+        id: runs
+        name: "ExportRuns"
+        when: windowShown
+
+        property var main: null
+        property string protectedPdf: ""
+        property string typedNotes: ""
+        property string notebook: ""
+        property string folder: ""
+        property SignalSpy finished: null
+        readonly property string mine: "the user's own file"
+
+        function initTestCase() {
+            const ids = Seams.exportLibrary();
+            compare(ids.length, 3, "the seam installed its library");
+            [runs.protectedPdf, runs.typedNotes, runs.notebook] = ids;
+            verify(Seams.syncStatus('{"paired": true, "connected": true, "serverLabel": "Synthetic server", "serverKind": "rmfakecloud", "notice": "", "fetchDone": 0, "fetchTotal": 0, "cloudLimitWarning": false}'));
+            tryCompare(SyncStatus, "paired", true);
+        }
+
+        function cleanupTestCase() {
+            verify(Seams.syncStatus("{}"));
+            tryCompare(SyncStatus, "paired", false);
+            verify(Seams.library(1, 0, 0, 0, 0));
+            tryCompare(LibraryModel, "count", 0, 10000);
+        }
+
+        function init() {
+            const component = Qt.createComponent("Paperline", "Main", Component.PreferSynchronous);
+            verify(component.status === Component.Ready, component.errorString());
+            runs.main = component.createObject(null, {});
+            verify(runs.main !== null);
+            compare(runs.main.route, "library");
+            runs.main.requestActivate();
+            tryVerify(() => runs.main.active, 5000);
+            runs.folder = Seams.tempDir();
+            verify(runs.folder !== "");
+            runs.finished = createTemporaryObject(spyComponent, runs, {
+                target: ExportController,
+                signalName: "finished"
+            });
+        }
+
+        function cleanup() {
+            // A failed test must not leave its export to the next one.
+            ExportController.cancel();
+            tryCompare(ExportController, "running", false, 10000);
+            WindowManager.closeAll();
+            if (runs.main !== null) {
+                runs.main.destroy();
+                runs.main = null;
+            }
+        }
+
+        // The export dialog of the library screen, of Main itself, and of a document window.
+        function libraryDialog(): var {
+            return findChild(findChild(runs.main.contentItem, "library"), "exportDialog");
+        }
+        function mainDialog(): var {
+            return findChild(runs.main.contentItem, "exportHost");
+        }
+
+        function startIn(dialog: var, ids: var, format: string, dest: string) {
+            dialog.openFor(ids, [], format);
+            dialog.dest = dest;
+            dialog.startExport();
+            verify(ExportController.running, "the export started");
+        }
+
+        // Waits for the end of the export started last; its message id.
+        function ending(count: int): string {
+            tryCompare(runs.finished, "count", count, 30000);
+            verify(!ExportController.running);
+            compare(ExportController.host, 0, "no window shows an export that ended");
+            return runs.finished.signalArguments[count - 1][1];
+        }
+
+        // The texts of the toasts `host` shows.
+        function toastTexts(host: Item): var {
+            const out = [];
+            const walk = item => {
+                for (const child of item.children) {
+                    if (child.persistent !== undefined && child.actionText !== undefined)
+                        out.push(child.text);
+                    walk(child);
+                }
+            };
+            walk(host);
+            return out;
+        }
+
+        function give(dialog: var, password: string) {
+            tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            findChild(dialog, "exportPassword").text = password;
+            mouseClick(findChild(dialog, "submitPassword"));
+        }
+
+        function test_every_format_is_written_and_the_toast_names_what_was_written() {
+            const dialog = runs.libraryDialog();
+            const toasts = findChild(runs.main.contentItem, "libraryToasts");
+            let count = 0;
+            for (const [format, magic, files, text] of [["pdf", "%PDF", ["notes.pdf"], "Exported to %1/notes.pdf"], ["rmdoc", "PK", ["notes.rmdoc"], "Exported to %1/notes.rmdoc"], ["png", "\u0089PNG", ["notes-001.png", "notes-002.png", "notes-003.png"], "Exported 3 files to %1"], ["svg", "<svg ", ["notes-001.svg", "notes-002.svg", "notes-003.svg"], "Exported 3 files to %1"]]) {
+                const folder = Seams.tempDir();
+                runs.startIn(dialog, [runs.notebook], format, folder + "/notes." + format);
+                compare(runs.toastTexts(toasts).slice(-1), ["Exporting…"], format);
+                // The next export is prepared while this one runs: its form never reaches this one's result (I3).
+                dialog.openFor([runs.typedNotes], [], "pdf");
+                dialog.dest = "/nonexistent/next.pdf";
+                compare(runs.ending(++count), "exported", format);
+                compare(Seams.files(folder), files, format);
+                compare(Seams.readFile(folder + "/" + files[0], magic.length), magic, format);
+                compare(runs.toastTexts(toasts).slice(-1), [text.arg(folder)], format);
+                verify(runs.toastTexts(toasts).indexOf("Exporting…") < 0, "the progress toast went");
+                dialog.close();
+                tryCompare(dialog, "visible", false);
+            }
+        }
+
+        // C1: the save dialog asked about notes.png, never about notes-001.png; nobody was asked about a folder.
+        function test_files_nobody_was_asked_about_survive() {
+            const dialog = runs.libraryDialog();
+            verify(Seams.writeFile(runs.folder + "/notes-001.png", runs.mine));
+            runs.startIn(dialog, [runs.notebook], "png", runs.folder + "/notes.png");
+            compare(runs.ending(1), "exported");
+            compare(Seams.files(runs.folder), ["notes (2)-001.png", "notes (2)-002.png", "notes (2)-003.png", "notes-001.png"]);
+            compare(Seams.readFile(runs.folder + "/notes-001.png", 100), runs.mine);
+            const folder = Seams.tempDir();
+            runs.startIn(dialog, [runs.notebook, runs.typedNotes], "pdf", folder);
+            compare(runs.ending(2), "exported");
+            const first = Seams.files(folder);
+            compare(first.length, 2);
+            for (const name of first)
+                verify(Seams.writeFile(folder + "/" + name, runs.mine));
+            runs.startIn(dialog, [runs.notebook, runs.typedNotes], "pdf", folder);
+            compare(runs.ending(3), "exported");
+            compare(Seams.files(folder).length, 4, "two new files beside the two that were there");
+            for (const name of first)
+                compare(Seams.readFile(folder + "/" + name, 100), runs.mine, name);
+        }
+
+        // I1: the pump is Main's, so typed text is laid out whatever the library or a window does.
+        function test_typed_text_is_laid_out_by_the_main_windows_pump() {
+            const pump = findChild(runs.main, "layoutPump");
+            verify(pump !== null, "Main holds the ExportLayoutPump");
+            verify(!pump.active, "idle while no export runs");
+            runs.startIn(runs.libraryDialog(), [runs.typedNotes], "pdf", runs.folder + "/typed.pdf");
+            verify(pump.active);
+            compare(runs.ending(1), "exported");
+            compare(pump.laidOut, 2, "both typed pages");
+            verify(!pump.active);
+        }
+
+        // I1: Settings replaces the library screen while its export waits for a password and has typed text to come.
+        function test_settings_mid_export_keeps_progress_question_typed_text_and_result() {
+            runs.startIn(runs.libraryDialog(), [runs.protectedPdf, runs.typedNotes], "pdf", runs.folder);
+            tryVerify(() => runs.libraryDialog().prompting, 10000);
+            runs.main.route = "settings";
+            const host = runs.mainDialog();
+            const toasts = findChild(runs.main.contentItem, "mainToasts");
+            tryVerify(() => host.owner, 5000);
+            compare(runs.toastTexts(toasts), ["Exporting…"]);
+            verify(host.prompting, "the open question came along");
+            runs.give(host, "open-sesame");
+            compare(runs.ending(1), "exported", "typed text included");
+            compare(Seams.files(runs.folder).length, 2);
+            compare(runs.toastTexts(toasts), ["Exported 2 files to " + runs.folder]);
+            runs.main.route = "library";
+            tryVerify(() => findChild(runs.main.contentItem, "library") !== null);
+            verify(!runs.libraryDialog().prompting);
+        }
+
+        // I1: Cancel works from the toast that took over.
+        function test_cancel_after_the_screen_changed() {
+            runs.startIn(runs.libraryDialog(), [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            runs.main.route = "settings";
+            const host = runs.mainDialog();
+            const toasts = findChild(runs.main.contentItem, "mainToasts");
+            tryVerify(() => host.owner && host.prompting, 10000);
+            findChild(toasts, "toastAction").clicked();
+            compare(runs.ending(1), "cancelled");
+            compare(Seams.files(runs.folder), []);
+            compare(runs.toastTexts(toasts), ["Export cancelled"]);
+            tryCompare(host, "visible", false);
+            // The flag was that export's own: the next one runs (M5).
+            runs.startIn(host, [runs.notebook], "pdf", runs.folder + "/x.pdf");
+            compare(runs.ending(2), "exported");
+        }
+
+        // I1: the document window that started the export closes.
+        function test_a_closed_document_window_hands_its_export_to_the_main_window() {
+            WindowManager.openDocument(runs.notebook);
+            const w = WindowManager.windowFor(runs.notebook);
+            verify(w !== null);
+            tryVerify(() => w.visible, 5000);
+            const dialog = findChild(w.contentItem, "exportDialog");
+            runs.startIn(dialog, [runs.protectedPdf, runs.typedNotes], "pdf", runs.folder);
+            tryVerify(() => dialog.prompting, 10000);
+            verify(dialog.owner);
+            compare(runs.toastTexts(findChild(w.contentItem, "editorToasts")), ["Exporting…"]);
+            w.close();
+            const toasts = findChild(runs.main.contentItem, "libraryToasts");
+            tryVerify(() => runs.libraryDialog().owner || runs.mainDialog().owner, 5000);
+            const host = runs.libraryDialog().owner ? runs.libraryDialog() : runs.mainDialog();
+            runs.give(host, "open-sesame");
+            compare(runs.ending(1), "exported");
+            const shown = runs.toastTexts(toasts).concat(runs.toastTexts(findChild(runs.main.contentItem, "mainToasts")));
+            compare(shown, ["Exported 2 files to " + runs.folder]);
+        }
+
+        // I1: the main window is closed (hidden) while a document window is still open.
+        function test_a_hidden_main_window_hands_its_export_to_a_document_window() {
+            WindowManager.openDocument(runs.notebook);
+            const w = WindowManager.windowFor(runs.notebook);
+            tryVerify(() => w.visible, 5000);
+            runs.startIn(runs.libraryDialog(), [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            tryVerify(() => runs.libraryDialog().prompting, 10000);
+            runs.main.visible = false;
+            const dialog = findChild(w.contentItem, "exportDialog");
+            tryVerify(() => dialog.owner && dialog.prompting, 5000);
+            tryCompare(runs.libraryDialog(), "visible", false);
+            runs.give(dialog, "open-sesame");
+            compare(runs.ending(1), "exported");
+            compare(runs.toastTexts(findChild(w.contentItem, "editorToasts")), ["Exported to " + runs.folder + "/x.pdf"]);
+        }
+
+        // M2, M6: the field has the keyboard, and a wrong password says so.
+        function test_the_prompt_takes_the_keyboard_and_a_wrong_password_says_so() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            const field = findChild(dialog, "exportPassword");
+            tryCompare(field, "activeFocus", true);
+            for (const key of "not-it")
+                keyClick(key);
+            compare(field.text, "not-it");
+            keyClick(Qt.Key_Return);
+            compare(runs.ending(1), "wrongPassword");
+            compare(field.text, "", "nothing typed is kept");
+            compare(Seams.files(runs.folder), []);
+            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["That password did not open the document."]);
+            runs.startIn(dialog, [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            runs.give(dialog, "open-sesame");
+            compare(runs.ending(2), "exported");
+            compare(Seams.files(runs.folder), ["x.pdf"]);
+        }
+
+        // I5: Escape leaves the protected document out at once; M7: the rest is written, and the toast counts it.
+        function test_escape_leaves_the_document_out_and_the_others_are_written() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.protectedPdf, runs.notebook], "pdf", runs.folder);
+            tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            findChild(dialog, "exportPassword").text = "half-typed";
+            keyClick(Qt.Key_Escape);
+            tryCompare(dialog, "visible", false);
+            compare(runs.ending(1), "passwordNeeded");
+            compare(findChild(dialog, "exportPassword").text, "");
+            compare(Seams.files(runs.folder).length, 1);
+            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Exported 1 of 2 documents to " + runs.folder]);
+            dialog.openFor([runs.notebook], [], "pdf");
+            verify(!dialog.prompting, "the form, not an old question");
+            dialog.close();
+        }
+
+        // I5: a form the user had open comes back after the question.
+        function test_a_question_returns_to_the_open_form() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            dialog.openFor([runs.notebook], [], "svg");
+            dialog.dest = "/nonexistent/next.svg";
+            tryVerify(() => dialog.prompting, 10000);
+            runs.give(dialog, "open-sesame");
+            compare(runs.ending(1), "exported");
+            verify(dialog.visible);
+            verify(!dialog.prompting);
+            compare(dialog.format, "svg");
+            compare(dialog.dest, "/nonexistent/next.svg");
+        }
+    }
+
+    // Apart from the tests above: a benchmark and its init() and cleanup() never assert (binding rule; review M1).
+    TestCase {
+        name: "ExportDialogBenchmarks"
+        when: windowShown
+
+        property var bench: null
+
+        function initTestCase() {
+            const component = Qt.createComponent("Paperline", "ExportDialog", Component.PreferSynchronous);
+            verify(component.status === Component.Ready, component.errorString());
+            bench = component.createObject(testCase, {});
+            verify(bench !== null);
+        }
+
+        function cleanupTestCase() {
+            if (bench !== null)
+                bench.destroy();
+            bench = null;
+        }
+
+        function benchmark_ExportDialog_open() {
+            bench.openFor([testCase.doc], [], "pdf");
+            bench.close();
+        }
     }
 }
