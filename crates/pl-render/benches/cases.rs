@@ -848,9 +848,11 @@ macro_rules! cases {
                         text: vec![pl_render::vector::TextLine { x: -400.0, baseline_y: 1200.0, size_px: 48.0, font: pl_render::vector::FontFace::PlexRegular, text: "Synthetic typed line".to_owned(), strike: false }],
                         hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let job = pl_render::export::ExportJob { source_pdf: Some(src), password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("out.pdf"), replace: None };
+                    let mut job = pl_render::export::ExportJob { source_pdf: Some(src), password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("out.pdf"), replace: None };
                     let (pens, cancel) = (pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false));
                     pl_render::export::export(&job, &pens, &|_, _| {}, &cancel).unwrap();
+                    // The measured export replaces that one.
+                    job.replace = pl_render::export::FileIdentity::of(&job.dest);
                     (dir, job, pens, cancel)
                 },
                 run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
