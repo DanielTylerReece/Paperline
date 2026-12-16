@@ -280,9 +280,9 @@ pub fn render_page_cpu(
 ///
 /// Files are written to new `.part` files and named only once all are written, so a failed or
 /// cancelled export leaves no new file. A file that exists is never replaced, also not one that
-/// appears while the export draws, except the very file [`ExportJob::replace`] names, for a PDF: a taken
-/// name moves the PDF to `<stem> (2).pdf` (or the next free number) and the pages of a PNG or SVG
-/// export, all together, to `<stem> (2)-<NNN>`. The returned paths are the ones written.
+/// appears while the export draws, except, by a PDF, the very file [`ExportJob::replace`] names: a
+/// taken name moves the PDF to `<stem> (2).pdf` (or the next free number) and the pages of a PNG or
+/// SVG export, all together, to `<stem> (2)-<NNN>`. The returned paths are the ones written.
 /// `progress(done, total)` follows each page; `cancel` is checked before each page (for PDF also
 /// while links and annotations are carried over, and once more before the file is written). A
 /// source PDF is opened once with `job.password` (VIEW-11: an encrypted source exports once the
@@ -292,11 +292,11 @@ pub fn render_page_cpu(
 ///
 /// # Errors
 ///
-/// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
+/// [`RenderError::Cancelled`] when cancelled and after [`abandon`]; `Password`, `Format`, `Io` and `MuPdf` as
 /// [`render_page_cpu`] (also a dpi of 0, a PNG over 36 Mi pixels, a destination without a file
 /// name, and for PDF a session password over 127 bytes that `keep_password` asks to keep: a
 /// `MuPdf` error whose message starts with "this password cannot be kept on export", the text
-/// the UI matches); `Cancelled` also after [`abandon`]. The call's `.part` files are removed before it returns an error.
+/// the UI matches). The call's `.part` files are removed before it returns an error.
 pub fn export(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -337,13 +337,14 @@ pub fn resume() {
 /// checked against the bundle format's limits (2 GiB, 100,000 files); the bundle is written to a
 /// new `.part` file and named once complete: over the file at `dest` only when that is still
 /// `replace`, the one the user agreed to replace, else under the next free name
-/// (`<stem> (2).rmdoc`, …). It reads and writes files on the caller's thread: never call it on the GUI thread.
+/// (`<stem> (2).rmdoc`, …). It reads and writes files on the caller's thread: never call it on the
+/// GUI thread.
 ///
 /// # Errors
 ///
-/// `Cancelled` after [`abandon`]; `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
+/// `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
 /// read or a bundle that cannot be written; `Format` for a name `pl_format::rmdoc` refuses;
-/// `MuPdf` for a destination without a file name.
+/// `MuPdf` for a destination without a file name; `Cancelled` after [`abandon`].
 pub fn export_rmdoc(
     files: &[(String, PathBuf)],
     dest: &Path,

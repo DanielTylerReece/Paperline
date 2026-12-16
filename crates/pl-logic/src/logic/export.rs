@@ -856,10 +856,11 @@ impl ExportPlanner {
 
     /// The job exporting `req`'s pages of `doc` to `dest`: each page with its `.rm`, its template
     /// (built in, or Methods through its template document), its image assets and its typed text
-    /// laid out by `layouts` (`None`: the page goes without its typed text). `pdf` is the document's PDF Info (PDF and EPUB documents);
-    /// `password` its session password. The template follows the file (M1-OPEN-DECISIONS #28:
-    /// `hide_template` is never set). A page that lacks something it shows (its template, an image,
-    /// typed text) is planned all the same and recorded ([`ExportPlanner::take_shortfall`]).
+    /// laid out by `layouts` (`None`: the page goes without its typed text). `pdf` is the document's
+    /// PDF Info (PDF and EPUB documents); `password` its session password. The template follows the
+    /// file (M1-OPEN-DECISIONS #28: `hide_template` is never set). A page that lacks something it
+    /// shows (its template, an image, typed text) is planned all the same and recorded
+    /// ([`ExportPlanner::take_shortfall`]).
     /// O(selected pages); pages that share a `.rm` file, an image or a template share its bytes.
     ///
     /// # Errors

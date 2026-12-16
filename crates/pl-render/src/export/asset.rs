@@ -71,8 +71,8 @@ pub fn decode_asset(bytes: &[u8], max_pixels: u64) -> DecodedAsset {
     }
 }
 
-/// Whether an image asset has the header of an image but not all of its pixels. One without even that,
-/// or over the per-image cap, is not decoded here: the drawing counts those (`ReplayStats`).
+/// Whether an image asset has the header of an image but not all of its pixels. One without even
+/// that, or over the per-image cap, is not decoded here: the drawing counts those (`ReplayStats`).
 pub(crate) fn damaged(bytes: &[u8]) -> bool {
     Image::from_bytes(bytes).is_ok_and(|image| {
         u64::from(image.width()) * u64::from(image.height()) <= MAX_ASSET_PIXELS

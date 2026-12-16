@@ -24,8 +24,9 @@
 //!   keeps an empty user password and gets a fresh random owner password, made per export and never
 //!   stored, logged or returned (controller decision, 2026-12-05). Written to a new `.part` file
 //!   and named when complete (`place`): over the file at `dest` only when it is still the one
-//!   `job.replace` names, else under the next free name; on any error or cancel the `.part` file is removed and an
-//!   earlier file stays as it was. An export of no pages writes nothing, as PNG and SVG.
+//!   `job.replace` names, else under the next free name; on any error or cancel the `.part` file is
+//!   removed and an earlier file stays as it was. An export of no pages writes nothing, as PNG and
+//!   SVG.
 //!
 //! Everything here runs on the caller's thread with MuPDF's shared context: never on the GUI
 //! thread.
