@@ -108,7 +108,8 @@ fn run(
         out,
         vec![ExportedFile {
             path: dir.path().join("out.pdf"),
-            approximated: false
+            approximated: false,
+            incomplete: false
         }]
     );
     out.into_iter().next().unwrap().path
@@ -1290,7 +1291,7 @@ fn a_page_over_the_eraser_work_budget_is_approximated_and_deep_masks_still_rende
     let dir = tempfile::tempdir().unwrap();
     let over = job(&dir, None, vec![alternating_page(4000, 17)], None, false);
     let out = export(&over, &pens, &|_, _| {}, &AtomicBool::new(false)).unwrap();
-    assert!(out[0].approximated, "{out:?}");
+    assert!(out[0].approximated && !out[0].incomplete, "{out:?}");
     for tool in [17, 14] {
         let dir = tempfile::tempdir().unwrap();
         let exact = alternating_page(1000, tool);

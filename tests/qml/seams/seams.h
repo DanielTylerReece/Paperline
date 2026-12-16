@@ -43,9 +43,10 @@ public:
     // Installs a library of one password-protected two-page PDF (password "open-sesame") as the
     // account's store; its document id, "" on failure (E10's password flow test).
     Q_INVOKABLE QString encryptedPdf();
-    // Export (Task E15): installs a library of three documents as the account's store: the
-    // password-protected PDF, the typed-text notebook (two pages) and a three-page notebook; their
-    // ids in that order, empty on failure.
+    // Export (Task E15): installs a library of four documents as the account's store: the
+    // password-protected PDF, the typed-text notebook (two pages), a three-page notebook and a
+    // one-page one on a template Paperline does not draw; their ids in that order, empty on
+    // failure.
     Q_INVOKABLE QStringList exportLibrary();
     // A new empty directory, removed with this object.
     Q_INVOKABLE QString tempDir();

@@ -1446,9 +1446,8 @@ macro_rules! cases {
                 run: |keyring: bool| pl_logic::logic::export::fetch_failed_id(keyring),
             }
             export_finish_id => pl_logic::logic::export::finish_id {
-                // 100 files, only the last approximated: every one is looked at.
-                setup: (0..100_u32).map(|i| pl_render::export::ExportedFile { path: std::path::PathBuf::from(format!("/nonexistent/out-{i:03}.png")), approximated: i == 99 }).collect::<Vec<pl_render::export::ExportedFile>>(),
-                run: |files: &Vec<pl_render::export::ExportedFile>| pl_logic::logic::export::finish_id(files, false),
+                setup: pl_logic::logic::export::Shortfall::TextSkipped,
+                run: |what: pl_logic::logic::export::Shortfall| pl_logic::logic::export::finish_id(what),
             }
             export_layout_queue_new => pl_logic::logic::export::LayoutQueue::new {
                 setup: (),
@@ -1529,24 +1528,16 @@ macro_rules! cases {
                 },
                 run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId, pl_logic::logic::export::Request)| { let job = pl_logic::logic::export::ExportPlanner::job(&p.0, p.1, &p.2, p.2.dest.clone(), None, None, &|_| None); assert!(job.as_ref().is_ok_and(|j| j.pages.len() == 2)); job },
             }
-            export_planner_text_skipped => pl_logic::logic::export::ExportPlanner::text_skipped {
+            export_planner_take_shortfall => pl_logic::logic::export::ExportPlanner::take_shortfall {
                 setup: {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-text-skipped", false));
+                    let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-take-shortfall", false));
                     let planner = pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default());
                     let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false, replace: None };
                     let _ = planner.job(docs[0], &request, request.dest.clone(), None, None, &|_| None);
                     planner
                 },
-                run: |p: &pl_logic::logic::export::ExportPlanner| { let skipped = pl_logic::logic::export::ExportPlanner::text_skipped(p); assert!(skipped); skipped },
-            }
-            export_planner_take_incomplete => pl_logic::logic::export::ExportPlanner::take_incomplete {
-                setup: {
-                    static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
-                    let (store, blobs, _cpu, _docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-take-incomplete", false));
-                    pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default())
-                },
-                run: |p: &pl_logic::logic::export::ExportPlanner| pl_logic::logic::export::ExportPlanner::take_incomplete(p),
+                run: |p: &pl_logic::logic::export::ExportPlanner| pl_logic::logic::export::ExportPlanner::take_shortfall(p),
             }
             export_planner_limited => pl_logic::logic::export::ExportPlanner::limited {
                 setup: {

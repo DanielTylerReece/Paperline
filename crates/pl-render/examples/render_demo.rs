@@ -318,10 +318,15 @@ fn main() -> ExitCode {
                     files.len()
                 ));
             }
-            for (i, ExportedFile { path, approximated }) in files.into_iter().enumerate() {
-                if approximated {
+            for (i, file) in files.into_iter().enumerate() {
+                let ExportedFile {
+                    path,
+                    approximated,
+                    incomplete,
+                } = file;
+                if approximated || incomplete {
                     errors.push(format!(
-                        "render-demo: {}: drawn approximately",
+                        "render-demo: {}: drawn approximately or in part",
                         path.display()
                     ));
                 }

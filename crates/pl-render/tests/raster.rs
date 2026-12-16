@@ -371,13 +371,40 @@ fn an_exported_page_without_its_damaged_image_says_so() {
     let scene = file.scene().unwrap();
     let asset =
         pl_render::ink::tessellate_page(&scene, &PenRegistry::builtin(), 0.25, 0).images[0].asset;
-    let mut damaged = note_page(Some(rm), Background::None);
-    damaged.images = vec![(asset, Arc::from(&b"synthetic image placeholder"[..]))];
-    for format in [
+    // A whole image; its first half; one whose pixel data is broken after a good header, which MuPDF
+    // notices only when it draws.
+    let whole = {
+        let mut pix =
+            mupdf::Pixmap::new_with_w_h(&mupdf::Colorspace::device_rgb(), 64, 64, false).unwrap();
+        pix.clear_with(40).unwrap();
+        for (i, byte) in pix.samples_mut().iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+        }
+        let mut png = Vec::new();
+        pix.write_to(&mut png, mupdf::ImageFormat::PNG).unwrap();
+        png
+    };
+    let mut broken = whole.clone();
+    let middle = broken.len() / 2;
+    broken[middle..middle + 64].fill(0xFF);
+    let of_image = |bytes: &[u8]| {
+        let mut page = note_page(Some(rm.clone()), Background::None);
+        page.images = vec![(asset, Arc::from(bytes))];
+        page
+    };
+    for (what, format, damaged) in [
         ExportFormat::Png { dpi: 72 },
         ExportFormat::Svg,
         ExportFormat::Pdf,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|format| {
+        [
+            ("no image", format, &b"synthetic image placeholder"[..]),
+            ("half an image", format, &whole[..whole.len() / 2]),
+            ("broken data", format, &broken[..]),
+        ]
+    }) {
         let dir = tempfile::tempdir().unwrap();
         let of = |page: &ExportPage| {
             export(
@@ -388,10 +415,15 @@ fn an_exported_page_without_its_damaged_image_says_so() {
             )
             .unwrap()
             .remove(0)
-            .approximated
         };
-        assert!(of(&damaged), "{format:?}");
-        assert!(!of(&note_page(None, Background::None)), "{format:?}");
+        // Incomplete, which is not "drawn approximately" (E15 re-review R3).
+        let file = of(&of_image(damaged));
+        assert!(
+            file.incomplete && !file.approximated,
+            "{what}, {format:?}: {file:?}"
+        );
+        let file = of(&of_image(&whole));
+        assert!(!file.incomplete && !file.approximated, "{format:?}");
     }
 }
 
@@ -744,7 +776,9 @@ fn a_page_over_the_eraser_work_budget_says_it_is_approximated() {
     )
     .unwrap();
     assert_eq!(
-        png.iter().map(|f| f.approximated).collect::<Vec<_>>(),
+        png.iter()
+            .map(|f| f.approximated && !f.incomplete)
+            .collect::<Vec<_>>(),
         vec![true, false]
     );
     let mut svg = job(dir.path(), ExportFormat::Svg, vec![alternating_page(800)]);

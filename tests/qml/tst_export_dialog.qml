@@ -180,7 +180,10 @@ TestCase {
         compare(dialog.finishText("approximated"), "Exported. Some erasing was approximated or a page was drawn in part.");
         compare(dialog.finishText("passwordNotKept"), "This password cannot be kept on export: use a shorter one or export without protection.");
         compare(dialog.finishText("storeGone"), "Export stopped: this library was unpaired.");
-        compare(dialog.finishText("textSkipped"), "Some typed text was left out because the window closed during the export");
+        compare(dialog.finishText("textSkipped"), "Some typed text is missing: it could not be laid out in time. Export again to include it.");
+        compare(dialog.finishText("incomplete"), "Some pages are missing an image or part of their text.");
+        compare(dialog.finishText("templateLeftOut"), "The page template could not be drawn completely. Your own writing is all there.");
+        compare(dialog.finishText("passwordNeeded"), "The protected document was left out: no password was given.");
         compare(dialog.finishText("wrongPassword"), "That password did not open the document.");
         compare(dialog.finishText("tooLarge"), "This document is too large to export at once. Export fewer pages.");
         compare(dialog.finishText("bogus"), "Export failed");
@@ -223,14 +226,15 @@ TestCase {
         property string protectedPdf: ""
         property string typedNotes: ""
         property string notebook: ""
+        property string planner: ""
         property string folder: ""
         property SignalSpy finished: null
         readonly property string mine: "the user's own file"
 
         function initTestCase() {
             const ids = Seams.exportLibrary();
-            compare(ids.length, 3, "the seam installed its library");
-            [runs.protectedPdf, runs.typedNotes, runs.notebook] = ids;
+            compare(ids.length, 4, "the seam installed its library");
+            [runs.protectedPdf, runs.typedNotes, runs.notebook, runs.planner] = ids;
             verify(Seams.syncStatus('{"paired": true, "connected": true, "serverLabel": "Synthetic server", "serverKind": "rmfakecloud", "notice": "", "fetchDone": 0, "fetchTotal": 0, "cloudLimitWarning": false}'));
             tryCompare(SyncStatus, "paired", true);
         }
@@ -293,18 +297,21 @@ TestCase {
             return runs.finished.signalArguments[count - 1][1];
         }
 
-        // The texts of the toasts `host` shows.
-        function toastTexts(host: Item): var {
+        // The toasts `host` shows, and their texts.
+        function toastsOf(host: Item): var {
             const out = [];
             const walk = item => {
                 for (const child of item.children) {
                     if (child.persistent !== undefined && child.actionText !== undefined)
-                        out.push(child.text);
+                        out.push(child);
                     walk(child);
                 }
             };
             walk(host);
             return out;
+        }
+        function toastTexts(host: Item): var {
+            return runs.toastsOf(host).map(toast => toast.text);
         }
 
         function give(dialog: var, password: string) {
@@ -574,10 +581,45 @@ TestCase {
             compare(runs.ending(1), "passwordNeeded");
             compare(findChild(dialog, "exportPassword").text, "");
             compare(Seams.files(runs.folder).length, 1);
-            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Exported 1 of 2 documents to " + runs.folder]);
+            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Exported 1 of 2 documents to " + runs.folder + "\nThe protected document was left out: no password was given."]);
             dialog.openFor([runs.notebook], [], "pdf");
             verify(!dialog.prompting, "the form, not an old question");
             dialog.close();
+        }
+
+        // R7: the only document is left out: that is what was asked for, not a failure.
+        function test_leaving_out_the_only_document_is_no_failure() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
+            tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            mouseClick(findChild(dialog, "cancelExport"));
+            compare(runs.ending(1), "passwordNeeded");
+            compare(Seams.files(runs.folder), []);
+            const toasts = runs.toastsOf(findChild(runs.main.contentItem, "libraryToasts"));
+            compare(toasts.map(toast => toast.text), ["The protected document was left out: no password was given."]);
+            verify(!toasts[0].persistent && !toasts[0].error, "a normal toast");
+        }
+
+        // R3: a missing background is said, in a toast that goes by itself, with the place of the files.
+        function test_a_template_left_out_is_said_in_a_normal_toast() {
+            const dialog = runs.libraryDialog();
+            const host = findChild(runs.main.contentItem, "libraryToasts");
+            const left = "\nThe page template could not be drawn completely. Your own writing is all there.";
+            runs.startIn(dialog, [runs.planner], "pdf", runs.folder + "/x.pdf");
+            compare(runs.ending(1), "templateLeftOut");
+            runs.startIn(dialog, [runs.notebook, runs.planner], "pdf", runs.folder);
+            compare(runs.ending(2), "templateLeftOut", "of several documents the strongest result");
+            const toasts = runs.toastsOf(host);
+            compare(toasts.map(toast => toast.text), ["Exported to " + runs.folder + "/x.pdf" + left, "Exported 2 files to " + runs.folder + left]);
+            for (const toast of toasts)
+                verify(!toast.persistent && !toast.error);
+            // Beside a document left out on purpose, both are said.
+            runs.startIn(dialog, [runs.planner, runs.protectedPdf], "svg", runs.folder);
+            tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            mouseClick(findChild(dialog, "cancelExport"));
+            compare(runs.ending(3), "passwordNeeded");
+            compare(ExportController.result.shortfall, "templateLeftOut");
+            compare(runs.toastTexts(host).slice(-1), ["Exported 1 of 2 documents to " + runs.folder + "\nThe protected document was left out: no password was given." + left]);
         }
 
         // Two questions in a row: the second one comes while the first prompt still fades out.

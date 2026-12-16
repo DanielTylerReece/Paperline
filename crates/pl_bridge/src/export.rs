@@ -37,7 +37,8 @@ use crate::app_core::render_router::RenderSink;
 use crate::app_core::{self, Core};
 use crate::logic::export::{
     ExportPlanner, Format, JOB_BUDGET, Layout, MAX_DOCUMENTS, MAX_PAGES, PlanError, Request,
-    RequestError, error_id, fetch_failed_id, finish_id, layout_queue, parse_request, target_paths,
+    RequestError, Shortfall, error_id, fetch_failed_id, finish_id, layout_queue, parse_request,
+    target_paths,
 };
 use crate::logic::session::store_still_ours;
 use crate::logic::textstyle::Block;
@@ -87,7 +88,9 @@ pub mod qobject {
         #[qproperty(QString, message_id, cxx_name = "messageId", READ, NOTIFY)]
         // E15 fix round 1 (I1, I3, M7). What the last finished export wrote, set before `finished`:
         // `place` (the file, or the folder of several; "" for none), `files`, `documents` (how many
-        // of them are complete) and `requested` (how many were asked for).
+        // of them were written), `requested` (how many were asked for) and `shortfall` (fix round 2:
+        // the message id of what the written files lack, "" for nothing; an export that also failed
+        // or was cancelled says both).
         #[qproperty(QMap_QString_QVariant, result, READ, NOTIFY)]
         // The ticket of the window that shows the running export (`claim`); 0 while none does.
         #[qproperty(i32, host, READ, NOTIFY)]
@@ -205,6 +208,8 @@ struct Written {
     documents: usize,
     /// How many documents were asked for.
     requested: usize,
+    /// The strongest thing the written files lack.
+    shortfall: Shortfall,
 }
 
 impl Outcome {
@@ -525,6 +530,14 @@ impl qobject::ExportController {
         map.insert(QString::from("files"), count(written.files));
         map.insert(QString::from("documents"), count(written.documents));
         map.insert(QString::from("requested"), count(written.requested));
+        let shortfall = match written.shortfall {
+            Shortfall::Nothing => "",
+            what => finish_id(what),
+        };
+        map.insert(
+            QString::from("shortfall"),
+            QVariant::from(&QString::from(shortfall)),
+        );
         self.as_mut().rust_mut().result = map;
         self.result_changed();
     }
@@ -879,6 +892,7 @@ impl Run {
             total: counts.iter().map(|c| c.unwrap_or(0)).sum(),
         };
         let mut files: Vec<ExportedFile> = Vec::new();
+        let mut shortfall = Shortfall::Nothing;
         let mut documents = 0;
         let mut first_error: Option<&'static str> = None;
         let mut stopped = false;
@@ -898,22 +912,25 @@ impl Run {
                 &answers,
                 &mut progress,
             ) {
-                Ok(mut written) => {
+                Ok((mut written, lacks)) => {
                     files.append(&mut written);
+                    shortfall = shortfall.max(lacks);
                     documents += 1;
                 }
                 Err("cancelled") => {
                     stopped = true;
                     break;
                 }
-                Err(id) => {
-                    first_error.get_or_insert(id);
-                }
+                // A document left out without a password is the user's own choice: a real failure
+                // is told before it.
+                Err(id) => match first_error {
+                    None | Some("passwordNeeded") => first_error = Some(id),
+                    Some(_) => {}
+                },
             }
         }
         self.progress_message(&progress, "", true);
         // The catalogue and the blob cache are let go before the run says it ended.
-        let text_skipped = planner.text_skipped();
         drop(planner);
         drop(store);
         drop(blobs);
@@ -924,20 +941,20 @@ impl Run {
         } else {
             match first_error {
                 Some(id) => (false, id),
-                None => (true, finish_id(&files, text_skipped)),
+                None => (true, finish_id(shortfall)),
             }
         };
         Outcome {
             ok,
             message,
-            written: self.written(&files, documents),
+            written: self.written(&files, documents, shortfall),
         }
     }
 
     /// What `files`, `documents` of the request, amount to: the one file, or the folder they are in
     /// (the one chosen for several documents, also when only one of them was written; the one beside
     /// the chosen name for a page set).
-    fn written(&self, files: &[ExportedFile], documents: usize) -> Written {
+    fn written(&self, files: &[ExportedFile], documents: usize, shortfall: Shortfall) -> Written {
         let several = self.request.docs.len() > 1;
         let place = match files {
             [] => None,
@@ -950,6 +967,7 @@ impl Run {
             files: files.len(),
             documents,
             requested: self.request.docs.len(),
+            shortfall,
         }
     }
 
@@ -988,7 +1006,8 @@ impl Run {
     }
 
     /// Exports one document (`(id, name, destination, already counted in the progress)`); the
-    /// files written, or the message id it failed with (`cancelled` stops the run).
+    /// files written and what they lack, or the message id it failed with (`cancelled` stops the
+    /// run).
     fn document(
         &self,
         planner: &ExportPlanner,
@@ -997,9 +1016,10 @@ impl Run {
         (doc, name, dest, counted): (DocId, &str, PathBuf, bool),
         answers: &Answers,
         progress: &mut Progress,
-    ) -> Result<Vec<ExportedFile>, &'static str> {
+    ) -> Result<(Vec<ExportedFile>, Shortfall), &'static str> {
         if self.request.format == Format::Rmdoc {
-            return self.bundle(planner, (doc, name, dest), answers, progress);
+            let file = self.bundle(planner, (doc, name, dest), answers, progress)?;
+            return Ok((vec![file], Shortfall::Nothing));
         }
         // VIEW-02: a document that is not downloaded is fetched first.
         let missing = || {
@@ -1024,25 +1044,21 @@ impl Run {
         };
         let layouts = |block: Block| self.layout(block);
         // What an earlier document that failed left behind is not this one's.
-        planner.take_incomplete();
+        planner.take_shortfall();
         let job = planner
             .job(doc, &self.request, dest, info.as_ref(), password, &layouts)
             .map_err(|e| plan_error_id(&e))?;
-        let incomplete = planner.take_incomplete();
-        let mut files = self.draw(&job, progress, name)?;
+        let planned = planner.take_shortfall();
+        let files = self.draw(&job, progress, name)?;
         if files.is_empty() {
             // pl-render writes nothing for a document without pages (an EPUB never opened on the
             // tablet has none, spec §8.7): never "Exported" with no file.
             tracing::warn!("a document with no pages to export was left out");
             return Err("failed");
         }
-        if incomplete {
-            // A page misses a template, an image or cut text: never plain "Exported" (I9).
-            for file in &mut files {
-                file.approximated = true;
-            }
-        }
-        Ok(files)
+        // A page lacks something, or was not drawn exactly: never plain "Exported" (I9).
+        let lacks = files.iter().map(Shortfall::from).fold(planned, Ord::max);
+        Ok((files, lacks))
     }
 
     /// Exports document `doc` as a `.rmdoc`: every file it has is fetched first, not only the ones a
@@ -1053,7 +1069,7 @@ impl Run {
         (doc, name, dest): (DocId, &str, PathBuf),
         answers: &Answers,
         progress: &mut Progress,
-    ) -> Result<Vec<ExportedFile>, &'static str> {
+    ) -> Result<ExportedFile, &'static str> {
         let missing = || match planner.rmdoc_files(doc) {
             Ok(_) => Ok(0),
             Err(PlanError::NotCached(files)) => Ok(files.len()),
@@ -1071,15 +1087,16 @@ impl Run {
             .map_err(|e| self.render_failure(&e))?;
         progress.done = progress.done.saturating_add(1);
         self.send_progress(progress, name);
-        Ok(vec![ExportedFile {
+        Ok(ExportedFile {
             path,
             approximated: false,
-        }])
+            incomplete: false,
+        })
     }
 
     /// Fetches the template documents `doc`'s pages name and the library has not downloaded: nothing
     /// else in the app asks for them. One that does not come is left out (the pages that miss it
-    /// make the export `approximated`).
+    /// make the export end with `templateLeftOut`).
     fn fetch_templates(
         &self,
         planner: &ExportPlanner,
@@ -1773,6 +1790,7 @@ mod tests {
             files,
             documents,
             requested,
+            shortfall: Shortfall::Nothing,
         };
         let one = out.join("one.pdf");
         assert_eq!(
@@ -2279,7 +2297,7 @@ mod tests {
         };
         assert_eq!(
             export(None),
-            (true, "approximated"),
+            (true, "templateLeftOut"),
             "no engine: the page goes without its template, and the result says so"
         );
         let ask: Ask = {
@@ -2307,9 +2325,92 @@ mod tests {
             &core,
             request(&[doc.id], Format::Pdf, None, root.path().join("x.pdf")),
         );
-        assert_eq!(end(run), (true, "approximated"));
+        assert_eq!(end(run), (true, "incomplete"));
         stop.store(true, Ordering::Release);
         assert_eq!(pump.join().unwrap(), 1);
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_strongest_result_of_several_documents_wins() {
+        // E15 re-review R3: whatever the order of the documents.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let page = |seed, text, template| {
+            pl_format::fixtures::notebook(
+                seed,
+                1,
+                &PageSpec {
+                    strokes: 1,
+                    points_per_stroke: 4,
+                    layers: 1,
+                    text,
+                    template,
+                },
+            )
+        };
+        let (plain, planner, typed) = (
+            page(117, false, "Blank"),
+            page(118, false, "P Cornell"),
+            page(119, true, "Blank"),
+        );
+        let missing = page(120, false, "Blank");
+        let protected = encrypted(121);
+        let docs = [&plain, &planner, &typed, &missing, &protected].map(Clone::clone);
+        install(&core, "mine", &docs, &[missing.id]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = fake_pump(Arc::clone(&stop), true);
+        let export = |docs: &[DocId]| {
+            let out = tempfile::tempdir_in(root.path()).unwrap();
+            let (run, notifier, wake, control) = run_of(
+                &core,
+                request(docs, Format::Svg, None, out.path().to_owned()),
+            );
+            let asks = docs.contains(&protected.id);
+            let running = std::thread::spawn(move || run.run());
+            if asks {
+                wait_for_question(&notifier, &wake);
+                assert!(control.answer(protected.id, PasswordSlot::Skipped));
+            }
+            let outcome = running.join().unwrap();
+            let written = outcome.written;
+            assert_eq!(written.place.as_deref(), Some(out.path()));
+            (
+                outcome.ok,
+                outcome.message,
+                written.documents,
+                written.shortfall,
+            )
+        };
+        let (a, b, c, d, e) = (plain.id, planner.id, typed.id, missing.id, protected.id);
+        assert_eq!(
+            export(&[a, b]),
+            (true, "templateLeftOut", 2, Shortfall::TemplateLeftOut)
+        );
+        for docs in [[a, b, c], [c, b, a]] {
+            assert_eq!(
+                export(&docs),
+                (true, "incomplete", 3, Shortfall::Incomplete)
+            );
+        }
+        // A document that failed, or was left out, is told first; what the others lack is kept too.
+        assert_eq!(
+            export(&[c, d]),
+            (false, "notCached", 1, Shortfall::Incomplete)
+        );
+        assert_eq!(
+            export(&[b, e]),
+            (false, "passwordNeeded", 1, Shortfall::TemplateLeftOut)
+        );
+        for docs in [[a, d, e], [e, a, d]] {
+            assert_eq!(
+                export(&docs),
+                (false, "notCached", 1, Shortfall::Nothing),
+                "a failure is told before a document left out on purpose"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        pump.join().unwrap();
         core.shutdown(Duration::from_millis(500));
     }
 

@@ -140,9 +140,11 @@ Sheet {
                 cancelled: qsTr("Export cancelled"),
                 failed: qsTr("Export failed"),
                 notCached: qsTr("Some files could not be downloaded, so the export stopped."),
-                textSkipped: qsTr("Some typed text was left out because the window closed during the export"),
+                textSkipped: qsTr("Some typed text is missing: it could not be laid out in time. Export again to include it."),
+                incomplete: qsTr("Some pages are missing an image or part of their text."),
+                templateLeftOut: qsTr("The page template could not be drawn completely. Your own writing is all there."),
                 pageOutOfRange: qsTr("A selected page no longer exists."),
-                passwordNeeded: qsTr("Export failed"),
+                passwordNeeded: qsTr("The protected document was left out: no password was given."),
                 wrongPassword: qsTr("That password did not open the document."),
                 approximated: qsTr("Exported. Some erasing was approximated or a page was drawn in part."),
                 passwordNotKept: qsTr("This password cannot be kept on export: use a shorter one or export without protection."),
@@ -168,16 +170,37 @@ Sheet {
         return written.files > 1 ? qsTr("Exported %n files to %1", "", written.files).arg(place) : qsTr("Exported to %1").arg(place);
     }
 
-    // The result toast: where the files are, then what is wrong with them or why there are no more. "Export failed"
-    // says nothing the count does not.
+    // What the written files lack beside `message` ("" for nothing): an export that failed or was stopped halfway says
+    // that too (E15 re-review R3).
+    function shortfall(message: string): string {
+        const what = ExportController.result.shortfall ?? "";
+        return what === message ? "" : what;
+    }
+
+    // A result's line under the place of the files. "Export failed" says nothing the count does not.
+    function reasonText(message: string): string {
+        if (message === "exported" || message === "")
+            return "";
+        if (message === "approximated")
+            return qsTr("Some erasing was approximated or a page was drawn in part.");
+        const reason = dialog.finishText(message);
+        return reason === dialog.finishText("failed") ? "" : reason;
+    }
+
+    // The result toast: where the files are, then what is wrong with them or why there are no more.
     function resultText(message: string): string {
         const place = dialog.placeText();
-        const reason = dialog.finishText(message);
-        if (message === "exported" || place === "")
-            return reason;
-        if (message === "approximated")
-            return place + "\n" + qsTr("Some erasing was approximated or a page was drawn in part.");
-        return reason === dialog.finishText("failed") ? place : place + "\n" + reason;
+        if (place === "")
+            return dialog.finishText(message);
+        return [place, dialog.reasonText(message), dialog.reasonText(dialog.shortfall(message))].filter(line => line !== "").join("\n");
+    }
+
+    // Shows how the export ended. The toast goes by itself when the user's own writing is all there and nothing failed (a
+    // document the user left out is no failure, R7); anything else stays until it is closed.
+    function showResult(ok: bool, message: string) {
+        const normal = ["", "exported", "templateLeftOut", "passwordNeeded"];
+        const stays = !normal.includes(message) || !normal.includes(dialog.shortfall(message));
+        dialog.toasts.show(dialog.resultText(message), "", stays, !ok && message !== "passwordNeeded");
     }
 
     // Asks for the password of `docId`, named `name`.
@@ -267,9 +290,8 @@ Sheet {
             if (!dialog.owner)
                 return;
             dialog.dismissProgress();
-            // Anything but a plain success stays until it is closed.
             if (dialog.toasts)
-                dialog.toasts.show(dialog.resultText(message), "", message !== "exported", !ok);
+                dialog.showResult(ok, message);
         }
         function onHostChanged() {
             dialog.takeOver();

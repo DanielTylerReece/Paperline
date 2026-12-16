@@ -127,16 +127,11 @@ pub(crate) struct ReplayStats {
 
 impl ReplayStats {
     /// Something was left out or merged to stay within a budget (merged eraser masks, an
-    /// oversized image): with `VectorPage::truncated`, the result's `approximated` flag.
+    /// oversized image): with `VectorPage::truncated`, [`crate::export::RgbaImage::approximated`].
+    /// An image that does not decode does not count there: it is no reason to draw a thumbnail again
+    /// each time. Exported files say more precisely what is wrong (`crate::export::Flaws`).
     pub(crate) fn approximated(&self) -> bool {
         self.merged_layers > 0 || self.oversized_images > 0
-    }
-
-    /// What an exported file says of itself ([`crate::export::ExportedFile::approximated`]): also
-    /// true for an image that does not decode. Thumbnails keep [`ReplayStats::approximated`]: a
-    /// damaged image is no reason to draw them again each time.
-    pub(crate) fn incomplete(&self) -> bool {
-        self.approximated() || self.undecodable_images > 0
     }
 }
 
@@ -520,7 +515,8 @@ impl Replay<'_> {
             return Ok(());
         };
         if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PX {
-            // A resource cap, like the page budget: the result is flagged `approximated`.
+            // A resource cap, like the page budget: the result says so (`RgbaImage::approximated`,
+            // `ExportedFile::incomplete`).
             self.stats.oversized_images += 1;
             tracing::warn!(
                 width = image.width(),

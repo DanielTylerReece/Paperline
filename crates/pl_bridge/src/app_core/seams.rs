@@ -958,8 +958,9 @@ mod synthetic {
     }
 
     /// Installs the library the export tests use (Task E15) as the account's store, in an account
-    /// of its own: the protected PDF [`ENCRYPTED_PDF`], [`typed_text_document`] and a three-page
-    /// notebook with ink; their ids in that order.
+    /// of its own: the protected PDF [`ENCRYPTED_PDF`], [`typed_text_document`], a three-page
+    /// notebook with ink and a one-page one on a built-in template Paperline has no drawing for;
+    /// their ids in that order.
     pub(crate) fn install_export_library(core: &Core) -> Result<Vec<String>, String> {
         let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
         let spec = pl_format::fixtures::PageSpec {
@@ -973,6 +974,14 @@ mod synthetic {
             pl_format::fixtures::pdf_shell(41, ENCRYPTED_PDF.to_vec(), 2, &[]),
             typed_text_document()?,
             pl_format::fixtures::notebook(0xE15, 3, &spec),
+            pl_format::fixtures::notebook(
+                0xE151,
+                1,
+                &pl_format::fixtures::PageSpec {
+                    template: "P Cornell",
+                    ..spec
+                },
+            ),
         ];
         let account = AccountKey::derive("seam://export", &format!("seam-export-{n}"));
         install_docs(core, &account, &docs)?;

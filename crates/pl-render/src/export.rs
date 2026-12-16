@@ -28,6 +28,7 @@ mod place;
 pub(crate) mod raster;
 mod rmdoc;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -39,8 +40,9 @@ use zeroize::Zeroizing;
 use crate::error::RenderError;
 use crate::geom::PageDescriptor;
 use crate::pens::PenRegistry;
+use crate::vector::device::ReplayStats;
 use crate::vector::text::Fonts;
-use crate::vector::{FontSet, TextLine};
+use crate::vector::{FontSet, LayerItem, TextLine, VItem, VectorPage};
 pub use place::FileIdentity;
 use raster::PageFormat;
 
@@ -145,9 +147,75 @@ impl std::fmt::Debug for RgbaImage {
 pub struct ExportedFile {
     /// Where.
     pub path: PathBuf,
-    /// Its drawing is not exact, as [`RgbaImage::approximated`], or an image it places does not
-    /// decode and was left out.
+    /// Its drawing is not exact: an eraser plan was over its work budget and merged masks, or a
+    /// page's ink was over its memory budget and only what fitted was drawn.
     pub approximated: bool,
+    /// An image it places was left out: it does not decode, or declares more than 64 Mi pixels.
+    pub incomplete: bool,
+}
+
+/// What is wrong with a drawn page, or with a file of several: the flags of [`ExportedFile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flaws {
+    approximated: bool,
+    incomplete: bool,
+}
+
+impl Flaws {
+    /// The flaws of page `vp` as its drawing (`stats`) and its images tell them.
+    pub(crate) fn of(vp: &VectorPage, stats: &ReplayStats, images: &mut ImageCheck) -> Flaws {
+        Flaws {
+            approximated: vp.truncated || stats.merged_layers > 0,
+            incomplete: stats.oversized_images > 0
+                || stats.undecodable_images > 0
+                || images.any_damaged(vp),
+        }
+    }
+
+    /// These flaws and `other`'s.
+    pub(crate) fn and(self, other: Flaws) -> Flaws {
+        Flaws {
+            approximated: self.approximated || other.approximated,
+            incomplete: self.incomplete || other.incomplete,
+        }
+    }
+
+    /// The file at `path`, which has these flaws.
+    pub(crate) fn file(self, path: PathBuf) -> ExportedFile {
+        ExportedFile {
+            path,
+            approximated: self.approximated,
+            incomplete: self.incomplete,
+        }
+    }
+}
+
+/// Which of an export's image assets are damaged after a good header: MuPDF reads such an image
+/// without an error and then draws nothing, or (SVG, PDF) hands it on as it is. So each is decoded
+/// once per export, apart from the drawing.
+#[derive(Default)]
+pub(crate) struct ImageCheck {
+    /// By the address of its bytes, which the job holds until the export ends.
+    damaged: HashMap<*const u8, bool>,
+}
+
+impl ImageCheck {
+    /// Whether an image `vp` places does not decode.
+    fn any_damaged(&mut self, vp: &VectorPage) -> bool {
+        let mut any = false;
+        for item in &vp.items {
+            let VItem::Layer(layer) = item else { continue };
+            for item in &layer.items {
+                if let LayerItem::Image { png, .. } = item {
+                    any |= *self
+                        .damaged
+                        .entry(png.as_ptr())
+                        .or_insert_with(|| asset::damaged(png));
+                }
+            }
+        }
+        any
+    }
 }
 
 /// Renders one page to an opaque RGBA raster `width_px` wide (its height follows the page's
@@ -202,8 +270,8 @@ pub fn render_page_cpu(
 ///   the session's password as user and owner password, or, for a source that opens without a
 ///   password (owner password only), under an empty user password and a fresh random owner
 ///   password that is never stored, logged or returned. Otherwise it is open. Eraser masks nest at
-///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated`
-///   when any of its pages is (as `RgbaImage::approximated`). A job with no pages writes nothing
+///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated` or
+///   `incomplete` when any of its pages is. A job with no pages writes nothing
 ///   and returns no file, as PNG and SVG do.
 /// - **PNG and SVG** write one file per page beside `job.dest`, named `<stem>-<NNN>.<png|svg>`
 ///   (`NNN` the 1-based page number, at least three digits), and return their paths in page

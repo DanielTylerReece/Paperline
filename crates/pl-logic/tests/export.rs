@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pl_format::fixtures::{FixtureDoc, PageSpec};
 use pl_format::ids::{DocId, Hash};
 use pl_logic::logic::export::{
-    DEFAULT_DPI, ExportPlanner, Format, JOB_BUDGET, Layout, PlanError, Request,
+    DEFAULT_DPI, ExportPlanner, Format, JOB_BUDGET, Layout, PlanError, Request, Shortfall,
 };
 use pl_render::export::{ExportFormat, FileIdentity, export, export_rmdoc};
 use pl_render::pens::PenRegistry;
@@ -273,7 +273,7 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
             .is_ok()
     );
     assert_eq!(asked.get(), 0);
-    assert!(!planner.text_skipped() && !planner.take_incomplete());
+    assert_eq!(planner.take_shortfall(), Shortfall::Nothing);
     // Typed text whose layout does not come is left out, and recorded.
     let req = request(&r, r.typed_notebook, Format::Pdf, None);
     let job = planner
@@ -288,8 +288,7 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
         .unwrap();
     assert_eq!(asked.get(), 2, "one block per typed page");
     assert!(job.pages.iter().all(|p| p.text.is_empty()));
-    assert!(planner.text_skipped());
-    assert!(!planner.take_incomplete());
+    assert_eq!(planner.take_shortfall(), Shortfall::TextSkipped);
     // Text past the limits is cut, as on screen: the block says so and the planner records it.
     let doc = r.extra[0];
     let cut = |b: pl_logic::logic::textstyle::Block| {
@@ -302,8 +301,12 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
             .job(doc, &req, r.out.join("c.pdf"), None, None, &cut)
             .is_ok()
     );
-    assert!(planner.take_incomplete());
-    assert!(!planner.take_incomplete(), "told once, for that document");
+    assert_eq!(planner.take_shortfall(), Shortfall::Incomplete);
+    assert_eq!(
+        planner.take_shortfall(),
+        Shortfall::Nothing,
+        "told once, for that document"
+    );
     // Lines the C++ layout cut (its own limit) count too (E15 review I9).
     let req = request(&r, r.typed_notebook, Format::Pdf, None);
     let cut_by_qt = |_b: pl_logic::logic::textstyle::Block| {
@@ -324,7 +327,23 @@ fn typed_text_left_out_or_past_the_limits_is_recorded() {
             )
             .is_ok()
     );
-    assert!(planner.take_incomplete());
+    assert_eq!(planner.take_shortfall(), Shortfall::Incomplete);
+    // One page's text is cut, the other's never comes: the stronger one is told.
+    let first = std::cell::Cell::new(true);
+    let cut_then_none = |b| first.take().then(|| cut_by_qt(b)).flatten();
+    assert!(
+        planner
+            .job(
+                r.typed_notebook,
+                &req,
+                r.out.join("e.pdf"),
+                None,
+                None,
+                &cut_then_none
+            )
+            .is_ok()
+    );
+    assert_eq!(planner.take_shortfall(), Shortfall::TextSkipped);
 }
 
 #[test]
@@ -616,7 +635,11 @@ fn a_cancelled_export_stops_planning_at_the_next_page() {
         Some(PlanError::Cancelled)
     );
     assert_eq!(asked.get(), 1, "the second page was never read");
-    assert!(!planner.text_skipped(), "cancelled, not left out");
+    assert_eq!(
+        planner.take_shortfall(),
+        Shortfall::Nothing,
+        "cancelled, not left out"
+    );
 }
 
 #[test]
@@ -651,33 +674,49 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
     let mut hidden = rig::notebook_with_rms(976, vec![hidden_template_rm()]);
     rename_template(&mut hidden, "P Cornell");
     let cases = [
-        ("a built-in", on_template(980, 1, "P Lines medium"), false),
-        ("Blank", on_template(981, 1, "Blank"), false),
+        (
+            "a built-in",
+            on_template(980, 1, "P Lines medium"),
+            Shortfall::Nothing,
+        ),
+        ("Blank", on_template(981, 1, "Blank"), Shortfall::Nothing),
         (
             "a built-in Paperline does not draw",
             on_template(982, 1, "P Cornell"),
-            true,
+            Shortfall::TemplateLeftOut,
         ),
         (
             "a Methods template",
             on_template(983, 1, &drawn_name),
-            false,
+            Shortfall::Nothing,
         ),
         (
             "one that draws nothing",
             on_template(984, 1, &empty_name),
-            false,
+            Shortfall::Nothing,
         ),
-        ("one with text", on_template(985, 1, &text_name), true),
+        (
+            "one with text",
+            on_template(985, 1, &text_name),
+            Shortfall::TemplateLeftOut,
+        ),
         (
             "one that does not parse",
             on_template(986, 1, &broken_name),
-            true,
+            Shortfall::TemplateLeftOut,
         ),
-        ("one over its limits", on_template(987, 1, &huge_name), true),
-        ("one the library lacks", on_template(988, 1, &unknown), true),
-        ("an image without its file", no_asset, true),
-        ("a hidden template layer", hidden, false),
+        (
+            "one over its limits",
+            on_template(987, 1, &huge_name),
+            Shortfall::TemplateLeftOut,
+        ),
+        (
+            "one the library lacks",
+            on_template(988, 1, &unknown),
+            Shortfall::TemplateLeftOut,
+        ),
+        ("an image without its file", no_asset, Shortfall::Incomplete),
+        ("a hidden template layer", hidden, Shortfall::Nothing),
     ];
     let mut docs = vec![drawn, text, broken, huge, empty];
     let templates = docs.len();
@@ -690,11 +729,11 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
         planner
             .job(doc, &req, r.out.join("x.svg"), None, None, &empty_layout)
             .unwrap();
-        planner.take_incomplete()
+        planner.take_shortfall()
     };
-    for (i, (what, _, incomplete)) in cases.iter().enumerate() {
+    for (i, (what, _, shortfall)) in cases.iter().enumerate() {
         let doc = r.extra[templates + i];
-        assert_eq!(plan(doc), *incomplete, "{what}");
+        assert_eq!(plan(doc), *shortfall, "{what}");
         assert_eq!(planner.missing_templates(doc, None), Ok(vec![]), "{what}");
     }
     // A template that is in the library and not downloaded: asked for, and missed until it is there.
@@ -710,10 +749,10 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
         Ok(vec![]),
         "only the selected pages' templates"
     );
-    assert!(plan(page));
+    assert_eq!(plan(page), Shortfall::TemplateLeftOut);
     r.blobs.put_verified(&hash, &bytes).unwrap();
     assert_eq!(planner.missing_templates(page, None), Ok(vec![]));
-    assert!(!plan(page));
+    assert_eq!(plan(page), Shortfall::Nothing);
 }
 
 /// A `.rm` with typed text whose scene hides its template layer.

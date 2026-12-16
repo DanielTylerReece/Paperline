@@ -24,7 +24,7 @@ use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixm
 
 use crate::error::RenderError;
 use crate::export::place::{Part, place_pages};
-use crate::export::{ExportJob, ExportedFile, RgbaImage};
+use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck, RgbaImage};
 use crate::pens::PenRegistry;
 use crate::vector::device::ReplayStats;
 use crate::vector::layers::MAX_MASKS;
@@ -207,7 +207,8 @@ pub(crate) fn export_pages(
     let digits = total.to_string().len().max(3);
     // In page order; a part still here when the function returns early removes its file.
     let mut parts: Vec<Part> = Vec::new();
-    let mut approximated: Vec<bool> = Vec::new();
+    let mut flaws: Vec<Flaws> = Vec::new();
+    let mut images = ImageCheck::default();
     let mut fonts = Fonts::new(&job.fonts);
     let mut doc: Option<Document> = None;
     for (i, page) in job.pages.iter().enumerate() {
@@ -226,34 +227,28 @@ pub(crate) fn export_pages(
         let n = i + 1;
         let name = format!("{stem}-{n:0digits$}.{}", format.extension());
         let (part, mut file) = Part::create(&job.dest.with_file_name(name))?;
-        approximated.push(write_page(
-            &vp,
-            &mut fonts,
-            doc.as_ref(),
-            format,
-            &mut file,
-        )?);
+        let stats = write_page(&vp, &mut fonts, doc.as_ref(), format, &mut file)?;
+        flaws.push(Flaws::of(&vp, &stats, &mut images));
         parts.push(part);
         progress(u32::try_from(n).unwrap_or(u32::MAX), total);
     }
     let paths = place_pages(parts, &job.dest, format.extension(), digits)?;
     Ok(paths
         .into_iter()
-        .zip(approximated)
-        .map(|(path, approximated)| ExportedFile { path, approximated })
+        .zip(flaws)
+        .map(|(path, flaws)| flaws.file(path))
         .collect())
 }
 
 /// One page recorded and written to `file`: PNG at its dpi (eraser masks as deep as its raster
-/// allows), SVG with masks [`MAX_MASKS`] deep. True when the drawing is approximated
-/// (`ExportedFile::approximated`).
+/// allows), SVG with masks [`MAX_MASKS`] deep; what the drawing did.
 fn write_page(
     vp: &VectorPage,
     fonts: &mut Fonts<'_>,
     doc: Option<&Document>,
     format: PageFormat,
     file: &mut std::fs::File,
-) -> Result<bool, RenderError> {
+) -> Result<ReplayStats, RenderError> {
     let stats = match format {
         PageFormat::Png(dpi) => {
             let scale = dpi as f32 / 72.0;
@@ -274,7 +269,7 @@ fn write_page(
             stats
         }
     };
-    Ok(vp.truncated || stats.incomplete())
+    Ok(stats)
 }
 
 #[cfg(test)]

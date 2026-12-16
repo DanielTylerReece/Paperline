@@ -57,11 +57,12 @@ use mupdf::{Buffer, Image, Matrix};
 use zeroize::Zeroizing;
 
 use crate::error::RenderError;
+use crate::export::asset;
 use crate::export::pdf_annots::{self, REACH_BUDGET, Reach};
 use crate::export::pdf_content;
 use crate::export::pdf_ops::{Group, Gs, Ops, byte_fraction};
 use crate::export::place::Part;
-use crate::export::{ExportJob, ExportedFile};
+use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck};
 use crate::ink::{Blend, HighlightRect};
 use crate::pens::PenRegistry;
 use crate::pens::models::StrokeGeom;
@@ -119,9 +120,9 @@ pub(crate) fn write(
     }
     // Removed again if anything below fails.
     let (part, mut file) = Part::create(&job.dest)?;
-    let approximated = write_part(job, pens, progress, cancel, &mut file)?;
+    let flaws = write_part(job, pens, progress, cancel, &mut file)?;
     let path = part.finish(&job.dest, job.replace)?;
-    Ok(Some(ExportedFile { path, approximated }))
+    Ok(Some(flaws.file(path)))
 }
 
 /// The session password to keep: `None` without `keep_password` or without a password; an error
@@ -234,14 +235,14 @@ fn fresh_owner_password() -> Result<Zeroizing<String>, RenderError> {
     Ok(password)
 }
 
-/// Builds the whole document and writes it to `file`; true when any page is approximated.
+/// Builds the whole document and writes it to `file`; what is wrong with any of its pages.
 fn write_part(
     job: &ExportJob,
     pens: &PenRegistry,
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
     file: &mut std::fs::File,
-) -> Result<bool, RenderError> {
+) -> Result<Flaws, RenderError> {
     let mut source: Option<Source> = None;
     let mut protection_kept: Option<Protection> = None;
     // Keeping the protection needs the source's state and permissions even when no page of it is
@@ -258,7 +259,8 @@ fn write_part(
     let mut font_objs: HashMap<FontFace, PdfObject> = HashMap::new();
     // Page resources copied for this export ([`ResourceCopies`]).
     let mut copies = ResourceCopies::new(COPY_BUDGET);
-    let mut approximated = false;
+    let mut flaws = Flaws::default();
+    let mut images = ImageCheck::default();
     // (output page, source page) of every grafted page.
     let mut grafted: Vec<(u32, u32)> = Vec::new();
     let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
@@ -294,7 +296,7 @@ fn write_part(
         };
         let mut overlay = Overlay::new(&vp, &pg, &mut copies)?;
         overlay.draw(&mut out, &mut fonts, &vp)?;
-        approximated |= vp.truncated || overlay.stats.incomplete();
+        flaws = flaws.and(Flaws::of(&vp, &overlay.stats, &mut images));
         overlay.attach(&mut out, &mut pg, &mut fonts, &mut font_objs, &mut copies)?;
         progress(index + 1, total);
     }
@@ -324,7 +326,7 @@ fn write_part(
     out.write_to_with_options(file, options)?;
     file.flush()?;
     file.sync_all()?;
-    Ok(approximated)
+    Ok(flaws)
 }
 
 /// One page's overlay: its operators and resources, written in page units.
@@ -884,7 +886,15 @@ impl Overlay {
             return Ok(());
         }
         // MuPDF deduplicates identical images within the document (pdf_add_image).
-        let obj = out.add_image(&image)?;
+        let obj = match out.add_image(&image) {
+            Ok(obj) => obj,
+            Err(_) if asset::damaged(png) => {
+                self.stats.undecodable_images += 1;
+                tracing::debug!("image asset does not decode; not drawn");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         drop(image);
         let index = u32::try_from(self.images.len()).unwrap_or(u32::MAX);
         self.images.push(obj);

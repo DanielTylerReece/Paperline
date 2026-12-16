@@ -817,6 +817,18 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Some typed text is missing: it could not be laid out in time. Export again to include it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Some pages are missing an image or part of their text.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The page template could not be drawn completely. Your own writing is all there.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Exported to %1</source>
         <translation type="unfinished"></translation>
     </message>
@@ -837,11 +849,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Some typed text was left out because the window closed during the export</source>
+        <source>A selected page no longer exists.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>A selected page no longer exists.</source>
+        <source>The protected document was left out: no password was given.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

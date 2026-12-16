@@ -284,10 +284,16 @@ pub fn message_text(id: &str) -> &'static str {
         "exportedTo" => "Exported to %1",
         "cancelled" => "Export cancelled",
         "failed" => "Export failed",
-        "passwordNeeded" => "This document is protected. Enter its password to export it.",
+        "passwordNeeded" => "The protected document was left out: no password was given.",
         "wrongPassword" => "That password did not open the document.",
         "notCached" => "Some files could not be downloaded, so the export stopped.",
-        "textSkipped" => "Some typed text was left out because the window closed during the export",
+        "textSkipped" => {
+            "Some typed text is missing: it could not be laid out in time. Export again to include it."
+        }
+        "incomplete" => "Some pages are missing an image or part of their text.",
+        "templateLeftOut" => {
+            "The page template could not be drawn completely. Your own writing is all there."
+        }
         "pageOutOfRange" => "A selected page no longer exists.",
         "approximated" => "Exported. Some erasing was approximated or a page was drawn in part.",
         "passwordNotKept" => {
@@ -304,6 +310,38 @@ pub fn message_text(id: &str) -> &'static str {
             "Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now."
         }
         _ => "",
+    }
+}
+
+/// What the files of an export lack, the weakest first (E15 re-review R3). An export with several
+/// shortfalls is named after the strongest: the order of the variants is the order of the messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Shortfall {
+    /// Nothing: the files show what the pages show.
+    #[default]
+    Nothing,
+    /// Only the background of a page: its template is not downloaded, unknown to Paperline, not
+    /// readable, or holds text, which Paperline does not draw. Everything the user wrote is there.
+    TemplateLeftOut,
+    /// Ink is there, but not exactly: merged erasers, or a page over its ink budget
+    /// ([`ExportedFile::approximated`]).
+    Approximated,
+    /// An image is missing (no file, or it does not decode), or text was cut at a limit.
+    Incomplete,
+    /// Typed text is missing: its layout did not arrive in time.
+    TextSkipped,
+}
+
+impl From<&ExportedFile> for Shortfall {
+    /// What pl-render says of a file it drew.
+    fn from(file: &ExportedFile) -> Shortfall {
+        if file.incomplete {
+            Shortfall::Incomplete
+        } else if file.approximated {
+            Shortfall::Approximated
+        } else {
+            Shortfall::Nothing
+        }
     }
 }
 
@@ -656,16 +694,14 @@ fn page_extras(rm: &[u8]) -> PageExtras {
 }
 
 /// Turns a cached document into pl-render's `ExportJob` (or the file list of a `.rmdoc`). One per
-/// export run; it records typed text it had to leave out ([`ExportPlanner::text_skipped`]) and
-/// pages that miss something they show ([`ExportPlanner::take_incomplete`]).
+/// export run; it records what the pages it planned lack ([`ExportPlanner::take_shortfall`]).
 pub struct ExportPlanner {
     store: StoreHandle,
     blobs: Arc<BlobCache>,
     fonts: FontSet,
     cancel: Arc<AtomicBool>,
     budget: u64,
-    text_skipped: Cell<bool>,
-    incomplete: Cell<bool>,
+    shortfall: Cell<Shortfall>,
 }
 
 impl ExportPlanner {
@@ -677,8 +713,7 @@ impl ExportPlanner {
             fonts,
             cancel: Arc::default(),
             budget: JOB_BUDGET,
-            text_skipped: Cell::new(false),
-            incomplete: Cell::new(false),
+            shortfall: Cell::new(Shortfall::Nothing),
         }
     }
 
@@ -821,11 +856,10 @@ impl ExportPlanner {
 
     /// The job exporting `req`'s pages of `doc` to `dest`: each page with its `.rm`, its template
     /// (built in, or Methods through its template document), its image assets and its typed text
-    /// laid out by `layouts` (`None`: the page goes without its typed text, recorded in
-    /// [`ExportPlanner::text_skipped`]). `pdf` is the document's PDF Info (PDF and EPUB documents);
+    /// laid out by `layouts` (`None`: the page goes without its typed text). `pdf` is the document's PDF Info (PDF and EPUB documents);
     /// `password` its session password. The template follows the file (M1-OPEN-DECISIONS #28:
-    /// `hide_template` is never set). A page that misses something it shows (its template, an image,
-    /// text past a limit) is planned all the same and recorded ([`ExportPlanner::take_incomplete`]).
+    /// `hide_template` is never set). A page that lacks something it shows (its template, an image,
+    /// typed text) is planned all the same and recorded ([`ExportPlanner::take_shortfall`]).
     /// O(selected pages); pages that share a `.rm` file, an image or a template share its bytes.
     ///
     /// # Errors
@@ -937,7 +971,7 @@ impl ExportPlanner {
             }
             // A page whose own scene hides the template misses nothing.
             if template_shown && template.is_some_and(|t| t.incomplete) {
-                self.incomplete.set(true);
+                self.lacks(Shortfall::TemplateLeftOut);
             }
             pages.push(page);
         }
@@ -990,7 +1024,7 @@ impl ExportPlanner {
             }
         };
         if found.is_none() {
-            self.incomplete.set(true);
+            self.lacks(Shortfall::Incomplete);
         }
         Ok(found)
     }
@@ -1009,11 +1043,11 @@ impl ExportPlanner {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(PlanError::Cancelled);
             }
-            self.text_skipped.set(true);
+            self.lacks(Shortfall::TextSkipped);
             return Ok(());
         };
         if cut || layout.truncated {
-            self.incomplete.set(true);
+            self.lacks(Shortfall::Incomplete);
         }
         page.text = layout.lines;
         page.anchors = layout.anchors;
@@ -1091,18 +1125,15 @@ impl ExportPlanner {
         }
     }
 
-    /// Whether a page was planned without its typed text (its layout did not arrive): the export
-    /// then finishes with `textSkipped`.
-    pub fn text_skipped(&self) -> bool {
-        self.text_skipped.get()
+    /// A page being planned lacks something: the strongest shortfall is kept.
+    fn lacks(&self, what: Shortfall) {
+        self.shortfall.set(self.shortfall.get().max(what));
     }
 
-    /// Whether a page planned since the last call misses something it shows: its template (not
-    /// downloaded, unreadable, or one Paperline does not draw whole), an image the document has no
-    /// file for, or typed text past a limit. The document's files are then `approximated`, so the
-    /// export never says plain "Exported" (E15 review I9).
-    pub fn take_incomplete(&self) -> bool {
-        self.incomplete.take()
+    /// The strongest thing a page planned since the last call lacks (its template, an image, typed
+    /// text), so that the export never says plain "Exported" (E15 review I9).
+    pub fn take_shortfall(&self) -> Shortfall {
+        self.shortfall.take()
     }
 }
 
@@ -1151,15 +1182,14 @@ pub fn fetch_failed_id(keyring_unreadable: bool) -> &'static str {
     }
 }
 
-/// The message id of an export that wrote `files`: `textSkipped` when typed text was left out,
-/// else `approximated` when any file is, else `exported`.
-pub fn finish_id(files: &[ExportedFile], text_skipped: bool) -> &'static str {
-    if text_skipped {
-        "textSkipped"
-    } else if files.iter().any(|f| f.approximated) {
-        "approximated"
-    } else {
-        "exported"
+/// The message id of an export whose files lack `what` (the strongest of all its documents).
+pub fn finish_id(what: Shortfall) -> &'static str {
+    match what {
+        Shortfall::Nothing => "exported",
+        Shortfall::TemplateLeftOut => "templateLeftOut",
+        Shortfall::Approximated => "approximated",
+        Shortfall::Incomplete => "incomplete",
+        Shortfall::TextSkipped => "textSkipped",
     }
 }
 
@@ -1326,6 +1356,8 @@ mod tests {
             "keyringLocked",
             "wrongPassword",
             "tooLarge",
+            "incomplete",
+            "templateLeftOut",
         ] {
             assert!(!message_text(id).is_empty(), "{id}");
         }
@@ -1360,16 +1392,35 @@ mod tests {
         assert_eq!(error_id(&resources), "resourcesTooLarge");
         assert_eq!(fetch_failed_id(true), "keyringLocked");
         assert_eq!(fetch_failed_id(false), "notCached");
-        let file = |approximated| ExportedFile {
-            path: PathBuf::from("out.png"),
-            approximated,
+    }
+
+    #[test]
+    fn an_export_is_named_after_its_strongest_shortfall() {
+        // E15 re-review R3: the strongest first, each with a text of its own.
+        let strongest_first = [
+            (Shortfall::TextSkipped, "textSkipped"),
+            (Shortfall::Incomplete, "incomplete"),
+            (Shortfall::Approximated, "approximated"),
+            (Shortfall::TemplateLeftOut, "templateLeftOut"),
+            (Shortfall::Nothing, "exported"),
+        ];
+        assert!(strongest_first.windows(2).all(|w| w[0].0 > w[1].0));
+        let texts: HashSet<&str> = strongest_first.iter().map(|w| message_text(w.1)).collect();
+        assert_eq!(texts.len(), 5);
+        for (what, id) in strongest_first {
+            assert_eq!(finish_id(what), id);
+        }
+        assert_eq!(Shortfall::default(), Shortfall::Nothing);
+        let file = |approximated, incomplete| {
+            Shortfall::from(&ExportedFile {
+                path: PathBuf::from("out.png"),
+                approximated,
+                incomplete,
+            })
         };
-        assert_eq!(finish_id(&[file(false), file(false)], false), "exported");
-        assert_eq!(finish_id(&[file(false), file(true)], false), "approximated");
-        assert_eq!(
-            finish_id(&[file(false)], true),
-            "textSkipped",
-            "left-out text outranks approximation"
-        );
+        assert_eq!(file(false, false), Shortfall::Nothing);
+        assert_eq!(file(true, false), Shortfall::Approximated);
+        assert_eq!(file(false, true), Shortfall::Incomplete);
+        assert_eq!(file(true, true), Shortfall::Incomplete);
     }
 }
