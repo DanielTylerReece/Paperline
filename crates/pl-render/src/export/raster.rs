@@ -259,7 +259,6 @@ fn write_page(
             let res = i32::try_from(dpi).unwrap_or(i32::MAX);
             pix.set_resolution(res, res);
             pix.write_to(file, ImageFormat::PNG)?;
-            file.flush()?;
             stats
         }
         PageFormat::Svg => {

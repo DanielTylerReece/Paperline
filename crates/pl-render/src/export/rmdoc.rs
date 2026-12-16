@@ -65,7 +65,6 @@ pub(crate) fn write(
     // Removed again if anything below fails.
     let (part, mut file) = Part::create(dest)?;
     file.write_all(&zip)?;
-    file.sync_all()?;
     part.complete(file)?.finish(dest, replace)
 }
 

@@ -47,7 +47,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mupdf::pdf::{
@@ -325,8 +325,6 @@ fn write_part(
             .set_permissions(Permission::from_bits_truncate(p.flags.bits()));
     }
     out.write_to_with_options(file, options)?;
-    file.flush()?;
-    file.sync_all()?;
     Ok(flaws)
 }
 

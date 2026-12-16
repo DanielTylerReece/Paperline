@@ -352,3 +352,85 @@ pub fn export_rmdoc(
 ) -> Result<PathBuf, RenderError> {
     rmdoc::write(files, dest, replace)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::place::tests::{FAULT, Step};
+    use super::*;
+    use crate::geom::{Background, DocKey, NOTE_H, NOTE_W, PageGeometry};
+
+    /// Exports two blank note pages (a `.rmdoc`: an empty bundle) as `n.<extension>` into `dir`.
+    fn export_to(dir: &Path, extension: &str) -> Result<(), RenderError> {
+        let dest = dir.join(format!("n.{extension}"));
+        let replace = FileIdentity::of(&dest);
+        let format = match extension {
+            "pdf" => ExportFormat::Pdf,
+            "png" => ExportFormat::Png { dpi: 72 },
+            "svg" => ExportFormat::Svg,
+            _ => return export_rmdoc(&[], &dest, replace).map(|_| ()),
+        };
+        let page = ExportPage {
+            desc: PageDescriptor {
+                doc: DocKey(1),
+                page: pl_format::ids::PageId(uuid::Uuid::nil()),
+                number: 1,
+                geometry: PageGeometry::note(NOTE_W, NOTE_H),
+                rm: None,
+                template: None,
+                background: Background::None,
+            },
+            rm_bytes: None,
+            template: None,
+            text: Vec::new(),
+            hide_template: false,
+            anchors: Vec::new(),
+            images: Vec::new(),
+        };
+        let job = ExportJob {
+            source_pdf: None,
+            password: None,
+            keep_password: false,
+            pages: vec![page; 2],
+            fonts: FontSet::default(),
+            format,
+            dest,
+            replace,
+        };
+        let pens = PenRegistry::builtin();
+        export(&job, &pens, &|_, _| {}, &AtomicBool::new(false)).map(|_| ())
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_the_disk_does_not_confirm_is_not_reported_as_written() {
+        // E15 round 3 review I2: a network disk may say only at the sync that it is full or gone.
+        for (extension, works) in [
+            ("pdf", 0),
+            ("rmdoc", 0),
+            ("png", 0),
+            ("png", 1),
+            ("svg", 0),
+            ("svg", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join(format!("n.{extension}"));
+            std::fs::write(&dest, b"a file the user agreed to replace").unwrap();
+            FAULT.set(Some((Step::Sync, works, 5))); // EIO
+            let ended = export_to(dir.path(), extension);
+            FAULT.set(None);
+            assert!(ended.is_err(), "{extension}, {works} syncs work");
+            assert_eq!(names(dir.path()), [format!("n.{extension}")]);
+            assert!(std::fs::read(&dest).unwrap() == b"a file the user agreed to replace");
+            export_to(dir.path(), extension).unwrap();
+        }
+    }
+}

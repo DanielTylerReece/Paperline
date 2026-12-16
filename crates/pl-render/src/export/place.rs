@@ -248,8 +248,11 @@ impl Part {
         }
     }
 
-    /// The file is written: closes it.
+    /// The file is written: asks the disk whether it has all of it, and closes it. A full or lost
+    /// network disk may say so only now, and an error of the closing itself is never seen (E15
+    /// round 3 review I2). Every format goes through here: only a [`Whole`] gets its name.
     pub(crate) fn complete(self, file: File) -> Result<Whole, RenderError> {
+        sync(&file)?;
         let stat = Stat::of(&file.metadata()?);
         drop(file);
         let mut live = live();
@@ -261,7 +264,7 @@ impl Part {
     }
 }
 
-/// A [`Part`] that is written and closed: only such a file gets its name.
+/// A [`Part`] the disk has as a whole, closed: only such a file gets its name.
 pub(crate) struct Whole(Part);
 
 impl Whole {
@@ -377,6 +380,13 @@ impl Live {
         self.moved(id, to);
         Ok(true)
     }
+}
+
+/// `file.sync_all()`.
+fn sync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::fault(tests::Step::Sync)?;
+    file.sync_all()
 }
 
 /// The folder of the file `at`.
@@ -496,9 +506,33 @@ fn taken_sets(dest: &Path, base: &OsStr, extension: &str) -> HashSet<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::Write;
+
+    /// Where [`FAULT`] strikes.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Step {
+        Sync,
+    }
+
+    thread_local! {
+        /// A disk that fails: the step, how often it still works, and the error it then reports (an
+        /// `errno`). An export runs on its caller's thread, so a test has its own disk.
+        pub(crate) static FAULT: Cell<Option<(Step, u32, i32)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fault(step: Step) -> io::Result<()> {
+        match FAULT.get() {
+            Some((at, 0, errno)) if at == step => Err(io::Error::from_raw_os_error(errno)),
+            Some((at, works, errno)) if at == step => {
+                FAULT.set(Some((at, works - 1, errno)));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 
     fn part(dest: &Path, bytes: &[u8]) -> Whole {
         let (part, mut file) = Part::create(dest).unwrap();
