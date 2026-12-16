@@ -186,6 +186,23 @@ TestCase {
         compare(dialog.finishText("bogus"), "Export failed");
     }
 
+    // The system's save dialog answers `file` (a path) to `dialog`, as it was typed or picked there.
+    function choose(dialog: var, file: string) {
+        const save = findChild(dialog, "saveDialog");
+        verify(save !== null);
+        save.selectedFile = "file://" + encodeURIComponent(file).replace(/%2F/g, "/");
+        save.accepted();
+    }
+
+    // R1, R6: the extension is added here, after every dot of the name, never by the dialog.
+    function test_the_chosen_name_gets_its_extension() {
+        for (const [format, typed, dest] of [["pdf", "notes", "notes.pdf"], ["pdf", "notes.pdf", "notes.pdf"], ["pdf", "Notes.PDF", "Notes.PDF"], ["pdf", "notes v1.2", "notes v1.2.pdf"], ["pdf", "a.png", "a.png.pdf"], ["pdf", "100% #1?.pdf", "100% #1?.pdf"], ["rmdoc", "notes v1.2", "notes v1.2.rmdoc"], ["png", "notes v1.2", "notes v1.2.png"], ["svg", "notes", "notes.svg"]]) {
+            dialog.openFor([testCase.doc], [], format);
+            testCase.choose(dialog, "/nonexistent/v1.0/" + typed);
+            compare(dialog.dest, "/nonexistent/v1.0/" + dest, format);
+        }
+    }
+
     Component {
         id: toastComponent
         ToastHost {}
@@ -337,6 +354,107 @@ TestCase {
             compare(Seams.files(folder).length, 4, "two new files beside the two that were there");
             for (const name of first)
                 compare(Seams.readFile(folder + "/" + name, 100), runs.mine, name);
+        }
+
+        // Opens the form of `dialog` for `ids` and answers its save dialog with `name` in the test's folder.
+        function prepare(dialog: var, ids: var, format: string, name: string) {
+            dialog.openFor(ids, [], format);
+            testCase.choose(dialog, runs.folder + "/" + name);
+        }
+
+        function startPrepared(dialog: var) {
+            dialog.startExport();
+            verify(ExportController.running, "the export started");
+        }
+
+        // R1: the dialog's yes is for the very file it asked about, and only when it asked about this name.
+        function test_a_file_that_came_after_the_choice_survives() {
+            const dialog = runs.libraryDialog();
+            let count = 0;
+            for (const format of ["pdf", "rmdoc"]) {
+                const name = "late." + format;
+                runs.prepare(dialog, [runs.notebook], format, name);
+                verify(Seams.writeFile(runs.folder + "/" + name, runs.mine));
+                runs.startPrepared(dialog);
+                compare(runs.ending(++count), "exported", format);
+                compare(Seams.readFile(runs.folder + "/" + name, 100), runs.mine, format);
+                compare(ExportController.result.place, runs.folder + "/late (2)." + format);
+            }
+            compare(Seams.files(runs.folder), ["late (2).pdf", "late (2).rmdoc", "late.pdf", "late.rmdoc"]);
+        }
+
+        function test_a_name_the_dialog_did_not_ask_about_is_not_replaced() {
+            const dialog = runs.libraryDialog();
+            let count = 0;
+            for (const format of ["pdf", "rmdoc"]) {
+                verify(Seams.writeFile(runs.folder + "/notes." + format, runs.mine));
+                // The dialog asked about "notes", which does not exist.
+                runs.prepare(dialog, [runs.notebook], format, "notes");
+                compare(dialog.dest, runs.folder + "/notes." + format);
+                runs.startPrepared(dialog);
+                compare(runs.ending(++count), "exported", format);
+                compare(Seams.readFile(runs.folder + "/notes." + format, 100), runs.mine, format);
+            }
+            compare(Seams.files(runs.folder), ["notes (2).pdf", "notes (2).rmdoc", "notes.pdf", "notes.rmdoc"]);
+        }
+
+        function test_the_file_the_dialog_asked_about_is_replaced() {
+            const dialog = runs.libraryDialog();
+            let count = 0;
+            for (const [format, magic] of [["pdf", "%PDF"], ["rmdoc", "PK"]]) {
+                const name = "notes v1.2." + format;
+                verify(Seams.writeFile(runs.folder + "/" + name, runs.mine));
+                runs.prepare(dialog, [runs.notebook], format, name);
+                runs.startPrepared(dialog);
+                compare(runs.ending(++count), "exported", format);
+                compare(Seams.readFile(runs.folder + "/" + name, magic.length), magic, format);
+            }
+            compare(Seams.files(runs.folder), ["notes v1.2.pdf", "notes v1.2.rmdoc"]);
+        }
+
+        // Two exports to one name, the second prepared while the first runs: the yes was for the user's old file, not for
+        // what the first export wrote since.
+        function test_a_yes_does_not_reach_the_file_another_export_wrote_since() {
+            const dialog = runs.libraryDialog();
+            verify(Seams.writeFile(runs.folder + "/notes.pdf", runs.mine));
+            runs.prepare(dialog, [runs.protectedPdf], "pdf", "notes.pdf");
+            runs.startPrepared(dialog);
+            runs.prepare(dialog, [runs.notebook], "pdf", "notes.pdf");
+            runs.give(dialog, "open-sesame");
+            compare(runs.ending(1), "exported");
+            compare(Seams.files(runs.folder), ["notes.pdf"]);
+            const first = Seams.readFile(runs.folder + "/notes.pdf", 1000000);
+            verify(first.startsWith("%PDF"));
+            runs.startPrepared(dialog);
+            compare(runs.ending(2), "exported");
+            compare(Seams.files(runs.folder), ["notes (2).pdf", "notes.pdf"]);
+            verify(Seams.readFile(runs.folder + "/notes.pdf", 1000000) === first, "the first export's file stays");
+        }
+
+        // A yes given in one window is not another window's: that one was never asked.
+        function test_a_yes_in_another_window_does_not_count() {
+            WindowManager.openDocument(runs.notebook);
+            const w = WindowManager.windowFor(runs.notebook);
+            tryVerify(() => w.visible, 5000);
+            const other = findChild(w.contentItem, "exportDialog");
+            verify(Seams.writeFile(runs.folder + "/notes.pdf", runs.mine));
+            runs.prepare(other, [runs.notebook], "pdf", "notes.pdf");
+            const dialog = runs.libraryDialog();
+            runs.prepare(dialog, [runs.notebook], "pdf", "notes");
+            runs.prepare(other, [runs.notebook], "pdf", "notes.pdf");
+            runs.startPrepared(dialog);
+            compare(runs.ending(1), "exported");
+            compare(Seams.readFile(runs.folder + "/notes.pdf", 100), runs.mine);
+            compare(Seams.files(runs.folder), ["notes (2).pdf", "notes.pdf"]);
+        }
+
+        // R6: a dot in the name of a page set.
+        function test_a_page_set_keeps_the_dots_of_its_name() {
+            const dialog = runs.libraryDialog();
+            runs.prepare(dialog, [runs.notebook], "png", "notes v1.2");
+            runs.startPrepared(dialog);
+            compare(runs.ending(1), "exported");
+            compare(Seams.files(runs.folder), ["notes v1.2-001.png", "notes v1.2-002.png", "notes v1.2-003.png"]);
         }
 
         // I1: the pump is Main's, so typed text is laid out whatever the library or a window does.

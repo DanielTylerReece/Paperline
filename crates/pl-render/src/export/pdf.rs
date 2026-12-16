@@ -23,8 +23,8 @@
 //!   original owner password is unknown); a source that opens without one (owner password only)
 //!   keeps an empty user password and gets a fresh random owner password, made per export and never
 //!   stored, logged or returned (controller decision, 2026-12-05). Written to a new `.part` file
-//!   and named when complete (`place`): over an earlier file at `dest` only with `job.replace`,
-//!   else under the next free name; on any error or cancel the `.part` file is removed and an
+//!   and named when complete (`place`): over the file at `dest` only when it is still the one
+//!   `job.replace` names, else under the next free name; on any error or cancel the `.part` file is removed and an
 //!   earlier file stays as it was. An export of no pages writes nothing, as PNG and SVG.
 //!
 //! Everything here runs on the caller's thread with MuPDF's shared context: never on the GUI
@@ -120,11 +120,7 @@ pub(crate) fn write(
     // Removed again if anything below fails.
     let (part, mut file) = Part::create(&job.dest)?;
     let approximated = write_part(job, pens, progress, cancel, &mut file)?;
-    let path = if job.replace {
-        part.replace(&job.dest)?
-    } else {
-        part.place(&job.dest)?
-    };
+    let path = part.finish(&job.dest, job.replace)?;
     Ok(Some(ExportedFile { path, approximated }))
 }
 
@@ -1575,7 +1571,7 @@ mod tests {
             fonts: crate::vector::FontSet::default(),
             format: crate::export::ExportFormat::Pdf,
             dest: PathBuf::from("out.pdf"),
-            replace: true,
+            replace: None,
         };
         assert_eq!(
             kept_password(&job("synthetic-pass", true)).unwrap(),

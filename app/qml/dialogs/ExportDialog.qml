@@ -25,6 +25,8 @@ Sheet {
     // The scope chosen: "document" or "pages".
     property string pageScope: "document"
     property string dest: ""
+    // The save dialog asked about `dest` by this very name, so its yes to replacing a file there counts.
+    property bool destAsked: false
     property int progressToast: 0
     // The document whose password the prompt asks for ("" once it is answered).
     property string passwordDoc: ""
@@ -49,6 +51,7 @@ Sheet {
         dialog.pageScope = pages.length > 0 ? "pages" : "document";
         dialog.format = format;
         dialog.dest = "";
+        dialog.destAsked = false;
         keep.checked = true;
         dpi.text = "226";
         dialog.formOpen = true;
@@ -57,6 +60,17 @@ Sheet {
             return;
         dialog.prompting = false;
         dialog.open();
+    }
+
+    // The save dialog answered `file`. The extension is added here, not by Qt (no defaultSuffix): Qt adds it to the
+    // answer, after the desktop's dialog asked its "replace?" question about the name without it, and leaves it out for
+    // a name with a dot. When it is added here nobody was asked about the final name, so no file of that name is
+    // replaced (E15 re-review R1, R6).
+    function chooseFile(file: string) {
+        const extension = "." + dialog.format;
+        dialog.destAsked = file.toLowerCase().endsWith(extension);
+        dialog.dest = dialog.destAsked ? file : file + extension;
+        ExportController.fileChosen(dialog.dest, dialog.destAsked);
     }
 
     function arguments(): var {
@@ -74,6 +88,9 @@ Sheet {
         if (ExportController.running)
             return;
         const a = dialog.arguments();
+        // A yes another window got for this name is not this export's.
+        if (!dialog.destAsked)
+            ExportController.fileChosen(a.dest, false);
         dialog.ticket = ExportController.claim();
         // A request the controller refuses finishes at once (onFinished below shows why).
         ExportController.start(a.docIds, a.format, a.pages, a.dest, a.dpi, a.keepPassword);
@@ -452,10 +469,10 @@ Sheet {
 
     FileDialog {
         id: fileDialog
+        objectName: "saveDialog"
         fileMode: FileDialog.SaveFile
-        defaultSuffix: dialog.format
         nameFilters: [qsTr("%1 files (*.%2)").arg(dialog.format.toUpperCase()).arg(dialog.format)]
-        onAccepted: dialog.dest = decodeURIComponent(fileDialog.selectedFile.toString().replace(/^file:\/\//, ""))
+        onAccepted: dialog.chooseFile(decodeURIComponent(fileDialog.selectedFile.toString().replace(/^file:\/\//, "")))
     }
 
     FolderDialog {

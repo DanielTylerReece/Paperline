@@ -9,7 +9,7 @@ use pl_format::ids::{DocId, Hash};
 use pl_logic::logic::export::{
     DEFAULT_DPI, ExportPlanner, Format, JOB_BUDGET, Layout, PlanError, Request,
 };
-use pl_render::export::{ExportFormat, export, export_rmdoc};
+use pl_render::export::{ExportFormat, FileIdentity, export, export_rmdoc};
 use pl_render::pens::PenRegistry;
 use pl_render::vector::{FontFace, FontSet, TextLine};
 
@@ -90,6 +90,7 @@ fn request(
         dest: r.out.join("out"),
         dpi: DEFAULT_DPI,
         keep_password: false,
+        replace: None,
     }
 }
 
@@ -176,12 +177,35 @@ fn a_pdf_keeps_its_source_and_the_session_password() {
 }
 
 #[test]
+fn only_a_single_documents_job_carries_the_yes_to_replace_a_file() {
+    let r = rig::Rig::new(68);
+    let planner = planner(&r);
+    let mine = r.out.join("mine.pdf");
+    std::fs::write(&mine, b"the user's own file").unwrap();
+    let agreed = FileIdentity::of(&mine);
+    assert!(agreed.is_some());
+    let replace = |req: &Request| {
+        planner
+            .job(r.notebook, req, mine.clone(), None, None, &no_text)
+            .unwrap()
+            .replace
+    };
+    let mut req = request(&r, r.notebook, Format::Pdf, None);
+    assert_eq!(replace(&req), None, "nobody was asked");
+    req.replace = agreed;
+    assert_eq!(replace(&req), agreed);
+    // Several documents go into a folder: no dialog asks about the files there.
+    req.docs.push(r.typed_notebook);
+    assert_eq!(replace(&req), None);
+}
+
+#[test]
 fn rmdoc_entries_are_the_cached_files_byte_for_byte() {
     let r = rig::Rig::new(54);
     let planner = ExportPlanner::new(r.store.clone(), r.blobs.clone(), FontSet::default());
     let files = planner.rmdoc_files(r.notebook).unwrap();
     let dest = r.out.join("notes.rmdoc");
-    export_rmdoc(&files, &dest, false).unwrap();
+    export_rmdoc(&files, &dest, None).unwrap();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
     for (name, path) in &files {
         let mut entry = zip.by_name(name).unwrap();

@@ -23,7 +23,9 @@ use std::sync::atomic::AtomicBool;
 use mupdf::Document;
 use mupdf::pdf::PdfDocument;
 use pl_format::fixtures;
-use pl_render::export::{ExportFormat, ExportJob, ExportPage, ExportedFile, export, export_rmdoc};
+use pl_render::export::{
+    ExportFormat, ExportJob, ExportPage, ExportedFile, FileIdentity, export, export_rmdoc,
+};
 use pl_render::pens::PenRegistry;
 use pl_render::vector::FontSet;
 use pl_testkit::pdf;
@@ -291,7 +293,8 @@ fn main() -> ExitCode {
                 fonts: FontSet::default(),
                 format,
                 dest: dest.clone(),
-                replace: true,
+                // The tool's own output from an earlier run.
+                replace: FileIdentity::of(&dest),
             };
             let files = match export(&job, &pens, &|_, _| {}, &cancel) {
                 Ok(files) => files,
@@ -357,7 +360,7 @@ fn main() -> ExitCode {
         files.push((name.clone(), p));
     }
     let bundle = out.join("notebook.rmdoc");
-    match export_rmdoc(&files, &bundle, true) {
+    match export_rmdoc(&files, &bundle, FileIdentity::of(&bundle)) {
         Ok(bundle) => written.push((bundle, Expect::Rmdoc(notebook.files))),
         Err(e) => errors.push(format!(
             "render-demo: {}: export failed: {e}",

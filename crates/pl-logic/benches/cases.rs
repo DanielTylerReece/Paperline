@@ -1428,7 +1428,7 @@ macro_rules! cases {
                 setup: {
                     let docs: Vec<pl_format::ids::DocId> = (1..=50_u128).map(|n| pl_format::ids::DocId(uuid::Uuid::from_u128(n))).collect();
                     let names: Vec<(pl_format::ids::DocId, String)> = docs.iter().enumerate().map(|(i, d)| (*d, format!("Synthetic notes {}", i % 10))).collect();
-                    (pl_logic::logic::export::Request { docs, format: pl_logic::logic::export::Format::Pdf, pages: None, dest: std::path::PathBuf::from("/nonexistent/out"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false }, names)
+                    (pl_logic::logic::export::Request { docs, format: pl_logic::logic::export::Format::Pdf, pages: None, dest: std::path::PathBuf::from("/nonexistent/out"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false, replace: None }, names)
                 },
                 run: |p: &(pl_logic::logic::export::Request, Vec<(pl_format::ids::DocId, String)>)| pl_logic::logic::export::target_paths(&p.0, &p.1),
             }
@@ -1524,7 +1524,7 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-job", false));
                     let planner = pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default());
-                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0, 1]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false };
+                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0, 1]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false, replace: None };
                     (planner, docs[0], request)
                 },
                 run: |p: &(pl_logic::logic::export::ExportPlanner, pl_format::ids::DocId, pl_logic::logic::export::Request)| { let job = pl_logic::logic::export::ExportPlanner::job(&p.0, p.1, &p.2, p.2.dest.clone(), None, None, &|_| None); assert!(job.as_ref().is_ok_and(|j| j.pages.len() == 2)); job },
@@ -1534,7 +1534,7 @@ macro_rules! cases {
                     static F: std::sync::OnceLock<(pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>)> = std::sync::OnceLock::new();
                     let (store, blobs, _cpu, docs) = F.get_or_init(|| (include!("e10_catalogue.rs.in"))("export-text-skipped", false));
                     let planner = pl_logic::logic::export::ExportPlanner::new(store.clone(), std::sync::Arc::clone(blobs), pl_render::vector::FontSet::default());
-                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false };
+                    let request = pl_logic::logic::export::Request { docs: vec![docs[0]], format: pl_logic::logic::export::Format::Pdf, pages: Some(vec![0]), dest: std::path::PathBuf::from("/nonexistent/out.pdf"), dpi: pl_logic::logic::export::DEFAULT_DPI, keep_password: false, replace: None };
                     let _ = planner.job(docs[0], &request, request.dest.clone(), None, None, &|_| None);
                     planner
                 },

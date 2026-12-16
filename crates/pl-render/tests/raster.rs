@@ -272,7 +272,7 @@ fn job(dir: &Path, format: ExportFormat, pages: Vec<ExportPage>) -> ExportJob {
         fonts: FontSet::default(),
         format,
         dest: dir.join("notes.png"),
-        replace: true,
+        replace: None,
     }
 }
 

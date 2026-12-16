@@ -15,7 +15,7 @@
 use core::pin::Pin;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QVariant};
 use pl_format::ids::DocId;
 use pl_render::error::RenderError;
-use pl_render::export::{ExportJob, ExportedFile, export, export_rmdoc};
+use pl_render::export::{ExportJob, ExportedFile, FileIdentity, export, export_rmdoc};
 use pl_render::geom::PdfInfo;
 use pl_render::pool::RenderEvent;
 use pl_store::blobs::BlobCache;
@@ -107,6 +107,13 @@ pub mod qobject {
             dpi: i32,
             keep_password: bool,
         );
+        /// The user chose the file `dest` in a save dialog. `asked`: the dialog knew this very name,
+        /// so it asked before it named a file that exists: the next export of one document to `dest`
+        /// replaces the file that is there now, and no other (E15 re-review R1). Without `asked` (an
+        /// extension was added to the answer) an earlier yes for this name is forgotten.
+        #[qinvokable]
+        #[cxx_name = "fileChosen"]
+        fn file_chosen(self: Pin<&mut ExportController>, dest: &QString, asked: bool);
         /// Stops the running export.
         #[qinvokable]
         fn cancel(self: Pin<&mut ExportController>);
@@ -270,6 +277,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The files the user agreed to replace, by the name each had in the save dialog: at most one per
+/// name, until the export to that name starts.
+#[derive(Default)]
+struct Agreed(HashMap<PathBuf, FileIdentity>);
+
+impl Agreed {
+    /// The save dialog answered `dest`. Its yes counts only for the file that is there at this moment
+    /// (`asked`, and there is one); a later answer for the same name replaces this one.
+    fn chosen(&mut self, dest: PathBuf, asked: bool) {
+        match asked.then(|| FileIdentity::of(&dest)).flatten() {
+            Some(file) => self.0.insert(dest, file),
+            None => self.0.remove(&dest),
+        };
+    }
+
+    /// The file an export to `dest` may replace; asked once, for one export.
+    fn take(&mut self, dest: &Path) -> Option<FileIdentity> {
+        self.0.remove(dest)
+    }
+}
+
 /// Rust state behind `ExportController`.
 #[derive(Default)]
 pub struct ExportControllerRust {
@@ -284,6 +312,7 @@ pub struct ExportControllerRust {
     last_ticket: i32,
     waiting_doc: QString,
     waiting_name: QString,
+    agreed: Agreed,
     notifier: Option<GuiNotifier<ExportMsg>>,
     /// The running export's (or the last one's).
     control: Arc<Control>,
@@ -380,7 +409,10 @@ impl qobject::ExportController {
             return;
         }
         let request = match request_of(doc_ids, format, pages, dest, dpi, keep_password) {
-            Ok(request) => request,
+            Ok(mut request) => {
+                request.replace = self.as_mut().rust_mut().agreed.take(&request.dest);
+                request
+            }
             Err(error) => {
                 self.finish_now(error.message_id());
                 return;
@@ -419,6 +451,11 @@ impl qobject::ExportController {
                 });
             sender.send(ExportMsg::Finished(outcome));
         });
+    }
+
+    fn file_chosen(mut self: Pin<&mut Self>, dest: &QString, asked: bool) {
+        let dest = PathBuf::from(String::from(dest));
+        self.as_mut().rust_mut().agreed.chosen(dest, asked);
     }
 
     fn cancel(self: Pin<&mut Self>) {
@@ -906,7 +943,7 @@ impl Run {
             [] => None,
             [_, ..] if several => Some(self.request.dest.clone()),
             [one] => Some(one.path.clone()),
-            [first, ..] => first.path.parent().map(std::path::Path::to_path_buf),
+            [first, ..] => first.path.parent().map(Path::to_path_buf),
         };
         Written {
             place,
@@ -1026,9 +1063,10 @@ impl Run {
             self.fetch(doc, &missing, answers)?;
         }
         let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
-        // Only a single document's file was chosen in a save dialog (it asks before it names a file
-        // that exists); nothing in a folder is ever replaced (E15 review C1).
-        let replace = self.request.docs.len() == 1;
+        // Only a single document's file was chosen in a save dialog; nothing in a folder is ever
+        // replaced (E15 review C1).
+        let agreed = self.request.replace;
+        let replace = agreed.filter(|_| self.request.docs.len() == 1);
         let path = unpanicked(|| export_rmdoc(&files, &dest, replace))
             .map_err(|e| self.render_failure(&e))?;
         progress.done = progress.done.saturating_add(1);
@@ -1436,9 +1474,11 @@ mod tests {
             docs: docs.to_vec(),
             format,
             pages,
-            dest,
             dpi: crate::logic::export::DEFAULT_DPI,
             keep_password: true,
+            // What the save dialog's yes gives: the file that is there now.
+            replace: FileIdentity::of(&dest),
+            dest,
         }
     }
 
@@ -1581,8 +1621,50 @@ mod tests {
                 run_of(&core, request(&[doc.id], format, None, dest.clone()));
             assert_eq!(end(run), (true, "exported"));
             assert!(std::fs::read(&dest).unwrap().starts_with(magic));
+            // Not one that came, or was swapped for it, after the dialog (E15 re-review R1).
+            let late = root.path().join(format!("late.{}", format.extension()));
+            let came_later = request(&[doc.id], format, None, late.clone());
+            std::fs::write(&late, b"the user's own file").unwrap();
+            let swapped = request(&[doc.id], format, None, late.clone());
+            for request in [came_later, swapped] {
+                let other = root.path().join("other");
+                std::fs::write(&other, b"another file").unwrap();
+                std::fs::rename(&other, &late).unwrap();
+                let (run, _notifier, _wake, _) = run_of(&core, request);
+                assert_eq!(end(run), (true, "exported"));
+                assert!(std::fs::read(&late).unwrap() == b"another file");
+            }
+            assert!(
+                root.path()
+                    .join(format!("late (3).{}", format.extension()))
+                    .exists()
+            );
         }
         core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_yes_counts_once_for_the_name_and_the_file_it_was_given_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
+        std::fs::write(&a, b"a").unwrap();
+        let mut agreed = Agreed::default();
+        agreed.chosen(a.clone(), true);
+        agreed.chosen(b.clone(), true);
+        assert_eq!(agreed.take(&b), None, "there was no file to ask about");
+        assert_eq!(agreed.take(&a), FileIdentity::of(&a));
+        assert_eq!(agreed.take(&a), None, "for one export");
+        // The name was added to: the dialog asked about another one, an earlier yes is void.
+        agreed.chosen(a.clone(), true);
+        agreed.chosen(a.clone(), false);
+        assert_eq!(agreed.take(&a), None);
+        // Another answer for the same name: the file that is there then.
+        agreed.chosen(a.clone(), true);
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        agreed.chosen(a.clone(), true);
+        assert_eq!(agreed.take(&a), FileIdentity::of(&a));
+        assert!(agreed.0.is_empty());
     }
 
     #[test]

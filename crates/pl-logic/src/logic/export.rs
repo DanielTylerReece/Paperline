@@ -17,7 +17,9 @@ use pl_format::rm::file::RmFile;
 use pl_format::rm::scene::{ItemView, SceneView};
 use pl_format::template::{Template, TemplateEnv, TemplatePrim};
 use pl_render::error::RenderError;
-use pl_render::export::{AnchorOffset, ExportFormat, ExportJob, ExportPage, ExportedFile};
+use pl_render::export::{
+    AnchorOffset, ExportFormat, ExportJob, ExportPage, ExportedFile, FileIdentity,
+};
 use pl_render::geom::{
     Background, DocKey, FileRef, PageDescriptor, PdfInfo, TemplateRef, describe_pages,
 };
@@ -102,6 +104,9 @@ pub struct Request {
     pub dpi: u32,
     /// Keep the source's password protection (PDF, EXP-03).
     pub keep_password: bool,
+    /// The file at `dest` the user agreed to replace in the save dialog (one document as a PDF or a
+    /// `.rmdoc`); `None` when nobody was asked: then no file is replaced.
+    pub replace: Option<FileIdentity>,
 }
 
 /// Why a request was refused.
@@ -137,7 +142,8 @@ impl RequestError {
 
 /// Checks what the dialog sent (`ExportController.start`): document ids, format, page numbers
 /// (0-based; empty for all), destination, resolution (0 for the default) and the password choice.
-/// The selection is measured before anything is copied.
+/// The selection is measured before anything is copied. The request replaces no file: the caller adds
+/// the save dialog's yes, if there was one ([`Request::replace`]).
 ///
 /// # Errors
 ///
@@ -196,6 +202,7 @@ pub fn parse_request(
         dest,
         dpi,
         keep_password,
+        replace: None,
     })
 }
 
@@ -946,9 +953,9 @@ impl ExportPlanner {
             fonts: self.fonts.clone(),
             format,
             dest,
-            // Only a single document's file was chosen in a save dialog, which asks before it names
-            // a file that exists; nobody is asked about the files in a folder (E15 review C1).
-            replace: req.docs.len() == 1 && req.format == Format::Pdf,
+            // Only a single document's file was chosen in a save dialog; nobody is asked about the
+            // files in a folder (E15 review C1).
+            replace: req.replace.filter(|_| req.docs.len() == 1),
         })
     }
 

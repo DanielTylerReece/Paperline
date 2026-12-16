@@ -41,6 +41,7 @@ use crate::geom::PageDescriptor;
 use crate::pens::PenRegistry;
 use crate::vector::text::Fonts;
 use crate::vector::{FontSet, TextLine};
+pub use place::FileIdentity;
 use raster::PageFormat;
 
 /// One page to draw: its description, ink, template, typed text and image assets.
@@ -90,10 +91,11 @@ pub struct ExportJob {
     pub format: ExportFormat,
     /// The output file (PDF), or the name the per-page files are numbered from (PNG, SVG).
     pub dest: PathBuf,
-    /// PDF only: a file at `dest` is replaced. Set it only when the user agreed to replace that
-    /// very file (a save dialog's answer); otherwise a taken name is never replaced, the export
-    /// takes the next free one. PNG and SVG never replace a file, whatever this says.
-    pub replace: bool,
+    /// PDF only: the file the user agreed to replace (a save dialog's answer, [`FileIdentity::of`]
+    /// at that moment). It is replaced if it is still the file at `dest` when the export is
+    /// complete; any other file there is not: the export takes the next free name. PNG and SVG never
+    /// replace a file, whatever this says.
+    pub replace: Option<FileIdentity>,
 }
 
 /// An export format.
@@ -210,7 +212,7 @@ pub fn render_page_cpu(
 ///
 /// Files are written to new `.part` files and named only once all are written, so a failed or
 /// cancelled export leaves no new file. A file that exists is never replaced, also not one that
-/// appears while the export draws, except a PDF's `job.dest` with [`ExportJob::replace`]: a taken
+/// appears while the export draws, except the very file [`ExportJob::replace`] names, for a PDF: a taken
 /// name moves the PDF to `<stem> (2).pdf` (or the next free number) and the pages of a PNG or SVG
 /// export, all together, to `<stem> (2)-<NNN>`. The returned paths are the ones written.
 /// `progress(done, total)` follows each page; `cancel` is checked before each page (for PDF also
@@ -248,9 +250,9 @@ pub fn export(
 /// bundle at `dest` (spec §8.10, EXP-05): the files' bytes unchanged, through
 /// `pl_format::rmdoc`; the path written. Before anything is read, the total size and count are
 /// checked against the bundle format's limits (2 GiB, 100,000 files); the bundle is written to a
-/// new `.part` file and named once complete: over an earlier file at `dest` only with `replace`
-/// (the user agreed to replace that very file), else under the next free name (`<stem> (2).rmdoc`,
-/// …). It reads and writes files on the caller's thread: never call it on the GUI thread.
+/// new `.part` file and named once complete: over the file at `dest` only when that is still
+/// `replace`, the one the user agreed to replace, else under the next free name
+/// (`<stem> (2).rmdoc`, …). It reads and writes files on the caller's thread: never call it on the GUI thread.
 ///
 /// # Errors
 ///
@@ -260,7 +262,7 @@ pub fn export(
 pub fn export_rmdoc(
     files: &[(String, PathBuf)],
     dest: &Path,
-    replace: bool,
+    replace: Option<FileIdentity>,
 ) -> Result<PathBuf, RenderError> {
     rmdoc::write(files, dest, replace)
 }

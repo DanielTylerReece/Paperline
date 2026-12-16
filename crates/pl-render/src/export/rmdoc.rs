@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use pl_format::ids::FormatError;
 
 use crate::error::RenderError;
-use crate::export::place::Part;
+use crate::export::place::{FileIdentity, Part};
 
 /// Most files in one bundle: `pl_format::rmdoc`'s crate-private `MAX_ENTRIES` (repeated here so
 /// an oversized document is refused before anything is read).
@@ -36,7 +36,7 @@ const MAX_TOTAL_BYTES: u64 = 1 << 31;
 pub(crate) fn write(
     files: &[(String, PathBuf)],
     dest: &Path,
-    replace: bool,
+    replace: Option<FileIdentity>,
 ) -> Result<PathBuf, RenderError> {
     if dest.file_name().is_none() {
         return Err(RenderError::MuPdf(
@@ -66,11 +66,7 @@ pub(crate) fn write(
     let (part, mut file) = Part::create(dest)?;
     file.write_all(&zip)?;
     file.sync_all()?;
-    if replace {
-        part.replace(dest)
-    } else {
-        part.place(dest)
-    }
+    part.finish(dest, replace)
 }
 
 /// Refuses `count` files of the given sizes when they pass the bundle limits, before anything is
@@ -107,7 +103,7 @@ mod tests {
         let many: Vec<(String, PathBuf)> = (0..=MAX_ENTRIES)
             .map(|i| (format!("d/{i}"), dir.path().join("absent")))
             .collect();
-        let err = write(&many, &dest, true).unwrap_err();
+        let err = write(&many, &dest, None).unwrap_err();
         assert!(
             matches!(err, RenderError::Format(FormatError::TooLarge)),
             "{err:?}"
@@ -119,7 +115,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_TOTAL_BYTES + 1)
             .unwrap();
-        let err = write(&[("d/huge.pdf".to_owned(), huge)], &dest, true).unwrap_err();
+        let err = write(&[("d/huge.pdf".to_owned(), huge)], &dest, None).unwrap_err();
         assert!(
             matches!(err, RenderError::Format(FormatError::TooLarge)),
             "{err:?}"
@@ -140,7 +136,7 @@ mod tests {
                 ("ok".to_owned(), file),
             ],
             &dest,
-            true,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -148,6 +144,6 @@ mod tests {
             "{err:?}"
         );
         assert!(!dest.exists());
-        assert!(write(&[], Path::new("/"), true).is_err(), "no file name");
+        assert!(write(&[], Path::new("/"), None).is_err(), "no file name");
     }
 }

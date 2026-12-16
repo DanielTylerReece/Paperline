@@ -2,8 +2,8 @@
 //! Where an export's files go (E15 review C1): each is written beside its destination as a new
 //! `.part` file and gets its name once it is complete. A file that exists is never replaced, also
 //! not one that appears while the export draws, unless the caller has the user's yes for that very
-//! file ([`Part::replace`]): a taken name moves the output to the next free one, `notes (2).pdf`,
-//! and a page set moves there as a whole, `notes (2)-001.png`, `notes (2)-002.png`.
+//! file ([`FileIdentity`], not just its name): a taken name moves the output to the next free one,
+//! `notes (2).pdf`, and a page set moves there as a whole, `notes (2)-001.png`, `notes (2)-002.png`.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,9 +24,44 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::error::RenderError;
+
+/// One very file on disk, whatever its name: what the user's yes to "replace it?" is about. Taken
+/// when the save dialog answers, and compared just before the export replaces anything (E15
+/// re-review R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    device: u64,
+    inode: u64,
+    /// When the file was made: a file system may give the inode of a deleted file to the next new
+    /// one. Where none is recorded the time of its last change stands in (seconds, nanoseconds), so
+    /// a file changed since then counts as another one: the safe side.
+    made: Result<SystemTime, (i64, i64)>,
+}
+
+impl FileIdentity {
+    /// The file at `path`, if there is one a save dialog asks about before it is replaced: a regular
+    /// file, or a symbolic link to one (then the link itself, which is what gets replaced; its
+    /// target stays). `None` for anything else, also for a link that leads nowhere: a dialog follows
+    /// it, finds no file and asks nothing.
+    pub fn of(path: &Path) -> Option<FileIdentity> {
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let entry = std::fs::symlink_metadata(path).ok()?;
+        Some(FileIdentity {
+            device: entry.dev(),
+            inode: entry.ino(),
+            made: entry
+                .created()
+                .map_err(|_| (entry.ctime(), entry.ctime_nsec())),
+        })
+    }
+}
 
 /// A file this export created: first its `.part`, later the name it got. Dropping it removes the
 /// file (an error, a cancel, a panic), unless [`Part::keep`] was called.
@@ -70,9 +105,24 @@ impl Part {
         }
     }
 
-    /// Gives the file the name `dest` and keeps it, replacing a file that has the name: only with
-    /// the user's yes for exactly `dest`.
-    pub(crate) fn replace(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
+    /// Names the complete file `dest` and keeps it; its path. A file that has the name is replaced
+    /// only when it is `agreed`, the one the user said yes to; beside any other (one that came
+    /// since, one swapped for another) the export takes the next free name.
+    pub(crate) fn finish(
+        self,
+        dest: &Path,
+        agreed: Option<FileIdentity>,
+    ) -> Result<PathBuf, RenderError> {
+        // Looked at immediately before the rename: what is left is the instant between the two.
+        if agreed.is_some() && FileIdentity::of(dest) == agreed {
+            self.replace(dest)
+        } else {
+            self.place(dest)
+        }
+    }
+
+    /// Gives the file the name `dest` and keeps it, replacing the file that has the name.
+    fn replace(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
         if let Some(at) = &self.at {
             std::fs::rename(at, dest)?;
         }
@@ -82,7 +132,7 @@ impl Part {
 
     /// Gives the file the name `dest`, or the next free one (`<stem> (2).<extension>`, …), and
     /// keeps it; its path.
-    pub(crate) fn place(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
+    fn place(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
         let stem = dest.file_stem().ok_or_else(no_file_name)?;
         let (base, mut n) = numbered(stem);
         loop {
@@ -222,6 +272,11 @@ fn place_pages_past(
 /// The numbers of the sets `base`, `base (2)`, … that have a page file (`…-<digits>.<extension>`)
 /// in `dest`'s folder. A folder that cannot be listed has none: the names themselves are still
 /// never replaced.
+///
+/// Names are compared letter for letter, also on a disk that ignores case (FAT, exFAT, some network
+/// disks). There a set `notes-001.png`, … may land beside pages named `Notes-004.png`: accepted
+/// (controller ruling, E15 re-review R8). Nothing is replaced: the disk itself says a name is taken,
+/// whatever its case, and the set moves on.
 fn taken_sets(dest: &Path, base: &OsStr, extension: &str) -> HashSet<u64> {
     let dir = match dest.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -305,7 +360,8 @@ mod tests {
         assert_eq!(part(&dest, b"one").place(&dest).unwrap(), dest);
         let second = part(&dest, b"two").place(&dest).unwrap();
         assert_eq!(second, dir.path().join("a (2).pdf"));
-        assert_eq!(part(&dest, b"three").replace(&dest).unwrap(), dest);
+        let agreed = FileIdentity::of(&dest);
+        assert_eq!(part(&dest, b"three").finish(&dest, agreed).unwrap(), dest);
         assert_eq!(std::fs::read(&dest).unwrap(), b"three");
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
         assert_eq!(names(dir.path()), ["a (2).pdf", "a.pdf"]);
@@ -316,6 +372,44 @@ mod tests {
             part(&bare, b"x").place(&bare).unwrap(),
             dir.path().join("README (2)")
         );
+    }
+
+    #[test]
+    fn a_yes_is_for_one_very_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.pdf");
+        assert_eq!(FileIdentity::of(&dest), None, "nothing there");
+        assert_eq!(FileIdentity::of(dir.path()), None, "a folder");
+        std::fs::write(&dest, b"one").unwrap();
+        let agreed = FileIdentity::of(&dest).unwrap();
+        // Its bytes may change and its name too: it stays the same file.
+        std::fs::write(&dest, b"one, changed").unwrap();
+        if agreed.made.is_ok() {
+            assert_eq!(FileIdentity::of(&dest), Some(agreed));
+        }
+        let agreed = FileIdentity::of(&dest).unwrap();
+        // Another file with the same inode: a file system gives a freed one away again.
+        for made in [
+            Ok(SystemTime::UNIX_EPOCH),
+            Err((0, 0)),
+            agreed
+                .made
+                .map(|t| t + std::time::Duration::from_nanos(100))
+                .map_err(|(s, ns)| (s, ns + 1)),
+        ] {
+            let reused = FileIdentity { made, ..agreed };
+            assert_ne!(reused, agreed);
+            let got = part(&dest, b"x").finish(&dest, Some(reused)).unwrap();
+            assert_ne!(got, dest);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"one, changed");
+        }
+        // The file went away: its name is free, nothing is replaced.
+        std::fs::remove_file(&dest).unwrap();
+        assert_eq!(part(&dest, b"y").finish(&dest, Some(agreed)).unwrap(), dest);
+        // The one just written is not the one agreed to, whatever its inode.
+        let second = part(&dest, b"z").finish(&dest, Some(agreed)).unwrap();
+        assert_ne!(second, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"y");
     }
 
     #[test]

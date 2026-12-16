@@ -793,7 +793,7 @@ macro_rules! cases {
                         rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::pen_page(10, 15, 20, 50))),
                         template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Png { dpi: 72 }, dest: dir.path().join("notes.png"), replace: true };
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Png { dpi: 72 }, dest: dir.path().join("notes.png"), replace: None };
                     (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
                 },
                 run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
@@ -807,7 +807,7 @@ macro_rules! cases {
                         rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::pen_page(10, 15, 20, 50))),
                         template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Svg, dest: dir.path().join("notes.svg"), replace: true };
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Svg, dest: dir.path().join("notes.svg"), replace: None };
                     (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
                 },
                 run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
@@ -825,7 +825,11 @@ macro_rules! cases {
                         rm_bytes: Some(std::sync::Arc::from(pl_format::fixtures::dense_page(1, 1000))),
                         template: None, text: Vec::new(), hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("notes.pdf"), replace: true };
+                    // A file the user agreed to replace.
+                    let dest = dir.path().join("notes.pdf");
+                    std::fs::write(&dest, b"synthetic").unwrap();
+                    let replace = pl_render::export::FileIdentity::of(&dest);
+                    let job = pl_render::export::ExportJob { source_pdf: None, password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest, replace };
                     (dir, job, pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false))
                 },
                 run: |s: &(tempfile::TempDir, pl_render::export::ExportJob, pl_render::pens::PenRegistry, std::sync::atomic::AtomicBool)| pl_render::export::export(&s.1, &s.2, &|_, _| {}, &s.3),
@@ -844,7 +848,7 @@ macro_rules! cases {
                         text: vec![pl_render::vector::TextLine { x: -400.0, baseline_y: 1200.0, size_px: 48.0, font: pl_render::vector::FontFace::PlexRegular, text: "Synthetic typed line".to_owned(), strike: false }],
                         hide_template: false, anchors: Vec::new(), images: Vec::new(),
                     };
-                    let job = pl_render::export::ExportJob { source_pdf: Some(src), password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("out.pdf"), replace: true };
+                    let job = pl_render::export::ExportJob { source_pdf: Some(src), password: None, keep_password: false, pages: vec![page], fonts: pl_render::vector::FontSet::default(), format: pl_render::export::ExportFormat::Pdf, dest: dir.path().join("out.pdf"), replace: None };
                     let (pens, cancel) = (pl_render::pens::PenRegistry::builtin(), std::sync::atomic::AtomicBool::new(false));
                     pl_render::export::export(&job, &pens, &|_, _| {}, &cancel).unwrap();
                     (dir, job, pens, cancel)
@@ -863,9 +867,16 @@ macro_rules! cases {
                         (name.clone(), p)
                     }).collect();
                     let dest = dir.path().join("Notebook.rmdoc");
-                    (dir, files, dest)
+                    std::fs::write(&dest, b"synthetic").unwrap();
+                    let replace = pl_render::export::FileIdentity::of(&dest);
+                    (dir, files, dest, replace)
                 },
-                run: |s: &(tempfile::TempDir, Vec<(String, std::path::PathBuf)>, std::path::PathBuf)| pl_render::export::export_rmdoc(&s.1, &s.2, true),
+                run: |s: &(tempfile::TempDir, Vec<(String, std::path::PathBuf)>, std::path::PathBuf, Option<pl_render::export::FileIdentity>)| pl_render::export::export_rmdoc(&s.1, &s.2, s.3),
+            }
+            // The identity of one existing file (two stat calls).
+            export_file_identity_of => pl_render::export::FileIdentity::of {
+                setup: { let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("notes.pdf"); std::fs::write(&path, b"synthetic").unwrap(); (dir, path) },
+                run: |s: &(tempfile::TempDir, std::path::PathBuf)| pl_render::export::FileIdentity::of(&s.1),
             }
             // --- end c10 ---
             // --- c11: goldens and calibration ---
