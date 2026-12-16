@@ -680,7 +680,10 @@ impl Run {
         }
         if self.request.format == Format::Rmdoc {
             let files = planner.rmdoc_files(doc).map_err(|e| plan_error_id(&e))?;
-            let written = self.on_background(move || export_rmdoc(&files, &dest).map(|()| dest));
+            // Only a single document's file was chosen in a save dialog (it asks before it names a
+            // file that exists); nothing in a folder is ever replaced (E15 review C1).
+            let replace = self.request.docs.len() == 1;
+            let written = self.on_background(move || export_rmdoc(&files, &dest, replace));
             let path = written.map_err(|e| self.render_failure(&e))?;
             progress.done = progress.done.saturating_add(1);
             self.send_progress(progress, name);
@@ -1174,6 +1177,86 @@ mod tests {
         written.sort();
         assert_eq!(written.len(), 3, "one PNG per page: {written:?}");
         assert!(written.iter().all(|n| n.ends_with(".png")));
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The document's name in the library.
+    fn name_of(core: &Core, doc: DocId) -> String {
+        name_in(&core.sync.store().unwrap().snapshot(), doc)
+    }
+
+    #[test]
+    fn a_folder_export_never_replaces_a_file_that_is_there() {
+        // E15 review C1: nobody was asked about the files in the folder.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let (a, b) = (notebook(101, 1, false), notebook(102, 1, false));
+        install(&core, "mine", &[a.clone(), b.clone()], &[]);
+        let (name_a, name_b) = (name_of(&core, a.id), name_of(&core, b.id));
+        for format in [Format::Pdf, Format::Rmdoc, Format::Png] {
+            let out = root.path().join(format.as_str());
+            std::fs::create_dir(&out).unwrap();
+            let ext = format.extension();
+            let page = if format == Format::Png { "-001" } else { "" };
+            let mine = out.join(format!("{name_a}{page}.{ext}"));
+            std::fs::write(&mine, b"the user's own file").unwrap();
+            let (run, _notifier, _wake, _) =
+                run_of(&core, request(&[a.id, b.id], format, None, out.clone()));
+            assert_eq!(run.run(), (true, "exported"));
+            assert!(
+                std::fs::read(&mine).unwrap() == b"the user's own file",
+                "{format:?}"
+            );
+            let mut want = vec![
+                format!("{name_a}{page}.{ext}"),
+                format!("{name_a} (2){page}.{ext}"),
+                format!("{name_b}{page}.{ext}"),
+            ];
+            want.sort();
+            assert_eq!(names(&out), want);
+        }
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_single_document_replaces_only_the_file_the_save_dialog_named() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = notebook(103, 2, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // PNG: the dialog asked about notes.png; the pages are notes-001.png and notes-002.png.
+        std::fs::write(out.join("notes-001.png"), b"the user's own file").unwrap();
+        let (run, _notifier, _wake, _) = run_of(
+            &core,
+            request(&[doc.id], Format::Png, None, out.join("notes.png")),
+        );
+        assert_eq!(run.run(), (true, "exported"));
+        assert_eq!(
+            names(&out),
+            ["notes (2)-001.png", "notes (2)-002.png", "notes-001.png"]
+        );
+        assert!(std::fs::read(out.join("notes-001.png")).unwrap() == b"the user's own file");
+        // PDF and .rmdoc: the file the dialog asked about is replaced.
+        for (format, magic) in [(Format::Pdf, &b"%PDF"[..]), (Format::Rmdoc, &b"PK"[..])] {
+            let dest = root.path().join(format!("one.{}", format.extension()));
+            std::fs::write(&dest, b"an earlier export").unwrap();
+            let (run, _notifier, _wake, _) =
+                run_of(&core, request(&[doc.id], format, None, dest.clone()));
+            assert_eq!(run.run(), (true, "exported"));
+            assert!(std::fs::read(&dest).unwrap().starts_with(magic));
+        }
         core.shutdown(Duration::from_millis(500));
     }
 

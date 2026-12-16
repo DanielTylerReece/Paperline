@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Where an export's files go (E15 review C1): each is written beside its destination as a new
+//! `.part` file and gets its name once it is complete. A file that exists is never replaced, also
+//! not one that appears while the export draws, unless the caller has the user's yes for that very
+//! file ([`Part::replace`]): a taken name moves the output to the next free one, `notes (2).pdf`,
+//! and a page set moves there as a whole, `notes (2)-001.png`, `notes (2)-002.png`.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use crate::error::RenderError;
+
+/// A file this export created: first its `.part`, later the name it got. Dropping it removes the
+/// file (an error, a cancel, a panic), unless [`Part::keep`] was called.
+pub(crate) struct Part {
+    /// Where the file is now; `None` once it is kept.
+    at: Option<PathBuf>,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if let Some(at) = &self.at {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+}
+
+/// The error for a destination that names no file.
+fn no_file_name() -> RenderError {
+    RenderError::MuPdf("the export destination has no file name".into())
+}
+
+impl Part {
+    /// A new, empty file beside `dest`: `<name>.part`, or `<name>.2.part`, `<name>.3.part`, …
+    /// while that exists (a browser names an unfinished download the same way: it is never opened
+    /// or replaced).
+    pub(crate) fn create(dest: &Path) -> Result<(Part, File), RenderError> {
+        let name = dest.file_name().ok_or_else(no_file_name)?;
+        let mut n = 1_u64;
+        loop {
+            let mut part = name.to_owned();
+            if n > 1 {
+                part.push(format!(".{n}"));
+            }
+            part.push(".part");
+            let at = dest.with_file_name(part);
+            match OpenOptions::new().write(true).create_new(true).open(&at) {
+                Ok(file) => return Ok((Part { at: Some(at) }, file)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Gives the file the name `dest` and keeps it, replacing a file that has the name: only with
+    /// the user's yes for exactly `dest`.
+    pub(crate) fn replace(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
+        if let Some(at) = &self.at {
+            std::fs::rename(at, dest)?;
+        }
+        self.at = None;
+        Ok(dest.to_path_buf())
+    }
+
+    /// Gives the file the name `dest`, or the next free one (`<stem> (2).<extension>`, …), and
+    /// keeps it; its path.
+    pub(crate) fn place(mut self, dest: &Path) -> Result<PathBuf, RenderError> {
+        let stem = dest.file_stem().ok_or_else(no_file_name)?;
+        let (base, mut n) = numbered(stem);
+        loop {
+            let mut name = with_number(&base, n);
+            if let Some(extension) = dest.extension() {
+                name.push(".");
+                name.push(extension);
+            }
+            let path = dest.with_file_name(name);
+            match self.rename_new(&path) {
+                Ok(()) => {
+                    self.at = None;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Gives the file the name `to` unless something has that name (`AlreadyExists`): decided by
+    /// the file system in one step, so a name taken a moment ago is seen.
+    fn rename_new(&mut self, to: &Path) -> io::Result<()> {
+        let Some(from) = &self.at else {
+            return Ok(());
+        };
+        match std::fs::hard_link(from, to) {
+            Ok(()) => {
+                // Two names for one file: the old one goes.
+                if let Some(old) = self.at.replace(to.to_path_buf()) {
+                    let _ = std::fs::remove_file(old);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+            // No hard links here (FAT, exFAT, some network and FUSE file systems).
+            Err(_) => self.rename_over_placeholder(to),
+        }
+    }
+
+    /// [`Part::rename_new`] without hard links: `to` is created as a new empty file, which fails
+    /// when it exists, and the file is renamed over that placeholder of its own.
+    fn rename_over_placeholder(&mut self, to: &Path) -> io::Result<()> {
+        let Some(from) = &self.at else {
+            return Ok(());
+        };
+        drop(OpenOptions::new().write(true).create_new(true).open(to)?);
+        match std::fs::rename(from, to) {
+            Ok(()) => {
+                self.at = Some(to.to_path_buf());
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(to);
+                Err(e)
+            }
+        }
+    }
+
+    /// The file stays; its path.
+    fn keep(mut self) -> PathBuf {
+        self.at.take().unwrap_or_default()
+    }
+}
+
+/// `stem` without a trailing ` (<n>)` (n from 2, as this module writes it), and its number; a stem
+/// without one is number 1. So the name after `notes (2)` is `notes (3)`.
+fn numbered(stem: &OsStr) -> (OsString, u64) {
+    let split = || {
+        let (base, rest) = stem.to_str()?.strip_suffix(')')?.rsplit_once(" (")?;
+        let n: u32 = rest.parse().ok()?;
+        (n >= 2 && rest == n.to_string() && !base.is_empty())
+            .then(|| (OsString::from(base), u64::from(n)))
+    };
+    split().unwrap_or_else(|| (stem.to_owned(), 1))
+}
+
+/// `base`, or `base (n)` from 2 on.
+fn with_number(base: &OsStr, n: u64) -> OsString {
+    let mut name = base.to_owned();
+    if n > 1 {
+        name.push(format!(" ({n})"));
+    }
+    name
+}
+
+/// Names the page files `parts` (in page order) `<stem>-<NNN>.<extension>` in `dest`'s folder,
+/// `NNN` the 1-based page number with at least `digits` digits, and keeps them; their paths. When
+/// any `<stem>-<digits>.<extension>` exists the whole set takes the next free `<stem> (2)`, `(3)`,
+/// …: never a mix with the pages of another export. On an error every part is removed.
+pub(crate) fn place_pages(
+    parts: Vec<Part>,
+    dest: &Path,
+    extension: &str,
+    digits: usize,
+) -> Result<Vec<PathBuf>, RenderError> {
+    let stem = dest
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(no_file_name)?;
+    let (base, first) = numbered(stem);
+    let taken = taken_sets(dest, &base, extension);
+    place_pages_past(parts, dest, extension, digits, (base, first), taken)
+}
+
+/// [`place_pages`] for the sets `base`, `base (2)`, … from number `n` on, of which `taken` exist
+/// as far as is known: one that turns out to be taken (a file that came since) is skipped too.
+fn place_pages_past(
+    mut parts: Vec<Part>,
+    dest: &Path,
+    extension: &str,
+    digits: usize,
+    (base, mut n): (OsString, u64),
+    taken: HashSet<u64>,
+) -> Result<Vec<PathBuf>, RenderError> {
+    'sets: loop {
+        while taken.contains(&n) {
+            n += 1;
+        }
+        for (i, part) in parts.iter_mut().enumerate() {
+            let mut name = with_number(&base, n);
+            name.push(format!("-{:0digits$}.{extension}", i + 1));
+            match part.rename_new(&dest.with_file_name(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // The pages named so far move on with the rest.
+                    n += 1;
+                    continue 'sets;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(parts.into_iter().map(Part::keep).collect());
+    }
+}
+
+/// The numbers of the sets `base`, `base (2)`, … that have a page file (`…-<digits>.<extension>`)
+/// in `dest`'s folder. A folder that cannot be listed has none: the names themselves are still
+/// never replaced.
+fn taken_sets(dest: &Path, base: &OsStr, extension: &str) -> HashSet<u64> {
+    let dir = match dest.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (stem, page) = name
+                .to_str()?
+                .strip_suffix(extension)?
+                .strip_suffix('.')?
+                .rsplit_once('-')?;
+            if page.is_empty() || !page.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (of, n) = numbered(OsStr::new(stem));
+            (of == base).then_some(n)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn part(dest: &Path, bytes: &[u8]) -> Part {
+        let (part, mut file) = Part::create(dest).unwrap();
+        file.write_all(bytes).unwrap();
+        part
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_trailing_number_is_counted_on() {
+        for (stem, base, n) in [
+            ("notes", "notes", 1),
+            ("notes (2)", "notes", 2),
+            ("notes (41)", "notes", 41),
+            ("notes (2) (3)", "notes (2)", 3),
+            // Not written by this module: a name like any other.
+            ("notes (1)", "notes (1)", 1),
+            ("notes (02)", "notes (02)", 1),
+            ("notes(2)", "notes(2)", 1),
+            ("notes (x)", "notes (x)", 1),
+            ("notes (99999999999)", "notes (99999999999)", 1),
+            (" (2)", " (2)", 1),
+            ("", "", 1),
+        ] {
+            let got = numbered(OsStr::new(stem));
+            assert_eq!(got, (OsString::from(base), n), "{stem:?}");
+            assert_eq!(with_number(&got.0, got.1), OsString::from(stem));
+        }
+    }
+
+    #[test]
+    fn a_destination_without_a_file_name_is_refused() {
+        assert!(Part::create(Path::new("/")).is_err());
+        assert!(place_pages(Vec::new(), Path::new("/"), "png", 3).is_err());
+    }
+
+    #[test]
+    fn a_dropped_part_is_removed_and_a_placed_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.pdf");
+        drop(part(&dest, b"one"));
+        assert!(names(dir.path()).is_empty());
+        assert_eq!(part(&dest, b"one").place(&dest).unwrap(), dest);
+        let second = part(&dest, b"two").place(&dest).unwrap();
+        assert_eq!(second, dir.path().join("a (2).pdf"));
+        assert_eq!(part(&dest, b"three").replace(&dest).unwrap(), dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"three");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert_eq!(names(dir.path()), ["a (2).pdf", "a.pdf"]);
+        // A name without an extension.
+        let bare = dir.path().join("README");
+        std::fs::write(&bare, b"mine").unwrap();
+        assert_eq!(
+            part(&bare, b"x").place(&bare).unwrap(),
+            dir.path().join("README (2)")
+        );
+    }
+
+    #[test]
+    fn a_dangling_link_is_a_taken_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.pdf");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dest).unwrap();
+        assert_eq!(
+            part(&dest, b"x").place(&dest).unwrap(),
+            dir.path().join("a (2).pdf")
+        );
+        assert!(!dir.path().join("nowhere").exists());
+    }
+
+    #[test]
+    fn a_file_system_without_hard_links_never_replaces_a_file_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, free) = (dir.path().join("mine.pdf"), dir.path().join("free.pdf"));
+        std::fs::write(&mine, b"mine").unwrap();
+        let mut p = part(&mine, b"new");
+        assert_eq!(
+            p.rename_over_placeholder(&mine).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        p.rename_over_placeholder(&free).unwrap();
+        assert_eq!(p.keep(), free);
+        assert_eq!(std::fs::read(&free).unwrap(), b"new");
+        assert_eq!(names(dir.path()), ["free.pdf", "mine.pdf"]);
+        // A rename that fails takes its placeholder away again.
+        let mut gone = part(&mine, b"lost");
+        std::fs::remove_file(dir.path().join("mine.pdf.part")).unwrap();
+        assert!(
+            gone.rename_over_placeholder(&dir.path().join("x.pdf"))
+                .is_err()
+        );
+        assert_eq!(names(dir.path()), ["free.pdf", "mine.pdf"]);
+    }
+
+    #[test]
+    fn a_page_name_taken_after_the_folder_was_listed_moves_the_whole_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("notes.png");
+        std::fs::write(dir.path().join("notes-002.png"), b"came since").unwrap();
+        std::fs::write(dir.path().join("notes (2)-003.png"), b"came since").unwrap();
+        let parts = (1..=3)
+            .map(|i| part(&dir.path().join(format!("p{i}")), &[i]))
+            .collect();
+        // As listed a moment ago: no set yet.
+        let set = (OsString::from("notes"), 1);
+        let paths = place_pages_past(parts, &dest, "png", 3, set, HashSet::new()).unwrap();
+        let want: Vec<PathBuf> = (1..=3)
+            .map(|i| dir.path().join(format!("notes (3)-00{i}.png")))
+            .collect();
+        assert_eq!(paths, want);
+        for (i, path) in (1..=3_u8).zip(&paths) {
+            assert_eq!(std::fs::read(path).unwrap(), [i], "page order");
+        }
+        assert_eq!(
+            names(dir.path()),
+            [
+                "notes (2)-003.png",
+                "notes (3)-001.png",
+                "notes (3)-002.png",
+                "notes (3)-003.png",
+                "notes-002.png"
+            ]
+        );
+    }
+}

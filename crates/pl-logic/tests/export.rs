@@ -127,7 +127,7 @@ fn rmdoc_entries_are_the_cached_files_byte_for_byte() {
     let planner = ExportPlanner::new(r.store.clone(), r.blobs.clone(), FontSet::default());
     let files = planner.rmdoc_files(r.notebook).unwrap();
     let dest = r.out.join("notes.rmdoc");
-    export_rmdoc(&files, &dest).unwrap();
+    export_rmdoc(&files, &dest, false).unwrap();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
     for (name, path) in &files {
         let mut entry = zip.by_name(name).unwrap();

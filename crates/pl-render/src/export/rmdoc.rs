@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use pl_format::ids::FormatError;
 
 use crate::error::RenderError;
+use crate::export::place::Part;
 
 /// Most files in one bundle: `pl_format::rmdoc`'s crate-private `MAX_ENTRIES` (repeated here so
 /// an oversized document is refused before anything is read).
@@ -32,7 +33,11 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_TOTAL_BYTES: u64 = 1 << 31;
 
 /// See `crate::export::export_rmdoc`.
-pub(crate) fn write(files: &[(String, PathBuf)], dest: &Path) -> Result<(), RenderError> {
+pub(crate) fn write(
+    files: &[(String, PathBuf)],
+    dest: &Path,
+    replace: bool,
+) -> Result<PathBuf, RenderError> {
     if dest.file_name().is_none() {
         return Err(RenderError::MuPdf(
             "the export destination has no file name".into(),
@@ -57,20 +62,15 @@ pub(crate) fn write(files: &[(String, PathBuf)], dest: &Path) -> Result<(), Rend
     }
     let zip = pl_format::rmdoc::write_rmdoc(&entries)?;
     drop(entries);
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let written = (|| -> Result<(), RenderError> {
-        let mut file = std::fs::File::create(&part)?;
-        file.write_all(&zip)?;
-        file.sync_all()?;
-        std::fs::rename(&part, dest)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
+    // Removed again if anything below fails.
+    let (part, mut file) = Part::create(dest)?;
+    file.write_all(&zip)?;
+    file.sync_all()?;
+    if replace {
+        part.replace(dest)
+    } else {
+        part.place(dest)
     }
-    written
 }
 
 /// Refuses `count` files of the given sizes when they pass the bundle limits, before anything is
@@ -107,7 +107,7 @@ mod tests {
         let many: Vec<(String, PathBuf)> = (0..=MAX_ENTRIES)
             .map(|i| (format!("d/{i}"), dir.path().join("absent")))
             .collect();
-        let err = write(&many, &dest).unwrap_err();
+        let err = write(&many, &dest, true).unwrap_err();
         assert!(
             matches!(err, RenderError::Format(FormatError::TooLarge)),
             "{err:?}"
@@ -119,7 +119,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_TOTAL_BYTES + 1)
             .unwrap();
-        let err = write(&[("d/huge.pdf".to_owned(), huge)], &dest).unwrap_err();
+        let err = write(&[("d/huge.pdf".to_owned(), huge)], &dest, true).unwrap_err();
         assert!(
             matches!(err, RenderError::Format(FormatError::TooLarge)),
             "{err:?}"
@@ -140,6 +140,7 @@ mod tests {
                 ("ok".to_owned(), file),
             ],
             &dest,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -147,6 +148,6 @@ mod tests {
             "{err:?}"
         );
         assert!(!dest.exists());
-        assert!(write(&[], Path::new("/")).is_err(), "no file name");
+        assert!(write(&[], Path::new("/"), true).is_err(), "no file name");
     }
 }

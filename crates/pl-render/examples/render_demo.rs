@@ -291,6 +291,7 @@ fn main() -> ExitCode {
                 fonts: FontSet::default(),
                 format,
                 dest: dest.clone(),
+                replace: true,
             };
             let files = match export(&job, &pens, &|_, _| {}, &cancel) {
                 Ok(files) => files,
@@ -356,8 +357,8 @@ fn main() -> ExitCode {
         files.push((name.clone(), p));
     }
     let bundle = out.join("notebook.rmdoc");
-    match export_rmdoc(&files, &bundle) {
-        Ok(()) => written.push((bundle, Expect::Rmdoc(notebook.files))),
+    match export_rmdoc(&files, &bundle, true) {
+        Ok(bundle) => written.push((bundle, Expect::Rmdoc(notebook.files))),
         Err(e) => errors.push(format!(
             "render-demo: {}: export failed: {e}",
             bundle.display()

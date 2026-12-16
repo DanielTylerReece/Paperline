@@ -233,8 +233,9 @@ pub fn sanitize_file_name(name: &str) -> String {
 
 /// Where each document of `req` is written: a single document to `req.dest` itself, several into
 /// the folder `req.dest` as `<name>.<extension>`, a repeated name numbered `<name> (2)`, `(3)`, …
-/// (`names` gives the documents' names; a document without one is `Untitled`). O(documents ×
-/// log documents), with ordered maps so the work is the same on every run.
+/// (`names` gives the documents' names; a document without one is `Untitled`). These are the names
+/// to try: pl-render numbers on past the files that exist when it writes ([`ExportJob::replace`]).
+/// O(documents × log documents), with ordered maps so the work is the same on every run.
 pub fn target_paths(req: &Request, names: &[(DocId, String)]) -> Vec<(DocId, PathBuf)> {
     if let [only] = req.docs.as_slice() {
         return vec![(*only, req.dest.clone())];
@@ -732,6 +733,9 @@ impl ExportPlanner {
             fonts: self.fonts.clone(),
             format,
             dest,
+            // Only a single document's file was chosen in a save dialog, which asks before it names
+            // a file that exists; nobody is asked about the files in a folder (E15 review C1).
+            replace: req.docs.len() == 1 && req.format == Format::Pdf,
         })
     }
 

@@ -22,9 +22,10 @@
 //!   that needs a password to open gets the session password as user and owner password (the
 //!   original owner password is unknown); a source that opens without one (owner password only)
 //!   keeps an empty user password and gets a fresh random owner password, made per export and never
-//!   stored, logged or returned (controller decision, 2026-12-05). Written to `<dest>.part`, renamed
-//!   when complete; on any error or cancel the `.part` file is removed and an earlier file at
-//!   `dest` stays as it was. An export of no pages writes nothing, as PNG and SVG.
+//!   stored, logged or returned (controller decision, 2026-12-05). Written to a new `.part` file
+//!   and named when complete (`place`): over an earlier file at `dest` only with `job.replace`,
+//!   else under the next free name; on any error or cancel the `.part` file is removed and an
+//!   earlier file stays as it was. An export of no pages writes nothing, as PNG and SVG.
 //!
 //! Everything here runs on the caller's thread with MuPDF's shared context: never on the GUI
 //! thread.
@@ -46,7 +47,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mupdf::pdf::{
@@ -60,6 +60,7 @@ use crate::error::RenderError;
 use crate::export::pdf_annots::{self, REACH_BUDGET, Reach};
 use crate::export::pdf_content;
 use crate::export::pdf_ops::{Group, Gs, Ops, byte_fraction};
+use crate::export::place::Part;
 use crate::export::{ExportJob, ExportedFile};
 use crate::ink::{Blend, HighlightRect};
 use crate::pens::PenRegistry;
@@ -116,31 +117,15 @@ pub(crate) fn write(
     if job.pages.is_empty() {
         return Ok(None);
     }
-    let part = part_path(&job.dest)?;
-    let written = write_part(job, pens, progress, cancel, &part)
-        .and_then(|approximated| Ok((std::fs::rename(&part, &job.dest)?, approximated)));
-    match written {
-        Ok(((), approximated)) => Ok(Some(ExportedFile {
-            path: job.dest.clone(),
-            approximated,
-        })),
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            Err(e)
-        }
-    }
-}
-
-/// `<dest>.part`; an error when `dest` has no file name.
-fn part_path(dest: &Path) -> Result<PathBuf, RenderError> {
-    if dest.file_name().is_none() {
-        return Err(RenderError::MuPdf(
-            "the export destination has no file name".into(),
-        ));
-    }
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    Ok(PathBuf::from(part))
+    // Removed again if anything below fails.
+    let (part, mut file) = Part::create(&job.dest)?;
+    let approximated = write_part(job, pens, progress, cancel, &mut file)?;
+    let path = if job.replace {
+        part.replace(&job.dest)?
+    } else {
+        part.place(&job.dest)?
+    };
+    Ok(Some(ExportedFile { path, approximated }))
 }
 
 /// The session password to keep: `None` without `keep_password` or without a password; an error
@@ -253,13 +238,13 @@ fn fresh_owner_password() -> Result<Zeroizing<String>, RenderError> {
     Ok(password)
 }
 
-/// Builds the whole document and writes it to `part`; true when any page is approximated.
+/// Builds the whole document and writes it to `file`; true when any page is approximated.
 fn write_part(
     job: &ExportJob,
     pens: &PenRegistry,
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
-    part: &Path,
+    file: &mut std::fs::File,
 ) -> Result<bool, RenderError> {
     let mut source: Option<Source> = None;
     let mut protection_kept: Option<Protection> = None;
@@ -340,8 +325,7 @@ fn write_part(
             .set_owner_password(&p.owner)
             .set_permissions(Permission::from_bits_truncate(p.flags.bits()));
     }
-    let mut file = std::fs::File::create(part)?;
-    out.write_to_with_options(&mut file, options)?;
+    out.write_to_with_options(file, options)?;
     file.flush()?;
     file.sync_all()?;
     Ok(approximated)
@@ -1262,6 +1246,7 @@ fn alpha(rgba: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn resources_are_normalised_once_and_each_page_copy_shares_no_direct_container() {
@@ -1589,6 +1574,7 @@ mod tests {
             fonts: crate::vector::FontSet::default(),
             format: crate::export::ExportFormat::Pdf,
             dest: PathBuf::from("out.pdf"),
+            replace: true,
         };
         assert_eq!(
             kept_password(&job("synthetic-pass", true)).unwrap(),
@@ -1613,14 +1599,5 @@ mod tests {
             assert!(p.len() <= MAX_PASSWORD_BYTES, "MuPDF stores it whole");
         }
         assert_ne!(*a, *b, "fresh every time");
-    }
-
-    #[test]
-    fn a_destination_without_a_file_name_is_refused() {
-        assert!(part_path(Path::new("/")).is_err());
-        assert_eq!(
-            part_path(Path::new("dir/out.pdf")).unwrap(),
-            PathBuf::from("dir/out.pdf.part")
-        );
     }
 }

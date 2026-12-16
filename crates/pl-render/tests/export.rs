@@ -84,6 +84,7 @@ fn job(
         fonts: FontSet::default(),
         format: ExportFormat::Pdf,
         dest: dir.path().join("out.pdf"),
+        replace: true,
     }
 }
 
@@ -530,7 +531,7 @@ fn rmdoc_export_writes_the_files_byte_identically_in_order() {
         files.push((name.clone(), p));
     }
     let dest = dir.path().join("Notebook.rmdoc");
-    export_rmdoc(&files, &dest).unwrap();
+    export_rmdoc(&files, &dest, true).unwrap();
     let back = pl_format::rmdoc::read_rmdoc(&std::fs::read(&dest).unwrap()).unwrap();
     assert_eq!(back, doc.files);
     assert!(!dir.path().join("Notebook.rmdoc.part").exists());
@@ -547,10 +548,99 @@ fn rmdoc_export_of_an_unreadable_file_writes_nothing_and_keeps_an_earlier_bundle
         ("a/one.rm".to_owned(), present),
         ("a/two.rm".to_owned(), dir.path().join("missing")),
     ];
-    let err = export_rmdoc(&files, &dest).unwrap_err();
+    let err = export_rmdoc(&files, &dest, true).unwrap_err();
     assert!(matches!(err, RenderError::Io(_)), "{err:?}");
-    assert_eq!(std::fs::read(&dest).unwrap(), b"an earlier bundle");
+    assert!(std::fs::read(&dest).unwrap() == b"an earlier bundle");
     assert!(!dir.path().join("Notebook.rmdoc.part").exists());
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_pdf_replaces_an_existing_file_only_when_told_to() {
+    // E15 review C1: only a save dialog's answer about this very file replaces it.
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.pdf");
+    std::fs::write(&dest, b"the user's own file").unwrap();
+    let mut job = job(&dir, None, vec![note(None)], None, false);
+    job.replace = false;
+    let run = |job: &ExportJob, drawn: &dyn Fn()| {
+        export(
+            job,
+            &PenRegistry::builtin(),
+            &|_, _| drawn(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .remove(0)
+        .path
+    };
+    assert_eq!(run(&job, &|| {}), dir.path().join("out (2).pdf"));
+    assert!(std::fs::read(&dest).unwrap() == b"the user's own file");
+    // A name that is numbered already goes on counting.
+    job.dest = dir.path().join("out (2).pdf");
+    assert_eq!(run(&job, &|| {}), dir.path().join("out (3).pdf"));
+    // A name taken while the pages are drawn is not replaced either.
+    job.dest = dir.path().join("late.pdf");
+    let late = job.dest.clone();
+    let path = run(&job, &|| {
+        std::fs::write(&late, b"written meanwhile").unwrap()
+    });
+    assert_eq!(path, dir.path().join("late (2).pdf"));
+    assert!(std::fs::read(&late).unwrap() == b"written meanwhile");
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    // With the user's yes the file is replaced.
+    job.dest = dest.clone();
+    job.replace = true;
+    assert_eq!(run(&job, &|| {}), dest);
+    assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+    assert_eq!(
+        names(dir.path()),
+        [
+            "late (2).pdf",
+            "late.pdf",
+            "out (2).pdf",
+            "out (3).pdf",
+            "out.pdf"
+        ],
+        "no .part file"
+    );
+}
+
+#[test]
+fn an_rmdoc_replaces_an_existing_file_only_when_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("Notebook.rmdoc");
+    std::fs::write(&dest, b"the user's own file").unwrap();
+    let theirs = dir.path().join("Notebook.rmdoc.part");
+    std::fs::write(&theirs, b"an unfinished download").unwrap();
+    let blob = dir.path().join("blob");
+    std::fs::write(&blob, b"synthetic").unwrap();
+    let files = vec![("a/one.rm".to_owned(), blob)];
+    let second = export_rmdoc(&files, &dest, false).unwrap();
+    assert_eq!(second, dir.path().join("Notebook (2).rmdoc"));
+    assert!(std::fs::read(&second).unwrap().starts_with(b"PK"));
+    assert!(std::fs::read(&dest).unwrap() == b"the user's own file");
+    assert_eq!(export_rmdoc(&files, &dest, true).unwrap(), dest);
+    assert!(std::fs::read(&dest).unwrap().starts_with(b"PK"));
+    assert!(std::fs::read(&theirs).unwrap() == b"an unfinished download");
+    assert_eq!(
+        names(dir.path()),
+        [
+            "Notebook (2).rmdoc",
+            "Notebook.rmdoc",
+            "Notebook.rmdoc.part",
+            "blob"
+        ]
+    );
 }
 
 #[test]

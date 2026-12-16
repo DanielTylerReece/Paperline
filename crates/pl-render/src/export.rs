@@ -24,6 +24,7 @@ mod pdf;
 mod pdf_annots;
 mod pdf_content;
 mod pdf_ops;
+mod place;
 pub(crate) mod raster;
 mod rmdoc;
 
@@ -88,6 +89,10 @@ pub struct ExportJob {
     pub format: ExportFormat,
     /// The output file (PDF), or the name the per-page files are numbered from (PNG, SVG).
     pub dest: PathBuf,
+    /// PDF only: a file at `dest` is replaced. Set it only when the user agreed to replace that
+    /// very file (a save dialog's answer); otherwise a taken name is never replaced, the export
+    /// takes the next free one. PNG and SVG never replace a file, whatever this says.
+    pub replace: bool,
 }
 
 /// An export format.
@@ -201,8 +206,11 @@ pub fn render_page_cpu(
 ///   order; PNG renders at `dpi` (`set_resolution` records it), SVG keeps points with text as
 ///   paths. Eraser masks nest as deep as a PNG's raster allows (144 MiB of masks).
 ///
-/// Files are written as `<name>.part` and renamed only once all are written, so a failed or
-/// cancelled export leaves no new file and the files of a previous export unchanged.
+/// Files are written to new `.part` files and named only once all are written, so a failed or
+/// cancelled export leaves no new file. A file that exists is never replaced, also not one that
+/// appears while the export draws, except a PDF's `job.dest` with [`ExportJob::replace`]: a taken
+/// name moves the PDF to `<stem> (2).pdf` (or the next free number) and the pages of a PNG or SVG
+/// export, all together, to `<stem> (2)-<NNN>`. The returned paths are the ones written.
 /// `progress(done, total)` follows each page; `cancel` is checked before each page (for PDF also
 /// while links and annotations are carried over, and once more before the file is written). A
 /// source PDF is opened once with `job.password` (VIEW-11: an encrypted source exports once the
@@ -236,16 +244,21 @@ pub fn export(
 
 /// Writes `files` (`(name in the bundle, file on disk)`, in the given order) into a `.rmdoc`
 /// bundle at `dest` (spec §8.10, EXP-05): the files' bytes unchanged, through
-/// `pl_format::rmdoc`. Before anything is read, the total size and count are checked against the
-/// bundle format's limits (2 GiB, 100,000 files); the bundle is written as `<dest>.part` and
-/// renamed once complete, so a failure leaves an earlier bundle at `dest` as it was. It reads and
-/// writes files on the caller's thread: never call it on the GUI thread.
+/// `pl_format::rmdoc`; the path written. Before anything is read, the total size and count are
+/// checked against the bundle format's limits (2 GiB, 100,000 files); the bundle is written to a
+/// new `.part` file and named once complete: over an earlier file at `dest` only with `replace`
+/// (the user agreed to replace that very file), else under the next free name (`<stem> (2).rmdoc`,
+/// …). It reads and writes files on the caller's thread: never call it on the GUI thread.
 ///
 /// # Errors
 ///
 /// `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
 /// read or a bundle that cannot be written; `Format` for a name `pl_format::rmdoc` refuses;
 /// `MuPdf` for a destination without a file name.
-pub fn export_rmdoc(files: &[(String, PathBuf)], dest: &Path) -> Result<(), RenderError> {
-    rmdoc::write(files, dest)
+pub fn export_rmdoc(
+    files: &[(String, PathBuf)],
+    dest: &Path,
+    replace: bool,
+) -> Result<PathBuf, RenderError> {
+    rmdoc::write(files, dest, replace)
 }

@@ -275,6 +275,7 @@ fn job(dir: &Path, format: ExportFormat, pages: Vec<ExportPage>) -> ExportJob {
         fonts: FontSet::default(),
         format,
         dest: dir.join("notes.png"),
+        replace: true,
     }
 }
 
@@ -631,7 +632,7 @@ fn a_failed_or_cancelled_export_keeps_the_files_a_previous_export_wrote() {
     )
     .unwrap_err();
     assert!(matches!(err, pl_render::error::RenderError::Format(_)));
-    assert_eq!(std::fs::read(&previous).unwrap(), b"previous export");
+    assert!(std::fs::read(&previous).unwrap() == b"previous export");
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,
@@ -651,7 +652,7 @@ fn a_failed_or_cancelled_export_keeps_the_files_a_previous_export_wrote() {
     )
     .unwrap_err();
     assert!(matches!(err, pl_render::error::RenderError::Cancelled));
-    assert_eq!(std::fs::read(&previous).unwrap(), b"previous export");
+    assert!(std::fs::read(&previous).unwrap() == b"previous export");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
@@ -800,45 +801,119 @@ fn a_png_over_the_raster_cap_is_refused_not_scaled() {
     );
 }
 
-#[test]
-fn a_rename_that_fails_midway_restores_the_previous_export() {
-    // notes-002.png cannot be moved aside (a directory full of something squats on its backup
-    // name), so committing page 2 fails after page 1 was renamed: page 1's previous file must come
-    // back (review, fix round 2).
-    let dir = tempfile::tempdir().unwrap();
-    let (first, second) = (
-        dir.path().join("notes-001.png"),
-        dir.path().join("notes-002.png"),
-    );
-    std::fs::write(&first, b"previous page 1").unwrap();
-    std::fs::write(&second, b"previous page 2").unwrap();
-    let squatter = dir.path().join("notes-002.png.prev");
-    std::fs::create_dir(&squatter).unwrap();
-    std::fs::write(squatter.join("keep"), b"x").unwrap();
-    let err = export(
-        &job(
-            dir.path(),
-            ExportFormat::Png { dpi: 72 },
-            vec![note_page(None, Background::None); 2],
-        ),
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two blank pages exported as `notes-001.png`, `notes-002.png` (or the next free set) into `dir`;
+/// the names written. `drawn(n)` runs after page `n` is drawn.
+fn export_two(
+    dir: &Path,
+    drawn: &dyn Fn(u32),
+) -> Result<Vec<String>, pl_render::error::RenderError> {
+    let pages = vec![note_page(None, Background::None); 2];
+    let out = export(
+        &job(dir, ExportFormat::Png { dpi: 72 }, pages),
         &PenRegistry::builtin(),
-        &|_, _| {},
+        &|n, _| drawn(n),
         &AtomicBool::new(false),
-    )
+    )?;
+    Ok(out
+        .iter()
+        .map(|f| f.path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect())
+}
+
+#[test]
+fn a_page_set_never_replaces_a_file_and_moves_to_the_next_free_name_as_a_whole() {
+    // E15 review C1: the save dialog asked about notes.png, never about notes-001.png.
+    let dir = tempfile::tempdir().unwrap();
+    let mine = dir.path().join("notes-002.png");
+    std::fs::write(&mine, b"the user's own file").unwrap();
+    assert_eq!(
+        export_two(dir.path(), &|_| {}).unwrap(),
+        ["notes (2)-001.png", "notes (2)-002.png"],
+        "never a mix of notes-001.png and another set"
+    );
+    assert!(std::fs::read(&mine).unwrap() == b"the user's own file");
+    // An earlier export counts as files too, also one with other page numbers.
+    std::fs::write(dir.path().join("notes (3)-0007.png"), b"page 7").unwrap();
+    assert_eq!(
+        export_two(dir.path(), &|_| {}).unwrap(),
+        ["notes (4)-001.png", "notes (4)-002.png"]
+    );
+    // Files that only look alike do not count.
+    let other = tempfile::tempdir().unwrap();
+    for name in [
+        "notes-a.png",
+        "notes-001.svg",
+        "notes.png",
+        "my notes-001.png",
+    ] {
+        std::fs::write(other.path().join(name), b"other").unwrap();
+    }
+    assert_eq!(
+        export_two(other.path(), &|_| {}).unwrap(),
+        ["notes-001.png", "notes-002.png"]
+    );
+}
+
+#[test]
+fn a_page_name_taken_while_the_pages_are_drawn_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = dir.path().join("notes-002.png");
+    let written = export_two(dir.path(), &|n| {
+        if n == 2 {
+            std::fs::write(&late, b"written meanwhile").unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(written, ["notes (2)-001.png", "notes (2)-002.png"]);
+    assert!(std::fs::read(&late).unwrap() == b"written meanwhile");
+    assert_eq!(
+        names(dir.path()),
+        ["notes (2)-001.png", "notes (2)-002.png", "notes-002.png"],
+        "no .part file, and the set is whole"
+    );
+}
+
+#[test]
+fn a_part_file_of_somebody_else_is_left_alone() {
+    // A browser's unfinished download is called <name>.part too.
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = dir.path().join("notes-001.png.part");
+    std::fs::write(&theirs, b"an unfinished download").unwrap();
+    assert_eq!(
+        export_two(dir.path(), &|_| {}).unwrap(),
+        ["notes-001.png", "notes-002.png"]
+    );
+    assert!(std::fs::read(&theirs).unwrap() == b"an unfinished download");
+    assert_eq!(
+        names(dir.path()),
+        ["notes-001.png", "notes-001.png.part", "notes-002.png"]
+    );
+}
+
+#[test]
+fn a_set_that_cannot_be_placed_midway_leaves_no_new_file() {
+    // Page 2's finished .part is gone when the set gets its names: page 1 must not stay alone.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keep.txt"), b"the user's").unwrap();
+    let err = export_two(dir.path(), &|n| {
+        if n == 2 {
+            std::fs::remove_file(dir.path().join("notes-002.png.part")).unwrap();
+        }
+    })
     .unwrap_err();
     assert!(
         matches!(err, pl_render::error::RenderError::Io(_)),
         "{err:?}"
     );
-    assert_eq!(std::fs::read(&first).unwrap(), b"previous page 1");
-    assert_eq!(std::fs::read(&second).unwrap(), b"previous page 2");
-    let mut left: Vec<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
-    assert_eq!(
-        left,
-        ["notes-001.png", "notes-002.png", "notes-002.png.prev"]
-    );
+    assert_eq!(names(dir.path()), ["keep.txt"]);
 }

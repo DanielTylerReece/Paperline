@@ -34,6 +34,7 @@ fn main() -> ExitCode {
         fonts: FontSet::default(),
         format: ExportFormat::Pdf,
         dest: PathBuf::from(out),
+        replace: true,
     };
     let written = match export(
         &job,
