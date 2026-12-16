@@ -430,6 +430,13 @@ impl Sink {
     /// slots past twice the endpoints), within `cap`.
     fn room_for_vertex(&mut self) -> bool {
         let (len, cap) = (self.vertices.len(), self.vertices.capacity());
+        // A test can have the refill find its list full ([`sweeps::Force`]).
+        #[cfg(test)]
+        let len = if sweeps::full(self.quiet, len) {
+            cap
+        } else {
+            len
+        };
         if len < cap {
             return true;
         }
@@ -634,11 +641,7 @@ impl Work {
             outcome = Outcome::Failed;
         }
         #[cfg(test)]
-        sweeps::record(
-            sweeps::Sweep::Horizontal(outcome == Outcome::Done),
-            &self.tess,
-            &horizontal,
-        );
+        sweeps::record(sweeps::Sweep::Horizontal(outcome), &self.tess, &horizontal);
         if outcome == Outcome::Done {
             if !self.exact() {
                 self.inexact = self.inexact.saturating_add(1);

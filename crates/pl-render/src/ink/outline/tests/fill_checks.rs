@@ -781,6 +781,115 @@ fn a_refill_that_does_not_complete_keeps_the_vertical_fill() {
     }
 }
 
+/// The events of the test's own thread as `LEVEL field=value …` lines (pl-render has no
+/// tracing-subscriber; the same minimal subscriber as template_draw's tests).
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        let mut line = event.metadata().level().to_string();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(line, " {}={value:?}", field.name());
+            },
+        );
+        self.0.lock().unwrap().push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A refill stopped halfway keeps the vertical fill too (G20b): the budget refuses the refill more
+/// vertices after granting some, or the refill panics after such a grant. The mesh is exactly the
+/// one the vertical sweep alone makes, the budget is not marked truncated and gets every byte back,
+/// the refill's grants included, and a fill kept although lyon recovered in it is logged once (the
+/// panic has its own warning).
+#[test]
+fn a_refill_refused_or_panicking_halfway_keeps_the_vertical_fill() {
+    /// Room for these strokes and the refill's first growths, not for it to double for long. What
+    /// a refused refill was granted stays charged until the call ends, so there are budgets (about
+    /// 1 in 25 of those up to 2 MiB) that hold the vertical fill alone but not its mesh as well as
+    /// those growths, and then the stroke is left out; this one is not among them.
+    const BUDGET: u64 = 1 << 20;
+    let alone = Limits {
+        refill: false,
+        ..Limits::DEFAULT
+    };
+    let mut recoveries = 0;
+    let forced = refill_cases().into_iter().map(|(g, tol, _)| (g, tol));
+    for (g, tol) in forced.chain([recovering_paintbrush()]) {
+        let (v, ix, _) = fill_all_with(g.clone(), tol, alone);
+        assert!(!ix.is_empty());
+        for fault in [sweeps::Force::RefusedRefill, sweeps::Force::PanickedRefill] {
+            let panics = u64::from(fault == sweeps::Force::PanickedRefill);
+            let budget = Some(crate::ink::builder::InkBudget::new(BUDGET));
+            let mut run = Run::new(g.class, g.blend, &budget);
+            run.pending = vec![g.clone()];
+            assert!(charge(&budget, queued_bytes(&run.pending[0])));
+            let logs = Logs::default();
+            sweeps::take();
+            let run = {
+                let _forced = sweeps::force(fault);
+                let _capture = tracing::subscriber::set_default(logs.clone());
+                fill_with(run, tol, Limits::DEFAULT)
+            };
+            let n = sweeps::take();
+            let what = format!("{fault:?}, tol {tol}, {n:?}");
+            let recovered = n.vertical_recovered;
+            recoveries += recovered;
+            assert_eq!(
+                (
+                    n.vertical,
+                    n.horizontal,
+                    n.horizontal_incomplete,
+                    n.horizontal_refused,
+                    n.horizontal_panicked
+                ),
+                (1, 1, 1, 1 - panics, panics),
+                "{what}"
+            );
+            assert!(run.overflow.is_empty(), "{what}");
+            assert!(
+                run.vertices == v && run.indices == ix,
+                "{what}: the kept fill is not the vertical one"
+            );
+            assert!(!truncated(&budget), "{what}: marked truncated");
+            release(&budget, run.vertices);
+            release(&budget, run.indices);
+            assert!(
+                charge(&budget, BUDGET),
+                "{what}: a charge was not given back"
+            );
+            assert!(
+                !charge(&budget, 1),
+                "{what}: more was given back than taken"
+            );
+            let logs = logs.0.lock().unwrap();
+            let count = |level: &str| logs.iter().filter(|l| l.starts_with(level)).count() as u64;
+            assert_eq!(
+                (
+                    count("DEBUG message=fill kept"),
+                    count("WARN"),
+                    logs.len() as u64
+                ),
+                (recovered, panics, recovered + panics),
+                "{what}: {logs:?}"
+            );
+        }
+    }
+    assert!(recoveries > 0, "the premise: a kept fill lyon recovered in");
+}
+
 #[test]
 fn a_charge_the_refill_is_refused_leaves_the_ink_untruncated() {
     let budget = Some(crate::ink::builder::InkBudget::new(0));
