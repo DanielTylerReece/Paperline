@@ -638,14 +638,12 @@ fn a_paintbrush_crossing_one_f32_step_past_an_edge_end_at_page_scale_fills_witho
 }
 
 /// A paintbrush stroke the G20 soak drew (seed 1 at 100,000 cases, round 6) at (−697.6,
-/// 1199.8): five points that turn back on themselves while the radius jumps from 4.6 to 10.1
-/// and back. lyon's vertical sweep still recovers on it with the scale-aware `is_near` (an
-/// active edge found out of order), and that fill covers 14 cells twice and leaves 14 cells of
-/// the outline out; the horizontal sweep fills it with no recovery and no fault. This pins the
-/// refill's trigger: with the refill off, `recoveries()` lost or `exact()` wrong, the faulty
-/// vertical fill is kept and the test fails.
-#[test]
-fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
+/// 1199.8), and its tolerance: five points that turn back on themselves while the radius jumps
+/// from 4.6 to 10.1 and back. lyon's vertical sweep still recovers on it with the scale-aware
+/// `is_near` (an active edge found out of order), and that fill covers 14 cells twice and leaves
+/// 14 cells of the outline out; the horizontal sweep fills it with no recovery and no fault. That
+/// is true of the vendored lyon: another release may need another stroke (vendor/README.md).
+fn recovering_paintbrush() -> (StrokeGeom, f32) {
     let g = raw_stroke(
         Cap::Round,
         &[
@@ -679,7 +677,15 @@ fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
             ),
         ],
     );
-    let [(alone, n), (kept, m)] = faults_both_ways(&g, 0.024_650_767);
+    (g, 0.024_650_767)
+}
+
+/// This pins the refill's trigger on [`recovering_paintbrush`]: with the refill off,
+/// `recoveries()` lost or `exact()` wrong, the faulty vertical fill is kept and the test fails.
+#[test]
+fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
+    let (g, tol) = recovering_paintbrush();
+    let [(alone, n), (kept, m)] = faults_both_ways(&g, tol);
     assert_eq!(
         (n.vertical, n.vertical_recovered),
         (1, 1),
@@ -1182,11 +1188,13 @@ fn try_prepared(g: &StrokeGeom, tol: f32) -> Option<Work> {
 ///   polygons.
 /// - **An unfilled cell is data only where lyon's snap can empty it** ([`a_snap_can_empty`]):
 ///   each outline edge a snap moves across a point changes its winding by one, so a cell of
-///   winding w is data only if at least |w| edges within the tolerance of it would each move its
-///   winding towards zero. That holds next to the outline's boundary; next to an edge with fill
-///   on both sides only where other edges cross between it and the cell (seen once in 4,500
-///   strokes: a walk at tolerance 0.24, a winding −1 cell 0.026 from crossing edges, no
-///   recovery). Any other unfilled cell inside the outline is a failure, however near an edge.
+///   winding w is data only if at least |w| edges within the tolerance of it, and within twice
+///   the largest snap lyon made in this fill, would each move its winding towards zero (in a
+///   fill without a snap no cell is). That holds next to the outline's boundary; next to an
+///   edge with fill on both sides only where other edges cross between it and the cell (seen
+///   once in 4,500 strokes: a walk at tolerance 0.24, a winding −1 cell 0.026 from crossing
+///   edges, no recovery). Any other unfilled cell inside the outline is a failure, however near
+///   an edge.
 ///
 /// **Failures:** a cell covered twice farther than the tolerance from every outline edge; a
 /// cell inside the outline lyon was given (nonzero winding) left unfilled that no snap can
@@ -1202,6 +1210,8 @@ pub(super) struct Faults {
     dropped_near_edges: usize,
     gaps: usize,
     far: f32,
+    /// The largest distance lyon moved a vertex onto an edge in the fill.
+    snap: f32,
 }
 
 impl Faults {
@@ -1215,11 +1225,12 @@ impl Faults {
                 return "invalid mesh".into();
             }
             format!(
-                "{} cells twice, {} cells of the outline dropped (no snap can), a \
+                "{} cells twice, {} cells of the outline dropped (no snap of at most {} can), a \
                  vertex {} out (bound {reach}); within lyon's tolerance {} twice and {} \
                  dropped; {} cells of the capsules' union outside the outline",
                 self.twice,
                 self.dropped,
+                self.snap,
                 self.far,
                 self.twice_near_edges,
                 self.dropped_near_edges,
@@ -1242,15 +1253,22 @@ fn stroke_faults_with(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Op
 
 /// What is wrong with the fill of `g` at `tol` as `limits` make it ([`mesh_faults`]).
 pub(super) fn fault_counts(g: &StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+    sweeps::take_kept_snap();
     let (v, ix, _) = fill_all_with(g.clone(), tol, limits);
-    mesh_faults(g, tol, reach, &v, &ix)
+    mesh_faults(g, tol, reach, (&v, &ix), sweeps::take_kept_snap())
 }
 
-/// The checks on the triangles `ix` over `v` as the fill of `g` at `tol`, on a 0.25 grid over its
-/// centreline's box widened by `reach`: each cell's triangles, its winding in the outline lyon was
-/// given, and (for a cell that fails either) its distance to that outline's nearest edge
-/// ([`Faults`]).
-fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]) -> Faults {
+/// The checks on the triangles `ix` over `v` as the fill of `g` at `tol`, in which lyon moved
+/// vertices onto edges by at most `snap`, on a 0.25 grid over its centreline's box widened by
+/// `reach`: each cell's triangles, its winding in the outline lyon was given, and (for a cell that
+/// fails either) its distance to that outline's nearest edge ([`Faults`]).
+fn mesh_faults(
+    g: &StrokeGeom,
+    tol: f32,
+    reach: f32,
+    (v, ix): (&[InkVertex], &[u16]),
+    snap: f32,
+) -> Faults {
     let segs: Vec<([f32; 2], [f32; 2], f32, f32)> =
         g.segs.iter().map(|s| (s.p0, s.p1, s.r0, s.r1)).collect();
     let mut pts: Vec<[f32; 2]> = g.segs.iter().map(|s| s.p0).collect();
@@ -1263,6 +1281,7 @@ fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]
     if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
         return Faults {
             invalid: true,
+            snap,
             ..Faults::default()
         };
     }
@@ -1308,7 +1327,10 @@ fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]
         .iter()
         .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
     let step = 0.25;
-    let mut f = Faults::default();
+    let mut f = Faults {
+        snap,
+        ..Faults::default()
+    };
     let mut y = lo[1] - reach + step / 2.0;
     while y < hi[1] + reach {
         // The outline's crossings with this row: the winding at x is the sum over crossings
@@ -1355,7 +1377,7 @@ fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]
                     f.twice_near_edges += 1;
                 }
             } else if hits == 0 && winding != 0 {
-                if a_snap_can_empty(&edges, [xf, yf], winding, near) {
+                if a_snap_can_empty(&edges, [xf, yf], winding, near, f64::from(snap)) {
                     f.dropped_near_edges += 1;
                 } else {
                     f.dropped += 1;
@@ -1379,13 +1401,26 @@ fn mesh_faults(g: &StrokeGeom, tol: f32, reach: f32, v: &[InkVertex], ix: &[u16]
 }
 
 /// Whether lyon's designed snap can leave a point `q` of winding `w` in the polygons `edges`
-/// unfilled. lyon takes a vertex within half its tolerance of an edge to lie on it, which moves
-/// that edge (or the vertex's own edges) across the points between them; each edge moved across
-/// `q` changes its winding by one: down if `q` lay on the edge's left (the side whose winding is
-/// one higher), up if on its right. So `q` can lose its fill only if at least `|w|` edges within
-/// `near` of it would each move its winding towards zero. An edge with fill on both sides
-/// qualifies only where other edges cross between it and `q`.
-fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f64) -> bool {
+/// unfilled, in a fill where it moved no vertex onto an edge by more than `snap`. lyon takes a
+/// vertex within half its tolerance of an edge to lie on it, which moves that edge (or the
+/// vertex's own edges) across the points between them; each edge moved across `q` changes its
+/// winding by one: down if `q` lay on the edge's left (the side whose winding is one higher), up
+/// if on its right. So `q` can lose its fill only if at least `|w|` edges that a snap moved across
+/// it would each move its winding towards zero. Those edges lie within twice `snap` of it (two
+/// snaps can chain) and never farther than `near`, lyon's tolerance; with no snap at all, none
+/// does. An edge with fill on both sides qualifies only where other edges cross between it and
+/// `q`.
+fn a_snap_can_empty(
+    edges: &[([f64; 2], [f64; 2])],
+    q: [f64; 2],
+    w: i32,
+    near: f64,
+    snap: f64,
+) -> bool {
+    if snap == 0.0 {
+        return false;
+    }
+    let within = near.min(2.0 * snap);
     let toward = edges
         .iter()
         .filter(|&&(a, b)| {
@@ -1396,7 +1431,7 @@ fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f
             } else {
                 (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
             };
-            let near_q = (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy) <= near;
+            let near_q = (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy) <= within;
             let left = dx * (q[1] - a[1]) - dy * (q[0] - a[0]) > 0.0;
             near_q && left == (w > 0)
         })
@@ -1411,8 +1446,9 @@ fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f
 fn a_triangle_drawn_twice_is_a_fault_although_its_corners_lie_on_the_outline() {
     let (_, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, true);
     let reach = reach_bound(&g, G20_R0 + G20_TAPER, G20_TOL);
+    sweeps::take_kept_snap();
     let (v, ix, _) = fill_all(g.clone(), G20_TOL);
-    let clean = mesh_faults(&g, G20_TOL, reach, &v, &ix);
+    let clean = mesh_faults(&g, G20_TOL, reach, (&v, &ix), sweeps::take_kept_snap());
     assert_eq!(clean.describe(reach), None, "the premise: an exact fill");
     let outline = outline_subpaths(&g, G20_TOL).unwrap();
     let corners = |t: &[u16]| [0, 1, 2].map(|k| v[usize::from(t[k])].p0.map(f64::from));
@@ -1434,10 +1470,83 @@ fn a_triangle_drawn_twice_is_a_fault_although_its_corners_lie_on_the_outline() {
             "the premise: corner {q:?} is {d} from the outline"
         );
     }
-    let f = mesh_faults(&g, G20_TOL, reach, &v, &doubled);
+    let f = mesh_faults(&g, G20_TOL, reach, (&v, &doubled), clean.snap);
     assert!(f.twice > 0 && f.describe(reach).is_some(), "{f:?}");
     // Nothing else differs from the clean fill.
     assert_eq!(Faults { twice: 0, ..f }, clean);
+}
+
+/// An unfilled cell next to an edge is lyon's doing only if lyon moved a vertex that far in this
+/// fill: a strip a fill leaves out along the outline's edge is a fault when lyon snapped nothing,
+/// or less than half the cell's distance, and data once a chain of two snaps reaches it, within
+/// lyon's tolerance.
+#[test]
+fn a_cell_left_out_next_to_an_edge_is_a_fault_unless_lyon_snapped_that_far() {
+    // The box (−4, −4)..(14, 4), its upper edge drawn `strip` too low. With a reach of 6 the
+    // grid's rows lie at multiples of 0.25 plus 0.125: the first in the box 0.125 from that edge.
+    let g = chain(&[[0.0, 0.0], [10.0, 0.0]], 4.0, Cap::Square);
+    let (tol, reach) = (0.25, 6.0);
+    sweeps::take_kept_snap();
+    let (v, ix, _) = fill_all(g.clone(), tol);
+    assert_eq!(sweeps::take_kept_snap(), 0.0, "the premise: no snap");
+    let faults = |strip: f32, snap: f32| {
+        let mut v = v.clone();
+        for vert in v.iter_mut().filter(|vert| vert.p0[1] < 0.0) {
+            vert.p0[1] += strip;
+        }
+        let f = mesh_faults(&g, tol, reach, (&v, &ix), snap);
+        (f.dropped, f.dropped_near_edges)
+    };
+    let row = 18 * 4;
+    assert_eq!(faults(0.0, 0.0), (0, 0));
+    assert_eq!(faults(0.2, 0.0), (row, 0), "lyon snapped nothing");
+    assert_eq!(faults(0.2, 0.06), (row, 0), "two snaps reach 0.12");
+    assert_eq!(faults(0.2, 0.065), (0, row), "two snaps reach 0.13");
+    // The second row, 0.375 from the edge, lies past lyon's tolerance whatever it snapped (but
+    // for its first and last cells, 0.125 from the box's ends).
+    assert_eq!(faults(0.45, 0.125), (row - 2, row + 2));
+    assert_eq!(faults(0.45, 9.0), (row - 2, row + 2));
+}
+
+/// The snap the oracle bounds an unfilled cell with is the kept fill's: the horizontal one's after
+/// a refill, the vertical one's when the refill is off or does not complete, and the largest of a
+/// stroke's pieces (here of two strokes).
+#[test]
+fn the_kept_snap_is_the_kept_fills() {
+    let (g, tol) = recovering_paintbrush();
+    let mut w = try_prepared(&g, tol).unwrap();
+    let path = w.outline_path(0, w.kept.len() - 1, End::Round, End::Round);
+    let vertical = w.options;
+    let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+    let [down, across] = [vertical, horizontal].map(|options| {
+        assert_eq!(w.fill_once(&path, CORNER_FILL, 0, &options), Outcome::Done);
+        w.tess.largest_snap()
+    });
+    assert!(
+        down > 0.0 && across > 0.0 && down != across,
+        "the premise: the sweeps snapped by different distances ({down}, {across})"
+    );
+    let kept = |g: &StrokeGeom, tol: f32, limits: Limits| {
+        fill_all_with(g.clone(), tol, limits);
+        sweeps::take_kept_snap()
+    };
+    let alone = Limits {
+        refill: false,
+        ..Limits::DEFAULT
+    };
+    sweeps::take_kept_snap();
+    assert_eq!(kept(&g, tol, alone), down);
+    assert_eq!(kept(&g, tol, Limits::DEFAULT), across);
+    {
+        let _forced = sweeps::force(sweeps::Force::FailedRefill);
+        assert_eq!(kept(&g, tol, Limits::DEFAULT), down);
+    }
+    let plain = chain(&[[0.0, 0.0], [10.0, 0.0]], 4.0, Cap::Square);
+    assert_eq!(kept(&plain, tol, Limits::DEFAULT), 0.0);
+    for pair in [[&g, &plain], [&plain, &g]] {
+        fill_all(pair[0].clone(), tol);
+        assert_eq!(kept(pair[1], tol, Limits::DEFAULT), across);
+    }
 }
 
 /// The subpaths of `g`'s whole outline at `tol` as the fill builds it (`None` for a dot).
@@ -1470,9 +1579,9 @@ fn draw<S: proptest::strategy::Strategy>(
 /// - six times as many random monotone polygons through lyon alone.
 ///
 /// Prints each class's counts (strokes, with a disc and a disc at an end, failures by kind,
-/// lyon's recoveries per sweep and refills that did not complete, and as data the cells within
-/// lyon's tolerance and the capsule-union gaps), the first 20 failures and any piece that
-/// recovered in both sweeps, then fails if any stroke or polygon did.
+/// lyon's recoveries per sweep and refills that did not complete, and as data the strokes with
+/// cells within lyon's tolerance, with capsule-union gaps, and without a snap), the first 20
+/// failures and any piece that recovered in both sweeps, then fails if any stroke or polygon did.
 #[test]
 #[ignore = "soak, an hour in release: PL_SOAK_CASES=20000 PL_SOAK_SEED=1 cargo nextest run \
             --release -p pl-render --lib --run-ignored only -E 'test(soak)' --no-capture"]
@@ -1508,12 +1617,12 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
     // Per class: strokes, with a disc, with a disc at an end, failures (twice, dropped,
     // overreach or invalid), within lyon's tolerance (twice, dropped), with capsule-union gaps,
     // gap cells, lyon fills, vertical recoveries, horizontal recoveries, horizontal refills that
-    // did not complete.
-    let mut tally = [[0_u64; 15]; 11];
+    // did not complete, kept fills without a snap.
+    let mut tally = [[0_u64; 16]; 11];
     let mut failures = Vec::new();
     let mut both = Vec::new();
     let mut largest_snap = 0.0_f32;
-    let mut record = |t: &mut [u64; 15], what: &dyn Fn() -> String| {
+    let mut record = |t: &mut [u64; 16], what: &dyn Fn() -> String| {
         let n = sweeps::take();
         t[11] += n.vertical;
         t[12] += n.vertical_recovered;
@@ -1541,6 +1650,7 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         t[8] += u64::from(f.dropped_near_edges > 0);
         t[9] += u64::from(f.gaps > 0);
         t[10] += f.gaps as u64;
+        t[15] += u64::from(f.snap == 0.0);
         if let Some(m) = f.describe(reach) {
             t[3] += 1;
             failures.push(format!("{m}; {what}"));
@@ -1649,11 +1759,11 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         "soak seed {seed}: class: strokes, with a disc, with an end disc | failures (twice, \
          dropped, overreach) | data: within lyon's tolerance (twice, dropped), with capsule-union \
          gaps (cells) | lyon fills, recovered vertically, recovered horizontally too, refills not \
-         completed"
+         completed | strokes lyon snapped nothing in"
     );
     for (class, t) in CLASSES.iter().zip(&tally) {
         println!(
-            "  {class}: {} {} {} | {} ({} {} {}) | ({} {}) {} ({}) | {} {} {} {}",
+            "  {class}: {} {} {} | {} ({} {} {}) | ({} {}) {} ({}) | {} {} {} {} | {}",
             t[0],
             t[1],
             t[2],
@@ -1668,7 +1778,8 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
             t[11],
             t[12],
             t[13],
-            t[14]
+            t[14],
+            t[15]
         );
     }
     println!(

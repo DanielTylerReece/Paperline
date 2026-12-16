@@ -41,6 +41,9 @@ pub(super) enum Force {
 
 thread_local! {
     static COUNTS: Cell<Counts> = Cell::new(Counts::default());
+    /// Of the fills kept since [`take_kept_snap`]: the largest snap before the last piece, and the
+    /// last piece's (its horizontal fill's, once that one is kept instead of the vertical one).
+    static KEPT_SNAP: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
     static FORCE: Cell<Force> = const { Cell::new(Force::Off) };
 }
 
@@ -72,7 +75,17 @@ pub(super) fn forced() -> (bool, bool) {
 /// Counts the fill `tess` just made with `options`.
 pub(super) fn record(sweep: Sweep, tess: &FillTessellator, options: &FillOptions) {
     let recovered = u64::from(tess.recoveries() > 0);
-    let snap = tess.largest_snap() / (options.tolerance * 0.5);
+    let snap = tess.largest_snap();
+    KEPT_SNAP.with(|k| {
+        let (before, last) = k.get();
+        match sweep {
+            Sweep::Vertical => k.set((before.max(last), snap)),
+            Sweep::Horizontal(true) => k.set((before, snap)),
+            // The vertical fill is made again and kept: lyon is deterministic, the snap is its.
+            Sweep::Horizontal(false) => {}
+        }
+    });
+    let snap = snap / (options.tolerance * 0.5);
     COUNTS.with(|c| {
         let mut n = c.get();
         match sweep {
@@ -92,6 +105,14 @@ pub(super) fn record(sweep: Sweep, tess: &FillTessellator, options: &FillOptions
         n.largest_snap = n.largest_snap.max(snap);
         c.set(n);
     });
+}
+
+/// The largest distance (page units) lyon moved a vertex onto an edge in the fills kept since the
+/// last call, which resets it: 0 when it moved none. Apart from [`Counts`], so that reading it for
+/// one fill leaves the counts of several alone.
+pub(super) fn take_kept_snap() -> f32 {
+    let (before, last) = KEPT_SNAP.with(|k| k.replace((0.0, 0.0)));
+    before.max(last)
 }
 
 /// The counts since the last call, which resets them.
