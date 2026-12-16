@@ -53,6 +53,12 @@ bool Seams::canvas(const QString &json)
     return paperline::bridge::seam_canvas(utf8(text));
 }
 
+bool Seams::pairing(const QString &json)
+{
+    const std::string text = json.toStdString();
+    return paperline::bridge::seam_pairing(utf8(text));
+}
+
 bool Seams::sessionState(const QString &docId, const QString &json)
 {
     const std::string id = docId.toStdString();

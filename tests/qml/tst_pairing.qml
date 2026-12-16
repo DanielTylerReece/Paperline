@@ -4,9 +4,12 @@ import QtTest
 import Paperline.Bridge
 import Paperline.TestSeams
 
-// PairingController (Task E4): code clean-up, server choice, the probe and CA refusal. Never calls
-// pair() with a complete code: the test core's engine would send it to the chosen server. Probes go
-// to 127.0.0.1:9 (the discard port, closed on the build host) only; nothing leaves the machine.
+// PairingController (Task E4): code clean-up, server choice, the probe and CA refusal, and its test
+// seam. Never calls pair() with a complete code: the test core's engine would send it to the chosen
+// server. Rule for every QML test (controller ruling 2026-12-15): pair() with a complete code is
+// allowed only for the closed loopback port http://127.0.0.1:1, after the test has compared
+// PairingController.serverUrl with exactly that address (tst_firstrun does). Probes go to
+// 127.0.0.1:9 (the discard port, closed on the build host) only; nothing leaves the machine.
 TestCase {
     id: testCase
     name: "PairingController"
@@ -16,6 +19,7 @@ TestCase {
     function cleanup() {
         PairingController.setServer("official", "");
         verify(Seams.syncStatus('{"paired": false}'));
+        verify(Seams.pairing("{}"));
     }
 
     function test_normalize_code() {
@@ -98,6 +102,35 @@ TestCase {
         compare(PairingController.pairMessage, "codeIncomplete", "no reset for the server already shown");
         PairingController.setServer("rmfakecloud", "http://127.0.0.1:7");
         compare(PairingController.pairMessage, "", "another server resets the pairing line");
+    }
+
+    // The seam shows the answers no test can get from a server, takes only ids the app has, emits no paired(), and
+    // gives every field back when it is cleared.
+    function test_the_seam_shows_probe_and_pairing_answers() {
+        const spy = createTemporaryObject(spyComponent, testCase, {
+            target: PairingController,
+            signalName: "paired"
+        });
+        verify(Seams.pairing('{"probeState": "tls", "probeMessage": "probeTls", "tlsFingerprint": "SHA256:synthetic", "pairState": "codeRejected", "pairMessage": "codeRejected"}'));
+        tryCompare(PairingController, "pairMessage", "codeRejected");
+        compare(PairingController.probeState, "tls");
+        compare(PairingController.probeMessage, "probeTls");
+        compare(PairingController.tlsFingerprint, "SHA256:synthetic");
+        compare(PairingController.pairState, "codeRejected");
+        verify(Seams.pairing('{"pairState": "paired", "probeState": "bogus"}'));
+        tryCompare(PairingController, "pairState", "paired");
+        compare(PairingController.probeState, "idle", "an unknown state counts as left out");
+        compare(PairingController.tlsFingerprint, "");
+        verify(Seams.pairing("{}"));
+        tryCompare(PairingController, "pairState", "idle");
+        compare(PairingController.pairMessage, "");
+        compare(spy.count, 0);
+        verify(!Seams.pairing("not json"));
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {}
     }
 
     // No assertion inside a benchmark: QuickTest repeats a benchmark whose check fails without end

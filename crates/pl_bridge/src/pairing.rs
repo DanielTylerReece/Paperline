@@ -25,7 +25,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use pl_sync::engine::SyncHandle;
 
-use crate::app_core::{self, Core};
+use crate::app_core::{self, Core, seams};
 use crate::logic::SettingsAccess;
 use crate::logic::pairing::flow::{PAIR_TIMEOUT, PairFlow, PairOutcome, PairStep};
 use crate::logic::pairing::{self, ServerChoice, ca};
@@ -157,12 +157,43 @@ pub struct PairingControllerRust {
     restarts: Arc<AtomicUsize>,
     /// The pairing this object asked for.
     flow: PairFlow,
+    /// Which of [`SEAM_FIELDS`] a test's override shows now (never set outside tests).
+    seam_shown: [bool; 5],
 }
 
 /// A `QString` property's storage in `PairingControllerRust`.
 type Field<T> = fn(&mut PairingControllerRust) -> &mut T;
 /// A property's NOTIFY signal.
 type Changed = fn(Pin<&mut qobject::PairingController>);
+
+/// The fields `Seams.pairing(json)` may set (tests only), in the order of [`seam_texts`], each with
+/// the value it rests at: the two states and the texts beside them.
+const SEAM_FIELDS: [(&str, &str); 5] = [
+    ("probeState", "idle"),
+    ("probeMessage", ""),
+    ("tlsFingerprint", ""),
+    ("pairState", "idle"),
+    ("pairMessage", ""),
+];
+/// The values of `probeState` and `pairState`.
+const PROBE_STATES: [&str; 6] = [
+    "idle",
+    "probing",
+    "ok",
+    "tls",
+    "unreachable",
+    "notRmfakecloud",
+];
+const PAIR_STATES: [&str; 6] = [
+    "idle",
+    "pairing",
+    "paired",
+    "codeRejected",
+    "sync10",
+    "error",
+];
+/// The longest fingerprint a test override shows.
+const MAX_SEAM_FINGERPRINT: usize = 256;
 
 /// The longest `kind` argument read (the two kinds are 11 and 8 bytes).
 const MAX_KIND_UNITS: usize = 16;
@@ -417,6 +448,34 @@ impl qobject::PairingController {
         let engine = core.sync.handle().map(|h| h.events());
         let shown = self.as_mut().rust_mut().flow.engine_now(engine.as_ref());
         self.as_mut().show_outcome(shown);
+        self.show_seam();
+    }
+
+    /// Shows a test's override (`Seams.pairing(json)`) over the probe and pairing lines. A field an
+    /// earlier override showed and this one leaves out goes back to its rest value. Nothing is
+    /// probed or paired by it, `paired()` is not emitted, and without an override it does nothing.
+    fn show_seam(mut self: Pin<&mut Self>) {
+        let texts = seams::pairing_override()
+            .map(|json| seam_texts(&json))
+            .unwrap_or_default();
+        let fields = [
+            Self::probe_state_field(),
+            Self::probe_message_field(),
+            Self::tls_fingerprint_field(),
+            Self::pair_state_field(),
+            Self::pair_message_field(),
+        ];
+        for (index, (text, field)) in texts.iter().zip(fields).enumerate() {
+            let was_shown = std::mem::replace(
+                &mut self.as_mut().rust_mut().seam_shown[index],
+                text.is_some(),
+            );
+            match text {
+                Some(text) => self.as_mut().set_text(text, field),
+                None if was_shown => self.as_mut().set_text(SEAM_FIELDS[index].1, field),
+                None => {}
+            }
+        }
     }
 
     /// Follows another writer's change of the server or the CA path (module doc, "Invariant"):
@@ -624,6 +683,22 @@ impl qobject::PairingController {
     }
 }
 
+/// The texts a test override sets, in the order of [`SEAM_FIELDS`]; `None` for a field it leaves
+/// out. A state or message id the app does not have, and a fingerprint that is too long, count as
+/// left out.
+fn seam_texts(json: &serde_json::Value) -> [Option<String>; 5] {
+    SEAM_FIELDS.map(|(name, _)| {
+        let text = json.get(name)?.as_str()?;
+        let known = match name {
+            "probeState" => PROBE_STATES.contains(&text),
+            "pairState" => PAIR_STATES.contains(&text),
+            "tlsFingerprint" => text.len() <= MAX_SEAM_FINGERPRINT,
+            _ => text.is_empty() || pairing::PAIRING_IDS.contains(&text),
+        };
+        known.then(|| text.to_owned())
+    })
+}
+
 /// A `QString`'s length in UTF-16 units: never more than its UTF-8 length, so a string longer than
 /// a byte limit is refused before it is copied.
 fn qstring_len(s: &QString) -> usize {
@@ -777,6 +852,8 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::PairingController {
             writes.publish();
             on_settings.poke();
         }));
+        let on_seam = notifier.sender();
+        seams::on_override(Box::new(move || on_seam.poke()));
         self.as_mut().rust_mut().notifier = Some(notifier);
         if let Some(path) = ca_path {
             self.load_ca_fingerprint(&core, path);
@@ -792,7 +869,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{Stored, ca_reload, store_ca_path, store_server};
+    use super::{Stored, ca_reload, seam_texts, store_ca_path, store_server};
     use crate::app_core::{Core, CoreConfig};
     use crate::logic::SettingsAccess;
     use crate::logic::pairing::{self, ServerChoice};
@@ -815,6 +892,41 @@ mod tests {
 
     fn choice(url: &str) -> ServerChoice {
         pairing::choose_server("rmfakecloud", url).unwrap()
+    }
+
+    #[test]
+    fn a_seam_override_takes_only_known_ids_and_a_bounded_fingerprint() {
+        let set = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            seam_texts(&serde_json::json!({
+                "probeState": "tls",
+                "probeMessage": "probeTls",
+                "tlsFingerprint": "SHA256:synthetic",
+                "pairState": "sync10",
+                "pairMessage": "",
+            })),
+            [
+                set("tls"),
+                set("probeTls"),
+                set("SHA256:synthetic"),
+                set("sync10"),
+                set(""),
+            ]
+        );
+        assert_eq!(
+            seam_texts(&serde_json::json!({
+                "probeState": "bogus",
+                "probeMessage": "offline",
+                "tlsFingerprint": "x".repeat(257),
+                "pairState": 3,
+                "unknown": "x",
+            })),
+            [None, None, None, None, None]
+        );
+        assert_eq!(
+            seam_texts(&serde_json::json!({})),
+            [None, None, None, None, None]
+        );
     }
 
     #[test]

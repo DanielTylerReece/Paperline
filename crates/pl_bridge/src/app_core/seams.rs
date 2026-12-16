@@ -10,6 +10,7 @@ static SYNC: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static DEVICE: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static SETTINGS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 static CANVAS: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
+static PAIRING: ArcSwapOption<serde_json::Value> = ArcSwapOption::const_empty();
 /// `DocumentSession` overrides by document id (CR-E14-2), at most [`MAX_SESSION_OVERRIDES`].
 static SESSIONS: Mutex<BTreeMap<String, serde_json::Value>> = Mutex::new(BTreeMap::new());
 /// What a test override wakes; a listener that answers `false` is dropped (a session that went).
@@ -40,6 +41,12 @@ pub(crate) fn settings_override() -> Option<serde_json::Value> {
 #[allow(dead_code, reason = "read by CanvasBackend::page_partial (Task E11)")]
 pub(crate) fn canvas_override() -> Option<serde_json::Value> {
     CANVAS.load_full().map(|v| (*v).clone())
+}
+
+/// The `PairingController` override (E7 fix round 1: `pairing.rs` defines the fields), if a test set
+/// one.
+pub(crate) fn pairing_override() -> Option<serde_json::Value> {
+    PAIRING.load_full().map(|v| (*v).clone())
 }
 
 /// The `DocumentSession` override of document `doc` (its id as `DocId` displays it), if a test set one (CR-E14-2:
@@ -114,6 +121,7 @@ pub(crate) fn set_override(which: Which, json: &str) -> bool {
         Which::Device => DEVICE.store(Some(std::sync::Arc::new(value))),
         Which::Settings => SETTINGS.store(Some(std::sync::Arc::new(value))),
         Which::Canvas => CANVAS.store(Some(std::sync::Arc::new(value))),
+        Which::Pairing => PAIRING.store(Some(std::sync::Arc::new(value))),
     }
     notify();
     true
@@ -126,6 +134,7 @@ pub(crate) enum Which {
     Device,
     Settings,
     Canvas,
+    Pairing,
 }
 
 /// A small synthetic PDF: `pages` pages of `width_pt` × `height_pt`, a grey bar near the bottom,
