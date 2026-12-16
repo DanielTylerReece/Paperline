@@ -63,22 +63,6 @@ Card {
         card.replacingPassword = false;
     }
 
-    function saveAddress() {
-        const value = address.text.trim();
-        if (value === SettingsModel.tabletAddress) {
-            card.refusedAddress = "";
-            return;
-        }
-        SettingsModel.set("tablet.address", value);
-        // SettingsModel shows an accepted value at once; a refused one leaves the stored address.
-        card.refusedAddress = SettingsModel.tabletAddress === value ? "" : value;
-    }
-
-    // The path of a dialog's folder URL.
-    function localPath(folderUrl: url): string {
-        return decodeURIComponent(folderUrl.toString().replace(/^file:\/\//, ""));
-    }
-
     objectName: "tabletCard"
     title: qsTr("Tablet connection")
     iconName: "tablet"
@@ -127,7 +111,7 @@ Card {
                 placeholderText: qsTr("IP or hostname · leave empty to discover")
                 invalid: card.refusedAddress !== "" && address.text.trim() === card.refusedAddress
                 text: SettingsModel.tabletAddress
-                onEditingFinished: card.saveAddress()
+                onEditingFinished: card.refusedAddress = Gates.storeTabletAddress(address.text)
             }
             PlButton {
                 id: discover
@@ -641,6 +625,6 @@ Card {
     FolderDialog {
         id: folderDialog
         title: qsTr("Choose the backup folder")
-        onAccepted: SettingsModel.set("tablet.backup_dir", card.localPath(folderDialog.selectedFolder))
+        onAccepted: SettingsModel.set("tablet.backup_dir", Gates.localPath(folderDialog.selectedFolder))
     }
 }

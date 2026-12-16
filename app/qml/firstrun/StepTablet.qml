@@ -73,17 +73,6 @@ Item {
         step.next();
     }
 
-    function saveAddress() {
-        const value = address.text.trim();
-        if (value === SettingsModel.tabletAddress) {
-            step.refusedAddress = "";
-            return;
-        }
-        SettingsModel.set("tablet.address", value);
-        // SettingsModel shows an accepted value at once; a refused one leaves the stored address.
-        step.refusedAddress = SettingsModel.tabletAddress === value ? "" : value;
-    }
-
     objectName: "stepTablet"
     implicitHeight: column.implicitHeight + 16 + footer.height
 
@@ -128,7 +117,7 @@ Item {
                     invalid: step.addressRefused
                     text: SettingsModel.tabletAddress
                     // Return also reaches first run, which continues unless the address was refused.
-                    onEditingFinished: step.saveAddress()
+                    onEditingFinished: step.refusedAddress = Gates.storeTabletAddress(address.text)
                 }
                 PlButton {
                     id: discover
@@ -236,20 +225,27 @@ Item {
                 }
                 Flickable {
                     // The hosts discovery listed (E9 keeps at most 64): at most three rows, scrolling inside the block.
+                    // It is one focus ring larger than its rows on every side, so clipping cuts no ring.
                     id: candidates
+
+                    readonly property int ring: Theme.focusOffset + Theme.focusWidth
+
                     objectName: "candidates"
-                    width: parent.width
-                    height: Math.min(contentHeight, 3 * 36 + 2 * 8)
+                    x: -candidates.ring
+                    width: parent.width + 2 * candidates.ring
+                    height: Math.min(contentHeight, 3 * 36 + 2 * 8 + 2 * candidates.ring)
                     visible: DeviceController.state === "multiple"
                     contentWidth: width
-                    contentHeight: hosts.implicitHeight
+                    contentHeight: hosts.implicitHeight + 2 * candidates.ring
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
                     interactive: contentHeight > height
 
                     Flow {
                         id: hosts
-                        width: candidates.width
+                        x: candidates.ring
+                        y: candidates.ring
+                        width: candidates.width - 2 * candidates.ring
                         spacing: 8
 
                         Repeater {

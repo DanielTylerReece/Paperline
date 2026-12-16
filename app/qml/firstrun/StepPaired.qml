@@ -16,10 +16,11 @@ Item {
     readonly property string syncDetail: {
         if (SyncStatus.fetchTotal > 0 && SyncStatus.fetchDone < SyncStatus.fetchTotal)
             return qsTr("%1 of %2 documents").arg(SyncStatus.fetchDone).arg(SyncStatus.fetchTotal);
-        // No listing yet: never "0 documents" before the first sync has run.
-        if (SyncStatus.fetchTotal <= 0 && SyncStatus.lastSync === "")
-            return qsTr("not synced yet");
-        return qsTr("%n document(s)", "", Math.max(0, SyncStatus.fetchTotal));
+        // The engine counts only while it fetches. Without a count the sync has not run yet or is finished, which reads
+        // as in the library's sync card; never "0 documents".
+        if (SyncStatus.fetchTotal <= 0)
+            return SyncStatus.lastSync !== "" ? qsTr("Last full sync %1").arg(SyncStatus.lastSync) : qsTr("not synced yet");
+        return qsTr("%n document(s)", "", SyncStatus.fetchTotal);
     }
     readonly property string tabletDetail: {
         const address = DeviceController.address;

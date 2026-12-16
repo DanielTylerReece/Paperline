@@ -2309,7 +2309,15 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Back</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open library</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2329,6 +2337,10 @@
     </message>
     <message>
         <source>not synced yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last full sync %1</source>
         <translation type="unfinished"></translation>
     </message>
     <message numerus="yes">

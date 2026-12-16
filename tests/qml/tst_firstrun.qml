@@ -6,8 +6,10 @@ import Paperline.Style
 import Paperline.Bridge
 import Paperline.TestSeams
 
-// First-run pairing (spec §4.8; Task E7). No test reaches a real server: the only probe goes to a closed loopback
-// port; pairing success is the bridge's `paired` signal, emitted here directly. Nothing here starts a discovery or a
+// First-run pairing (spec §4.8; Task E7). No test reaches a real server: probes, and the one pairing with a complete
+// code, go to the closed loopback port http://127.0.0.1:1 (the test compares serverUrl with it first: tst_pairing's
+// rule); pairing success is the bridge's `paired` signal, emitted here directly; answers only a server gives (a
+// fingerprint, a rejected code, a sync 1.0 account) come from Seams.pairing. Nothing here starts a discovery or a
 // check (no network, no tablet), and no valid tablet address is stored. init() and cleanup() never assert (a failing
 // check around a benchmark loops QtTest forever, G28).
 TestCase {
@@ -33,6 +35,7 @@ TestCase {
     function init() {
         Seams.syncStatus('{"paired": false, "connected": false, "accountName": "", "fetchDone": 0, "fetchTotal": 0}');
         Seams.device('{"state": "idle", "ssh": "notChecked", "address": "", "foundBy": "", "model": "", "message": "", "candidates": []}');
+        Seams.pairing("{}");
         flow = Qt.createComponent("Paperline", "FirstRun", Component.PreferSynchronous).createObject(testCase, {
             width: 1100,
             height: 800
@@ -47,6 +50,10 @@ TestCase {
         flow = null;
         Seams.syncStatus("{}");
         Seams.device("{}");
+        Seams.pairing("{}");
+        // A pairing that failed stays shown until another server is chosen.
+        if (PairingController.pairState !== "idle")
+            PairingController.setServer("official", "");
     }
 
     // The server found at the start. A self-hosted choice without an address cannot be chosen again: the kind stays
@@ -83,6 +90,28 @@ TestCase {
         tryCompare(DeviceController, "address", "");
     }
 
+    function finishedSpy() {
+        return createTemporaryObject(spyComponent, testCase, {
+            target: flow,
+            signalName: "finished"
+        });
+    }
+
+    // Chooses the closed loopback port as the server, whatever an earlier test chose.
+    function chooseLoopback() {
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:1");
+        compare(PairingController.serverKind, "rmfakecloud");
+        compare(PairingController.serverUrl, "http://127.0.0.1:1");
+    }
+
+    // The keyboard focus ring of item (2 px, 2 px outside it: spec §4.1) lies inside the clipping viewport.
+    function ringIsInside(item, viewport): bool {
+        const ring = Theme.focusOffset + Theme.focusWidth;
+        const from = item.mapToItem(viewport, -ring, -ring);
+        const to = item.mapToItem(viewport, item.width + ring, item.height + ring);
+        return from.x >= -0.5 && from.y >= -0.5 && to.x <= viewport.width + 0.5 && to.y <= viewport.height + 0.5;
+    }
+
     function test_welcome_then_server() {
         compare(flow.step, 1);
         verify(findChild(flow, "stepWelcome").visible);
@@ -102,6 +131,8 @@ TestCase {
     }
 
     function test_unreachable_server_and_plain_http_warning() {
+        // From another server: with this address already shown, its probe could end before the typing pause does.
+        PairingController.setServer("official", "");
         showStep(2);
         // Self-hosted, whatever server an earlier test left chosen.
         mouseClick(findChild(findChild(flow, "serverType"), "segment0"));
@@ -339,7 +370,8 @@ TestCase {
         })));
         tryVerify(() => findChild(flow, "candidate63") !== null);
         const candidates = findChild(flow, "candidates");
-        verify(candidates.height <= 3 * 36 + 2 * 8 + 0.5, "candidate list height " + candidates.height);
+        // Three rows, and room for the focus ring above and below.
+        verify(candidates.height <= 3 * 36 + 2 * 8 + 2 * (Theme.focusOffset + Theme.focusWidth) + 0.5, "candidate list height " + candidates.height);
         verify(candidates.contentHeight > candidates.height);
         const card = findChild(flow, "card");
         verify(card.y >= 0 && card.y + card.height <= flow.height);
@@ -428,6 +460,15 @@ TestCase {
         tryCompare(findChild(flow, "checkSync"), "detail", "1 document");
     }
 
+    // The engine's normal end state: its progress ends with the fetch (no counts), and the last sync is set. A finished
+    // first sync never reads "0 documents".
+    function test_a_finished_first_sync_has_no_count() {
+        flow.step = 5;
+        verify(Seams.syncStatus('{"paired": true, "connected": true, "serverLabel": "Synthetic server", "fetchDone": 0, "fetchTotal": 0, "lastSyncMs": 1700000000000}'));
+        tryVerify(() => SyncStatus.lastSync !== "");
+        compare(findChild(flow, "checkSync").detail, "Last full sync " + SyncStatus.lastSync);
+    }
+
     // Strings from outside the app (account, server label, tablet model and address) are shown as plain text.
     function test_outside_strings_are_plain_text() {
         verify(Seams.syncStatus('{"paired": true, "accountName": "<b>x</b>", "serverLabel": "<i>s</i>"}'));
@@ -469,6 +510,251 @@ TestCase {
         tryCompare(SyncStatus, "paired", true);
         compare(spy.count, 0);
         compare(flow.step, 3);
+    }
+
+    // An installation that is paired but whose pairing ended in an error (no paired() signal) can leave from the code
+    // step: here a sync 1.0 account (spec §4.8). The error stays, in words that fit first run, which has no Sync now.
+    function test_a_sync10_account_can_leave_from_the_code_step() {
+        settledUnpaired();
+        showStep(3);
+        const spy = finishedSpy();
+        const step = findChild(flow, "stepCode");
+        const leave = findChild(step, "secondary");
+        compare(leave.text, "Back");
+        verify(Seams.pairing('{"pairState": "sync10", "pairMessage": "sync10"}'));
+        verify(Seams.syncStatus('{"paired": true, "connected": true, "notice": "sync10"}'));
+        tryCompare(leave, "text", "Open library");
+        tryCompare(PairingController, "pairState", "sync10");
+        const error = findChild(flow, "pairError");
+        verify(error.visible);
+        compare(error.text, "This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.");
+        verify(error.text !== Gates.pairing("sync10"));
+        compare(flow.step, 3);
+        compare(spy.count, 0, "nothing leaves first run by itself");
+        waitForPolish(flow.Window.window);
+        mouseClick(leave);
+        compare(spy.count, 1);
+        keyClick(Qt.Key_Escape);
+        compare(spy.count, 2, "Escape does what the button says");
+        compare(flow.step, 3);
+    }
+
+    // The other cause: the code was used, but the first user token failed (pl-sync's PairFailure::Pending). The engine
+    // is paired while the pairing still shows as running; it then ends as failed, and the used code is not accepted.
+    function test_a_pairing_without_its_first_token_can_leave_from_the_code_step() {
+        settledUnpaired();
+        showStep(3);
+        const spy = finishedSpy();
+        const leave = findChild(findChild(flow, "stepCode"), "secondary");
+        verify(Seams.pairing('{"pairState": "pairing"}'));
+        tryCompare(PairingController, "pairState", "pairing");
+        verify(Seams.syncStatus('{"paired": true, "connected": false}'));
+        tryCompare(SyncStatus, "paired", true);
+        compare(leave.text, "Back", "a pairing still running is waited for");
+        verify(Seams.pairing('{"pairState": "error", "pairMessage": "pairError"}'));
+        tryCompare(leave, "text", "Open library");
+        compare(findChild(flow, "pairError").text, Gates.pairing("pairError"));
+        verify(Seams.pairing('{"pairState": "codeRejected", "pairMessage": "codeRejected"}'));
+        tryCompare(findChild(flow, "pairError"), "text", Gates.pairing("codeRejected"));
+        verify(findChild(flow, "pairError").visible);
+        compare(leave.text, "Open library");
+        compare(flow.step, 3);
+        compare(spy.count, 0);
+        waitForPolish(flow.Window.window);
+        mouseClick(leave);
+        compare(spy.count, 1);
+    }
+
+    // Not paired, an error leaves the code step as it is: Back and Escape return to the server.
+    function test_a_rejected_code_keeps_back() {
+        settledUnpaired();
+        showStep(3);
+        const spy = finishedSpy();
+        verify(Seams.pairing('{"pairState": "codeRejected", "pairMessage": "codeRejected"}'));
+        tryCompare(findChild(flow, "pairError"), "visible", true);
+        compare(findChild(flow, "pairError").text, "Code not accepted. Codes expire after 5 minutes and work once");
+        compare(findChild(findChild(flow, "stepCode"), "secondary").text, "Back");
+        keyClick(Qt.Key_Escape);
+        compare(flow.step, 2);
+        compare(spy.count, 0);
+    }
+
+    // A pairing that ends in an error after the user went back to the server: the paired user is taken to the code
+    // step, which shows the error and offers the library (the server must not be edited while paired).
+    function test_a_paired_error_at_the_server_step_shows_on_the_code_step() {
+        settledUnpaired();
+        showStep(2);
+        const spy = finishedSpy();
+        verify(Seams.pairing('{"pairState": "pairing"}'));
+        tryCompare(PairingController, "pairState", "pairing");
+        verify(Seams.syncStatus('{"paired": true}'));
+        tryCompare(SyncStatus, "paired", true);
+        compare(flow.step, 2);
+        verify(Seams.pairing('{"pairState": "sync10", "pairMessage": "sync10"}'));
+        tryCompare(flow, "step", 3);
+        compare(findChild(findChild(flow, "stepCode"), "secondary").text, "Open library");
+        compare(spy.count, 0);
+    }
+
+    // First run opened while paired (E16's goldens do) steps through without ending itself: the rules above follow
+    // changes, not the state at creation.
+    function test_first_run_opened_while_paired_steps_through() {
+        verify(Seams.syncStatus('{"paired": true, "connected": true, "accountName": "synthetic-user"}'));
+        tryCompare(SyncStatus, "paired", true);
+        flow.destroy();
+        flow = Qt.createComponent("Paperline", "FirstRun", Component.PreferSynchronous).createObject(testCase, {
+            width: 1100,
+            height: 800
+        });
+        const spy = finishedSpy();
+        for (let step = 1; step <= 5; ++step) {
+            showStep(step);
+            wait(0);
+            compare(flow.step, step);
+        }
+        compare(spy.count, 0);
+    }
+
+    // §13.1: a CA file that is refused reads on the probe line; the offer to trust one stays, and Continue says why.
+    function test_the_tls_block_offers_to_trust_a_ca() {
+        chooseLoopback();
+        showStep(2);
+        const trust = findChild(flow, "trustCa");
+        verify(!trust.visible);
+        PairingController.trustCa("/nonexistent/paperline-test-ca.pem");
+        tryCompare(PairingController, "probeState", "tls");
+        verify(trust.visible);
+        verify(trust.enabled);
+        compare(trust.text, "Trust CA certificate…");
+        verify(findChild(flow, "probeStatus").visible);
+        compare(findChild(flow, "probeMessage").text, Gates.pairing("caUnreadable"));
+        verify(!findChild(flow, "tlsFingerprint").visible, "no certificate was seen");
+        const primary = findChild(findChild(flow, "stepServer"), "primary");
+        verify(!primary.enabled);
+        compare(primary.disabledReason, Gates.pairing("caUnreadable"));
+    }
+
+    function test_an_untrusted_certificate_shows_its_fingerprint() {
+        chooseLoopback();
+        showStep(2);
+        verify(Seams.pairing('{"probeState": "tls", "probeMessage": "probeTls", "tlsFingerprint": "SHA256:synthetic"}'));
+        const fingerprint = findChild(flow, "tlsFingerprint");
+        tryCompare(fingerprint, "visible", true);
+        compare(fingerprint.text, "SHA256:synthetic");
+        compare(fingerprint.Accessible.name, "Certificate fingerprint SHA256:synthetic");
+        compare(findChild(flow, "probeMessage").text, "The server's certificate is not trusted");
+        verify(findChild(flow, "trustCa").visible);
+        compare(findChild(findChild(flow, "stepServer"), "primary").disabledReason, Gates.pairing("probeTls"));
+    }
+
+    // The whole path of a pairing that fails: a complete code to the closed loopback port, and nowhere else.
+    function test_pairing_with_a_closed_port_shows_the_error() {
+        settledUnpaired();
+        chooseLoopback();
+        showStep(3);
+        findChild(flow, "codeBoxes").forceActiveFocus();
+        for (const ch of "abcd1234")
+            keyClick(ch);
+        const pair = findChild(findChild(flow, "stepCode"), "primary");
+        verify(pair.enabled);
+        compare(PairingController.serverUrl, "http://127.0.0.1:1", "the only server a test may pair with");
+        mouseClick(pair);
+        tryCompare(PairingController, "pairState", "error", 30000);
+        const error = findChild(flow, "pairError");
+        verify(error.visible);
+        verify(error.text !== "");
+        compare(error.text, Gates.pairing(PairingController.pairMessage));
+        compare(flow.step, 3);
+        compare(pair.text, "Pair");
+        verify(pair.enabled, "the code can be sent again");
+    }
+
+    // After a refused address, another spelling of the server already shown counts as that server (PairingController
+    // changes nothing for it); an address it would refuse does not.
+    function test_another_spelling_of_the_server_counts_after_a_refused_url() {
+        chooseLoopback();
+        showStep(2);
+        const url = findChild(flow, "serverUrl");
+        const enter = text => {
+            url.text = text;
+            url.editingFinished();
+        };
+        for (const spelling of ["http://127.0.0.1:1/", "HTTP://127.0.0.1:1", " Http://127.0.0.1:1/ "]) {
+            enter("https://user:secret@192.0.2.10");
+            compare(PairingController.probeMessage, "noServer", spelling);
+            enter(spelling);
+            compare(url.text, "http://127.0.0.1:1", spelling);
+            verify(PairingController.probeMessage !== "noServer", spelling);
+            tryCompare(PairingController, "probeMessage", "probeUnreachable", 15000, spelling);
+        }
+        for (const other of ["http://user@127.0.0.1:1", "http://127.0.0.1:1/?q=1", "ftp://127.0.0.1:1"]) {
+            enter(other);
+            compare(PairingController.probeMessage, "noServer", other);
+            compare(url.text, other, "a refused address stays as typed");
+            verify(!findChild(findChild(flow, "stepServer"), "primary").enabled);
+        }
+    }
+
+    function test_focus_rings_are_not_cut_by_the_card() {
+        const scroller = findChild(flow, "cardScroller");
+        const steps = ["stepWelcome", "stepServer", "stepCode", "stepTablet", "stepPaired"];
+        for (let n = 1; n <= 5; ++n) {
+            showStep(n);
+            for (const name of ["primary", "secondary"]) {
+                const button = findChild(findChild(flow, steps[n - 1]), name);
+                if (button)
+                    verify(ringIsInside(button, scroller), steps[n - 1] + " " + name);
+            }
+        }
+        showStep(4);
+        verify(Seams.device('{"state": "multiple", "candidates": [{"address": "192.0.2.40", "banner": "SSH-2.0-dropbear", "foundBy": "lanScan"}]}'));
+        tryVerify(() => findChild(flow, "candidate0") !== null && findChild(flow, "candidate0").width > 0);
+        waitForPolish(flow.Window.window);
+        verify(ringIsInside(findChild(flow, "candidate0"), findChild(flow, "candidates")), "candidate");
+    }
+
+    // At the minimum window the tablet step with many hosts is higher than the card: the control that gets the keyboard
+    // focus scrolls into view, ring included.
+    function test_a_focused_control_scrolls_into_view() {
+        flow.width = Theme.minWindowWidth;
+        flow.height = Theme.minWindowHeight;
+        showStep(4);
+        wait(0);
+        const list = [];
+        for (let i = 0; i < 64; ++i)
+            list.push({
+                address: "198.51.100." + (i + 1),
+                banner: "SSH-2.0-dropbear",
+                foundBy: "lanScan"
+            });
+        verify(Seams.device(JSON.stringify({
+            state: "multiple",
+            message: "busy",
+            candidates: list
+        })));
+        tryVerify(() => findChild(flow, "candidate63") !== null);
+        waitForPolish(flow.Window.window);
+        const scroller = findChild(flow, "cardScroller");
+        const step = findChild(flow, "stepTablet");
+        verify(scroller.contentHeight > scroller.height + 1, "the card scrolls");
+        compare(scroller.contentY, 0);
+        for (const name of ["secondary", "tabletAddress", "primary", "candidate0", "candidate63"]) {
+            findChild(step, name).forceActiveFocus(Qt.TabFocusReason);
+            tryVerify(() => ringIsInside(findChild(step, name), scroller), 2000, name);
+        }
+        verify(ringIsInside(findChild(step, "candidate63"), findChild(step, "candidates")));
+        // Another step starts at its top.
+        showStep(5);
+        tryCompare(scroller, "contentY", 0);
+    }
+
+    // The helpers E7's steps and E8's cards share (Gates): a dialog's file URL as a path, and the address rule.
+    function test_shared_helpers() {
+        compare(Gates.localPath("file:///synthetic/a%20b/c%23d.pem"), "/synthetic/a b/c#d.pem");
+        const before = SettingsModel.tabletAddress;
+        compare(Gates.storeTabletAddress(" user@192.0.2.40 "), "user@192.0.2.40", "the refused address");
+        compare(SettingsModel.tabletAddress, before);
+        compare(Gates.storeTabletAddress(before), "", "the stored address is not refused");
     }
 
     function test_the_card_fits_the_minimum_window() {

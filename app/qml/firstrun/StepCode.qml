@@ -7,19 +7,33 @@ import Paperline.Bridge
 // Step 3, the one-time code (spec §4.8; ACC-01): eight boxes (auto-advance, paste, lower-cased by
 // PairingController.normalizeCode), Pair at eight characters, and the pairing's errors (a code the server did not
 // accept, a sync 1.0 account, anything else). There is no next() here: first run moves on at PairingController.paired.
+// A pairing can end in an error with the installation paired all the same: a sync 1.0 account, or a used code whose
+// first user token failed. Back would lead nowhere then (the server is not edited while paired), so the error stays and
+// Back becomes "Open library", where the notice and Sync now are.
 Item {
     id: step
 
     readonly property bool pairing: PairingController.pairState === "pairing"
     readonly property bool primaryEnabled: codes.complete && !step.pairing
+    // Paired without PairingController.paired: the step offers the library instead of Back.
+    readonly property bool offersLibrary: SyncStatus.paired && !step.pairing
 
     signal next
     signal back
+    signal openLibrary
 
     // What Return does: pairs when Pair is enabled.
     function accept() {
         if (step.primaryEnabled)
             PairingController.pair(codes.code);
+    }
+
+    // What the secondary button and Escape do.
+    function leave() {
+        if (step.offersLibrary)
+            step.openLibrary();
+        else
+            step.back();
     }
 
     objectName: "stepCode"
@@ -72,7 +86,8 @@ Item {
             objectName: "pairError"
             width: parent.width
             visible: ["codeRejected", "sync10", "error"].indexOf(PairingController.pairState) >= 0 && text !== ""
-            text: Gates.pairing(PairingController.pairMessage)
+            // E4's sync 1.0 text ends in "press Sync now", which first run does not have.
+            text: PairingController.pairMessage === "sync10" ? qsTr("This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.") : Gates.pairing(PairingController.pairMessage)
             textFormat: Text.PlainText
             font: Theme.bodyMedium
             color: Theme.err
@@ -91,8 +106,8 @@ Item {
         PlButton {
             objectName: "secondary"
             size: Theme.controlHeightLarge
-            text: qsTr("Back")
-            onClicked: step.back()
+            text: step.offersLibrary ? qsTr("Open library") : qsTr("Back")
+            onClicked: step.leave()
         }
         Row {
             anchors.right: parent.right
