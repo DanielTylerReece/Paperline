@@ -119,7 +119,8 @@ mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620f
 # triangles (G20, a leftover case of lyon issue #623), a count of its error recoveries (pl-render
 # fills a piece lyon recovered in again) and a scale-aware `is_near` (G20 round 4). vendor/README.md
 # has the diff and the removal trigger: a lyon_tessellation release that fixes the monotone stage and
-# the error recovery and reports a recovery; then delete this entry and vendor/.
+# the error recovery and reports a recovery. Then delete this entry and vendor/lyon_tessellation/, and
+# re-check the guard tests whose premises are this version's (vendor/README.md lists them).
 [patch.crates-io]
 lyon_tessellation = { path = "vendor/lyon_tessellation" }
 
