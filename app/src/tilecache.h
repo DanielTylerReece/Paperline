@@ -38,9 +38,11 @@ public:
     TileCache &operator=(const TileCache &) = delete;
     QSGTexture *find(const TileId &id); // marks it used this frame (pinned, most recent)
     std::int64_t bytesOf(const TileId &id) const; // -1 when not cached; pins nothing
-    // Takes ownership, replacing a texture cached as `id`; the new texture is pinned for this
-    // frame.
-    void insert(const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes);
+    // Takes ownership; the new texture is pinned for this frame. Hands back the texture it replaces
+    // when `id` was cached (else null): scene graph nodes may still point at that one, so the
+    // caller keeps it until it has re-pointed or removed them (G42).
+    [[nodiscard]] std::unique_ptr<QSGTexture> insert(
+        const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes);
     void beginFrame(); // unpins everything
     void evict(); // drops unpinned LRU entries over budget
     void setBudget(std::int64_t bytes);

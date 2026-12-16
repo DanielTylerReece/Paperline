@@ -36,26 +36,28 @@ std::int64_t TileCache::bytesOf(const TileId &id) const
     return it == m_index.cend() ? -1 : it.value()->bytes;
 }
 
-void TileCache::insert(const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes)
+std::unique_ptr<QSGTexture> TileCache::insert(
+    const TileId &id, std::unique_ptr<QSGTexture> texture, std::int64_t bytes)
 {
     if (!texture) {
-        return;
+        return nullptr;
     }
     bytes = std::max<std::int64_t>(bytes, 0);
     const auto it = m_index.constFind(id);
     if (it != m_index.cend()) {
         const auto entry = it.value();
         m_weight -= entry->bytes;
-        entry->texture = std::move(texture); // deletes the texture it replaces
+        std::unique_ptr<QSGTexture> replaced = std::exchange(entry->texture, std::move(texture));
         entry->bytes = bytes;
         entry->pinned = true;
         m_weight += bytes;
         m_lru.splice(m_lru.begin(), m_lru, entry);
-        return;
+        return replaced;
     }
     m_lru.push_front(Entry{id, std::move(texture), bytes, true});
     m_index.insert(id, m_lru.begin());
     m_weight += bytes;
+    return nullptr;
 }
 
 void TileCache::beginFrame()

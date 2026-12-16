@@ -42,7 +42,8 @@ std::unique_ptr<TileCache> filled(int n, std::int64_t budget = TileCache::kDefau
 {
     auto cache = std::make_unique<TileCache>(budget);
     for (int k = 0; k < n; ++k) {
-        cache->insert(tile(k), std::make_unique<FakeTexture>(), kTile);
+        const auto replaced = cache->insert(tile(k), std::make_unique<FakeTexture>(), kTile);
+        Q_ASSERT(replaced == nullptr);
     }
     return cache;
 }
@@ -89,9 +90,12 @@ private slots:
         TileCache cache;
         int k = 0;
         QBENCHMARK {
-            cache.insert(tile(k % 256), std::make_unique<FakeTexture>(), kTile);
+            // From the 257th on, each replaces a texture and deletes the one handed back.
+            const auto replaced
+                = cache.insert(tile(k % 256), std::make_unique<FakeTexture>(), kTile);
             ++k;
         }
+        QVERIFY(cache.insert(tile(0), std::make_unique<FakeTexture>(), kTile) != nullptr);
         QVERIFY(cache.size() >= 1 && cache.size() <= 256);
         QCOMPARE(cache.weight(), std::int64_t(cache.size()) * kTile);
     }
