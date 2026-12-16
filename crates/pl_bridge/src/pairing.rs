@@ -207,7 +207,7 @@ impl qobject::PairingController {
     /// Checks the choice and, when it differs from the server shown, stores it (here, in call
     /// order), shows it and restarts the engine on the background pool. A refused choice changes
     /// nothing but the probe line ("Choose a server first."); the same choice again changes
-    /// nothing, so a running pairing goes on.
+    /// nothing but that refusal, which it clears, so a running pairing goes on.
     fn set_server(mut self: Pin<&mut Self>, kind: &QString, url: &QString) {
         let Some(core) = app_core::current() else {
             return;
@@ -225,6 +225,11 @@ impl qobject::PairingController {
             .issued
             .as_ref()
             .is_some_and(|last| pairing::same_server(last, &choice));
+        // The server shown is chosen again after a refused choice: "Choose a server first." is over.
+        if !other && qstring_is(&self.probe_message, "noServer") {
+            self.as_mut().set_text("idle", Self::probe_state_field());
+            self.as_mut().set_text("", Self::probe_message_field());
+        }
         let mut issued = self.issued.clone();
         match store_server(&core.settings, &self.writes, &mut issued, &choice) {
             Stored::Unchanged => return,

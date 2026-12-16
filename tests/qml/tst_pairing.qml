@@ -104,6 +104,22 @@ TestCase {
         compare(PairingController.pairMessage, "", "another server resets the pairing line");
     }
 
+    // A refused address leaves "Choose a server first."; the server shown, chosen again (in any spelling), ends that.
+    function test_the_same_server_again_clears_a_refused_choice() {
+        PairingController.setServer("rmfakecloud", "http://127.0.0.1:9");
+        PairingController.pair("abc");
+        for (const again of ["http://127.0.0.1:9", "HTTP://127.0.0.1:9/"]) {
+            PairingController.setServer("rmfakecloud", "");
+            compare(PairingController.probeState, "unreachable", again);
+            compare(PairingController.probeMessage, "noServer", again);
+            PairingController.setServer("rmfakecloud", again);
+            compare(PairingController.probeState, "idle", again);
+            compare(PairingController.probeMessage, "", again);
+            compare(PairingController.serverUrl, "http://127.0.0.1:9", again);
+            compare(PairingController.pairMessage, "codeIncomplete", "the pairing line is not touched");
+        }
+    }
+
     // The seam shows the answers no test can get from a server, takes only ids the app has, emits no paired(), and
     // gives every field back when it is cleared.
     function test_the_seam_shows_probe_and_pairing_answers() {

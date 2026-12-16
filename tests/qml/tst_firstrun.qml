@@ -553,7 +553,7 @@ TestCase {
         compare(leave.text, "Back", "a pairing still running is waited for");
         verify(Seams.pairing('{"pairState": "error", "pairMessage": "pairError"}'));
         tryCompare(leave, "text", "Open library");
-        compare(findChild(flow, "pairError").text, Gates.pairing("pairError"));
+        compare(findChild(flow, "pairError").text, "Paperline is paired with this server, but your account could not be loaded yet. Open the library to see the sync status.");
         verify(Seams.pairing('{"pairState": "codeRejected", "pairMessage": "codeRejected"}'));
         tryCompare(findChild(flow, "pairError"), "text", Gates.pairing("codeRejected"));
         verify(findChild(flow, "pairError").visible);
@@ -573,6 +573,9 @@ TestCase {
         verify(Seams.pairing('{"pairState": "codeRejected", "pairMessage": "codeRejected"}'));
         tryCompare(findChild(flow, "pairError"), "visible", true);
         compare(findChild(flow, "pairError").text, "Code not accepted. Codes expire after 5 minutes and work once");
+        compare(findChild(findChild(flow, "stepCode"), "secondary").text, "Back");
+        verify(Seams.pairing('{"pairState": "error", "pairMessage": "pairError"}'));
+        tryCompare(findChild(flow, "pairError"), "text", Gates.pairing("pairError"));
         compare(findChild(findChild(flow, "stepCode"), "secondary").text, "Back");
         keyClick(Qt.Key_Escape);
         compare(flow.step, 2);
@@ -670,7 +673,7 @@ TestCase {
     }
 
     // After a refused address, another spelling of the server already shown counts as that server (PairingController
-    // changes nothing for it); an address it would refuse does not.
+    // clears the refusal for it); an address it would refuse does not.
     function test_another_spelling_of_the_server_counts_after_a_refused_url() {
         chooseLoopback();
         showStep(2);

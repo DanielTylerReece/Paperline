@@ -86,8 +86,15 @@ Item {
             objectName: "pairError"
             width: parent.width
             visible: ["codeRejected", "sync10", "error"].indexOf(PairingController.pairState) >= 0 && text !== ""
-            // E4's sync 1.0 text ends in "press Sync now", which first run does not have.
-            text: PairingController.pairMessage === "sync10" ? qsTr("This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.") : Gates.pairing(PairingController.pairMessage)
+            text: {
+                // E4's sync 1.0 text asks to press Sync now, which first run does not have.
+                if (PairingController.pairMessage === "sync10")
+                    return qsTr("This account uses sync 1.0, which Paperline does not support. Turn on sync 1.5 for it on the server, then open the library and choose Sync now there.");
+                // E4's text says that pairing failed, which is untrue while paired.
+                if (step.offersLibrary && PairingController.pairMessage === "pairError")
+                    return qsTr("Paperline is paired with this server, but your account could not be loaded yet. Open the library to see the sync status.");
+                return Gates.pairing(PairingController.pairMessage);
+            }
             textFormat: Text.PlainText
             font: Theme.bodyMedium
             color: Theme.err

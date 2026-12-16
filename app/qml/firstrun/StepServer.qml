@@ -55,28 +55,13 @@ Item {
             return;
         if (!(PairingController.serverKind === "rmfakecloud" && PairingController.serverUrl === value)) {
             PairingController.setServer("rmfakecloud", value);
-            // Another spelling of the server shown changes nothing in PairingController, not even the "Choose a server
-            // first." an address refused before it left: the field takes the spelling shown, and the server is chosen.
-            if (PairingController.serverKind === "rmfakecloud" && serverStep.sameServer(value, PairingController.serverUrl))
+            // Another spelling of the server shown keeps the one shown in PairingController: the field takes it.
+            // A refused address keeps the previous server and says "Choose a server first." instead.
+            if (PairingController.serverKind === "rmfakecloud" && PairingController.serverUrl !== value && PairingController.probeMessage !== "noServer")
                 urlField.text = PairingController.serverUrl;
         }
         if (serverStep.serverShown && PairingController.probeState !== "ok" && PairingController.probeState !== "probing")
             PairingController.probe();
-    }
-
-    // Whether two addresses name the same server: scheme and host case, the default port and one trailing slash do not
-    // matter, as in PairingController (pl-logic's same_server, on the parsed address). Anything else compares as typed,
-    // so an address it refuses (credentials, a query) never equals the one it shows.
-    function sameServer(a: string, b: string): bool {
-        const plain = text => {
-            const parts = /^(https?):\/\/([^\/?#]+)(.*)$/i.exec(text);
-            if (!parts)
-                return text;
-            const scheme = parts[1].toLowerCase();
-            const host = parts[2].toLowerCase().replace(scheme === "https" ? /:443$/ : /:80$/, "");
-            return scheme + "://" + host + parts[3].replace(/\/$/, "");
-        };
-        return plain(a) === plain(b);
     }
 
     objectName: "stepServer"

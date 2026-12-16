@@ -2313,6 +2313,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline is paired with this server, but your account could not be loaded yet. Open the library to see the sync status.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Back</source>
         <translation type="unfinished"></translation>
     </message>
