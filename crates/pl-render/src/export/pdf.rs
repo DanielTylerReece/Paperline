@@ -62,7 +62,7 @@ use crate::export::asset;
 use crate::export::pdf_annots::{self, REACH_BUDGET, Reach};
 use crate::export::pdf_content;
 use crate::export::pdf_ops::{Group, Gs, Ops, byte_fraction};
-use crate::export::place::Part;
+use crate::export::place::{Output, Part};
 use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck};
 use crate::ink::{Blend, HighlightRect};
 use crate::pens::PenRegistry;
@@ -121,7 +121,8 @@ pub(crate) fn write(
     }
     // Removed again if anything below fails.
     let (part, mut file) = Part::create(&job.dest)?;
-    let flaws = write_part(job, pens, progress, cancel, &mut file)?;
+    let written = write_part(job, pens, progress, cancel, &mut file);
+    let flaws = file.checked(written)?;
     let path = part.complete(file)?.finish(&job.dest, job.replace)?;
     Ok(Some(flaws.file(path)))
 }
@@ -242,7 +243,7 @@ fn write_part(
     pens: &PenRegistry,
     progress: &dyn Fn(u32, u32),
     cancel: &AtomicBool,
-    file: &mut std::fs::File,
+    file: &mut Output,
 ) -> Result<Flaws, RenderError> {
     let mut source: Option<Source> = None;
     let mut protection_kept: Option<Protection> = None;

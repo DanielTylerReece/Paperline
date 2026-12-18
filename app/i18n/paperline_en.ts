@@ -889,6 +889,14 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline could not write to %1. Choose another folder.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>There is not enough space in %1.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Paperline can&apos;t read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.</source>
         <translation type="unfinished"></translation>
     </message>

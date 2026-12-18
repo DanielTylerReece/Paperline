@@ -88,9 +88,10 @@ pub mod qobject {
         #[qproperty(QString, message_id, cxx_name = "messageId", READ, NOTIFY)]
         // E15 fix round 1 (I1, I3, M7). What the last finished export wrote, set before `finished`:
         // `place` (the file, or the folder of several; "" for none), `files`, `documents` (how many
-        // of them were written), `requested` (how many were asked for) and `shortfall` (fix round 2:
+        // of them were written), `requested` (how many were asked for), `shortfall` (fix round 2:
         // the message id of what the written files lack, "" for nothing; an export that also failed
-        // or was cancelled says both).
+        // or was cancelled says both) and `folder` (fix round 3: where the files were to go, also
+        // when none was written).
         #[qproperty(QMap_QString_QVariant, result, READ, NOTIFY)]
         // The ticket of the window that shows the running export (`claim`); 0 while none does.
         #[qproperty(i32, host, READ, NOTIFY)]
@@ -217,16 +218,19 @@ struct Written {
     requested: usize,
     /// The strongest thing the written files lack.
     shortfall: Shortfall,
+    /// The folder the files were to go to.
+    folder: PathBuf,
 }
 
 impl Outcome {
     /// An end without a file.
-    fn nothing(message: &'static str, requested: usize) -> Outcome {
+    fn nothing(message: &'static str, requested: usize, folder: PathBuf) -> Outcome {
         Outcome {
             ok: false,
             message,
             written: Written {
                 requested,
+                folder,
                 ..Written::default()
             },
         }
@@ -346,6 +350,7 @@ fn render_error_kind(error: &RenderError) -> &'static str {
         RenderError::MuPdf(_) => "MuPdf",
         RenderError::Password => "Password",
         RenderError::Io(_) => "Io",
+        RenderError::Output(_) => "Output",
         RenderError::Format(_) => "Format",
         RenderError::Cancelled => "Cancelled",
         RenderError::BadPenFile(_) => "BadPenFile",
@@ -444,7 +449,7 @@ impl qobject::ExportController {
         self.as_mut().rust_mut().control = Arc::clone(&control);
         self.as_mut().rust_mut().running = true;
         self.as_mut().running_changed();
-        let requested = request.docs.len();
+        let (requested, folder) = (request.docs.len(), folder_of(&request));
         let run = Run {
             core: Arc::clone(&core),
             request,
@@ -461,7 +466,7 @@ impl qobject::ExportController {
             let outcome =
                 std::panic::catch_unwind(AssertUnwindSafe(|| run.run())).unwrap_or_else(|_| {
                     tracing::error!("an export run panicked");
-                    Outcome::nothing("failed", requested)
+                    Outcome::nothing("failed", requested, folder)
                 });
             sender.send(ExportMsg::Finished(outcome));
         });
@@ -513,7 +518,7 @@ impl qobject::ExportController {
 
     /// Ends an export that never started (a refused request): `finished` at once.
     fn finish_now(self: Pin<&mut Self>, message: &'static str) {
-        self.finish(&Outcome::nothing(message, 0));
+        self.finish(&Outcome::nothing(message, 0, PathBuf::new()));
     }
 
     /// Shows how an export ended: `result` and `messageId` first, then `finished`, then the claim of
@@ -539,6 +544,10 @@ impl qobject::ExportController {
         map.insert(QString::from("files"), count(written.files));
         map.insert(QString::from("documents"), count(written.documents));
         map.insert(QString::from("requested"), count(written.requested));
+        map.insert(
+            QString::from("folder"),
+            QVariant::from(&QString::from(&*written.folder.to_string_lossy())),
+        );
         let shortfall = match written.shortfall {
             Shortfall::Nothing => "",
             what => finish_id(what),
@@ -798,6 +807,18 @@ impl Drop for EndGuard {
     }
 }
 
+/// The folder the files of `request` go to: the one chosen for several documents, the one of the
+/// chosen file for one.
+fn folder_of(request: &Request) -> PathBuf {
+    let several = request.docs.len() > 1;
+    let folder = if several {
+        Some(request.dest.as_path())
+    } else {
+        request.dest.parent()
+    };
+    folder.unwrap_or(&request.dest).to_path_buf()
+}
+
 /// The name of `doc` in `snapshot` (`""` when it is not there).
 fn name_in(snapshot: &CatalogueSnapshot, doc: DocId) -> String {
     snapshot
@@ -828,7 +849,7 @@ impl Run {
             core.sync.store(),
             core.sync.blobs(),
         ) else {
-            return Outcome::nothing("failed", self.request.docs.len());
+            return Outcome::nothing("failed", self.request.docs.len(), folder_of(&self.request));
         };
         let flags = Arc::new(RunFlags::default());
         let _end = EndGuard(Arc::clone(&flags));
@@ -981,6 +1002,7 @@ impl Run {
             documents,
             requested: self.request.docs.len(),
             shortfall,
+            folder: folder_of(&self.request),
         }
     }
 
@@ -1710,6 +1732,31 @@ mod tests {
     }
 
     #[test]
+    fn a_destination_that_cannot_be_written_says_so() {
+        // Fix round 3, U3: not a plain "Export failed".
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let (a, b) = (notebook(130, 1, false), notebook(131, 1, false));
+        install(&core, "mine", &[a.clone(), b.clone()], &[]);
+        let file = root.path().join("file");
+        std::fs::write(&file, b"not a folder").unwrap();
+        for format in [Format::Pdf, Format::Png, Format::Svg, Format::Rmdoc] {
+            for folder in [root.path().join("gone"), file.clone()] {
+                for (docs, dest) in [
+                    (vec![a.id], folder.join("n.x")),
+                    (vec![a.id, b.id], folder.clone()),
+                ] {
+                    let outcome = run_of(&core, request(&docs, format, None, dest)).0.run();
+                    assert_eq!((outcome.ok, outcome.message), (false, "cannotWrite"));
+                    assert_eq!(outcome.written.folder, folder);
+                    assert_eq!(outcome.written.place, None);
+                }
+            }
+        }
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
     fn an_rmdoc_holds_the_cached_files() {
         let root = tempfile::tempdir().unwrap();
         let core = core(root.path());
@@ -1922,6 +1969,8 @@ mod tests {
         );
         let out = root.path().join("out");
         std::fs::create_dir(&out).unwrap();
+        let many = root.path().join("many");
+        std::fs::create_dir(&many).unwrap();
         let run = |docs: &[DocId], format, dest: PathBuf| {
             let outcome = run_of(&core, request(docs, format, None, dest)).0.run();
             (outcome.message, outcome.written)
@@ -1932,6 +1981,11 @@ mod tests {
             documents,
             requested,
             shortfall: Shortfall::Nothing,
+            folder: if requested > 1 {
+                many.clone()
+            } else {
+                out.clone()
+            },
         };
         let one = out.join("one.pdf");
         assert_eq!(
@@ -1950,8 +2004,6 @@ mod tests {
             ("exported", written(out.join("single (2)-001.png"), 1, 1, 1))
         );
         // One of three documents fails: the other two are written, and counted.
-        let many = root.path().join("many");
-        std::fs::create_dir(&many).unwrap();
         assert_eq!(
             run(&[a.id, missing.id, b.id], Format::Pdf, many.clone()),
             ("notCached", written(many.clone(), 2, 2, 3))
@@ -1959,7 +2011,7 @@ mod tests {
         assert_eq!(names(&many).len(), 2);
         // One file of several documents is still the folder's, not a single document's.
         let (_, one_of_two) = run(&[missing.id, b.id], Format::Rmdoc, many.clone());
-        assert_eq!(one_of_two, written(many, 1, 1, 2));
+        assert_eq!(one_of_two, written(many.clone(), 1, 1, 2));
         // Nothing written: no place.
         let (message, none) = run(&[missing.id], Format::Pdf, out.join("none.pdf"));
         assert_eq!(message, "notCached");

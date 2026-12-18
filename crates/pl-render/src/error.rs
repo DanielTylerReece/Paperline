@@ -13,6 +13,10 @@ pub enum RenderError {
     /// A file operation failed.
     #[error("render I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// An export's file cannot be made, written, confirmed by the disk or named: the destination
+    /// is to blame, not the document (E15 fix round 3, U3).
+    #[error("export destination: {0}")]
+    Output(std::io::Error),
     /// A `.rm` or other format file failed to parse.
     #[error("render format: {0}")]
     Format(#[from] pl_format::ids::FormatError),

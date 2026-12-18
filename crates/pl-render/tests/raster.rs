@@ -1011,7 +1011,7 @@ fn a_set_that_cannot_be_placed_midway_leaves_no_new_file() {
     })
     .unwrap_err();
     assert!(
-        matches!(err, pl_render::error::RenderError::Io(_)),
+        matches!(err, pl_render::error::RenderError::Output(_)),
         "{err:?}"
     );
     assert_eq!(names(dir.path()), ["keep.txt"]);

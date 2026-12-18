@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixmap, Rect};
 
 use crate::error::RenderError;
-use crate::export::place::{Part, Whole, place_pages};
+use crate::export::place::{Output, Part, Whole, place_pages};
 use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck, RgbaImage};
 use crate::pens::PenRegistry;
 use crate::vector::device::ReplayStats;
@@ -227,7 +227,8 @@ pub(crate) fn export_pages(
         let n = i + 1;
         let name = format!("{stem}-{n:0digits$}.{}", format.extension());
         let (part, mut file) = Part::create(&job.dest.with_file_name(name))?;
-        let stats = write_page(&vp, &mut fonts, doc.as_ref(), format, &mut file)?;
+        let written = write_page(&vp, &mut fonts, doc.as_ref(), format, &mut file);
+        let stats = file.checked(written)?;
         flaws.push(Flaws::of(&vp, &stats, &mut images));
         parts.push(part.complete(file)?);
         progress(u32::try_from(n).unwrap_or(u32::MAX), total);
@@ -247,7 +248,7 @@ fn write_page(
     fonts: &mut Fonts<'_>,
     doc: Option<&Document>,
     format: PageFormat,
-    file: &mut std::fs::File,
+    file: &mut Output,
 ) -> Result<ReplayStats, RenderError> {
     let stats = match format {
         PageFormat::Png(dpi) => {

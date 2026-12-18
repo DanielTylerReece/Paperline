@@ -6,6 +6,7 @@
 //! Nothing here touches Qt; the planner runs off the GUI thread (O(pages)).
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -306,6 +307,9 @@ pub fn message_text(id: &str) -> &'static str {
         }
         "resourcesTooLarge" => "This document's PDF resources are too large to export.",
         "tooLarge" => "This document is too large to export at once. Export fewer pages.",
+        // %1: the folder.
+        "cannotWrite" => "Paperline could not write to %1. Choose another folder.",
+        "diskFull" => "There is not enough space in %1.",
         "keyringLocked" => {
             "Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now."
         }
@@ -1150,11 +1154,17 @@ struct Templates {
 
 /// The message id of an export error (CA45, CA57): `cancelled`; C10b's unkeepable password
 /// `passwordNotKept`; C10a's raster cap (both of its texts) `pageTooLarge`; C11a's resource-copy
-/// budget `resourcesTooLarge`; anything else `failed`. Matched on the error's fixed text, which is
-/// never shown or logged.
+/// budget `resourcesTooLarge`; a destination that cannot be written `cannotWrite`, or `diskFull` (fix
+/// round 3, U3; a file name the disk refuses is `failed`: another folder would not help); anything
+/// else `failed`. Matched on the error's fixed text, which is never shown or logged.
 pub fn error_id(e: &RenderError) -> &'static str {
     match e {
         RenderError::Cancelled => "cancelled",
+        RenderError::Output(e) => match e.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "diskFull",
+            ErrorKind::InvalidFilename => "failed",
+            _ => "cannotWrite",
+        },
         RenderError::MuPdf(text) if text.starts_with("this password cannot be kept on export") => {
             "passwordNotKept"
         }
@@ -1359,6 +1369,8 @@ mod tests {
             "tooLarge",
             "incomplete",
             "templateLeftOut",
+            "cannotWrite",
+            "diskFull",
         ] {
             assert!(!message_text(id).is_empty(), "{id}");
         }
@@ -1375,6 +1387,23 @@ mod tests {
             "failed"
         );
         assert_eq!(error_id(&RenderError::Cancelled), "cancelled");
+        // ENOSPC, EDQUOT; ENOENT, EACCES, EROFS, ENOTDIR, EIO; ENAMETOOLONG.
+        for (errnos, id) in [
+            (&[28, 122][..], "diskFull"),
+            (&[2, 13, 30, 20, 5], "cannotWrite"),
+            (&[36], "failed"),
+        ] {
+            for errno in errnos {
+                let error = std::io::Error::from_raw_os_error(*errno);
+                assert_eq!(error_id(&RenderError::Output(error)), id, "{errno}");
+            }
+        }
+        let source = std::io::Error::from_raw_os_error(2);
+        assert_eq!(
+            error_id(&RenderError::Io(source)),
+            "failed",
+            "a document's file"
+        );
         // CA57: C10a's raster cap (both of its texts) and C11a's resource-copy budget have their
         // own ids.
         let raster = RenderError::MuPdf(

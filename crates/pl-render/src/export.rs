@@ -427,10 +427,39 @@ mod tests {
             FAULT.set(Some((Step::Sync, works, 5))); // EIO
             let ended = export_to(dir.path(), extension);
             FAULT.set(None);
-            assert!(ended.is_err(), "{extension}, {works} syncs work");
+            assert!(
+                matches!(&ended, Err(RenderError::Output(e)) if e.raw_os_error() == Some(5)),
+                "{extension}, {works} syncs work: {ended:?}"
+            );
             assert_eq!(names(dir.path()), [format!("n.{extension}")]);
             assert!(std::fs::read(&dest).unwrap() == b"a file the user agreed to replace");
             export_to(dir.path(), extension).unwrap();
         }
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_written_is_told_from_a_document_that_cannot_be_read() {
+        // E15 fix round 3, U3.
+        use std::io::ErrorKind;
+        let kind = |ended: Result<(), RenderError>| match ended {
+            Err(RenderError::Output(e)) => e.kind(),
+            other => panic!("{other:?}"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for extension in ["pdf", "png", "svg", "rmdoc"] {
+            FAULT.set(Some((Step::Write, 0, 28))); // ENOSPC
+            let ended = export_to(dir.path(), extension);
+            FAULT.set(None);
+            assert_eq!(kind(ended), ErrorKind::StorageFull, "{extension}");
+            assert_eq!(names(dir.path()), Vec::<String>::new());
+            let gone = export_to(&dir.path().join("gone"), extension);
+            assert_eq!(kind(gone), ErrorKind::NotFound, "{extension}");
+        }
+        // The document's own file: not the destination's fault.
+        let files = [("a/one.rm".to_owned(), dir.path().join("missing"))];
+        assert!(matches!(
+            export_rmdoc(&files, &dir.path().join("n.rmdoc"), None),
+            Err(RenderError::Io(_))
+        ));
     }
 }

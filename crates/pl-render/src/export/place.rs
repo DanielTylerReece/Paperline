@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -206,7 +206,7 @@ impl Part {
     /// A new, empty file beside `dest`: `<name>.part`, or `<name>.2.part`, `<name>.3.part`, …
     /// while that exists (a browser names an unfinished download the same way: it is never opened
     /// or replaced). `Cancelled` after [`abandon`].
-    pub(crate) fn create(dest: &Path) -> Result<(Part, File), RenderError> {
+    pub(crate) fn create(dest: &Path) -> Result<(Part, Output), RenderError> {
         let name = dest.file_name().ok_or_else(no_file_name)?;
         let mut live = live();
         if live.closed {
@@ -227,7 +227,7 @@ impl Part {
                         Err(e) => {
                             // Made a moment ago: nobody else's.
                             let _ = std::fs::remove_file(&at);
-                            return Err(e.into());
+                            return Err(RenderError::Output(e));
                         }
                     };
                     let folder = live.folder_of(&at);
@@ -240,10 +240,10 @@ impl Part {
                         whole: false,
                     };
                     live.files.insert(id, made);
-                    return Ok((Part(id), file));
+                    return Ok((Part(id), Output { file, error: None }));
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(RenderError::Output(e)),
             }
         }
     }
@@ -251,9 +251,13 @@ impl Part {
     /// The file is written: asks the disk whether it has all of it, and closes it. A full or lost
     /// network disk may say so only now, and an error of the closing itself is never seen (E15
     /// round 3 review I2). Every format goes through here: only a [`Whole`] gets its name.
-    pub(crate) fn complete(self, file: File) -> Result<Whole, RenderError> {
-        sync(&file)?;
-        let stat = Stat::of(&file.metadata()?);
+    pub(crate) fn complete(self, output: Output) -> Result<Whole, RenderError> {
+        let Output { file, error } = output;
+        let confirmed = match error {
+            Some(e) => Err(e),
+            None => sync(&file).and_then(|()| file.metadata()),
+        };
+        let stat = Stat::of(&confirmed.map_err(RenderError::Output)?);
         drop(file);
         let mut live = live();
         let made = live.files.get_mut(&self.0).ok_or(RenderError::Cancelled)?;
@@ -261,6 +265,43 @@ impl Part {
         made.whole = true;
         drop(live);
         Ok(Whole(self))
+    }
+}
+
+/// An output file while it is written. It keeps the disk's first error: MuPDF's writers hand on only
+/// a text.
+pub(crate) struct Output {
+    file: File,
+    error: Option<io::Error>,
+}
+
+impl Output {
+    /// `written`, or the disk's own error if there was one.
+    pub(crate) fn checked<T>(&mut self, written: Result<T, RenderError>) -> Result<T, RenderError> {
+        match self.error.take() {
+            Some(e) => Err(RenderError::Output(e)),
+            None => written,
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        let written = tests::fault(tests::Step::Write).and_then(|()| self.file.write(bytes));
+        #[cfg(not(test))]
+        let written = self.file.write(bytes);
+        written.map_err(|e| {
+            let (kind, errno) = (e.kind(), e.raw_os_error());
+            if kind != ErrorKind::Interrupted && self.error.is_none() {
+                self.error = Some(e);
+            }
+            errno.map_or_else(|| kind.into(), io::Error::from_raw_os_error)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -281,7 +322,7 @@ impl Whole {
         let from = live.at(self.0.0)?;
         // Looked at immediately before the rename: what is left is the instant between the two.
         let path = if agreed.is_some() && FileIdentity::of(dest) == agreed {
-            std::fs::rename(from, dest)?;
+            std::fs::rename(from, dest).map_err(RenderError::Output)?;
             dest.to_path_buf()
         } else {
             live.place(self.0.0, dest)?
@@ -298,9 +339,10 @@ impl Live {
     /// [`abandon`] removed it, an error when it is gone or another file has its name.
     fn at(&self, id: u64) -> Result<&Path, RenderError> {
         let made = self.files.get(&id).ok_or(RenderError::Cancelled)?;
-        std::fs::symlink_metadata(&made.at)?;
+        std::fs::symlink_metadata(&made.at).map_err(RenderError::Output)?;
         if !made.is_at(&made.at) {
-            return Err(io::Error::other("another program replaced an output file").into());
+            let theirs = io::Error::other("another program replaced an output file");
+            return Err(RenderError::Output(theirs));
         }
         Ok(&made.at)
     }
@@ -367,15 +409,15 @@ impl Live {
             Ok(file) => Made {
                 at: to.to_path_buf(),
                 folder: None,
-                stat: Stat::of(&file.metadata()?),
+                stat: Stat::of(&file.metadata().map_err(RenderError::Output)?),
                 whole: true,
             },
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(RenderError::Output(e)),
         };
         if let Err(e) = std::fs::rename(from, to) {
             placeholder.remove();
-            return Err(e.into());
+            return Err(RenderError::Output(e));
         }
         self.moved(id, to);
         Ok(true)
@@ -509,11 +551,11 @@ fn taken_sets(dest: &Path, base: &OsStr, extension: &str) -> HashSet<u64> {
 pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::io::Write;
 
     /// Where [`FAULT`] strikes.
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Step {
+        Write,
         Sync,
     }
 

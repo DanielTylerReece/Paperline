@@ -187,6 +187,8 @@ TestCase {
         compare(dialog.finishText("wrongPassword"), "That password did not open the document.");
         compare(dialog.finishText("tooLarge"), "This document is too large to export at once. Export fewer pages.");
         compare(dialog.finishText("bogus"), "Export failed");
+        compare(dialog.finishText("cannotWrite"), "Paperline could not write to " + ExportController.result.folder + ". Choose another folder.");
+        compare(dialog.finishText("diskFull"), "There is not enough space in " + ExportController.result.folder + ".");
     }
 
     // The system's save dialog answers `file` (a path) to `dialog`, as it was typed or picked there.
@@ -372,6 +374,14 @@ TestCase {
         function startPrepared(dialog: var) {
             dialog.startExport();
             verify(ExportController.running, "the export started");
+        }
+
+        // U3: a folder that cannot be written says so.
+        function test_a_folder_that_cannot_be_written_says_so() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.notebook], "pdf", runs.folder + "/gone/x.pdf");
+            compare(runs.ending(1), "cannotWrite");
+            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Paperline could not write to " + runs.folder + "/gone. Choose another folder."]);
         }
 
         // R1: the dialog's yes is for the very file it asked about, and only when it asked about this name.

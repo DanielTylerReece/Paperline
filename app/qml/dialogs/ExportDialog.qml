@@ -153,6 +153,8 @@ Sheet {
                 pageTooLarge: qsTr("This page is too large to export at this resolution; choose a lower resolution."),
                 resourcesTooLarge: qsTr("This document's PDF resources are too large to export."),
                 tooLarge: qsTr("This document is too large to export at once. Export fewer pages."),
+                cannotWrite: qsTr("Paperline could not write to %1. Choose another folder.").arg(ExportController.result.folder ?? ""),
+                diskFull: qsTr("There is not enough space in %1.").arg(ExportController.result.folder ?? ""),
                 keyringLocked: qsTr("Paperline can't read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.")
             })[message];
         return text ?? qsTr("Export failed");
@@ -499,6 +501,7 @@ Sheet {
 
     FolderDialog {
         id: folderDialog
+        objectName: "folderDialog"
         onAccepted: dialog.dest = decodeURIComponent(folderDialog.selectedFolder.toString().replace(/^file:\/\//, ""))
     }
 }
