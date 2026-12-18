@@ -16,11 +16,14 @@ use super::Outcome;
 pub(super) enum Sweep {
     Vertical,
     Horizontal(Outcome),
+    /// The vertical one made again after a horizontal one completed and the budget refused its copy.
+    VerticalAgain,
 }
 
 /// Vertical fills, the vertical fills lyon recovered in, horizontal refills, the completed ones
 /// lyon recovered in too, the ones that did not complete (the vertical fill was kept), of those
-/// the ones the budget refused and the ones a forced panic ended, and the largest move of a vertex
+/// the ones the budget refused and the ones a forced panic ended, the completed ones whose copy
+/// into the mesh the budget refused (the vertical fill was kept), and the largest move of a vertex
 /// onto an edge as a fraction of lyon's snap radius (half its tolerance).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Counts {
@@ -31,6 +34,7 @@ pub(super) struct Counts {
     pub(super) horizontal_incomplete: u64,
     pub(super) horizontal_refused: u64,
     pub(super) horizontal_panicked: u64,
+    pub(super) horizontal_dropped: u64,
     pub(super) largest_snap: f32,
 }
 
@@ -49,6 +53,9 @@ pub(super) enum Force {
     RefusedRefill,
     /// The same, but the refill panics at the vertex after the first such growth.
     PanickedRefill,
+    /// Only when lyon recovered; from its middle on, the refill finds the sink's list full once, so
+    /// it completes holding more than the vertical fill did.
+    GrownRefill,
     /// The vertical fill panics at its second vertex: no fill is kept.
     PanickedFill,
 }
@@ -82,7 +89,7 @@ impl Drop for Forced {
 /// `(refill whatever lyon reported, take the refill as not completed)`.
 pub(super) fn forced() -> (bool, bool) {
     match FORCE.with(Cell::get) {
-        Force::Off | Force::PanickedFill => (false, false),
+        Force::Off | Force::GrownRefill | Force::PanickedFill => (false, false),
         Force::Refill | Force::RefusedRefill | Force::PanickedRefill => (true, false),
         Force::FailedRefill => (true, true),
     }
@@ -90,8 +97,8 @@ pub(super) fn forced() -> (bool, bool) {
 
 /// Whether the sink must take its vertex list as full although it is not, asked before the vertex
 /// after the first `made` of a fill (`refill`: the horizontal one): the faults of
-/// [`Force::RefusedRefill`] and [`Force::PanickedRefill`], from the vertex on at which the refill
-/// has made half as many as the vertical fill. The growth that follows, its charge and its refusal
+/// [`Force::RefusedRefill`], [`Force::PanickedRefill`] and [`Force::GrownRefill`], from the vertex
+/// on at which the refill has made half as many as the vertical fill. The growth that follows, its charge and its refusal
 /// are the sink's own. Also where the forced panics happen, [`Force::PanickedFill`]'s too. They
 /// unwind as a panic does, without its message and backtrace (a test makes thousands).
 pub(super) fn full(refill: bool, made: usize) -> bool {
@@ -104,7 +111,12 @@ pub(super) fn full(refill: bool, made: usize) -> bool {
         return false;
     }
     let (vertical, grown) = REFILL.with(Cell::get);
-    if !matches!(force, Force::RefusedRefill | Force::PanickedRefill) || made < vertical / 2 {
+    let faulty = match force {
+        Force::RefusedRefill | Force::PanickedRefill => true,
+        Force::GrownRefill => grown == 0,
+        _ => false,
+    };
+    if !faulty || made < vertical / 2 {
         return false;
     }
     if force == Force::PanickedRefill && grown > 0 {
@@ -129,7 +141,7 @@ pub(super) fn record(sweep: Sweep, tess: &FillTessellator, options: &FillOptions
         let (before, last) = k.get();
         match sweep {
             Sweep::Vertical => k.set((before.max(last), snap)),
-            Sweep::Horizontal(Outcome::Done) => k.set((before, snap)),
+            Sweep::Horizontal(Outcome::Done) | Sweep::VerticalAgain => k.set((before, snap)),
             // The vertical fill is made again and kept: lyon is deterministic, the snap is its.
             Sweep::Horizontal(_) => {}
         }
@@ -151,6 +163,7 @@ pub(super) fn record(sweep: Sweep, tess: &FillTessellator, options: &FillOptions
                 n.horizontal_incomplete += 1;
                 n.horizontal_refused += u64::from(ended == Outcome::Budget);
             }
+            Sweep::VerticalAgain => n.horizontal_dropped += 1,
         }
         n.largest_snap = n.largest_snap.max(snap);
         c.set(n);

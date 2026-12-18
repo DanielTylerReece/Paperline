@@ -90,20 +90,24 @@ impl InkBudget {
     /// capacity it adds from the budget. False (and the ink marked truncated) when neither the
     /// budget nor the allocator can give that much, or the result would pass `limit`.
     pub(crate) fn grow<T>(&self, list: &mut Vec<T>, additional: usize, limit: usize) -> bool {
+        let ok = self.try_grow(list, additional, limit);
+        if !ok {
+            self.mark_truncated();
+        }
+        ok
+    }
+
+    /// [`InkBudget::grow`] without the mark.
+    fn try_grow<T>(&self, list: &mut Vec<T>, additional: usize, limit: usize) -> bool {
         let (len, cap) = (list.len(), list.capacity());
         let Some(need) = len.checked_add(additional).filter(|&n| n <= limit) else {
-            self.mark_truncated();
             return false;
         };
         if need <= cap {
             return true;
         }
         let doubled = cap.saturating_mul(2).max(need).min(limit);
-        if (doubled > need && self.reserve(list, doubled)) || self.reserve(list, need) {
-            return true;
-        }
-        self.mark_truncated();
-        false
+        (doubled > need && self.reserve(list, doubled)) || self.reserve(list, need)
     }
 
     /// Grows `list`'s capacity to `target` items when the budget and the allocator both allow it.
@@ -135,10 +139,17 @@ impl InkBudget {
     pub(crate) fn trim<T>(&self, list: &mut Vec<T>) {
         let (len, cap) = (list.len(), list.capacity());
         if cap - len > len / 4 {
-            list.shrink_to_fit();
-            let freed = cap.saturating_sub(list.capacity());
-            self.refund(freed as u64 * std::mem::size_of::<T>() as u64);
+            self.cut(list, len);
         }
+    }
+
+    /// Cuts `list`'s capacity back to `capacity` items, but to no fewer than it holds, and gives
+    /// the rest back to the budget.
+    fn cut<T>(&self, list: &mut Vec<T>, capacity: usize) {
+        let cap = list.capacity();
+        list.shrink_to(capacity);
+        let freed = cap.saturating_sub(list.capacity());
+        self.refund(freed as u64 * std::mem::size_of::<T>() as u64);
     }
 
     /// Drops `list`, giving its capacity back.
@@ -173,6 +184,28 @@ pub(crate) fn grow<T>(budget: &Budget, list: &mut Vec<T>, additional: usize, lim
     ok
 }
 
+/// [`grow`] for memory whose refusal the caller answers for ([`mark_truncated`], or a fallback): the
+/// ink is not marked truncated.
+pub(crate) fn try_grow<T>(
+    budget: &Budget,
+    list: &mut Vec<T>,
+    additional: usize,
+    limit: usize,
+) -> bool {
+    match budget {
+        Some(b) => b.try_grow(list, additional, limit),
+        None => grow(budget, list, additional, limit),
+    }
+}
+
+/// [`InkBudget::cut`], or without a budget the same cut.
+pub(crate) fn cut<T>(budget: &Budget, list: &mut Vec<T>, capacity: usize) {
+    match budget {
+        Some(b) => b.cut(list, capacity),
+        None => list.shrink_to(capacity),
+    }
+}
+
 /// [`InkBudget::trim`], or without a budget the same trim.
 pub(crate) fn trim<T>(budget: &Budget, list: &mut Vec<T>) {
     match budget {
@@ -202,6 +235,13 @@ pub(crate) fn charge(budget: &Budget, bytes: u64) -> bool {
 /// without a budget.
 pub(crate) fn try_charge(budget: &Budget, bytes: u64) -> bool {
     budget.as_ref().is_none_or(|b| b.take(bytes))
+}
+
+/// Records that something was left out (nothing without a budget).
+pub(crate) fn mark_truncated(budget: &Budget) {
+    if let Some(b) = budget {
+        b.mark_truncated();
+    }
 }
 
 /// True once the budget left something out; never without one.
