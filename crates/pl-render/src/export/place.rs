@@ -98,12 +98,21 @@ impl Stat {
 /// another number is still ours when it was made at the same moment (where that is recorded), and
 /// its length and the time of its last change are what we left: nobody else's file has all of that
 /// by accident. A file whose number stays but whose birth time differs got the number of ours after
-/// it was deleted.
+/// it was deleted. Where no birth time is recorded (sshfs, some other FUSE and network disks), a
+/// closed file must match in length and change time even when its number is ours, because the disk
+/// may have given that number to a new file after ours was deleted. An open file on such a disk,
+/// deleted by somebody else while we still write it, cannot be told apart this way (its length and
+/// times are still changing): that case stays open.
 fn is_ours(made: &Stat, whole: bool, found: &Stat) -> bool {
+    let same_number = made.inode == found.inode;
+    let as_left = made.len == found.len && made.modified == found.modified;
     made.device == found.device
         && made.born == found.born
-        && (made.inode == found.inode
-            || (whole && made.len == found.len && made.modified == found.modified))
+        && if whole && made.born.is_none() {
+            as_left
+        } else {
+            same_number || (whole && as_left)
+        }
 }
 
 /// An unfinished output file.
@@ -772,6 +781,37 @@ pub(crate) mod tests {
                     ..unborn
                 },
                 false,
+            ),
+            (
+                "the same number, no birth time, closed, another length",
+                unborn,
+                true,
+                Stat { len: 501, ..unborn },
+                false,
+            ),
+            (
+                "the same number, no birth time, closed, another change time",
+                unborn,
+                true,
+                Stat {
+                    modified: Some(at(201)),
+                    ..unborn
+                },
+                false,
+            ),
+            (
+                "the same number, no birth time, closed, as we left it",
+                unborn,
+                true,
+                unborn,
+                true,
+            ),
+            (
+                "the same number, no birth time, still open",
+                unborn,
+                false,
+                Stat { len: 501, ..unborn },
+                true,
             ),
             (
                 "the same number on another disk",
