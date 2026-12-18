@@ -9,22 +9,13 @@
 #include <memory>
 
 #include "pagecanvas.h"
+#include "seam_documents.h"
 #include "test_main.h"
 
 namespace {
-// The notebook, the PDF (612 x 792 pt) and the EPUB (its PDF 445 x 594 pt) of
-// seam_library(9, 1, 1, 1, 0); crates/pl_bridge/src/canvas.rs pins them
-// (the_cpp_canvas_tests_name_the_seam_documents).
-const char *const kSeamNotebook9 = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
-const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
+// The EPUB (its PDF 445 x 594 pt) of seam_library(9, 1, 1, 1, 0); crates/pl_bridge/src/canvas.rs
+// pins it (the_cpp_canvas_tests_name_the_seam_documents).
 const char *const kSeamEpub9 = "beacdb1e-6f14-46d9-8908-2bca4ac9c3df";
-// The image document seam_library adds with the seed bit kWithImages (crates/pl_bridge/src/
-// app_core/seams.rs image_document; canvas.rs pins its id and checks pl-render's raster of it at
-// the regions below): a stroke, image A (left half red, right half green) at x -300..300,
-// y 400..800, a stroke, image B (top half blue, bottom half yellow) over A's lower right quarter at
-// x 100..500, y 600..1000, and A again at x -500..-200, y 1200..1400.
-const char *const kSeamImages = "1ba70726-7053-405c-bb1d-35c0ced29b0e";
-constexpr std::uint64_t kWithImages = std::uint64_t(1) << 63;
 // The typed-text document seam_library adds with the seed bit kWithTypedText (E12; seams.rs
 // typed_text_document, canvas.rs pins the id): every paragraph style on page 1, an unchecked
 // ("Open task", paragraph 8) and a checked ("Done task", paragraph 9) checkbox, and one group
@@ -154,7 +145,8 @@ bool shows(const QImage &image, const PageCanvas &canvas, const QRectF &region,
     return share.visible >= minVisible && share.matching * 5 >= share.visible * 4;
 }
 
-// Image A's halves, B's halves and B over A, in page units (10 units inside each edge).
+// The image document kSeamImages: image A's halves, B's halves and B over A, in page units (10
+// units inside each edge).
 const QRectF kALeft(QPointF(-290, 410), QPointF(-10, 790));
 const QRectF kARightAboveB(QPointF(10, 410), QPointF(290, 590));
 const QRectF kBOverA(QPointF(110, 610), QPointF(290, 790));

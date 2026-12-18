@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "pagecanvas.h"
+#include "seam_documents.h"
 #include "test_main.h"
 
 // One QBENCHMARK slot per public method of PageCanvas (spec §16.1), plus
@@ -14,11 +15,6 @@
 // slot also asserts that the measured code produced its expected result, so a benchmark cannot pass
 // on a no-op.
 namespace {
-// The notebook and the PDF of seam_library(9, 1, 1, 0, 0) (pinned in
-// crates/pl_bridge/src/canvas.rs).
-const char *const kSeamNotebook9 = "e58df79a-c22c-428e-96e6-cb5b24d76a2d";
-const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
-
 class ExposedCanvas : public PageCanvas
 {
 public:

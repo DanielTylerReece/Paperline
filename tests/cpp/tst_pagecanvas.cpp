@@ -16,13 +16,14 @@
 
 #include "inkmaterial.h"
 #include "pagecanvas.h"
+#include "seam_documents.h"
 #include "test_main.h"
+#include "texturewatch.h"
 
 namespace {
 // The first notebook of seam_library(5, 1, 0, 0, 0); crates/pl_bridge/src/canvas.rs pins it
-// (the_cpp_canvas_tests_name_the_seam_documents), and the PDF of seam_library(9, 1, 1, 0, 0).
+// (the_cpp_canvas_tests_name_the_seam_documents).
 const char *const kSeamNotebook5 = "fad6e246-7125-4235-9b1a-399b7fc87089";
-const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
 
 // The spec padding of logic::canvas (PAD_X, PAD_Y).
 constexpr qreal kPadX = 24.0;
@@ -124,16 +125,13 @@ QList<QSGImageNode *> tileNodes(QSGNode *root)
 }
 
 // The seam PDF's first page in a window that is never shown: the software scene graph draws a frame
-// only when frame() asks for one, so a test decides what arrives between two frames. Every frame
-// watches the textures its tile nodes point at when it starts.
+// only when frame() asks for one, so a test decides what arrives between two frames.
 class TileFrames
 {
 public:
     // Destroyed during the last frame: textures tile nodes pointed at when it started. Nothing is
     // evicted here (a few MiB of tiles), so each was replaced by a tile delivered again.
     int replaced = 0;
-    // Over every frame: how many tile nodes pointed at a texture when it was destroyed.
-    int dangling = 0;
 
     explicit TileFrames(quint64 session)
     {
@@ -144,18 +142,17 @@ public:
     }
     void frame()
     {
-        replaced = 0;
-        QObject scope; // the connections end with the frame
-        for (QSGImageNode *node : tileNodes(m_canvas.root)) {
-            QObject::connect(node->texture(), &QObject::destroyed, &scope, [this](QObject *dying) {
-                ++replaced;
-                for (QSGImageNode *other : tileNodes(m_canvas.root)) {
-                    dangling += other->texture() == dying ? 1 : 0;
-                }
-            });
-        }
+        m_watch.mark();
+        const int shown = m_watch.markedTextures();
         m_canvas.update(); // a seam session has no renderReady signal
         m_window.grabWindow();
+        replaced = shown - m_watch.markedTextures();
+    }
+    // Over every frame: how many tile nodes pointed at a texture when it was destroyed, textures
+    // first drawn in the frame that destroyed them included.
+    int dangling() const
+    {
+        return m_watch.dangling();
     }
     // Settles the view on the tile level of `dpr` at once, without a frame.
     void settleAt(qreal dpr)
@@ -176,17 +173,26 @@ private:
     class Canvas : public ExposedCanvas
     {
     public:
+        explicit Canvas(TextureWatch &watch)
+            : m_watch(watch)
+        {
+        }
         QSGNode *root = nullptr; // the last frame's tree; the scene graph owns it
 
     protected:
         QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override
         {
             root = ExposedCanvas::updatePaintNode(oldNode, data);
+            m_watch.follow(root);
             return root;
         }
+
+    private:
+        TextureWatch &m_watch;
     };
+    TextureWatch m_watch; // destroyed last, after the scene graph's nodes
     QQuickWindow m_window;
-    Canvas m_canvas; // destroyed first, while its window lives
+    Canvas m_canvas{m_watch}; // destroyed first, while its window lives
 };
 } // namespace
 
@@ -523,7 +529,7 @@ private slots:
         QVERIFY(paperline::bridge::seam_library(9, 1, 1, 0, 0));
         TileFrames tiles(paperline::bridge::seam_session(kSeamPdf9));
         replaceShownTiles(tiles, false);
-        QCOMPARE(tiles.dangling, 0);
+        QCOMPARE(tiles.dangling(), 0);
     }
 
     void a_tile_delivered_again_while_the_level_changes_is_not_read_after_free()
@@ -533,7 +539,7 @@ private slots:
         QVERIFY(paperline::bridge::seam_library(9, 1, 1, 0, 0));
         TileFrames tiles(paperline::bridge::seam_session(kSeamPdf9));
         replaceShownTiles(tiles, true);
-        QCOMPARE(tiles.dangling, 0);
+        QCOMPARE(tiles.dangling(), 0);
     }
 
     void cleanupTestCase()

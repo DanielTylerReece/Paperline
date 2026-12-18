@@ -891,7 +891,7 @@ void PageCanvas::updateVisibility()
 }
 
 namespace {
-// Textures handed to the render thread for deletion.
+// Textures handed to the render thread for deletion (PageCanvas::handOverGpu).
 struct GpuGarbage
 {
     std::unique_ptr<TileCache> tiles;
@@ -914,7 +914,7 @@ void PageCanvas::releaseResources()
 
 void PageCanvas::handOverGpu()
 {
-    auto garbage = std::make_shared<GpuGarbage>();
+    auto garbage = std::make_unique<GpuGarbage>();
     {
         QMutexLocker lock(&m_gpuMutex);
         garbage->tiles = std::exchange(m_tiles, std::make_unique<TileCache>());
@@ -923,11 +923,21 @@ void PageCanvas::handOverGpu()
     }
     m_releaseGpu = true;
     QQuickWindow *w = m_window;
-    if (w != nullptr) {
-        // The render thread may still draw with these textures: it deletes them itself.
-        w->scheduleRenderJob(
-            QRunnable::create([garbage]() mutable { garbage.reset(); }), QQuickWindow::NoStage);
+    if (w == nullptr) {
+        return; // no textures: a window makes them, and leaving it handed them over
     }
+    // Until the window's next sync the scene graph holds the nodes that draw these textures, and
+    // the render thread may draw them again. That sync deletes the nodes (or updatePaintNode drops
+    // them, m_releaseGpu) and then runs this job, the textures' only owner, on the render thread
+    // (G49). A hidden window keeps the job until it is shown again. If the scene graph is cleaned
+    // up first (the window is destroyed, the device is lost), Qt deletes the nodes and then runs
+    // the job, on the render thread too. Only a window already in its destructor deletes the job
+    // without running it, on this thread: its nodes are gone, and so are the textures
+    // (sceneGraphInvalidated()), except those of the software scene graph, which renders on this
+    // thread.
+    w->scheduleRenderJob(
+        QRunnable::create([garbage = std::move(garbage)]() mutable { garbage.reset(); }),
+        QQuickWindow::AfterSynchronizingStage);
 }
 
 void PageCanvas::sceneGraphInvalidated()
