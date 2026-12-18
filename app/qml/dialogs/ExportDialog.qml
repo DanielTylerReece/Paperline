@@ -25,8 +25,8 @@ Sheet {
     // The scope chosen: "document" or "pages".
     property string pageScope: "document"
     property string dest: ""
-    // The save dialog asked about `dest` by this very name, so its yes to replacing a file there counts.
-    property bool destAsked: false
+    // This dialog's yes to replacing the file at `dest` (ExportController.fileChosen), 0 without one.
+    property int yes: 0
     property int progressToast: 0
     // The document whose password the prompt asks for ("" once it is answered).
     property string passwordDoc: ""
@@ -51,7 +51,7 @@ Sheet {
         dialog.pageScope = pages.length > 0 ? "pages" : "document";
         dialog.format = format;
         dialog.dest = "";
-        dialog.destAsked = false;
+        dialog.yes = 0;
         keep.checked = true;
         dpi.text = "226";
         dialog.formOpen = true;
@@ -68,9 +68,9 @@ Sheet {
     // replaced (E15 re-review R1, R6).
     function chooseFile(file: string) {
         const extension = "." + dialog.format;
-        dialog.destAsked = file.toLowerCase().endsWith(extension);
-        dialog.dest = dialog.destAsked ? file : file + extension;
-        ExportController.fileChosen(dialog.dest, dialog.destAsked);
+        const asked = file.toLowerCase().endsWith(extension);
+        dialog.dest = asked ? file : file + extension;
+        dialog.yes = ExportController.fileChosen(dialog.dest, asked);
     }
 
     function arguments(): var {
@@ -88,10 +88,10 @@ Sheet {
         if (ExportController.running)
             return;
         const a = dialog.arguments();
-        // A yes another window got for this name is not this export's.
-        if (!dialog.destAsked)
-            ExportController.fileChosen(a.dest, false);
         dialog.ticket = ExportController.claim();
+        // Only this dialog's own yes may replace a file; it is used up (M2).
+        ExportController.mayReplace(dialog.yes);
+        dialog.yes = 0;
         // A request the controller refuses finishes at once (onFinished below shows why).
         ExportController.start(a.docIds, a.format, a.pages, a.dest, a.dpi, a.keepPassword);
         if (dialog.owner && ExportController.running)
@@ -173,20 +173,22 @@ Sheet {
     }
 
     // What the written files lack beside `message` ("" for nothing): an export that failed or was stopped halfway says
-    // that too (E15 re-review R3).
+    // that too (E15 re-review R3). Not a template left out when a document is missing for another reason than the user's
+    // own choice: "your own writing is all there" would read as the whole story (round 3 review I3).
     function shortfall(message: string): string {
         const what = ExportController.result.shortfall ?? "";
-        return what === message ? "" : what;
+        if (what === message || (what === "templateLeftOut" && message !== "passwordNeeded"))
+            return "";
+        return what;
     }
 
-    // A result's line under the place of the files. "Export failed" says nothing the count does not.
+    // A result's line under the place of the files.
     function reasonText(message: string): string {
         if (message === "exported" || message === "")
             return "";
         if (message === "approximated")
             return qsTr("Some erasing was approximated or a page was drawn in part.");
-        const reason = dialog.finishText(message);
-        return reason === dialog.finishText("failed") ? "" : reason;
+        return dialog.finishText(message);
     }
 
     // The result toast: where the files are, then what is wrong with them or why there are no more.
@@ -339,6 +341,7 @@ Sheet {
         onActivated: value => {
             dialog.format = value;
             dialog.dest = "";
+            dialog.yes = 0;
         }
     }
 

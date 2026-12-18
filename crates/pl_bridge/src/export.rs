@@ -13,7 +13,7 @@
 //! run and finds everything it needs here: the progress, the password question still open
 //! (`waitingDoc`) and, at the end, what was written (`result`).
 use core::pin::Pin;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,12 +112,17 @@ pub mod qobject {
             keep_password: bool,
         );
         /// The user chose the file `dest` in a save dialog. `asked`: the dialog knew this very name,
-        /// so it asked before it named a file that exists: the next export of one document to `dest`
-        /// replaces the file that is there now, and no other (E15 re-review R1). Without `asked` (an
-        /// extension was added to the answer) an earlier yes for this name is forgotten.
+        /// so it asked before it named a file that exists. Then, if there is a file now, its yes is
+        /// kept, for this very file (E15 re-review R1): a ticket for it, 0 for none. The ticket is
+        /// the chooser's own: a yes another window got never counts (round 3 review M2).
         #[qinvokable]
         #[cxx_name = "fileChosen"]
-        fn file_chosen(self: Pin<&mut ExportController>, dest: &QString, asked: bool);
+        fn file_chosen(self: Pin<&mut ExportController>, dest: &QString, asked: bool) -> i32;
+        /// The `start` that follows may replace the file of the yes `ticket` (`fileChosen`; 0: none),
+        /// once. Without it an export replaces nothing.
+        #[qinvokable]
+        #[cxx_name = "mayReplace"]
+        fn may_replace(self: Pin<&mut ExportController>, ticket: i32);
         /// Stops the running export.
         #[qinvokable]
         fn cancel(self: Pin<&mut ExportController>);
@@ -293,24 +298,45 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The files the user agreed to replace, by the name each had in the save dialog: at most one per
-/// name, until the export to that name starts.
+/// A yes of a save dialog: the name it was given for, and the file that had it.
+type Yes = (PathBuf, FileIdentity);
+
+/// The yeses of the save dialogs, by ticket, and the one the next export may use.
 #[derive(Default)]
-struct Agreed(HashMap<PathBuf, FileIdentity>);
+struct Agreed {
+    last: i32,
+    open: BTreeMap<i32, Yes>,
+    next: Option<Yes>,
+}
 
 impl Agreed {
+    /// Most yeses kept without an export: past it the oldest one is forgotten, and its export takes
+    /// a free name.
+    const OPEN: usize = 64;
+
     /// The save dialog answered `dest`. Its yes counts only for the file that is there at this moment
-    /// (`asked`, and there is one); a later answer for the same name replaces this one.
-    fn chosen(&mut self, dest: PathBuf, asked: bool) {
-        match asked.then(|| FileIdentity::of(&dest)).flatten() {
-            Some(file) => self.0.insert(dest, file),
-            None => self.0.remove(&dest),
+    /// (`asked`, and there is one): its ticket, else 0.
+    fn chosen(&mut self, dest: PathBuf, asked: bool) -> i32 {
+        let Some(file) = asked.then(|| FileIdentity::of(&dest)).flatten() else {
+            return 0;
         };
+        while self.open.len() >= Agreed::OPEN {
+            self.open.pop_first();
+        }
+        self.last = self.last.checked_add(1).unwrap_or(1);
+        self.open.insert(self.last, (dest, file));
+        self.last
+    }
+
+    /// The next export is the one the yes `ticket` was given for.
+    fn present(&mut self, ticket: i32) {
+        self.next = self.open.remove(&ticket);
     }
 
     /// The file an export to `dest` may replace; asked once, for one export.
     fn take(&mut self, dest: &Path) -> Option<FileIdentity> {
-        self.0.remove(dest)
+        let (name, file) = self.next.take()?;
+        (name == dest).then_some(file)
     }
 }
 
@@ -472,9 +498,13 @@ impl qobject::ExportController {
         });
     }
 
-    fn file_chosen(mut self: Pin<&mut Self>, dest: &QString, asked: bool) {
+    fn file_chosen(mut self: Pin<&mut Self>, dest: &QString, asked: bool) -> i32 {
         let dest = PathBuf::from(String::from(dest));
-        self.as_mut().rust_mut().agreed.chosen(dest, asked);
+        self.as_mut().rust_mut().agreed.chosen(dest, asked)
+    }
+
+    fn may_replace(mut self: Pin<&mut Self>, ticket: i32) {
+        self.as_mut().rust_mut().agreed.present(ticket);
     }
 
     fn cancel(self: Pin<&mut Self>) {
@@ -1713,22 +1743,42 @@ mod tests {
         let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
         std::fs::write(&a, b"a").unwrap();
         let mut agreed = Agreed::default();
-        agreed.chosen(a.clone(), true);
-        agreed.chosen(b.clone(), true);
-        assert_eq!(agreed.take(&b), None, "there was no file to ask about");
+        let yes = agreed.chosen(a.clone(), true);
+        assert_ne!(yes, 0);
+        assert_eq!(agreed.chosen(b.clone(), true), 0, "no file to ask about");
+        assert_eq!(agreed.chosen(a.clone(), false), 0, "another name was asked");
+        assert_eq!(agreed.take(&a), None, "a yes nobody presented");
+        agreed.present(yes);
         assert_eq!(agreed.take(&a), FileIdentity::of(&a));
         assert_eq!(agreed.take(&a), None, "for one export");
-        // The name was added to: the dialog asked about another one, an earlier yes is void.
-        agreed.chosen(a.clone(), true);
-        agreed.chosen(a.clone(), false);
-        assert_eq!(agreed.take(&a), None);
-        // Another answer for the same name: the file that is there then.
-        agreed.chosen(a.clone(), true);
+        agreed.present(yes);
+        assert_eq!(agreed.take(&a), None, "and one ticket");
+        // For the name it was given for.
+        let yes = agreed.chosen(a.clone(), true);
+        agreed.present(yes);
+        assert_eq!(agreed.take(&b), None);
+        assert_eq!(agreed.take(&a), None, "the next export starts anew");
+        // Two windows, one name, another file in between: each has its own yes (M2).
+        let first = agreed.chosen(a.clone(), true);
+        let before = FileIdentity::of(&a);
         std::fs::write(&b, b"b").unwrap();
         std::fs::rename(&b, &a).unwrap();
-        agreed.chosen(a.clone(), true);
+        let second = agreed.chosen(a.clone(), true);
+        agreed.present(first);
+        assert_eq!(agreed.take(&a), before);
+        agreed.present(0);
+        assert_eq!(agreed.take(&a), None, "a window without a yes");
+        agreed.present(second);
         assert_eq!(agreed.take(&a), FileIdentity::of(&a));
-        assert!(agreed.0.is_empty());
+        assert!(agreed.open.is_empty());
+        // Choices that never became an export do not pile up.
+        let oldest = agreed.chosen(a.clone(), true);
+        for _ in 0..Agreed::OPEN {
+            agreed.chosen(a.clone(), true);
+        }
+        assert_eq!(agreed.open.len(), Agreed::OPEN);
+        agreed.present(oldest);
+        assert_eq!(agreed.take(&a), None);
     }
 
     #[test]

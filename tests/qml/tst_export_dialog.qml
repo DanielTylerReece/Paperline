@@ -384,6 +384,30 @@ TestCase {
             compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Paperline could not write to " + runs.folder + "/gone. Choose another folder."]);
         }
 
+        // I3: beside a document that failed, a template left out is not worth a word, and the failure is said.
+        function test_a_failure_is_never_hidden_behind_a_template() {
+            const dialog = runs.libraryDialog();
+            runs.startIn(dialog, [runs.planner, testCase.doc], "pdf", runs.folder);
+            compare(runs.ending(1), "failed");
+            compare(ExportController.result.shortfall, "templateLeftOut");
+            compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Exported 1 of 2 documents to " + runs.folder + "\nExport failed"]);
+        }
+
+        // M2: a yes another window got after this one chose the name, before there was a file, is not this export's.
+        function test_a_yes_given_later_in_another_window_does_not_count() {
+            WindowManager.openDocument(runs.notebook);
+            const w = WindowManager.windowFor(runs.notebook);
+            tryVerify(() => w.visible, 5000);
+            const dialog = runs.libraryDialog();
+            runs.prepare(dialog, [runs.notebook], "pdf", "n.pdf");
+            verify(Seams.writeFile(runs.folder + "/n.pdf", runs.mine));
+            runs.prepare(findChild(w.contentItem, "exportDialog"), [runs.notebook], "pdf", "n.pdf");
+            runs.startPrepared(dialog);
+            compare(runs.ending(1), "exported");
+            compare(Seams.readFile(runs.folder + "/n.pdf", 100), runs.mine);
+            compare(Seams.files(runs.folder), ["n (2).pdf", "n.pdf"]);
+        }
+
         // R1: the dialog's yes is for the very file it asked about, and only when it asked about this name.
         function test_a_file_that_came_after_the_choice_survives() {
             const dialog = runs.libraryDialog();
