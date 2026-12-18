@@ -65,6 +65,18 @@ paperline_qt_test(tst_inkmaterial_bench BENCH)    # E11
 paperline_qt_test(tst_tilecache)                  # E11
 paperline_qt_test(tst_tilecache_bench BENCH)      # E11
 paperline_qt_test(tst_canvas_gpu GPU)             # E11
+# tst_canvasrelease runs on the software scene graph, then with each render loop on Qt's RHI scene graph: QRhi's Null
+# backend draws nothing and needs no GPU, so the threaded loop is covered wherever ctest runs; the _gpu_ ones use a
+# real backend, under scripts/test-gpu.sh.
+paperline_qt_test(tst_canvasrelease)              # G49
+foreach(loop threaded basic)
+  add_test(NAME tst_canvasrelease_${loop} COMMAND tst_canvasrelease)
+  set_tests_properties(tst_canvasrelease_${loop} PROPERTIES ENVIRONMENT
+    "${PAPERLINE_TEST_ENV};QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=null;QSG_RENDER_LOOP=${loop}")
+  add_test(NAME tst_canvasrelease_gpu_${loop} COMMAND tst_canvasrelease)
+  set_tests_properties(tst_canvasrelease_gpu_${loop} PROPERTIES LABELS gpu ENVIRONMENT
+    "PAPERLINE_GPU_TEST=1;QSG_RENDER_LOOP=${loop}")
+endforeach()
 paperline_qt_test(tst_textlayout)                 # E12
 paperline_qt_test(tst_textlayout_bench BENCH)     # E12
 paperline_qt_test(tst_canvasinput)                # E13

@@ -15,7 +15,9 @@
 // PageCanvas pins the extended view of the current level, which logic::canvas::extended_tiles keeps
 // within three quarters of the budget (review M6), and draws other levels only within what is
 // left (review round 2, minor 5).
-// Used on the render thread only (inside updatePaintNode, or while the scene graph is invalidated).
+// Used on the render thread only (inside updatePaintNode, or while the scene graph is invalidated);
+// PageCanvas::handOverGpu swaps in an empty one on the GUI thread and leaves the old one to a
+// render job.
 struct TileId
 {
     std::uint64_t doc = 0;

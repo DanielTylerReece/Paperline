@@ -14,6 +14,7 @@
 #include "canvasinput.h"
 #include "pagecanvas.h"
 #include "pl_bridge/src/settings.cxxqt.h"
+#include "seam_documents.h"
 #include "test_main.h"
 #include "textlayout.h"
 
@@ -22,10 +23,6 @@
 // (E13). Each slot also asserts that the measured code produced its expected result, so a
 // benchmark cannot pass on a no-op.
 namespace {
-// The PDF of seam_library(9, 1, 1, 0, 0) (pinned in crates/pl_bridge/src/canvas.rs): three pages
-// of "Paperline seam page <n>" (18 pt, 48 pt in, its baseline 72 pt below the top) and, on page 1,
-// an https link at 100-120 pt and a page link at 140-160 pt below the top, 48-300 pt across.
-const char *const kSeamPdf9 = "88b38eb0-12ab-4c26-9e36-a68577a50ede";
 // The dense-text PDF a seam library adds with the seed bit kWithDenseText (E13 review M10;
 // crates/pl_bridge/src/app_core/seams.rs pins both): one page of 260 lines of 1,000 characters,
 // just under CA46's 262,144 characters per page.
