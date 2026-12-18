@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import QtCore
 import QtQuick
 import QtQuick.Dialogs
 import Paperline
@@ -27,6 +28,8 @@ Sheet {
     property string dest: ""
     // This dialog's yes to replacing the file at `dest` (ExportController.fileChosen), 0 without one.
     property int yes: 0
+    // A selected document can have a password (a PDF): the choice to keep it is shown (fix round 3, U4).
+    property bool mayBeProtected: true
     property int progressToast: 0
     // The document whose password the prompt asks for ("" once it is answered).
     property string passwordDoc: ""
@@ -52,6 +55,7 @@ Sheet {
         dialog.format = format;
         dialog.dest = "";
         dialog.yes = 0;
+        dialog.mayBeProtected = dialog.protectable(docIds);
         keep.checked = true;
         dpi.text = "226";
         dialog.formOpen = true;
@@ -62,15 +66,54 @@ Sheet {
         dialog.open();
     }
 
-    // The save dialog answered `file`. The extension is added here, not by Qt (no defaultSuffix): Qt adds it to the
-    // answer, after the desktop's dialog asked its "replace?" question about the name without it, and leaves it out for
-    // a name with a dot. When it is added here nobody was asked about the final name, so no file of that name is
-    // replaced (E15 re-review R1, R6).
-    function chooseFile(file: string) {
+    // Whether one of `docIds` can be protected by a password: anything but a notebook or an EPUB, a document the library
+    // does not know included. A selection too large to look at shows the choice.
+    function protectable(docIds: var): bool {
+        return docIds.length > 500 || docIds.some(id => !["notebook", "epub"].includes(LibraryModel.detailsOf(id).fileType ?? ""));
+    }
+
+    // Where a save or folder dialog starts: the folder of the last export, else the Documents folder (fix round 3, U2).
+    function startFolder(): string {
+        const last = ExportController.lastFolder();
+        return last !== "" ? last : DialogPath.local(StandardPaths.writableLocation(StandardPaths.DocumentsLocation));
+    }
+
+    // Opens the save dialog (one document) or the folder dialog: at the destination already chosen, else in the start
+    // folder, the save dialog with the document's name.
+    function chooseDestination() {
+        if (dialog.several) {
+            folderDialog.currentFolder = DialogPath.url(dialog.dest !== "" ? dialog.dest : dialog.startFolder());
+            folderDialog.open();
+            return;
+        }
+        const file = dialog.dest !== "" ? dialog.dest : dialog.startFolder() + "/" + ExportController.suggestedName(dialog.docIds[0] ?? "", dialog.format);
+        fileDialog.currentFolder = DialogPath.url(file.slice(0, file.lastIndexOf("/")) || "/");
+        fileDialog.selectedFile = DialogPath.url(file);
+        fileDialog.open();
+    }
+
+    // The save dialog answered: `answer` while it showed `folder`. A path typed into its name field is the answer, and
+    // the dialog asked its "replace?" question about another name (U1).
+    function choose(answer: url, folder: url) {
+        const path = DialogPath.chosen(answer, folder);
+        dialog.chooseFile(path, path === DialogPath.local(answer));
+    }
+
+    // `file` is the destination; `asked`: the save dialog asked about this very name before it named a file that
+    // exists. The extension is added here, not by Qt (no defaultSuffix): Qt adds it to the answer after the desktop's
+    // dialog asked its question about the name without it, and leaves it out for a name with a dot. When it is added
+    // here, or a folder's path gets the document's name, nobody was asked about the final name, so no file of that name
+    // is replaced (E15 re-review R1, R6).
+    function chooseFile(file: string, asked: bool) {
+        let path = file;
+        if (path.endsWith("/")) {
+            path += ExportController.suggestedName(dialog.docIds[0] ?? "", dialog.format);
+            asked = false;
+        }
         const extension = "." + dialog.format;
-        const asked = file.toLowerCase().endsWith(extension);
-        dialog.dest = asked ? file : file + extension;
-        dialog.yes = ExportController.fileChosen(dialog.dest, asked);
+        const whole = path.toLowerCase().endsWith(extension);
+        dialog.dest = whole ? path : path + extension;
+        dialog.yes = ExportController.fileChosen(dialog.dest, asked && whole);
     }
 
     function arguments(): var {
@@ -385,14 +428,14 @@ Sheet {
             objectName: "chooseDestination"
             iconName: "folder-open"
             text: qsTr("Choose…")
-            onClicked: dialog.several ? folderDialog.open() : fileDialog.open()
+            onClicked: dialog.chooseDestination()
         }
     }
 
     PlCheckBox {
         id: keep
         objectName: "keepPassword"
-        visible: !dialog.prompting && dialog.format === "pdf"
+        visible: !dialog.prompting && dialog.format === "pdf" && dialog.mayBeProtected
         checked: true
         text: qsTr("Keep password protection")
     }
@@ -499,12 +542,12 @@ Sheet {
         objectName: "saveDialog"
         fileMode: FileDialog.SaveFile
         nameFilters: [qsTr("%1 files (*.%2)").arg(dialog.format.toUpperCase()).arg(dialog.format)]
-        onAccepted: dialog.chooseFile(decodeURIComponent(fileDialog.selectedFile.toString().replace(/^file:\/\//, "")))
+        onAccepted: dialog.choose(fileDialog.selectedFile, fileDialog.currentFolder)
     }
 
     FolderDialog {
         id: folderDialog
         objectName: "folderDialog"
-        onAccepted: dialog.dest = decodeURIComponent(folderDialog.selectedFolder.toString().replace(/^file:\/\//, ""))
+        onAccepted: dialog.dest = DialogPath.chosen(folderDialog.selectedFolder, folderDialog.currentFolder)
     }
 }

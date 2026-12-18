@@ -6,6 +6,7 @@ import Paperline
 import Paperline.Style
 import Paperline.Bridge
 import Paperline.TestSeams
+import QtCore
 
 // The export dialog's choices and the arguments it hands to ExportController (spec §4.9; Task E15); then, in the
 // ExportRuns case, whole exports through ExportController as the app's windows start and show them (E15 review I11).
@@ -199,6 +200,20 @@ TestCase {
         save.accepted();
     }
 
+    // U1: what Qt Quick's own save dialog answers for a path typed into its name field.
+    function test_a_typed_path_is_the_answer() {
+        const home = DialogPath.local(StandardPaths.writableLocation(StandardPaths.HomeLocation));
+        for (const [answer, folder, path] of [["/a/b/notes", "/a/b", "/a/b/notes"], ["/a/b//home/me/out/notes", "/a/b", "/home/me/out/notes"], ["/a/b//home/me/out/notes", "/a/b/", "/home/me/out/notes"], ["/a/b/~/out/notes", "/a/b", home + "/out/notes"], ["/a/b/~", "/a/b", home], ["/a/b/sub/notes", "/a/b", "/a/b/sub/notes"], ["/a/b/~notes", "/a/b", "/a/b/~notes"], ["/x/y/notes", "/a/b", "/x/y/notes"], ["/home/me/out/notes", "", "/home/me/out/notes"], ["/a b/100% #1?", "/a b", "/a b/100% #1?"]])
+            compare(DialogPath.chosen(DialogPath.url(answer), DialogPath.url(folder)), path, answer);
+        compare(DialogPath.local(DialogPath.url("/a b/100% #1?.pdf")), "/a b/100% #1?.pdf");
+    }
+
+    // U4: the choice to keep a password is shown only where there can be one.
+    function test_keep_password_shows_for_documents_that_can_have_one() {
+        dialog.openFor([testCase.doc], [], "pdf");
+        verify(findChild(dialog, "keepPassword").visible, "an unknown document may be protected");
+    }
+
     // R1, R6: the extension is added here, after every dot of the name, never by the dialog.
     function test_the_chosen_name_gets_its_extension() {
         for (const [format, typed, dest] of [["pdf", "notes", "notes.pdf"], ["pdf", "notes.pdf", "notes.pdf"], ["pdf", "Notes.PDF", "Notes.PDF"], ["pdf", "notes v1.2", "notes v1.2.pdf"], ["pdf", "a.png", "a.png.pdf"], ["pdf", "100% #1?.pdf", "100% #1?.pdf"], ["rmdoc", "notes v1.2", "notes v1.2.rmdoc"], ["png", "notes v1.2", "notes v1.2.png"], ["svg", "notes", "notes.svg"]]) {
@@ -376,12 +391,119 @@ TestCase {
             verify(ExportController.running, "the export started");
         }
 
+        // The system's save dialog of `dialog`, opened with its button: its name field.
+        function openChooser(dialog: var): var {
+            mouseClick(findChild(dialog, "chooseDestination"));
+            const field = findChild(runs.main, "fileNameTextField");
+            verify(field !== null, "Qt Quick's own save dialog");
+            tryVerify(() => field.visible, 5000);
+            return field;
+        }
+
+        // Types `text` into the save dialog's name field and presses Save; a question to replace a file is answered yes.
+        function typeAndSave(field: var, text: string) {
+            field.forceActiveFocus();
+            field.selectAll();
+            field.remove(0, field.length);
+            field.insert(0, text);
+            field.editingFinished();
+            runs.press(field, "Save");
+            const yes = runs.buttonOf(field, "Yes");
+            if (yes !== null && yes.visible)
+                yes.clicked();
+        }
+
+        // The button `text` of the window `item` is in, or null.
+        function buttonOf(item: var, text: string): var {
+            let top = item;
+            while (top.parent)
+                top = top.parent;
+            let found = null;
+            const walk = i => {
+                for (const child of i.children) {
+                    if (found === null && child.clicked !== undefined && child.visible && (child.text ?? "").replace("&", "") === text)
+                        found = child;
+                    walk(child);
+                }
+            };
+            walk(top);
+            return found;
+        }
+        function press(item: var, text: string) {
+            const button = runs.buttonOf(item, text);
+            verify(button !== null, text);
+            button.clicked();
+        }
+
+        // U1: a full path typed into Qt Quick's own save dialog is used as it was typed, and it was never asked about.
+        function test_a_path_typed_into_the_save_dialog_is_used() {
+            const dialog = runs.libraryDialog();
+            const out = Seams.tempDir();
+            verify(Seams.writeFile(out + "/typed.pdf", runs.mine));
+            dialog.openFor([runs.notebook], [], "pdf");
+            runs.typeAndSave(runs.openChooser(dialog), out + "/typed");
+            tryCompare(dialog, "dest", out + "/typed.pdf");
+            dialog.startExport();
+            compare(runs.ending(1), "exported");
+            compare(Seams.files(out), ["typed (2).pdf", "typed.pdf"]);
+            compare(Seams.readFile(out + "/typed.pdf", 100), runs.mine, "the dialog asked about another name");
+        }
+
+        // U2: the save dialog suggests the document's name, in the folder of the last export, else in Documents. (Qt
+        // Quick's own dialog shows a suggested name only when that file exists; Save with its name field left empty takes
+        // the suggestion.)
+        function test_the_save_dialog_suggests_a_name_and_a_folder() {
+            const dialog = runs.libraryDialog();
+            const save = findChild(dialog, "saveDialog");
+            const documents = DialogPath.local(StandardPaths.writableLocation(StandardPaths.DocumentsLocation));
+            const start = ExportController.lastFolder() !== "" ? ExportController.lastFolder() : documents;
+            const name = LibraryModel.detailsOf(runs.notebook).name;
+            verify(name !== "");
+            dialog.openFor([runs.notebook], [], "png");
+            runs.openChooser(dialog);
+            compare(DialogPath.local(save.selectedFile), start + "/" + name + ".png");
+            compare(DialogPath.local(save.currentFolder), start);
+            save.close();
+            // After an export the dialog starts where it wrote.
+            runs.startIn(dialog, [runs.notebook], "svg", runs.folder + "/n.svg");
+            compare(runs.ending(1), "exported");
+            compare(ExportController.lastFolder(), runs.folder);
+            dialog.openFor([runs.typedNotes], [], "pdf");
+            const field = runs.openChooser(dialog);
+            const typed = runs.folder + "/" + LibraryModel.detailsOf(runs.typedNotes).name + ".pdf";
+            compare(DialogPath.local(save.selectedFile), typed);
+            compare(DialogPath.local(save.currentFolder), runs.folder);
+            runs.press(field, "Save");
+            tryCompare(dialog, "dest", typed);
+            // Chosen once, the dialog opens on that choice again.
+            runs.openChooser(dialog);
+            compare(DialogPath.local(save.selectedFile), typed);
+            save.close();
+            // Several documents: the folder dialog starts there too.
+            dialog.openFor([runs.notebook, runs.typedNotes], [], "pdf");
+            mouseClick(findChild(dialog, "chooseDestination"));
+            compare(DialogPath.local(findChild(dialog, "folderDialog").currentFolder), runs.folder);
+            findChild(dialog, "folderDialog").close();
+        }
+
         // U3: a folder that cannot be written says so.
         function test_a_folder_that_cannot_be_written_says_so() {
             const dialog = runs.libraryDialog();
             runs.startIn(dialog, [runs.notebook], "pdf", runs.folder + "/gone/x.pdf");
             compare(runs.ending(1), "cannotWrite");
             compare(runs.toastTexts(findChild(runs.main.contentItem, "libraryToasts")), ["Paperline could not write to " + runs.folder + "/gone. Choose another folder."]);
+        }
+
+        // U4: a notebook has no password to keep; a PDF may.
+        function test_keep_password_shows_only_for_pdf_documents() {
+            const dialog = runs.libraryDialog();
+            dialog.openFor([runs.notebook], [], "pdf");
+            verify(!findChild(dialog, "keepPassword").visible);
+            dialog.openFor([runs.notebook, runs.protectedPdf], [], "pdf");
+            verify(findChild(dialog, "keepPassword").visible);
+            dialog.openFor([runs.protectedPdf], [], "pdf");
+            verify(findChild(dialog, "keepPassword").visible);
+            dialog.close();
         }
 
         // I3: beside a document that failed, a template left out is not worth a word, and the failure is said.

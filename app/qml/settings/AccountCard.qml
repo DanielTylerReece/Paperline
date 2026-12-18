@@ -43,11 +43,6 @@ Card {
         return qsTr("Library verified: %1 documents, %2 missing, %3 unreadable").arg(docs).arg(missing).arg(corrupt);
     }
 
-    // A local path from a dialog's file URL.
-    function localPath(fileUrl: url): string {
-        return decodeURIComponent(fileUrl.toString().replace(/^file:\/\//, ""));
-    }
-
     objectName: "accountCard"
     title: qsTr("Account & sync")
     iconName: "cloud"
@@ -597,6 +592,6 @@ Card {
         id: caDialog
         title: qsTr("Choose the CA certificate")
         nameFilters: [qsTr("Certificates (*.pem *.crt)"), qsTr("All files (*)")]
-        onAccepted: PairingController.trustCa(card.localPath(caDialog.selectedFile))
+        onAccepted: PairingController.trustCa(DialogPath.chosen(caDialog.selectedFile, caDialog.currentFolder))
     }
 }

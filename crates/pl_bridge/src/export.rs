@@ -35,10 +35,11 @@ use zeroize::Zeroizing;
 
 use crate::app_core::render_router::RenderSink;
 use crate::app_core::{self, Core};
+use crate::logic::SettingsAccess;
 use crate::logic::export::{
     ExportPlanner, Format, JOB_BUDGET, Layout, MAX_DOCUMENTS, MAX_PAGES, PlanError, Request,
     RequestError, Shortfall, error_id, fetch_failed_id, finish_id, layout_queue, parse_request,
-    target_paths,
+    sanitize_file_name, target_paths,
 };
 use crate::logic::session::store_still_ours;
 use crate::logic::textstyle::Block;
@@ -123,6 +124,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "mayReplace"]
         fn may_replace(self: Pin<&mut ExportController>, ticket: i32);
+        /// A file name for document `doc_id` as `format`: its name in the library made safe, with the
+        /// extension (fix round 3, U2).
+        #[qinvokable]
+        #[cxx_name = "suggestedName"]
+        fn suggested_name(self: &ExportController, doc_id: &QString, format: &QString) -> QString;
+        /// The folder the last export wrote into, "" when there is none (any more).
+        #[qinvokable]
+        #[cxx_name = "lastFolder"]
+        fn last_folder(self: &ExportController) -> QString;
         /// Stops the running export.
         #[qinvokable]
         fn cancel(self: Pin<&mut ExportController>);
@@ -227,6 +237,21 @@ struct Written {
     folder: PathBuf,
 }
 
+impl Written {
+    /// Keeps the folder for the next export's dialog, if something was written there. Not a change
+    /// the user made: a settings file that cannot be read is not written over for it (`seed`).
+    fn remember(&self) {
+        if let (Some(_), Some(folder), Some(core)) =
+            (&self.place, self.folder.to_str(), app_core::current())
+            && core.settings.get_str(LAST_DIR_KEY).as_deref() != Some(folder)
+        {
+            let folder = folder.to_owned();
+            core.settings
+                .seed(move |settings| settings.set_str(LAST_DIR_KEY, &folder));
+        }
+    }
+}
+
 impl Outcome {
     /// An end without a file.
     fn nothing(message: &'static str, requested: usize, folder: PathBuf) -> Outcome {
@@ -296,6 +321,18 @@ impl Control {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The folder the last export wrote into (additive settings key, fix round 3, U2).
+const LAST_DIR_KEY: &str = "export.last_dir";
+
+/// The folder in the settings value `stored`: an absolute path (the file is user-editable) to a
+/// folder that is there.
+fn usable_folder(stored: Option<String>) -> Option<String> {
+    stored.filter(|dir| {
+        let dir = Path::new(dir);
+        dir.is_absolute() && dir.is_dir()
+    })
 }
 
 /// A yes of a save dialog: the name it was given for, and the file that had it.
@@ -507,6 +544,20 @@ impl qobject::ExportController {
         self.as_mut().rust_mut().agreed.present(ticket);
     }
 
+    fn suggested_name(&self, doc_id: &QString, format: &QString) -> QString {
+        let name = doc_of(doc_id)
+            .zip(app_core::current().and_then(|core| core.sync.store()))
+            .map(|(doc, store)| name_in(&store.snapshot(), doc))
+            .unwrap_or_default();
+        let extension = Format::parse(&String::from(format)).map_or("pdf", Format::extension);
+        QString::from(&format!("{}.{extension}", sanitize_file_name(&name)))
+    }
+
+    fn last_folder(&self) -> QString {
+        let stored = app_core::current().and_then(|core| core.settings.get_str(LAST_DIR_KEY));
+        QString::from(&usable_folder(stored).unwrap_or_default())
+    }
+
     fn cancel(self: Pin<&mut Self>) {
         self.control.stop();
     }
@@ -556,6 +607,7 @@ impl qobject::ExportController {
     fn finish(mut self: Pin<&mut Self>, outcome: &Outcome) {
         self.as_mut()
             .set_waiting(QString::default(), QString::default());
+        outcome.written.remember();
         self.as_mut().set_result(&outcome.written);
         self.as_mut().set_message(QString::from(outcome.message));
         self.as_mut()
@@ -1804,6 +1856,37 @@ mod tests {
             }
         }
         core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_folder_of_the_last_export_is_kept_for_the_next_one() {
+        // Fix round 3, U2.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        app_core::install(Arc::clone(&core));
+        let stored = || {
+            assert!(core.settings.barrier(Duration::from_secs(5)));
+            core.settings.get_str(LAST_DIR_KEY)
+        };
+        let doc = notebook(132, 1, false);
+        install(&core, "mine", std::slice::from_ref(&doc), &[]);
+        let out = root.path().join("out");
+        let export = || {
+            let request = request(&[doc.id], Format::Svg, None, out.join("n.svg"));
+            run_of(&core, request).0.run().written.remember();
+        };
+        export();
+        assert_eq!(stored(), None, "nothing was written there");
+        std::fs::create_dir(&out).unwrap();
+        export();
+        assert_eq!(stored().as_deref(), out.to_str());
+        assert_eq!(usable_folder(stored()).as_deref(), out.to_str());
+        std::fs::remove_dir_all(&out).unwrap();
+        assert_eq!(usable_folder(stored()), None, "the folder is gone");
+        assert_eq!(usable_folder(Some("relative".to_owned())), None);
+        assert_eq!(usable_folder(None), None);
+        crate::ffi_core::core_shutdown();
+        pl_render::export::resume();
     }
 
     #[test]

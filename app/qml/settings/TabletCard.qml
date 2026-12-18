@@ -74,11 +74,6 @@ Card {
         card.refusedAddress = SettingsModel.tabletAddress === value ? "" : value;
     }
 
-    // The path of a dialog's folder URL.
-    function localPath(folderUrl: url): string {
-        return decodeURIComponent(folderUrl.toString().replace(/^file:\/\//, ""));
-    }
-
     objectName: "tabletCard"
     title: qsTr("Tablet connection")
     iconName: "tablet"
@@ -641,6 +636,6 @@ Card {
     FolderDialog {
         id: folderDialog
         title: qsTr("Choose the backup folder")
-        onAccepted: SettingsModel.set("tablet.backup_dir", card.localPath(folderDialog.selectedFolder))
+        onAccepted: SettingsModel.set("tablet.backup_dir", DialogPath.chosen(folderDialog.selectedFolder, folderDialog.currentFolder))
     }
 }
