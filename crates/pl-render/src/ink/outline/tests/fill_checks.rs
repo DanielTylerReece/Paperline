@@ -1014,6 +1014,50 @@ fn every_budget_that_holds_the_vertical_fill_draws_the_stroke_whatever_becomes_o
     );
 }
 
+/// What a refill that completed and was copied grew is given back at once, so it never costs the
+/// strokes after it (G20b round 4): on every budget, in steps of 1 KiB from 64 KiB to about 3 MiB,
+/// that holds the stroke lyon recovers in and a second one filled by the vertical sweep alone, both
+/// are drawn and nothing is marked truncated when the first one's refill completes holding more than
+/// its vertical fill did. Before, that memory stayed charged until the fill call ended: 160 of the
+/// 2,548 budgets for a square wave after it, and 11 of the 2,748 for the same stroke again, then
+/// left the second stroke out.
+#[test]
+fn a_copied_refill_gives_back_what_it_grew_before_the_next_stroke() {
+    let (g, tol) = recovering_paintbrush();
+    let wave = chain(&square_wave(12), 3.0, Cap::Round);
+    for (after, fits) in [(wave, 2548), (g.clone(), 2748)] {
+        let strokes = [g.clone(), after];
+        let down = fill_on(&strokes, tol, 1 << 24, ALONE, sweeps::Force::Off).meshes;
+        let (mut fit, mut lost, mut copied) = (0, 0, 0);
+        for bytes in (64..3000).map(|kib| kib << 10) {
+            let first = fill_on(&strokes, tol, bytes, ALONE, sweeps::Force::Off);
+            if first.truncated {
+                continue;
+            }
+            assert!(first.meshes == down, "{bytes} bytes");
+            fit += 1;
+            let kept = fill_on(
+                &strokes,
+                tol,
+                bytes,
+                Limits::DEFAULT,
+                sweeps::Force::GrownRefill,
+            );
+            let n = kept.counts;
+            copied += u64::from(n.horizontal > n.horizontal_incomplete + n.horizontal_dropped);
+            lost += u64::from(kept.truncated);
+        }
+        assert_eq!(fit, fits, "the premise: budgets that hold both strokes");
+        assert!(copied > 1000, "the premise: {copied} refills copied");
+        assert_eq!(
+            lost,
+            0,
+            "of {fit} budgets, second stroke {} points",
+            strokes[1].segs.len() + 1
+        );
+    }
+}
+
 /// The same where the copy has more to undo: the stroke follows another in the same mesh, opens a
 /// mesh of its own after it, or is cut into several.
 #[test]
@@ -1070,6 +1114,37 @@ fn the_id_map_of_a_refill_whose_copy_is_refused_is_given_back() {
     assert_eq!(w.held_remap, down as u64 * REMAP_BYTES_PER_VERTEX);
     assert_eq!(w.remap.capacity(), down);
     assert!(!truncated(&budget) && out.tail.len() >= 4);
+}
+
+/// A refill whose copy the budget accepts gives back at once what it grew: the sink holds what it
+/// held before the refill, and the id map its copy charged is freed.
+#[test]
+fn a_copied_refill_holds_no_more_than_before_it() {
+    let (g, tol) = recovering_paintbrush();
+    let budget = Some(crate::ink::builder::InkBudget::new(1 << 20));
+    let mut w = try_prepared(&g, tol).unwrap();
+    let path = w.outline_path(0, w.kept.len() - 1, End::Round, End::Round);
+    w.budget = budget.clone();
+    w.sink.budget = budget.clone();
+    let mut out = Out {
+        head: Run::new(g.class, g.blend, &budget),
+        tail: Vec::new(),
+        limit: 64,
+    };
+    let _forced = sweeps::force(sweeps::Force::GrownRefill);
+    assert_eq!(w.tessellate(&path, CORNER_FILL, 0), Outcome::Done);
+    let before = w.refilled.unwrap();
+    assert!(
+        w.sink.size().held > before.held,
+        "the premise: the refill grew"
+    );
+    assert!(w.emit(&path, CORNER_FILL, 0, &mut out));
+    assert!(
+        out.tail.len() >= 4 && !truncated(&budget),
+        "the premise: copied, cut"
+    );
+    assert_eq!(w.sink.size(), before);
+    assert_eq!((w.held_remap, w.remap.capacity()), (0, 0));
 }
 
 /// A fill the budget refuses, at whatever growth, leaves the runs as they were: their number, lists,

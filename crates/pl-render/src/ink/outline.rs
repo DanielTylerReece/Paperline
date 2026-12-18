@@ -578,8 +578,8 @@ struct Work {
     /// Fills of the current stroke or erase area kept although lyon recovered in them (logged
     /// once for it by [`fill_with`]).
     inexact: u32,
-    /// Set while the sink holds a horizontal refill: what it held before, for [`Work::emit`] to go
-    /// back to the vertical fill.
+    /// Set while the sink holds a horizontal refill: what it held before, for [`Work::emit`] to give
+    /// back what the refill grew, and to go back to the vertical fill if its copy is refused.
     refilled: Option<Size>,
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
@@ -669,7 +669,8 @@ impl Work {
     /// the same fill in the memory the first one held, and its mesh finds the budget as the first
     /// one left it (but for what the page's other chunks took meanwhile): such a refill never costs
     /// a stroke that its vertical fill alone would draw. [`Work::emit`] does the same when the
-    /// horizontal fill completes and its mesh does not fit: at most three fills either way.
+    /// horizontal fill completes and its mesh does not fit (at most three fills either way), and
+    /// gives back what a horizontal fill grew once its mesh is copied.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -766,22 +767,26 @@ impl Work {
         Work::hold(&self.budget, &mut self.held_lyon, bytes)
     }
 
-    /// Copies the fill [`Work::tessellate`] just made of `path` into `out`. When the budget refuses
-    /// the copy of a horizontal refill, which may hold more memory than the vertical fill did,
-    /// [`Work::emit_vertical`] goes back to that one. A kept fill that lyon recovered in is counted,
-    /// to be logged once for the stroke. False, and the ink marked truncated, when the budget
-    /// refuses.
+    /// Copies the fill [`Work::tessellate`] just made of `path` into `out`. A horizontal refill may
+    /// hold more memory than the vertical fill did (in the sink, and in the id map its copy
+    /// charges): that is given back as soon as it is copied, so it costs no later stroke or piece,
+    /// and when the budget refuses its copy, [`Work::emit_vertical`] goes back to the vertical fill.
+    /// A kept fill that lyon recovered in is counted, to be logged once for the stroke. False, and
+    /// the ink marked truncated, when the budget refuses.
     fn emit(&mut self, path: &Path, corner: u32, endpoints: usize, out: &mut Out) -> bool {
         let held_remap = self.held_remap;
+        let refilled = self.refilled.take();
         let mut ok = self.copy(out);
-        if let (false, Some(size)) = (ok, self.refilled.take()) {
+        if let Some(size) = refilled {
             self.sink.back_to(size);
             if self.held_remap > held_remap {
                 self.remap = Vec::new();
                 refund(&self.budget, self.held_remap - held_remap);
                 self.held_remap = held_remap;
             }
-            ok = self.emit_vertical(path, corner, endpoints, out);
+            if !ok {
+                ok = self.emit_vertical(path, corner, endpoints, out);
+            }
         }
         if !ok {
             mark_truncated(&self.budget);
