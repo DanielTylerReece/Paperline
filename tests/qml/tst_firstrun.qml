@@ -753,7 +753,7 @@ TestCase {
 
     // The helpers E7's steps and E8's cards share (Gates): a dialog's file URL as a path, and the address rule.
     function test_shared_helpers() {
-        compare(Gates.localPath("file:///synthetic/a%20b/c%23d.pem"), "/synthetic/a b/c#d.pem");
+        compare(DialogPath.chosen("file:///synthetic/a%20b/c%23d.pem", "file:///elsewhere"), "/synthetic/a b/c#d.pem");
         const before = SettingsModel.tabletAddress;
         compare(Gates.storeTabletAddress(" user@192.0.2.40 "), "user@192.0.2.40", "the refused address");
         compare(SettingsModel.tabletAddress, before);

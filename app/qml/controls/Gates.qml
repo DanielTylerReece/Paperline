@@ -227,11 +227,6 @@ QtObject {
         return Qt.locale().formattedDataSize(Math.max(0, bytes));
     }
 
-    // The path of a file dialog's URL (first run and Settings hand it to the bridge, which takes paths).
-    function localPath(fileUrl: url): string {
-        return decodeURIComponent(fileUrl.toString().replace(/^file:\/\//, ""));
-    }
-
     // Stores the tablet address typed in first run or Settings. Returns "" when it is stored (or was already), else
     // the trimmed address SettingsModel refused (E3's tablet.address rule): the field shows it as invalid until it
     // changes.

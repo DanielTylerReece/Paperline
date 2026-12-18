@@ -240,6 +240,6 @@ Item {
         id: caDialog
         title: qsTr("Choose the CA certificate")
         nameFilters: [qsTr("Certificates (*.pem *.crt)"), qsTr("All files (*)")]
-        onAccepted: PairingController.trustCa(Gates.localPath(caDialog.selectedFile))
+        onAccepted: PairingController.trustCa(DialogPath.chosen(caDialog.selectedFile, caDialog.currentFolder))
     }
 }
