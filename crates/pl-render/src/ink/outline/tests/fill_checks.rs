@@ -150,7 +150,7 @@ fn a_fold_disc_covers_the_whole_circle_of_its_point() {
 /// The regions covered twice by the triangles `ix` over `v`: the intersection of every pair
 /// of triangles whose boxes overlap (Sutherland–Hodgman in f64), keeping those of positive
 /// area. Triangles sharing an edge or a corner meet in no area.
-pub(super) fn overlaps(v: &[InkVertex], ix: &[u16]) -> Vec<Vec<[f64; 2]>> {
+fn overlaps(v: &[InkVertex], ix: &[u16]) -> Vec<Vec<[f64; 2]>> {
     let tris: Vec<[[f64; 2]; 3]> = ix
         .chunks(3)
         .map(|t| {
@@ -222,7 +222,7 @@ fn polygon_area(poly: &[[f64; 2]]) -> f64 {
 }
 
 /// The distance from `q` to the nearest edge of the closed subpaths `paths`.
-pub(super) fn distance_to_outline(paths: &[Vec<[f32; 2]>], q: [f64; 2]) -> f64 {
+fn distance_to_outline(paths: &[Vec<[f32; 2]>], q: [f64; 2]) -> f64 {
     paths
         .iter()
         .flat_map(|poly| (0..poly.len()).map(move |i| (poly[i], poly[(i + 1) % poly.len()])))
@@ -638,14 +638,12 @@ fn a_paintbrush_crossing_one_f32_step_past_an_edge_end_at_page_scale_fills_witho
 }
 
 /// A paintbrush stroke the G20 soak drew (seed 1 at 100,000 cases, round 6) at (−697.6,
-/// 1199.8): five points that turn back on themselves while the radius jumps from 4.6 to 10.1
-/// and back. lyon's vertical sweep still recovers on it with the scale-aware `is_near` (an
-/// active edge found out of order), and that fill covers 14 cells twice and leaves 14 cells of
-/// the outline out; the horizontal sweep fills it with no recovery and no fault. This pins the
-/// refill's trigger: with the refill off, `recoveries()` lost or `exact()` wrong, the faulty
-/// vertical fill is kept and the test fails.
-#[test]
-fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
+/// 1199.8), and its tolerance: five points that turn back on themselves while the radius jumps
+/// from 4.6 to 10.1 and back. lyon's vertical sweep still recovers on it with the scale-aware
+/// `is_near` (an active edge found out of order), and that fill covers 14 cells twice and leaves
+/// 14 cells of the outline out; the horizontal sweep fills it with no recovery and no fault. That
+/// is true of the vendored lyon: another release may need another stroke (vendor/README.md).
+fn recovering_paintbrush() -> (StrokeGeom, f32) {
     let g = raw_stroke(
         Cap::Round,
         &[
@@ -679,7 +677,15 @@ fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
             ),
         ],
     );
-    let [(alone, n), (kept, m)] = faults_both_ways(&g, 0.024_650_767);
+    (g, 0.024_650_767)
+}
+
+/// This pins the refill's trigger on [`recovering_paintbrush`]: with the refill off,
+/// `recoveries()` lost or `exact()` wrong, the faulty vertical fill is kept and the test fails.
+#[test]
+fn a_fill_lyon_recovered_in_is_made_again_with_the_horizontal_sweep() {
+    let (g, tol) = recovering_paintbrush();
+    let [(alone, n), (kept, m)] = faults_both_ways(&g, tol);
     assert_eq!(
         (n.vertical, n.vertical_recovered),
         (1, 1),
@@ -773,6 +779,473 @@ fn a_refill_that_does_not_complete_keeps_the_vertical_fill() {
             "tol {tol}: the kept fill is not the vertical one"
         );
     }
+}
+
+/// The events of the test's own thread as `LEVEL field=value …` lines (pl-render has no
+/// tracing-subscriber; the same minimal subscriber as template_draw's tests).
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        let mut line = event.metadata().level().to_string();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(line, " {}={value:?}", field.name());
+            },
+        );
+        self.0.lock().unwrap().push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Strokes filled on a budget of their own ([`fill_on`]): their meshes, whether the budget was
+/// marked truncated, what the sweeps counted and what was logged.
+struct Filled {
+    meshes: Vec<(Vec<InkVertex>, Vec<u16>)>,
+    truncated: bool,
+    counts: sweeps::Counts,
+    logs: Vec<String>,
+}
+
+/// Fills `strokes` at `tol` on a budget of `bytes` that already holds their segment lists, as
+/// queued strokes' does, with `force`. Once the meshes are released, the budget must have back
+/// exactly what it gave, whatever became of the fills.
+fn fill_on(
+    strokes: &[StrokeGeom],
+    tol: f32,
+    bytes: u64,
+    limits: Limits,
+    force: sweeps::Force,
+) -> Filled {
+    let budget = Some(crate::ink::builder::InkBudget::new(bytes));
+    let mut run = Run::new(strokes[0].class, strokes[0].blend, &budget);
+    run.pending = strokes.to_vec();
+    assert!(run.pending.iter().all(|g| charge(&budget, queued_bytes(g))));
+    let logs = Logs::default();
+    sweeps::take();
+    let mut run = {
+        let _forced = sweeps::force(force);
+        let _capture = tracing::subscriber::set_default(logs.clone());
+        fill_with(run, tol, limits)
+    };
+    let runs: Vec<Run> = std::mem::take(&mut run.overflow);
+    let runs: Vec<Run> = std::iter::once(run).chain(runs).collect();
+    let filled = Filled {
+        meshes: runs
+            .iter()
+            .map(|r| (r.vertices.clone(), r.indices.clone()))
+            .collect(),
+        truncated: truncated(&budget),
+        counts: sweeps::take(),
+        logs: std::mem::take(&mut *logs.0.lock().unwrap()),
+    };
+    for run in runs {
+        release(&budget, run.vertices);
+        release(&budget, run.indices);
+    }
+    let what = format!("{force:?} on {bytes} bytes");
+    assert!(
+        charge(&budget, bytes),
+        "{what}: a charge was not given back"
+    );
+    assert!(
+        !charge(&budget, 1),
+        "{what}: more was given back than taken"
+    );
+    filled
+}
+
+/// The log line of a stroke with one kept fill that lyon recovered in.
+const KEPT: &str = "DEBUG message=fill kept although lyon recovered in it fills=1 area=false";
+
+/// [`Limits::DEFAULT`] without the refill: the vertical fill alone.
+const ALONE: Limits = Limits {
+    refill: false,
+    ..Limits::DEFAULT
+};
+
+/// A refill stopped halfway keeps the vertical fill too (G20b): the budget refuses the refill more
+/// vertices after granting some, or the refill panics after such a grant. The mesh is exactly the
+/// one the vertical sweep alone makes, the budget is not marked truncated and gets every byte back,
+/// and a fill kept although lyon recovered in it is logged once. A panic has its own warning, which
+/// says that the stroke is drawn.
+#[test]
+fn a_refill_refused_or_panicking_halfway_keeps_the_vertical_fill() {
+    const PANICKED: &str = "WARN message=outline tessellation panicked in a refill; the stroke is \
+                            drawn with its first fill";
+    /// Room for these strokes and the refill's first growths, not for it to double for long.
+    const BUDGET: u64 = 1 << 20;
+    let mut recoveries = 0;
+    let forced = refill_cases().into_iter().map(|(g, tol, _)| (g, tol));
+    for (g, tol) in forced.chain([recovering_paintbrush()]) {
+        let g = [g];
+        let first = fill_on(&g, tol, BUDGET, ALONE, sweeps::Force::Off);
+        assert!(!first.meshes[0].1.is_empty() && !first.truncated);
+        for fault in [sweeps::Force::RefusedRefill, sweeps::Force::PanickedRefill] {
+            let panics = u64::from(fault == sweeps::Force::PanickedRefill);
+            let kept = fill_on(&g, tol, BUDGET, Limits::DEFAULT, fault);
+            let n = kept.counts;
+            let what = format!("{fault:?}, tol {tol}, {n:?}");
+            assert_eq!(
+                (
+                    n.vertical,
+                    n.horizontal,
+                    n.horizontal_incomplete,
+                    n.horizontal_refused,
+                    n.horizontal_panicked
+                ),
+                (1, 1, 1, 1 - panics, panics),
+                "{what}"
+            );
+            assert!(
+                kept.meshes == first.meshes,
+                "{what}: the kept fill is not the vertical one"
+            );
+            assert!(!kept.truncated, "{what}: marked truncated");
+            recoveries += n.vertical_recovered;
+            let mut expected = Vec::new();
+            expected.extend((panics > 0).then_some(PANICKED));
+            expected.extend((n.vertical_recovered > 0).then_some(KEPT));
+            assert_eq!(kept.logs, expected, "{what}");
+        }
+    }
+    assert!(recoveries > 0, "the premise: a kept fill lyon recovered in");
+}
+
+/// What [`draws_whatever_becomes_of_the_refill`] saw: the budgets that hold the vertical fills
+/// alone, and of those, per fault, the ones that lost a stroke.
+#[derive(Debug, Default)]
+struct Budgets {
+    fits: u64,
+    lost: Vec<u64>,
+    refused: u64,
+    panicked: u64,
+    dropped: u64,
+}
+
+/// Fills `strokes` (lyon recovers in the last one only) on every budget of `kib`, with the
+/// vertical sweep alone and, where that fits, with each of `faults`. A budget is lost when the
+/// ink is marked truncated or the meshes are neither the vertical fill's nor, for a refill that
+/// completed and was copied, the horizontal one's. A kept fill that recovered must be logged once.
+fn draws_whatever_becomes_of_the_refill(
+    strokes: &[StrokeGeom],
+    tol: f32,
+    mesh_vertices: usize,
+    kib: std::ops::Range<u64>,
+    faults: &[sweeps::Force],
+) -> Budgets {
+    let limits = |refill| Limits {
+        mesh_vertices,
+        refill,
+        ..Limits::DEFAULT
+    };
+    let ample = 1 << 24;
+    let down = fill_on(strokes, tol, ample, limits(false), sweeps::Force::Off).meshes;
+    let across = fill_on(
+        strokes,
+        tol,
+        ample,
+        limits(true),
+        sweeps::Force::GrownRefill,
+    )
+    .meshes;
+    assert!(
+        !down[0].1.is_empty() && down != across,
+        "the premise: the sweeps make different meshes"
+    );
+    let mut seen = Budgets {
+        lost: vec![0; faults.len()],
+        ..Budgets::default()
+    };
+    for bytes in kib.map(|k| k << 10) {
+        let first = fill_on(strokes, tol, bytes, limits(false), sweeps::Force::Off);
+        if first.truncated {
+            continue;
+        }
+        assert!(first.meshes == down, "{bytes} bytes");
+        seen.fits += 1;
+        for (&fault, lost) in faults.iter().zip(&mut seen.lost) {
+            let kept = fill_on(strokes, tol, bytes, limits(true), fault);
+            let n = kept.counts;
+            seen.refused += n.horizontal_refused;
+            seen.panicked += n.horizontal_panicked;
+            seen.dropped += n.horizontal_dropped;
+            let copied = n.horizontal_incomplete + n.horizontal_dropped == 0;
+            if kept.truncated || kept.meshes != *(if copied { &across } else { &down }) {
+                *lost += 1;
+                continue;
+            }
+            let logged = kept.logs.iter().filter(|l| *l == KEPT).count();
+            assert_eq!(logged, usize::from(!copied), "{bytes} bytes, {fault:?}");
+        }
+    }
+    seen
+}
+
+/// No refill costs its stroke the budget (G20b rounds 2 and 3): on every budget that holds the
+/// stroke filled by the vertical sweep alone, in steps of 1 KiB up to about 2 MiB, the stroke is
+/// drawn and nothing is marked truncated, when its refill is refused, panics or completes after
+/// the budget granted it more. Before, what the refill was granted stayed charged while the kept
+/// fill was copied into the mesh, and 75, 11 and 11 of these budgets then refused the copy.
+#[test]
+fn every_budget_that_holds_the_vertical_fill_draws_the_stroke_whatever_becomes_of_its_refill() {
+    let (g, tol) = recovering_paintbrush();
+    let faults = [
+        sweeps::Force::RefusedRefill,
+        sweeps::Force::PanickedRefill,
+        sweeps::Force::GrownRefill,
+    ];
+    let seen = draws_whatever_becomes_of_the_refill(&[g], tol, MAX_MESH_VERTICES, 1..2000, &faults);
+    assert_eq!(seen.lost, [0, 0, 0], "{seen:?}");
+    assert!(
+        seen.fits > 1000 && seen.refused > 1000 && seen.panicked > 1000 && seen.dropped > 0,
+        "the premise: every fault struck: {seen:?}"
+    );
+}
+
+/// What a refill that completed and was copied grew is given back at once, so it never costs the
+/// strokes after it (G20b round 4): on every budget, in steps of 1 KiB from 64 KiB to about 3 MiB,
+/// that holds the stroke lyon recovers in and a second one filled by the vertical sweep alone, both
+/// are drawn and nothing is marked truncated when the first one's refill completes holding more than
+/// its vertical fill did. Before, that memory stayed charged until the fill call ended: 160 of the
+/// 2,548 budgets for a square wave after it, and 11 of the 2,748 for the same stroke again, then
+/// left the second stroke out.
+#[test]
+fn a_copied_refill_gives_back_what_it_grew_before_the_next_stroke() {
+    let (g, tol) = recovering_paintbrush();
+    let wave = chain(&square_wave(12), 3.0, Cap::Round);
+    for (after, fits) in [(wave, 2548), (g.clone(), 2748)] {
+        let strokes = [g.clone(), after];
+        let down = fill_on(&strokes, tol, 1 << 24, ALONE, sweeps::Force::Off).meshes;
+        let (mut fit, mut lost, mut copied) = (0, 0, 0);
+        for bytes in (64..3000).map(|kib| kib << 10) {
+            let first = fill_on(&strokes, tol, bytes, ALONE, sweeps::Force::Off);
+            if first.truncated {
+                continue;
+            }
+            assert!(first.meshes == down, "{bytes} bytes");
+            fit += 1;
+            let kept = fill_on(
+                &strokes,
+                tol,
+                bytes,
+                Limits::DEFAULT,
+                sweeps::Force::GrownRefill,
+            );
+            let n = kept.counts;
+            copied += u64::from(n.horizontal > n.horizontal_incomplete + n.horizontal_dropped);
+            lost += u64::from(kept.truncated);
+        }
+        assert_eq!(fit, fits, "the premise: budgets that hold both strokes");
+        assert!(copied > 1000, "the premise: {copied} refills copied");
+        assert_eq!(
+            lost,
+            0,
+            "of {fit} budgets, second stroke {} points",
+            strokes[1].segs.len() + 1
+        );
+    }
+}
+
+/// The same where the copy has more to undo: the stroke follows another in the same mesh, opens a
+/// mesh of its own after it, or is cut into several.
+#[test]
+fn a_refill_whose_copy_is_refused_leaves_no_trace_in_the_meshes() {
+    let (g, tol) = recovering_paintbrush();
+    let plain = chain(&[[0.0, 0.0], [10.0, 0.0]], 4.0, Cap::Square);
+    let strokes = [plain, g];
+    let grown = [sweeps::Force::GrownRefill];
+    for (mesh_vertices, meshes) in [(MAX_MESH_VERTICES, 1), (260, 2), (64, 5)] {
+        let limits = Limits {
+            mesh_vertices,
+            ..ALONE
+        };
+        let made = fill_on(&strokes, tol, 1 << 24, limits, sweeps::Force::Off).meshes;
+        assert!(made.len() >= meshes, "the premise: {} meshes", made.len());
+        let seen =
+            draws_whatever_becomes_of_the_refill(&strokes, tol, mesh_vertices, 200..600, &grown);
+        assert_eq!(seen.lost, [0], "{mesh_vertices} vertices a mesh: {seen:?}");
+        assert!(
+            seen.dropped > 0,
+            "{mesh_vertices} vertices a mesh: {seen:?}"
+        );
+    }
+}
+
+/// Going back to the vertical fill gives back what the refill's id map took as well (the map of a
+/// fill cut into several meshes, charged before the copy): the map is charged and allocated for the
+/// vertical fill's vertices, two fewer here.
+#[test]
+fn the_id_map_of_a_refill_whose_copy_is_refused_is_given_back() {
+    let (g, tol) = recovering_paintbrush();
+    let ample = 1 << 20;
+    let budget = Some(crate::ink::builder::InkBudget::new(ample));
+    let mut w = try_prepared(&g, tol).unwrap();
+    let path = w.outline_path(0, w.kept.len() - 1, End::Round, End::Round);
+    w.budget = budget.clone();
+    w.sink.budget = budget.clone();
+    let mut out = Out {
+        head: Run::new(g.class, g.blend, &budget),
+        tail: Vec::new(),
+        limit: 64,
+    };
+    let _forced = sweeps::force(sweeps::Force::GrownRefill);
+    sweeps::take();
+    assert_eq!(w.tessellate(&path, CORNER_FILL, 0), Outcome::Done);
+    let across = w.sink.vertices.len();
+    // Room for the map of the refill and for little of its mesh.
+    let map = across as u64 * REMAP_BYTES_PER_VERTEX;
+    assert!(charge(&budget, ample - w.sink.held - map - 100));
+    assert!(w.emit(&path, CORNER_FILL, 0, &mut out));
+    assert_eq!(sweeps::take().horizontal_dropped, 1, "the premise");
+    let down = w.sink.vertices.len();
+    assert!(down < across, "the premise: {down} and {across} vertices");
+    assert_eq!(w.held_remap, down as u64 * REMAP_BYTES_PER_VERTEX);
+    assert_eq!(w.remap.capacity(), down);
+    assert!(!truncated(&budget) && out.tail.len() >= 4);
+}
+
+/// A refill whose copy the budget accepts gives back at once what it grew: the sink holds what it
+/// held before the refill, and the id map its copy charged is freed.
+#[test]
+fn a_copied_refill_holds_no_more_than_before_it() {
+    let (g, tol) = recovering_paintbrush();
+    let budget = Some(crate::ink::builder::InkBudget::new(1 << 20));
+    let mut w = try_prepared(&g, tol).unwrap();
+    let path = w.outline_path(0, w.kept.len() - 1, End::Round, End::Round);
+    w.budget = budget.clone();
+    w.sink.budget = budget.clone();
+    let mut out = Out {
+        head: Run::new(g.class, g.blend, &budget),
+        tail: Vec::new(),
+        limit: 64,
+    };
+    let _forced = sweeps::force(sweeps::Force::GrownRefill);
+    assert_eq!(w.tessellate(&path, CORNER_FILL, 0), Outcome::Done);
+    let before = w.refilled.unwrap();
+    assert!(
+        w.sink.size().held > before.held,
+        "the premise: the refill grew"
+    );
+    assert!(w.emit(&path, CORNER_FILL, 0, &mut out));
+    assert!(
+        out.tail.len() >= 4 && !truncated(&budget),
+        "the premise: copied, cut"
+    );
+    assert_eq!(w.sink.size(), before);
+    assert_eq!((w.held_remap, w.remap.capacity()), (0, 0));
+}
+
+/// A fill the budget refuses, at whatever growth, leaves the runs as they were: their number, lists,
+/// capacities, box and charges, and the ink is not marked truncated (that is the caller's to do).
+/// For a fill added to the current mesh, one that opens a mesh, and one cut into several.
+#[test]
+fn a_fill_the_budget_refuses_leaves_the_runs_as_they_were() {
+    let before = sink(5, &[0, 1, 2, 2, 3, 4]);
+    let triangles: Vec<u32> = (0..38).flat_map(|i| [i, i + 1, i + 2]).collect();
+    let fill = sink(40, &triangles);
+    for (limit, meshes) in [(60, 1), (42, 2), (16, 3)] {
+        let (mut refused, mut accepted) = (0, 0);
+        for bytes in (0..4000).step_by(2) {
+            let ample = 1 << 20;
+            let budget = Some(crate::ink::builder::InkBudget::new(ample));
+            let mut out = Out {
+                head: Run::new(InkClass::Translucent, Blend::Multiply, &budget),
+                tail: Vec::new(),
+                limit,
+            };
+            let mut remap = Vec::new();
+            assert!(out.append(&before, &mut remap));
+            let state = |out: &Out| {
+                let r = &out.head;
+                let room = (r.vertices.capacity(), r.indices.capacity());
+                let mesh = (r.vertices.clone(), r.indices.clone());
+                (out.tail.len(), room, mesh, r.bbox)
+            };
+            let was = state(&out);
+            let held = was.1.0 * std::mem::size_of::<InkVertex>() + was.1.1 * 2;
+            // Leave exactly `bytes` in the budget.
+            assert!(charge(&budget, ample - held as u64 - bytes));
+            if out.append(&fill, &mut remap) {
+                assert!(out.tail.len() + 1 >= meshes, "{limit}: the premise");
+                accepted += 1;
+            } else {
+                assert!(state(&out) == was, "{limit} vertices a mesh, {bytes} bytes");
+                assert!(!truncated(&budget));
+                assert!(charge(&budget, bytes), "{limit}, {bytes}: not given back");
+                assert!(!charge(&budget, 1), "{limit}, {bytes}: given back twice");
+                refused += 1;
+            }
+        }
+        assert!(refused > 100 && accepted > 100, "{refused}, {accepted}");
+    }
+}
+
+/// A sink cut back holds what it held before, list by list and byte by byte, and the budget gets the
+/// rest; one that has not grown keeps its lists.
+#[test]
+fn a_sink_cut_back_holds_what_it_held_before() {
+    const BUDGET: u64 = 1 << 22;
+    let budget = Some(crate::ink::builder::InkBudget::new(BUDGET));
+    let mut s = sink(0, &[]);
+    s.budget = budget.clone();
+    let vertex = sink(1, &[]).vertices[0];
+    let grow = |s: &mut Sink, vertices: usize| {
+        while s.vertices.len() < vertices {
+            assert!(s.room_for_vertex());
+            s.vertices.push(vertex);
+            s.add_triangle(VertexId(0), VertexId(0), VertexId(0));
+        }
+        assert_eq!(s.refused, None);
+    };
+    grow(&mut s, 1500);
+    let before = s.size();
+    grow(&mut s, 5000);
+    let grown = s.size();
+    assert!(
+        grown.vertices > before.vertices
+            && grown.indices > before.indices
+            && grown.held > before.held,
+        "the premise: both lists grew ({before:?}, {grown:?})"
+    );
+    s.back_to(before);
+    assert_eq!(s.size(), before);
+    assert!(s.vertices.is_empty() && s.indices.is_empty());
+    let left = BUDGET - before.held;
+    assert!(charge(&budget, left) && !charge(&budget, 1));
+    refund(&budget, left);
+    let lists = (s.vertices.as_ptr(), s.indices.as_ptr());
+    s.back_to(before);
+    assert_eq!((s.vertices.as_ptr(), s.indices.as_ptr()), lists);
+    assert_eq!(s.size(), before);
+}
+
+/// A panic in the first fill leaves no fill to keep: the stroke is not drawn, the warning says so
+/// (not what a refill's says), and the budget gets everything back ([`fill_on`]).
+#[test]
+fn a_fill_that_panics_is_not_drawn_and_says_so() {
+    let (g, tol) = recovering_paintbrush();
+    let panics = sweeps::Force::PanickedFill;
+    let lost = fill_on(&[g], tol, 1 << 20, Limits::DEFAULT, panics);
+    assert!(lost.meshes == [(Vec::new(), Vec::new())] && !lost.truncated);
+    assert_eq!((lost.counts.vertical, lost.counts.horizontal), (0, 0));
+    let warned = lost.logs.iter().filter(|l| l.starts_with("WARN"));
+    let warned: Vec<_> = warned.collect();
+    assert_eq!(
+        warned,
+        ["WARN message=outline tessellation panicked; the stroke is not drawn"]
+    );
 }
 
 #[test]
@@ -1182,11 +1655,13 @@ fn try_prepared(g: &StrokeGeom, tol: f32) -> Option<Work> {
 ///   polygons.
 /// - **An unfilled cell is data only where lyon's snap can empty it** ([`a_snap_can_empty`]):
 ///   each outline edge a snap moves across a point changes its winding by one, so a cell of
-///   winding w is data only if at least |w| edges within the tolerance of it would each move its
-///   winding towards zero. That holds next to the outline's boundary; next to an edge with fill
-///   on both sides only where other edges cross between it and the cell (seen once in 4,500
-///   strokes: a walk at tolerance 0.24, a winding −1 cell 0.026 from crossing edges, no
-///   recovery). Any other unfilled cell inside the outline is a failure, however near an edge.
+///   winding w is data only if at least |w| edges within the tolerance of it, and within twice
+///   the largest snap lyon made in this fill, would each move its winding towards zero (in a
+///   fill without a snap no cell is). That holds next to the outline's boundary; next to an
+///   edge with fill on both sides only where other edges cross between it and the cell (seen
+///   once in 4,500 strokes: a walk at tolerance 0.24, a winding −1 cell 0.026 from crossing
+///   edges, no recovery). Any other unfilled cell inside the outline is a failure, however near
+///   an edge.
 ///
 /// **Failures:** a cell covered twice farther than the tolerance from every outline edge; a
 /// cell inside the outline lyon was given (nonzero winding) left unfilled that no snap can
@@ -1194,14 +1669,16 @@ fn try_prepared(g: &StrokeGeom, tol: f32) -> Option<Work> {
 /// within the band above; and cells the capsules' union covers but the outline does not (the
 /// shape question G37, decided with device captures).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Faults {
+pub(super) struct Faults {
     invalid: bool,
-    twice: usize,
+    pub(super) twice: usize,
     dropped: usize,
     twice_near_edges: usize,
     dropped_near_edges: usize,
     gaps: usize,
     far: f32,
+    /// The largest distance lyon moved a vertex onto an edge in the fill.
+    snap: f32,
 }
 
 impl Faults {
@@ -1215,11 +1692,12 @@ impl Faults {
                 return "invalid mesh".into();
             }
             format!(
-                "{} cells twice, {} cells of the outline dropped (no snap can), a \
+                "{} cells twice, {} cells of the outline dropped (no snap of at most {} can), a \
                  vertex {} out (bound {reach}); within lyon's tolerance {} twice and {} \
                  dropped; {} cells of the capsules' union outside the outline",
                 self.twice,
                 self.dropped,
+                self.snap,
                 self.far,
                 self.twice_near_edges,
                 self.dropped_near_edges,
@@ -1237,26 +1715,40 @@ fn stroke_faults(g: StrokeGeom, tol: f32, reach: f32) -> Option<String> {
 
 /// [`stroke_faults`] with explicit limits.
 fn stroke_faults_with(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Option<String> {
-    fault_counts(g, tol, reach, limits).describe(reach)
+    fault_counts(&g, tol, reach, limits).describe(reach)
 }
 
-/// The checks on the fill of `g` at `tol`, on a 0.25 grid over its centreline's box widened by
-/// `reach`: each cell's triangles, its winding in the outline lyon was given, and (for a cell
-/// that fails either) its distance to that outline's nearest edge ([`Faults`]).
-fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+/// What is wrong with the fill of `g` at `tol` as `limits` make it ([`mesh_faults`]).
+pub(super) fn fault_counts(g: &StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
+    sweeps::take_kept_snap();
+    let (v, ix, _) = fill_all_with(g.clone(), tol, limits);
+    mesh_faults(g, tol, reach, (&v, &ix), sweeps::take_kept_snap())
+}
+
+/// The checks on the triangles `ix` over `v` as the fill of `g` at `tol`, in which lyon moved
+/// vertices onto edges by at most `snap`, on a 0.25 grid over its centreline's box widened by
+/// `reach`: each cell's triangles, its winding in the outline lyon was given, and (for a cell that
+/// fails either) its distance to that outline's nearest edge ([`Faults`]).
+fn mesh_faults(
+    g: &StrokeGeom,
+    tol: f32,
+    reach: f32,
+    (v, ix): (&[InkVertex], &[u16]),
+    snap: f32,
+) -> Faults {
     let segs: Vec<([f32; 2], [f32; 2], f32, f32)> =
         g.segs.iter().map(|s| (s.p0, s.p1, s.r0, s.r1)).collect();
     let mut pts: Vec<[f32; 2]> = g.segs.iter().map(|s| s.p0).collect();
     if let Some(last) = g.segs.last() {
         pts.push(last.p1);
     }
-    let outline = outline_subpaths(&g, tol).unwrap_or_default();
+    let outline = outline_subpaths(g, tol).unwrap_or_default();
     // lyon's tolerance, plus f32 rounding at page scale.
     let near = f64::from(sane_tolerance(tol)) + 2e-4;
-    let (v, ix, _) = fill_all_with(g, tol, limits);
     if v.is_empty() || ix.len() % 3 != 0 || ix.iter().any(|&i| usize::from(i) >= v.len()) {
         return Faults {
             invalid: true,
+            snap,
             ..Faults::default()
         };
     }
@@ -1302,7 +1794,10 @@ fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
         .iter()
         .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
     let step = 0.25;
-    let mut f = Faults::default();
+    let mut f = Faults {
+        snap,
+        ..Faults::default()
+    };
     let mut y = lo[1] - reach + step / 2.0;
     while y < hi[1] + reach {
         // The outline's crossings with this row: the winding at x is the sum over crossings
@@ -1349,7 +1844,7 @@ fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
                     f.twice_near_edges += 1;
                 }
             } else if hits == 0 && winding != 0 {
-                if a_snap_can_empty(&edges, [xf, yf], winding, near) {
+                if a_snap_can_empty(&edges, [xf, yf], winding, near, f64::from(snap)) {
                     f.dropped_near_edges += 1;
                 } else {
                     f.dropped += 1;
@@ -1373,13 +1868,26 @@ fn fault_counts(g: StrokeGeom, tol: f32, reach: f32, limits: Limits) -> Faults {
 }
 
 /// Whether lyon's designed snap can leave a point `q` of winding `w` in the polygons `edges`
-/// unfilled. lyon takes a vertex within half its tolerance of an edge to lie on it, which moves
-/// that edge (or the vertex's own edges) across the points between them; each edge moved across
-/// `q` changes its winding by one: down if `q` lay on the edge's left (the side whose winding is
-/// one higher), up if on its right. So `q` can lose its fill only if at least `|w|` edges within
-/// `near` of it would each move its winding towards zero. An edge with fill on both sides
-/// qualifies only where other edges cross between it and `q`.
-fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f64) -> bool {
+/// unfilled, in a fill where it moved no vertex onto an edge by more than `snap`. lyon takes a
+/// vertex within half its tolerance of an edge to lie on it, which moves that edge (or the
+/// vertex's own edges) across the points between them; each edge moved across `q` changes its
+/// winding by one: down if `q` lay on the edge's left (the side whose winding is one higher), up
+/// if on its right. So `q` can lose its fill only if at least `|w|` edges that a snap moved across
+/// it would each move its winding towards zero. Those edges lie within twice `snap` of it (two
+/// snaps can chain) and never farther than `near`, lyon's tolerance; with no snap at all, none
+/// does. An edge with fill on both sides qualifies only where other edges cross between it and
+/// `q`.
+fn a_snap_can_empty(
+    edges: &[([f64; 2], [f64; 2])],
+    q: [f64; 2],
+    w: i32,
+    near: f64,
+    snap: f64,
+) -> bool {
+    if snap == 0.0 {
+        return false;
+    }
+    let within = near.min(2.0 * snap);
     let toward = edges
         .iter()
         .filter(|&&(a, b)| {
@@ -1390,7 +1898,7 @@ fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f
             } else {
                 (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
             };
-            let near_q = (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy) <= near;
+            let near_q = (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy) <= within;
             let left = dx * (q[1] - a[1]) - dy * (q[0] - a[0]) > 0.0;
             near_q && left == (w > 0)
         })
@@ -1398,8 +1906,118 @@ fn a_snap_can_empty(edges: &[([f64; 2], [f64; 2])], q: [f64; 2], w: i32, near: f
     toward >= w.unsigned_abs() as usize
 }
 
+/// The oracle (and with it the outline proptest) sees a triangle drawn twice deep inside the
+/// stroke. Its corners, as every vertex lyon emits, lie on the outline, so the proptest's check
+/// before G20b (each corner of each overlap within lyon's tolerance of the outline) passed it.
+#[test]
+fn a_triangle_drawn_twice_is_a_fault_although_its_corners_lie_on_the_outline() {
+    let (_, g) = walk(&G20_STEPS, G20_R0, G20_TAPER, true);
+    let reach = reach_bound(&g, G20_R0 + G20_TAPER, G20_TOL);
+    sweeps::take_kept_snap();
+    let (v, ix, _) = fill_all(g.clone(), G20_TOL);
+    let clean = mesh_faults(&g, G20_TOL, reach, (&v, &ix), sweeps::take_kept_snap());
+    assert_eq!(clean.describe(reach), None, "the premise: an exact fill");
+    let outline = outline_subpaths(&g, G20_TOL).unwrap();
+    let corners = |t: &[u16]| [0, 1, 2].map(|k| v[usize::from(t[k])].p0.map(f64::from));
+    let depth = |t: &[u16]| {
+        let [a, b, c] = corners(t);
+        let centre = [0, 1].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+        distance_to_outline(&outline, centre)
+    };
+    let deepest = ix
+        .chunks(3)
+        .max_by(|a, b| depth(a).total_cmp(&depth(b)))
+        .unwrap();
+    let mut doubled = ix.clone();
+    doubled.extend_from_slice(deepest);
+    for q in corners(deepest) {
+        let d = distance_to_outline(&outline, q);
+        assert!(
+            d < 1e-5,
+            "the premise: corner {q:?} is {d} from the outline"
+        );
+    }
+    let f = mesh_faults(&g, G20_TOL, reach, (&v, &doubled), clean.snap);
+    assert!(f.twice > 0 && f.describe(reach).is_some(), "{f:?}");
+    // Nothing else differs from the clean fill.
+    assert_eq!(Faults { twice: 0, ..f }, clean);
+}
+
+/// An unfilled cell next to an edge is lyon's doing only if lyon moved a vertex that far in this
+/// fill: a strip a fill leaves out along the outline's edge is a fault when lyon snapped nothing,
+/// or less than half the cell's distance, and data once a chain of two snaps reaches it, within
+/// lyon's tolerance.
+#[test]
+fn a_cell_left_out_next_to_an_edge_is_a_fault_unless_lyon_snapped_that_far() {
+    // The box (−4, −4)..(14, 4), its upper edge drawn `strip` too low. With a reach of 6 the
+    // grid's rows lie at multiples of 0.25 plus 0.125: the first in the box 0.125 from that edge.
+    let g = chain(&[[0.0, 0.0], [10.0, 0.0]], 4.0, Cap::Square);
+    let (tol, reach) = (0.25, 6.0);
+    sweeps::take_kept_snap();
+    let (v, ix, _) = fill_all(g.clone(), tol);
+    assert_eq!(sweeps::take_kept_snap(), 0.0, "the premise: no snap");
+    let faults = |strip: f32, snap: f32| {
+        let mut v = v.clone();
+        for vert in v.iter_mut().filter(|vert| vert.p0[1] < 0.0) {
+            vert.p0[1] += strip;
+        }
+        let f = mesh_faults(&g, tol, reach, (&v, &ix), snap);
+        (f.dropped, f.dropped_near_edges)
+    };
+    let row = 18 * 4;
+    assert_eq!(faults(0.0, 0.0), (0, 0));
+    assert_eq!(faults(0.2, 0.0), (row, 0), "lyon snapped nothing");
+    assert_eq!(faults(0.2, 0.06), (row, 0), "two snaps reach 0.12");
+    assert_eq!(faults(0.2, 0.065), (0, row), "two snaps reach 0.13");
+    // The second row, 0.375 from the edge, lies past lyon's tolerance whatever it snapped (but
+    // for its first and last cells, 0.125 from the box's ends).
+    assert_eq!(faults(0.45, 0.125), (row - 2, row + 2));
+    assert_eq!(faults(0.45, 9.0), (row - 2, row + 2));
+}
+
+/// The snap the oracle bounds an unfilled cell with is the kept fill's: the horizontal one's after
+/// a refill, the vertical one's when the refill is off or does not complete, and the largest of a
+/// stroke's pieces (here of two strokes).
+#[test]
+fn the_kept_snap_is_the_kept_fills() {
+    let (g, tol) = recovering_paintbrush();
+    let mut w = try_prepared(&g, tol).unwrap();
+    let path = w.outline_path(0, w.kept.len() - 1, End::Round, End::Round);
+    let vertical = w.options;
+    let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+    let [down, across] = [vertical, horizontal].map(|options| {
+        assert_eq!(w.fill_once(&path, CORNER_FILL, 0, &options), Outcome::Done);
+        w.tess.largest_snap()
+    });
+    assert!(
+        down > 0.0 && across > 0.0 && down != across,
+        "the premise: the sweeps snapped by different distances ({down}, {across})"
+    );
+    let kept = |g: &StrokeGeom, tol: f32, limits: Limits| {
+        fill_all_with(g.clone(), tol, limits);
+        sweeps::take_kept_snap()
+    };
+    let alone = Limits {
+        refill: false,
+        ..Limits::DEFAULT
+    };
+    sweeps::take_kept_snap();
+    assert_eq!(kept(&g, tol, alone), down);
+    assert_eq!(kept(&g, tol, Limits::DEFAULT), across);
+    {
+        let _forced = sweeps::force(sweeps::Force::FailedRefill);
+        assert_eq!(kept(&g, tol, Limits::DEFAULT), down);
+    }
+    let plain = chain(&[[0.0, 0.0], [10.0, 0.0]], 4.0, Cap::Square);
+    assert_eq!(kept(&plain, tol, Limits::DEFAULT), 0.0);
+    for pair in [[&g, &plain], [&plain, &g]] {
+        fill_all(pair[0].clone(), tol);
+        assert_eq!(kept(pair[1], tol, Limits::DEFAULT), across);
+    }
+}
+
 /// The subpaths of `g`'s whole outline at `tol` as the fill builds it (`None` for a dot).
-pub(super) fn outline_subpaths(g: &StrokeGeom, tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
+fn outline_subpaths(g: &StrokeGeom, tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
     let w = try_prepared(g, tol)?;
     let end = End::from(g.cap);
     let m = w.kept.len().checked_sub(1)?;
@@ -1428,9 +2046,9 @@ fn draw<S: proptest::strategy::Strategy>(
 /// - six times as many random monotone polygons through lyon alone.
 ///
 /// Prints each class's counts (strokes, with a disc and a disc at an end, failures by kind,
-/// lyon's recoveries per sweep and refills that did not complete, and as data the cells within
-/// lyon's tolerance and the capsule-union gaps), the first 20 failures and any piece that
-/// recovered in both sweeps, then fails if any stroke or polygon did.
+/// lyon's recoveries per sweep and refills that did not complete, and as data the strokes with
+/// cells within lyon's tolerance, with capsule-union gaps, and without a snap), the first 20
+/// failures and any piece that recovered in both sweeps, then fails if any stroke or polygon did.
 #[test]
 #[ignore = "soak, an hour in release: PL_SOAK_CASES=20000 PL_SOAK_SEED=1 cargo nextest run \
             --release -p pl-render --lib --run-ignored only -E 'test(soak)' --no-capture"]
@@ -1466,12 +2084,12 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
     // Per class: strokes, with a disc, with a disc at an end, failures (twice, dropped,
     // overreach or invalid), within lyon's tolerance (twice, dropped), with capsule-union gaps,
     // gap cells, lyon fills, vertical recoveries, horizontal recoveries, horizontal refills that
-    // did not complete.
-    let mut tally = [[0_u64; 15]; 11];
+    // did not complete, kept fills without a snap.
+    let mut tally = [[0_u64; 16]; 11];
     let mut failures = Vec::new();
     let mut both = Vec::new();
     let mut largest_snap = 0.0_f32;
-    let mut record = |t: &mut [u64; 15], what: &dyn Fn() -> String| {
+    let mut record = |t: &mut [u64; 16], what: &dyn Fn() -> String| {
         let n = sweeps::take();
         t[11] += n.vertical;
         t[12] += n.vertical_recovered;
@@ -1490,7 +2108,7 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         t[2] += u64::from(discs.first() == Some(&true) || discs.last() == Some(&true));
         let what = format!("{}; {:?}, tol {tol}, {:?}", CLASSES[class], g.cap, g.segs);
         sweeps::take();
-        let f = fault_counts(g, tol, reach, Limits::DEFAULT);
+        let f = fault_counts(&g, tol, reach, Limits::DEFAULT);
         record(t, &|| what.clone());
         t[4] += u64::from(f.twice > 0);
         t[5] += u64::from(f.dropped > 0);
@@ -1499,6 +2117,7 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         t[8] += u64::from(f.dropped_near_edges > 0);
         t[9] += u64::from(f.gaps > 0);
         t[10] += f.gaps as u64;
+        t[15] += u64::from(f.snap == 0.0);
         if let Some(m) = f.describe(reach) {
             t[3] += 1;
             failures.push(format!("{m}; {what}"));
@@ -1607,11 +2226,11 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
         "soak seed {seed}: class: strokes, with a disc, with an end disc | failures (twice, \
          dropped, overreach) | data: within lyon's tolerance (twice, dropped), with capsule-union \
          gaps (cells) | lyon fills, recovered vertically, recovered horizontally too, refills not \
-         completed"
+         completed | strokes lyon snapped nothing in"
     );
     for (class, t) in CLASSES.iter().zip(&tally) {
         println!(
-            "  {class}: {} {} {} | {} ({} {} {}) | ({} {}) {} ({}) | {} {} {} {}",
+            "  {class}: {} {} {} | {} ({} {} {}) | ({} {}) {} ({}) | {} {} {} {} | {}",
             t[0],
             t[1],
             t[2],
@@ -1626,7 +2245,8 @@ fn soak_random_strokes_fill_without_holes_overlap_or_overreach() {
             t[11],
             t[12],
             t[13],
-            t[14]
+            t[14],
+            t[15]
         );
     }
     println!(

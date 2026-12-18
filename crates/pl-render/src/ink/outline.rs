@@ -44,7 +44,8 @@ use lyon_tessellation::{
 };
 
 use crate::ink::builder::{
-    Budget, Run, charge, grow, grow_bbox, queued_bytes, refund, release, truncated, try_charge,
+    Budget, Run, charge, cut, grow_bbox, mark_truncated, queued_bytes, refund, release, truncated,
+    try_charge, try_grow,
 };
 use crate::ink::{CORNER_FILL, InkVertex, MAX_MESH_VERTICES, corner};
 use crate::pens::models::{Cap, StrokeGeom};
@@ -247,23 +248,28 @@ impl Out {
     /// run while its new vertices fit, else a new run starts, and a vertex shared across runs is
     /// copied into each; `remap` (lyon id → (run generation, local id)) then has room for every
     /// vertex (the caller charged it). A fill is kept whole or not at all: when the budget refuses,
-    /// what it appended is taken back and false returned.
+    /// the runs (their lists' capacity and charges too) are put back as they were and false is
+    /// returned, for the caller to fill again or to mark the ink truncated.
     fn append(&mut self, sink: &Sink, remap: &mut Vec<(u32, u16)>) -> bool {
         if sink.vertices.is_empty() {
             return true;
         }
-        if self.fits(sink) {
-            let limit = self.limit;
-            let used = self.current().vertices.len();
-            if used > 0 && used + sink.vertices.len() > limit {
+        let tail = self.tail.len();
+        let run = self.current();
+        let (vertices, indices, bbox) = (
+            (run.vertices.len(), run.vertices.capacity()),
+            (run.indices.len(), run.indices.capacity()),
+            run.bbox,
+        );
+        let placed = if self.fits(sink) {
+            if vertices.0 > 0 && vertices.0 + sink.vertices.len() > self.limit {
                 self.open();
             }
-            return self.append_whole(sink);
-        }
-        let tail = self.tail.len();
-        let current = self.current();
-        let mark = (current.vertices.len(), current.indices.len(), current.bbox);
-        if self.place(sink, remap) {
+            self.append_whole(sink)
+        } else {
+            self.place(sink, remap)
+        };
+        if placed {
             return true;
         }
         for run in self.tail.drain(tail..) {
@@ -271,21 +277,24 @@ impl Out {
             release(&run.budget, run.indices);
         }
         let run = self.current();
-        run.vertices.truncate(mark.0);
-        run.indices.truncate(mark.1);
-        run.bbox = mark.2;
+        run.indices.truncate(indices.0);
+        cut(&run.budget, &mut run.indices, indices.1);
+        run.vertices.truncate(vertices.0);
+        cut(&run.budget, &mut run.vertices, vertices.1);
+        run.bbox = bbox;
         false
     }
 
     /// [`Out::append`] for a fill that fits the current run: lyon's vertices in lyon's order and its
-    /// ids shifted by the run's vertex count. Nothing is appended when the budget refuses.
+    /// ids shifted by the run's vertex count. Nothing is appended when the budget refuses (the
+    /// lists may have grown).
     fn append_whole(&mut self, sink: &Sink) -> bool {
         let limit = self.limit;
         let run = self.current();
         let base = run.vertices.len();
         let n = sink.vertices.len();
-        if !grow(&run.budget, &mut run.vertices, n, limit)
-            || !grow(
+        if !try_grow(&run.budget, &mut run.vertices, n, limit)
+            || !try_grow(
                 &run.budget,
                 &mut run.indices,
                 sink.indices.len(),
@@ -354,7 +363,7 @@ impl Out {
                     let Ok(at) = u16::try_from(run.vertices.len()) else {
                         continue 'triangles;
                     };
-                    if !grow(&run.budget, &mut run.vertices, 1, limit) {
+                    if !try_grow(&run.budget, &mut run.vertices, 1, limit) {
                         ok = false;
                         break 'triangles;
                     }
@@ -367,7 +376,7 @@ impl Out {
                     *l = slot.1;
                 }
             }
-            if !grow(&run.budget, &mut run.indices, 3, usize::MAX) {
+            if !try_grow(&run.budget, &mut run.indices, 3, usize::MAX) {
                 ok = false;
                 break;
             }
@@ -400,8 +409,16 @@ struct Sink {
     endpoints: usize,
     refused: Option<Refusal>,
     /// A refused charge does not mark the ink truncated: set for the horizontal refill, which
-    /// falls back to the vertical fill the sink already holds memory for.
+    /// falls back to the vertical fill the sink already holds memory for ([`Sink::back_to`]).
     quiet: bool,
+}
+
+/// The capacity of a [`Sink`]'s lists and what it held of the budget, at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Size {
+    vertices: usize,
+    indices: usize,
+    held: u64,
 }
 
 impl Sink {
@@ -411,6 +428,34 @@ impl Sink {
         self.corner = corner;
         self.endpoints = endpoints;
         self.refused = None;
+    }
+
+    /// What the lists can hold and what the sink has charged, for [`Sink::back_to`].
+    fn size(&self) -> Size {
+        Size {
+            vertices: self.vertices.capacity(),
+            indices: self.indices.capacity(),
+            held: self.held,
+        }
+    }
+
+    /// Gives back what the sink took since it had `size`; the fill in it is lost. A list that grew
+    /// is freed before it is allocated again as large as it was: the two never exist at once, so
+    /// cutting it back needs no memory that is not charged.
+    fn back_to(&mut self, size: Size) {
+        fn cut<T>(list: &mut Vec<T>, capacity: usize) {
+            list.clear();
+            if list.capacity() > capacity {
+                *list = Vec::new();
+                // Already charged. Should the allocator refuse, the next fill grows the list from
+                // nothing (and charges that again, until the sink is released).
+                list.try_reserve_exact(capacity).ok();
+            }
+        }
+        cut(&mut self.vertices, size.vertices);
+        cut(&mut self.indices, size.indices);
+        refund(&self.budget, self.held.saturating_sub(size.held));
+        self.held = size.held;
     }
 
     /// Takes `bytes` more for this sink.
@@ -430,6 +475,13 @@ impl Sink {
     /// slots past twice the endpoints), within `cap`.
     fn room_for_vertex(&mut self) -> bool {
         let (len, cap) = (self.vertices.len(), self.vertices.capacity());
+        // A test can have the refill find its list full ([`sweeps::Force`]).
+        #[cfg(test)]
+        let len = if sweeps::full(self.quiet, len) {
+            cap
+        } else {
+            len
+        };
         if len < cap {
             return true;
         }
@@ -526,6 +578,9 @@ struct Work {
     /// Fills of the current stroke or erase area kept although lyon recovered in them (logged
     /// once for it by [`fill_with`]).
     inexact: u32,
+    /// Set while the sink holds a horizontal refill: what it held before, for [`Work::emit`] to give
+    /// back what the refill grew, and to go back to the vertical fill if its copy is refused.
+    refilled: Option<Size>,
     /// Budget held for the working lists, lyon and the id map (high-water marks).
     held_work: u64,
     held_lyon: u64,
@@ -560,6 +615,7 @@ impl Work {
                 quiet: false,
             },
             inexact: 0,
+            refilled: None,
             held_work: 0,
             held_lyon: 0,
             held_remap: 0,
@@ -577,10 +633,19 @@ impl Work {
     /// Raises a high-water mark `held` to `bytes`, charging the difference. False (and the ink
     /// marked truncated) when the budget refuses.
     fn hold(budget: &Budget, held: &mut u64, bytes: u64) -> bool {
+        let ok = Work::try_hold(budget, held, bytes);
+        if !ok {
+            mark_truncated(budget);
+        }
+        ok
+    }
+
+    /// [`Work::hold`] without the mark.
+    fn try_hold(budget: &Budget, held: &mut u64, bytes: u64) -> bool {
         if bytes <= *held {
             return true;
         }
-        if !charge(budget, bytes - *held) {
+        if !try_charge(budget, bytes - *held) {
             return false;
         }
         *held = bytes;
@@ -599,9 +664,13 @@ impl Work {
     /// whole spans (G20 round 4; the vendored lyon counts recoveries). That depends on the order
     /// of the sweep, so a fill that recovered is made again with the horizontal sweep, and that
     /// one is kept even if it recovers too. If the horizontal fill does not complete (lyon fails,
-    /// or it needs more vertices or memory than the vertical one held), the vertical fill is made
-    /// again and kept: lyon is deterministic, so it is the same fill and fits in what the first
-    /// one already holds. A kept fill that recovered is counted and logged once for the stroke.
+    /// or it needs more vertices or memory than the vertical one held), what it took of the budget
+    /// is given back and the vertical fill is made again and kept: lyon is deterministic, so it is
+    /// the same fill in the memory the first one held, and its mesh finds the budget as the first
+    /// one left it (but for what the page's other chunks took meanwhile): such a refill never costs
+    /// a stroke that its vertical fill alone would draw. [`Work::emit`] does the same when the
+    /// horizontal fill completes and its mesh does not fit (at most three fills either way), and
+    /// gives back what a horizontal fill grew once its mesh is copied.
     fn tessellate(&mut self, path: &Path, corner: u32, endpoints: usize) -> Outcome {
         #[cfg(test)]
         calls::record(
@@ -615,6 +684,7 @@ impl Work {
         if outcome == Outcome::Done {
             sweeps::record(sweeps::Sweep::Vertical, &self.tess, &vertical);
         }
+        self.refilled = None;
         if outcome != Outcome::Done || !self.limits.refill {
             return outcome;
         }
@@ -622,11 +692,11 @@ impl Work {
         let (forced, fail) = sweeps::forced();
         #[cfg(not(test))]
         let (forced, fail) = (false, false);
-        let exact = self.exact();
-        if exact && !forced {
+        if self.exact() && !forced {
             return outcome;
         }
         let horizontal = vertical.with_sweep_orientation(Orientation::Horizontal);
+        let size = self.sink.size();
         self.sink.quiet = true;
         let mut outcome = self.fill_once(path, corner, endpoints, &horizontal);
         self.sink.quiet = false;
@@ -634,20 +704,12 @@ impl Work {
             outcome = Outcome::Failed;
         }
         #[cfg(test)]
-        sweeps::record(
-            sweeps::Sweep::Horizontal(outcome == Outcome::Done),
-            &self.tess,
-            &horizontal,
-        );
+        sweeps::record(sweeps::Sweep::Horizontal(outcome), &self.tess, &horizontal);
         if outcome == Outcome::Done {
-            if !self.exact() {
-                self.inexact = self.inexact.saturating_add(1);
-            }
+            self.refilled = Some(size);
             return outcome;
         }
-        if !exact {
-            self.inexact = self.inexact.saturating_add(1);
-        }
+        self.sink.back_to(size);
         self.fill_once(path, corner, endpoints, &vertical)
     }
 
@@ -682,8 +744,16 @@ impl Work {
             (Ok(Err(_)), None) => Outcome::Failed,
             (Err(_), None) => {
                 // Defence in depth: the inputs are finite and bounded, so lyon should never
-                // panic. Start from a fresh tessellator; the piece is left out.
-                tracing::warn!("outline tessellation panicked; the stroke is not drawn");
+                // panic. Start from a fresh tessellator; the piece is left out, unless this was
+                // the horizontal refill: then its vertical fill is made again and kept.
+                if self.sink.quiet {
+                    tracing::warn!(
+                        "outline tessellation panicked in a refill; the stroke is drawn with its \
+                         first fill"
+                    );
+                } else {
+                    tracing::warn!("outline tessellation panicked; the stroke is not drawn");
+                }
                 self.tess = FillTessellator::new();
                 self.sink.reset(corner, endpoints);
                 Outcome::Failed
@@ -697,11 +767,54 @@ impl Work {
         Work::hold(&self.budget, &mut self.held_lyon, bytes)
     }
 
-    /// Moves the sink's fill into `out`, charging the id map first when the fill has to be cut
-    /// (a fill that fits one mesh needs none). False when the budget refuses.
-    fn emit(&mut self, out: &mut Out) -> bool {
+    /// Copies the fill [`Work::tessellate`] just made of `path` into `out`. A horizontal refill may
+    /// hold more memory than the vertical fill did (in the sink, and in the id map its copy
+    /// charges): that is given back as soon as it is copied, so it costs no later stroke or piece,
+    /// and when the budget refuses its copy, [`Work::emit_vertical`] goes back to the vertical fill.
+    /// A kept fill that lyon recovered in is counted, to be logged once for the stroke. False, and
+    /// the ink marked truncated, when the budget refuses.
+    fn emit(&mut self, path: &Path, corner: u32, endpoints: usize, out: &mut Out) -> bool {
+        let held_remap = self.held_remap;
+        let refilled = self.refilled.take();
+        let mut ok = self.copy(out);
+        if let Some(size) = refilled {
+            self.sink.back_to(size);
+            if self.held_remap > held_remap {
+                self.remap = Vec::new();
+                refund(&self.budget, self.held_remap - held_remap);
+                self.held_remap = held_remap;
+            }
+            if !ok {
+                ok = self.emit_vertical(path, corner, endpoints, out);
+            }
+        }
+        if !ok {
+            mark_truncated(&self.budget);
+        } else if !self.exact() {
+            self.inexact = self.inexact.saturating_add(1);
+        }
+        ok
+    }
+
+    /// Makes the vertical fill of `path` again and copies it into `out`: the sink, the id map and
+    /// the runs are as that fill first left them, so its copy fits if it would have without a refill
+    /// (but for what the page's other chunks took meanwhile).
+    #[cold]
+    #[inline(never)]
+    fn emit_vertical(&mut self, path: &Path, corner: u32, endpoints: usize, out: &mut Out) -> bool {
+        let vertical = self.options;
+        let outcome = self.fill_once(path, corner, endpoints, &vertical);
+        #[cfg(test)]
+        sweeps::record(sweeps::Sweep::VerticalAgain, &self.tess, &vertical);
+        outcome == Outcome::Done && self.copy(out)
+    }
+
+    /// Copies the sink's fill into `out`, charging the id map first when the fill has to be cut (a
+    /// fill that fits one mesh needs none). False, with `out` as it was and the ink not marked
+    /// truncated, when the budget refuses.
+    fn copy(&mut self, out: &mut Out) -> bool {
         let bytes = self.sink.vertices.len() as u64 * REMAP_BYTES_PER_VERTEX;
-        (out.fits(&self.sink) || Work::hold(&self.budget, &mut self.held_remap, bytes))
+        (out.fits(&self.sink) || Work::try_hold(&self.budget, &mut self.held_remap, bytes))
             && out.append(&self.sink, &mut self.remap)
     }
 
@@ -750,7 +863,7 @@ impl Work {
         b.end(true);
         let path = b.build();
         match self.tessellate(&path, corner(CORNER_FILL, g.grain), kept) {
-            Outcome::Done => self.emit(out),
+            Outcome::Done => self.emit(&path, corner(CORNER_FILL, g.grain), kept, out),
             Outcome::Budget => false,
             Outcome::TooLarge => {
                 tracing::debug!(kept, "erase area too complex for one mesh; not drawn");
@@ -806,7 +919,7 @@ impl Work {
             let path = self.outline_path(lo, hi, start, finish);
             match self.tessellate(&path, grain, n) {
                 Outcome::Done => {
-                    if !self.emit(out) {
+                    if !self.emit(&path, grain, n, out) {
                         return false;
                     }
                 }
@@ -1158,7 +1271,7 @@ impl Work {
         }
         let path = b.build();
         match self.tessellate(&path, grain, n) {
-            Outcome::Done => self.emit(out),
+            Outcome::Done => self.emit(&path, grain, n, out),
             Outcome::Budget => false,
             Outcome::TooLarge | Outcome::Failed => true,
         }
@@ -2553,12 +2666,13 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 48, ..proptest::prelude::ProptestConfig::default() })]
 
-        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no area
-        /// twice farther than lyon's tolerance from the outline it was given (lyon takes a vertex
-        /// within half its tolerance of an edge to lie on it, and may cover that sliver twice: its
-        /// designed tolerance, accepted in G20; the soak saw it in 1 of 40,000 walks), leaves no
-        /// hole within `r_min − 0.75` of the centreline (the brief's margin, three tolerances),
-        /// never reaches further than [`reach_bound`] from it, and is a valid mesh.
+        /// Random walks with sharp turns, back-tracking and tapering radii: the fill covers no
+        /// 0.25 grid cell twice whose centre lies farther than lyon's tolerance from the outline it
+        /// was given ([`fault_counts`]; lyon takes a vertex within half its tolerance of an edge to
+        /// lie on it, and may cover that sliver twice: its designed tolerance, accepted in G20; the
+        /// soak saw it in 1 of 40,000 walks), leaves no hole within `r_min − 0.75` of the
+        /// centreline (the brief's margin, three tolerances), never reaches further than
+        /// [`reach_bound`] from it, and is a valid mesh.
         #[test]
         fn random_strokes_fill_without_holes_overlap_or_overreach(
             steps in proptest::collection::vec((-4.0f32..4.0, -4.0f32..4.0), 1..16),
@@ -2572,18 +2686,12 @@ mod tests {
             let (v, ix, _) = fill_all(g.clone(), tol);
             proptest::prop_assert!(!v.is_empty() && ix.len() % 3 == 0);
             proptest::prop_assert!(ix.iter().all(|&i| (i as usize) < v.len()));
-            let (twice, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
+            let (_, holes, _) = coverage_fast(&v, &wide(&ix), &pts, r0, 0.25);
             proptest::prop_assert_eq!(holes, 0);
-            if twice > 0 {
-                // Every corner of every area covered twice lies within lyon's tolerance (plus f32
-                // rounding) of the outline.
-                let outline = outline_subpaths(&g, tol).unwrap_or_default();
-                let near = f64::from(sane_tolerance(tol)) + 2e-4;
-                for &q in overlaps(&v, &ix).iter().flatten() {
-                    let d = distance_to_outline(&outline, q);
-                    proptest::prop_assert!(d <= near, "{:?} covered twice, {} from the outline", q, d);
-                }
-            }
+            // Cell centres, not the corners of the overlaps: lyon's vertices all lie on the outline,
+            // so a triangle drawn twice or inside another has its corners there however deep it is.
+            let f = fault_counts(&g, tol, reach, Limits::DEFAULT);
+            proptest::prop_assert_eq!(f.twice, 0, "{:?}", f);
             for vert in &v {
                 let d = pts.windows(2).map(|w| dist_to_segment(vert.p0, w[0], w[1])).fold(f32::MAX, f32::min);
                 proptest::prop_assert!(d <= reach, "vertex {:?} at {} > {}", vert.p0, d, reach);
@@ -2652,8 +2760,7 @@ mod tests {
 
     mod fill_checks;
     use fill_checks::{
-        SplitMix, distance_to_outline, monotone_polygon, outline_subpaths, overlaps,
-        polygon_fill_faults, subpath_points,
+        SplitMix, fault_counts, monotone_polygon, polygon_fill_faults, subpath_points,
     };
 
     proptest::proptest! {
