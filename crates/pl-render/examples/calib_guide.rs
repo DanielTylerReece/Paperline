@@ -9,11 +9,11 @@
 #[path = "../tests/support/calib_tools.rs"]
 mod calib_tools;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use pl_render::export::{ExportFormat, ExportJob, export};
+use pl_render::export::{ExportFormat, ExportJob, FileIdentity, export};
 use pl_render::golden::calib::guide_pages;
 use pl_render::pens::PenRegistry;
 use pl_render::vector::FontSet;
@@ -34,6 +34,8 @@ fn main() -> ExitCode {
         fonts: FontSet::default(),
         format: ExportFormat::Pdf,
         dest: PathBuf::from(out),
+        // The tool's own output from an earlier run.
+        replace: FileIdentity::of(Path::new(out)),
     };
     let written = match export(
         &job,

@@ -867,7 +867,9 @@ mod images {
 }
 
 #[cfg(feature = "test-seams")]
-pub(crate) use synthetic::{install_encrypted_pdf, install_library, install_session};
+pub(crate) use synthetic::{
+    install_encrypted_pdf, install_export_library, install_library, install_session,
+};
 
 /// The synthetic library and canvas-only sessions (test seams only).
 #[cfg(feature = "test-seams")]
@@ -962,6 +964,40 @@ mod synthetic {
         let account = AccountKey::derive("seam://encrypted", &format!("seam-encrypted-{n}"));
         install_docs(core, &account, std::slice::from_ref(&doc))?;
         Ok(id)
+    }
+
+    /// Installs the library the export tests use (Task E15) as the account's store, in an account
+    /// of its own: the protected PDF [`ENCRYPTED_PDF`], [`typed_text_document`], a three-page
+    /// notebook with ink and a one-page one on a built-in template Paperline has no drawing for;
+    /// their ids in that order.
+    pub(crate) fn install_export_library(core: &Core) -> Result<Vec<String>, String> {
+        let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
+        let spec = pl_format::fixtures::PageSpec {
+            strokes: 3,
+            points_per_stroke: 12,
+            layers: 1,
+            text: false,
+            template: "P Lines medium",
+        };
+        let docs = [
+            pl_format::fixtures::pdf_shell(41, ENCRYPTED_PDF.to_vec(), 2, &[]),
+            typed_text_document()?,
+            pl_format::fixtures::notebook(0xE15, 3, &spec),
+            pl_format::fixtures::notebook(
+                0xE151,
+                1,
+                &pl_format::fixtures::PageSpec {
+                    template: "P Cornell",
+                    ..spec
+                },
+            ),
+        ];
+        let account = AccountKey::derive("seam://export", &format!("seam-export-{n}"));
+        install_docs(core, &account, &docs)?;
+        Ok(docs
+            .iter()
+            .map(|doc| doc.id.0.hyphenated().to_string())
+            .collect())
     }
 
     /// Stores `docs` (one generation, every document `Ready`) in `account`'s catalogue and blob
@@ -1171,6 +1207,7 @@ mod synthetic {
             RenderError::MuPdf(_) => "MuPdf",
             RenderError::Password => "Password",
             RenderError::Io(_) => "Io",
+            RenderError::Output(_) => "Output",
             RenderError::Format(_) => "Format",
             RenderError::Cancelled => "Cancelled",
             RenderError::BadPenFile(_) => "BadPenFile",

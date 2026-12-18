@@ -622,6 +622,7 @@ pub(crate) fn error_kind(e: &RenderError) -> &'static str {
         RenderError::MuPdf(_) => "mupdf",
         RenderError::Password => "password",
         RenderError::Io(_) => "io",
+        RenderError::Output(_) => "output",
         RenderError::Format(_) => "format",
         RenderError::Cancelled => "cancelled",
         RenderError::BadPenFile(_) => "pen file",

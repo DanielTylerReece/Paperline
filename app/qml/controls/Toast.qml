@@ -2,7 +2,8 @@
 import QtQuick
 import Paperline.Style
 
-// One toast (spec §4.2: bottom centre, at most one action button; errors persist and can be closed).
+// One toast (spec §4.2: bottom centre, at most one action button; errors persist and can be closed). A text longer than
+// one line (a path, a reason) wraps instead of losing its end.
 Rectangle {
     id: toast
 
@@ -15,7 +16,7 @@ Rectangle {
     signal dismissed
 
     implicitWidth: Math.min(560, row.implicitWidth + 32)
-    implicitHeight: 44
+    implicitHeight: Math.max(44, label.implicitHeight + 24)
     radius: Theme.radiusRail
     color: Theme.ink
     Accessible.role: Accessible.AlertMessage
@@ -34,12 +35,16 @@ Rectangle {
             color: Theme.bg
         }
         Text {
+            id: label
+            objectName: "toastText"
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(implicitWidth, 400)
             text: toast.text
             textFormat: Text.PlainText
             font: Theme.bodyMedium
             color: Theme.bg
+            wrapMode: Text.Wrap
+            maximumLineCount: 8
             elide: Text.ElideRight
         }
         PlButton {

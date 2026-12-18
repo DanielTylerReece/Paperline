@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "seams.h"
 
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+
 #include <cstdint>
 #include <string>
 
@@ -76,4 +79,37 @@ QString Seams::encryptedPdf()
 {
     const rust::String id = paperline::bridge::seam_encrypted_pdf();
     return QString::fromUtf8(id.data(), static_cast<qsizetype>(id.size()));
+}
+
+QStringList Seams::exportLibrary()
+{
+    const rust::String ids = paperline::bridge::seam_export_library();
+    return QString::fromUtf8(ids.data(), static_cast<qsizetype>(ids.size()))
+        .split(u',', Qt::SkipEmptyParts);
+}
+
+QString Seams::tempDir()
+{
+    auto dir = std::make_unique<QTemporaryDir>();
+    const QString path = dir->isValid() ? dir->path() : QString();
+    m_dirs.push_back(std::move(dir));
+    return path;
+}
+
+QStringList Seams::files(const QString &dir) const
+{
+    return QDir(dir).entryList(QDir::Files | QDir::Hidden, QDir::Name);
+}
+
+bool Seams::writeFile(const QString &path, const QString &text) const
+{
+    QFile file(path);
+    const QByteArray bytes = text.toUtf8();
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+}
+
+QString Seams::readFile(const QString &path, int bytes) const
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QString::fromLatin1(file.read(bytes)) : QString();
 }

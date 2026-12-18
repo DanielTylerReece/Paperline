@@ -317,7 +317,8 @@ TestCase {
         verify(testCase.toastTexts(toasts).indexOf(Gates.search) >= 0);
         keySequence("Ctrl+T");
         verify(testCase.toastTexts(toasts).indexOf(Gates.transcription) >= 0);
-        // Export waits for E15's dialog: the header button is disabled with the reason, the keys say it.
+        // A host that turns export off: the header button is disabled with the reason, the keys say it.
+        win.exportAvailable = false;
         const exportButton = findChild(win.contentItem, "export");
         verify(!exportButton.enabled);
         compare(exportButton.disabledReason, Gates.exportUnavailable);
@@ -328,7 +329,60 @@ TestCase {
             signalName: "exportRequested"
         });
         keySequence("Ctrl+Shift+E");
-        compare(requests.count, 0, "nothing is asked of a dialog that is not there");
+        compare(requests.count, 0, "nothing is asked while export is off");
+        verify(!findChild(win.contentItem, "exportDialog").opened);
+    }
+
+    // Task E15: every Export entry of the document window (header, both shortcuts, filmstrip and overview menus, the
+    // Page tab) is enabled and opens the export dialog with this document, its pages and its format.
+    function test_every_export_entry_opens_the_export_dialog() {
+        compare(win.exportAvailable, true, "export is connected (E15)");
+        const dialog = findChild(win.contentItem, "exportDialog");
+        verify(dialog !== null, "the window holds the export dialog");
+        const expectOpen = (pages, format, what) => {
+            tryCompare(dialog, "opened", true);
+            compare(dialog.docIds, [testCase.docId], what);
+            compare(dialog.pages, pages, what);
+            compare(dialog.format, format, what);
+            dialog.close();
+            // Closed through its exit transition: the modal overlay no longer takes the input.
+            tryCompare(dialog, "visible", false);
+        };
+        const header = findChild(win.contentItem, "export");
+        verify(header.enabled);
+        mouseClick(header);
+        expectOpen([], "pdf", "the header's Export");
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keySequence("Ctrl+E");
+        expectOpen([], "pdf", "Ctrl+E");
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keySequence("Ctrl+Shift+E");
+        expectOpen([], "rmdoc", "Ctrl+Shift+E");
+        // The filmstrip's "Export pages" exports its selection.
+        const strip = findChild(win.contentItem, "filmstrip");
+        strip.selectedPages = [0, 1];
+        const stripMenu = findChild(strip, "pageMenu");
+        const stripExport = stripMenu.items.findIndex(i => i.action === "export");
+        verify(stripMenu.items[stripExport].enabled);
+        stripMenu.triggered(stripExport);
+        expectOpen([0, 1], "pdf", "the filmstrip's Export pages");
+        // The overview's "Export pages" too.
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        const overview = findChild(win.contentItem, "pageOverview");
+        tryVerify(() => overview.visible);
+        overview.selectedPages = [1];
+        const overviewMenu = findChild(overview, "pageMenu");
+        const overviewExport = overviewMenu.items.findIndex(i => i.action === "export");
+        verify(overviewMenu.items[overviewExport].enabled);
+        overviewMenu.triggered(overviewExport);
+        expectOpen([1], "pdf", "the overview's Export pages");
+        mouseClick(findChild(win.contentItem, "overviewToggle"));
+        tryVerify(() => !overview.visible);
+        // The Page tab's "Export page" exports the current page.
+        const exportPage = findChild(win.contentItem, "exportPage");
+        verify(exportPage.enabled);
+        exportPage.clicked();
+        expectOpen([win.session.currentPage], "pdf", "the Page tab's Export page");
     }
 
     function test_states_from_the_session_seam() {

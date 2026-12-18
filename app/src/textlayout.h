@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <QtCore/QObject>
 #include <QtCore/QPointF>
 #include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtCore/QTimer>
 #include <QtGui/QFont>
 #include <QtGui/QTextLayout>
+#include <QtQml/qqmlregistration.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -85,4 +88,33 @@ private:
     bool m_truncated = false;
     int m_hits = 0;
     int m_misses = 0;
+};
+
+// Lays out, on the GUI thread, the typed-text blocks an export is waiting for (Task E15; the index
+// deviation "Qt lays out lines"): at most maxBlocks per call, four per 16 ms tick while active. A
+// call stops early once it has used kPumpBudgetMs (a block at the text limits takes a good part of
+// a frame, so a tick lays out one large block or a few small ones). The main window holds the one
+// that runs, so it lives as long as the app (E15 review I1).
+class ExportLayoutPump : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
+    Q_PROPERTY(int laidOut READ laidOut NOTIFY laidOutChanged)
+
+public:
+    explicit ExportLayoutPump(QObject *parent = nullptr);
+    bool active() const;
+    void setActive(bool active);
+    int laidOut() const;
+    Q_INVOKABLE int pump(int maxBlocks);
+
+signals:
+    void activeChanged();
+    void laidOutChanged();
+
+private:
+    QTimer m_timer;
+    TextLayoutEngine m_engine;
+    int m_laidOut = 0;
 };

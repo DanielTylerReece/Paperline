@@ -166,6 +166,7 @@ fn render_error_kind(error: &RenderError) -> &'static str {
         RenderError::MuPdf(_) => "MuPdf",
         RenderError::Password => "Password",
         RenderError::Io(_) => "Io",
+        RenderError::Output(_) => "Output",
         RenderError::Format(_) => "Format",
         RenderError::Cancelled => "Cancelled",
         RenderError::BadPenFile(_) => "BadPenFile",

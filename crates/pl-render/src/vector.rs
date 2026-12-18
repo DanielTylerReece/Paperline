@@ -127,7 +127,7 @@ pub(crate) enum VItem {
         page: u32,
     },
     /// The template, in template space (page units from the page's top-left corner).
-    Prims(Vec<TemplatePrim>),
+    Prims(Arc<[TemplatePrim]>),
     /// The text highlights of the visible layers (multiply).
     Highlights(Vec<HighlightRect>),
     /// Typed text.

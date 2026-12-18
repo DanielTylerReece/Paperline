@@ -11,8 +11,8 @@ use pl_format::fixtures;
 use pl_format::ids::{Hash, PageId};
 use pl_render::error::RenderError;
 use pl_render::export::{
-    ExportFormat, ExportJob, ExportPage, ExportedFile, RgbaImage, export, export_rmdoc,
-    render_page_cpu,
+    ExportFormat, ExportJob, ExportPage, ExportedFile, FileIdentity, RgbaImage, export,
+    export_rmdoc, render_page_cpu,
 };
 use pl_render::geom::{
     Background, DocKey, NOTE_H, NOTE_W, PageDescriptor, PageGeometry, PdfPageBox, UNITS_PER_PT,
@@ -84,6 +84,7 @@ fn job(
         fonts: FontSet::default(),
         format: ExportFormat::Pdf,
         dest: dir.path().join("out.pdf"),
+        replace: FileIdentity::of(&dir.path().join("out.pdf")),
     }
 }
 
@@ -107,7 +108,8 @@ fn run(
         out,
         vec![ExportedFile {
             path: dir.path().join("out.pdf"),
-            approximated: false
+            approximated: false,
+            incomplete: false
         }]
     );
     out.into_iter().next().unwrap().path
@@ -530,7 +532,7 @@ fn rmdoc_export_writes_the_files_byte_identically_in_order() {
         files.push((name.clone(), p));
     }
     let dest = dir.path().join("Notebook.rmdoc");
-    export_rmdoc(&files, &dest).unwrap();
+    export_rmdoc(&files, &dest, None).unwrap();
     let back = pl_format::rmdoc::read_rmdoc(&std::fs::read(&dest).unwrap()).unwrap();
     assert_eq!(back, doc.files);
     assert!(!dir.path().join("Notebook.rmdoc.part").exists());
@@ -547,10 +549,175 @@ fn rmdoc_export_of_an_unreadable_file_writes_nothing_and_keeps_an_earlier_bundle
         ("a/one.rm".to_owned(), present),
         ("a/two.rm".to_owned(), dir.path().join("missing")),
     ];
-    let err = export_rmdoc(&files, &dest).unwrap_err();
+    let err = export_rmdoc(&files, &dest, FileIdentity::of(&dest)).unwrap_err();
     assert!(matches!(err, RenderError::Io(_)), "{err:?}");
-    assert_eq!(std::fs::read(&dest).unwrap(), b"an earlier bundle");
+    assert!(std::fs::read(&dest).unwrap() == b"an earlier bundle");
     assert!(!dir.path().join("Notebook.rmdoc.part").exists());
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_pdf_replaces_an_existing_file_only_when_told_to() {
+    // E15 review C1: only a save dialog's answer about this very file replaces it.
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.pdf");
+    std::fs::write(&dest, b"the user's own file").unwrap();
+    let mut job = job(&dir, None, vec![note(None)], None, false);
+    job.replace = None;
+    let run = |job: &ExportJob, drawn: &dyn Fn()| {
+        export(
+            job,
+            &PenRegistry::builtin(),
+            &|_, _| drawn(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .remove(0)
+        .path
+    };
+    assert_eq!(run(&job, &|| {}), dir.path().join("out (2).pdf"));
+    assert!(std::fs::read(&dest).unwrap() == b"the user's own file");
+    // A name that is numbered already goes on counting.
+    job.dest = dir.path().join("out (2).pdf");
+    assert_eq!(run(&job, &|| {}), dir.path().join("out (3).pdf"));
+    // A name taken while the pages are drawn is not replaced either.
+    job.dest = dir.path().join("late.pdf");
+    let late = job.dest.clone();
+    let path = run(&job, &|| {
+        std::fs::write(&late, b"written meanwhile").unwrap()
+    });
+    assert_eq!(path, dir.path().join("late (2).pdf"));
+    assert!(std::fs::read(&late).unwrap() == b"written meanwhile");
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    // With the user's yes the file is replaced.
+    job.dest = dest.clone();
+    job.replace = FileIdentity::of(&dest);
+    assert_eq!(run(&job, &|| {}), dest);
+    assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+    assert_eq!(
+        names(dir.path()),
+        [
+            "late (2).pdf",
+            "late.pdf",
+            "out (2).pdf",
+            "out (3).pdf",
+            "out.pdf"
+        ],
+        "no .part file"
+    );
+}
+
+#[test]
+fn an_rmdoc_replaces_an_existing_file_only_when_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("Notebook.rmdoc");
+    std::fs::write(&dest, b"the user's own file").unwrap();
+    let theirs = dir.path().join("Notebook.rmdoc.part");
+    std::fs::write(&theirs, b"an unfinished download").unwrap();
+    let blob = dir.path().join("blob");
+    std::fs::write(&blob, b"synthetic").unwrap();
+    let files = vec![("a/one.rm".to_owned(), blob)];
+    let second = export_rmdoc(&files, &dest, None).unwrap();
+    assert_eq!(second, dir.path().join("Notebook (2).rmdoc"));
+    assert!(std::fs::read(&second).unwrap().starts_with(b"PK"));
+    assert!(std::fs::read(&dest).unwrap() == b"the user's own file");
+    let agreed = FileIdentity::of(&dest);
+    assert!(agreed.is_some());
+    assert_eq!(export_rmdoc(&files, &dest, agreed).unwrap(), dest);
+    assert!(std::fs::read(&dest).unwrap().starts_with(b"PK"));
+    assert!(std::fs::read(&theirs).unwrap() == b"an unfinished download");
+    assert_eq!(
+        names(dir.path()),
+        [
+            "Notebook (2).rmdoc",
+            "Notebook.rmdoc",
+            "Notebook.rmdoc.part",
+            "blob"
+        ]
+    );
+}
+
+#[test]
+fn a_yes_is_for_the_very_file_the_dialog_asked_about() {
+    // E15 re-review R1: the file is swapped for another one of the same name after the yes, before
+    // the export starts or while it draws.
+    for (late, rmdoc) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.pdf");
+        let other = dir.path().join("other");
+        std::fs::write(&dest, b"the file the user agreed to replace").unwrap();
+        std::fs::write(&other, b"another file").unwrap();
+        let job = job(&dir, None, vec![note(None)], None, false);
+        assert!(job.replace.is_some());
+        let swap = || std::fs::rename(&other, &dest).unwrap();
+        if !late {
+            swap();
+        }
+        let path = if rmdoc {
+            let blob = dir.path().join("blob");
+            std::fs::write(&blob, b"synthetic").unwrap();
+            export_rmdoc(&[("a/one.rm".to_owned(), blob)], &dest, job.replace).unwrap()
+        } else {
+            let drawn = |_, _| {
+                if late {
+                    swap();
+                }
+            };
+            export(
+                &job,
+                &PenRegistry::builtin(),
+                &drawn,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .remove(0)
+            .path
+        };
+        assert_eq!(path, dir.path().join("out (2).pdf"), "{late} {rmdoc}");
+        assert!(std::fs::read(&dest).unwrap() == b"another file");
+    }
+}
+
+#[test]
+fn a_symbolic_link_agreed_to_is_replaced_and_its_target_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dest, target) = (dir.path().join("out.pdf"), dir.path().join("target.pdf"));
+    std::fs::write(&target, b"the link's target").unwrap();
+    std::os::unix::fs::symlink(&target, &dest).unwrap();
+    let run = |job: &ExportJob| {
+        export(
+            job,
+            &PenRegistry::builtin(),
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .remove(0)
+        .path
+    };
+    let agreed = job(&dir, None, vec![note(None)], None, false);
+    assert_eq!(run(&agreed), dest);
+    assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+    assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+    assert!(std::fs::read(&target).unwrap() == b"the link's target");
+    // A link that leads nowhere is no file to a save dialog: it asks nothing, so nothing is replaced.
+    std::fs::remove_file(&dest).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &dest).unwrap();
+    let dangling = job(&dir, None, vec![note(None)], None, false);
+    assert_eq!(run(&dangling), dir.path().join("out (2).pdf"));
+    assert_eq!(
+        std::fs::read_link(&dest).unwrap(),
+        dir.path().join("nowhere")
+    );
 }
 
 #[test]
@@ -993,31 +1160,34 @@ fn a_rich_note_page_rasterises_like_the_cpu_path() {
             argb: Some(0xFF12_3456),
         }],
     )));
-    p.template = Some(vec![
-        pl_format::template::TemplatePrim::Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1404.0,
-            h: 1872.0,
-            stroke: None,
-            fill: Some(0xC0D8_FFFF),
-        },
-        pl_format::template::TemplatePrim::Line {
-            x0: 100.0,
-            y0: 140.0,
-            x1: 1304.0,
-            y1: 140.0,
-            width: 3.0,
-            rgba: 0x4060_80FF,
-        },
-        pl_format::template::TemplatePrim::Circle {
-            cx: 702.0,
-            cy: 1780.0,
-            r: 30.0,
-            stroke: Some((2.0, 0x0000_0080)),
-            fill: Some(0xFF80_00FF),
-        },
-    ]);
+    p.template = Some(
+        vec![
+            pl_format::template::TemplatePrim::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1404.0,
+                h: 1872.0,
+                stroke: None,
+                fill: Some(0xC0D8_FFFF),
+            },
+            pl_format::template::TemplatePrim::Line {
+                x0: 100.0,
+                y0: 140.0,
+                x1: 1304.0,
+                y1: 140.0,
+                width: 3.0,
+                rgba: 0x4060_80FF,
+            },
+            pl_format::template::TemplatePrim::Circle {
+                cx: 702.0,
+                cy: 1780.0,
+                r: 30.0,
+                stroke: Some((2.0, 0x0000_0080)),
+                fill: Some(0xFF80_00FF),
+            },
+        ]
+        .into(),
+    );
     p.text = vec![TextLine {
         x: -600.0,
         baseline_y: 900.0,
@@ -1121,7 +1291,7 @@ fn a_page_over_the_eraser_work_budget_is_approximated_and_deep_masks_still_rende
     let dir = tempfile::tempdir().unwrap();
     let over = job(&dir, None, vec![alternating_page(4000, 17)], None, false);
     let out = export(&over, &pens, &|_, _| {}, &AtomicBool::new(false)).unwrap();
-    assert!(out[0].approximated, "{out:?}");
+    assert!(out[0].approximated && !out[0].incomplete, "{out:?}");
     for tool in [17, 14] {
         let dir = tempfile::tempdir().unwrap();
         let exact = alternating_page(1000, tool);

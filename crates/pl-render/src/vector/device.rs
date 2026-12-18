@@ -121,11 +121,15 @@ pub(crate) struct ReplayStats {
     pub(crate) merged_layers: usize,
     /// Image assets left out for declaring more than [`MAX_IMAGE_PX`] pixels.
     pub(crate) oversized_images: usize,
+    /// Image assets left out because they do not decode.
+    pub(crate) undecodable_images: usize,
 }
 
 impl ReplayStats {
     /// Something was left out or merged to stay within a budget (merged eraser masks, an
-    /// oversized image): with `VectorPage::truncated`, the result's `approximated` flag.
+    /// oversized image): with `VectorPage::truncated`, [`crate::export::RgbaImage::approximated`].
+    /// An image that does not decode does not count there: it is no reason to draw a thumbnail again
+    /// each time. Exported files say more precisely what is wrong (`crate::export::Flaws`).
     pub(crate) fn approximated(&self) -> bool {
         self.merged_layers > 0 || self.oversized_images > 0
     }
@@ -495,7 +499,8 @@ impl Replay<'_> {
     }
 
     /// An image placed on the parallelogram of its quad's first three corners. One that does not
-    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged);
+    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged; the
+    /// first kind is counted);
     /// one that declares more than [`MAX_IMAGE_PX`] pixels is left out, counted in
     /// `oversized_images` and logged as a warning with its size only.
     fn image(&mut self, quad: &[[f32; 2]; 4], png: &[u8]) -> Result<(), RenderError> {
@@ -505,11 +510,13 @@ impl Replay<'_> {
             return Ok(());
         }
         let Ok(image) = Image::from_bytes(png) else {
+            self.stats.undecodable_images += 1;
             tracing::debug!("image asset does not decode; not drawn");
             return Ok(());
         };
         if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PX {
-            // A resource cap, like the page budget: the result is flagged `approximated`.
+            // A resource cap, like the page budget: the result says so (`RgbaImage::approximated`,
+            // `ExportedFile::incomplete`).
             self.stats.oversized_images += 1;
             tracing::warn!(
                 width = image.width(),
@@ -631,14 +638,17 @@ mod tests {
             to_pt: [k, 0.0, 0.0, k, 100.0 * k, 0.0],
             items: vec![
                 VItem::Paper,
-                VItem::Prims(vec![TemplatePrim::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 200.0,
-                    h: 200.0,
-                    stroke: None,
-                    fill: Some(0x0000_FFFF),
-                }]),
+                VItem::Prims(
+                    vec![TemplatePrim::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 200.0,
+                        h: 200.0,
+                        stroke: None,
+                        fill: Some(0x0000_FFFF),
+                    }]
+                    .into(),
+                ),
                 VItem::Layer(LayerItems { index: 0, items }),
             ],
             truncated: false,

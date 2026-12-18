@@ -24,9 +24,11 @@ mod pdf;
 mod pdf_annots;
 mod pdf_content;
 mod pdf_ops;
+mod place;
 pub(crate) mod raster;
 mod rmdoc;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -38,8 +40,10 @@ use zeroize::Zeroizing;
 use crate::error::RenderError;
 use crate::geom::PageDescriptor;
 use crate::pens::PenRegistry;
+use crate::vector::device::ReplayStats;
 use crate::vector::text::Fonts;
-use crate::vector::{FontSet, TextLine};
+use crate::vector::{FontSet, LayerItem, TextLine, VItem, VectorPage};
+pub use place::FileIdentity;
 use raster::PageFormat;
 
 /// One page to draw: its description, ink, template, typed text and image assets.
@@ -49,8 +53,9 @@ pub struct ExportPage {
     pub desc: PageDescriptor,
     /// Its `.rm` file, if it has one.
     pub rm_bytes: Option<Arc<[u8]>>,
-    /// Its template evaluated for its size (C8); `None` draws no template.
-    pub template: Option<Vec<TemplatePrim>>,
+    /// Its template evaluated for its size (C8), shared by the pages that draw the same; `None`
+    /// draws no template.
+    pub template: Option<Arc<[TemplatePrim]>>,
     /// Its typed text, laid out (E12).
     pub text: Vec<TextLine>,
     /// The template is hidden locally (VIEW-08).
@@ -88,6 +93,11 @@ pub struct ExportJob {
     pub format: ExportFormat,
     /// The output file (PDF), or the name the per-page files are numbered from (PNG, SVG).
     pub dest: PathBuf,
+    /// PDF only: the file the user agreed to replace (a save dialog's answer, [`FileIdentity::of`]
+    /// at that moment). It is replaced if it is still the file at `dest` when the export is
+    /// complete; any other file there is not: the export takes the next free name. PNG and SVG never
+    /// replace a file, whatever this says.
+    pub replace: Option<FileIdentity>,
 }
 
 /// An export format.
@@ -137,8 +147,75 @@ impl std::fmt::Debug for RgbaImage {
 pub struct ExportedFile {
     /// Where.
     pub path: PathBuf,
-    /// Its drawing is not exact, as [`RgbaImage::approximated`].
+    /// Its drawing is not exact: an eraser plan was over its work budget and merged masks, or a
+    /// page's ink was over its memory budget and only what fitted was drawn.
     pub approximated: bool,
+    /// An image it places was left out: it does not decode, or declares more than 64 Mi pixels.
+    pub incomplete: bool,
+}
+
+/// What is wrong with a drawn page, or with a file of several: the flags of [`ExportedFile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flaws {
+    approximated: bool,
+    incomplete: bool,
+}
+
+impl Flaws {
+    /// The flaws of page `vp` as its drawing (`stats`) and its images tell them.
+    pub(crate) fn of(vp: &VectorPage, stats: &ReplayStats, images: &mut ImageCheck) -> Flaws {
+        Flaws {
+            approximated: vp.truncated || stats.merged_layers > 0,
+            incomplete: stats.oversized_images > 0
+                || stats.undecodable_images > 0
+                || images.any_damaged(vp),
+        }
+    }
+
+    /// These flaws and `other`'s.
+    pub(crate) fn and(self, other: Flaws) -> Flaws {
+        Flaws {
+            approximated: self.approximated || other.approximated,
+            incomplete: self.incomplete || other.incomplete,
+        }
+    }
+
+    /// The file at `path`, which has these flaws.
+    pub(crate) fn file(self, path: PathBuf) -> ExportedFile {
+        ExportedFile {
+            path,
+            approximated: self.approximated,
+            incomplete: self.incomplete,
+        }
+    }
+}
+
+/// Which of an export's image assets are damaged after a good header: MuPDF reads such an image
+/// without an error and then draws nothing, or (SVG, PDF) hands it on as it is. So each is decoded
+/// once per export, apart from the drawing.
+#[derive(Default)]
+pub(crate) struct ImageCheck {
+    /// By the address of its bytes, which the job holds until the export ends.
+    damaged: HashMap<*const u8, bool>,
+}
+
+impl ImageCheck {
+    /// Whether an image `vp` places does not decode.
+    fn any_damaged(&mut self, vp: &VectorPage) -> bool {
+        let mut any = false;
+        for item in &vp.items {
+            let VItem::Layer(layer) = item else { continue };
+            for item in &layer.items {
+                if let LayerItem::Image { png, .. } = item {
+                    any |= *self
+                        .damaged
+                        .entry(png.as_ptr())
+                        .or_insert_with(|| asset::damaged(png));
+                }
+            }
+        }
+        any
+    }
 }
 
 /// Renders one page to an opaque RGBA raster `width_px` wide (its height follows the page's
@@ -193,16 +270,19 @@ pub fn render_page_cpu(
 ///   the session's password as user and owner password, or, for a source that opens without a
 ///   password (owner password only), under an empty user password and a fresh random owner
 ///   password that is never stored, logged or returned. Otherwise it is open. Eraser masks nest at
-///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated`
-///   when any of its pages is (as `RgbaImage::approximated`). A job with no pages writes nothing
+///   most 32 deep (MuPDF's PDF interpreter overflows near 64), and the file is `approximated` or
+///   `incomplete` when any of its pages is. A job with no pages writes nothing
 ///   and returns no file, as PNG and SVG do.
 /// - **PNG and SVG** write one file per page beside `job.dest`, named `<stem>-<NNN>.<png|svg>`
 ///   (`NNN` the 1-based page number, at least three digits), and return their paths in page
 ///   order; PNG renders at `dpi` (`set_resolution` records it), SVG keeps points with text as
 ///   paths. Eraser masks nest as deep as a PNG's raster allows (144 MiB of masks).
 ///
-/// Files are written as `<name>.part` and renamed only once all are written, so a failed or
-/// cancelled export leaves no new file and the files of a previous export unchanged.
+/// Files are written to new `.part` files and named only once all are written, so a failed or
+/// cancelled export leaves no new file. A file that exists is never replaced, also not one that
+/// appears while the export draws, except, by a PDF, the very file [`ExportJob::replace`] names: a
+/// taken name moves the PDF to `<stem> (2).pdf` (or the next free number) and the pages of a PNG or
+/// SVG export, all together, to `<stem> (2)-<NNN>`. The returned paths are the ones written.
 /// `progress(done, total)` follows each page; `cancel` is checked before each page (for PDF also
 /// while links and annotations are carried over, and once more before the file is written). A
 /// source PDF is opened once with `job.password` (VIEW-11: an encrypted source exports once the
@@ -212,7 +292,7 @@ pub fn render_page_cpu(
 ///
 /// # Errors
 ///
-/// [`RenderError::Cancelled`] when cancelled; `Password`, `Format`, `Io` and `MuPdf` as
+/// [`RenderError::Cancelled`] when cancelled and after [`abandon`]; `Password`, `Format`, `Io` and `MuPdf` as
 /// [`render_page_cpu`] (also a dpi of 0, a PNG over 36 Mi pixels, a destination without a file
 /// name, and for PDF a session password over 127 bytes that `keep_password` asks to keep: a
 /// `MuPdf` error whose message starts with "this password cannot be kept on export", the text
@@ -234,18 +314,152 @@ pub fn export(
     }
 }
 
+/// Stops every export of this process for good, as the app quits: removes every output file that is
+/// not complete yet, the one being written included, and lets no export create or name a file any
+/// more (it ends with [`RenderError::Cancelled`]). A page set is complete as a whole, so either all
+/// of its files stay or none. Files of finished exports, and files an unfinished one was to replace,
+/// stay as they are. It does not wait for an export that is drawing: the process may end right
+/// after it. Only a crash or a kill leaves `.part` files behind.
+///
+/// Files on a disk that hangs make it wait as long as any other file operation would.
+pub fn abandon() {
+    place::abandon();
+}
+
+/// Lets exports write files again after [`abandon`] (a core that starts again in the same process).
+pub fn resume() {
+    place::resume();
+}
+
 /// Writes `files` (`(name in the bundle, file on disk)`, in the given order) into a `.rmdoc`
 /// bundle at `dest` (spec §8.10, EXP-05): the files' bytes unchanged, through
-/// `pl_format::rmdoc`. Before anything is read, the total size and count are checked against the
-/// bundle format's limits (2 GiB, 100,000 files); the bundle is written as `<dest>.part` and
-/// renamed once complete, so a failure leaves an earlier bundle at `dest` as it was. It reads and
-/// writes files on the caller's thread: never call it on the GUI thread.
+/// `pl_format::rmdoc`; the path written. Before anything is read, the total size and count are
+/// checked against the bundle format's limits (2 GiB, 100,000 files); the bundle is written to a
+/// new `.part` file and named once complete: over the file at `dest` only when that is still
+/// `replace`, the one the user agreed to replace, else under the next free name
+/// (`<stem> (2).rmdoc`, …). It reads and writes files on the caller's thread: never call it on the
+/// GUI thread.
 ///
 /// # Errors
 ///
 /// `Format(TooLarge)` over the limits (nothing read or written); `Io` for a file that cannot be
 /// read or a bundle that cannot be written; `Format` for a name `pl_format::rmdoc` refuses;
-/// `MuPdf` for a destination without a file name.
-pub fn export_rmdoc(files: &[(String, PathBuf)], dest: &Path) -> Result<(), RenderError> {
-    rmdoc::write(files, dest)
+/// `MuPdf` for a destination without a file name; `Cancelled` after [`abandon`].
+pub fn export_rmdoc(
+    files: &[(String, PathBuf)],
+    dest: &Path,
+    replace: Option<FileIdentity>,
+) -> Result<PathBuf, RenderError> {
+    rmdoc::write(files, dest, replace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place::tests::{FAULT, Step};
+    use super::*;
+    use crate::geom::{Background, DocKey, NOTE_H, NOTE_W, PageGeometry};
+
+    /// Exports two blank note pages (a `.rmdoc`: an empty bundle) as `n.<extension>` into `dir`.
+    fn export_to(dir: &Path, extension: &str) -> Result<(), RenderError> {
+        let dest = dir.join(format!("n.{extension}"));
+        let replace = FileIdentity::of(&dest);
+        let format = match extension {
+            "pdf" => ExportFormat::Pdf,
+            "png" => ExportFormat::Png { dpi: 72 },
+            "svg" => ExportFormat::Svg,
+            _ => return export_rmdoc(&[], &dest, replace).map(|_| ()),
+        };
+        let page = ExportPage {
+            desc: PageDescriptor {
+                doc: DocKey(1),
+                page: pl_format::ids::PageId(uuid::Uuid::nil()),
+                number: 1,
+                geometry: PageGeometry::note(NOTE_W, NOTE_H),
+                rm: None,
+                template: None,
+                background: Background::None,
+            },
+            rm_bytes: None,
+            template: None,
+            text: Vec::new(),
+            hide_template: false,
+            anchors: Vec::new(),
+            images: Vec::new(),
+        };
+        let job = ExportJob {
+            source_pdf: None,
+            password: None,
+            keep_password: false,
+            pages: vec![page; 2],
+            fonts: FontSet::default(),
+            format,
+            dest,
+            replace,
+        };
+        let pens = PenRegistry::builtin();
+        export(&job, &pens, &|_, _| {}, &AtomicBool::new(false)).map(|_| ())
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_the_disk_does_not_confirm_is_not_reported_as_written() {
+        // E15 round 3 review I2: a network disk may say only at the sync that it is full or gone.
+        for (extension, works) in [
+            ("pdf", 0),
+            ("rmdoc", 0),
+            ("png", 0),
+            ("png", 1),
+            ("svg", 0),
+            ("svg", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join(format!("n.{extension}"));
+            std::fs::write(&dest, b"a file the user agreed to replace").unwrap();
+            FAULT.set(Some((Step::Sync, works, 5))); // EIO
+            let ended = export_to(dir.path(), extension);
+            FAULT.set(None);
+            assert!(
+                matches!(&ended, Err(RenderError::Output(e)) if e.raw_os_error() == Some(5)),
+                "{extension}, {works} syncs work: {ended:?}"
+            );
+            assert_eq!(names(dir.path()), [format!("n.{extension}")]);
+            assert!(std::fs::read(&dest).unwrap() == b"a file the user agreed to replace");
+            export_to(dir.path(), extension).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_written_is_told_from_a_document_that_cannot_be_read() {
+        // E15 fix round 3, U3.
+        use std::io::ErrorKind;
+        let kind = |ended: Result<(), RenderError>| match ended {
+            Err(RenderError::Output(e)) => e.kind(),
+            other => panic!("{other:?}"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for extension in ["pdf", "png", "svg", "rmdoc"] {
+            FAULT.set(Some((Step::Write, 0, 28))); // ENOSPC
+            let ended = export_to(dir.path(), extension);
+            FAULT.set(None);
+            assert_eq!(kind(ended), ErrorKind::StorageFull, "{extension}");
+            assert_eq!(names(dir.path()), Vec::<String>::new());
+            let gone = export_to(&dir.path().join("gone"), extension);
+            assert_eq!(kind(gone), ErrorKind::NotFound, "{extension}");
+        }
+        // The document's own file: not the destination's fault.
+        let files = [("a/one.rm".to_owned(), dir.path().join("missing"))];
+        assert!(matches!(
+            export_rmdoc(&files, &dir.path().join("n.rmdoc"), None),
+            Err(RenderError::Io(_))
+        ));
+    }
 }

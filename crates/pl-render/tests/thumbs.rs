@@ -644,7 +644,7 @@ fn typed_text_and_methods_templates_are_left_out_and_builtin_templates_drawn() {
     assert_eq!(made.data, plain.data, "typed text is left out");
     assert_eq!(typed.text.len(), 1, "the caller's page is not changed");
 
-    let prims = builtin_template("P Lines medium", NOTE_W, NOTE_H);
+    let prims: std::sync::Arc<[_]> = builtin_template("P Lines medium", NOTE_W, NOTE_H).into();
     let mut methods = base.clone();
     methods.desc.background = Background::Template(TemplateRef::Methods(Hash::of(b"methods")));
     methods.template = Some(prims.clone());

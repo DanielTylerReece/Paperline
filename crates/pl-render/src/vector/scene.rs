@@ -110,7 +110,7 @@ fn build_budgeted(
         && !page.hide_template
         && let Some(prims) = page.template.as_ref().filter(|p| !p.is_empty())
     {
-        items.push(VItem::Prims(prims.clone()));
+        items.push(VItem::Prims(Arc::clone(prims)));
     }
 
     let mut walk = Walk {
@@ -373,14 +373,17 @@ mod tests {
             Some(fixtures::pen_page(3, 15, 2, 10)),
             Background::Template(TemplateRef::Builtin("P Lines medium".into())),
         );
-        p.template = Some(vec![TemplatePrim::Line {
-            x0: 0.0,
-            y0: 140.0,
-            x1: 1404.0,
-            y1: 140.0,
-            width: 2.0,
-            rgba: 0xC3C3_C3FF,
-        }]);
+        p.template = Some(
+            vec![TemplatePrim::Line {
+                x0: 0.0,
+                y0: 140.0,
+                x1: 1404.0,
+                y1: 140.0,
+                width: 2.0,
+                rgba: 0xC3C3_C3FF,
+            }]
+            .into(),
+        );
         assert_eq!(
             kinds(&build(&p, &pens).unwrap()),
             ["paper", "template", "layer"]

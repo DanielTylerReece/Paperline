@@ -625,6 +625,6 @@ Card {
     FolderDialog {
         id: folderDialog
         title: qsTr("Choose the backup folder")
-        onAccepted: SettingsModel.set("tablet.backup_dir", Gates.localPath(folderDialog.selectedFolder))
+        onAccepted: SettingsModel.set("tablet.backup_dir", DialogPath.chosen(folderDialog.selectedFolder, folderDialog.currentFolder))
     }
 }

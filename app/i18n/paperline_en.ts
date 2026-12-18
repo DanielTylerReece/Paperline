@@ -807,6 +807,206 @@
     </message>
 </context>
 <context>
+    <name>ExportDialog</name>
+    <message>
+        <source>Exporting…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Some typed text is missing: it could not be laid out in time. Export again to include it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Some pages are missing an image or part of their text.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The page template could not be drawn completely. Your own writing is all there.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Exported to %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export cancelled</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Exported</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export failed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Some files could not be downloaded, so the export stopped.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A selected page no longer exists.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The protected document was left out: no password was given.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>That password did not open the document.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Exported. Some erasing was approximated or a page was drawn in part.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This password cannot be kept on export: use a shorter one or export without protection.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export stopped: this library was unpaired.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>That resolution is too large to export; choose 600 dpi or less.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This page is too large to export at this resolution; choose a lower resolution.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This document&apos;s PDF resources are too large to export.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This document is too large to export at once. Export fewer pages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline could not write to %1. Choose another folder.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>There is not enough space in %1.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline can&apos;t read the system keyring (it is locked or not available), so sync is paused. Your library stays available. Unlock the keyring and choose Sync now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Exported %1 of %n documents to %2</source>
+        <translation>
+            <numerusform>Exported %1 of %n document to %2</numerusform>
+            <numerusform>Exported %1 of %n documents to %2</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Exported %n files to %1</source>
+        <translation>
+            <numerusform>Exported %n file to %1</numerusform>
+            <numerusform>Exported %n files to %1</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Some erasing was approximated or a page was drawn in part.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Password needed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Export</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Format</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>PDF</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>PNG</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>SVG</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>reMarkable file (.rmdoc)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pages to export</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Whole document</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Selected pages (%1)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Choose a folder for the %n files</source>
+        <translation>
+            <numerusform>Choose a folder for the %n file</numerusform>
+            <numerusform>Choose a folder for the %n files</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Choose where to save</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Keep password protection</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Resolution (DPI)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter password to open %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Password</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Enter the password</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Another export is running</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose a resolution from 72 to 600 dpi</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 files (*.%2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Filmstrip</name>
     <message>
         <source>Add page after</source>

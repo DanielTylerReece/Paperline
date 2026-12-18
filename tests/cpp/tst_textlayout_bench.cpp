@@ -427,6 +427,69 @@ private slots:
         QVERIFY(engine.lines().empty());
         QVERIFY(engine.layouts().empty());
     }
+
+    // ExportLayoutPump (Task E15): one slot per public method, each asserting its result.
+    void bench_ExportLayoutPump_constructor()
+    {
+        bool idle = false;
+        QBENCHMARK {
+            ExportLayoutPump pump;
+            idle = !pump.active() && pump.laidOut() == 0;
+        }
+        QVERIFY(idle);
+    }
+
+    void bench_ExportLayoutPump_active()
+    {
+        ExportLayoutPump pump;
+        pump.setActive(true);
+        bool active = false;
+        QBENCHMARK {
+            active = pump.active();
+        }
+        pump.setActive(false);
+        QVERIFY(active);
+    }
+
+    void bench_ExportLayoutPump_setActive()
+    {
+        ExportLayoutPump pump;
+        QBENCHMARK {
+            pump.setActive(true);
+            pump.setActive(false);
+        }
+        QVERIFY(!pump.active());
+    }
+
+    void bench_ExportLayoutPump_laidOut()
+    {
+        ExportLayoutPump pump;
+        int laid = -1;
+        QBENCHMARK {
+            laid = pump.laidOut();
+        }
+        QCOMPARE(laid, 0);
+    }
+
+    // One queued one-paragraph block per iteration (the test seam queues it, as an export would).
+    void bench_ExportLayoutPump_pump()
+    {
+        if (paperline::bridge::seam_export_layout_request(rust::Str("probe")) == 0) {
+            QSKIP("built without the test seams");
+        }
+        ExportLayoutPump pump;
+        QCOMPARE(pump.pump(4), 1);
+        const QString paragraph = words(7, 40);
+        int laid = 0;
+        int iterations = 0;
+        QBENCHMARK {
+            paperline::bridge::seam_export_layout_request(rust::Str(paragraph.toStdString()));
+            laid += pump.pump(4);
+            ++iterations;
+        }
+        QCOMPARE(laid, iterations);
+        QCOMPARE(pump.laidOut(), iterations + 1);
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchTextLayout)

@@ -56,9 +56,20 @@ mod ffi {
         fn seam_forget_window(doc_id: &str) -> bool;
         fn seam_session(doc_id: &str) -> u64;
         fn seam_encrypted_pdf() -> String;
+        /// Export (Task E15): installs a library of three documents as the account's store: the
+        /// protected PDF, the typed-text notebook and a plain three-page notebook; their ids, joined
+        /// by commas, `""` on failure or without the seams.
+        fn seam_export_library() -> String;
         fn seam_device_id() -> String;
         fn seam_transport_counts() -> TransportCountsPod;
         fn seam_account_id() -> String;
+        /// Export (Task E15): queues a one-paragraph Body block for the export layout; a handle for
+        /// `seam_export_layout_answered`, 0 without the seams.
+        fn seam_export_layout_request(paragraph_text: &str) -> u64;
+        /// Export (Task E15): whether the layout of the block behind `handle` has arrived.
+        fn seam_export_layout_answered(handle: u64) -> bool;
+        /// Export (Task E15): whether that layout arrived and said it left text out.
+        fn seam_export_layout_truncated(handle: u64) -> bool;
     }
 }
 
@@ -103,6 +114,7 @@ fn core_start(cfg: &CoreStartConfig) -> CoreStartResult {
     match Core::start(config) {
         Ok(core) => {
             let reopen = reopen_list(&core);
+            pl_render::export::resume();
             app_core::install(core);
             CoreStartResult {
                 ok: true,
@@ -118,9 +130,11 @@ fn core_start(cfg: &CoreStartConfig) -> CoreStartResult {
     }
 }
 
-fn core_shutdown() {
+pub(crate) fn core_shutdown() {
     if let Some(core) = app_core::take() {
         core.shutdown(Duration::from_millis(500));
+        // An export that still draws goes on until the process ends: its files go now (E15).
+        pl_render::export::abandon();
     }
 }
 
@@ -300,6 +314,25 @@ fn seam_encrypted_pdf() -> String {
     String::new()
 }
 
+#[cfg(feature = "test-seams")]
+fn seam_export_library() -> String {
+    let Some(core) = app_core::current() else {
+        return String::new();
+    };
+    seams::install_export_library(&core).map_or_else(
+        |step| {
+            eprintln!("seam_export_library failed at: {step}");
+            String::new()
+        },
+        |ids| ids.join(","),
+    )
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_library() -> String {
+    String::new()
+}
+
 // Reserved for the scenario driver (index CA34): Task F2c fills these three for test-seams builds. Until then,
 // and always without the feature, they return "" and zeros.
 fn seam_device_id() -> String {
@@ -317,6 +350,90 @@ fn seam_transport_counts() -> ffi::TransportCountsPod {
 
 fn seam_account_id() -> String {
     String::new()
+}
+
+/// The export layout requests the seams made (Task E15): handle -> the reply channel and, once the
+/// reply came, whether it was truncated. At most `MAX_SEAM_EXPORT` (the oldest handle dropped first).
+#[cfg(feature = "test-seams")]
+type SeamExports = std::collections::BTreeMap<
+    u64,
+    (
+        crossbeam_channel::Receiver<crate::logic::export::Layout>,
+        Option<bool>,
+    ),
+>;
+
+#[cfg(feature = "test-seams")]
+static SEAM_EXPORT: std::sync::Mutex<(u64, SeamExports)> =
+    std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+
+#[cfg(feature = "test-seams")]
+const MAX_SEAM_EXPORT: usize = 64;
+
+/// Queues `paragraph_text` as one Body paragraph for the export layout (`logic::export::layout_queue`,
+/// read by `ExportLayoutPump`) and returns a handle (never 0) for `seam_export_layout_answered`.
+#[cfg(feature = "test-seams")]
+fn seam_export_layout_request(paragraph_text: &str) -> u64 {
+    use crate::logic::textstyle::{Block, DEFAULT_WIDTH, ParagraphBlock, StyleCode};
+    let block = Block {
+        x: -DEFAULT_WIDTH / 2.0,
+        y: 234.0,
+        width: DEFAULT_WIDTH,
+        content_hash: paragraph_text.len() as u64,
+        paragraphs: vec![ParagraphBlock {
+            code: StyleCode::Body,
+            level: 0,
+            checked: false,
+            runs: vec![(paragraph_text.to_owned(), false, false)],
+        }],
+        anchors: Vec::new(),
+        truncated: false,
+    };
+    let reply = crate::logic::export::layout_queue().request(block);
+    let mut seams = SEAM_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seams.0 += 1;
+    let handle = seams.0;
+    seams.1.insert(handle, (reply, None));
+    while seams.1.len() > MAX_SEAM_EXPORT {
+        seams.1.pop_first();
+    }
+    handle
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_layout_request(_paragraph_text: &str) -> u64 {
+    0
+}
+
+/// The layout of the block behind `handle`: `None` until it arrives (and for an unknown handle),
+/// then whether it left text out.
+#[cfg(feature = "test-seams")]
+fn seam_export_layout(handle: u64) -> Option<bool> {
+    let mut seams = SEAM_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (reply, truncated) = seams.1.get_mut(&handle)?;
+    if truncated.is_none() {
+        *truncated = reply.try_recv().ok().map(|layout| layout.truncated);
+    }
+    *truncated
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_export_layout(_handle: u64) -> Option<bool> {
+    None
+}
+
+/// Whether the layout of the block behind `handle` arrived (false for an unknown handle).
+fn seam_export_layout_answered(handle: u64) -> bool {
+    seam_export_layout(handle).is_some()
+}
+
+/// Whether the layout of the block behind `handle` arrived and left text out.
+fn seam_export_layout_truncated(handle: u64) -> bool {
+    seam_export_layout(handle) == Some(true)
 }
 
 #[cfg(test)]

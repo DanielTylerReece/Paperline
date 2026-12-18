@@ -2,35 +2,23 @@
 //! `logic::session::SessionDriver` against a real pl-store catalogue and blob cache, a real MuPDF
 //! render pool and a synthetic library (Task E10 Step 3). Every document is synthetic
 //! (`pl_format::fixtures`, `pl_testkit::pdf`); nothing reaches a network or a tablet.
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossbeam_channel::Receiver;
-use pl_format::fixtures::{FixtureDoc, LibraryShape, PageSpec, PayloadKind};
-use pl_format::ids::{DocId, Hash};
-use pl_format::index::Schema;
-use pl_format::json::{Content, Metadata};
+use pl_format::fixtures::{FixtureDoc, PageSpec};
+use pl_format::ids::DocId;
 use pl_logic::logic::session::{DriverCmd, PoolCmd, SessionDriver, SessionView};
 use pl_render::geom::{DocKey, PageKind};
 use pl_render::pool::{RenderEvent, RenderPool};
 use pl_store::blobs::BlobCache;
-use pl_store::catalogue::{
-    CatalogueClaim, ContentRows, DocRow, DocState, DocUpsert, FileRow, GenerationChange,
-    MetadataRows, RootRow, StoreHandle,
-};
-use pl_store::paths::{AccountKey, AccountPaths, Paths};
+use pl_store::catalogue::{CatalogueClaim, DocRow, StoreHandle};
+use pl_store::paths::AccountPaths;
 use zeroize::Zeroizing;
 
-/// The second PDF's password.
-const PASSWORD: &str = "open-sesame";
-/// How long a test waits for the pool before it fails.
-const WAIT: Duration = Duration::from_secs(30);
-/// An empty ZIP archive (only the end-of-central-directory record): the EPUB file itself.
-const EMPTY_ZIP: [u8; 22] = [
-    b'P', b'K', 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+mod rig; // the library and its installer, shared with tests/export.rs (crates/pl-logic/tests/rig/mod.rs)
+use rig::{PASSWORD, WAIT, install, key_of, notebook_with_rms, text_notebook, text_rm};
 
 /// A catalogue, blob cache, CPU pool and render pool in a temporary directory.
 struct Rig {
@@ -69,34 +57,12 @@ impl Rig {
     /// The library, then `extra` (`docs[5..]`).
     fn with(extra: Vec<FixtureDoc>) -> Rig {
         let root = tempfile::tempdir().unwrap();
-        let paths = Paths::for_tests(root.path())
-            .account_dir(&AccountKey::derive("https://sync.example.test", "reader"));
+        let paths = rig::account(root.path());
         let store = StoreHandle::open(&paths).unwrap();
         let blobs = BlobCache::open(&paths.blobs).unwrap();
-        let pdfs = Cell::new(0_u32);
-        let mut docs = pl_format::fixtures::library(
-            31,
-            &LibraryShape {
-                notebooks: 2,
-                pdfs: 2,
-                epubs: 1,
-                folders: 0,
-            },
-            &|kind, seed, pages| match kind {
-                PayloadKind::Pdf => {
-                    pdfs.set(pdfs.get() + 1);
-                    if pdfs.get() == 2 {
-                        pl_testkit::pdf::encrypted_pdf(PASSWORD, seed)
-                    } else {
-                        pl_testkit::pdf::text_pdf(pages, 612.0, 792.0, seed)
-                    }
-                }
-                PayloadKind::EpubPdf => pl_testkit::pdf::epub_style_pdf(pages, seed),
-                PayloadKind::Epub => EMPTY_ZIP.to_vec(),
-            },
-        );
+        let mut docs = rig::library(31);
         docs.extend(extra);
-        install(&store, &blobs, &docs);
+        install(&store, &blobs, &docs, &[]);
         let (tx, events) = crossbeam_channel::unbounded();
         let cpu = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -195,76 +161,6 @@ impl Rig {
     }
 }
 
-fn key_of(event: &RenderEvent) -> DocKey {
-    match event {
-        RenderEvent::Tile { key, .. } => key.doc,
-        RenderEvent::Info { doc, .. }
-        | RenderEvent::NeedsPassword { doc }
-        | RenderEvent::Text { doc, .. }
-        | RenderEvent::SearchHits { doc, .. }
-        | RenderEvent::Links { doc, .. }
-        | RenderEvent::PageError { doc, .. } => *doc,
-    }
-}
-
-/// Stores the documents' files and indexes and applies them as one generation, as a mirror would
-/// (the recipe of pl_bridge's `seams::install_library`).
-fn install(store: &StoreHandle, blobs: &BlobCache, docs: &[FixtureDoc]) {
-    let mut upserts = Vec::with_capacity(docs.len());
-    let mut roots = Vec::with_capacity(docs.len());
-    for doc in docs {
-        let mut files = Vec::with_capacity(doc.files.len());
-        let (mut metadata, mut content, mut size) = (None, None, 0_u64);
-        for (name, bytes) in &doc.files {
-            let hash = Hash::of(bytes);
-            blobs.put_verified(&hash, bytes).unwrap();
-            if name.ends_with(".metadata") {
-                metadata = Some(MetadataRows::from(&Metadata::parse(bytes).unwrap()));
-            } else if name.ends_with(".content") {
-                content = Some(ContentRows::from(&Content::parse(bytes).unwrap()));
-            }
-            size += bytes.len() as u64;
-            files.push(FileRow {
-                name: name.clone(),
-                hash,
-                size: bytes.len() as u64,
-                cached: true,
-            });
-        }
-        let (index_hash, index_bytes) = pl_format::fixtures::doc_index(doc, Schema::V3);
-        blobs.put_index(&index_hash, &index_bytes).unwrap();
-        roots.push((
-            doc.id,
-            index_hash,
-            u32::try_from(files.len()).unwrap(),
-            size,
-        ));
-        upserts.push(DocUpsert {
-            id: doc.id,
-            index_hash,
-            files,
-            metadata,
-            content,
-            state: DocState::Ready,
-            retry: None,
-        });
-    }
-    let (root_hash, root_bytes) = pl_format::fixtures::root_index(&roots, Schema::V3);
-    blobs.put_index(&root_hash, &root_bytes).unwrap();
-    store
-        .apply_generation(GenerationChange {
-            root: RootRow {
-                hash: Some(root_hash),
-                generation: 1,
-                schema: 3,
-                fetched_ms: 1,
-            },
-            upserts,
-            removed: vec![],
-        })
-        .unwrap();
-}
-
 #[test]
 fn a_notebook_reaches_ready_with_one_descriptor_per_page() {
     let mut rig = Rig::new(false);
@@ -355,6 +251,35 @@ fn an_encrypted_pdf_asks_for_the_password_and_opens_with_it() {
         driver.pdf_info().map(|i| i.pages.len()),
         Some(2),
         "the encrypted fixture's two pages"
+    );
+}
+
+/// CR-E15-2 (Task E15): an export of an open protected PDF uses the password the session opened it
+/// with, never one that was refused; a document opened without one has none.
+#[test]
+fn the_session_password_is_the_one_the_pdf_opened_with() {
+    let mut rig = Rig::new(false);
+    let (mut notebook, key) = rig.driver(rig.docs[0]);
+    let cmds = notebook.open();
+    rig.run(&mut notebook, key, cmds, |v| v.state == "ready");
+    assert!(
+        notebook.password().is_none(),
+        "a notebook opens without one"
+    );
+    let (mut driver, key) = rig.driver(rig.docs[3]);
+    let cmds = driver.open();
+    rig.run(&mut driver, key, cmds, |v| v.state == "needsPassword");
+    assert!(
+        driver.password().is_none(),
+        "none before the user gives one"
+    );
+    let cmds = driver.submit_password(Zeroizing::new("not-the-password".to_owned()));
+    rig.run(&mut driver, key, cmds, |v| v.message == "passwordRejected");
+    let cmds = driver.submit_password(Zeroizing::new(PASSWORD.to_owned()));
+    rig.run(&mut driver, key, cmds, |v| v.state == "ready");
+    assert_eq!(
+        driver.password().as_deref().map(String::as_str),
+        Some(PASSWORD)
     );
 }
 
@@ -520,75 +445,6 @@ fn pdf_doc(seed: u64, pages: u32) -> FixtureDoc {
         pages,
         &[],
     )
-}
-
-/// A notebook of `pages` pages, every page with typed text ("Synthetic heading", "Synthetic body
-/// text.") and `layers` layers.
-fn text_notebook(seed: u64, pages: u32, layers: u8) -> FixtureDoc {
-    pl_format::fixtures::notebook(
-        seed,
-        pages,
-        &PageSpec {
-            strokes: 1,
-            points_per_stroke: 4,
-            layers,
-            text: true,
-            template: "P Lines medium",
-        },
-    )
-}
-
-/// A `.rm` holding only typed text `text` (one RootText block).
-fn text_rm(text: &str) -> Vec<u8> {
-    use pl_format::crdt::CrdtId;
-    use pl_format::rm::blocks::{
-        BlockView, RootText, TextItem, TextStyle, TextValue, encode_block,
-    };
-    let zero = CrdtId {
-        author: 0,
-        counter: 0,
-    };
-    let block = RootText {
-        block_id: zero,
-        items: vec![TextItem {
-            id: CrdtId {
-                author: 1,
-                counter: 16,
-            },
-            left: zero,
-            right: zero,
-            deleted_length: 0,
-            value: TextValue::Text(text.to_owned()),
-        }],
-        styles: vec![TextStyle {
-            char_id: zero,
-            ts: CrdtId {
-                author: 1,
-                counter: 1,
-            },
-            style: 1,
-            f2: None,
-            f3: None,
-        }],
-        pos_x: -468.0,
-        pos_y: 234.0,
-        width: 936.0,
-    };
-    let mut out = pl_format::rm::file::HEADER.to_vec();
-    out.extend(encode_block(&BlockView::RootText(block), 0x07, 1, 1).unwrap());
-    out
-}
-
-/// A notebook whose pages' `.rm` files are `rms`, in page order.
-fn notebook_with_rms(seed: u64, rms: Vec<Vec<u8>>) -> FixtureDoc {
-    let mut doc = text_notebook(seed, u32::try_from(rms.len()).unwrap(), 1);
-    let mut rms = rms.into_iter();
-    for (name, bytes) in &mut doc.files {
-        if name.ends_with(".rm") {
-            *bytes = rms.next().unwrap();
-        }
-    }
-    doc
 }
 
 /// A driver over PDF document `doc`, made ready with a synthetic Info of `pages` US-letter pages

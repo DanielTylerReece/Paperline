@@ -35,6 +35,8 @@ zeroize.workspace = true
 serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
+# Image assets that end early (`export::asset`): MuPDF draws what is there and says nothing.
+png.workspace = true
 tracy-client = { workspace = true, optional = true }
 tracy-client-sys = { workspace = true, optional = true }
 tracing-tracy = { workspace = true, optional = true }
@@ -45,7 +47,6 @@ divan.workspace = true
 gungraun.workspace = true
 pl-testkit.workspace = true
 pl-format = { workspace = true, features = ["fixtures"] }
-png.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 

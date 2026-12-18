@@ -18,13 +18,13 @@
 )]
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mupdf::{Colorspace, Device, DisplayList, Document, ImageFormat, Matrix, Pixmap, Rect};
 
 use crate::error::RenderError;
-use crate::export::{ExportJob, ExportedFile, RgbaImage};
+use crate::export::place::{Output, Part, Whole, place_pages};
+use crate::export::{ExportJob, ExportedFile, Flaws, ImageCheck, RgbaImage};
 use crate::pens::PenRegistry;
 use crate::vector::device::ReplayStats;
 use crate::vector::layers::MAX_MASKS;
@@ -181,12 +181,12 @@ impl PageFormat {
 
 /// Writes every page of `job` as its own file beside `job.dest`: `<stem>-<NNN>.<ext>`, `NNN` the
 /// 1-based page number zero-padded to at least three digits (more when there are more pages).
-/// Each page is written as `<name>.part`, then `progress(done, total)` is called; `cancel` is
-/// checked before each page. Only once every page is written are the `.part` files renamed to
-/// their names, so cancelling or any failure leaves no new file and every file of a previous
-/// export as it was (its `.part` files are removed and the error returned,
-/// [`RenderError::Cancelled`] when cancelled). The source PDF is opened once, on the first page
-/// that draws it, with `job.password`.
+/// Each page is written to a new `.part` file, then `progress(done, total)` is called; `cancel` is
+/// checked before each page. Only once every page is written do the files get their names, and no
+/// file is ever replaced: when a page of `<stem>` exists the whole set is named `<stem> (2)-<NNN>`,
+/// or the next free number (`place::place_pages`). Cancelling or any failure leaves no new file
+/// (the error is returned, [`RenderError::Cancelled`] when cancelled). The source PDF is opened
+/// once, on the first page that draws it, with `job.password`.
 pub(crate) fn export_pages(
     job: &ExportJob,
     pens: &PenRegistry,
@@ -203,118 +203,53 @@ pub(crate) fn export_pages(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RenderError::MuPdf("the export destination has no file name".into()))?;
-    let dir = job.dest.parent().unwrap_or_else(|| Path::new(""));
     let total = u32::try_from(job.pages.len()).unwrap_or(u32::MAX);
     let digits = total.to_string().len().max(3);
-    // (name, its .part, approximated), in page order.
-    let mut parts: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
-    // The .part being written.
-    let mut pending: Option<PathBuf> = None;
-    let result = (|| {
-        let mut fonts = Fonts::new(&job.fonts);
-        let mut doc: Option<Document> = None;
-        for (i, page) in job.pages.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(RenderError::Cancelled);
-            }
-            let vp = build(page, pens)?;
-            if vp.needs_source() && doc.is_none() {
-                let src = job
-                    .source_pdf
-                    .as_deref()
-                    .ok_or_else(|| RenderError::MuPdf("source PDF missing".into()))?;
-                let password = job.password.as_ref().map(|p| p.as_str());
-                doc = Some(docs::open(src, password)?);
-            }
-            let n = i + 1;
-            let name = dir.join(format!("{stem}-{n:0digits$}.{}", format.extension()));
-            let mut tmp = name.clone().into_os_string();
-            tmp.push(".part");
-            let tmp = PathBuf::from(tmp);
-            pending = Some(tmp.clone());
-            let approximated = write_page(&vp, &mut fonts, doc.as_ref(), format, &tmp)?;
-            pending = None;
-            parts.push((name, tmp, approximated));
-            progress(u32::try_from(n).unwrap_or(u32::MAX), total);
+    // In page order; a part still here when the function returns early removes its file.
+    let mut parts: Vec<Whole> = Vec::new();
+    let mut flaws: Vec<Flaws> = Vec::new();
+    let mut images = ImageCheck::default();
+    let mut fonts = Fonts::new(&job.fonts);
+    let mut doc: Option<Document> = None;
+    for (i, page) in job.pages.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RenderError::Cancelled);
         }
-        commit(&parts)
-    })();
-    match result {
-        Ok(()) => Ok(parts
-            .into_iter()
-            .map(|(path, _, approximated)| ExportedFile { path, approximated })
-            .collect()),
-        Err(e) => {
-            for (_, tmp, _) in &parts {
-                let _ = std::fs::remove_file(tmp);
-            }
-            if let Some(tmp) = &pending {
-                let _ = std::fs::remove_file(tmp);
-            }
-            Err(e)
+        let vp = build(page, pens)?;
+        if vp.needs_source() && doc.is_none() {
+            let src = job
+                .source_pdf
+                .as_deref()
+                .ok_or_else(|| RenderError::MuPdf("source PDF missing".into()))?;
+            let password = job.password.as_ref().map(|p| p.as_str());
+            doc = Some(docs::open(src, password)?);
         }
+        let n = i + 1;
+        let name = format!("{stem}-{n:0digits$}.{}", format.extension());
+        let (part, mut file) = Part::create(&job.dest.with_file_name(name))?;
+        let written = write_page(&vp, &mut fonts, doc.as_ref(), format, &mut file);
+        let stats = file.checked(written)?;
+        flaws.push(Flaws::of(&vp, &stats, &mut images));
+        parts.push(part.complete(file)?);
+        progress(u32::try_from(n).unwrap_or(u32::MAX), total);
     }
+    let paths = place_pages(parts, &job.dest, format.extension(), digits)?;
+    Ok(paths
+        .into_iter()
+        .zip(flaws)
+        .map(|(path, flaws)| flaws.file(path))
+        .collect())
 }
 
-/// Renames each `.part` to its name. A name that exists is first moved aside to `<name>.prev`;
-/// if any step fails, the files renamed so far are put back as they were (best effort: the
-/// rollback's own failures are ignored) and the error is returned; on success the moved-aside
-/// files are removed. So a rename that fails midway leaves the previous export as it was
-/// (review, fix round 2).
-fn commit(parts: &[(PathBuf, PathBuf, bool)]) -> Result<(), RenderError> {
-    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
-    let mut failed: Option<std::io::Error> = None;
-    for (name, tmp, _) in parts {
-        let backup = if std::fs::symlink_metadata(name).is_ok() {
-            let mut aside = name.clone().into_os_string();
-            aside.push(".prev");
-            let aside = PathBuf::from(aside);
-            if let Err(e) = std::fs::rename(name, &aside) {
-                failed = Some(e);
-                break;
-            }
-            Some(aside)
-        } else {
-            None
-        };
-        if let Err(e) = std::fs::rename(tmp, name) {
-            if let Some(aside) = &backup {
-                let _ = std::fs::rename(aside, name);
-            }
-            failed = Some(e);
-            break;
-        }
-        done.push((name, backup));
-    }
-    match failed {
-        None => {
-            for aside in done.iter().filter_map(|(_, b)| b.as_ref()) {
-                let _ = std::fs::remove_file(aside);
-            }
-            Ok(())
-        }
-        Some(e) => {
-            for (name, backup) in done.iter().rev() {
-                let _ = std::fs::remove_file(name);
-                if let Some(aside) = backup {
-                    let _ = std::fs::rename(aside, name);
-                }
-            }
-            Err(e.into())
-        }
-    }
-}
-
-/// One page recorded and written to `path`: PNG at its dpi (eraser masks as deep as its raster
-/// allows), SVG with masks [`MAX_MASKS`] deep. True when the drawing is approximated
-/// (`RgbaImage::approximated`).
+/// One page recorded and written to `file`: PNG at its dpi (eraser masks as deep as its raster
+/// allows), SVG with masks [`MAX_MASKS`] deep; what the drawing did.
 fn write_page(
     vp: &VectorPage,
     fonts: &mut Fonts<'_>,
     doc: Option<&Document>,
     format: PageFormat,
-    path: &Path,
-) -> Result<bool, RenderError> {
+    file: &mut Output,
+) -> Result<ReplayStats, RenderError> {
     let stats = match format {
         PageFormat::Png(dpi) => {
             let scale = dpi as f32 / 72.0;
@@ -324,19 +259,17 @@ fn write_page(
             let mut pix = raster(&list, w, h, scale)?;
             let res = i32::try_from(dpi).unwrap_or(i32::MAX);
             pix.set_resolution(res, res);
-            let mut file = std::fs::File::create(path)?;
-            pix.write_to(&mut file, ImageFormat::PNG)?;
-            file.flush()?;
+            pix.write_to(file, ImageFormat::PNG)?;
             stats
         }
         PageFormat::Svg => {
             let (list, stats) = record(vp, fonts, doc, MAX_MASKS)?;
             let svg = list.to_svg(&Matrix::IDENTITY)?;
-            std::fs::write(path, svg)?;
+            file.write_all(svg.as_bytes())?;
             stats
         }
     };
-    Ok(vp.truncated || stats.approximated())
+    Ok(stats)
 }
 
 #[cfg(test)]

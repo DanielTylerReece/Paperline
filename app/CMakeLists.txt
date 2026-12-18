@@ -92,6 +92,10 @@ qt_target_qml_sources(paperline_ui
             qml/controls/PlShortcut.qml qml/controls/Gates.qml
 )
 
+# --- Task E15 fix round 3 (U1): the paths of file and folder dialogs, for every dialog of the app ---
+set_source_files_properties(qml/controls/DialogPath.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+qt_target_qml_sources(paperline_ui QML_FILES qml/controls/DialogPath.qml)
+
 # SET-02: English ships; app/i18n/paperline_en.ts carries the English plural forms. scripts/update-translations.sh
 # refreshes it; main.cpp loads :/i18n/paperline_<language>.qm. Qt 6.7+ form without a leading target (the target
 # form is the legacy signature Qt 7 removes); rcc depends on the .qm through the resource below.

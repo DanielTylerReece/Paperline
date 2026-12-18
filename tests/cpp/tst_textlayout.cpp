@@ -7,6 +7,7 @@
 #include <QtGui/QRawFont>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
+#include <QtTest/QSignalSpy>
 
 #include <algorithm>
 #include <array>
@@ -1102,6 +1103,81 @@ private slots:
         at96.layout(longText(600));
         QCOMPARE(tiny.lines().size(), at96.lines().size());
         QVERIFY(tiny.lines().size() < 600 / 2);
+    }
+
+    // Task E15: the export's typed-text blocks are laid out on the GUI thread by ExportLayoutPump,
+    // which hands the lines back to the waiting export (the test seam stands in for the export).
+    void export_pump_answers_queued_blocks()
+    {
+        ExportLayoutPump pump;
+        QSignalSpy laid(&pump, &ExportLayoutPump::laidOutChanged);
+        const std::uint64_t handle = paperline::bridge::seam_export_layout_request(
+            rust::Str("Synthetic export paragraph"));
+        if (handle == 0) {
+            QSKIP("built without the test seams");
+        }
+        QVERIFY(!paperline::bridge::seam_export_layout_answered(handle));
+        QCOMPARE(pump.pump(4), 1);
+        QCOMPARE(pump.laidOut(), 1);
+        QCOMPARE(laid.count(), 1);
+        QVERIFY(paperline::bridge::seam_export_layout_answered(handle));
+        QCOMPARE(pump.pump(4), 0);
+        QCOMPARE(laid.count(), 1);
+    }
+
+    void export_pump_says_when_the_layout_left_text_out()
+    {
+        // E15 review I9: the C++ layout has limits of its own (MAX_RUNS format ranges here), so the
+        // export learns of text only Qt's side cut.
+        ExportLayoutPump pump;
+        const std::string cut = QStringLiteral("a\t").repeated(131072).toStdString();
+        const std::uint64_t handle = paperline::bridge::seam_export_layout_request(rust::Str(cut));
+        if (handle == 0) {
+            QSKIP("built without the test seams");
+        }
+        const std::uint64_t whole
+            = paperline::bridge::seam_export_layout_request(rust::Str("Synthetic paragraph"));
+        QTRY_VERIFY(pump.pump(4) == 0);
+        QVERIFY(paperline::bridge::seam_export_layout_answered(handle));
+        QVERIFY(paperline::bridge::seam_export_layout_truncated(handle));
+        QVERIFY(paperline::bridge::seam_export_layout_answered(whole));
+        QVERIFY(!paperline::bridge::seam_export_layout_truncated(whole));
+    }
+
+    void export_pump_is_idle_without_requests()
+    {
+        ExportLayoutPump pump;
+        QVERIFY(!pump.active());
+        QCOMPARE(pump.pump(4), 0);
+        QCOMPARE(pump.laidOut(), 0);
+    }
+
+    void export_pump_lays_out_on_its_timer_while_active()
+    {
+        ExportLayoutPump pump;
+        QSignalSpy changed(&pump, &ExportLayoutPump::activeChanged);
+        pump.setActive(true);
+        QVERIFY(pump.active());
+        QCOMPARE(changed.count(), 1);
+        pump.setActive(true);
+        QCOMPARE(changed.count(), 1);
+        const std::uint64_t handle
+            = paperline::bridge::seam_export_layout_request(rust::Str("Synthetic timed paragraph"));
+        if (handle == 0) {
+            QSKIP("built without the test seams");
+        }
+        QTRY_VERIFY(paperline::bridge::seam_export_layout_answered(handle));
+        QCOMPARE(pump.laidOut(), 1);
+        pump.setActive(false);
+        QVERIFY(!pump.active());
+        QCOMPARE(changed.count(), 2);
+        // Inactive: a queued block waits.
+        const std::uint64_t waiting = paperline::bridge::seam_export_layout_request(
+            rust::Str("Synthetic waiting paragraph"));
+        QTest::qWait(50);
+        QVERIFY(!paperline::bridge::seam_export_layout_answered(waiting));
+        QCOMPARE(pump.pump(4), 1);
+        QVERIFY(paperline::bridge::seam_export_layout_answered(waiting));
     }
 
     void break_positions_match_the_committed_corpus();
