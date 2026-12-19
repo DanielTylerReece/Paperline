@@ -273,7 +273,10 @@ impl SettingsHandle {
         self.ask(Waiter::Flush, timeout)
     }
 
-    /// Stops the actor after it applied and saved everything queued before this call.
+    /// Stops the actor after it applied and saved everything queued before this call. It waits
+    /// without a limit, for that last apply and save (and a save already running): the closures
+    /// queued are short, the listeners never block, so only a write the kernel holds (a network
+    /// file system that stopped answering) can make it wait long.
     pub(crate) fn stop(&self) {
         {
             let mut waiting = lock(&self.shared.waiting);

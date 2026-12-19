@@ -292,7 +292,9 @@ impl Core {
     }
 
     /// Stops everything within about `budget` (P23: 500 ms): engine, pump, settings save, render
-    /// pool, runtime. Idempotent.
+    /// pool, runtime. Idempotent. One step has no limit of its own: `SettingsHandle::stop` waits for
+    /// the actor's last apply and save, which ends at once unless the kernel holds the write (a
+    /// network home folder that stopped answering); the exit then waits for it, as a save would.
     pub(crate) fn shutdown(&self, budget: Duration) {
         self.sync.shutdown();
         self.settings.flush(budget / 2);

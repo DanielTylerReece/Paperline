@@ -26,8 +26,6 @@ struct TestKeyring {
     inner: MemoryStore,
     fail_get: AtomicBool,
     fail_delete: AtomicBool,
-    /// Keys whose password the keyring refuses to delete (as `fail_delete` does for every key).
-    refuse_delete_of: Mutex<Vec<String>>,
     /// Keys whose password the keyring cannot delete (an error of that item; the keyring is open).
     broken: Mutex<Vec<String>>,
     delete_delay_ms: AtomicU64,
@@ -35,6 +33,9 @@ struct TestKeyring {
     gets: AtomicUsize,
     /// Deletes asked for (counted when they start).
     deletes: AtomicUsize,
+    /// Deletes answered (counted once the answer is decided, so a test that changes the keyring's
+    /// mood after seeing it never changes an answer still being made).
+    answered_deletes: AtomicUsize,
     /// Reads wait for `release` while this is set.
     hold_get: AtomicBool,
     release: tokio::sync::Notify,
@@ -73,22 +74,23 @@ impl SecretStore for TestKeyring {
         Box::pin(async move {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             TestKeyring::pause(&self.delete_delay_ms).await;
-            if self.fail_delete.load(Ordering::SeqCst)
-                || self.refuse_delete_of.lock().unwrap().contains(&key.scope)
-            {
-                return Err(SecretError::Locked);
-            }
-            if self.broken.lock().unwrap().contains(&key.scope) {
-                return Err(SecretError::Dbus("org.example.Broken".to_owned()));
-            }
-            self.inner.delete(key).await
+            let answer = if self.fail_delete.load(Ordering::SeqCst) {
+                Err(SecretError::Locked)
+            } else if self.broken.lock().unwrap().contains(&key.scope) {
+                Err(SecretError::Dbus("org.example.Broken".to_owned()))
+            } else {
+                self.inner.delete(key).await
+            };
+            self.answered_deletes.fetch_add(1, Ordering::SeqCst);
+            answer
         })
     }
     fn backend_name(&self) -> &str {
         self.inner.backend_name()
     }
+    /// The system keyring it stands for keeps what it stores (the memory store it uses does not).
     fn persistent(&self) -> bool {
-        self.inner.persistent()
+        true
     }
 }
 
@@ -206,8 +208,10 @@ impl SettingsAccess for TestSettings {
 struct Rig {
     rt: tokio::runtime::Runtime,
     fixture: SshFixture,
-    /// A second server with its own host key (the `Port::SwapAfterFirst` rig only).
+    /// A second server with its own host key (the `Port::SwapAfterFirst` and `Port::Switch` rigs).
     second: Option<SshFixture>,
+    /// `Port::Switch`: set, new connections reach the second server.
+    switch: Arc<AtomicBool>,
     settings: Arc<TestSettings>,
     secrets: Arc<TestKeyring>,
     core: Arc<DeviceCore>,
@@ -253,6 +257,9 @@ enum Port {
     /// A loopback forwarder: the first connection goes to the fixture, every later one to a
     /// second fixture with another host key (a key that changes between a peek and a sign-in).
     SwapAfterFirst,
+    /// A loopback forwarder to the fixture, or to a second fixture with another host key while
+    /// `Rig::switch` is set (two tablets, or a tablet update and its rollback).
+    Switch,
 }
 
 fn rig(network: Option<FakeNetwork>) -> Rig {
@@ -273,6 +280,7 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
     let settings = Arc::new(TestSettings::default());
     let secrets = Arc::new(TestKeyring::default());
     prepare(&settings, &secrets, &fixture, &rt);
+    let switch = Arc::new(AtomicBool::new(false));
     let (ssh_port, second) = match port {
         Port::Fixture => (fixture.addr().port(), None),
         Port::Fixed(port) => (port, None),
@@ -281,13 +289,22 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
             let port = rt.block_on(swap_after_first(fixture.addr(), second.addr()));
             (port, Some(second))
         }
+        Port::Switch => {
+            let second = rt.block_on(SshFixture::start(tree.path(), PASSWORD));
+            let port = rt.block_on(switchable(
+                fixture.addr(),
+                second.addr(),
+                Arc::clone(&switch),
+            ));
+            (port, Some(second))
+        }
     };
     let changes = Arc::new(AtomicUsize::new(0));
     let hook = Arc::new(Hook::default());
     let core = start_core(
         &rt,
         &settings,
-        &secrets,
+        secrets.clone(),
         network,
         ssh_port,
         dest.path(),
@@ -298,6 +315,7 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
         rt,
         fixture,
         second,
+        switch,
         settings,
         secrets,
         core,
@@ -314,7 +332,7 @@ fn build(network: Option<FakeNetwork>, port: Port, prepare: Prepare) -> Rig {
 fn start_core(
     rt: &tokio::runtime::Runtime,
     settings: &Arc<TestSettings>,
-    secrets: &Arc<TestKeyring>,
+    secrets: Arc<dyn SecretStore>,
     network: Option<FakeNetwork>,
     ssh_port: u16,
     dest: &std::path::Path,
@@ -325,7 +343,7 @@ fn start_core(
     let on_change_hook = Arc::clone(hook);
     let env = DeviceEnv {
         settings: settings.clone(),
-        secrets: secrets.clone(),
+        secrets,
         rt: rt.handle().clone(),
         on_change: Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -353,10 +371,20 @@ fn restart_from_file(r: &Rig) -> (Arc<DeviceCore>, Arc<TestSettings>) {
 }
 
 fn restart_with(r: &Rig, settings: &Arc<TestSettings>) -> Arc<DeviceCore> {
+    restart_with_keyring(r, settings, r.secrets.clone())
+}
+
+/// A restart over `settings` with the keyring `secrets` (a session without the system keyring
+/// keeps secrets in memory).
+fn restart_with_keyring(
+    r: &Rig,
+    settings: &Arc<TestSettings>,
+    secrets: Arc<dyn SecretStore>,
+) -> Arc<DeviceCore> {
     start_core(
         &r.rt,
         settings,
-        &r.secrets,
+        secrets,
         None,
         r.port,
         r.dest.path(),
@@ -386,6 +414,32 @@ async fn swap_after_first(first: std::net::SocketAddr, then: std::net::SocketAdd
         while let Ok((mut inbound, _)) = listener.accept().await {
             let target = if connections == 0 { first } else { then };
             connections += 1;
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A loopback port that forwards each new connection to `first`, or to `then` while `to_then` is
+/// set.
+async fn switchable(
+    first: std::net::SocketAddr,
+    then: std::net::SocketAddr,
+    to_then: Arc<AtomicBool>,
+) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = if to_then.load(Ordering::SeqCst) {
+                then
+            } else {
+                first
+            };
             tokio::spawn(async move {
                 if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
@@ -585,6 +639,10 @@ fn a_new_key_takes_over_the_stored_password() {
         Some(PASSWORD.as_bytes())
     );
     assert_eq!(r.fixture.auth_attempts(), 1);
+    assert!(
+        markers(&r).is_empty(),
+        "the password moved to the new key clears its marker"
+    );
 }
 
 #[test]
@@ -1372,7 +1430,7 @@ fn with_refused_markers(markers: String) -> Rig {
         }),
     );
     wait_until("the start's retry", || {
-        r.secrets.deletes.load(Ordering::SeqCst) == 1
+        r.secrets.answered_deletes.load(Ordering::SeqCst) == 1
     });
     r
 }
@@ -1403,7 +1461,7 @@ fn a_replaced_key_has_its_withdrawn_password_deleted() {
     r.core.check();
     wait(&r.core, "hostKeyChanged", |v| v.ssh == "hostKeyChanged");
     wait_until("the check's retry", || {
-        r.secrets.deletes.load(Ordering::SeqCst) == 1
+        r.secrets.answered_deletes.load(Ordering::SeqCst) == 1
     });
     r.secrets.fail_delete.store(false, Ordering::SeqCst);
     accept_shown(&r);
@@ -1434,10 +1492,11 @@ fn a_replaced_key_keeps_its_withdrawal_when_the_delete_fails() {
         v.message, "oldPasswordKept",
         "the removal has not happened: shown, with what helps now (Remove acts on the new key)"
     );
+    let new_key = format!("127.0.0.1 {}", r.fixture.fingerprint());
     assert_eq!(
         markers(&r),
-        [format!("127.0.0.1 {OLD_KEY}")],
-        "the marker stays"
+        [format!("127.0.0.1 {OLD_KEY}"), new_key.clone()],
+        "the marker stays, and the new key starts withdrawn: nothing was moved to it"
     );
     assert!(stored_password(&r, OLD_KEY).is_some());
     assert_eq!(
@@ -1450,11 +1509,23 @@ fn a_replaced_key_keeps_its_withdrawal_when_the_delete_fails() {
         reads,
         "the withdrawn password is never read"
     );
-    // A later check goes on with the new key (no password for it), the old one untouched.
+    // A later check goes on with the new key: what the keyring may hold for it is deleted first,
+    // which the keyring still refuses. The old password stays untouched and unused.
+    r.core.check();
+    let v = wait(&r.core, "the check", |v| {
+        v.ssh == "notChecked" && v.message == "keyringNotChanged"
+    });
+    assert!(!v.has_password);
+    assert_eq!(markers(&r), [format!("127.0.0.1 {OLD_KEY}"), new_key]);
+    assert_eq!(r.fixture.auth_attempts(), 0);
+    assert_eq!(r.secrets.gets.load(Ordering::SeqCst), reads);
+    // Once the keyring deletes again, both go, and the new key's password is asked for.
+    r.secrets.fail_delete.store(false, Ordering::SeqCst);
     r.core.check();
     let v = wait(&r.core, "passwordNeeded", |v| v.message == "passwordNeeded");
     assert_eq!(v.ssh, "authNeeded");
-    assert_eq!(markers(&r), [format!("127.0.0.1 {OLD_KEY}")]);
+    wait_until("the markers", || markers(&r).is_empty());
+    assert_eq!(stored_password(&r, OLD_KEY), None);
     assert_eq!(r.fixture.auth_attempts(), 0);
 }
 
@@ -1470,12 +1541,9 @@ fn a_marker_goes_only_with_its_delete() {
     )
     .unwrap();
     let fingerprint = r.fixture.fingerprint();
-    // Then it refuses only the current key's delete.
-    r.secrets
-        .refuse_delete_of
-        .lock()
-        .unwrap()
-        .push(fingerprint.clone());
+    // Then it is open, and cannot delete only the current key's password (an error of that item:
+    // a locked keyring would not be asked for the older delete at once, G29 Minor 4).
+    r.secrets.broken.lock().unwrap().push(fingerprint.clone());
     r.secrets.fail_delete.store(false, Ordering::SeqCst);
     r.core.remove_password();
     wait(&r.core, "keyringNotChanged", |v| {
@@ -1706,7 +1774,14 @@ fn old_key_waits() -> Rig {
     wait(&r.core, "oldPasswordKept", |v| {
         v.message == "oldPasswordKept"
     });
-    assert_eq!(markers(&r), [format!("127.0.0.1 {OLD_KEY}")]);
+    assert_eq!(
+        markers(&r),
+        [
+            format!("127.0.0.1 {OLD_KEY}"),
+            format!("127.0.0.1 {}", r.fixture.fingerprint())
+        ],
+        "the new key starts withdrawn: nothing was moved to it"
+    );
     r
 }
 
@@ -1747,18 +1822,22 @@ fn a_check_retries_an_old_keys_delete_and_settles_the_message() {
 #[test]
 fn a_start_with_a_working_keyring_deletes_what_still_waits() {
     let r = old_key_waits();
-    r.rt.block_on(
-        r.secrets
-            .set(&key(&r.fixture.fingerprint()), password(PASSWORD)),
-    )
-    .unwrap();
+    // The user gives the new key's password: the keyring stores it, and still refuses deletes.
+    r.core.set_password(password(PASSWORD));
+    wait(&r.core, "reachable", |v| v.ssh == "reachable");
+    assert_eq!(markers(&r), [format!("127.0.0.1 {OLD_KEY}")]);
     r.secrets.fail_delete.store(false, Ordering::SeqCst);
+    let attempts = r.fixture.auth_attempts();
     let (core, settings) = restart_from_file(&r);
     wait(&core, "the stored password", |v| v.has_password);
     wait_until("the old marker", || settings.saved(MARKER_KEY).is_empty());
     assert_eq!(stored_password(&r, OLD_KEY), None);
     assert_eq!(core.view().message, "");
-    assert_eq!(r.fixture.auth_attempts(), 0, "nothing reaches the tablet");
+    assert_eq!(
+        r.fixture.auth_attempts(),
+        attempts,
+        "nothing reaches the tablet"
+    );
 }
 
 #[test]
@@ -1899,6 +1978,390 @@ fn a_full_command_queue_says_so() {
     r.core.check();
     let v = wait(&r.core, "the check", |v| v.ssh == "authNeeded");
     assert_eq!(v.message, "passwordNeeded");
+}
+
+// ---- G29 fix round 1 (m1-task-G29-review.md: C1, I1, I2, Minors 1, 3, 4, 5).
+
+/// C1: a session whose keyring keeps nothing after it (no Secret Service: memory) cannot delete
+/// from the system keyring, so it never clears a marker, and it never stands in the way of a
+/// password given for the session.
+#[test]
+fn a_session_without_the_system_keyring_keeps_a_removal_for_the_next() {
+    // Session 1: the system keyring refuses the delete; the removal is saved.
+    let r = reachable();
+    let fingerprint = r.fixture.fingerprint();
+    let marker = refuse_removal(&r);
+    assert_eq!(r.settings.saved(MARKER_KEY), marker);
+    // Session 2: no Secret Service; the app keeps secrets in memory for this session.
+    let second = Arc::new(r.settings.reread());
+    let core = restart_with_keyring(&r, &second, Arc::new(MemoryStore::new()));
+    core.check();
+    let v = wait(&core, "the check's end", |v| {
+        matches!(v.ssh, "authNeeded" | "reachable")
+    });
+    assert_eq!(v.message, "passwordNeeded");
+    assert!(!v.has_password);
+    assert_eq!(second.saved(MARKER_KEY), marker, "the removal still waits");
+    // A password given for this session is used, every time, then removed.
+    core.set_password(password(PASSWORD));
+    wait(&core, "reachable", |v| v.ssh == "reachable");
+    core.check();
+    wait(&core, "reachable again", |v| {
+        v.ssh == "reachable" && r.fixture.auth_attempts() == 3
+    });
+    core.remove_password();
+    wait(&core, "the removal", |v| !v.has_password);
+    assert_eq!(second.saved(MARKER_KEY), marker, "the removal still waits");
+    let attempts = r.fixture.auth_attempts();
+    // Session 3: the system keyring is back and still holds the removed password.
+    let third = Arc::new(second.reread());
+    let core = restart_with(&r, &third);
+    let v = core.view();
+    assert_eq!(
+        (v.has_password, v.message),
+        (true, "keyringNotChanged"),
+        "shown as a removal that has not happened, not as a stored password"
+    );
+    core.check();
+    let v = wait(&core, "the check", |v| {
+        v.ssh == "notChecked" && v.message == "keyringNotChanged"
+    });
+    assert!(v.has_password);
+    assert_eq!(r.fixture.auth_attempts(), attempts, "never used");
+    r.secrets.fail_delete.store(false, Ordering::SeqCst);
+    core.check();
+    let v = wait(&core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert!(!v.has_password);
+    assert_eq!(stored_password(&r, &fingerprint), None);
+    assert_eq!(r.fixture.auth_attempts(), attempts, "never used");
+    wait_until("the cleared marker", || third.saved(MARKER_KEY).is_empty());
+}
+
+/// I1: settings that were lost (damaged, deleted or reset: the bridge tests the files) take the
+/// markers with them; a key confirmed again never uses what the keyring still holds for it.
+#[test]
+fn a_key_confirmed_after_the_settings_were_lost_never_uses_a_leftover() {
+    let r = build(
+        None,
+        Port::Fixture,
+        Box::new(|settings, secrets, fixture, rt| {
+            // Only the address was entered again; the keyring still holds the removed password.
+            settings.set_str("tablet.address", "127.0.0.1");
+            rt.block_on(secrets.set(&key(&fixture.fingerprint()), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    r.core.check();
+    wait(&r.core, "hostKeyUnknown", |v| v.ssh == "hostKeyUnknown");
+    accept_shown(&r);
+    let v = wait(&r.core, "the check's end", |v| {
+        matches!(v.ssh, "authNeeded" | "reachable")
+    });
+    assert_eq!(v.message, "passwordNeeded", "{v:?}");
+    assert_eq!(r.fixture.auth_attempts(), 0, "the leftover was never sent");
+    assert_eq!(stored_password(&r, &r.fixture.fingerprint()), None);
+    assert!(markers(&r).is_empty());
+}
+
+/// I1: a key change whose move failed (a locked keyring) leaves the old key's password marked, so
+/// a Remove on the new key and the old key's return never make it usable again.
+#[test]
+fn a_failed_move_never_leaves_the_old_keys_password_usable() {
+    let r = build(
+        None,
+        Port::Switch,
+        Box::new(|settings, secrets, fixture, rt| {
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", &fixture.fingerprint());
+            rt.block_on(secrets.set(&key(&fixture.fingerprint()), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    let first = r.fixture.fingerprint();
+    let second = r.second.as_ref().unwrap().fingerprint();
+    let attempts = || r.fixture.auth_attempts() + r.second.as_ref().unwrap().auth_attempts();
+    wait(&r.core, "the stored password", |v| v.has_password);
+    r.core.check();
+    wait(&r.core, "reachable", |v| v.ssh == "reachable");
+    assert_eq!(attempts(), 1);
+    // The tablet shows another key while the keyring is locked: nothing can be moved.
+    r.switch.store(true, Ordering::SeqCst);
+    r.secrets.fail_get.store(true, Ordering::SeqCst);
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.core.check();
+    wait(&r.core, "hostKeyChanged", |v| v.ssh == "hostKeyChanged");
+    accept_shown(&r);
+    wait(&r.core, "the accept's check", |v| {
+        v.ssh == "notChecked"
+            && v.host_key_fingerprint == second
+            && matches!(v.message, "keyringNotChanged" | "keyringLocked")
+    });
+    // The user removes the password: Remove acts on the new key; the keyring still refuses.
+    let answered = r.secrets.answered_deletes.load(Ordering::SeqCst);
+    r.core.remove_password();
+    wait_until("the removal's delete", || {
+        r.secrets.answered_deletes.load(Ordering::SeqCst) > answered
+    });
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    // The first key comes back (a second tablet, or an update rolled back); reads work again.
+    r.switch.store(false, Ordering::SeqCst);
+    r.secrets.fail_get.store(false, Ordering::SeqCst);
+    r.core.check();
+    wait(&r.core, "hostKeyChanged", |v| {
+        v.ssh == "hostKeyChanged" && v.host_key_fingerprint == first
+    });
+    accept_shown(&r);
+    wait(&r.core, "the accept", |v| {
+        v.ssh == "notChecked" && v.host_key_fingerprint == first
+    });
+    r.core.check();
+    let v = wait(&r.core, "the check's end", |v| {
+        v.ssh == "reachable" || (v.ssh == "notChecked" && v.message == "keyringNotChanged")
+    });
+    assert_eq!(v.ssh, "notChecked", "{v:?}");
+    assert_eq!(attempts(), 1, "the old key's password was never sent again");
+    assert!(stored_password(&r, &first).is_some());
+    // Once the keyring deletes again, it goes, and the password is asked for.
+    r.secrets.fail_delete.store(false, Ordering::SeqCst);
+    r.core.check();
+    let v = wait(&r.core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert!(!v.has_password);
+    assert_eq!(stored_password(&r, &first), None);
+    assert_eq!(attempts(), 1);
+}
+
+/// The lane waits (an unlock prompt for another key's delete) while the user asks for `ask`; the
+/// app is quit before the keyring answers. Returns the core of the next start.
+fn quit_while_the_lane_waits(r: &Rig, ask: impl FnOnce(&Arc<DeviceCore>)) -> Arc<DeviceCore> {
+    r.settings.set_str(MARKER_KEY, "192.0.2.9 SHA256:seed9");
+    r.secrets.delete_delay_ms.store(3_000, Ordering::SeqCst);
+    let deletes = r.secrets.deletes.load(Ordering::SeqCst);
+    r.core.check();
+    wait_until("the retried delete", || {
+        r.secrets.deletes.load(Ordering::SeqCst) == deletes + 1
+    });
+    ask(&r.core);
+    let (core, _) = restart_from_file(r);
+    r.secrets.delete_delay_ms.store(0, Ordering::SeqCst);
+    core
+}
+
+/// I2: a Remove is recorded when the user asks, not when the lane reaches it.
+#[test]
+fn a_removal_asked_while_the_lane_waits_survives_a_quit() {
+    let r = reachable();
+    let core = quit_while_the_lane_waits(&r, |core| core.remove_password());
+    let attempts = r.fixture.auth_attempts();
+    let v = core.view();
+    assert_eq!((v.has_password, v.message), (true, "keyringNotChanged"));
+    core.check();
+    let v = wait(&core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert!(!v.has_password);
+    assert_eq!(r.fixture.auth_attempts(), attempts, "never used");
+    assert_eq!(stored_password(&r, &r.fixture.fingerprint()), None);
+}
+
+/// I2: so is a Forget, as far as the password goes (the key itself is forgotten when the lane
+/// reaches the command).
+#[test]
+fn a_forget_asked_while_the_lane_waits_survives_a_quit() {
+    let r = reachable();
+    let core = quit_while_the_lane_waits(&r, |core| core.forget_host_key());
+    let attempts = r.fixture.auth_attempts();
+    let v = core.view();
+    assert_eq!((v.has_password, v.message), (true, "keyringNotChanged"));
+    core.check();
+    wait(&core, "passwordNeeded", |v| v.message == "passwordNeeded");
+    assert_eq!(r.fixture.auth_attempts(), attempts, "never used");
+}
+
+/// I2: a password stored by a command queued before the Remove does not take the recorded
+/// removal back: quitting before the lane reaches the Remove keeps it.
+#[test]
+fn a_password_stored_before_a_removal_does_not_cancel_it() {
+    let r = reachable();
+    let reads = r.secrets.gets.load(Ordering::SeqCst);
+    r.secrets.hold_get.store(true, Ordering::SeqCst);
+    r.core.check();
+    wait_until("the check's read", || {
+        r.secrets.gets.load(Ordering::SeqCst) == reads + 1
+    });
+    // Both wait behind the check: a new password, then the removal.
+    r.core.set_password(password(PASSWORD));
+    r.core.remove_password();
+    r.secrets.release.notify_one();
+    // The new password was stored, and the check after it waits for the keyring again.
+    wait_until("the next read", || {
+        r.secrets.gets.load(Ordering::SeqCst) == reads + 2
+    });
+    let (core, _) = restart_from_file(&r);
+    let v = core.view();
+    assert_eq!((v.has_password, v.message), (true, "keyringNotChanged"));
+    r.secrets.hold_get.store(false, Ordering::SeqCst);
+    r.secrets.release.notify_one();
+    wait(&r.core, "the removal", |v| !v.has_password);
+}
+
+/// Minor 1: `withdrawalNotSaved` stays while it is true, whatever else a check or a discovery
+/// says (only a key waiting for confirmation goes first).
+#[test]
+fn an_unsaved_removal_stays_shown_over_other_messages() {
+    let r = build(
+        Some(lan()),
+        Port::Fixture,
+        Box::new(|settings, secrets, fixture, rt| {
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", &fixture.fingerprint());
+            rt.block_on(secrets.set(&key(&fixture.fingerprint()), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    wait(&r.core, "the stored password", |v| v.has_password);
+    r.settings.fail_saves.store(true, Ordering::SeqCst);
+    refuse_removal(&r);
+    wait(&r.core, "withdrawalNotSaved", |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    // The tablet is asleep.
+    r.settings.set_str("tablet.address", "127.0.0.2");
+    r.core.address_changed();
+    let answered = r.secrets.answered_deletes.load(Ordering::SeqCst);
+    r.core.check();
+    wait_until("the check's retry", || {
+        r.secrets.answered_deletes.load(Ordering::SeqCst) > answered
+    });
+    wait(&r.core, "withdrawalNotSaved", |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    stays(&r.core, Duration::from_millis(300), |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    // A discovery clears the message as it starts, and finds nothing.
+    r.core.discover();
+    assert_eq!(r.core.view().message, "withdrawalNotSaved");
+    wait(&r.core, "the discovery's end", |v| v.state == "notFound");
+    let v = wait(&r.core, "withdrawalNotSaved", |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    assert!(v.has_password);
+}
+
+/// Minor 1: a Backup clears the message as it starts; an unsaved removal of an earlier key's
+/// password comes back at once, and after the backup's end.
+#[test]
+fn a_backup_keeps_an_unsaved_removal_shown() {
+    let r = build(
+        None,
+        Port::Fixture,
+        Box::new(|settings, secrets, _, rt| {
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", OLD_KEY);
+            rt.block_on(secrets.set(&key(OLD_KEY), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    wait(&r.core, "the stored password", |v| v.has_password);
+    r.core.check();
+    wait(&r.core, "hostKeyChanged", |v| v.ssh == "hostKeyChanged");
+    // The password moves to the new key; the old copy cannot be deleted, nor its marker saved.
+    r.secrets.fail_delete.store(true, Ordering::SeqCst);
+    r.settings.fail_saves.store(true, Ordering::SeqCst);
+    accept_shown(&r);
+    wait(&r.core, "reachable", |v| v.ssh == "reachable");
+    wait(&r.core, "withdrawalNotSaved", |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    r.core.backup();
+    assert_eq!(r.core.view().message, "withdrawalNotSaved");
+    let v = wait(&r.core, "backup end", backup_ended);
+    assert_eq!(v.backup_state, "verified");
+    let v = wait(&r.core, "withdrawalNotSaved", |v| {
+        v.message == "withdrawalNotSaved"
+    });
+    assert_eq!(v.backup_state, "verified");
+}
+
+/// Minor 1: a removed password the keyring still holds is never shown as stored without the
+/// message that says so (here after a check of a sleeping tablet).
+#[test]
+fn a_removed_password_is_never_shown_as_stored_without_its_message() {
+    let r = reachable();
+    refuse_removal(&r);
+    r.settings.set_str("tablet.address", "127.0.0.2");
+    r.core.address_changed();
+    let answered = r.secrets.answered_deletes.load(Ordering::SeqCst);
+    r.core.check();
+    wait_until("the check's retry", || {
+        r.secrets.answered_deletes.load(Ordering::SeqCst) > answered
+    });
+    let v = wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    assert!(v.has_password);
+    stays(&r.core, Duration::from_millis(300), |v| {
+        v.message == "keyringNotChanged"
+    });
+}
+
+/// Minor 3: the start tries no pending delete unless the keyring gave a password back: a locked
+/// keyring answers a search without a match too, and a delete would show its unlock prompt with
+/// nobody having asked for anything.
+#[test]
+fn the_start_asks_the_keyring_for_no_delete_without_a_password_read() {
+    let r = build(
+        None,
+        Port::Fixture,
+        Box::new(|settings, secrets, fixture, rt| {
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", &fixture.fingerprint());
+            settings.set_str(MARKER_KEY, &format!("127.0.0.1 {OLD_KEY}"));
+            rt.block_on(secrets.set(&key(OLD_KEY), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    wait_until("the start's read", || {
+        r.secrets.gets.load(Ordering::SeqCst) == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.secrets.deletes.load(Ordering::SeqCst), 0);
+    // The user's first command may ask.
+    r.core.check();
+    wait_until("the old marker", || markers(&r).is_empty());
+}
+
+/// Minor 4: a keyring that has just refused a delete as locked is not asked for an older one at
+/// once (each ask may be another unlock prompt).
+#[test]
+fn a_locked_keyring_is_not_asked_again_for_an_older_delete() {
+    let r = with_refused_markers(seeded(8).join(";"));
+    let deletes = r.secrets.deletes.load(Ordering::SeqCst);
+    r.core.remove_password();
+    wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.secrets.deletes.load(Ordering::SeqCst), deletes + 1);
+}
+
+/// Minor 5: a removal that cannot be recorded (too many waiting) is said before the keyring
+/// answers: quitting during its unlock prompt would lose it.
+#[test]
+fn a_removal_that_cannot_be_recorded_says_so_before_the_keyring_answers() {
+    let r = with_refused_markers(seeded(64).join(";"));
+    r.secrets.delete_delay_ms.store(1_500, Ordering::SeqCst);
+    let deletes = r.secrets.deletes.load(Ordering::SeqCst);
+    r.core.remove_password();
+    wait_until("the delete", || {
+        r.secrets.deletes.load(Ordering::SeqCst) == deletes + 1
+    });
+    assert_eq!(r.core.view().message, "withdrawalsFull");
+    let v = wait(&r.core, "the refusal", |v| {
+        r.secrets.answered_deletes.load(Ordering::SeqCst) > deletes
+            && v.message == "withdrawalsFull"
+    });
+    assert!(v.has_password);
 }
 
 /// Captures every tracing event and span, with its target and fields, for the whole test process
