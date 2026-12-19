@@ -748,6 +748,7 @@ fn a_search_index_that_keeps_changing_fails_and_says_so() {
     let v = wait(&r.core, "backup end", backup_ended);
     assert_eq!((v.backup_state, v.message), ("failed", "mismatch"));
     assert_eq!(v.backup_changed, ["changedSearchIndex"]);
+    assert_eq!(v.backup_pass, 0, "no pass once the backup has ended");
     let shown = shown.lock().unwrap().clone();
     for pass in 1..=3 {
         assert!(shown.contains(&("rechecking", pass)), "{shown:?}");
@@ -756,7 +757,7 @@ fn a_search_index_that_keeps_changing_fails_and_says_so() {
     assert!(
         shown
             .iter()
-            .all(|(phase, pass)| (*pass > 0) == matches!(*phase, "rechecking" | "recopying")),
+            .all(|(phase, pass)| *pass == 0 || matches!(*phase, "rechecking" | "recopying")),
         "a pass only during the retry passes: {shown:?}"
     );
     *r.hook.action.lock().unwrap() = None;

@@ -1826,6 +1826,7 @@ impl DeviceCore {
             v.backup_state = state;
             v.message = message;
             v.backup_changed = changed;
+            v.backup_pass = 0;
             if let Some(path) = path {
                 v.backup_path = path;
                 v.backup_done = v.backup_total;

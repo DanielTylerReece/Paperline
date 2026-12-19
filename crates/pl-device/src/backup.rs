@@ -270,6 +270,7 @@ pub async fn backup(
         progress,
         cancel: &cancel,
         estimate,
+        hash_buf: std::sync::Mutex::new(None),
     };
     match job.run(&info, &taken).await {
         Ok(receipt) => {
@@ -430,6 +431,13 @@ struct Job<'a> {
     progress: &'a (dyn Fn(BackupProgress) + Send + Sync),
     cancel: &'a CancellationToken,
     estimate: u64,
+    /// The verify buffer ([`BUF`]), made once before the copy and lent to each verify. One
+    /// buffer for the whole backup keeps the read-back's memory flat; made at that one sequential
+    /// point, its cost does not depend on what the concurrent copies left in the heap (a fresh
+    /// zeroed buffer per verify cost the `backup_backup_changed` bench case up to about 130,000
+    /// instructions more or less from run to run, as calloc did or did not have to clear reused
+    /// memory).
+    hash_buf: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 /// The progress of one phase, or of one step of the retry passes' shared figure, fed by the
@@ -568,6 +576,7 @@ impl Job<'_> {
         manifest::check_space(listed, have)?;
         let files_dir = self.dir.join(FILES);
         make_private_dir(&files_dir, false).await?;
+        self.lend_back(vec![0u8; BUF]);
         let all: Vec<usize> = (0..entries.len()).collect();
         let copying = Meter::start(self.progress, BackupPhase::Copying, self.estimate);
         self.copy_files(&files_dir, &mut entries, &all, &copying, false)
@@ -1099,7 +1108,12 @@ impl Job<'_> {
             .collect();
         let (sender, mut results) = tokio::sync::mpsc::unbounded_channel();
         let stop = self.cancel.clone();
-        let buf = vec![0u8; BUF];
+        let buf = self
+            .hash_buf
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|| vec![0u8; BUF]);
         let job = tokio::task::spawn_blocking(move || hash_copies(paths, buf, &stop, &sender));
         for index in copied {
             let next = guard(self.cancel, async {
@@ -1120,9 +1134,18 @@ impl Job<'_> {
             meter.count(entry.size);
             meter.file_done();
         }
-        job.await
+        let buf = job
+            .await
             .map_err(|_| DeviceError::invalid("the hashing task stopped"))?;
+        self.lend_back(buf);
         Ok(())
+    }
+
+    /// Keeps `buf` as the verify buffer for the next verify.
+    fn lend_back(&self, buf: Vec<u8>) {
+        if let Ok(mut slot) = self.hash_buf.lock() {
+            *slot = Some(buf);
+        }
     }
 
     fn report(&self, phase: BackupPhase, done: u64, total: u64) {
@@ -1357,24 +1380,25 @@ fn is_path_conflict(error: &std::io::Error) -> bool {
     )
 }
 
-/// The verify phase's one blocking-pool job: hashes every copied file in order with one reused
-/// buffer and sends each result back. It runs once per backup, plus once per retry pass (G46)
-/// when files changed, which lets the `backup_backup` bench case, where none does, count it
-/// (`worker: "*::backup::hash_copies"`; bench-gate checks "exactly once" with `cargo xtask
-/// worker-calls`); `#[inline(never)]` keeps its symbol. It stops at a cancel or when the receiving
-/// side has gone (an error ended the verify phase).
+/// The verify phase's one blocking-pool job: hashes every copied file in order with the backup's
+/// one buffer, sends each result back, and returns the buffer. It runs once per backup, plus once
+/// per retry pass (G46) when files changed, which lets the `backup_backup` bench case, where none
+/// does, count it (`worker: "*::backup::hash_copies"`; bench-gate checks "exactly once" with
+/// `cargo xtask worker-calls`); `#[inline(never)]` keeps its symbol. It stops at a cancel or when
+/// the receiving side has gone (an error ended the verify phase).
 #[inline(never)]
 fn hash_copies(
     paths: Vec<PathBuf>,
     mut buf: Vec<u8>,
     cancel: &CancellationToken,
     results: &tokio::sync::mpsc::UnboundedSender<std::io::Result<[u8; 32]>>,
-) {
+) -> Vec<u8> {
     for path in paths {
         if cancel.is_cancelled() || results.send(hash_file(&path, &mut buf)).is_err() {
-            return;
+            break;
         }
     }
+    buf
 }
 
 fn hash_file(path: &Path, buf: &mut [u8]) -> std::io::Result<[u8; 32]> {
