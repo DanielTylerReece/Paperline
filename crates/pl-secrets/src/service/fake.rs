@@ -98,6 +98,10 @@ pub(super) struct FakeItem {
 pub(super) struct FakeState {
     pub(super) items: Vec<FakeItem>,
     pub(super) locked: bool,
+    /// While locked, `SearchItems` finds nothing at all, as KeePassXC answers for a database that is
+    /// not unlocked (also after the user cancelled its unlock dialog), instead of listing the
+    /// matches as locked items (KWallet, GNOME Keyring).
+    pub(super) hide_locked: bool,
     pub(super) answer: PromptAnswer,
     pub(super) default_alias: bool,
     pub(super) sessions: Vec<String>,
@@ -129,6 +133,7 @@ impl Default for FakeState {
         FakeState {
             items: Vec::new(),
             locked: false,
+            hide_locked: false,
             answer: PromptAnswer::Accept,
             default_alias: true,
             sessions: Vec::new(),
@@ -249,7 +254,7 @@ impl Service {
         let found: Vec<OwnedObjectPath> = s
             .items
             .iter()
-            .filter(|i| matches(i, &attributes))
+            .filter(|i| matches(i, &attributes) && !(s.locked && s.hide_locked))
             .map(|i| path(&i.path))
             .collect();
         if s.locked {

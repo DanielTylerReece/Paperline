@@ -471,22 +471,55 @@ impl SecretService {
 
     /// Deletes every item matching `key`, in rounds: search, then delete up to `MAX_ITEMS` of what
     /// was found, until a search finds nothing. More than one item matches only on a keyring that
-    /// kept duplicates. After `MAX_DELETE_ROUNDS` rounds (1,024 items) a key that still matches is
-    /// `LimitsExceeded`: the call stays bounded, and `Ok` always means no matching item remains.
-    async fn delete_once(&self, key: &SecretKey) -> Result<(), Fail> {
+    /// kept duplicates. A search that finds nothing proves nothing while the default collection is
+    /// locked: a locked database may hide its items from a search (KeePassXC answers so, also after
+    /// the user cancelled its unlock dialog). So the collection is then unlocked (`may_hide_items`)
+    /// and searched again. After `MAX_DELETE_ROUNDS` rounds (1,024 items) a key that still matches
+    /// is `LimitsExceeded`: the call stays bounded, and `Ok` always means no matching item remains
+    /// in an unlocked collection.
+    async fn delete_once(&self, state: &mut State, key: &SecretKey) -> Result<(), Fail> {
+        let mut unlocked_once = false;
         for _ in 0..MAX_DELETE_ROUNDS {
             let (unlocked, locked) = self.search(key).await?;
             if unlocked.is_empty() && locked.is_empty() {
+                if self.may_hide_items(state, &mut unlocked_once).await? {
+                    continue;
+                }
                 return Ok(());
             }
             self.delete_batch(unlocked, locked).await?;
         }
         let (unlocked, locked) = self.search(key).await?;
-        if unlocked.is_empty() && locked.is_empty() {
-            Ok(())
-        } else {
-            Err(Fail::Fatal(limits_exceeded()))
+        if !unlocked.is_empty() || !locked.is_empty() {
+            return Err(Fail::Fatal(limits_exceeded()));
         }
+        let path = self.collection(state).await?;
+        if self.collection_locked(&path).await? {
+            Err(Fail::Fatal(SecretError::Locked))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// After a search that found nothing: `false` when the default collection is unlocked (nothing
+    /// matches); when it is locked, it is unlocked through a prompt, once per `delete`, and `true`
+    /// (search again). A prompt dismissed or unanswered, or a collection still locked after one, is
+    /// `Locked`, never "nothing there".
+    async fn may_hide_items(
+        &self,
+        state: &mut State,
+        unlocked_once: &mut bool,
+    ) -> Result<bool, Fail> {
+        let path = self.collection(state).await?;
+        if !self.collection_locked(&path).await? {
+            return Ok(false);
+        }
+        if *unlocked_once {
+            return Err(Fail::Fatal(SecretError::Locked));
+        }
+        *unlocked_once = true;
+        self.unlock(std::slice::from_ref(&path)).await?;
+        Ok(true)
     }
 
     /// Deletes up to `MAX_ITEMS` of the found items, unlocking the locked ones among them first.
@@ -553,10 +586,10 @@ impl SecretStore for SecretService {
     fn delete<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
         Box::pin(async move {
             let mut state = self.state.lock().await;
-            match self.delete_once(key).await {
+            match self.delete_once(&mut state, key).await {
                 Err(Fail::Stale) => {
                     *state = State::default();
-                    self.delete_once(key).await.map_err(fatal)
+                    self.delete_once(&mut state, key).await.map_err(fatal)
                 }
                 other => other.map_err(fatal),
             }
@@ -791,6 +824,91 @@ mod tests {
             b"token"
         );
         assert_eq!(state.lock().unwrap().prompts_shown, 1);
+    }
+
+    /// I3 (G29 fix round 1): a locked database that hides its items from a search (KeePassXC) is
+    /// not taken for one that holds nothing: the delete asks for it to be unlocked, and refuses
+    /// while it stays locked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_in_a_locked_database_that_hides_its_items_is_refused() {
+        let (bus, _server, state) = fake(FakeState {
+            hide_locked: true,
+            answer: PromptAnswer::Dismiss,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let k = key(SecretKind::SshPassword, "SHA256:abc");
+        store
+            .set(&k, Secret::new(b"password".to_vec()))
+            .await
+            .unwrap();
+        state.lock().unwrap().locked = true;
+        assert_eq!(store.delete(&k).await.unwrap_err(), SecretError::Locked);
+        let s = state.lock().unwrap();
+        assert_eq!(s.items.len(), 1, "nothing was deleted");
+        assert_eq!(s.prompts_shown, 1, "the user was asked to unlock it once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hidden_item_is_deleted_once_its_database_is_unlocked() {
+        let (bus, _server, state) = fake(FakeState {
+            hide_locked: true,
+            ..FakeState::default()
+        })
+        .await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        let k = key(SecretKind::SshPassword, "SHA256:abc");
+        store
+            .set(&k, Secret::new(b"password".to_vec()))
+            .await
+            .unwrap();
+        state.lock().unwrap().locked = true;
+        store.delete(&k).await.unwrap();
+        let s = state.lock().unwrap();
+        assert!(s.items.is_empty());
+        assert_eq!(s.prompts_shown, 1);
+    }
+
+    /// Nothing found in a locked collection is no proof either: the answer waits for the unlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_nothing_in_a_locked_collection_needs_it_unlocked() {
+        for (answer, expected, prompts) in [
+            (PromptAnswer::Dismiss, Err(SecretError::Locked), 1),
+            (PromptAnswer::Accept, Ok(()), 1),
+        ] {
+            let (bus, _server, state) = fake(FakeState {
+                locked: true,
+                answer,
+                ..FakeState::default()
+            })
+            .await;
+            let store = SecretService::connect(Some(bus.address.as_str()))
+                .await
+                .unwrap();
+            let deleted = store
+                .delete(&key(SecretKind::SshPassword, "SHA256:abc"))
+                .await;
+            assert_eq!(deleted, expected);
+            assert_eq!(state.lock().unwrap().prompts_shown, prompts);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_nothing_in_an_unlocked_collection_is_ok_without_a_prompt() {
+        let (bus, _server, state) = fake(FakeState::default()).await;
+        let store = SecretService::connect(Some(bus.address.as_str()))
+            .await
+            .unwrap();
+        store
+            .delete(&key(SecretKind::SshPassword, "SHA256:abc"))
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().prompts_shown, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
