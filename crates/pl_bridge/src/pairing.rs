@@ -771,8 +771,9 @@ fn store_ca_path(
         return Stored::Unchanged;
     }
     let written = path.clone();
-    if !writes.write(
+    if !writes.write_key(
         settings,
+        pairing::CA_PATH_KEY,
         Box::new(move |s| s.set_str(pairing::CA_PATH_KEY, &written)),
     ) {
         return Stored::Dropped;

@@ -628,3 +628,296 @@ mod tests {
         assert_eq!(item(0).len(), 6);
     }
 }
+
+#[cfg(test)]
+mod settings_tests {
+    //! The removal of the tablet's password over the app's own settings actor (G29): the marker
+    //! reaches settings.toml whatever waits there, and a marker that cannot be saved is shown.
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use pl_device::discover::DiscoveryConfig;
+    use pl_secrets::memory::MemoryStore;
+    use pl_secrets::secret::{Secret, SecretKey, SecretKind};
+    use pl_secrets::store::{BoxFuture, SecretError, SecretStore};
+    use pl_store::settings::Settings;
+    use pl_testkit::ssh::{SshFixture, tablet_tree};
+
+    use crate::app_core::settings_actor::SettingsHandle;
+    use crate::logic::SettingsAccess;
+    use crate::logic::device::{ADDRESS_KEY, DeviceCore, DeviceEnv, HOST_KEY_KEY, WITHDRAWN_KEY};
+
+    const KEY: &str = "SHA256:synthetic-tablet-key";
+    const PASSWORD: &str = "fixture-password";
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// A system keyring (it keeps what it stores) that refuses deletes as locked while `refuse` is
+    /// set.
+    struct Keyring {
+        inner: MemoryStore,
+        refuse: AtomicBool,
+    }
+
+    impl Keyring {
+        fn new(refuse: bool) -> Arc<Keyring> {
+            Arc::new(Keyring {
+                inner: MemoryStore::new(),
+                refuse: AtomicBool::new(refuse),
+            })
+        }
+    }
+
+    impl SecretStore for Keyring {
+        fn get<'a>(
+            &'a self,
+            key: &'a SecretKey,
+        ) -> BoxFuture<'a, Result<Option<Secret>, SecretError>> {
+            self.inner.get(key)
+        }
+        fn set<'a>(
+            &'a self,
+            key: &'a SecretKey,
+            value: Secret,
+        ) -> BoxFuture<'a, Result<(), SecretError>> {
+            self.inner.set(key, value)
+        }
+        fn delete<'a>(&'a self, key: &'a SecretKey) -> BoxFuture<'a, Result<(), SecretError>> {
+            Box::pin(async move {
+                if self.refuse.load(Ordering::SeqCst) {
+                    return Err(SecretError::Locked);
+                }
+                self.inner.delete(key).await
+            })
+        }
+        fn backend_name(&self) -> &str {
+            self.inner.backend_name()
+        }
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+
+    fn password_key(fingerprint: &str) -> SecretKey {
+        SecretKey {
+            kind: SecretKind::SshPassword,
+            scope: fingerprint.to_owned(),
+        }
+    }
+
+    /// A core whose keyring refuses every delete and whose tablet never answers.
+    fn core(
+        rt: &tokio::runtime::Runtime,
+        settings: &SettingsHandle,
+        dir: &Path,
+    ) -> Arc<DeviceCore> {
+        core_with(rt, settings, dir, Keyring::new(true), 1)
+    }
+
+    fn core_with(
+        rt: &tokio::runtime::Runtime,
+        settings: &SettingsHandle,
+        dir: &Path,
+        keyring: Arc<Keyring>,
+        ssh_port: u16,
+    ) -> Arc<DeviceCore> {
+        DeviceCore::new(DeviceEnv {
+            settings: Arc::new(settings.clone()),
+            secrets: keyring,
+            rt: rt.handle().clone(),
+            on_change: Box::new(|| {}),
+            network: None,
+            ssh_port,
+            default_backup_dir: dir.join("backups"),
+            discovery: DiscoveryConfig::default(),
+        })
+    }
+
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The marker settings.toml holds.
+    fn saved(path: &Path) -> Option<String> {
+        Settings::load(path).ok()?.get_str(WITHDRAWN_KEY)
+    }
+
+    #[test]
+    fn a_removal_under_a_full_settings_queue_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let settings = SettingsHandle::start(path.clone());
+        settings.set_str(HOST_KEY_KEY, KEY);
+        assert!(settings.barrier(WAIT));
+        let device = core(&rt, &settings, dir.path());
+        // The settings are busy, and more updates wait than they take.
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        settings.update(move |_| {
+            let _ = held_tx.send(());
+            let _ = released.recv_timeout(WAIT);
+        });
+        held.recv_timeout(WAIT).unwrap();
+        for _ in 0..1_000 {
+            settings.update(|_| {});
+        }
+        device.remove_password();
+        wait_for("keyringNotChanged", || {
+            device.view().message == "keyringNotChanged"
+        });
+        release.send(()).unwrap();
+        let marker = format!(" {KEY}");
+        wait_for("the marker in the file", || {
+            saved(&path).as_deref() == Some(marker.as_str())
+        });
+        settings.stop();
+        // The next start knows the removal.
+        let again = SettingsHandle::start(path);
+        let device = core(&rt, &again, dir.path());
+        let view = device.view();
+        assert!(view.has_password);
+        assert_eq!(view.message, "keyringNotChanged");
+        again.stop();
+    }
+
+    #[test]
+    fn a_removal_the_settings_cannot_save_says_so_until_they_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("config");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.toml");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let settings = SettingsHandle::start(path.clone());
+        settings.set_str(HOST_KEY_KEY, KEY);
+        assert!(settings.flush(WAIT));
+        let device = core(&rt, &settings, dir.path());
+        // A regular file where the settings folder was: the save fails even as root (CI).
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, b"").unwrap();
+        device.remove_password();
+        wait_for("withdrawalNotSaved", || {
+            device.view().message == "withdrawalNotSaved"
+        });
+        assert_eq!(settings.save_error(), Some("notWritable"));
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        wait_for("keyringNotChanged", || {
+            device.view().message == "keyringNotChanged"
+        });
+        assert_eq!(saved(&path).as_deref(), Some(format!(" {KEY}").as_str()));
+        settings.stop();
+    }
+
+    /// G29 fix round 1, I1: a settings.toml that is damaged, deleted or reset takes the removal's
+    /// marker with it; the key confirmed again never signs in with what the keyring still holds.
+    #[test]
+    fn a_lost_settings_file_never_brings_a_removed_password_back() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        tablet_tree(tree.path(), 1, 1).unwrap();
+        let fixture = rt.block_on(SshFixture::start(tree.path(), PASSWORD));
+        let fingerprint = fixture.fingerprint();
+        let port = fixture.addr().port();
+        for lost in ["damaged", "deleted", "reset"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            // Session 1: the user removed the password while the keyring refused the delete.
+            let keyring = Keyring::new(true);
+            rt.block_on(keyring.set(
+                &password_key(&fingerprint),
+                Secret::new(PASSWORD.as_bytes().to_vec()),
+            ))
+            .unwrap();
+            let settings = SettingsHandle::start(path.clone());
+            settings.set_str(ADDRESS_KEY, "127.0.0.1");
+            settings.set_str(HOST_KEY_KEY, &fingerprint);
+            assert!(settings.barrier(WAIT));
+            let device = core_with(&rt, &settings, dir.path(), Arc::clone(&keyring), port);
+            device.remove_password();
+            wait_for("keyringNotChanged", || {
+                device.view().message == "keyringNotChanged"
+            });
+            wait_for("the marker in the file", || {
+                saved(&path).is_some_and(|m| m.contains(&fingerprint))
+            });
+            settings.stop();
+            drop(device);
+            match lost {
+                "damaged" => std::fs::write(&path, b"[tablet\nnot toml").unwrap(),
+                "deleted" => std::fs::remove_file(&path).unwrap(),
+                _ => std::fs::write(&path, b"").unwrap(),
+            }
+            // Session 2: the defaults. The keyring works again and still holds the password; the
+            // user enters the address and confirms the tablet's key again.
+            keyring.refuse.store(false, Ordering::SeqCst);
+            let settings = SettingsHandle::start(path.clone());
+            settings.set_str(ADDRESS_KEY, "127.0.0.1");
+            assert!(settings.barrier(WAIT));
+            let device = core_with(&rt, &settings, dir.path(), Arc::clone(&keyring), port);
+            device.check();
+            wait_for("hostKeyUnknown", || device.view().ssh == "hostKeyUnknown");
+            device.accept_host_key(&device.view().host_key_fingerprint);
+            wait_for("the check's end", || {
+                matches!(device.view().ssh, "authNeeded" | "reachable")
+            });
+            let view = device.view();
+            assert_eq!(
+                (view.ssh, view.message),
+                ("authNeeded", "passwordNeeded"),
+                "{lost}"
+            );
+            assert_eq!(fixture.auth_attempts(), 0, "{lost}: never sent");
+            assert!(
+                rt.block_on(keyring.get(&password_key(&fingerprint)))
+                    .unwrap()
+                    .is_none(),
+                "{lost}: the leftover is deleted"
+            );
+            settings.stop();
+        }
+    }
+
+    /// G29 fix round 1, Minor 2: forgetting the key reaches settings.toml however many updates
+    /// wait, so the next start does not trust it again.
+    #[test]
+    fn a_forget_under_a_full_settings_queue_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let settings = SettingsHandle::start(path.clone());
+        settings.set_str(HOST_KEY_KEY, KEY);
+        assert!(settings.barrier(WAIT));
+        let keyring = Keyring::new(false);
+        let device = core_with(&rt, &settings, dir.path(), keyring, 1);
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        settings.update(move |_| {
+            let _ = held_tx.send(());
+            let _ = released.recv_timeout(WAIT);
+        });
+        held.recv_timeout(WAIT).unwrap();
+        for _ in 0..1_000 {
+            settings.update(|_| {});
+        }
+        device.forget_host_key();
+        wait_for("forgotten", || {
+            device.view().host_key_fingerprint.is_empty()
+        });
+        release.send(()).unwrap();
+        assert!(settings.flush(WAIT));
+        assert_eq!(
+            Settings::load(&path)
+                .unwrap()
+                .get_str(HOST_KEY_KEY)
+                .as_deref(),
+            Some("")
+        );
+        settings.stop();
+    }
+}

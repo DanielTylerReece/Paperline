@@ -553,7 +553,7 @@ TestCase {
     // E9: device messages are shown through Gates.device, one text per id.
     function test_device_messages_are_shown() {
         const card = make("TabletCard");
-        for (const id of ["keyringNotChanged", "busy", "withdrawalsFull", "refused", "notATablet", "keyringLocked", "authFailed", "unreachable", "passwordNeeded", "noAddress"]) {
+        for (const id of ["keyringNotChanged", "busy", "withdrawalsFull", "withdrawalNotSaved", "oldPasswordKept", "refused", "notATablet", "keyringLocked", "authFailed", "unreachable", "passwordNeeded", "noAddress"]) {
             verify(device({
                 message: id,
                 hasPassword: id === "keyringNotChanged"
@@ -567,6 +567,17 @@ TestCase {
         }));
         tryVerify(() => !findChild(card, "deviceMessage").visible);
         verify(findChild(card, "notFoundText").visible, "not found has its own guidance");
+        // G29 R1-2: after a refused removal a discovery that found nothing keeps the removal's message; the
+        // not-found guidance shows from the state beside it.
+        verify(device({
+            message: "keyringNotChanged",
+            state: "notFound",
+            hasPassword: true
+        }));
+        tryCompare(findChild(card, "deviceMessage"), "text", Gates.device("keyringNotChanged", ""));
+        verify(findChild(card, "deviceMessage").visible);
+        verify(findChild(card, "notFoundText").visible, "the not-found guidance stays");
+        verify(findChild(card, "passwordStored").visible);
     }
 
     function test_tablet_outside_strings_are_plain_text() {

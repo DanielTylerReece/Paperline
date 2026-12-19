@@ -261,6 +261,25 @@ TestCase {
         win.setPanels("tray", "open");
     }
 
+    // G29: the focus shortcut held down repeats the toggle at key-repeat rate, and each turn saves both panel states.
+    // The last one is what a new window of the document opens with.
+    function test_held_focus_shortcut_keeps_the_last_state() {
+        win.setPanels("tray", "open");
+        findChild(win.contentItem, "canvas").forceActiveFocus();
+        keySequence("Ctrl+Alt+\\");
+        compare(win.panelState, "focus", "the shortcut is this toggle");
+        for (let turn = 0; turn < 600; ++turn)
+            win.toggleFocus();
+        compare([win.trayMode, win.inspectorMode], ["rail", "strip"]);
+        win.session.close();
+        tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
+        win = null;
+        init();
+        compare([win.session.trayState, win.session.inspectorState], ["rail", "strip"]);
+        compare(win.panelState, "focus");
+        win.setPanels("tray", "open");
+    }
+
     function test_tray_rail_and_strip_buttons() {
         win.setPanels("tray", "open");
         // Each click waits for the panels to finish moving (a slot that is still opening is clipped).
@@ -695,8 +714,8 @@ TestCase {
         }
 
         // Into the focus state and back through the window's panel modes, as toggleFocus() does, but saving nothing:
-        // toggleFocus() persists both panel states (setPanels), and an iteration that writes settings fills the
-        // settings queue and times it (E14 review R2-1). test_panel_shortcuts_cycle_and_persist covers the saving.
+        // toggleFocus() persists both panel states (setPanels), and the settings' work would be timed with it (E14
+        // review R2-1). test_held_focus_shortcut_keeps_the_last_state covers the saving.
         // Nothing here may throw (G28: a failing benchmark repeats for ever).
         function benchmark_EditorWindow_toggle_focus() {
             const w = bench.win;

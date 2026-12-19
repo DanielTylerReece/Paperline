@@ -1481,6 +1481,14 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>The system keyring refused to delete the tablet&apos;s password, and Paperline could not save the removal in its settings. Until you quit, Paperline does not use the password; after a restart it may use it again. Unlock the keyring, then check the tablet again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Paperline could not delete the password stored for the tablet&apos;s previous SSH key: the system keyring refused. Paperline does not use that password. Unlock the keyring, then check the tablet again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Update Paperline to view</source>
         <translation type="unfinished"></translation>
     </message>
