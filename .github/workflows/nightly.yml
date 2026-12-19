@@ -124,7 +124,7 @@ jobs:
     # and the MuPDF worker pool and thumbnailer (pl-render), and the Qt-free app logic (pl-logic, index CA53: its
     # notifier, sessions and rigs). MuPDF's C code is instrumented too (cc reads CFLAGS_<target>), so its locks are
     # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks. ci/tsan-suppressions.txt holds the
-    # reports triaged as upstream's (G15, G16); each rule there names the check that removes it.
+    # reports triaged as upstream's (G15, G16, G47); each rule there names the check that removes it.
     timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -195,6 +195,68 @@ jobs:
               fi
               echo "G15 tripwire: the vendored MuPDF has the fix and the G15 rule is gone" ;;
             *) echo "::error::G15 tripwire: cannot read fz_clone_context's memcpy and FZ_LOCK_ALLOC region in $src"; exit 1 ;;
+          esac
+      - name: TSan lcms2 D50 tripwire (G47)
+        # ci/tsan-suppressions.txt hides lcms2's cmsD50_xyY race until the lcms2 that MuPDF vendors stops filling a
+        # static on every call (a constant initialiser would end it). This step reads the vendored
+        # thirdparty/lcms2/src/cmswtpnt.c of the locked mupdf-sys and fails when cmsD50_xyY no longer fills a non-const
+        # static (its own or one at file scope) through cmsXYZ2xyY while the G47 rule is still in the file: delete the
+        # rule and rerun this job. The rule is found by name, on any race: line that is not a comment. Comments in the C
+        # are skipped. It fails closed when it cannot find the file, the function's definition or its closing brace at
+        # the start of a line, or when a comment never ends. Runs even when an earlier tripwire failed.
+        if: ${{ !cancelled() }}
+        run: |
+          meta=$(cargo +"$NIGHTLY" metadata --locked --format-version 1)
+          manifest=$(jq -r '.packages[] | select(.name == "mupdf-sys") | .manifest_path' <<<"$meta")
+          [ "$(wc -l <<<"$manifest")" = 1 ] && [ -n "$manifest" ] || { echo "::error::G47 tripwire: no single mupdf-sys package in cargo metadata"; exit 1; }
+          src="$(dirname "$manifest")/mupdf/thirdparty/lcms2/src/cmswtpnt.c"
+          [ -f "$src" ] || { echo "::error::G47 tripwire: no $src"; exit 1; }
+          # Prints unfixed, fixed or unknown: comments removed, then the body of cmsD50_xyY (from its definition to the
+          # first line that starts with "}") and the file-scope statics; unfixed when a cmsXYZ2xyY call in the body
+          # passes &name of a static declared without const.
+          state=$(awk '
+            { src = src $0 "\n" }
+            END {
+              while ((i = index(src, "/*")) > 0) {
+                j = index(substr(src, i + 2), "*/")
+                if (!j) { print "unknown"; exit }
+                c = substr(src, i, j + 3); n = gsub(/\n/, "", c); nls = ""
+                while (n-- > 0) nls = nls "\n"
+                src = substr(src, 1, i - 1) " " nls substr(src, i + j + 3)
+              }
+              nl = split(src, L, "\n")
+              for (k = 1; k <= nl; k++) {
+                line = L[k]; sub(/\/\/.*$/, "", line)
+                if (!f && !done && line ~ /^[^[:space:]#]/ && line ~ /(^|[^A-Za-z0-9_])cmsD50_xyY[[:space:]]*\(/ && line !~ /;[[:space:]]*$/) { f = 1; found = 1; continue }
+                if (f && line ~ /^}/) { f = 0; done = 1; continue }
+                if (f) body = body " " line
+                else if (line ~ /^static[[:space:]]/ && line !~ /\(/) scope = scope ";" line
+              }
+              if (!found || !done) { print "unknown"; exit }
+              ns = split(scope ";" body, S, /[;{}]/)
+              for (k = 1; k <= ns; k++) {
+                t = S[k]; sub(/^[[:space:]]+/, "", t)
+                if (t !~ /^static[[:space:]]/ || t ~ /(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)/) continue
+                sub(/[[:space:]]*=.*$/, "", t); sub(/[[:space:]]*\[.*$/, "", t); sub(/[[:space:]]+$/, "", t)
+                m = split(t, W, /[^A-Za-z0-9_]+/)
+                if (W[m] != "") statics[W[m]] = 1
+              }
+              nb = split(body, B, /[;{}]/)
+              for (k = 1; k <= nb; k++) {
+                if (B[k] !~ /cmsXYZ2xyY[[:space:]]*\(/) continue
+                for (v in statics) if (B[k] ~ ("&[[:space:]]*" v "([^A-Za-z0-9_]|$)")) fills = 1
+              }
+              print (fills ? "unfixed" : "fixed")
+            }' "$src")
+          case "$state" in
+            unfixed) echo "G47 tripwire: the vendored cmsD50_xyY still fills a non-const static through cmsXYZ2xyY, so the G47 rule is still needed" ;;
+            fixed)
+              if grep -qE '^[[:space:]]*race:[^#]*cmsD50_xyY' ci/tsan-suppressions.txt; then
+                echo "::error::G47 tripwire: the vendored cmsD50_xyY no longer fills a non-const static through cmsXYZ2xyY: delete the G47 rule from ci/tsan-suppressions.txt and rerun the tsan job"
+                exit 1
+              fi
+              echo "G47 tripwire: the vendored cmsD50_xyY fills no non-const static and the G47 rule is gone" ;;
+            *) echo "::error::G47 tripwire: cannot read cmsD50_xyY's body in $src"; exit 1 ;;
           esac
       # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
       # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
