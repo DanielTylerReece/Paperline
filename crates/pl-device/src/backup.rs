@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tablet backup (spec §11.4, DEV-03). The tablet hashes every file of the bundled set with a
 //! fixed template; each file is then copied over SFTP read straight to disk, read back and
-//! hashed locally. A backup is verified only when every hash matches. A lost connection or a
-//! cancel leaves the folder marked incomplete. Nothing here writes to the tablet, and nothing
-//! here ever deletes a backup.
+//! hashed locally. A backup is verified only when every file's local hash equals the hash the
+//! tablet computed for it last. A lost connection or a cancel leaves the folder marked
+//! incomplete. Nothing here writes to the tablet, and nothing here ever deletes a backup.
+//!
+//! The copy keeps up to [`COPY_IN_FLIGHT`] files on the way at once (G45): over Wi-Fi every SFTP
+//! request waits a round trip, and copying one file after another spent most of a backup waiting
+//! (about 2.5 small files a second on a reMarkable 2, CA84).
+//!
+//! A file the tablet changed while it was copied (its copy does not match, it grew, or it was gone
+//! when its turn came) is not given up at once (G46). Up to [`RETRY_PASSES`] times, the tablet
+//! hashes every file again with the same manifest template (the only hashing command Paperline
+//! has: no command line ever carries a name), and those files are copied again from that hash
+//! and read back. Each pass's manifest is kept next to the first one
+//! (`manifest-tablet-retry-<n>.txt`). When more than [`RETRY_FILES`] files changed, nothing is
+//! copied again: the tablet is busy, and the backup ends unverified at once. The receipt counts
+//! the files copied again and the dialog names the kinds of file that changed ([`FileKind`]), never
+//! a path beyond the receipt's mismatch list.
 //!
 //! With the bundled roots a backup holds `/etc/shadow` (the tablet's root password hash) and the
 //! tablet's SSH host private keys: every file is created 0600 and every folder 0700, and the
@@ -22,6 +36,7 @@ mod set;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -30,10 +45,11 @@ pub use set::BackupSet;
 
 use crate::error::DeviceError;
 use crate::ssh::templates::{BUNDLED_ROOTS, Template};
+use crate::ssh::wire::SftpRead;
 use crate::ssh::{SshSession, TabletInfo};
-use manifest::{FileEntry, ReceiptFile};
+use manifest::{FileEntry, Problem, ReceiptFile};
 
-/// One buffer moves every byte: network to disk, then disk to the hasher.
+/// The buffer of the verify phase: disk to the hasher.
 const BUF: usize = 256 * 1024;
 /// Caps on tablet output (phase D Global Constraints).
 const SIZE_CAP: usize = 64 * 1024;
@@ -45,10 +61,43 @@ const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 /// replies to requests by id; D2's session sets no request limit of its own). It hides the
 /// round trip to the tablet over Wi-Fi without flooding it.
 const LSTAT_IN_FLIGHT: usize = 32;
+/// Files the copy keeps on the way at once (G45), each `lstat`, open, read and close in turn on
+/// the one SFTP session: a small file costs about four round trips, so sixteen at once copy small
+/// files about sixteen times as fast over Wi-Fi. Memory stays bounded: russh-sftp reads at most 16
+/// requests of at most 256 KiB ahead per open file (4 MiB), and a file holds no more than what
+/// the tablet has sent for it, so the small files cost about their size each and the large ones
+/// go [`LARGE_IN_FLIGHT`] at a time. Even when every open file grew to many times its size at
+/// once, the copy holds at most `COPY_IN_FLIGHT` × 4 MiB of reply data plus a buffer of at most
+/// [`COPY_BUF`] per file.
+const COPY_IN_FLIGHT: usize = 16;
+/// Files larger than this (their `lstat` size when their copy starts) are read
+/// [`LARGE_IN_FLIGHT`] at a time: russh-sftp already keeps many reads of one large file on the
+/// way, so more of them at once would add memory, not speed.
+const LARGE_FILE: u64 = 128 * 1024;
+/// Large files copied at once.
+const LARGE_IN_FLIGHT: usize = 2;
+/// The most each file's copy buffer holds (network to disk); a smaller file gets a buffer of its
+/// size plus one byte.
+const COPY_BUF: usize = 64 * 1024;
+/// Retry passes after the copy (G46): each has the tablet hash every file again and copies again
+/// the files whose copy did not match. Three passes cure a file the tablet rewrote once or twice
+/// while the backup ran (the search index after use, CA84) and give up on one it rewrites all the
+/// time; each pass costs a full hashing on the tablet (about half a minute for 600 MiB on a
+/// reMarkable 2).
+pub const RETRY_PASSES: usize = 3;
+/// The most files a backup copies again. A tablet left idle changes a few files during a backup
+/// (the search index, a page being synced; the first real run had one); 64 covers several
+/// documents changing at once. More than that means the tablet is in use, and copying them again
+/// would chase files that keep moving while each pass hashes the whole tablet again: the backup
+/// then ends unverified at once, with the advice to leave the tablet idle. The bound also caps
+/// what a pass holds (one path per file) and how long it copies.
+pub const RETRY_FILES: usize = 64;
 /// Names inside a backup folder.
 const INCOMPLETE: &str = "INCOMPLETE";
 const RECEIPT: &str = "receipt.toml";
 const MANIFEST_TABLET: &str = "manifest-tablet.txt";
+/// A retry pass's manifest: `manifest-tablet-retry-<pass>.txt`.
+const MANIFEST_RETRY: &str = "manifest-tablet-retry";
 const MANIFEST_TSV: &str = "manifest.tsv";
 const FILES: &str = "files";
 const INCOMPLETE_TEXT: &str =
@@ -86,7 +135,7 @@ pub struct BackupPlan {
     pub set: BackupSet,
 }
 
-/// The three phases of a backup, in order. Hashing reaches half the estimate when the tablet has
+/// The phases of a backup, in order. Hashing reaches half the estimate when the tablet has
 /// hashed every file, and the estimate once it has reported each listed file's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupPhase {
@@ -97,6 +146,10 @@ pub enum BackupPhase {
     Copying,
     /// The copies are read back and compared with the tablet's hashes.
     Verifying,
+    /// Only when files changed while they were copied, once per retry pass: the tablet hashes
+    /// every file again, then those files are copied again and read back. The total is twice
+    /// their bytes (each is copied once and read back once).
+    Recopying,
 }
 
 /// One progress report; `done_bytes ≤ total_bytes` always.
@@ -115,7 +168,8 @@ pub struct BackupProgress {
 pub struct BackupReceipt {
     /// The backup folder.
     pub path: PathBuf,
-    /// True only when every file's local SHA-256 equals the tablet's and nothing was refused.
+    /// True only when every file's local SHA-256 equals the tablet's last one and nothing was
+    /// refused.
     pub verified: bool,
     /// Regular files copied.
     pub files: u64,
@@ -123,6 +177,27 @@ pub struct BackupReceipt {
     pub bytes: u64,
     /// Paths that changed or could not be copied, and labels of refused or failed tablet output.
     pub mismatches: Vec<String>,
+    /// Files copied a second time because they changed while they were copied (a count only).
+    pub recopied: u64,
+    /// The kinds of the listed files that changed during the backup and are not verified copies,
+    /// each once, in [`FileKind`] order; empty when none did.
+    pub changed: Vec<FileKind>,
+}
+
+/// What kind of tablet file a path is, as the backup dialog names the files that changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    /// The tablet's documents: notebooks, PDFs and ebooks with their pages, thumbnails and
+    /// metadata (the document folder, `home/root/.local/share/remarkable/xochitl`).
+    Documents,
+    /// The tablet software's search index in the document folder (`rm-search-index.db` and its
+    /// journal files), which the tablet rewrites in the background after it was used (CA84).
+    SearchIndex,
+    /// The tablet's settings: the app's configuration (`home/root/.config`) and the system's
+    /// (`etc`, `usr/local`).
+    Settings,
+    /// Everything else (caches, logs, crash reports, sign-in data).
+    Other,
 }
 
 /// One backup folder as `list_backups` sees it.
@@ -341,10 +416,95 @@ struct Job<'a> {
     estimate: u64,
 }
 
+/// The progress of one phase, fed by the files on the way at once: bytes as they move, reported
+/// every [`PROGRESS_STEP`] bytes and after every file. Every future of a phase runs on the
+/// backup's one task, so the counters only need to be shareable, not ordered.
+struct Meter<'a> {
+    progress: &'a (dyn Fn(BackupProgress) + Send + Sync),
+    phase: BackupPhase,
+    total: u64,
+    done: AtomicU64,
+    reported: AtomicU64,
+}
+
+impl<'a> Meter<'a> {
+    /// A phase's meter over `total` bytes, reporting to `progress`; reports the phase at 0.
+    fn start(
+        progress: &'a (dyn Fn(BackupProgress) + Send + Sync),
+        phase: BackupPhase,
+        total: u64,
+    ) -> Meter<'a> {
+        let meter = Meter {
+            progress,
+            phase,
+            total,
+            done: AtomicU64::new(0),
+            reported: AtomicU64::new(0),
+        };
+        meter.report(0);
+        meter
+    }
+
+    /// `bytes` more done; reported once [`PROGRESS_STEP`] bytes have gathered.
+    fn add(&self, bytes: u64) {
+        let done = self.done.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if done.saturating_sub(self.reported.load(Ordering::Relaxed)) >= PROGRESS_STEP {
+            self.report(done);
+        }
+    }
+
+    /// `bytes` more done, not reported yet (a file whose end is reported next).
+    fn count(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// A file is finished: reports where the phase stands.
+    fn file_done(&self) {
+        self.report(self.done.load(Ordering::Relaxed));
+    }
+
+    /// The phase is over: reports it whole.
+    fn finish(&self) {
+        self.report(self.total);
+    }
+
+    fn report(&self, done: u64) {
+        self.reported.store(done, Ordering::Relaxed);
+        (self.progress)(BackupProgress {
+            phase: self.phase,
+            done_bytes: done.min(self.total),
+            total_bytes: self.total,
+        });
+    }
+}
+
+/// How one file's copy ended.
+struct Copied {
+    /// Permission bits `lstat` saw.
+    mode: u32,
+    /// Bytes written to the copy.
+    size: u64,
+    /// Why the copy is not the whole file, if it is not.
+    problem: Option<Problem>,
+}
+
+impl Copied {
+    /// Nothing was copied, for `problem`.
+    fn none(mode: u32, problem: Problem) -> Copied {
+        Copied {
+            mode,
+            size: 0,
+            problem: Some(problem),
+        }
+    }
+}
+
 impl Job<'_> {
     async fn run(&self, info: &TabletInfo, taken: &str) -> Result<BackupReceipt, DeviceError> {
-        let mut mismatches = Vec::new();
-        let (mut entries, links) = self.hash_on_tablet(&mut mismatches).await?;
+        // Labels of refused or failed tablet output, and paths the tablet listed wrongly; the
+        // files' own problems stay with their entries until the receipt is written.
+        let mut notes = Vec::new();
+        let (mut entries, links) = self.hash_on_tablet(&mut notes).await?;
         // The second space check, before anything is copied: the sizes of the listed files.
         let listed = self.listed_bytes(&entries).await?;
         let dir = self.dir.to_path_buf();
@@ -352,16 +512,42 @@ impl Job<'_> {
         manifest::check_space(listed, have)?;
         let files_dir = self.dir.join(FILES);
         make_private_dir(&files_dir, false).await?;
-        let mut buf = vec![0u8; BUF];
-        self.copy_files(&files_dir, &mut entries, &mut buf, &mut mismatches)
+        let all: Vec<usize> = (0..entries.len()).collect();
+        let copying = Meter::start(self.progress, BackupPhase::Copying, self.estimate);
+        self.copy_files(&files_dir, &mut entries, &all, &copying, false)
             .await?;
-        let bytes = self
-            .verify(&files_dir, &mut entries, buf, &mut mismatches)
+        copying.finish();
+        let copied_bytes = entries
+            .iter()
+            .filter(|entry| entry.copied)
+            .map(|entry| entry.size)
+            .sum();
+        let verifying = Meter::start(self.progress, BackupPhase::Verifying, copied_bytes);
+        self.verify(&files_dir, &mut entries, &all, &verifying)
             .await?;
-        let links = self
-            .write_manifest(&entries, &links, &mut mismatches)
-            .await?;
+        verifying.finish();
+        let recopied = self.retry(&files_dir, &mut entries).await?;
+        let links = self.write_manifest(&entries, &links, &mut notes).await?;
         let files = entries.iter().filter(|entry| entry.copied).count() as u64;
+        let bytes = entries
+            .iter()
+            .filter(|entry| entry.copied)
+            .map(|entry| entry.size)
+            .sum();
+        let mut changed: Vec<FileKind> = entries
+            .iter()
+            .filter(|entry| entry.problem.is_some_and(Problem::changed_on_tablet))
+            .map(|entry| manifest::kind_of(&entry.path))
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        let mut mismatches = notes;
+        mismatches.extend(
+            entries
+                .iter()
+                .filter(|entry| entry.problem.is_some())
+                .map(|entry| entry.path.clone()),
+        );
         if files == 0 {
             mismatches.push("the tablet listed no files".to_owned());
         }
@@ -381,6 +567,7 @@ impl Job<'_> {
             links,
             bytes,
             verified,
+            recopied,
             mismatches,
         };
         write_private(
@@ -394,6 +581,8 @@ impl Job<'_> {
             files,
             bytes,
             mismatches: receipt.mismatches,
+            recopied,
+            changed,
         })
     }
 
@@ -451,83 +640,137 @@ impl Job<'_> {
         Ok((entries, links))
     }
 
-    /// Phase Copying: every listed file over SFTP read, straight to `files/<path>` (0600).
+    /// Copies the entries at `indices` over SFTP read, straight to `files/<path>` (0600), up to
+    /// [`COPY_IN_FLIGHT`] at once and the large ones [`LARGE_IN_FLIGHT`] at a time (G45). Each
+    /// entry ends with its mode, the bytes copied, `copied` when the whole file is on disk, and
+    /// the problem when it is not (`again`: a retry pass writes the earlier copy over). A local
+    /// error other than a name clash stops the backup, as does a cancel or a lost connection.
     async fn copy_files(
         &self,
         files_dir: &Path,
         entries: &mut [FileEntry],
-        buf: &mut [u8],
-        mismatches: &mut Vec<String>,
+        indices: &[usize],
+        meter: &Meter<'_>,
+        again: bool,
     ) -> Result<(), DeviceError> {
+        use futures_util::StreamExt as _;
         let sftp = guard(self.cancel, self.session.sftp()).await?;
-        let mut done = 0u64;
-        let mut reported = 0u64;
-        self.report(BackupPhase::Copying, 0, self.estimate);
-        for entry in entries.iter_mut() {
-            let remote = format!("/{}", entry.path);
-            let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await? else {
-                mismatches.push(entry.path.clone());
+        let large = tokio::sync::Semaphore::new(LARGE_IN_FLIGHT);
+        let mut ended = Vec::with_capacity(indices.len());
+        {
+            let listed: &[FileEntry] = entries;
+            // By index, so the closure takes no borrowed argument (a closure over `&FileEntry`
+            // makes the backup future fail the `Send` check: rustc's higher-ranked lifetime
+            // limitation). Results are kept by index and applied once no copy borrows the list.
+            let copies = futures_util::stream::iter(indices.iter().copied())
+                .map(|index| {
+                    let rel = listed.get(index).map(|entry| entry.path.clone());
+                    let large = &large;
+                    async move {
+                        let rel = rel.ok_or_else(|| DeviceError::invalid("no such listed file"))?;
+                        let copied = self
+                            .copy_one(sftp, files_dir, &rel, again, large, meter)
+                            .await?;
+                        Ok::<_, DeviceError>((index, copied))
+                    }
+                })
+                .buffer_unordered(COPY_IN_FLIGHT);
+            let mut copies = std::pin::pin!(copies);
+            while let Some(next) = guard(self.cancel, async { Ok(copies.next().await) }).await? {
+                ended.push(next?);
+                meter.file_done();
+            }
+        }
+        for (index, copied) in ended {
+            let Some(entry) = entries.get_mut(index) else {
                 continue;
             };
-            if !stat.regular {
-                mismatches.push(entry.path.clone());
-                continue;
-            }
-            let Some(mut source) = guard(self.cancel, sftp.open(&remote)).await? else {
-                mismatches.push(entry.path.clone());
-                continue;
-            };
-            let mut target = match create_local(files_dir, &entry.path).await {
-                Ok(file) => file,
-                Err(error) if is_path_conflict(&error) => {
-                    mismatches.push(entry.path.clone());
-                    continue;
-                }
-                Err(error) => return Err(not_created(&entry.path, &error)),
-            };
-            let mut written = 0u64;
-            let mut grew = false;
-            loop {
-                // At most `size + 1` bytes in all: one byte past the size `lstat` reported shows
-                // that the file grew, and a file swapped for an endless one cannot fill the disk.
-                let room = stat.size.saturating_add(1).saturating_sub(written);
-                let want = usize::try_from(room).map_or(buf.len(), |room| room.min(buf.len()));
-                let window = buf
-                    .get_mut(..want)
-                    .ok_or_else(|| DeviceError::invalid("read past the buffer"))?;
-                let read = guard(self.cancel, source.read(window)).await?;
-                if read == 0 {
-                    break;
-                }
-                let chunk = buf
-                    .get(..read)
-                    .ok_or_else(|| DeviceError::invalid("read past the buffer"))?;
-                target.write_all(chunk).await?;
-                written += read as u64;
-                done += read as u64;
-                if done - reported >= PROGRESS_STEP {
-                    self.report(BackupPhase::Copying, done, self.estimate);
-                    reported = done;
-                }
-                if written > stat.size {
-                    // The file grew after `lstat`: what is on disk is not the hashed file.
-                    grew = true;
-                    break;
-                }
-            }
-            target.flush().await?;
-            target.sync_data().await?;
-            entry.mode = stat.mode;
-            entry.size = written;
-            if grew {
-                mismatches.push(entry.path.clone());
-            } else {
-                entry.copied = true;
-            }
-            self.report(BackupPhase::Copying, done, self.estimate);
-            reported = done;
+            entry.mode = copied.mode;
+            entry.size = copied.size;
+            entry.copied = copied.problem.is_none();
+            entry.problem = copied.problem;
+            entry.local = None;
         }
         Ok(())
+    }
+
+    /// One file's copy: `lstat` (only a regular file is opened, so a FIFO or a device never is),
+    /// open, then at most `size + 1` bytes read to disk and synced. A file over [`LARGE_FILE`]
+    /// waits for one of the [`LARGE_IN_FLIGHT`] places before it is opened.
+    async fn copy_one(
+        &self,
+        sftp: &SftpRead,
+        files_dir: &Path,
+        rel: &str,
+        again: bool,
+        large: &tokio::sync::Semaphore,
+        meter: &Meter<'_>,
+    ) -> Result<Copied, DeviceError> {
+        let remote = format!("/{rel}");
+        let Some(stat) = guard(self.cancel, sftp.lstat(&remote)).await? else {
+            return Ok(Copied::none(0, Problem::Unreadable));
+        };
+        if !stat.regular {
+            return Ok(Copied::none(stat.mode, Problem::Unreadable));
+        }
+        let _place = if stat.size > LARGE_FILE {
+            let place = guard(self.cancel, async {
+                large
+                    .acquire()
+                    .await
+                    .map_err(|_| DeviceError::invalid("the copy stopped"))
+            })
+            .await?;
+            Some(place)
+        } else {
+            None
+        };
+        let Some(mut source) = guard(self.cancel, sftp.open(&remote)).await? else {
+            return Ok(Copied::none(stat.mode, Problem::Unreadable));
+        };
+        let mut target = match create_local(files_dir, rel, again).await {
+            Ok(file) => file,
+            Err(error) if is_path_conflict(&error) => {
+                return Ok(Copied::none(stat.mode, Problem::Clash));
+            }
+            Err(error) => return Err(not_created(rel, &error)),
+        };
+        // One byte past the size shows that the file grew.
+        let room = usize::try_from(stat.size.saturating_add(1)).unwrap_or(COPY_BUF);
+        let mut buf = vec![0u8; room.min(COPY_BUF)];
+        let mut written = 0u64;
+        let mut grew = false;
+        loop {
+            // At most `size + 1` bytes in all: one byte past the size `lstat` reported shows
+            // that the file grew, and a file swapped for an endless one cannot fill the disk.
+            let room = stat.size.saturating_add(1).saturating_sub(written);
+            let want = usize::try_from(room).map_or(buf.len(), |room| room.min(buf.len()));
+            let window = buf
+                .get_mut(..want)
+                .ok_or_else(|| DeviceError::invalid("read past the buffer"))?;
+            let read = guard(self.cancel, source.read(window)).await?;
+            if read == 0 {
+                break;
+            }
+            let chunk = buf
+                .get(..read)
+                .ok_or_else(|| DeviceError::invalid("read past the buffer"))?;
+            target.write_all(chunk).await?;
+            written += read as u64;
+            meter.add(read as u64);
+            if written > stat.size {
+                // The file grew after `lstat`: what is on disk is not the hashed file.
+                grew = true;
+                break;
+            }
+        }
+        target.flush().await?;
+        target.sync_data().await?;
+        Ok(Copied {
+            mode: stat.mode,
+            size: written,
+            problem: grew.then_some(Problem::Grew),
+        })
     }
 
     /// Phase Hashing, second half: the bytes the listed regular files hold on the tablet now
@@ -576,6 +819,125 @@ impl Job<'_> {
         Ok(total)
     }
 
+    /// The retry passes (G46): while files whose copy does not match are left, and at most
+    /// [`RETRY_PASSES`] times, the tablet hashes every file again and those files are copied
+    /// again and read back. None is copied again when more than [`RETRY_FILES`] are left after
+    /// the copy. A file the new manifest no longer lists (once, as a regular file) is given up.
+    /// Returns how many files were copied a second time: the first pass's, since a later pass
+    /// only copies files the one before copied.
+    async fn retry(&self, files_dir: &Path, entries: &mut [FileEntry]) -> Result<u64, DeviceError> {
+        let mut left: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.problem.is_some_and(Problem::retryable))
+            .map(|(index, _)| index)
+            .collect();
+        if left.len() > RETRY_FILES {
+            tracing::info!(
+                step = "backup",
+                files = left.len(),
+                "too many files changed during the copy to copy them again"
+            );
+            return Ok(0);
+        }
+        let mut recopied = 0u64;
+        for pass in 1..=RETRY_PASSES {
+            if left.is_empty() {
+                break;
+            }
+            let again = self.retry_pass(pass, files_dir, entries, &left).await?;
+            if pass == 1 {
+                recopied = again.len() as u64;
+            }
+            left = again
+                .into_iter()
+                .filter(|index| {
+                    entries
+                        .get(*index)
+                        .is_some_and(|entry| entry.problem.is_some_and(Problem::retryable))
+                })
+                .collect();
+            tracing::info!(
+                step = "backup",
+                pass,
+                recopied,
+                left = left.len(),
+                "files copied again"
+            );
+        }
+        Ok(recopied)
+    }
+
+    /// One retry pass over the entries at `left` (sorted, distinct): the manifest again, kept as
+    /// `manifest-tablet-retry-<pass>.txt`; each file it lists takes that hash and is copied again
+    /// and read back; one it no longer lists is `Unlisted`. Only these files' lines are read: a
+    /// failing exit status of the manifest concerns files this pass does not use (a file of its
+    /// own that could not be hashed has no line). A tablet that now refuses the manifest ends the
+    /// retries, not the backup: the files keep their problem and the receipt is still written.
+    /// Returns the entries copied again.
+    async fn retry_pass(
+        &self,
+        pass: usize,
+        files_dir: &Path,
+        entries: &mut [FileEntry],
+        left: &[usize],
+    ) -> Result<Vec<usize>, DeviceError> {
+        let before: u64 = left
+            .iter()
+            .filter_map(|index| entries.get(*index))
+            .map(|entry| entry.size)
+            .sum();
+        let meter = Meter::start(
+            self.progress,
+            BackupPhase::Recopying,
+            before.saturating_mul(2),
+        );
+        let path = self.dir.join(format!("{MANIFEST_RETRY}-{pass}.txt"));
+        let mut file = create_private(&path).await?;
+        let listed = guard(
+            self.cancel,
+            self.session
+                .run_to_file(Template::BackupManifest, &mut file, MANIFEST_CAP),
+        )
+        .await;
+        match listed {
+            Ok(_) | Err(DeviceError::Remote { .. }) => {}
+            Err(DeviceError::Refused { template }) => {
+                tracing::warn!(step = "backup", pass, template, "retry pass refused");
+                meter.finish();
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        }
+        file.sync_all().await?;
+        drop(file);
+        let wanted: Vec<String> = left
+            .iter()
+            .filter_map(|index| entries.get(*index))
+            .map(|entry| entry.path.clone())
+            .collect();
+        let hashes = blocking(move || pick_from_manifest_file(&path, &wanted)).await?;
+        let mut again = Vec::with_capacity(left.len());
+        for (index, hash) in left.iter().zip(hashes) {
+            let Some(entry) = entries.get_mut(*index) else {
+                continue;
+            };
+            match hash {
+                Some(hash) => {
+                    entry.tablet = hash;
+                    again.push(*index);
+                }
+                // Its copy, if one was made, stays as it is: the receipt names the path.
+                None => entry.problem = Some(Problem::Unlisted),
+            }
+        }
+        self.copy_files(files_dir, entries, &again, &meter, true)
+            .await?;
+        self.verify(files_dir, entries, &again, &meter).await?;
+        meter.finish();
+        Ok(again)
+    }
+
     /// Writes `manifest.tsv`: the header, one row per listed file, then one row per symlink with
     /// its target. Each target is read over SFTP and written out at once, so no target is held
     /// in memory however long the tablet's link list is. A link that is gone is a mismatch; a
@@ -609,28 +971,20 @@ impl Job<'_> {
         Ok(rows)
     }
 
-    /// Phase Verifying: every copy is read back from disk and hashed on one blocking-pool job
-    /// (`hash_copies`), which sends each file's result back so progress is reported per file; a
-    /// hash that differs from the tablet's is a mismatch. Returns the bytes copied.
+    /// Reads back the copies of the entries at `indices` that were copied whole and hashes them
+    /// on one blocking-pool job (`hash_copies`), which sends each file's result back so progress
+    /// is reported per file; a hash that differs from the tablet's is `Changed`.
     async fn verify(
         &self,
         files_dir: &Path,
         entries: &mut [FileEntry],
-        buf: Vec<u8>,
-        mismatches: &mut Vec<String>,
-    ) -> Result<u64, DeviceError> {
-        let total: u64 = entries
+        indices: &[usize],
+        meter: &Meter<'_>,
+    ) -> Result<(), DeviceError> {
+        let copied: Vec<usize> = indices
             .iter()
-            .filter(|entry| entry.copied)
-            .map(|entry| entry.size)
-            .sum();
-        let mut done = 0u64;
-        self.report(BackupPhase::Verifying, 0, total);
-        let copied: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.copied)
-            .map(|(index, _)| index)
+            .copied()
+            .filter(|index| entries.get(*index).is_some_and(|entry| entry.copied))
             .collect();
         let paths: Vec<PathBuf> = copied
             .iter()
@@ -639,6 +993,7 @@ impl Job<'_> {
             .collect();
         let (sender, mut results) = tokio::sync::mpsc::unbounded_channel();
         let stop = self.cancel.clone();
+        let buf = vec![0u8; BUF];
         let job = tokio::task::spawn_blocking(move || hash_copies(paths, buf, &stop, &sender));
         for index in copied {
             let next = guard(self.cancel, async {
@@ -653,15 +1008,15 @@ impl Job<'_> {
                 continue;
             };
             if local != entry.tablet {
-                mismatches.push(entry.path.clone());
+                entry.problem = Some(Problem::Changed);
             }
             entry.local = Some(local);
-            done += entry.size;
-            self.report(BackupPhase::Verifying, done, total);
+            meter.count(entry.size);
+            meter.file_done();
         }
         job.await
             .map_err(|_| DeviceError::invalid("the hashing task stopped"))?;
-        Ok(total)
+        Ok(())
     }
 
     fn report(&self, phase: BackupPhase, done: u64, total: u64) {
@@ -683,6 +1038,23 @@ async fn guard<T>(
         () = cancel.cancelled() => Err(DeviceError::Interrupted),
         result = work => result,
     }
+}
+
+/// The hashes a retry pass's manifest at `path` gives for `wanted` (sorted, distinct), read
+/// through a read-only memory map like the first manifest ([`manifest::pick_hashes`]).
+fn pick_from_manifest_file(
+    path: &Path,
+    wanted: &[String],
+) -> Result<Vec<Option<[u8; 32]>>, DeviceError> {
+    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(vec![None; wanted.len()]);
+    }
+    // SAFETY: as in `parse_manifest_file`: the file is private to this backup and nothing writes
+    // to it any more.
+    let map = unsafe { memmap2::Mmap::map(&file) }?;
+    Ok(manifest::pick_hashes(&map, BUNDLED_ROOTS, &wanted))
 }
 
 /// Parses the streamed tablet manifest through a read-only memory map.
@@ -751,13 +1123,37 @@ async fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// `files/<rel>`: parent folders 0700, the file 0600. `rel` was accepted by `checked_path`.
-async fn create_local(files_dir: &Path, rel: &str) -> std::io::Result<tokio::fs::File> {
+/// `files/<rel>`: parent folders 0700, the file 0600. `rel` was accepted by `checked_path`. The
+/// first copy creates a new file (a file already there is a name clash); a retry pass (`again`)
+/// writes the earlier copy over, or creates it when there was none.
+async fn create_local(
+    files_dir: &Path,
+    rel: &str,
+    again: bool,
+) -> std::io::Result<tokio::fs::File> {
     let path = files_dir.join(rel);
     if let Some(parent) = path.parent() {
         make_private_dir(parent, true).await?;
     }
-    create_private(&path).await
+    if again {
+        rewrite_private(&path).await
+    } else {
+        create_private(&path).await
+    }
+}
+
+/// Opens `path` to be written from its start: emptied when it exists, created 0600 when it does
+/// not. A link at `path` is not followed (Paperline never makes one in a backup); a folder
+/// there is a name clash.
+async fn rewrite_private(path: &Path) -> std::io::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .await
 }
 
 /// `work` applied to every item with at most `limit` futures running at once; the results come
@@ -850,11 +1246,12 @@ fn is_path_conflict(error: &std::io::Error) -> bool {
     )
 }
 
-/// Phase Verifying's one blocking-pool job: hashes every copied file in order with one reused
-/// buffer and sends each result back. It runs exactly once per backup, which lets the
-/// `backup_backup` bench case count it (`worker: "*::backup::hash_copies"`; bench-gate checks
-/// "exactly once" with `cargo xtask worker-calls`); `#[inline(never)]` keeps its symbol. It stops
-/// at a cancel or when the receiving side has gone (an error ended the verify phase).
+/// The verify phase's one blocking-pool job: hashes every copied file in order with one reused
+/// buffer and sends each result back. It runs once per backup, plus once per retry pass (G46)
+/// when files changed, which lets the `backup_backup` bench case, where none does, count it
+/// (`worker: "*::backup::hash_copies"`; bench-gate checks "exactly once" with `cargo xtask
+/// worker-calls`); `#[inline(never)]` keeps its symbol. It stops at a cancel or when the receiving
+/// side has gone (an error ended the verify phase).
 #[inline(never)]
 fn hash_copies(
     paths: Vec<PathBuf>,
@@ -1003,6 +1400,7 @@ mod tests {
             links: 0,
             bytes,
             verified,
+            recopied: 0,
             mismatches: Vec::new(),
         })
         .unwrap()
@@ -1496,14 +1894,28 @@ mod tests {
     #[tokio::test]
     async fn name_clashes_are_conflicts_and_other_refusals_name_the_file() {
         let files = tempfile::tempdir().unwrap();
-        drop(create_local(files.path(), "etc/hosts").await.unwrap());
+        drop(
+            create_local(files.path(), "etc/hosts", false)
+                .await
+                .unwrap(),
+        );
         for clash in ["etc/hosts", "etc/hosts/x", "etc/hosts/x/y"] {
-            let error = create_local(files.path(), clash).await.err().unwrap();
+            let error = create_local(files.path(), clash, false)
+                .await
+                .err()
+                .unwrap();
             assert!(is_path_conflict(&error), "{clash}: {error}");
+        }
+        for clash in ["etc/hosts/x", "etc"] {
+            let error = create_local(files.path(), clash, true).await.err().unwrap();
+            assert!(is_path_conflict(&error), "again, {clash}: {error}");
         }
         // A 300-byte name passes every Linux filesystem's 255-byte limit.
         let long = format!("etc/{}", "n".repeat(300));
-        let error = create_local(files.path(), &long).await.err().unwrap();
+        let error = create_local(files.path(), &long, false)
+            .await
+            .err()
+            .unwrap();
         assert!(!is_path_conflict(&error), "{error}");
         match not_created(&long, &error) {
             DeviceError::Io(named) => {
@@ -1528,6 +1940,84 @@ mod tests {
         );
         assert!(debug.contains("InvalidFilename"), "{debug}");
         assert!(debug.contains(&format!("{:?}", error.kind())), "{debug}");
+    }
+
+    /// A meter reports its start, each step of `PROGRESS_STEP` bytes, each finished file and its
+    /// end, and never a figure past its total.
+    #[test]
+    fn a_meter_reports_steps_files_and_its_end_within_its_total() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let record = |p: BackupProgress| {
+            seen.lock()
+                .unwrap()
+                .push((p.phase, p.done_bytes, p.total_bytes))
+        };
+        let total = 3 * PROGRESS_STEP;
+        let meter = Meter::start(&record, BackupPhase::Recopying, total);
+        meter.add(PROGRESS_STEP - 1);
+        meter.add(1);
+        meter.add(10);
+        meter.file_done();
+        meter.count(5 * PROGRESS_STEP);
+        meter.add(1);
+        meter.file_done();
+        meter.finish();
+        let phase = BackupPhase::Recopying;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (phase, 0, total),
+                (phase, PROGRESS_STEP, total),
+                (phase, PROGRESS_STEP + 10, total),
+                (phase, total, total),
+                (phase, total, total),
+                (phase, total, total),
+            ]
+        );
+    }
+
+    /// A retry pass writes a copy again in place: the new content only, still 0600; a copy that
+    /// was never made is created 0600; a link at the copy's path is never followed, and a folder
+    /// there is a name clash.
+    #[tokio::test]
+    async fn a_copy_is_written_again_in_place_and_privately() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = tempfile::tempdir().unwrap();
+        let mode = |rel: &str| {
+            std::fs::metadata(files.path().join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let mut first = create_local(files.path(), "etc/hosts", false)
+            .await
+            .unwrap();
+        first.write_all(b"a much longer first copy").await.unwrap();
+        first.flush().await.unwrap();
+        drop(first);
+        let mut again = create_local(files.path(), "etc/hosts", true).await.unwrap();
+        again.write_all(b"new").await.unwrap();
+        again.flush().await.unwrap();
+        drop(again);
+        assert_eq!(
+            std::fs::read(files.path().join("etc/hosts")).unwrap(),
+            b"new"
+        );
+        assert_eq!(mode("etc/hosts"), 0o600);
+        drop(create_local(files.path(), "etc/new", true).await.unwrap());
+        assert_eq!(mode("etc/new"), 0o600);
+        let outside = files.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, files.path().join("etc/link")).unwrap();
+        assert!(create_local(files.path(), "etc/link", true).await.is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        std::fs::create_dir(files.path().join("etc/folder")).unwrap();
+        let error = create_local(files.path(), "etc/folder", true)
+            .await
+            .err()
+            .unwrap();
+        assert!(is_path_conflict(&error), "{error}");
     }
 
     fn ignore(_: BackupProgress) {}

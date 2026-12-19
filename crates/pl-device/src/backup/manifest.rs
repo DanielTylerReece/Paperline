@@ -4,6 +4,7 @@
 //! Tablet output is hostile input (spec §12.1): nothing from it becomes a local path before
 //! `checked_path` accepted it, and a refused line is never echoed.
 
+use super::FileKind;
 use crate::error::DeviceError;
 use crate::ssh::TabletModel;
 
@@ -14,6 +15,65 @@ const TARGET_MAX: usize = 4096;
 /// First line of `manifest.tsv`.
 pub(crate) const TSV_HEADER: &str =
     "# type\tmode\tsize\ttablet_sha256\tlocal_sha256\tpath\ttarget\n";
+/// The tablet's document folder (spec §11.4), with the slash that ends it.
+const DOCUMENTS: &str = "home/root/.local/share/remarkable/xochitl/";
+/// The name the tablet software's search index starts with, directly in the document folder
+/// (`rm-search-index.db` on a reMarkable 2, CA84; its SQLite journal files start the same way).
+const SEARCH_INDEX: &str = "rm-search-index";
+/// Where the tablet keeps its settings: the app's configuration folder and the system's.
+const SETTINGS: [&str; 3] = ["home/root/.config", "etc", "usr/local"];
+
+/// Why a listed file is not a verified copy (yet). The first three can be cured by hashing the
+/// file on the tablet again and copying it again ([`Problem::retryable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Problem {
+    /// When its turn came to be copied it was gone, could not be opened, or was no longer a
+    /// regular file.
+    Unreadable,
+    /// It grew while it was copied: the copy stops one byte past the size `lstat` reported.
+    Grew,
+    /// The copy's SHA-256 differs from the tablet's.
+    Changed,
+    /// A retry pass's manifest no longer lists it once as a regular file: it was deleted or
+    /// replaced, or could not be hashed.
+    Unlisted,
+    /// Its local name clashes with another file or folder of the backup.
+    Clash,
+}
+
+impl Problem {
+    /// Whether hashing the file on the tablet again and copying it again can cure it.
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, Problem::Unreadable | Problem::Grew | Problem::Changed)
+    }
+
+    /// Whether the tablet changed the file during the backup (every problem but a local name
+    /// clash): the dialog names its kind.
+    pub(crate) fn changed_on_tablet(self) -> bool {
+        self != Problem::Clash
+    }
+}
+
+/// The kind of tablet file `path` (relative to the tablet's `/`) is: the search index or another
+/// file of the document folder, a settings file, or anything else.
+pub(crate) fn kind_of(path: &str) -> FileKind {
+    if let Some(name) = path.strip_prefix(DOCUMENTS) {
+        return if !name.contains('/') && name.starts_with(SEARCH_INDEX) {
+            FileKind::SearchIndex
+        } else {
+            FileKind::Documents
+        };
+    }
+    let below = |folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if SETTINGS.iter().any(|folder| below(folder)) {
+        FileKind::Settings
+    } else {
+        FileKind::Other
+    }
+}
 
 /// One regular file listed by the tablet's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +90,8 @@ pub(crate) struct FileEntry {
     pub(crate) copied: bool,
     /// SHA-256 of the local copy, read back from disk.
     pub(crate) local: Option<[u8; 32]>,
+    /// Why it is not a verified copy (yet); `None` before its copy and once its copy matched.
+    pub(crate) problem: Option<Problem>,
 }
 
 impl FileEntry {
@@ -41,6 +103,7 @@ impl FileEntry {
             size: 0,
             copied: false,
             local: None,
+            problem: None,
         }
     }
 }
@@ -66,6 +129,10 @@ pub(crate) struct ReceiptFile {
     pub(crate) bytes: u64,
     /// True only when every hash matched.
     pub(crate) verified: bool,
+    /// Files copied a second time because they changed while they were copied (G46; 0 in a
+    /// receipt written before there were retry passes).
+    #[serde(default)]
+    pub(crate) recopied: u64,
     /// What did not match or could not be backed up.
     pub(crate) mismatches: Vec<String>,
 }
@@ -210,6 +277,29 @@ fn gnu_unescape(name: &[u8]) -> Option<Vec<u8>> {
         });
     }
     Some(out)
+}
+
+/// The tablet's hashes of `wanted` (sorted, distinct paths) in a manifest that `sha256sum` printed
+/// again (a retry pass), in the order of `wanted`: `Some` for a path listed exactly once, `None`
+/// for one not listed or listed more than once. Only the lines of wanted paths count; any other
+/// line, refused or not, is skipped (the first manifest already recorded what it refused).
+pub(crate) fn pick_hashes(text: &[u8], roots: &[&str], wanted: &[&str]) -> Vec<Option<[u8; 32]>> {
+    let mut found: Vec<(u32, Option<[u8; 32]>)> = vec![(0, None); wanted.len()];
+    for line in text.split(|b| *b == b'\n') {
+        let Some((hash, path)) = manifest_line(line, roots) else {
+            continue;
+        };
+        if let Ok(at) = wanted.binary_search(&path.as_str())
+            && let Some((count, slot)) = found.get_mut(at)
+        {
+            *count = count.saturating_add(1);
+            *slot = Some(hash);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(count, hash)| hash.filter(|_| count == 1))
+        .collect()
 }
 
 /// Parses the symlink list (one path per line) into sorted, distinct, checked paths.
@@ -684,19 +774,129 @@ mod tests {
             links: 1,
             bytes: 4096,
             verified: false,
+            recopied: 2,
             mismatches: vec![
                 "manifest line 2: refused".to_owned(),
                 "etc/hosts".to_owned(),
             ],
         };
         let text = receipt_text(&receipt).unwrap();
+        assert!(text.contains("recopied = 2"), "{text}");
         assert!(
             text.starts_with("# Paperline tablet backup receipt"),
             "{text}"
         );
         assert!(text.contains("verified = false"), "{text}");
-        assert_eq!(parse_receipt(&text), Some(receipt));
+        assert_eq!(parse_receipt(&text), Some(receipt.clone()));
         assert_eq!(parse_receipt("not toml ["), None);
+        // A receipt written before retry passes existed has no count: it reads as 0.
+        let older = text.replace("recopied = 2\n", "");
+        assert_ne!(older, text);
+        assert_eq!(
+            parse_receipt(&older).map(|r| r.recopied),
+            Some(0),
+            "{older}"
+        );
+    }
+
+    /// The tablet's own paths, as the first real backup listed them (shapes only, synthetic
+    /// ids): the search index and its journals, the document folder's files at any depth, the
+    /// settings folders, and the rest.
+    #[test]
+    fn tablet_paths_have_their_kind() {
+        let docs = "home/root/.local/share/remarkable/xochitl";
+        let id = "00000000-0000-4000-8000-000000000000";
+        for (path, kind) in [
+            (format!("{docs}/rm-search-index.db"), FileKind::SearchIndex),
+            (
+                format!("{docs}/rm-search-index.db-wal"),
+                FileKind::SearchIndex,
+            ),
+            (format!("{docs}/{id}.metadata"), FileKind::Documents),
+            (format!("{docs}/{id}/{id}.rm"), FileKind::Documents),
+            (
+                format!("{docs}/{id}.thumbnails/{id}.png"),
+                FileKind::Documents,
+            ),
+            (
+                format!("{docs}/{id}/rm-search-index.db"),
+                FileKind::Documents,
+            ),
+            (format!("{docs}/.tree"), FileKind::Documents),
+            (
+                "home/root/.config/remarkable/xochitl.conf".to_owned(),
+                FileKind::Settings,
+            ),
+            ("etc/hosts".to_owned(), FileKind::Settings),
+            ("etc".to_owned(), FileKind::Settings),
+            (
+                "usr/local/share/ca-certificates/ca.crt".to_owned(),
+                FileKind::Settings,
+            ),
+            (
+                "home/root/.memfault/device_config.json".to_owned(),
+                FileKind::Other,
+            ),
+            (
+                "home/root/.cache/remarkable/x.qmlc".to_owned(),
+                FileKind::Other,
+            ),
+            ("home/root/.configuration".to_owned(), FileKind::Other),
+            ("etcetera/x".to_owned(), FileKind::Other),
+            (
+                "home/root/.local/share/remarkable/xochitl".to_owned(),
+                FileKind::Other,
+            ),
+        ] {
+            assert_eq!(kind_of(&path), kind, "{path}");
+        }
+    }
+
+    /// Only a file the tablet changed counts as changed; only what hashing again and copying
+    /// again can cure is retried.
+    #[test]
+    fn problems_say_whether_a_retry_can_cure_them() {
+        let retryable = [Problem::Unreadable, Problem::Grew, Problem::Changed];
+        for problem in retryable {
+            assert!(
+                problem.retryable() && problem.changed_on_tablet(),
+                "{problem:?}"
+            );
+        }
+        assert!(!Problem::Unlisted.retryable() && Problem::Unlisted.changed_on_tablet());
+        assert!(!Problem::Clash.retryable() && !Problem::Clash.changed_on_tablet());
+    }
+
+    /// A retry pass reads only the wanted paths' hashes from the new manifest: in both
+    /// sha256sum flavours, `None` for a path not listed or listed twice, every other line
+    /// skipped (refused ones included).
+    #[test]
+    fn a_new_manifest_gives_the_hashes_of_the_wanted_paths_only() {
+        let other = "f".repeat(64);
+        let text = format!(
+            "{HASH}  etc/a\nnot a line\n{other}  etc/b\n\\{HASH}  etc/back\\\\slash\n{HASH}  etc/twice\n{other}  etc/twice\n{HASH}  ../escape\n{HASH}  etc/unwanted\n"
+        );
+        let wanted = ["etc/a", "etc/b", "etc/back\\slash", "etc/gone", "etc/twice"];
+        let mut sorted = wanted;
+        sorted.sort_unstable();
+        assert_eq!(sorted, wanted, "the test's list is sorted");
+        let hash = |text: &str| {
+            let mut out = [0u8; 32];
+            hex::decode_to_slice(text, &mut out).unwrap();
+            out
+        };
+        assert_eq!(
+            pick_hashes(text.as_bytes(), ROOTS, &wanted),
+            vec![
+                Some(hash(HASH)),
+                Some(hash(&other)),
+                Some(hash(HASH)),
+                None,
+                None
+            ]
+        );
+        assert_eq!(pick_hashes(b"", ROOTS, &wanted), vec![None; 5]);
+        assert!(pick_hashes(text.as_bytes(), ROOTS, &[]).is_empty());
     }
 
     #[test]

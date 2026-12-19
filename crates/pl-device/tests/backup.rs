@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Tablet backup against the in-process fixture: a verified backup, a file that changes during
-//! the copy, lost connections and cancels in every phase, a hostile manifest, a tablet that
-//! cannot hash or list every file, backslash names in both sha256sum flavours, local name
-//! conflicts and refusals, the two space checks, a foreign backup set, retention and log
-//! content. Every test ends by checking that the fixture saw no write attempt.
+//! Tablet backup against the in-process fixture: a verified backup, files that change during the
+//! copy (once, all the time, gone between passes, too many) and the retry passes, lost
+//! connections and cancels in every phase, a hostile manifest, a tablet that cannot hash or list
+//! every file, backslash names in both sha256sum flavours, local name conflicts and refusals, the
+//! two space checks, a foreign backup set, retention and log content. Every test ends by checking
+//! that the fixture saw no write attempt.
 
 mod support;
 
@@ -13,11 +14,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pl_device::backup::{
-    BackupPhase, BackupPlan, BackupProgress, BackupSet, backup, estimate, list_backups,
+    BackupPhase, BackupPlan, BackupProgress, BackupSet, FileKind, RETRY_FILES, RETRY_PASSES,
+    backup, estimate, list_backups,
 };
 use pl_device::error::DeviceError;
 use pl_device::ssh::SshSession;
-use pl_testkit::ssh::{SshFixture, tablet_tree};
+use pl_testkit::ssh::{Churn, MANIFEST_TAIL, SshFixture, tablet_tree};
+use sha2::Digest as _;
 use support::{LogBuf, PASSWORD, cfg, secret};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +29,9 @@ const DOCS: u32 = 2;
 const FILES: usize = 9 + 3 * DOCS as usize;
 const ROOTS: [&str; 3] = ["home/root", "etc", "usr/local"];
 const CHANGED: &str = "home/root/.config/remarkable/xochitl.conf";
+/// The tablet software's search index (CA84); `tablet_tree` has none, the tests that need one
+/// write it.
+const INDEX: &str = "home/root/.local/share/remarkable/xochitl/rm-search-index.db";
 const LINK: &str = "etc/systemd/system/multi-user.target.wants/rmfakecloud-proxy.service";
 
 struct Rig {
@@ -90,6 +96,31 @@ fn tree_files(tree: &Path) -> Vec<(String, Vec<u8>)> {
     }
     out.sort();
     out
+}
+
+/// How many backup manifests (the backup's own hashing and each retry pass) `fixture` ran.
+fn manifests(fixture: &SshFixture) -> usize {
+    fixture
+        .exec_log()
+        .iter()
+        .filter(|command| command.ends_with(MANIFEST_TAIL))
+        .count()
+}
+
+/// The `manifest.tsv` row of `rel`, split at its tabs.
+fn tsv_row(dir: &Path, rel: &str) -> Vec<String> {
+    let tsv = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+    tsv.lines()
+        .find(|line| line.starts_with("f\t") && line.ends_with(&format!("\t{rel}")))
+        .unwrap_or_else(|| panic!("no row for {rel}: {tsv}"))
+        .split('\t')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The SHA-256 of `bytes` in hex, as `manifest.tsv` writes it.
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 /// The only backup folder in `dest`.
@@ -240,17 +271,32 @@ async fn a_full_backup_is_verified_and_matches_the_tablet() {
         FILES
     );
 
-    // Progress: Hashing, then Copying, then Verifying, ending at 100 %.
+    // Nothing changed: no retry pass, nothing copied again.
+    assert_eq!((receipt.recopied, receipt.changed.as_slice()), (0, &[][..]));
+    assert!(receipt_text.contains("recopied = 0"), "{receipt_text}");
+    assert!(!dir.join("manifest-tablet-retry-1.txt").exists());
+    assert_eq!(manifests(&rig.fixture), 1);
+
+    // Progress: Hashing, then Copying, then Verifying, ending at 100 %; each phase only moves
+    // forward, though many files are copied at once.
     let events = events.into_inner().unwrap();
     let rank = |p: &BackupProgress| match p.phase {
         BackupPhase::Hashing => 0,
         BackupPhase::Copying => 1,
         BackupPhase::Verifying => 2,
+        BackupPhase::Recopying => 3,
     };
     assert!(
         events.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
         "{events:?}"
     );
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].phase != w[1].phase || w[0].done_bytes <= w[1].done_bytes),
+        "{events:?}"
+    );
+    assert!(events.iter().all(|p| p.phase != BackupPhase::Recopying));
     assert_eq!(events.first().map(|p| p.phase), Some(BackupPhase::Hashing));
     let last = events.last().unwrap();
     assert_eq!(
@@ -261,14 +307,208 @@ async fn a_full_backup_is_verified_and_matches_the_tablet() {
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
 
+/// The tablet rewrites a file once, right after it hashed it, so its copy does not match. One
+/// retry pass hashes everything again, copies that file again from the new hash, and the backup
+/// verifies; the receipt counts one file copied again.
 #[tokio::test]
-async fn a_file_changed_during_the_copy_is_a_mismatch_and_not_verified() {
+async fn a_file_that_changes_once_is_copied_again_and_the_backup_verifies() {
     let rig = rig().await;
-    let changed = AtomicBool::new(false);
-    let target = rig.tree.path().join(CHANGED);
+    rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
+    let events = Mutex::new(Vec::new());
+    let record = |p: BackupProgress| events.lock().unwrap().push(p);
+    let receipt = backup(&rig.session, &rig.plan(), &record, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert!(receipt.mismatches.is_empty() && receipt.changed.is_empty());
+    assert_eq!((receipt.recopied, receipt.files), (1, FILES as u64));
+    let dir = only_backup(rig.dest.path());
+    let now = std::fs::read(rig.tree.path().join(CHANGED)).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("files").join(CHANGED)).unwrap(),
+        now,
+        "the copy is the file as the tablet last hashed it"
+    );
+    let row = tsv_row(&dir, CHANGED);
+    assert_eq!(
+        (row[3].as_str(), row[4].as_str()),
+        (sha256_hex(&now).as_str(), sha256_hex(&now).as_str())
+    );
+    let receipt_text = std::fs::read_to_string(dir.join("receipt.toml")).unwrap();
+    assert!(
+        receipt_text.contains("verified = true") && receipt_text.contains("recopied = 1"),
+        "{receipt_text}"
+    );
+    assert!(!dir.join("INCOMPLETE").exists());
+    assert!(dir.join("manifest-tablet-retry-1.txt").is_file());
+    assert!(!dir.join("manifest-tablet-retry-2.txt").exists());
+    assert_eq!(
+        manifests(&rig.fixture),
+        2,
+        "the backup's and one retry pass"
+    );
+    // One Recopying phase after the copies were verified, never past its total, ending whole.
+    let events = events.into_inner().unwrap();
+    let first = events
+        .iter()
+        .position(|p| p.phase == BackupPhase::Recopying)
+        .expect("a retry pass");
+    assert!(
+        events[..first]
+            .iter()
+            .any(|p| p.phase == BackupPhase::Verifying)
+    );
+    let recopying = &events[first..];
+    assert!(recopying.iter().all(|p| p.phase == BackupPhase::Recopying));
+    assert!(recopying.iter().all(|p| p.done_bytes <= p.total_bytes));
+    assert!(
+        recopying
+            .windows(2)
+            .all(|w| w[0].done_bytes <= w[1].done_bytes)
+    );
+    let last = recopying.last().unwrap();
+    assert_eq!(last.done_bytes, last.total_bytes);
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// The tablet rewrites its search index after every hashing, as a tablet in use does: the copy
+/// never matches. After `RETRY_PASSES` passes the backup ends unverified, names the search index
+/// as what changed and counts it once as copied again; the copy kept is the last one, and its
+/// manifest row shows the tablet's last hash. The logs carry counts, never the file's name.
+#[tokio::test]
+async fn a_file_that_keeps_changing_fails_after_the_last_pass_and_its_kind_is_named() {
+    let buf = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let rig = rig().await;
+    std::fs::write(rig.tree.path().join(INDEX), b"synthetic index\n").unwrap();
+    rig.fixture.churn(INDEX, &[Churn::Rewrite], true);
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!receipt.verified);
+    assert_eq!(receipt.mismatches, vec![INDEX.to_owned()]);
+    assert_eq!(receipt.changed, vec![FileKind::SearchIndex]);
+    assert_eq!(receipt.recopied, 1, "a count of files, not of copies");
+    assert_eq!(
+        receipt.files,
+        FILES as u64 + 1,
+        "each copy was whole, only not as hashed"
+    );
+    assert_eq!(manifests(&rig.fixture), 1 + RETRY_PASSES);
+    let dir = only_backup(rig.dest.path());
+    assert!(
+        dir.join(format!("manifest-tablet-retry-{RETRY_PASSES}.txt"))
+            .is_file()
+    );
+    assert!(
+        !dir.join(format!("manifest-tablet-retry-{}.txt", RETRY_PASSES + 1))
+            .exists()
+    );
+    let now = std::fs::read(rig.tree.path().join(INDEX)).unwrap();
+    assert_eq!(std::fs::read(dir.join("files").join(INDEX)).unwrap(), now);
+    let row = tsv_row(&dir, INDEX);
+    assert_eq!(
+        row[4],
+        sha256_hex(&now),
+        "the local hash is the last copy's"
+    );
+    assert_ne!(
+        row[3], row[4],
+        "the tablet's last hash was of the content before"
+    );
+    let receipt_text = std::fs::read_to_string(dir.join("receipt.toml")).unwrap();
+    assert!(receipt_text.contains("recopied = 1"), "{receipt_text}");
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("files copied again"), "{log}");
+    for canary in ["rm-search-index", "xochitl", "home/root"] {
+        assert!(!log.contains(canary), "log leaks {canary:?}: {log}");
+    }
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A file the tablet rewrites after it hashed it and deletes after the first retry pass hashed
+/// it: the retry pass finds it gone when it copies it again, and the next pass's manifest no
+/// longer lists it. The backup ends unverified and names its kind; it is not copied a third time.
+#[tokio::test]
+async fn a_file_that_disappears_between_passes_is_named_and_not_copied() {
+    let rig = rig().await;
+    rig.fixture
+        .churn(CHANGED, &[Churn::Rewrite, Churn::Remove], false);
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        !rig.tree.path().join(CHANGED).exists(),
+        "the tablet deleted it"
+    );
+    assert!(!receipt.verified);
+    assert_eq!(receipt.mismatches, vec![CHANGED.to_owned()]);
+    assert_eq!(receipt.changed, vec![FileKind::Settings]);
+    assert_eq!(receipt.recopied, 1);
+    assert_eq!(receipt.files, FILES as u64 - 1, "no whole copy of it");
+    assert_eq!(
+        manifests(&rig.fixture),
+        3,
+        "the backup's and two retry passes"
+    );
+    let row = tsv_row(&only_backup(rig.dest.path()), CHANGED);
+    assert_eq!(row[4], "-", "no copy of it was read back");
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// Up to `RETRY_FILES` changed files are copied again; one more and none is: the tablet is in
+/// use, and the backup ends unverified at once, without a retry pass.
+#[tokio::test]
+async fn more_changed_files_than_a_backup_copies_again_end_it_at_once() {
+    for (count, retried) in [(RETRY_FILES, true), (RETRY_FILES + 1, false)] {
+        let rig = rig().await;
+        let folder = rig.tree.path().join("home/root/busy");
+        std::fs::create_dir_all(&folder).unwrap();
+        let names: Vec<String> = (0..count)
+            .map(|n| format!("home/root/busy/f{n:03}"))
+            .collect();
+        for name in &names {
+            std::fs::write(rig.tree.path().join(name), name.as_bytes()).unwrap();
+            rig.fixture.churn(name, &[Churn::Rewrite], false);
+        }
+        let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+            .await
+            .unwrap();
+        if retried {
+            assert!(receipt.verified, "{count}: {:?}", receipt.mismatches);
+            assert_eq!(receipt.recopied, count as u64);
+            assert_eq!(manifests(&rig.fixture), 2);
+        } else {
+            assert!(!receipt.verified);
+            assert_eq!(receipt.recopied, 0);
+            assert_eq!(receipt.mismatches, names);
+            assert_eq!(receipt.changed, vec![FileKind::Other]);
+            assert_eq!(manifests(&rig.fixture), 1, "no retry pass");
+            assert!(
+                !only_backup(rig.dest.path())
+                    .join("manifest-tablet-retry-1.txt")
+                    .exists()
+            );
+        }
+        assert_eq!(rig.fixture.write_attempts(), 0);
+    }
+}
+
+/// A tablet that refuses the retry pass's manifest ends the retries, not the backup: the copy is
+/// done, so the backup still finishes, unverified, with its receipt and the changed file named.
+#[tokio::test]
+async fn a_refused_retry_pass_still_finishes_the_backup_unverified() {
+    let rig = rig().await;
+    rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
+    let refused = AtomicBool::new(false);
     let on_progress = |p: BackupProgress| {
-        if p.phase == BackupPhase::Copying && !changed.swap(true, Ordering::SeqCst) {
-            std::fs::write(&target, b"[General]\nChangedDuringCopy=true\n").unwrap();
+        if p.phase == BackupPhase::Recopying && !refused.swap(true, Ordering::SeqCst) {
+            rig.fixture.refuse_commands();
         }
     };
     let receipt = backup(
@@ -279,25 +519,33 @@ async fn a_file_changed_during_the_copy_is_a_mismatch_and_not_verified() {
     )
     .await
     .unwrap();
+    assert!(refused.load(Ordering::SeqCst), "the trigger never fired");
     assert!(!receipt.verified);
     assert_eq!(receipt.mismatches, vec![CHANGED.to_owned()]);
-    assert_eq!(
-        receipt.files, FILES as u64,
-        "the changed file is still copied"
-    );
+    assert_eq!(receipt.changed, vec![FileKind::Settings]);
+    assert_eq!(receipt.recopied, 0);
     let dir = only_backup(rig.dest.path());
-    assert!(
-        !dir.join("INCOMPLETE").exists(),
-        "finished, only not verified"
-    );
-    assert!(
-        std::fs::read_to_string(dir.join("receipt.toml"))
-            .unwrap()
-            .contains("verified = false")
-    );
-    let listed = list_backups(rig.dest.path());
-    assert_eq!((listed.len(), listed[0].verified), (1, false));
+    assert!(!dir.join("INCOMPLETE").exists() && dir.join("receipt.toml").is_file());
     assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A cancel or a lost connection during a retry pass ends the backup incomplete, like one in any
+/// other phase: no receipt, no `manifest.tsv` (written after the retry passes).
+#[tokio::test]
+async fn a_cut_while_copying_again_leaves_the_backup_incomplete() {
+    for cut in [Cut::Cancel, Cut::Connection] {
+        let rig = rig().await;
+        rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
+        let dir = interrupted(&rig, cut, &|p: &BackupProgress| {
+            p.phase == BackupPhase::Recopying
+        })
+        .await;
+        assert!(
+            dir.join("files").join(CHANGED).is_file(),
+            "the first copy is kept"
+        );
+        assert!(!dir.join("manifest.tsv").exists());
+    }
 }
 
 #[tokio::test]
@@ -531,27 +779,36 @@ async fn a_backup_that_does_not_fit_is_refused_before_anything_is_created() {
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
 
+/// A file that grows by 1 MiB in the middle of each of its copies (the first and every retry
+/// pass's): each copy stops one byte past the size `lstat` reported, it is never counted as
+/// copied, and after the last pass the backup ends unverified.
 #[tokio::test]
-async fn a_file_that_grows_during_its_copy_is_cut_one_byte_past_its_size() {
+async fn a_file_that_keeps_growing_is_cut_one_byte_past_its_size_each_time() {
     const BIG: &str = "home/root/big.bin";
-    const SIZE: usize = 5 << 20;
+    const SIZE: u64 = 16 << 20;
+    const GROWTH: u64 = 1 << 20;
     let rig = rig().await;
-    std::fs::write(rig.tree.path().join(BIG), vec![7u8; SIZE]).unwrap();
-    // The files before it in path order hold well under 4 MiB, so the first periodic report
-    // (every 4 MiB) comes while this one is half copied: it grows by 1 MiB at that moment.
-    let grown = AtomicBool::new(false);
+    std::fs::write(rig.tree.path().join(BIG), vec![7u8; SIZE as usize]).unwrap();
+    // Each copy phase reports from 0; the first report past 4 MiB in it comes while the big file
+    // is copied (the others hold well under 4 MiB), with far more than russh-sftp's read-ahead
+    // (16 reads of 256 KiB) still to come, so no read has met the old end yet: it grows then.
+    let armed = AtomicBool::new(false);
+    let growths = std::sync::atomic::AtomicU64::new(0);
     let target = rig.tree.path().join(BIG);
     let on_progress = |p: BackupProgress| {
-        if p.phase == BackupPhase::Copying
+        if p.done_bytes == 0 {
+            armed.store(true, Ordering::SeqCst);
+        } else if matches!(p.phase, BackupPhase::Copying | BackupPhase::Recopying)
             && p.done_bytes >= 4 << 20
-            && !grown.swap(true, Ordering::SeqCst)
+            && armed.swap(false, Ordering::SeqCst)
         {
             use std::io::Write as _;
             let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&target)
                 .unwrap();
-            file.write_all(&vec![8u8; 1 << 20]).unwrap();
+            file.write_all(&vec![8u8; GROWTH as usize]).unwrap();
+            growths.fetch_add(1, Ordering::SeqCst);
         }
     };
     let receipt = backup(
@@ -562,9 +819,12 @@ async fn a_file_that_grows_during_its_copy_is_cut_one_byte_past_its_size() {
     )
     .await
     .unwrap();
-    assert!(grown.load(Ordering::SeqCst), "the file was grown mid-copy");
+    let growths = growths.load(Ordering::SeqCst);
+    assert_eq!(growths, 1 + RETRY_PASSES as u64, "grown in every copy");
     assert!(!receipt.verified);
     assert_eq!(receipt.mismatches, vec![BIG.to_owned()]);
+    assert_eq!(receipt.changed, vec![FileKind::Other]);
+    assert_eq!(receipt.recopied, 1);
     assert_eq!(
         receipt.files, FILES as u64,
         "every other file is copied; the grown one is not counted"
@@ -572,8 +832,8 @@ async fn a_file_that_grows_during_its_copy_is_cut_one_byte_past_its_size() {
     let copy = only_backup(rig.dest.path()).join("files").join(BIG);
     assert_eq!(
         std::fs::metadata(&copy).unwrap().len(),
-        SIZE as u64 + 1,
-        "cut one byte past its size"
+        SIZE + (growths - 1) * GROWTH + 1,
+        "the last copy is cut one byte past the size it started with"
     );
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
@@ -750,9 +1010,20 @@ async fn a_local_name_conflict_is_a_mismatch_and_the_backup_goes_on() {
         .tamper_manifest(format!("{hash}  etc/hosts/x\n").as_bytes(), 0);
     let swapped = AtomicBool::new(false);
     let hosts = rig.tree.path().join("etc/hosts");
+    let size = std::fs::metadata(&hosts).unwrap().len();
+    let dest = rig.dest.path();
+    // Many files are copied at once: the swap waits until the local copy of etc/hosts is whole.
+    let local_hosts_copied = || {
+        std::fs::read_dir(dest)
+            .ok()
+            .and_then(|mut dirs| dirs.next())
+            .and_then(Result::ok)
+            .and_then(|dir| std::fs::metadata(dir.path().join("files/etc/hosts")).ok())
+            .is_some_and(|meta| meta.is_file() && meta.len() == size)
+    };
     let on_progress = |p: BackupProgress| {
         if p.phase == BackupPhase::Copying
-            && p.done_bytes > 0
+            && local_hosts_copied()
             && !swapped.swap(true, Ordering::SeqCst)
         {
             std::fs::remove_file(&hosts).unwrap();
@@ -1039,6 +1310,56 @@ async fn a_file_of_many_ssh_messages_is_copied_and_verified() {
     let copy = only_backup(rig.dest.path()).join("files").join(BIG);
     assert_eq!(std::fs::read(copy).unwrap(), bytes);
     assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// Many small files are copied several at once, never more than the copy's bound (16), and
+/// large ones (over 128 KiB) at most two at a time, over a fixture with a round trip of 10 ms,
+/// where waiting for one file at a time would show. Every file still verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_are_copied_several_at_once_within_their_bounds() {
+    const COPY_IN_FLIGHT: u32 = 16;
+    const LARGE_IN_FLIGHT: u32 = 2;
+    const LARGE_FILE: u64 = 128 * 1024;
+    let tree = tempfile::tempdir().unwrap();
+    tablet_tree(tree.path(), DOCS, 21).unwrap();
+    let folder = tree.path().join("home/root/many");
+    std::fs::create_dir_all(&folder).unwrap();
+    for n in 0..120u32 {
+        std::fs::write(folder.join(format!("s{n:03}")), n.to_le_bytes().repeat(256)).unwrap();
+    }
+    for n in 0..6u32 {
+        std::fs::write(folder.join(format!("l{n}")), vec![n as u8; 300 * 1024]).unwrap();
+    }
+    let fixture =
+        SshFixture::start_with_latency(tree.path(), PASSWORD, std::time::Duration::from_millis(5))
+            .await;
+    fixture.count_open_files_larger_than(LARGE_FILE);
+    let session = SshSession::connect(
+        &cfg(&fixture, Some(fixture.fingerprint())),
+        &secret(PASSWORD),
+    )
+    .await
+    .unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let plan = BackupPlan {
+        dest_root: dest.path().to_path_buf(),
+        set: BackupSet::bundled(),
+    };
+    let receipt = backup(&session, &plan, &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert_eq!(receipt.files, FILES as u64 + 126);
+    let (peak, large) = (fixture.peak_open_files(), fixture.peak_open_large_files());
+    assert!(
+        (2..=COPY_IN_FLIGHT).contains(&peak),
+        "{peak} files open at once"
+    );
+    assert!(
+        (1..=LARGE_IN_FLIGHT).contains(&large),
+        "{large} large files open at once"
+    );
+    assert_eq!(fixture.write_attempts(), 0);
 }
 
 /// A tablet that refuses a command makes `estimate` fail with a refusal naming the template, not
