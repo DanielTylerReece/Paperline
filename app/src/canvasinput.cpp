@@ -256,6 +256,19 @@ void CanvasInput::afterPageChanged(int page)
 
 void CanvasInput::onViewChanged()
 {
+    if (m_tapPreview) {
+        // A tap's preview moves with its link, whatever pointer rests on the canvas: only a
+        // pointer that moves takes it over (G57). Once the link has left the canvas the preview
+        // is withdrawn, so that LinkPreview is never placed beside a link no one can see.
+        const QRectF r = itemRect(m_hover);
+        if (r.right() > 0.0 && r.left() < m_canvas->width() && r.bottom() > 0.0
+            && r.top() < m_canvas->height()) {
+            emitHover(m_hover);
+        } else {
+            setHover({});
+        }
+        return;
+    }
     // The hovered link moved with the view: report its new place, or that the pointer left it.
     if (!m_pointerIn || m_drag != Drag::None) {
         return;
@@ -596,6 +609,7 @@ bool CanvasInput::touch(QTouchEvent *event)
 {
     const bool cancelled = event->type() == QEvent::TouchCancel;
     const bool over = event->type() == QEvent::TouchEnd || cancelled;
+    m_touchDown = !over;
     QPointF down[2];
     QPointF lifted; // where the last finger came up (a tap's place)
     int count = 0;
@@ -677,6 +691,7 @@ void CanvasInput::tap(QPointF itemPoint)
     const Link link = linkAt(itemPoint);
     if (link.kind == 2 && !(link == m_hover)) {
         setHover(link);
+        m_tapPreview = true;
         return;
     }
     if (link.kind != 0) {
@@ -789,6 +804,7 @@ void CanvasInput::cancel()
         end(kTouchSource);
     }
     m_pinching = false;
+    m_touchDown = false;
     m_touchPanning = false;
     m_touchTap = false;
     m_pinchDistance = 0.0;
@@ -798,14 +814,25 @@ void CanvasInput::cancel()
 
 bool CanvasInput::hover(QHoverEvent *event)
 {
+    if (m_touchDown) {
+        // While a finger is down Qt Quick hovers what is under it (its frame-synchronous hover
+        // at the touch point). A finger is no pointer: what it does is the tap's to decide, or a
+        // URL under it would count as previewed and open at the first tap (G57).
+        return true;
+    }
     if (event->type() == QEvent::HoverLeave) {
+        // A tap's preview is the finger's: a pointer leaving keeps it, as does the leave with
+        // which Qt Quick ends the finger's own hover once it lifts.
         m_pointerIn = false;
-        setHover({});
+        if (!m_tapPreview) {
+            setHover({});
+        }
         return true;
     }
     m_pointerIn = true;
     m_hoverPos = event->position();
     if (m_drag == Drag::None) {
+        m_tapPreview = false; // the pointer on the canvas takes the outline over
         setHover(linkAt(m_hoverPos));
     }
     return true;
@@ -837,6 +864,7 @@ void CanvasInput::setHover(const Link &link)
         return;
     }
     m_hover = link;
+    m_tapPreview = false;
     if (link.kind == 0) {
         m_canvas->unsetCursor();
         m_canvas->setOverlay(PageCanvas::Overlay::LinkHover, {});
@@ -847,17 +875,22 @@ void CanvasInput::setHover(const Link &link)
     emitHover(link);
 }
 
+QRectF CanvasInput::itemRect(const Link &link) const
+{
+    return QRectF(
+        m_canvas->pageToItem(link.rect.topLeft()), m_canvas->pageToItem(link.rect.bottomRight()))
+        .normalized();
+}
+
 void CanvasInput::emitHover(const Link &link)
 {
     if (link.kind == 0) {
         emit linkHovered(QString(), QRectF());
         return;
     }
-    const QRectF r(
-        m_canvas->pageToItem(link.rect.topLeft()), m_canvas->pageToItem(link.rect.bottomRight()));
     // E14's preview reads a page link as the page number the user sees (1-based).
     emit linkHovered(
-        link.kind == 1 ? QStringLiteral("page:%1").arg(link.page + 1) : link.uri, r.normalized());
+        link.kind == 1 ? QStringLiteral("page:%1").arg(link.page + 1) : link.uri, itemRect(link));
 }
 
 void CanvasInput::activate(const Link &link)

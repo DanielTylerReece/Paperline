@@ -41,7 +41,11 @@ class QWheelEvent;
 //   centre; left or middle drag and one finger pan. A one-finger tap is a click without hover: a
 //   page link is followed at once; a URL is previewed by the first tap (the window's LinkPreview
 //   shows where it goes, VIEW-09: a URL opens after a preview of its target) and opened by a
-//   second tap on the same link (E14 settled E13's interim choice).
+//   second tap on the same link (E14 settled E13's interim choice). A finger is no pointer (G57):
+//   the hover Qt Quick delivers at a finger that is down is ignored, and a pointer leaving the
+//   canvas (or Qt Quick ending the finger's hover as it lifts) keeps a tap's preview; a pointer
+//   moving over the canvas takes it over. A pan, scroll or zoom moves a tap's preview with its
+//   link, a resting cursor taking nothing over, and withdraws it once the link has left the canvas.
 // - Pan lock (OD-E13-1, vertical scrolling only): horizontal movement is dropped from every pan
 //   and scroll. A find hit beside the locked column is still shown (find wins); the view returns
 //   to the column when the find closes or the page changes, and until then a pan or scroll may
@@ -180,6 +184,8 @@ private:
 
     Link linkAt(QPointF itemPoint) const;
     void setHover(const Link &link);
+    // The link's rectangle in item coordinates, as the view shows it now.
+    QRectF itemRect(const Link &link) const;
     void emitHover(const Link &link);
     void activate(const Link &link);
 
@@ -208,10 +214,16 @@ private:
     TextPos m_head;
 
     Link m_hover;
+    // m_hover is a tap's URL preview, not a pointer's hover: a pointer leaving keeps it, and a view
+    // change moves it with its link rather than hovering at a resting cursor (G57).
+    bool m_tapPreview = false;
     bool m_pointerIn = false;
     QPointF m_hoverPos;
 
     bool m_pinching = false;
+    // A touch sequence is on the canvas (TouchBegin until its end, cancel or ungrab): the hover
+    // Qt Quick delivers meanwhile is at the finger, not a pointer's (G57).
+    bool m_touchDown = false;
     bool m_touchPanning = false;
     bool m_touchTap = false; // one finger down, not moved past the click slop
     QPointF m_touchStart;
