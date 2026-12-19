@@ -189,10 +189,62 @@ TestCase {
             backupDone: 50,
             backupTotal: 200
         }))));
-        tryVerify(() => Math.abs(findChild(dialog, "backupProgress").value - 0.25) < 1e-6);
-        compare(findChild(dialog, "backupPhase").text, "Copying files");
-        compare(findChild(dialog, "backupCount").text, Gates.dataSize(50) + " of " + Gates.dataSize(200));
+        // G45 item 3: one line per phase; the bar and the figures sit under the phase that runs. The phase lines are
+        // Repeater items, found through the visual tree of the running part.
+        const running = findChild(dialog, "backupRunning");
+        const step = name => findChild(running, "backupStep_" + name);
+        tryVerify(() => step("copying") !== null && findChild(step("copying"), "stepBar").visible);
+        compare(findChild(dialog, "backupPhase").text, "Backing up the tablet");
+        const status = name => findChild(step(name), "stepStatus").text;
+        const bar = name => findChild(step(name), "stepBar");
+        compare(findChild(step("hashing"), "stepName").text, "Reading checksums on the tablet");
+        compare(findChild(step("copying"), "stepName").text, "Copying files");
+        compare(findChild(step("verifying"), "stepName").text, "Verifying the copies");
+        compare(status("hashing"), "Done");
+        compare(status("copying"), Gates.dataSize(50) + " of " + Gates.dataSize(200));
+        compare(status("verifying"), "", "a phase that has not started shows no figure");
+        verify(Math.abs(bar("copying").value - 0.25) < 1e-6);
+        verify(!bar("hashing").visible && !bar("verifying").visible, "only the running phase has a bar");
+        verify(!step("recopying").visible, "the retry phase shows only while it runs");
         verify(findChild(dialog, "backupEstimate").visible, "the estimate stays in view");
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "running",
+            backupPhase: "hashing",
+            backupDone: 512,
+            backupTotal: 2048
+        }))));
+        tryCompare(findChild(step("hashing"), "stepStatus"), "text", "25%");
+        verify(bar("hashing").visible && !bar("copying").visible);
+        compare(status("copying"), "", "the checksums' figure is a percentage, not the copy's bytes");
+        // G46 fix round 1: a retry pass first shows the tablet checking again, with its pass; then the
+        // copy, as a percentage of the passes' one figure, with its pass.
+        compare(DeviceController.backupPasses, 3);
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "running",
+            backupPhase: "rechecking",
+            backupPass: 2,
+            backupDone: 10,
+            backupTotal: 40
+        }))));
+        tryVerify(() => step("recopying").visible);
+        compare(findChild(step("recopying"), "stepName").text, "Checking again and copying the files that changed");
+        compare(status("recopying"), "Pass 2 of 3");
+        const detail = findChild(step("recopying"), "stepDetail");
+        verify(detail.visible);
+        compare(detail.text, "The tablet is checking its files again.");
+        verify(Math.abs(bar("recopying").value - 0.25) < 1e-6, "one figure across the passes");
+        compare([status("hashing"), status("copying"), status("verifying")], ["Done", "Done", "Done"]);
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "running",
+            backupPhase: "recopying",
+            backupPass: 2,
+            backupDone: 20,
+            backupTotal: 40
+        }))));
+        tryCompare(findChild(step("recopying"), "stepStatus"), "text", "Pass 2 of 3: 50%");
+        verify(!detail.visible, "the tablet has finished checking");
+        verify(step("recopying").visible && bar("recopying").visible);
+        verify(!findChild(dialog, "backupChanged").visible, "nothing is named while a backup runs");
         verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
             backupState: "verified",
             backupPath: "/nonexistent/paperline-backup"
@@ -220,6 +272,23 @@ TestCase {
             message: ""
         }))));
         tryCompare(findChild(dialog, "backupResult"), "text", Gates.device("backupFailed", ""));
+        // G46: a backup whose files kept changing says which kinds, one line each, in the core's order.
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "failed",
+            message: "mismatch",
+            backupChanged: ["changedSearchIndex", "changedOther"]
+        }))));
+        tryCompare(findChild(dialog, "backupResult"), "text", Gates.device("mismatch", ""));
+        const changed = findChild(dialog, "backupChanged");
+        tryVerify(() => changed.visible);
+        const lines = changed.children.filter(child => child.text !== undefined).map(child => child.text);
+        compare(lines, [Gates.device("changedSearchIndex", ""), Gates.device("changedOther", "")]);
+        verify(lines[0].indexOf("search index") >= 0, lines[0]);
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "verified",
+            backupPath: "/nonexistent/paperline-backup"
+        }))));
+        tryVerify(() => !changed.visible);
         dialog.close();
         tryCompare(dialog, "visible", false);
     }

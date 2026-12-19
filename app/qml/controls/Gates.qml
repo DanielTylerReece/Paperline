@@ -161,6 +161,15 @@ QtObject {
             return qsTr("The system keyring refused to delete the tablet's password, and Paperline could not save the removal in its settings. Until you quit, Paperline does not use the password; after a restart it may use it again. Unlock the keyring, then check the tablet again.");
         case "oldPasswordKept":
             return qsTr("Paperline could not delete the password stored for the tablet's previous SSH key: the system keyring refused. Paperline does not use that password. Unlock the keyring, then check the tablet again.");
+        // G46: which kind of file changed during a backup that did not verify; E9's table carries the same texts.
+        case "changedDocuments":
+            return qsTr("Documents on the tablet changed during the backup.");
+        case "changedSearchIndex":
+            return qsTr("The tablet's search index changed during the backup. The tablet updates it in the background after it is used.");
+        case "changedSettings":
+            return qsTr("The tablet's settings changed during the backup.");
+        case "changedOther":
+            return qsTr("Other files on the tablet changed during the backup.");
         default:
             return "";
         }

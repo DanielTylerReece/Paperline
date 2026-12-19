@@ -56,6 +56,36 @@ struct State {
     gnu_escapes: AtomicBool,
     /// Set by `stall_manifest`: the manifest command sends this many bytes, then nothing.
     stall_manifest: Mutex<Option<usize>>,
+    /// Set by `churn`: what happens to which tree file after each manifest command.
+    churn: Mutex<Vec<Churning>>,
+    /// Files open over SFTP now, on every connection, and the most that were open at once
+    /// (`peak_open_files`).
+    open_now: AtomicU32,
+    open_peak: AtomicU32,
+    /// The sizes of the files open over SFTP now, summed, and the largest that sum was
+    /// (`peak_open_bytes`).
+    bytes_now: std::sync::atomic::AtomicU64,
+    bytes_peak: std::sync::atomic::AtomicU64,
+}
+
+/// What the fixture does to a tree file after a backup manifest command (`SshFixture::churn`), as
+/// a tablet in use does to its files while a backup runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Churn {
+    /// Leaves the file as it is.
+    Keep,
+    /// Gives the file new content (different each time; the old content with a line added).
+    Rewrite,
+    /// Deletes the file.
+    Remove,
+}
+
+/// One `churn` call: the file, the steps still to come, and whether the last one repeats.
+struct Churning {
+    rel: String,
+    steps: std::collections::VecDeque<Churn>,
+    repeat: Option<Churn>,
+    rewrites: u32,
 }
 
 impl State {
@@ -75,6 +105,34 @@ impl State {
             tamper_size: Mutex::new((Vec::new(), 0)),
             gnu_escapes: AtomicBool::new(false),
             stall_manifest: Mutex::new(None),
+            churn: Mutex::new(Vec::new()),
+            open_now: AtomicU32::new(0),
+            open_peak: AtomicU32::new(0),
+            bytes_now: std::sync::atomic::AtomicU64::new(0),
+            bytes_peak: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Applies the next step of every `churn` call, once a manifest command's output is complete.
+    fn churn_after_hashing(&self) {
+        for churning in self.churn.lock().unwrap().iter_mut() {
+            let Some(step) = churning.steps.pop_front().or(churning.repeat) else {
+                continue;
+            };
+            let path = self.root.join(&churning.rel);
+            match step {
+                Churn::Keep => {}
+                Churn::Rewrite => {
+                    churning.rewrites += 1;
+                    let mut bytes = std::fs::read(&path).unwrap_or_default();
+                    bytes
+                        .extend_from_slice(format!("rewritten {}\n", churning.rewrites).as_bytes());
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                Churn::Remove => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
 }
@@ -91,6 +149,14 @@ impl SshFixture {
     /// Serves `tree` (a directory that mirrors the tablet's `/`) to user `root` with `password`.
     /// Must be called inside a tokio runtime; the server lives on that runtime.
     pub async fn start(tree: &Path, password: &str) -> SshFixture {
+        SshFixture::start_with_latency(tree, password, Duration::ZERO).await
+    }
+
+    /// Like `start`, with every byte delayed by `one_way` in each direction, so a request waits a
+    /// round trip of twice `one_way` for its answer, as over Wi-Fi. Bytes keep their order and
+    /// many requests can be on the way at once: the delay models distance, not a slow server.
+    /// For measuring how a client copes with latency; `start` adds none.
+    pub async fn start_with_latency(tree: &Path, password: &str, one_way: Duration) -> SshFixture {
         // A fresh ed25519 host key per fixture, so a restarted fixture presents a new key, as a
         // tablet does after a software update. rand_core 0.10 has no `OsRng` and ssh-key's
         // `getrandom` feature is off at the pin, so the seed comes from std's per-instance random
@@ -124,10 +190,18 @@ impl SshFixture {
                 // between the pipe and the socket. Aborting the pump closes the socket, which is
                 // how `drop_connections` simulates a lost connection whatever russh does inside.
                 let (mut near, far) = tokio::io::duplex(256 * 1024);
-                let pump = tokio::spawn(async move {
-                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut near).await;
-                });
-                shared.pumps.lock().unwrap().push(pump.abort_handle());
+                if one_way.is_zero() {
+                    let pump = tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut near).await;
+                    });
+                    shared.pumps.lock().unwrap().push(pump.abort_handle());
+                } else {
+                    let (tcp_read, tcp_write) = tcp.into_split();
+                    let (near_read, near_write) = tokio::io::split(near);
+                    let mut pumps = shared.pumps.lock().unwrap();
+                    pumps.extend(delayed_pump(tcp_read, near_write, one_way));
+                    pumps.extend(delayed_pump(near_read, tcp_write, one_way));
+                }
                 let handler = Conn {
                     state: Arc::clone(&shared),
                     channels: HashMap::new(),
@@ -229,6 +303,31 @@ impl SshFixture {
     pub fn stall_manifest(&self, after: usize) {
         *self.state.stall_manifest.lock().unwrap() = Some(after);
     }
+
+    /// Changes the tree file `rel` (relative to the tree) while a backup runs: once each backup
+    /// manifest command has produced its output (a backup's first hashing, then each retry pass),
+    /// the next of `steps` is applied to it; with `repeat` the last step is applied again after
+    /// every later one. So the file the client copies is newer than the hash the tablet gave.
+    pub fn churn(&self, rel: &str, steps: &[Churn], repeat: bool) {
+        self.state.churn.lock().unwrap().push(Churning {
+            rel: rel.to_owned(),
+            steps: steps.iter().copied().collect(),
+            repeat: if repeat { steps.last().copied() } else { None },
+            rewrites: 0,
+        });
+    }
+
+    /// The most files that were open over SFTP at once, on all connections together (a file
+    /// counts from its open request until its close request is handled).
+    pub fn peak_open_files(&self) -> u32 {
+        self.state.open_peak.load(SeqCst)
+    }
+
+    /// The largest sum of the sizes of the files open over SFTP at once, on all connections
+    /// together (each file's size when it was opened).
+    pub fn peak_open_bytes(&self) -> u64 {
+        self.state.bytes_peak.load(SeqCst)
+    }
 }
 
 impl Drop for SshFixture {
@@ -236,6 +335,83 @@ impl Drop for SshFixture {
         self.accept.abort();
         self.drop_connections();
     }
+}
+
+/// `stream` (an SFTP channel) as a pipe whose incoming side is read as fast as the client sends,
+/// into a queue without a bound. russh's server hands each request to the channel and waits until
+/// the channel takes it, so a busy SFTP task would stop the whole connection, window adjustments
+/// included, while that task waits for window to send its replies: with many requests on the way
+/// (a backup copies several files at once), neither moves until the client gives up. A tablet's
+/// SSH server never waits like that (dropbear runs one event loop over buffered channels); the
+/// queue keeps the fixture from doing so.
+fn unblocked<S>(stream: S) -> tokio::io::DuplexStream
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (server_end, pump_end) = tokio::io::duplex(1 << 20);
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+    let (mut from_server, mut to_server) = tokio::io::split(pump_end);
+    let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(read) = from_client.read(&mut buf).await {
+            match buf.get(..read).filter(|chunk| !chunk.is_empty()) {
+                Some(chunk) if queue.send(chunk.to_vec()).is_ok() => {}
+                _ => break,
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(chunk) = queued.recv().await {
+            if to_server.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = to_server.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    });
+    server_end
+}
+
+/// Copies `from` to `to`, each chunk held back until `delay` after it was read: a reader task
+/// stamps every chunk and a writer task sends it when it is due, so chunks are on the way at the
+/// same time and keep their order. Returns both tasks' handles, for `drop_connections`.
+fn delayed_pump<R, W>(mut from: R, mut to: W, delay: Duration) -> [tokio::task::AbortHandle; 2]
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (chunks, mut due) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(read) = from.read(&mut buf).await {
+            let Some(chunk) = buf.get(..read).filter(|chunk| !chunk.is_empty()) else {
+                break;
+            };
+            if chunks
+                .send((tokio::time::Instant::now() + delay, chunk.to_vec()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let writer = tokio::spawn(async move {
+        while let Some((when, chunk)) = due.recv().await {
+            tokio::time::sleep_until(when).await;
+            if to.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = to.shutdown().await;
+    });
+    [reader.abort_handle(), writer.abort_handle()]
 }
 
 struct Conn {
@@ -344,8 +520,9 @@ impl server::Handler for Conn {
                     open: HashMap::new(),
                     next: 0,
                 };
+                let stream = unblocked(channel.into_stream());
                 tokio::spawn(async move {
-                    russh_sftp::server::run(channel.into_stream(), sftp).await;
+                    russh_sftp::server::run(stream, sftp).await;
                 });
                 Ok(())
             }
@@ -585,6 +762,7 @@ fn run_command(state: &State, command: &str) -> (Vec<u8>, u32) {
         }
         let (extra, exit) = state.tamper.lock().unwrap().clone();
         out.extend_from_slice(&extra);
+        state.churn_after_hashing();
         return (out, exit);
     }
     if let Some(roots) = shaped(command, LINKS_TAIL) {
@@ -700,8 +878,8 @@ fn hex(bytes: &[u8]) -> String {
 
 struct Sftp {
     state: Arc<State>,
-    /// Open files, keyed by the handle's bytes.
-    open: HashMap<Vec<u8>, std::fs::File>,
+    /// Open files, keyed by the handle's bytes, each with its size when it was opened.
+    open: HashMap<Vec<u8>, (std::fs::File, u64)>,
     next: u32,
 }
 
@@ -747,7 +925,12 @@ impl russh_sftp::server::Handler for Sftp {
         let file = std::fs::File::open(local).map_err(|_| StatusCode::NoSuchFile)?;
         self.next += 1;
         let handle = format!("h{}", self.next);
-        self.open.insert(handle.clone().into_bytes(), file);
+        let size = file.metadata().map_or(0, |meta| meta.len());
+        self.open.insert(handle.clone().into_bytes(), (file, size));
+        let now = self.state.open_now.fetch_add(1, SeqCst) + 1;
+        self.state.open_peak.fetch_max(now, SeqCst);
+        let bytes = self.state.bytes_now.fetch_add(size, SeqCst) + size;
+        self.state.bytes_peak.fetch_max(bytes, SeqCst);
         Ok(Handle {
             id,
             handle: SftpHandle::from(handle),
@@ -755,7 +938,10 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        self.open.remove(handle.as_bytes());
+        if let Some((_, size)) = self.open.remove(handle.as_bytes()) {
+            self.state.open_now.fetch_sub(1, SeqCst);
+            self.state.bytes_now.fetch_sub(size, SeqCst);
+        }
         Ok(ok(id))
     }
 
@@ -766,7 +952,7 @@ impl russh_sftp::server::Handler for Sftp {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let file = self
+        let (file, _) = self
             .open
             .get(handle.as_bytes())
             .ok_or(StatusCode::Failure)?;
@@ -975,6 +1161,11 @@ impl BenchRig {
     /// The fixture's write-attempt count.
     pub fn write_attempts(&self) -> u32 {
         self.fixture.write_attempts()
+    }
+
+    /// `SshFixture::churn` on the rig's fixture: the tree file `rel` changes after manifests.
+    pub fn churn(&self, rel: &str, steps: &[Churn], repeat: bool) {
+        self.fixture.churn(rel, steps, repeat);
     }
 }
 
@@ -1490,5 +1681,112 @@ mod tests {
             4,
             "stdin bytes on a non-SFTP channel"
         );
+    }
+
+    /// With latency, every answer waits a round trip of twice the one-way delay, the requests
+    /// sent together arrive together (the delay is distance, not a queue), and the answers are
+    /// the same; a dropped connection still ends everything.
+    #[tokio::test]
+    async fn latency_delays_every_round_trip_and_keeps_requests_in_flight() {
+        const ONE_WAY: Duration = Duration::from_millis(40);
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let fixture = SshFixture::start_with_latency(dir.path(), "pw", ONE_WAY).await;
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect(config, fixture.addr(), AnyKey)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .authenticate_password("root", "pw")
+                .await
+                .unwrap()
+                .success()
+        );
+        let started = tokio::time::Instant::now();
+        probe(&handle).await;
+        let one = started.elapsed();
+        assert!(one >= ONE_WAY * 2, "a command took {one:?}");
+        // Eight commands at once take about as long as one, never eight round trips.
+        let started = tokio::time::Instant::now();
+        let probes: Vec<_> = (0..8).map(|_| probe(&handle)).collect();
+        futures_util::future::join_all(probes).await;
+        let eight = started.elapsed();
+        assert!(eight >= ONE_WAY * 2, "eight commands took {eight:?}");
+        assert!(
+            eight < ONE_WAY * 2 * 5,
+            "eight commands took {eight:?}, one {one:?}"
+        );
+        fixture.drop_connections();
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            match handle.channel_open_session().await {
+                Ok(mut channel) => {
+                    let _ = channel.exec(true, "cat /etc/hosts").await;
+                    drain(&mut channel).await
+                }
+                Err(_) => None,
+            }
+        })
+        .await
+        .expect("a dropped connection must end the command");
+        assert_eq!(gone, None, "the connection is gone");
+        assert_eq!(fixture.write_attempts(), 0);
+    }
+
+    /// `churn` applies one step after each manifest command, in order, and repeats the last one
+    /// only when asked; other commands change nothing.
+    #[test]
+    fn churn_changes_a_file_after_each_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        tablet_tree(dir.path(), 1, 1).unwrap();
+        let state = State::new(dir.path(), "");
+        let hosts = dir.path().join("etc/hosts");
+        let version = dir.path().join("etc/version");
+        let original = std::fs::read(&hosts).unwrap();
+        state.churn.lock().unwrap().push(Churning {
+            rel: "etc/hosts".to_owned(),
+            steps: [Churn::Keep, Churn::Rewrite, Churn::Remove]
+                .into_iter()
+                .collect(),
+            repeat: None,
+            rewrites: 0,
+        });
+        state.churn.lock().unwrap().push(Churning {
+            rel: "etc/version".to_owned(),
+            steps: [Churn::Rewrite].into_iter().collect(),
+            repeat: Some(Churn::Rewrite),
+            rewrites: 0,
+        });
+        let manifest = format!("{LOOP_HEAD}etc{MANIFEST_TAIL}");
+        let links = format!("{LOOP_HEAD}etc{LINKS_TAIL}");
+        run_command(&state, &links);
+        assert_eq!(
+            std::fs::read(&hosts).unwrap(),
+            original,
+            "not after other commands"
+        );
+        let line = |bytes: &[u8]| format!("{}  etc/hosts\n", hex(&Sha256::digest(bytes)));
+        run_command(&state, &manifest);
+        assert_eq!(std::fs::read(&hosts).unwrap(), original, "Keep");
+        let (second, _) = run_command(&state, &manifest);
+        let rewritten = std::fs::read(&hosts).unwrap();
+        assert_ne!(rewritten, original, "Rewrite");
+        let second = String::from_utf8(second).unwrap();
+        assert!(
+            second.contains(&line(&original)),
+            "hashed before the change: {second}"
+        );
+        let (third, _) = run_command(&state, &manifest);
+        let third = String::from_utf8(third).unwrap();
+        assert!(third.contains(&line(&rewritten)), "{third}");
+        assert!(!hosts.exists(), "Remove");
+        run_command(&state, &manifest);
+        assert!(!hosts.exists(), "no step left, nothing repeats");
+        let counted = String::from_utf8(std::fs::read(&version).unwrap()).unwrap();
+        assert!(
+            counted.ends_with("rewritten 4\n"),
+            "repeated after each of four: {counted:?}"
+        );
+        assert_eq!(state.writes.load(SeqCst), 0);
     }
 }

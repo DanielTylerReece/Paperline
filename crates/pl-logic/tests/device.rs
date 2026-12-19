@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use pl_device::discover::{DiscoveryConfig, FakeNetwork, Iface};
-use pl_logic::logic::device::{DeviceCore, DeviceEnv, DeviceView};
+use pl_logic::logic::device::{DeviceCore, DeviceEnv, DeviceView, message_text};
 use pl_logic::logic::{MemorySettings, SavedFn, SettingsAccess, SettingsWrite};
 use pl_secrets::memory::MemoryStore;
 use pl_secrets::secret::{Secret, SecretKey, SecretKind};
 use pl_secrets::store::{BoxFuture, SecretError, SecretStore};
 use pl_store::settings::Settings;
-use pl_testkit::ssh::{SshFixture, tablet_tree};
+use pl_testkit::ssh::{Churn, SshFixture, tablet_tree};
 
 const PASSWORD: &str = "fixture-password";
 const OLD_KEY: &str = "SHA256:previous-key-from-before-an-update";
@@ -906,6 +906,77 @@ fn a_backup_whose_files_could_not_all_be_hashed_fails_with_mismatch() {
         !v.backup_path.is_empty(),
         "the unverified copy is kept and shown"
     );
+}
+
+/// The tablet's search index changes after every hashing, as a tablet in use rewrites it: the
+/// backup hashes it again and copies it again up to three times, then fails with `mismatch` and
+/// says the search index changed. The unverified copy is kept and listed. The next backup clears
+/// what this one named as soon as it starts.
+#[test]
+fn a_search_index_that_keeps_changing_fails_and_says_so() {
+    const INDEX: &str = "home/root/.local/share/remarkable/xochitl/rm-search-index.db";
+    let r = reachable();
+    std::fs::write(r.tree.path().join(INDEX), b"synthetic index\n").unwrap();
+    r.fixture.churn(INDEX, &[Churn::Rewrite], true);
+    // Every view shown while it runs: the retry passes show the tablet checking again, then the
+    // copy, with their pass.
+    let shown: Arc<Mutex<Vec<(&'static str, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let shown = Arc::clone(&shown);
+        *r.hook.action.lock().unwrap() = Some(Arc::new(move |core: &Arc<DeviceCore>| {
+            let v = core.view();
+            shown.lock().unwrap().push((v.backup_phase, v.backup_pass));
+        }));
+    }
+    r.core.backup();
+    let v = wait(&r.core, "backup end", backup_ended);
+    assert_eq!((v.backup_state, v.message), ("failed", "mismatch"));
+    assert_eq!(v.backup_changed, ["changedSearchIndex"]);
+    assert_eq!(v.backup_pass, 0, "no pass once the backup has ended");
+    let shown = shown.lock().unwrap().clone();
+    for pass in 1..=3 {
+        assert!(shown.contains(&("rechecking", pass)), "{shown:?}");
+        assert!(shown.contains(&("recopying", pass)), "{shown:?}");
+    }
+    assert!(
+        shown
+            .iter()
+            .all(|(phase, pass)| *pass == 0 || matches!(*phase, "rechecking" | "recopying")),
+        "a pass only during the retry passes: {shown:?}"
+    );
+    *r.hook.action.lock().unwrap() = None;
+    assert_eq!(
+        message_text("changedSearchIndex", ""),
+        "The tablet's search index changed during the backup. The tablet updates it in the background after it is used."
+    );
+    assert!(!v.backup_path.is_empty(), "the unverified copy is kept");
+    let v = wait(&r.core, "backups listed", |v| !v.backups.is_empty());
+    assert!(!v.backups[0].verified);
+    r.core.backup();
+    assert!(
+        r.core.view().backup_changed.is_empty() && r.core.view().backup_pass == 0,
+        "a new backup starts with nothing named and no pass"
+    );
+    let v = wait(&r.core, "second backup end", |v| {
+        backup_ended(v) && v.backups_finished == 2
+    });
+    assert_eq!(v.backup_changed, ["changedSearchIndex"]);
+    assert_eq!(r.fixture.write_attempts(), 0);
+}
+
+/// A document that changes once after the tablet hashed it is hashed and copied again, and the
+/// backup verifies; nothing is named as changed.
+#[test]
+fn a_document_that_changes_once_is_copied_again_and_the_backup_verifies() {
+    const PAGE: &str = "home/root/.local/share/remarkable/xochitl/synthetic.content";
+    let r = reachable();
+    std::fs::write(r.tree.path().join(PAGE), b"{}\n").unwrap();
+    r.fixture.churn(PAGE, &[Churn::Rewrite], false);
+    r.core.backup();
+    let v = wait(&r.core, "backup end", backup_ended);
+    assert_eq!((v.backup_state, v.message), ("verified", ""), "{v:?}");
+    assert!(v.backup_changed.is_empty());
+    assert_eq!(r.fixture.write_attempts(), 0);
 }
 
 #[test]

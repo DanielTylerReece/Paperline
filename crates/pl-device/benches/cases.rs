@@ -279,6 +279,53 @@ macro_rules! cases {
                 run: |dest: &tempfile::TempDir| pl_device::backup::list_backups(dest.path()),
             }
             // --- end d4 ---
+            // --- g46: backup retry pass ---
+            backup_backup_changed => pl_device::backup::backup {
+                // The tablet rewrites one file right after it hashed it, so the backup runs one
+                // retry pass: the manifest again, compared with every file, and that file copied
+                // again and read back. The local re-hash runs twice (the copy's and the pass's)
+                // and `worker:` needs exactly one run, so the case counts the client's own thread
+                // only; `backup_backup` counts the re-hash. The test
+                // `the_bench_scenario_runs_one_retry_pass_and_verifies` (tests/backup.rs) runs this
+                // setup and checks that it gives one retry pass and a verified backup.
+                setup: {
+                    let rig = pl_testkit::ssh::BenchRig::start();
+                    rig.churn(
+                        "home/root/.config/remarkable/xochitl.conf",
+                        &[pl_testkit::ssh::Churn::Rewrite],
+                        false,
+                    );
+                    let session = rig
+                        .block_on(pl_device::ssh::SshSession::connect(
+                            &pl_device::ssh::SshConfig {
+                                host: rig.host(),
+                                port: rig.port(),
+                                known_fingerprint: Some(rig.fingerprint()),
+                            },
+                            &pl_secrets::secret::Secret::new(pl_testkit::ssh::BenchRig::PASSWORD.as_bytes().to_vec()),
+                        ))
+                        .expect("fixture connect");
+                    let plan = pl_device::backup::BackupPlan {
+                        dest_root: rig.dest().to_path_buf(),
+                        set: pl_device::backup::BackupSet::bundled(),
+                    };
+                    (rig, session, plan, tokio_util::sync::CancellationToken::new())
+                },
+                run: |input: &(
+                    pl_testkit::ssh::BenchRig,
+                    pl_device::ssh::SshSession,
+                    pl_device::backup::BackupPlan,
+                    tokio_util::sync::CancellationToken,
+                )| {
+                    input.0.block_on(pl_device::backup::backup(
+                        &input.1,
+                        &input.2,
+                        &|_: pl_device::backup::BackupProgress| {},
+                        input.3.clone(),
+                    ))
+                },
+            }
+            // --- end g46 ---
         }
     };
 }

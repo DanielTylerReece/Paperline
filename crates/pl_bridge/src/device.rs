@@ -7,7 +7,9 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QTimeZone, QVariant};
+use cxx_qt_lib::{
+    QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QTimeZone, QVariant,
+};
 use pl_device::discover::DiscoveryConfig;
 use pl_device::ssh::TabletModel;
 use pl_device::ssh::info::default_page_size;
@@ -32,6 +34,9 @@ pub mod qobject {
         include!("cxx-qt-lib/qlist.h");
         /// QVariantList.
         type QList_QVariant = cxx_qt_lib::QList<cxx_qt_lib::QVariant>;
+        include!("cxx-qt-lib/qstringlist.h");
+        /// Qt's string list.
+        type QStringList = cxx_qt_lib::QStringList;
     }
 
     unsafe extern "C++Qt" {
@@ -79,9 +84,14 @@ pub mod qobject {
         #[qproperty(QString, message_text, cxx_name = "messageText", READ, NOTIFY)]
         #[qproperty(QString, backup_state, cxx_name = "backupState", READ, NOTIFY)]
         #[qproperty(QString, backup_phase, cxx_name = "backupPhase", READ, NOTIFY)]
+        // G46 fix round 1: the retry pass shown (0 outside them) and how many there are at most.
+        #[qproperty(i32, backup_pass, cxx_name = "backupPass", READ, NOTIFY)]
+        #[qproperty(i32, backup_passes, cxx_name = "backupPasses", READ, CONSTANT, FINAL)]
         #[qproperty(f64, backup_done, cxx_name = "backupDone", READ, NOTIFY)]
         #[qproperty(f64, backup_total, cxx_name = "backupTotal", READ, NOTIFY)]
         #[qproperty(QString, backup_path, cxx_name = "backupPath", READ, NOTIFY)]
+        // G46: the message ids of the kinds of file that changed during the finished backup.
+        #[qproperty(QStringList, backup_changed, cxx_name = "backupChanged", READ, NOTIFY)]
         #[qproperty(QList_QVariant, backups, READ, NOTIFY)]
         type DeviceController = super::DeviceControllerRust;
 
@@ -157,9 +167,12 @@ pub struct DeviceControllerRust {
     message_text: QString,
     backup_state: QString,
     backup_phase: QString,
+    backup_pass: i32,
+    backup_passes: i32,
     backup_done: f64,
     backup_total: f64,
     backup_path: QString,
+    backup_changed: QStringList,
     backups: QList<QVariant>,
     /// Wakes `drain_gui` (every change of the core's view, the test seam).
     notifier: Option<GuiNotifier<()>>,
@@ -456,6 +469,10 @@ impl qobject::DeviceController {
             self.as_mut().rust_mut().has_password = view.has_password;
             self.as_mut().has_password_changed();
         }
+        if view.backup_pass != old.backup_pass {
+            self.as_mut().rust_mut().backup_pass = i32::try_from(view.backup_pass).unwrap_or(0);
+            self.as_mut().backup_pass_changed();
+        }
         if view.backup_done != old.backup_done {
             // A double holds every byte count up to 2^53 exactly.
             self.as_mut().rust_mut().backup_done = view.backup_done as f64;
@@ -468,6 +485,14 @@ impl qobject::DeviceController {
         if view.candidates != old.candidates {
             self.as_mut().rust_mut().candidates = candidate_list(&view.candidates);
             self.as_mut().candidates_changed();
+        }
+        if view.backup_changed != old.backup_changed {
+            let mut ids = QList::<QString>::default();
+            for id in &view.backup_changed {
+                ids.append(QString::from(*id));
+            }
+            self.as_mut().rust_mut().backup_changed = QStringList::from(&ids);
+            self.as_mut().backup_changed_changed();
         }
         if view.backups != old.backups {
             self.as_mut().rust_mut().backups = backup_list(&view.backups);
@@ -501,7 +526,10 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::DeviceController {
     }
 
     fn new((): ()) -> DeviceControllerRust {
-        DeviceControllerRust::default()
+        DeviceControllerRust {
+            backup_passes: i32::try_from(pl_device::backup::RETRY_PASSES).unwrap_or(i32::MAX),
+            ..DeviceControllerRust::default()
+        }
     }
 
     /// Runs once, right after construction: builds the tablet core over the app core (its
