@@ -82,6 +82,9 @@ paperline_qt_test(tst_textlayout_bench BENCH)     # E12
 paperline_qt_test(tst_canvasinput)                # E13
 paperline_qt_test(tst_canvasinput_bench BENCH)    # E13
 paperline_qt_test(tst_ui_goldens GPU)             # E16 (part 2)
+# About 170 s on the build host when every scene passes (E16 fix round 1, review I4); a run that writes failure images
+# takes longer. 900 s leaves a slower CI runner room and stops a hung scene well before ctest's 1,500 s default.
+set_tests_properties(tst_ui_goldens PROPERTIES TIMEOUT 900)
 paperline_qt_test(tst_accessibility)              # E16 (part 2)
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when

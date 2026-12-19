@@ -9,13 +9,17 @@
 #include <QtGui/QColor>
 #include <QtGui/QCursor>
 #include <QtGui/QImage>
+#include <QtGui/QPainter>
 #include <QtGui/QStyleHints>
+#include <QtGui/QTextLayout>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/QQmlComponent>
 #include <QtQml/QQmlProperty>
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -24,16 +28,20 @@
 #include <memory>
 
 #include "bridgeinstances.h"
+#include "pagecanvas.h"
 #include "pl_bridge/src/library.cxxqt.h"
 #include "pl_bridge/src/pairing.cxxqt.h"
+#include "scene_tools.h"
 #include "test_main.h"
+#include "textlayout.h"
 #include "thumbprovider.h"
 #include "windows.h"
 
 // UI goldens (spec §15.6 "UI screens": each screen and state of §4 in both themes, compared per
 // pixel, reviewed on change) and the screen-versus-export golden (§8.10, §15.6: SSIM ≥ 0.98),
-// Task E16. Pixels need a real scene graph: the test runs under scripts/test-gpu.sh (Xvfb with
-// lavapipe) and skips anywhere else.
+// Task E16. Pixels need a real scene graph: the scenes run under scripts/test-gpu.sh (Xvfb with
+// lavapipe) and skip anywhere else; the check that ties the goldens to the scene list runs
+// everywhere.
 //
 // Every scene is set up from synthetic seams only, rendered in the light and the dark scheme,
 // and compared with tests/goldens/ui/<scene>-<scheme>.png. A new or different scene writes
@@ -41,6 +49,8 @@
 // dir>/ui-goldens) and fails; scripts/approve-ui-goldens.sh copies reviewed actual images over
 // the goldens. Nothing a scene shows depends on the calendar, the time zone, the locale, the
 // caret or an animation: the test fixes all five.
+using scenetools::find;
+
 namespace {
 
 // 2026-01-01T00:00:00Z: "now" for every relative date a scene shows (Gates.fixedNow).
@@ -61,17 +71,40 @@ const QSize kWide(1600, 900);
 // absorb lavapipe's antialiasing noise.
 constexpr int kChannelTolerance = 3;
 constexpr double kPixelShare = 0.001;
+// Fix round 1 (review M8): 0.1 % of 1100 × 800 is 880 pixels, more than one changed character
+// of body text differs in (the_comparison_sees_one_changed_character measures it: 608 pixels for
+// one digit of the smallest body text, 116 of them in one 16 × 16 window). So a scene also fails
+// when differing pixels gather: more than kClusterPixels of them in one 16 × 16 window (cells of
+// kClusterCell px, windows of 2 × 2 cells, at every cell). Noise spread over the window stays
+// under both limits; a changed word, digit or icon does not.
+constexpr int kClusterCell = 8;
+constexpr int kClusterPixels = 12;
 // Screen versus export (spec §15.6: SSIM ≥ 0.98; §20 #35).
 constexpr double kSsimThreshold = 0.98;
 // The colour guard of C11a (pl-render tests/golden.rs, CA48), applied to screen versus export
 // because SSIM sees only luminance (dispatch note): tiles of about 16 px, colour mass floor
-// 1024, limit 1.1 (a red/blue swap scores 2).
+// 1024, limit 1.1 (a red/blue swap or a lost colour scores 2).
 constexpr int kColourTile = 16;
 constexpr double kColourFloor = 1024.0;
 constexpr double kColourLimit = 1.1;
-// The least colour an export pixel holds (|R − G| + |B − G|) / 2 to be judged: grey and
-// antialiased grey are not.
-constexpr double kColourPixel = 4.0;
+// The page the guard judges holds colour in at least this many tiles, of at least two hues
+// (review I3: several colour pens), each hue in at least kHuePixels clearly coloured pixels.
+// Both are read from the export (the CPU raster, the same on every host), so the page picked does
+// not depend on the host's screen. The page kExportSeed gives holds the export's colour in 16
+// tiles (fix round 1, measured); 12 leaves it room.
+constexpr int kJudgedTiles = 12;
+constexpr int kHuePixels = 100;
+// The page: the typed-text notebook of synthetic library kExportSeed (pl_format::fixtures::library
+// with 3 notebooks; its second notebook always has typed text) whose first page carries the most
+// points of coloured ink of two pens on a built-in template among the seeds 72-3,000 (4 blue and
+// 3 red strokes on "P Checklist"; found by walking the fixture generator's pages once, fix round
+// 1); the next seeds are tried if the generator changes, and the slot fails when none qualifies.
+constexpr quint64 kExportSeed = 150;
+constexpr quint64 kExportSeeds = 20;
+// Typed text: the screen draws its glyphs with the platform's subpixel antialiasing where
+// fontconfig asks for it (colour fringes on grey text), the export draws them grey; the guard
+// leaves out the laid-out lines' boxes, grown by this many pixels.
+constexpr int kTextMargin = 2;
 // Waits.
 constexpr int kLoadMs = 20000;
 constexpr int kFrameMs = 5000;
@@ -79,6 +112,61 @@ constexpr int kFrameMs = 5000;
 constexpr int kStableTries = 30;
 
 const char *const kSchemes[] = {"light", "dark"};
+
+// Every scene, by the slot that runs it. tests/goldens/ui holds exactly one golden per scene and
+// scheme (every_golden_is_a_scene_and_every_scene_has_its_goldens, CA48).
+const QList<std::pair<QString, QStringList>> &sceneFamilies()
+{
+    static const QList<std::pair<QString, QStringList>> families = {
+        {QStringLiteral("first_run"),
+            {QStringLiteral("firstrun-welcome"), QStringLiteral("firstrun-server-unreachable"),
+                QStringLiteral("firstrun-code"), QStringLiteral("firstrun-tablet-discovering"),
+                QStringLiteral("firstrun-tablet-found"), QStringLiteral("firstrun-tablet-notfound"),
+                QStringLiteral("firstrun-tablet-multiple"), QStringLiteral("firstrun-paired")}},
+        {QStringLiteral("library"),
+            {QStringLiteral("library-grid"), QStringLiteral("library-list"),
+                QStringLiteral("library-tags"), QStringLiteral("library-skeleton"),
+                QStringLiteral("library-empty-trash"), QStringLiteral("library-empty-favorites"),
+                QStringLiteral("library-offline"), QStringLiteral("library-sync10"),
+                QStringLiteral("library-cloud-warning"), QStringLiteral("library-context-menu"),
+                QStringLiteral("library-split-menu"), QStringLiteral("library-minimum"),
+                QStringLiteral("library-wide"), QStringLiteral("library-tags-wide"),
+                QStringLiteral("library-tags-minimum")}},
+        {QStringLiteral("cards"), {QStringLiteral("library-card-states")}},
+        {QStringLiteral("settings"),
+            {QStringLiteral("settings-overview"), QStringLiteral("settings-tablet-found"),
+                QStringLiteral("settings-hostkey-changed"),
+                QStringLiteral("settings-shortcut-conflict"), QStringLiteral("settings-about"),
+                QStringLiteral("settings-backup-running"),
+                QStringLiteral("settings-backup-verified"),
+                QStringLiteral("settings-backup-incomplete"), QStringLiteral("settings-unpair"),
+                QStringLiteral("settings-filtered"), QStringLiteral("settings-minimum")}},
+        {QStringLiteral("editor"),
+            {QStringLiteral("editor-tray"), QStringLiteral("editor-rail"),
+                QStringLiteral("editor-focus"), QStringLiteral("editor-find"),
+                QStringLiteral("editor-overview"), QStringLiteral("editor-inspector-page"),
+                QStringLiteral("editor-inspector-info"), QStringLiteral("editor-link-preview"),
+                QStringLiteral("editor-toast"), QStringLiteral("editor-downloading"),
+                QStringLiteral("editor-password"), QStringLiteral("editor-epub-pending"),
+                QStringLiteral("editor-download-failed"), QStringLiteral("editor-newer-format"),
+                QStringLiteral("editor-minimum"), QStringLiteral("editor-wide"),
+                QStringLiteral("editor-fit-menu")}},
+        {QStringLiteral("export_dialog"),
+            {QStringLiteral("export-pdf"), QStringLiteral("export-png")}},
+        {QStringLiteral("tooltip"), {QStringLiteral("disabled-reason")}},
+    };
+    return families;
+}
+
+QStringList scenesOf(const QString &family)
+{
+    for (const auto &[name, scenes] : sceneFamilies()) {
+        if (name == family) {
+            return scenes;
+        }
+    }
+    return {};
+}
 
 const char kSyncOnline[] = R"({"paired": true, "connected": true, "serverLabel": "Synthetic server",
     "serverKind": "rmfakecloud", "accountName": "synthetic-user", "notice": "", "fetchDone": 0, "fetchTotal": 0,
@@ -136,39 +224,6 @@ bool sessionState(const QString &docId, const QString &json)
     return paperline::bridge::seam_session_state(rustStr(id), rustStr(text));
 }
 
-// The first object named `name` under `root`: its QObject children and, for items, its child
-// items (popups put their items under the window's overlay, which is a child item of the
-// content item). Each object is visited once.
-QObject *find(QObject *root, const QString &name)
-{
-    if (root == nullptr) {
-        return nullptr;
-    }
-    QList<QObject *> queue{root};
-    QSet<QObject *> seen;
-    while (!queue.isEmpty()) {
-        QObject *object = queue.takeFirst();
-        if (seen.contains(object)) {
-            continue;
-        }
-        seen.insert(object);
-        if (object != root && object->objectName() == name) {
-            return object;
-        }
-        const auto children = object->children();
-        for (QObject *child : children) {
-            queue << child;
-        }
-        if (auto *item = qobject_cast<QQuickItem *>(object)) {
-            const auto items = item->childItems();
-            for (QQuickItem *child : items) {
-                queue << child;
-            }
-        }
-    }
-    return nullptr;
-}
-
 bool isImage(const QObject *object)
 {
     for (const QMetaObject *mo = object->metaObject(); mo != nullptr; mo = mo->superClass()) {
@@ -196,25 +251,44 @@ bool imageLoading(QQuickItem *root)
     return false;
 }
 
-// Pixels whose largest channel difference exceeds the tolerance; `diff` gets them red over a
-// faded grey copy of `a`.
-qint64 differingPixels(const QImage &a, const QImage &b, QImage *diff)
+// Why `actual` does not match `golden` (both RGBA8888), "" when it does: the sizes differ, more
+// than kPixelShare of the pixels differ (largest channel difference over kChannelTolerance), or
+// more than kClusterPixels differing pixels lie in one 16 × 16 window. `diff`, when given, gets
+// the differing pixels red over a faded grey copy of the golden.
+QString mismatch(const QImage &golden, const QImage &actual, QImage *diff)
 {
-    qint64 count = 0;
-    if (diff != nullptr) {
-        *diff = QImage(a.size(), QImage::Format_RGBA8888);
+    if (golden.size() != actual.size()) {
+        if (diff != nullptr) {
+            *diff = QImage(actual.size(), QImage::Format_RGBA8888);
+            diff->fill(QColor(255, 0, 0));
+        }
+        return QStringLiteral("size %1x%2, golden %3x%4")
+            .arg(actual.width())
+            .arg(actual.height())
+            .arg(golden.width())
+            .arg(golden.height());
     }
-    for (int y = 0; y < a.height(); ++y) {
-        const uchar *pa = a.constScanLine(y);
-        const uchar *pb = b.constScanLine(y);
+    if (diff != nullptr) {
+        *diff = QImage(golden.size(), QImage::Format_RGBA8888);
+    }
+    const int cellsX = (golden.width() + kClusterCell - 1) / kClusterCell;
+    const int cellsY = (golden.height() + kClusterCell - 1) / kClusterCell;
+    QList<int> cells(qsizetype(cellsX) * cellsY, 0);
+    qint64 count = 0;
+    for (int y = 0; y < golden.height(); ++y) {
+        const uchar *pa = golden.constScanLine(y);
+        const uchar *pb = actual.constScanLine(y);
         uchar *pd = diff != nullptr ? diff->scanLine(y) : nullptr;
-        for (int x = 0; x < a.width(); ++x) {
+        for (int x = 0; x < golden.width(); ++x) {
             int worst = 0;
             for (int c = 0; c < 4; ++c) {
                 worst = std::max(worst, std::abs(int(pa[4 * x + c]) - int(pb[4 * x + c])));
             }
             const bool differs = worst > kChannelTolerance;
-            count += differs ? 1 : 0;
+            if (differs) {
+                ++count;
+                ++cells[qsizetype(y / kClusterCell) * cellsX + x / kClusterCell];
+            }
             if (pd != nullptr) {
                 const int luma
                     = (299 * pa[4 * x] + 587 * pa[4 * x + 1] + 114 * pa[4 * x + 2]) / 1000;
@@ -226,18 +300,78 @@ qint64 differingPixels(const QImage &a, const QImage &b, QImage *diff)
             }
         }
     }
-    return count;
+    const qint64 allowed
+        = qint64(std::floor(kPixelShare * double(golden.width()) * golden.height()));
+    if (count > allowed) {
+        return QStringLiteral("%1 pixels differ (at most %2)").arg(count).arg(allowed);
+    }
+    for (int cy = 0; cy < cellsY; ++cy) {
+        for (int cx = 0; cx < cellsX; ++cx) {
+            int gathered = 0;
+            for (int dy = 0; dy < 2 && cy + dy < cellsY; ++dy) {
+                for (int dx = 0; dx < 2 && cx + dx < cellsX; ++dx) {
+                    gathered += cells.at(qsizetype(cy + dy) * cellsX + cx + dx);
+                }
+            }
+            if (gathered > kClusterPixels) {
+                return QStringLiteral("%1 pixels differ within 16 px of (%2, %3) (at most %4)")
+                    .arg(gathered)
+                    .arg(cx * kClusterCell)
+                    .arg(cy * kClusterCell)
+                    .arg(kClusterPixels);
+            }
+        }
+    }
+    return {};
 }
 
-// C11a's colour guard (CA48), screen `a` against the export `b`: the largest, over ~16 px
-// tiles, of the tile's colour change relative to the colour it holds (a pixel's colour is R − G
-// and B − G; a red/blue swap scores 2). Only tiles where the export holds colour (at least the
-// floor's mass) are judged, and how many is returned too: the screen draws typed text with the
-// platform's subpixel antialiasing where fontconfig asks for it (colour fringes on grey text,
-// which this guard would read as a reversal), while the export's text is grey; a hue error of
-// the ink is a change of the colour the export holds, so only the export's coloured pixels
-// (kColourPixel) are judged.
-std::pair<double, int> colourChange(const QImage &a, const QImage &b)
+// How many pixels of `a` and `b` differ and the most of them in one 16 × 16 window (as
+// mismatch() counts them), for the measurements the report quotes.
+std::pair<qint64, int> difference(const QImage &a, const QImage &b)
+{
+    const int cellsX = (a.width() + kClusterCell - 1) / kClusterCell;
+    const int cellsY = (a.height() + kClusterCell - 1) / kClusterCell;
+    QList<int> cells(qsizetype(cellsX) * cellsY, 0);
+    qint64 count = 0;
+    for (int y = 0; y < a.height(); ++y) {
+        const uchar *pa = a.constScanLine(y);
+        const uchar *pb = b.constScanLine(y);
+        for (int x = 0; x < a.width(); ++x) {
+            int worst = 0;
+            for (int c = 0; c < 4; ++c) {
+                worst = std::max(worst, std::abs(int(pa[4 * x + c]) - int(pb[4 * x + c])));
+            }
+            if (worst > kChannelTolerance) {
+                ++count;
+                ++cells[qsizetype(y / kClusterCell) * cellsX + x / kClusterCell];
+            }
+        }
+    }
+    int most = 0;
+    for (int cy = 0; cy < cellsY; ++cy) {
+        for (int cx = 0; cx < cellsX; ++cx) {
+            int gathered = 0;
+            for (int dy = 0; dy < 2 && cy + dy < cellsY; ++dy) {
+                for (int dx = 0; dx < 2 && cx + dx < cellsX; ++dx) {
+                    gathered += cells.at(qsizetype(cy + dy) * cellsX + cx + dx);
+                }
+            }
+            most = std::max(most, gathered);
+        }
+    }
+    return {count, most};
+}
+
+// The colour guard's measure, C11a's (pl-render tests/golden.rs `colour_change`, CA48), screen
+// `a` against the export `b` over every tile of the page: the largest, over ~16 px tiles, of the
+// tile's colour change relative to the colour it holds. A pixel's colour is R − G and B − G; its
+// change is the mean absolute change of the two, its mass the mean of the two images' colour
+// magnitudes; a tile's value is its summed change over its summed mass held to at least the
+// floor. A red/blue swap scores 2, and so does a colour one side lost (screen colour over grey
+// export ink, or the reverse). Pixels that `mask` holds (non-zero; the typed text's line boxes)
+// count on neither side. Also returns how many tiles hold the export's colour (its own mass, the
+// mean colour magnitude summed, at least the floor): the colour the guard has to judge.
+std::pair<double, int> colourChange(const QImage &a, const QImage &b, const QImage &mask)
 {
     const auto edges = [](int len) {
         const int n = std::max(1, len / kColourTile);
@@ -259,15 +393,15 @@ std::pair<double, int> colourChange(const QImage &a, const QImage &b)
             for (int y = ys.at(r); y < ys.at(r + 1); ++y) {
                 const uchar *pa = a.constScanLine(y);
                 const uchar *pb = b.constScanLine(y);
+                const uchar *pm = mask.isNull() ? nullptr : mask.constScanLine(y);
                 for (int x = xs.at(c); x < xs.at(c + 1); ++x) {
+                    if (pm != nullptr && pm[x] != 0) {
+                        continue;
+                    }
                     const double ar = double(pa[4 * x]) - pa[4 * x + 1];
                     const double ab = double(pa[4 * x + 2]) - pa[4 * x + 1];
                     const double br = double(pb[4 * x]) - pb[4 * x + 1];
                     const double bb = double(pb[4 * x + 2]) - pb[4 * x + 1];
-                    // Only where the export has colour (see above): grey there is not judged.
-                    if ((std::abs(br) + std::abs(bb)) / 2.0 < kColourPixel) {
-                        continue;
-                    }
                     change += (std::abs(ar - br) + std::abs(ab - bb)) / 2.0;
                     mass += ((std::abs(ar) + std::abs(ab)) / 2.0
                                 + (std::abs(br) + std::abs(bb)) / 2.0)
@@ -275,29 +409,57 @@ std::pair<double, int> colourChange(const QImage &a, const QImage &b)
                     exported += (std::abs(br) + std::abs(bb)) / 2.0;
                 }
             }
-            if (exported >= kColourFloor) {
-                ++judged;
-                worst = std::max(worst, change / std::max(mass, kColourFloor));
-            }
+            judged += exported >= kColourFloor ? 1 : 0;
+            worst = std::max(worst, change / std::max(mass, kColourFloor));
         }
     }
     return {worst, judged};
 }
 
-// Pixels with clear colour (|R − G| + |B − G| over 60): whether a page has coloured ink to
-// judge.
-int colouredPixels(const QImage &image)
+// The hues of the clearly coloured pixels of `image` (|R − G| + |B − G| over 60): how many of six
+// 60° sectors hold at least kHuePixels of them (the colour pens a page shows).
+int hues(const QImage &image)
 {
-    int count = 0;
+    std::array<int, 6> sectors{};
     for (int y = 0; y < image.height(); ++y) {
         const uchar *p = image.constScanLine(y);
         for (int x = 0; x < image.width(); ++x) {
+            const int r = p[4 * x];
             const int g = p[4 * x + 1];
-            count += std::abs(p[4 * x] - g) + std::abs(p[4 * x + 2] - g) > 60 ? 1 : 0;
+            const int b = p[4 * x + 2];
+            if (std::abs(r - g) + std::abs(b - g) <= 60) {
+                continue;
+            }
+            const double angle = std::atan2(std::sqrt(3.0) * (g - b), 2.0 * r - g - b);
+            const int sector = int(std::floor((angle + M_PI) / (M_PI / 3.0))) % 6;
+            ++sectors[std::size_t(sector)];
         }
     }
-    return count;
+    return int(
+        std::count_if(sectors.begin(), sectors.end(), [](int n) { return n >= kHuePixels; }));
 }
+
+// `image` with every pixel's colour taken away (each channel its luminance): an export that lost
+// every pen's colour.
+QImage withoutColour(const QImage &image)
+{
+    QImage out = image.copy();
+    for (int y = 0; y < out.height(); ++y) {
+        uchar *p = out.scanLine(y);
+        for (int x = 0; x < out.width(); ++x) {
+            const int luma = (299 * p[4 * x] + 587 * p[4 * x + 1] + 114 * p[4 * x + 2]) / 1000;
+            p[4 * x] = p[4 * x + 1] = p[4 * x + 2] = uchar(luma);
+        }
+    }
+    return out;
+}
+
+// The canvas's protected text layout (E12's test hook), reached through a pointer to member, so
+// the canvas the editor made is read as it is.
+struct CanvasText : PageCanvas
+{
+    using PageCanvas::textLayout;
+};
 
 } // namespace
 
@@ -315,8 +477,13 @@ class TestUiGoldens : public QObject
     QHash<QString, Setup> m_scenes;
     // The window a scene made itself (cards, tooltip), deleted before the next scene.
     std::unique_ptr<QQuickWindow> m_scratch;
+    // Whether the scenes run: under scripts/test-gpu.sh only.
+    bool m_gpu = false;
     // A scene installed another synthetic library: the next scene installs the scenes' own again.
     bool m_otherLibrary = false;
+    // The rows the scenes' library shows at its root (Files view, every type): what every scene
+    // starts from.
+    QStringList m_rootRows;
     // The notebooks of the scenes' library (folders walked breadth first); the editor scenes show
     // the first.
     QStringList m_notebooks;
@@ -383,47 +550,42 @@ class TestUiGoldens : public QObject
         QObject::disconnect(connection);
     }
 
-    // Compares `actual` with tests/goldens/ui/<name>.png. A failure writes <name>.actual.png
-    // and <name>.diff.png to the output directory and is returned as a message ("" when it
-    // matches).
+    // Compares `actual` with tests/goldens/ui/<name>.png (mismatch()). A failure writes
+    // <name>.actual.png and <name>.diff.png to the output directory and is returned as a message
+    // ("" when it matches). Images are written as opaque RGB at the strongest compression: what
+    // scripts/approve-ui-goldens.sh copies is the golden committed (review M4).
     QString compareGolden(const QString &name, const QImage &actual)
     {
         const QString path
             = QStringLiteral(PAPERLINE_SOURCE_DIR "/tests/goldens/ui/%1.png").arg(name);
         const QImage golden = QImage(path).convertToFormat(QImage::Format_RGBA8888);
-        QString why;
         QImage diff;
+        QString why;
         if (golden.isNull()) {
             why = QStringLiteral("no golden");
             diff = QImage(actual.size(), QImage::Format_RGBA8888);
             diff.fill(QColor(255, 0, 0));
-        } else if (golden.size() != actual.size()) {
-            why = QStringLiteral("size %1x%2, golden %3x%4")
-                      .arg(actual.width())
-                      .arg(actual.height())
-                      .arg(golden.width())
-                      .arg(golden.height());
-            diff = QImage(actual.size(), QImage::Format_RGBA8888);
-            diff.fill(QColor(255, 0, 0));
         } else {
-            const qint64 differing = differingPixels(golden, actual, &diff);
-            const qint64 allowed
-                = qint64(std::floor(kPixelShare * double(golden.width()) * golden.height()));
-            if (differing <= allowed) {
+            why = mismatch(golden, actual, &diff);
+            if (why.isEmpty()) {
                 return {};
             }
-            why = QStringLiteral("%1 pixels differ (at most %2)").arg(differing).arg(allowed);
         }
         const QString actualPath = m_out.filePath(name + QStringLiteral(".actual.png"));
         const QString diffPath = m_out.filePath(name + QStringLiteral(".diff.png"));
-        actual.save(actualPath);
-        diff.save(diffPath);
+        if (!actual.convertToFormat(QImage::Format_RGB888).save(actualPath, "PNG", 0)
+            || !diff.convertToFormat(QImage::Format_RGB888).save(diffPath, "PNG", 0)) {
+            why += QStringLiteral(" (the images could not be written)");
+        }
         return QStringLiteral("%1: %2; wrote %3 and %4").arg(name, why, actualPath, diffPath);
     }
 
     // Runs scene `name` in both schemes; QFAILs with every message once both are done.
     void scene(const QString &name)
     {
+        if (!m_gpu) {
+            QSKIP("pixel tests run under scripts/test-gpu.sh");
+        }
         const Setup setup = m_scenes.value(name);
         QVERIFY2(setup, qPrintable(QStringLiteral("no scene %1").arg(name)));
         QStringList failures;
@@ -465,19 +627,17 @@ class TestUiGoldens : public QObject
 
     // The main window at `size` on `route`, with the online sync status, an idle tablet and no
     // document window; the screen is made anew (no state of an earlier scene survives in it).
-    // `before` sets the library's state while no screen shows it, and the model's answer arrives
-    // before the screen is made: its first frame is the scene's.
+    // `before` sets the library's state while no screen shows it (a change of the rows waits for
+    // them through scenetools::settleRows), so its first frame is the scene's. Every wait ends on
+    // a condition (I4).
     QQuickWindow *mainAt(QSize size, const QString &route, const std::function<bool()> &before = {})
     {
         m_scratch.reset();
         closeEditors();
         if (m_otherLibrary) {
+            // resetLibrary() below waits until the scenes' rows show.
             m_otherLibrary = false;
-            bool installed = false;
-            settleModel([&installed] {
-                installed = paperline::bridge::seam_library(kLibrarySeed, 5, 2, 1, 2);
-            });
-            if (!installed) {
+            if (!paperline::bridge::seam_library(kLibrarySeed, 5, 2, 1, 2)) {
                 return nullptr;
             }
         }
@@ -494,18 +654,20 @@ class TestUiGoldens : public QObject
             Q_ARG(QString, QStringLiteral("http://127.0.0.1:1")));
         w->setProperty("route", QString());
         w->resize(size);
-        settleModel([this] { resetLibrary(); });
-        if (!QTest::qWaitFor([w, size] { return w->size() == size; }, kFrameMs)
-            || !QTest::qWaitFor(
-                [this] { return !model()->property("loading").toBool(); }, kLoadMs)) {
-            qWarning("mainAt: the window was not resized or the library did not load");
+        if (!resetLibrary()) {
+            qWarning("mainAt: the library did not show its root");
             return nullptr;
         }
-        bool ready = true;
-        if (before) {
-            settleModel([&before, &ready] { ready = before(); });
+        if (!QTest::qWaitFor(
+                [w, size] { return w->size() == size && w->contentItem()->size() == size; },
+                kFrameMs)) {
+            qWarning("mainAt: the window was not resized");
+            return nullptr;
         }
-        if (!ready) {
+        // The empty window drawn at its new size before a screen is made in it: a screen made
+        // while the resized window has not been drawn yet draws some of its text differently.
+        frames(w, 2);
+        if (before && !before()) {
             return nullptr;
         }
         w->setProperty("route", route);
@@ -519,7 +681,10 @@ class TestUiGoldens : public QObject
         return w;
     }
 
-    void resetLibrary()
+    // The library as every scene starts: the Files view at the root, every type, the grid, no tag,
+    // no selection and no current row. True once it shows the root's rows (at once when it did
+    // already: a setter given the value it has requests nothing).
+    bool resetLibrary()
     {
         QObject *m = model();
         m->setProperty("view", QStringLiteral("files"));
@@ -530,6 +695,13 @@ class TestUiGoldens : public QObject
         m->setProperty("tagTab", QStringLiteral("all"));
         QMetaObject::invokeMethod(m, "clearSelection");
         m->setProperty("currentRow", -1);
+        return QTest::qWaitFor(
+            [this] {
+                return !model()->property("loading").toBool()
+                    && model()->property("breadcrumbIds").toStringList().isEmpty()
+                    && scenetools::rowIds() == m_rootRows;
+            },
+            kLoadMs);
     }
 
     void closeEditors()
@@ -548,9 +720,9 @@ class TestUiGoldens : public QObject
     // The row of the first document (not a folder) at or after `from`, -1 for none.
     int documentRow(int from = 0) const
     {
-        QAbstractItemModel *rows = qobject_cast<QAbstractItemModel *>(model());
+        QAbstractItemModel *rows = scenetools::libraryRows();
         for (int row = from; row < rows->rowCount(); ++row) {
-            if (rows->data(rows->index(row, 0), Qt::UserRole + 3).toString()
+            if (rows->data(rows->index(row, 0), scenetools::kKindRole).toString()
                 != QLatin1String("folder")) {
                 return row;
             }
@@ -558,66 +730,23 @@ class TestUiGoldens : public QObject
         return -1;
     }
 
-    // Runs `change` (a query or folder change) and waits until the library model shows its
-    // result: the first row signal of the computation (it runs on a pool), then the event loop
-    // once more; at most 3 s for a change whose result equals the rows shown (it sends none).
-    void settleModel(const std::function<void()> &change) const
+    // The ids of the library's notebooks, folders walked breadth first.
+    static QStringList notebookIds()
     {
-        auto *rows = qobject_cast<QAbstractItemModel *>(model());
-        bool changed = false;
-        const auto mark = [&changed] { changed = true; };
-        const QList<QMetaObject::Connection> connections{
-            QObject::connect(rows, &QAbstractItemModel::modelReset, mark),
-            QObject::connect(rows, &QAbstractItemModel::rowsInserted, mark),
-            QObject::connect(rows, &QAbstractItemModel::rowsRemoved, mark),
-            QObject::connect(rows, &QAbstractItemModel::dataChanged, mark)};
-        change();
-        if (QTest::qWaitFor([&changed] { return changed; }, 3000)) {
-            QTest::qWait(50);
+        QStringList ids;
+        for (const auto &notebook : scenetools::notebooks()) {
+            ids << notebook.second;
         }
-        for (const auto &c : connections) {
-            QObject::disconnect(c);
-        }
+        return ids;
     }
 
-    // Every notebook of the library, the folders walked breadth first in the order the Files
-    // view lists them (at most 64 folders); the view is back at the root afterwards.
-    QStringList notebooks() const
+    // The editor window of notebook `doc` at `size`, ready, with no override, at page 1 and the
+    // panels of `tray` and `inspector`.
+    QQuickWindow *openEditor(
+        const QString &doc, QSize size, const QString &tray, const QString &inspector)
     {
-        QObject *m = model();
-        auto *rows = qobject_cast<QAbstractItemModel *>(m);
-        m->setProperty("view", QStringLiteral("files"));
-        m->setProperty("filter", QStringLiteral("all"));
-        QStringList found;
-        QStringList folders{QString()};
-        for (int visited = 0; visited < 64 && !folders.isEmpty(); ++visited) {
-            const QString folder = folders.takeFirst();
-            settleModel([m, folder] {
-                QMetaObject::invokeMethod(m, "openFolder", Q_ARG(QString, folder));
-            });
-            for (int row = 0; row < rows->rowCount(); ++row) {
-                const QString kind = rows->data(rows->index(row, 0), Qt::UserRole + 3).toString();
-                const QString id = rows->data(rows->index(row, 0), Qt::UserRole + 1).toString();
-                if (kind == QLatin1String("folder")) {
-                    folders << id;
-                } else if (kind == QLatin1String("notebook")) {
-                    found << id;
-                }
-            }
-        }
-        settleModel([m] { QMetaObject::invokeMethod(m, "openFolder", Q_ARG(QString, QString())); });
-        return found;
-    }
-
-    // The editor window of the scenes' notebook at `size`, ready, with no override, at page 1
-    // and the panels of `tray` and `inspector`.
-    QQuickWindow *editorAt(QSize size, const QString &tray, const QString &inspector)
-    {
-        if (mainAt(kWindow, QStringLiteral("library")) == nullptr) {
-            return nullptr;
-        }
-        m_windows->openDocument(m_editorDoc);
-        QQuickWindow *editor = m_windows->windowFor(m_editorDoc);
+        m_windows->openDocument(doc);
+        QQuickWindow *editor = m_windows->windowFor(doc);
         if (editor == nullptr) {
             return nullptr;
         }
@@ -640,6 +769,15 @@ class TestUiGoldens : public QObject
         editor->setProperty("trayMode", tray);
         editor->setProperty("inspectorMode", inspector);
         return editor;
+    }
+
+    // The editor window of the scenes' notebook, over the main window at the library's root.
+    QQuickWindow *editorAt(QSize size, const QString &tray, const QString &inspector)
+    {
+        if (mainAt(kWindow, QStringLiteral("library")) == nullptr) {
+            return nullptr;
+        }
+        return openEditor(m_editorDoc, size, tray, inspector);
     }
 
     static QObject *sessionOf(QQuickWindow *editor)
@@ -882,7 +1020,7 @@ class TestUiGoldens : public QObject
         });
         m_scenes.insert(QStringLiteral("library-tags"), [this] {
             return libraryScene(kWindow, [this] {
-                model()->setProperty("view", QStringLiteral("tags"));
+                // Every tag of the library, whatever the view (each result carries them).
                 const QVariantList tags = model()->property("allTags").toList();
                 if (tags.isEmpty()) {
                     qWarning("library-tags: the synthetic library has no tags");
@@ -892,22 +1030,25 @@ class TestUiGoldens : public QObject
                 const QString tag = first.canConvert<QVariantMap>()
                     ? first.toMap().value(QStringLiteral("name")).toString()
                     : first.toString();
-                model()->setProperty("selectedTags", QStringList{tag});
-                return !tag.isEmpty();
+                return !tag.isEmpty() && scenetools::settleRows([this, tag] {
+                    model()->setProperty("view", QStringLiteral("tags"));
+                    model()->setProperty("selectedTags", QStringList{tag});
+                });
             });
         });
         m_scenes.insert(QStringLiteral("library-skeleton"), [this] {
             return libraryScene(kWindow, [this] {
-                model()->setProperty("view", QStringLiteral("tags"));
-                model()->setProperty(
-                    "selectedTags", QStringList{QStringLiteral("paperline-test-no-such-tag")});
-                return syncStatus(merged(kSyncOnline, R"({"fetchDone": 2, "fetchTotal": 10})"));
+                return scenetools::settleRows([this] {
+                    model()->setProperty("view", QStringLiteral("tags"));
+                    model()->setProperty(
+                        "selectedTags", QStringList{QStringLiteral("paperline-test-no-such-tag")});
+                }) && syncStatus(merged(kSyncOnline, R"({"fetchDone": 2, "fetchTotal": 10})"));
             });
         });
         m_scenes.insert(QStringLiteral("library-empty-trash"), [this] {
             return libraryScene(kWindow, [this] {
-                model()->setProperty("view", QStringLiteral("trash"));
-                return true;
+                return scenetools::settleRows(
+                    [this] { model()->setProperty("view", QStringLiteral("trash")); });
             });
         });
         m_scenes.insert(QStringLiteral("library-empty-favorites"), [this] {
@@ -917,20 +1058,25 @@ class TestUiGoldens : public QObject
             return libraryScene(kWindow, [this] {
                 m_otherLibrary = true;
                 for (quint64 seed = 1; seed < 32; ++seed) {
+                    // Each step changes the rows shown: another library, then its favourites (a
+                    // root of three documents, fewer of them pinned), then its root again.
                     bool installed = false;
-                    settleModel([seed, &installed] {
-                        installed = paperline::bridge::seam_library(seed, 2, 1, 0, 0);
-                    });
-                    if (!installed) {
+                    if (!scenetools::settleRows([seed, &installed] {
+                            installed = paperline::bridge::seam_library(seed, 2, 1, 0, 0);
+                        })
+                        || !installed || !scenetools::settleRows([this] {
+                               model()->setProperty("view", QStringLiteral("favorites"));
+                           })) {
                         return false;
                     }
-                    settleModel(
-                        [this] { model()->setProperty("view", QStringLiteral("favorites")); });
                     if (model()->property("emptyReason").toString()
                         == QLatin1String("noFavorites")) {
                         return true;
                     }
-                    settleModel([this] { model()->setProperty("view", QStringLiteral("files")); });
+                    if (!scenetools::settleRows(
+                            [this] { model()->setProperty("view", QStringLiteral("files")); })) {
+                        return false;
+                    }
                 }
                 qWarning("library-empty-favorites: no small synthetic library without a favourite");
                 return false;
@@ -957,8 +1103,16 @@ class TestUiGoldens : public QObject
             return libraryScene(kWindow, {}, [this] {
                 const int row = documentRow();
                 model()->setProperty("currentRow", row);
-                QTest::qWait(50);
-                return QMetaObject::invokeMethod(screenItem(), "openContextMenuAtCurrent")
+                // The menu opens at the current card: once the grid shows it.
+                QObject *grid = find(screenItem(), QStringLiteral("libraryGrid"));
+                return row >= 0 && grid != nullptr
+                    && QTest::qWaitFor(
+                        [grid, row] {
+                            return grid->property("currentIndex").toInt() == row
+                                && grid->property("currentItem").value<QQuickItem *>() != nullptr;
+                        },
+                        kFrameMs)
+                    && QMetaObject::invokeMethod(screenItem(), "openContextMenuAtCurrent")
                     && QTest::qWaitFor(
                         [this] {
                             QObject *menu = find(screenItem(), QStringLiteral("contextMenu"));
@@ -978,14 +1132,14 @@ class TestUiGoldens : public QObject
         m_scenes.insert(QStringLiteral("library-wide"), [this] { return libraryScene(kWide); });
         m_scenes.insert(QStringLiteral("library-tags-wide"), [this] {
             return libraryScene(kWide, [this] {
-                model()->setProperty("view", QStringLiteral("tags"));
-                return true;
+                return scenetools::settleRows(
+                    [this] { model()->setProperty("view", QStringLiteral("tags")); });
             });
         });
         m_scenes.insert(QStringLiteral("library-tags-minimum"), [this] {
             return libraryScene(kMinimum, [this] {
-                model()->setProperty("view", QStringLiteral("tags"));
-                return true;
+                return scenetools::settleRows(
+                    [this] { model()->setProperty("view", QStringLiteral("tags")); });
             });
         });
 
@@ -1236,12 +1390,14 @@ class TestUiGoldens : public QObject
     }
 
     // A page on screen and as the export draws it: the editor's first page fitted, settled and
-    // cropped to the page (window pixels at device pixel ratio 1), and the CPU render of the
-    // same page at the crop's width, both `w × h`; `why` says what went wrong instead.
+    // cropped to the page (window pixels at device pixel ratio 1), the CPU render of the same
+    // page at the crop's width, both `w × h`, and the typed text's line boxes on the crop (grown
+    // by kTextMargin; non-zero where they are); `why` says what went wrong instead.
     struct PageCapture
     {
         QImage screen;
         QImage cpu;
+        QImage textMask;
         QString why;
     };
 
@@ -1250,7 +1406,7 @@ class TestUiGoldens : public QObject
         PageCapture out;
         QObject *session = sessionOf(editor);
         auto *canvas
-            = qobject_cast<QQuickItem *>(find(editor->contentItem(), QStringLiteral("canvas")));
+            = qobject_cast<PageCanvas *>(find(editor->contentItem(), QStringLiteral("canvas")));
         if (canvas == nullptr
             || !QMetaObject::invokeMethod(canvas, "fit", Q_ARG(QString, QStringLiteral("page")))) {
             out.why = QStringLiteral("no canvas to fit");
@@ -1299,6 +1455,30 @@ class TestUiGoldens : public QObject
             std::memcpy(
                 out.cpu.scanLine(y), exported.data() + size_t(y) * 4 * size_t(w), 4 * size_t(w));
         }
+        // The laid-out lines (paragraphs and list markers) the canvas drew, page units, on the
+        // crop.
+        const TextLayoutEngine &(PageCanvas::*layoutOf)() const = &CanvasText::textLayout;
+        const TextLayoutEngine &text = (canvas->*layoutOf)();
+        out.textMask = QImage(w, h, QImage::Format_Grayscale8);
+        out.textMask.fill(0);
+        QPainter painter(&out.textMask);
+        const auto onCrop = [canvas, page](QPointF pagePoint) {
+            return canvas->mapToScene(canvas->pageToItem(pagePoint)) - QPointF(page.topLeft());
+        };
+        for (const auto *layouts : {&text.layouts(), &text.markerLayouts()}) {
+            for (const auto &layout : *layouts) {
+                for (int i = 0; i < layout->lineCount(); ++i) {
+                    const QRectF box
+                        = layout->lineAt(i).naturalTextRect().translated(layout->position());
+                    const QRectF onPage
+                        = QRectF(onCrop(box.topLeft()), onCrop(box.bottomRight()))
+                              .normalized()
+                              .adjusted(-kTextMargin, -kTextMargin, kTextMargin, kTextMargin);
+                    painter.fillRect(onPage.toAlignedRect(), Qt::white);
+                }
+            }
+        }
+        painter.end();
         return out;
     }
 
@@ -1407,8 +1587,12 @@ Window {
 private slots:
     void initTestCase()
     {
-        if (!property("gpu").toBool()) {
-            QSKIP("pixel tests run under scripts/test-gpu.sh");
+        // The scene list is checked everywhere; the scenes themselves draw only under
+        // scripts/test-gpu.sh.
+        defineScenes();
+        m_gpu = property("gpu").toBool();
+        if (!m_gpu) {
+            return;
         }
         qputenv("TZ", "UTC");
         tzset();
@@ -1445,17 +1629,22 @@ private slots:
         mainWindow()->resize(kWindow);
         mainWindow()->show();
         QVERIFY(QTest::qWaitForWindowExposed(mainWindow()));
+        // The library's first answer: its root in the Files view with every type, the state
+        // every scene starts from.
         QTRY_VERIFY_WITH_TIMEOUT(
             !model()->property("loading").toBool() && model()->property("count").toInt() > 0,
             10000);
+        QCOMPARE(model()->property("view").toString(), QStringLiteral("files"));
+        QCOMPARE(model()->property("filter").toString(), QStringLiteral("all"));
+        m_rootRows = scenetools::rowIds();
 
         // The library's notebooks, folders walked breadth first in the order the Files view
         // lists them; the editor scenes show the first.
-        m_notebooks = notebooks();
+        m_notebooks = notebookIds();
         m_editorDoc = m_notebooks.value(0);
         qInfo("%d notebooks", int(m_notebooks.size()));
         QVERIFY(!m_editorDoc.isEmpty());
-        defineScenes();
+        QCOMPARE(scenetools::rowIds(), m_rootRows);
     }
 
     void cleanupTestCase()
@@ -1468,12 +1657,98 @@ private slots:
         m_engine.reset();
     }
 
+    // CA48: the golden list is tied to the approved images. tests/goldens/ui holds one PNG per
+    // scene and scheme and nothing else, and every scene listed is defined (a scene renamed or
+    // dropped would otherwise leave its goldens behind for good).
+    void every_golden_is_a_scene_and_every_scene_has_its_goldens()
+    {
+        QSet<QString> expected;
+        QSet<QString> listed;
+        for (const auto &[family, names] : sceneFamilies()) {
+            for (const QString &name : names) {
+                QVERIFY2(!listed.contains(name), qPrintable(name));
+                listed << name;
+                for (const char *scheme : kSchemes) {
+                    expected << name + QLatin1Char('-') + QLatin1String(scheme)
+                            + QStringLiteral(".png");
+                }
+            }
+        }
+        const QSet<QString> defined(m_scenes.keyBegin(), m_scenes.keyEnd());
+        QCOMPARE(defined, listed);
+        const QDir dir(QStringLiteral(PAPERLINE_SOURCE_DIR "/tests/goldens/ui"));
+        QVERIFY(dir.exists());
+        const QStringList files = dir.entryList(QDir::Files | QDir::Hidden);
+        const QSet<QString> present(files.begin(), files.end());
+        QStringList stray = (present - expected).values();
+        QStringList missing = (expected - present).values();
+        stray.sort();
+        missing.sort();
+        QVERIFY2(stray.isEmpty() && missing.isEmpty(),
+            qPrintable(QStringLiteral("not a scene: %1; no golden: %2")
+                    .arg(stray.join(QLatin1String(", ")), missing.join(QLatin1String(", ")))));
+    }
+
+    // M8: the comparison fails a scene in which one character of body text changed, and passes
+    // the same scene and the scene with differences spread thin. The scene: a window of the
+    // scenes' size with a line of the smallest body text, "9:30" then "9:31".
+    void the_comparison_sees_one_changed_character()
+    {
+        if (!m_gpu) {
+            QSKIP("pixel tests run under scripts/test-gpu.sh");
+        }
+        m_theme->setProperty("scheme", QStringLiteral("light"));
+        static const QByteArray source = R"(
+import QtQuick
+import Paperline.Style
+
+Window {
+    objectName: "oneCharacter"
+    color: Theme.bg
+    Text {
+        objectName: "line"
+        x: 40
+        y: 40
+        text: "Last sync 9:30 AM"
+        textFormat: Text.PlainText
+        font: Theme.small
+        color: Theme.ink2
+    }
+}
+)";
+        QQuickWindow *w = scratch(source, kWindow);
+        QVERIFY(w != nullptr);
+        QObject *line = find(w->contentItem(), QStringLiteral("line"));
+        QVERIFY(line != nullptr);
+        const QImage before = settle(w);
+        QVERIFY(line->setProperty("text", QStringLiteral("Last sync 9:31 AM")));
+        const QImage after = settle(w);
+        const auto [count, most] = difference(before, after);
+        qInfo("one changed character: %lld pixels differ, %d of them within 16 px (a scene may "
+              "have %lld, %d)",
+            count, most, qint64(std::floor(kPixelShare * double(before.width()) * before.height())),
+            kClusterPixels);
+        QVERIFY(count > 0);
+        QCOMPARE(mismatch(before, before, nullptr), QString());
+        QVERIFY2(!mismatch(before, after, nullptr).isEmpty(), "a changed digit went unseen");
+        // Noise spread thin passes: one pixel in 41 of every row's first 800, off by 20 levels,
+        // under the share and never more than one per window.
+        QImage noisy = before.copy();
+        int nudged = 0;
+        for (int y = 0; y < noisy.height(); y += 41) {
+            uchar *p = noisy.scanLine(y);
+            for (int x = (y / 41) % 17; x < noisy.width() && nudged < 800; x += 41) {
+                p[4 * x] = uchar(p[4 * x] > 127 ? p[4 * x] - 20 : p[4 * x] + 20);
+                ++nudged;
+            }
+        }
+        QCOMPARE(mismatch(before, noisy, nullptr), QString());
+        m_scratch.reset();
+    }
+
     void first_run_data()
     {
-        addRows({QStringLiteral("firstrun-welcome"), QStringLiteral("firstrun-server-unreachable"),
-            QStringLiteral("firstrun-code"), QStringLiteral("firstrun-tablet-discovering"),
-            QStringLiteral("firstrun-tablet-found"), QStringLiteral("firstrun-tablet-notfound"),
-            QStringLiteral("firstrun-tablet-multiple"), QStringLiteral("firstrun-paired")});
+        addRows(scenesOf(QStringLiteral("first_run")));
     }
     void first_run()
     {
@@ -1483,14 +1758,7 @@ private slots:
 
     void library_data()
     {
-        addRows({QStringLiteral("library-grid"), QStringLiteral("library-list"),
-            QStringLiteral("library-tags"), QStringLiteral("library-skeleton"),
-            QStringLiteral("library-empty-trash"), QStringLiteral("library-empty-favorites"),
-            QStringLiteral("library-offline"), QStringLiteral("library-sync10"),
-            QStringLiteral("library-cloud-warning"), QStringLiteral("library-context-menu"),
-            QStringLiteral("library-split-menu"), QStringLiteral("library-minimum"),
-            QStringLiteral("library-wide"), QStringLiteral("library-tags-wide"),
-            QStringLiteral("library-tags-minimum")});
+        addRows(scenesOf(QStringLiteral("library")));
     }
     void library()
     {
@@ -1500,7 +1768,7 @@ private slots:
 
     void cards_data()
     {
-        addRows({QStringLiteral("library-card-states")});
+        addRows(scenesOf(QStringLiteral("cards")));
     }
     void cards()
     {
@@ -1510,12 +1778,7 @@ private slots:
 
     void settings_data()
     {
-        addRows({QStringLiteral("settings-overview"), QStringLiteral("settings-tablet-found"),
-            QStringLiteral("settings-hostkey-changed"),
-            QStringLiteral("settings-shortcut-conflict"), QStringLiteral("settings-about"),
-            QStringLiteral("settings-backup-running"), QStringLiteral("settings-backup-verified"),
-            QStringLiteral("settings-backup-incomplete"), QStringLiteral("settings-unpair"),
-            QStringLiteral("settings-filtered"), QStringLiteral("settings-minimum")});
+        addRows(scenesOf(QStringLiteral("settings")));
     }
     void settings()
     {
@@ -1525,15 +1788,7 @@ private slots:
 
     void editor_data()
     {
-        addRows({QStringLiteral("editor-tray"), QStringLiteral("editor-rail"),
-            QStringLiteral("editor-focus"), QStringLiteral("editor-find"),
-            QStringLiteral("editor-overview"), QStringLiteral("editor-inspector-page"),
-            QStringLiteral("editor-inspector-info"), QStringLiteral("editor-link-preview"),
-            QStringLiteral("editor-toast"), QStringLiteral("editor-downloading"),
-            QStringLiteral("editor-password"), QStringLiteral("editor-epub-pending"),
-            QStringLiteral("editor-download-failed"), QStringLiteral("editor-newer-format"),
-            QStringLiteral("editor-minimum"), QStringLiteral("editor-wide"),
-            QStringLiteral("editor-fit-menu")});
+        addRows(scenesOf(QStringLiteral("editor")));
     }
     void editor()
     {
@@ -1543,7 +1798,7 @@ private slots:
 
     void export_dialog_data()
     {
-        addRows({QStringLiteral("export-pdf"), QStringLiteral("export-png")});
+        addRows(scenesOf(QStringLiteral("export_dialog")));
     }
     void export_dialog()
     {
@@ -1553,7 +1808,7 @@ private slots:
 
     void tooltip_data()
     {
-        addRows({QStringLiteral("disabled-reason")});
+        addRows(scenesOf(QStringLiteral("tooltip")));
     }
     void tooltip()
     {
@@ -1562,63 +1817,60 @@ private slots:
     }
 
     // Spec §8.10 and §15.6: a page on screen and the same page exported agree (SSIM ≥ 0.98).
-    // The page: a notebook page with ink of several pens, typed text and a built-in template
-    // (the library's typed-text notebooks carry all three, pl_format::fixtures::library). The
-    // screen is the RHI frame read back under Xvfb with lavapipe, cropped to the page; the
-    // export is pl-render's CPU raster of the same page from the session's own inputs (its
-    // laid-out text lines, anchors and templates), at the crop's width. SSIM sees luminance
-    // only, so C11a's colour guard runs too.
+    // The page: a notebook page with ink of several colour pens, typed text and a built-in
+    // template (kExportSeed). The screen is the RHI frame read back under Xvfb with lavapipe,
+    // cropped to the page; the export is pl-render's CPU raster of the same page from the
+    // session's own inputs (its laid-out text lines, anchors and templates), at the crop's width.
+    // SSIM sees luminance only, so C11a's colour guard runs too, over every tile of the page
+    // (review I3): a hue changed, swapped or lost on either side fails it.
     void screen_matches_export()
     {
+        if (!m_gpu) {
+            QSKIP("pixel tests run under scripts/test-gpu.sh");
+        }
         m_theme->setProperty("scheme", QStringLiteral("light"));
-        // The first notebook whose first page has typed text on a template other than Blank and
-        // coloured ink (the colour guard needs colour to judge).
+        closeEditors();
+        m_otherLibrary = true; // the next scene installs the scenes' library again
         PageCapture capture;
-        QObject *session = nullptr;
-        const auto pick = [this, &capture, &session](const QStringList &docs) {
-            for (const QString &doc : docs) {
-                m_editorDoc = doc;
+        QString picked;
+        int pageHues = 0;
+        int judged = 0;
+        for (quint64 seed = kExportSeed; seed < kExportSeed + kExportSeeds && picked.isEmpty();
+            ++seed) {
+            bool installed = false;
+            QVERIFY(scenetools::settleRows([seed, &installed] {
+                installed = paperline::bridge::seam_library(seed, 3, 0, 0, 0);
+            }));
+            QVERIFY(installed);
+            for (const QString &doc : notebookIds()) {
                 QQuickWindow *editor
-                    = editorAt(kWindow, QStringLiteral("tray"), QStringLiteral("open"));
-                if (editor == nullptr) {
-                    continue;
-                }
-                session = sessionOf(editor);
+                    = openEditor(doc, kWindow, QStringLiteral("tray"), QStringLiteral("open"));
+                QVERIFY(editor != nullptr);
+                QObject *session = sessionOf(editor);
                 const QString tpl = session->property("pageInfo")
                                         .toMap()
                                         .value(QStringLiteral("template"))
                                         .toString();
-                const bool typed = session->property("hasTypedText").toBool();
-                if (!typed || tpl.isEmpty() || tpl == QLatin1String("Blank")) {
-                    continue;
+                if (session->property("hasTypedText").toBool() && !tpl.isEmpty()
+                    && tpl != QLatin1String("Blank")) {
+                    capture = capturePage(editor);
+                    QVERIFY2(capture.why.isEmpty(), qPrintable(capture.why));
+                    pageHues = hues(capture.cpu);
+                    judged = colourChange(capture.screen, capture.cpu, capture.textMask).second;
+                    qInfo("library %llu, notebook %s: template %s, %d hues, %d tiles with "
+                          "colour",
+                        seed, qPrintable(doc), qPrintable(tpl), pageHues, judged);
+                    if (pageHues >= 2 && judged >= kJudgedTiles) {
+                        picked = QStringLiteral("library %1, notebook %2").arg(seed).arg(doc);
+                        break;
+                    }
                 }
-                capture = capturePage(editor);
-                const int coloured = capture.why.isEmpty() ? colouredPixels(capture.cpu) : 0;
-                qInfo("notebook %s: template %s, %d coloured pixels%s", qPrintable(doc),
-                    qPrintable(tpl), coloured,
-                    qPrintable(capture.why.isEmpty()
-                            ? QString()
-                            : QStringLiteral(" (") + capture.why + QLatin1Char(')')));
-                if (!capture.why.isEmpty() || coloured >= 64) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        // The scenes' library first, then the next synthetic libraries in turn (fixed seeds:
-        // always the same page).
-        bool found = pick(m_notebooks);
-        for (quint64 seed = 72; seed < 92 && !found; ++seed) {
-            QVERIFY(paperline::bridge::seam_library(seed, 3, 0, 0, 0));
-            found = pick(notebooks());
-            if (found) {
-                qInfo("screen versus export: library seed %llu", seed);
+                closeEditors();
             }
         }
-        QVERIFY2(found,
-            "no synthetic library has a typed-text notebook with coloured ink on a built-in "
-            "template");
-        QVERIFY2(capture.why.isEmpty(), qPrintable(capture.why));
+        QVERIFY2(!picked.isEmpty(),
+            "no synthetic library from kExportSeed on has a typed-text page with enough ink of "
+            "two colour pens on a built-in template: search the fixture generator again");
         const int w = capture.screen.width();
         const int h = capture.screen.height();
         const auto bytes = [](const QImage &image) {
@@ -1638,10 +1890,17 @@ private slots:
             rust::Slice<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(b.constData()), size_t(b.size())),
             uint32_t(w), uint32_t(h));
-        const auto [colour, judged] = colourChange(capture.screen, capture.cpu);
-        qInfo("screen versus export: SSIM %.4f, colour change %.3f over %d coloured tiles "
-              "(%dx%d)",
-            score, colour, judged, w, h);
+        const double colour = colourChange(capture.screen, capture.cpu, capture.textMask).first;
+        // Pixels only: a row's padding bytes are not part of the image.
+        int masked = 0;
+        for (int y = 0; y < h; ++y) {
+            const uchar *row = capture.textMask.constScanLine(y);
+            masked += int(std::count_if(row, row + w, [](uchar v) { return v != 0; }));
+        }
+        qInfo("screen versus export (%s): SSIM %.4f, colour change %.3f over %d tiles with colour "
+              "(%d hues; %d px of typed text left out; %.3f with it) (%dx%d)",
+            qPrintable(picked), score, colour, judged, pageHues, masked,
+            colourChange(capture.screen, capture.cpu, QImage()).first, w, h);
         if (score < kSsimThreshold || colour > kColourLimit) {
             capture.screen.save(m_out.filePath(QStringLiteral("screen-vs-export.screen.png")));
             capture.cpu.save(m_out.filePath(QStringLiteral("screen-vs-export.export.png")));
@@ -1652,14 +1911,21 @@ private slots:
                     .arg(score, 0, 'f', 4)
                     .arg(kSsimThreshold)
                     .arg(m_out.path())));
-        QVERIFY(judged > 0);
         QVERIFY2(colour <= kColourLimit,
             qPrintable(
                 QStringLiteral("colour change %1 > %2").arg(colour, 0, 'f', 3).arg(kColourLimit)));
-        // The guard sees what SSIM cannot: the same capture with red and blue swapped fails it
-        // (C11a's check).
-        QImage swapped = capture.screen.rgbSwapped();
-        QVERIFY(colourChange(swapped, capture.cpu).first > kColourLimit);
+        // The guard sees what SSIM cannot (C11a's check): the same capture with red and blue
+        // swapped fails it, and so do an export that lost every pen's colour and a screen that did.
+        const auto fails = [&capture](const QImage &screen, const QImage &exported) {
+            const double change = colourChange(screen, exported, capture.textMask).first;
+            qInfo("  colour change %.3f", change);
+            return change > kColourLimit;
+        };
+        QVERIFY(fails(capture.screen.rgbSwapped(), capture.cpu));
+        QVERIFY2(fails(capture.screen, withoutColour(capture.cpu)),
+            "an export that lost its pens' colour passed the guard");
+        QVERIFY2(fails(withoutColour(capture.screen), capture.cpu),
+            "a screen that lost its pens' colour passed the guard");
         // The seam measures what it is given: equal rasters score 1, others less, and a wrong
         // size is refused.
         QCOMPARE(paperline::bridge::seam_ssim(
