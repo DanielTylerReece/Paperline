@@ -38,7 +38,7 @@
 //! request back. The settings answer whether the file holds the markers; until they say so, the
 //! core's own copy is the one that counts, and it is sent again ([`MARKER_RESEND`], then every
 //! [`MARKER_RESEND_SLOW`]). When the short waits are used up, the view says `withdrawalNotSaved`,
-//! over every message but a key that waits for confirmation.
+//! over every message but a key that waits for confirmation and a removal refused as full.
 //!
 //! **A newly confirmed key starts withdrawn (G29).** Accepting a key other than the confirmed one
 //! records a marker for it first: what the keyring holds under it (left by settings that were lost,
@@ -655,8 +655,10 @@ struct Removals {
 
 /// `message` once the removals are as `removals` says, `stored` being the view's `has_password`.
 /// A removal message follows them; `withdrawalNotSaved` goes over every message but a key that
-/// waits for confirmation (which shows the fingerprint to confirm); a removed password the view
-/// still shows as stored never goes without its message (after a check of a sleeping tablet too).
+/// waits for confirmation (which shows the fingerprint to confirm) and `withdrawalsFull` (this
+/// key's password is not withdrawn, which `withdrawalNotSaved` would claim); a removed password the
+/// view still shows as stored never goes without its message (after a check of a sleeping tablet
+/// or a discovery that found nothing, whose text the card shows from the discovery's state).
 fn settled_message(message: &'static str, removals: &Removals, stored: bool) -> &'static str {
     // The confirmed key's removal: a password the user removed is still shown as stored, or the
     // check has just said that its delete was refused.
@@ -669,10 +671,10 @@ fn settled_message(message: &'static str, removals: &Removals, stored: bool) -> 
         ""
     };
     match message {
-        "confirmHostKey" | "hostKeyChanged" => message,
+        "confirmHostKey" | "hostKeyChanged" | "withdrawalsFull" => message,
         _ if removals.not_saved => "withdrawalNotSaved",
         "withdrawalNotSaved" | "keyringNotChanged" | "oldPasswordKept" => removal,
-        "" | "unreachable" if current => "keyringNotChanged",
+        "" | "unreachable" | "notFound" if current => "keyringNotChanged",
         other => other,
     }
 }
@@ -1886,10 +1888,25 @@ impl DeviceCore {
     /// Removes the password for `fingerprint`, as the user asked: the marker first, so that the
     /// removal holds even when the app is quit before the keyring answers, then the delete. A
     /// marker that cannot be recorded ([`MAX_WITHDRAWN_HARD`] others) is said at once: quitting
-    /// during the keyring's unlock prompt would lose the removal. A refusal withdraws the password
-    /// (see [`withdraw`](Self::withdraw)); `true` when it is gone.
+    /// during the keyring's unlock prompt would lose the removal. Without that marker a session
+    /// keyring (memory, or one not open yet) cannot remove it at all: its delete never reaches the
+    /// copy the system keyring may hold, which no marker would name, so the removal is refused
+    /// (`withdrawalsFull`, the password stays). A refusal withdraws the password (see
+    /// [`withdraw`](Self::withdraw)); `true` when it is gone.
     async fn remove_stored(&self, lane: &mut Lane, fingerprint: &str) -> bool {
         if !self.record_withdrawal(fingerprint) {
+            if !self.env.secrets.persistent() {
+                tracing::warn!(
+                    max = MAX_WITHDRAWN_HARD,
+                    "tablet password removal refused: too many removals waiting, and the system keyring is not open"
+                );
+                self.update(|v| {
+                    self.password_epoch.fetch_add(1, Ordering::SeqCst);
+                    v.has_password = true;
+                    v.message = "withdrawalsFull";
+                });
+                return false;
+            }
             self.update(|v| v.message = "withdrawalsFull");
         }
         match self.delete_password(lane, fingerprint).await {
@@ -2895,7 +2912,8 @@ mod tests {
             earlier,
             not_saved,
         };
-        // `withdrawalNotSaved` goes over every message but a key that waits for confirmation.
+        // `withdrawalNotSaved` goes over every message but a key that waits for confirmation and a
+        // removal refused as full (the R1-1 row below).
         for message in [
             "",
             "unreachable",
@@ -2924,9 +2942,20 @@ mod tests {
             settled_message("unreachable", &here, true),
             "keyringNotChanged"
         );
-        assert_eq!(settled_message("notFound", &here, true), "notFound");
+        // R1-2: a discovery that found nothing shows its own text from `state` (TabletCard).
+        assert_eq!(
+            settled_message("notFound", &here, true),
+            "keyringNotChanged"
+        );
+        assert_eq!(settled_message("authFailed", &here, true), "authFailed");
         assert_eq!(
             settled_message("withdrawalsFull", &here, true),
+            "withdrawalsFull"
+        );
+        // R1-1: a removal refused as full stays said, even while another key's marker is unsaved:
+        // this key's password is not withdrawn, and `withdrawalNotSaved` would say it is.
+        assert_eq!(
+            settled_message("withdrawalsFull", &removals(false, true, true), true),
             "withdrawalsFull"
         );
         // A newly confirmed key's marker whose delete was not tried yet shows no password as

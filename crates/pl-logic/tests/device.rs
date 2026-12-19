@@ -2364,6 +2364,74 @@ fn a_removal_that_cannot_be_recorded_says_so_before_the_keyring_answers() {
     assert!(v.has_password);
 }
 
+// ---- G29 fix round 2 (re-review R1-1, R1-2).
+
+/// R1-1: at the bound, a session keyring (memory) cannot record a removal for the system keyring,
+/// whose copy no marker would name: the removal is refused, as the screen says, and the password is
+/// still shown as stored in every session that can use it.
+#[test]
+fn a_removal_a_memory_session_cannot_record_is_refused() {
+    let seeds = seeded(64);
+    let r = with_refused_markers(seeds.join(";"));
+    let fingerprint = r.fixture.fingerprint();
+    // Session 2: no Secret Service. The user gives the password for this session, then removes it.
+    let second = Arc::new(r.settings.reread());
+    let core = restart_with_keyring(&r, &second, Arc::new(MemoryStore::new()));
+    core.set_password(password(PASSWORD));
+    wait(&core, "reachable", |v| v.ssh == "reachable");
+    core.remove_password();
+    wait(&core, "withdrawalsFull", |v| v.message == "withdrawalsFull");
+    let v = stays(&core, Duration::from_millis(500), |v| {
+        v.message == "withdrawalsFull" && v.has_password
+    });
+    assert_eq!(v.ssh, "reachable");
+    assert_eq!(
+        second.saved(MARKER_KEY),
+        seeds.join(";"),
+        "no marker added, none dropped"
+    );
+    // Session 3: the system keyring again. Its copy was never said to be removed: it is shown as
+    // stored before anything uses it, and while it is used.
+    let third = Arc::new(second.reread());
+    let core = restart_with(&r, &third);
+    let v = wait(&core, "the stored password", |v| v.has_password);
+    assert_eq!(v.message, "");
+    let attempts = r.fixture.auth_attempts();
+    core.check();
+    let v = wait(&core, "reachable", |v| v.ssh == "reachable");
+    assert!(v.has_password);
+    assert_eq!(r.fixture.auth_attempts(), attempts + 1);
+    assert!(stored_password(&r, &fingerprint).is_some());
+}
+
+/// R1-2: a Discover that finds nothing keeps a refused removal said (the card shows the not-found
+/// text from the discovery's state, beside it).
+#[test]
+fn a_discovery_that_finds_nothing_keeps_the_removal_shown() {
+    let r = build(
+        Some(lan()),
+        Port::Fixture,
+        Box::new(|settings, secrets, fixture, rt| {
+            settings.set_str("tablet.address", "127.0.0.1");
+            settings.set_str("tablet.host_key_fp", &fixture.fingerprint());
+            rt.block_on(secrets.set(&key(&fixture.fingerprint()), password(PASSWORD)))
+                .unwrap();
+        }),
+    );
+    wait(&r.core, "the stored password", |v| v.has_password);
+    refuse_removal(&r);
+    r.core.discover();
+    wait(&r.core, "the discovery's end", |v| v.state == "notFound");
+    let v = wait(&r.core, "keyringNotChanged", |v| {
+        v.message == "keyringNotChanged"
+    });
+    assert_eq!(v.state, "notFound");
+    assert!(v.has_password);
+    stays(&r.core, Duration::from_millis(300), |v| {
+        v.message == "keyringNotChanged" && v.state == "notFound"
+    });
+}
+
 /// Captures every tracing event and span, with its target and fields, for the whole test process
 /// (nextest runs each test in a process of its own).
 mod capture {
