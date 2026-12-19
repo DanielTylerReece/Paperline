@@ -62,11 +62,10 @@ struct State {
     /// (`peak_open_files`).
     open_now: AtomicU32,
     open_peak: AtomicU32,
-    /// The same for the files larger than `large_over` bytes when they were opened
-    /// (`count_open_files_larger_than`, `peak_open_large_files`).
-    large_now: AtomicU32,
-    large_peak: AtomicU32,
-    large_over: std::sync::atomic::AtomicU64,
+    /// The sizes of the files open over SFTP now, summed, and the largest that sum was
+    /// (`peak_open_bytes`).
+    bytes_now: std::sync::atomic::AtomicU64,
+    bytes_peak: std::sync::atomic::AtomicU64,
 }
 
 /// What the fixture does to a tree file after a backup manifest command (`SshFixture::churn`), as
@@ -109,9 +108,8 @@ impl State {
             churn: Mutex::new(Vec::new()),
             open_now: AtomicU32::new(0),
             open_peak: AtomicU32::new(0),
-            large_now: AtomicU32::new(0),
-            large_peak: AtomicU32::new(0),
-            large_over: std::sync::atomic::AtomicU64::new(u64::MAX),
+            bytes_now: std::sync::atomic::AtomicU64::new(0),
+            bytes_peak: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -325,16 +323,10 @@ impl SshFixture {
         self.state.open_peak.load(SeqCst)
     }
 
-    /// From now on, `peak_open_large_files` counts the files larger than `size` bytes when they
-    /// were opened.
-    pub fn count_open_files_larger_than(&self, size: u64) {
-        self.state.large_over.store(size, SeqCst);
-    }
-
-    /// The most files larger than the `count_open_files_larger_than` size that were open over
-    /// SFTP at once.
-    pub fn peak_open_large_files(&self) -> u32 {
-        self.state.large_peak.load(SeqCst)
+    /// The largest sum of the sizes of the files open over SFTP at once, on all connections
+    /// together (each file's size when it was opened).
+    pub fn peak_open_bytes(&self) -> u64 {
+        self.state.bytes_peak.load(SeqCst)
     }
 }
 
@@ -845,8 +837,8 @@ fn hex(bytes: &[u8]) -> String {
 
 struct Sftp {
     state: Arc<State>,
-    /// Open files, keyed by the handle's bytes, each with whether it counts as large.
-    open: HashMap<Vec<u8>, (std::fs::File, bool)>,
+    /// Open files, keyed by the handle's bytes, each with its size when it was opened.
+    open: HashMap<Vec<u8>, (std::fs::File, u64)>,
     next: u32,
 }
 
@@ -892,16 +884,12 @@ impl russh_sftp::server::Handler for Sftp {
         let file = std::fs::File::open(local).map_err(|_| StatusCode::NoSuchFile)?;
         self.next += 1;
         let handle = format!("h{}", self.next);
-        let large = file
-            .metadata()
-            .is_ok_and(|meta| meta.len() > self.state.large_over.load(SeqCst));
-        self.open.insert(handle.clone().into_bytes(), (file, large));
+        let size = file.metadata().map_or(0, |meta| meta.len());
+        self.open.insert(handle.clone().into_bytes(), (file, size));
         let now = self.state.open_now.fetch_add(1, SeqCst) + 1;
         self.state.open_peak.fetch_max(now, SeqCst);
-        if large {
-            let now = self.state.large_now.fetch_add(1, SeqCst) + 1;
-            self.state.large_peak.fetch_max(now, SeqCst);
-        }
+        let bytes = self.state.bytes_now.fetch_add(size, SeqCst) + size;
+        self.state.bytes_peak.fetch_max(bytes, SeqCst);
         Ok(Handle {
             id,
             handle: SftpHandle::from(handle),
@@ -909,11 +897,9 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        if let Some((_, large)) = self.open.remove(handle.as_bytes()) {
+        if let Some((_, size)) = self.open.remove(handle.as_bytes()) {
             self.state.open_now.fetch_sub(1, SeqCst);
-            if large {
-                self.state.large_now.fetch_sub(1, SeqCst);
-            }
+            self.state.bytes_now.fetch_sub(size, SeqCst);
         }
         Ok(ok(id))
     }

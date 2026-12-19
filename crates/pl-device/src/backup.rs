@@ -63,19 +63,20 @@ const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 const LSTAT_IN_FLIGHT: usize = 32;
 /// Files the copy keeps on the way at once (G45), each `lstat`, open, read and close in turn on
 /// the one SFTP session: a small file costs about four round trips, so sixteen at once copy small
-/// files about sixteen times as fast over Wi-Fi. Memory stays bounded: russh-sftp reads at most 16
-/// requests of at most 256 KiB ahead per open file (4 MiB), and a file holds no more than what
-/// the tablet has sent for it, so the small files cost about their size each and the large ones
-/// go [`LARGE_IN_FLIGHT`] at a time. Even when every open file grew to many times its size at
-/// once, the copy holds at most `COPY_IN_FLIGHT` × 4 MiB of reply data plus a buffer of at most
-/// [`COPY_BUF`] per file.
+/// files about sixteen times as fast over Wi-Fi. Their reads share [`READ_AHEAD`].
 const COPY_IN_FLIGHT: usize = 16;
-/// Files larger than this (their `lstat` size when their copy starts) are read
-/// [`LARGE_IN_FLIGHT`] at a time: russh-sftp already keeps many reads of one large file on the
-/// way, so more of them at once would add memory, not speed.
-const LARGE_FILE: u64 = 128 * 1024;
-/// Large files copied at once.
-const LARGE_IN_FLIGHT: usize = 2;
+/// The bytes the open files may have on the way at once, by their `lstat` sizes: a file takes its
+/// size (at least 1 KiB, at most all of it) before it is opened and gives it back when its copy
+/// ends. russh-sftp asks for up to 16 reads of 256 KiB ahead for one open file, 4 MiB, and gives
+/// each request 10 s for its answer, counted from when it is sent: the tablet answers in order,
+/// so a request waits behind every byte asked for before it. 4 MiB is what one large file had on
+/// the way before files were copied together, so no request waits behind more than it did then
+/// (over a slow Wi-Fi link that wait is what can run out). It also bounds the reply data the copy
+/// holds, plus a buffer of at most [`COPY_BUF`] per file; only a file that grows during its copy
+/// can bring more, up to its own 4 MiB of read-ahead.
+const READ_AHEAD: u64 = 4 * 1024 * 1024;
+/// [`READ_AHEAD`] is counted in KiB.
+const READ_AHEAD_KIB: u32 = (READ_AHEAD / 1024) as u32;
 /// The most each file's copy buffer holds (network to disk); a smaller file gets a buffer of its
 /// size plus one byte.
 const COPY_BUF: usize = 64 * 1024;
@@ -641,7 +642,7 @@ impl Job<'_> {
     }
 
     /// Copies the entries at `indices` over SFTP read, straight to `files/<path>` (0600), up to
-    /// [`COPY_IN_FLIGHT`] at once and the large ones [`LARGE_IN_FLIGHT`] at a time (G45). Each
+    /// [`COPY_IN_FLIGHT`] at once within the [`READ_AHEAD`] budget (G45). Each
     /// entry ends with its mode, the bytes copied, `copied` when the whole file is on disk, and
     /// the problem when it is not (`again`: a retry pass writes the earlier copy over). A local
     /// error other than a name clash stops the backup, as does a cancel or a lost connection.
@@ -655,7 +656,7 @@ impl Job<'_> {
     ) -> Result<(), DeviceError> {
         use futures_util::StreamExt as _;
         let sftp = guard(self.cancel, self.session.sftp()).await?;
-        let large = tokio::sync::Semaphore::new(LARGE_IN_FLIGHT);
+        let budget = tokio::sync::Semaphore::new(READ_AHEAD_KIB as usize);
         let mut ended = Vec::with_capacity(indices.len());
         {
             let listed: &[FileEntry] = entries;
@@ -665,11 +666,11 @@ impl Job<'_> {
             let copies = futures_util::stream::iter(indices.iter().copied())
                 .map(|index| {
                     let rel = listed.get(index).map(|entry| entry.path.clone());
-                    let large = &large;
+                    let budget = &budget;
                     async move {
                         let rel = rel.ok_or_else(|| DeviceError::invalid("no such listed file"))?;
                         let copied = self
-                            .copy_one(sftp, files_dir, &rel, again, large, meter)
+                            .copy_one(sftp, files_dir, &rel, again, budget, meter)
                             .await?;
                         Ok::<_, DeviceError>((index, copied))
                     }
@@ -695,15 +696,15 @@ impl Job<'_> {
     }
 
     /// One file's copy: `lstat` (only a regular file is opened, so a FIFO or a device never is),
-    /// open, then at most `size + 1` bytes read to disk and synced. A file over [`LARGE_FILE`]
-    /// waits for one of the [`LARGE_IN_FLIGHT`] places before it is opened.
+    /// its share of [`READ_AHEAD`] (`budget`, in KiB), open, then at most `size + 1` bytes read to
+    /// disk and synced; the share is given back once the file is closed.
     async fn copy_one(
         &self,
         sftp: &SftpRead,
         files_dir: &Path,
         rel: &str,
         again: bool,
-        large: &tokio::sync::Semaphore,
+        budget: &tokio::sync::Semaphore,
         meter: &Meter<'_>,
     ) -> Result<Copied, DeviceError> {
         let remote = format!("/{rel}");
@@ -713,18 +714,13 @@ impl Job<'_> {
         if !stat.regular {
             return Ok(Copied::none(stat.mode, Problem::Unreadable));
         }
-        let _place = if stat.size > LARGE_FILE {
-            let place = guard(self.cancel, async {
-                large
-                    .acquire()
-                    .await
-                    .map_err(|_| DeviceError::invalid("the copy stopped"))
-            })
-            .await?;
-            Some(place)
-        } else {
-            None
-        };
+        let _share = guard(self.cancel, async {
+            budget
+                .acquire_many(read_ahead_kib(stat.size))
+                .await
+                .map_err(|_| DeviceError::invalid("the copy stopped"))
+        })
+        .await?;
         let Some(mut source) = guard(self.cancel, sftp.open(&remote)).await? else {
             return Ok(Copied::none(stat.mode, Problem::Unreadable));
         };
@@ -1026,6 +1022,14 @@ impl Job<'_> {
             total_bytes: total,
         });
     }
+}
+
+/// The share of [`READ_AHEAD`] a file of `size` bytes takes, in KiB: its size rounded up, at
+/// least 1 KiB, at most all of it.
+fn read_ahead_kib(size: u64) -> u32 {
+    u32::try_from(size.div_ceil(1024))
+        .unwrap_or(READ_AHEAD_KIB)
+        .clamp(1, READ_AHEAD_KIB)
 }
 
 /// Awaits `work` unless the user cancels first; a cancel is `Interrupted`, like a lost connection.
@@ -1940,6 +1944,25 @@ mod tests {
         );
         assert!(debug.contains("InvalidFilename"), "{debug}");
         assert!(debug.contains(&format!("{:?}", error.kind())), "{debug}");
+    }
+
+    /// A file's share of the read-ahead budget is its size in KiB, rounded up, from 1 KiB to the
+    /// whole budget.
+    #[test]
+    fn a_file_takes_its_size_of_the_read_ahead_budget() {
+        assert_eq!(READ_AHEAD_KIB, 4096);
+        for (size, kib) in [
+            (0, 1),
+            (1, 1),
+            (1024, 1),
+            (1025, 2),
+            (300 * 1024, 300),
+            (READ_AHEAD, READ_AHEAD_KIB),
+            (READ_AHEAD + 1, READ_AHEAD_KIB),
+            (u64::MAX, READ_AHEAD_KIB),
+        ] {
+            assert_eq!(read_ahead_kib(size), kib, "{size}");
+        }
     }
 
     /// A meter reports its start, each step of `PROGRESS_STEP` bytes, each finished file and its

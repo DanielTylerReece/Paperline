@@ -1312,28 +1312,30 @@ async fn a_file_of_many_ssh_messages_is_copied_and_verified() {
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
 
-/// Many small files are copied several at once, never more than the copy's bound (16), and
-/// large ones (over 128 KiB) at most two at a time, over a fixture with a round trip of 10 ms,
-/// where waiting for one file at a time would show. Every file still verifies.
+/// Many small files are copied several at once, never more than the copy's bound (16), and the
+/// files open at once never hold more than the read-ahead budget (4 MiB) between them, over a
+/// fixture with a round trip of 10 ms, where waiting for one file at a time would show. Six
+/// 1.5 MiB files would be open together without the budget; each still shares it with small ones.
+/// Every file verifies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn files_are_copied_several_at_once_within_their_bounds() {
     const COPY_IN_FLIGHT: u32 = 16;
-    const LARGE_IN_FLIGHT: u32 = 2;
-    const LARGE_FILE: u64 = 128 * 1024;
+    const READ_AHEAD: u64 = 4 << 20;
+    const LARGE: usize = 3 << 19;
     let tree = tempfile::tempdir().unwrap();
     tablet_tree(tree.path(), DOCS, 21).unwrap();
     let folder = tree.path().join("home/root/many");
     std::fs::create_dir_all(&folder).unwrap();
+    // The large files first in path order, so they are asked for together.
+    for n in 0..6u32 {
+        std::fs::write(folder.join(format!("a{n}")), vec![n as u8; LARGE]).unwrap();
+    }
     for n in 0..120u32 {
         std::fs::write(folder.join(format!("s{n:03}")), n.to_le_bytes().repeat(256)).unwrap();
-    }
-    for n in 0..6u32 {
-        std::fs::write(folder.join(format!("l{n}")), vec![n as u8; 300 * 1024]).unwrap();
     }
     let fixture =
         SshFixture::start_with_latency(tree.path(), PASSWORD, std::time::Duration::from_millis(5))
             .await;
-    fixture.count_open_files_larger_than(LARGE_FILE);
     let session = SshSession::connect(
         &cfg(&fixture, Some(fixture.fingerprint())),
         &secret(PASSWORD),
@@ -1350,14 +1352,14 @@ async fn files_are_copied_several_at_once_within_their_bounds() {
         .unwrap();
     assert!(receipt.verified, "{:?}", receipt.mismatches);
     assert_eq!(receipt.files, FILES as u64 + 126);
-    let (peak, large) = (fixture.peak_open_files(), fixture.peak_open_large_files());
+    let (peak, bytes) = (fixture.peak_open_files(), fixture.peak_open_bytes());
     assert!(
         (2..=COPY_IN_FLIGHT).contains(&peak),
         "{peak} files open at once"
     );
     assert!(
-        (1..=LARGE_IN_FLIGHT).contains(&large),
-        "{large} large files open at once"
+        bytes >= 2 * LARGE as u64 && bytes <= READ_AHEAD,
+        "{bytes} bytes open at once"
     );
     assert_eq!(fixture.write_attempts(), 0);
 }
