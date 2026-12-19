@@ -295,8 +295,10 @@ fn preparation_problem(
 /// (source/fitz/crypt-aes.c:105-196), and two first uses at once race on `aes_init_done` and the
 /// tables (ThreadSanitizer, the first encrypted PDF opened on idle workers). Writing a tiny
 /// encrypted PDF is the safe API's way in. MuPDF master still builds the tables this way (G15
-/// investigation), so this stays until an upstream MuPDF builds them under a lock or at compile
-/// time (`XYSSL_AES_ROM_TABLES`).
+/// investigation), so this stays until an upstream MuPDF builds them under a lock or ships
+/// constant tables. Building MuPDF with `XYSSL_AES_ROM_TABLES` is not such a fix: in this source
+/// the macro only skips the generation (crypt-aes.c:191-197), and the tables stay zero-initialised
+/// statics with no constant version (:78-96), so AES would run on zeroed tables (G47).
 ///
 /// Returns whether the written PDF holds the probe string AES-encrypted ([`reached_aes`]): the
 /// proof that the key schedule ran. `false` means a mupdf-rs change made the warm-up inert.
