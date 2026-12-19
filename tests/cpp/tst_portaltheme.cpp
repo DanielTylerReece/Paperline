@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <QtCore/QByteArrayList>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QLoggingCategory>
@@ -11,6 +12,7 @@
 #include <QtCore/QStandardPaths>
 #include <QtCore/QStringList>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QThread>
 #include <QtCore/QUrl>
 #include <QtCore/QVariantMap>
 #include <QtDBus/QDBusConnection>
@@ -26,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -37,17 +40,30 @@
 
 // G54: when main() asks Qt for the xdgdesktopportal platform theme (the decision table); what the
 // dialogs are under that theme without a FileChooser portal (the guard turns native dialogs off and
-// Qt Quick's own still work: brief item 3); and, with a FileChooser, that every export opening
-// sends its own suggestion and start folder to the portal. The portal cases run this binary again
-// as a child with that theme and the case's session bus; this process plays the portal on a private
-// dbus-daemon.
+// Qt Quick's own still work: brief item 3); when the guard trusts the FileChooser's answer (fix
+// round 1, review M1) and that the app runs it (M2); and, with a FileChooser, that every export
+// opening sends its own suggestion and start folder to the portal, opens no second dialog while one
+// is up (I1), and takes only the answer of the form's own last dialog (M5). The portal cases run
+// this binary again as a child with that theme and the case's session bus; this process plays the
+// portal on a private dbus-daemon.
 
 namespace {
 
-// The child's mode: "fallback" (no FileChooser portal) or "portal" (one is there).
+// The child's mode: "fallback" (no FileChooser portal), "guard" (only the guard's verdict), or,
+// with a FileChooser portal, "portal", "twice" or "answers" (the export sheet's dialogs).
 constexpr char kChildMode[] = "PAPERLINE_G54_CHILD";
 // The child's temporary directory.
 constexpr char kChildDir[] = "PAPERLINE_G54_DIR";
+// "expired": the child gives the guard a deadline that has passed (review M1).
+constexpr char kChildDeadline[] = "PAPERLINE_G54_DEADLINE";
+// What the guard logs when it turns native dialogs off (portaltheme.cpp).
+constexpr char kGuardLine[]
+    = "paperline: no FileChooser portal answered in time on the session bus; file dialogs are Qt "
+      "Quick's own";
+// The fake FileChooser's request objects: this prefix and the number of the call.
+constexpr char kRequestPath[] = "/org/freedesktop/portal/desktop/request/g54/";
+// The fake portal's connection in this process.
+constexpr char kFakeConnection[] = "g54-fake-portal";
 // What the portal theme logs when the session bus cannot tell it the FileChooser's version (Qt 6.12
 // qxdgdesktopportaltheme.cpp). Until that answer arrives the theme offers no portal dialog,
 // whatever the bus holds.
@@ -280,9 +296,79 @@ QString docAt(int row)
     return model->data(model->index(row, 0, {}), Qt::UserRole + 1).toString();
 }
 
-// Portal: the export sheet opens its save dialog twice, for two documents and formats, then its
-// folder dialog; the parent's FileChooser records what each opening asked for.
-int portalChild(QPlatformTheme *theme)
+// A barrier: one call to the portal, answered after every earlier message of this connection
+// reached it (and so after every earlier answer of the portal reached this process).
+bool portalBarrier()
+{
+    const QDBusMessage barrier = QDBusConnection::sessionBus().call(
+        QDBusMessage::createMethodCall(QLatin1String(kPortalService), QLatin1String(kPortalPath),
+            QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"))
+        << QStringLiteral("org.freedesktop.portal.FileChooser") << QStringLiteral("version"));
+    if (barrier.type() != QDBusMessage::ReplyMessage) {
+        report(QStringLiteral("FAIL the portal did not answer: ") + barrier.errorMessage());
+        return false;
+    }
+    return true;
+}
+
+// The export sheet of the portal modes, over a synthetic library of two documents.
+class Sheet
+{
+public:
+    explicit Sheet(QObject *sheet)
+        : m_sheet(sheet)
+    {
+    }
+
+    QObject *object() const
+    {
+        return m_sheet;
+    }
+
+    // Opens the form for `ids` in `format`, as the app's Export does.
+    void openFor(const QStringList &ids, const QString &format) const
+    {
+        QMetaObject::invokeMethod(m_sheet, "openFor", Q_ARG(QVariant, QVariant(ids)),
+            Q_ARG(QVariant, QVariant(QVariantList())), Q_ARG(QString, format));
+    }
+
+    // "Choose…": the save dialog for one document, the folder dialog for several.
+    void choose() const
+    {
+        QMetaObject::invokeMethod(m_sheet, "chooseDestination");
+    }
+
+    // The save and folder dialogs of the last "Choose…".
+    QList<QObject *> dialogs() const
+    {
+        auto *save = m_sheet->property("saveDialog").value<QObject *>();
+        if (save == nullptr) {
+            save = m_sheet->findChild<QObject *>(QStringLiteral("saveDialog"));
+        }
+        return {save, m_sheet->property("folderChooser").value<QObject *>()};
+    }
+
+    QString dest() const
+    {
+        return m_sheet->property("dest").toString();
+    }
+
+    static QString suggestedName(const QString &docId, const QString &format)
+    {
+        QString name;
+        QMetaObject::invokeMethod(paperline::bridge::ExportControllerBase::instance(),
+            "suggestedName", Q_RETURN_ARG(QString, name), Q_ARG(QString, docId),
+            Q_ARG(QString, format));
+        return name;
+    }
+
+private:
+    QObject *m_sheet;
+};
+
+// The portal modes: waits until the theme offers the portal's dialog, then shows the app's export
+// sheet over a synthetic library of two documents and runs `body` on it.
+int withExportSheet(QPlatformTheme *theme, const std::function<int(const Sheet &)> &body)
 {
     // The theme asks the FileChooser for its version without waiting; it offers the portal's dialog
     // once answered.
@@ -313,19 +399,19 @@ int portalChild(QPlatformTheme *theme)
     QString start;
     QMetaObject::invokeMethod(exportSheet, "startFolder", Q_RETURN_ARG(QString, start));
     report(QStringLiteral("start ") + start);
+    return body(Sheet(exportSheet));
+}
 
+// Portal: the export sheet opens its save dialog twice, for two documents and formats, then its
+// folder dialog; the parent's FileChooser records what each opening asked for.
+int portalChild(const Sheet &sheet)
+{
     // Opens the sheet for `ids` in `format`, then its save or folder dialog, and closes that dialog
     // again.
     const auto choose = [&](const QStringList &ids, const QString &format) {
-        QMetaObject::invokeMethod(exportSheet, "openFor", Q_ARG(QVariant, QVariant(ids)),
-            Q_ARG(QVariant, QVariant(QVariantList())), Q_ARG(QString, format));
-        QMetaObject::invokeMethod(exportSheet, "chooseDestination");
-        auto *save = exportSheet->property("saveDialog").value<QObject *>();
-        if (save == nullptr) {
-            save = exportSheet->findChild<QObject *>(QStringLiteral("saveDialog"));
-        }
-        auto *folder = exportSheet->findChild<QObject *>(QStringLiteral("folderDialog"));
-        for (QObject *dialog : {save, folder}) {
+        sheet.openFor(ids, format);
+        sheet.choose();
+        for (QObject *dialog : sheet.dialogs()) {
             if (dialog != nullptr && dialog->property("visible").toBool()) {
                 QMetaObject::invokeMethod(dialog, "close");
             }
@@ -333,47 +419,127 @@ int portalChild(QPlatformTheme *theme)
     };
     const QString first = docAt(0);
     const QString second = docAt(1);
-    QString name;
     choose({first}, QStringLiteral("pdf"));
-    QMetaObject::invokeMethod(paperline::bridge::ExportControllerBase::instance(), "suggestedName",
-        Q_RETURN_ARG(QString, name), Q_ARG(QString, first), Q_ARG(QString, QStringLiteral("pdf")));
-    report(QStringLiteral("suggested ") + name);
+    report(QStringLiteral("suggested ") + Sheet::suggestedName(first, QStringLiteral("pdf")));
     choose({second}, QStringLiteral("png"));
-    QMetaObject::invokeMethod(paperline::bridge::ExportControllerBase::instance(), "suggestedName",
-        Q_RETURN_ARG(QString, name), Q_ARG(QString, second), Q_ARG(QString, QStringLiteral("png")));
-    report(QStringLiteral("suggested ") + name);
+    report(QStringLiteral("suggested ") + Sheet::suggestedName(second, QStringLiteral("png")));
     choose({first, second}, QStringLiteral("pdf"));
-
-    // A barrier: one call is answered after every earlier message on this connection reached the
-    // portal.
-    const QDBusMessage barrier = QDBusConnection::sessionBus().call(
-        QDBusMessage::createMethodCall(QLatin1String(kPortalService), QLatin1String(kPortalPath),
-            QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"))
-        << QStringLiteral("org.freedesktop.portal.FileChooser") << QStringLiteral("version"));
-    if (barrier.type() != QDBusMessage::ReplyMessage) {
-        return childFailed(QStringLiteral("the portal did not answer: ") + barrier.errorMessage());
-    }
-    return 0;
+    return portalBarrier() ? 0 : 1;
 }
 
-// The child: the application is made under the environment the parent chose.
+// Twice (review I1): "Choose…" pressed again while the desktop's save dialog, then its folder
+// dialog, is up (a double click, or a click beside the desktop's dialog) opens no second one.
+int twiceChild(const Sheet &sheet)
+{
+    const QString first = docAt(0);
+    const QString second = docAt(1);
+    sheet.openFor({first}, QStringLiteral("pdf"));
+    sheet.choose();
+    sheet.choose();
+    report(QStringLiteral("suggested ") + Sheet::suggestedName(first, QStringLiteral("pdf")));
+    sheet.openFor({first, second}, QStringLiteral("pdf"));
+    sheet.choose();
+    sheet.choose();
+    return portalBarrier() ? 0 : 1;
+}
+
+// The parent's FileChooser answers its call `call` (1 for the first) with `path` chosen.
+bool answer(int call, const QString &path)
+{
+    const QDBusMessage reply = QDBusConnection::sessionBus().call(
+        QDBusMessage::createMethodCall(QLatin1String(kPortalService), QLatin1String(kPortalPath),
+            QStringLiteral("org.freedesktop.portal.FileChooser"), QStringLiteral("Answer"))
+        << uint(call) << uint(0)
+        << QStringList{QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded)});
+    if (reply.type() != QDBusMessage::ReplyMessage) {
+        report(QStringLiteral("FAIL no answer: ") + reply.errorMessage());
+        return false;
+    }
+    return true;
+}
+
+// Answers (review M5): the desktop's dialog stays up when the form is opened again for other
+// documents; its answer, arriving then, reaches no form. The form's own next dialog opens and
+// answers as before, also while the abandoned one is still up. Each answer arrives once the dialog
+// listens for it (after a barrier, as the portal answers at once); the destination is reported
+// after each.
+int answersChild(const Sheet &sheet)
+{
+    const QString dir = qEnvironmentVariable(kChildDir);
+    const QString first = docAt(0);
+    const QString second = docAt(1);
+    // The dialog's request is answered; its answer, if taken, has reached the form.
+    const auto settle = [] {
+        const bool answered = portalBarrier();
+        QTest::qWait(100);
+        return answered;
+    };
+    const auto destination = [&] { report(QStringLiteral("dest ") + sheet.dest()); };
+    const auto taken = [&] {
+        if (!QTest::qWaitFor([&] { return !sheet.dest().isEmpty(); }, 5000)) {
+            report(QStringLiteral("no answer taken"));
+        }
+        destination();
+    };
+    report(QStringLiteral("suggested ") + Sheet::suggestedName(first, QStringLiteral("pdf")));
+    report(QStringLiteral("suggested ") + Sheet::suggestedName(second, QStringLiteral("png")));
+
+    sheet.openFor({first}, QStringLiteral("pdf"));
+    sheet.choose(); // call 1
+    bool ok = settle();
+    sheet.openFor({second}, QStringLiteral("png"));
+    ok = ok && answer(1, dir + QStringLiteral("/stale #1.pdf")) && settle();
+    destination();
+    sheet.choose(); // call 2
+    ok = ok && settle() && answer(2, dir + QStringLiteral("/a b #1 100% é.png"));
+    taken();
+
+    sheet.openFor({first, second}, QStringLiteral("pdf"));
+    sheet.choose(); // call 3
+    ok = ok && settle();
+    sheet.openFor({second, first}, QStringLiteral("pdf"));
+    sheet.choose(); // call 4
+    ok = ok && settle() && answer(3, dir + QStringLiteral("/stale folder")) && settle();
+    destination();
+    ok = ok && answer(4, dir + QStringLiteral("/chosen #2 é"));
+    taken();
+    return ok && portalBarrier() ? 0 : 1;
+}
+
+// The child: the application is made under the environment the parent chose, between the guard's
+// deadline and the guard, as main() does.
 int childMain(int argc, char **argv)
 {
     const QByteArray mode = qgetenv(kChildMode);
     previousHandler = qInstallMessageHandler(childMessageHandler);
     QLoggingCategory::setFilterRules(QStringLiteral("qt.quick.dialogs.debug=true"));
+    const QDeadlineTimer deadline = qgetenv(kChildDeadline) == "expired"
+        ? QDeadlineTimer(0)
+        : paperline::portalAnswerDeadline();
     QGuiApplication app(argc, argv);
+    paperline::guardPortalFileDialogs(deadline);
     QPlatformTheme *theme = QGuiApplicationPrivate::platformTheme();
     report(QStringLiteral("theme ") + theme->name());
-    // guardPortalFileDialogs ran in the constructor (a startup function of the UI library).
     report(QStringLiteral("native dialogs off ")
         + QLatin1String(
             QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs) ? "yes" : "no"));
+    if (mode == "guard") {
+        return 0;
+    }
     if (!theme->usePlatformNativeDialog(QPlatformTheme::FileDialog)) {
         return childFailed(QStringLiteral("the theme offers no native file dialog"));
     }
     report(QStringLiteral("native file dialogs offered"));
-    return mode == "portal" ? portalChild(theme) : fallbackChild(theme);
+    if (mode == "portal") {
+        return withExportSheet(theme, portalChild);
+    }
+    if (mode == "twice") {
+        return withExportSheet(theme, twiceChild);
+    }
+    if (mode == "answers") {
+        return withExportSheet(theme, answersChild);
+    }
+    return fallbackChild(theme);
 }
 
 // A private dbus-daemon (killed when this goes); `address` is empty when it could not start.
@@ -434,7 +600,8 @@ public:
 };
 
 // A desktop portal with the FileChooser (version 4, as xdg-desktop-portal 1.22 on VM 121). It
-// records what every dialog asked for and leaves each one open: its request object never answers.
+// records what every dialog asked for and leaves each one open until the child asks it, through
+// its test-only Answer method, to answer one as the desktop's dialog would.
 class FakeFileChooserPortal : public QObject
 {
     Q_OBJECT
@@ -442,11 +609,20 @@ class FakeFileChooserPortal : public QObject
     Q_PROPERTY(uint version READ version CONSTANT)
 
 public:
+    // Each read of the version (the theme's, then the guard's); the read numbered `slowRead` is
+    // answered only after `slowMs`.
     uint version() const
     {
+        ++versionReads;
+        if (versionReads == slowRead) {
+            QThread::msleep(slowMs);
+        }
         return 4;
     }
     QStringList calls;
+    mutable int versionReads = 0;
+    int slowRead = 0;
+    unsigned long slowMs = 0;
 
 public slots:
     QDBusObjectPath OpenFile(
@@ -458,6 +634,16 @@ public slots:
         const QString &parentWindow, const QString &title, const QVariantMap &options)
     {
         return record(QStringLiteral("SaveFile"), parentWindow, title, options);
+    }
+    // Not the portal's: the request of call `call` (1 for the first) answers `response` (0 chosen,
+    // 1 cancelled) with `uris`, as org.freedesktop.portal.Request's Response signal.
+    void Answer(uint call, uint response, const QStringList &uris)
+    {
+        QDBusMessage signal
+            = QDBusMessage::createSignal(QLatin1String(kRequestPath) + QString::number(call),
+                QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"));
+        signal << response << QVariantMap{{QStringLiteral("uris"), uris}};
+        QDBusConnection(QLatin1String(kFakeConnection)).send(signal);
     }
 
 private:
@@ -478,9 +664,50 @@ private:
         }
         call += QStringLiteral(" folder=") + QFile::decodeName(folder);
         calls.append(call);
-        return QDBusObjectPath(QStringLiteral("/org/freedesktop/portal/desktop/request/g54/")
-            + QString::number(calls.size()));
+        return QDBusObjectPath(QLatin1String(kRequestPath) + QString::number(calls.size()));
     }
+};
+
+// A private session bus with the fake FileChooser on it as the desktop portal, for one test. No
+// `address` when dbus-daemon is missing (the test skips).
+class FileChooserOnBus
+{
+public:
+    explicit FileChooserOnBus(const QString &dir)
+        : m_bus(dir)
+    {
+        if (m_bus.address().isEmpty()) {
+            return;
+        }
+        QDBusConnection portal
+            = QDBusConnection::connectToBus(m_bus.address(), QLatin1String(kFakeConnection));
+        m_ready = portal.isConnected()
+            && portal.registerObject(QLatin1String(kPortalPath), &fileChooser,
+                QDBusConnection::ExportAllProperties | QDBusConnection::ExportAllSlots)
+            && portal.registerService(QLatin1String(kPortalService));
+    }
+    ~FileChooserOnBus()
+    {
+        QDBusConnection::disconnectFromBus(QLatin1String(kFakeConnection));
+    }
+    FileChooserOnBus(const FileChooserOnBus &) = delete;
+    FileChooserOnBus &operator=(const FileChooserOnBus &) = delete;
+
+    QString address() const
+    {
+        return m_bus.address();
+    }
+    // The portal is on the bus.
+    bool ready() const
+    {
+        return m_ready;
+    }
+
+    FakeFileChooserPortal fileChooser;
+
+private:
+    PrivateBus m_bus;
+    bool m_ready = false;
 };
 
 class TestPortalTheme : public QObject
@@ -488,11 +715,16 @@ class TestPortalTheme : public QObject
     Q_OBJECT
 
     // Runs this binary as a child in `mode` with the portal theme and the session bus at
-    // `busAddress`; its report.
-    static QStringList runChild(const QString &mode, const QString &busAddress, const QString &dir)
+    // `busAddress`, and `extra` in its environment; its report.
+    static QStringList runChild(const QString &mode, const QString &busAddress, const QString &dir,
+        const QMap<QString, QString> &extra = {})
     {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QLatin1String(kChildMode), mode);
+        env.remove(QLatin1String(kChildDeadline));
+        for (auto it = extra.cbegin(); it != extra.cend(); ++it) {
+            env.insert(it.key(), it.value());
+        }
         env.insert(QLatin1String(kChildDir), dir);
         env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
         env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QStringLiteral("xdgdesktopportal"));
@@ -665,14 +897,14 @@ private slots:
         QCOMPARE(QGuiApplication::platformName(), QStringLiteral("offscreen"));
         QVERIFY(!paperline::FileDialogPortal().inUse());
         // Not the portal theme: the guard leaves native dialogs alone (and asks no bus).
-        QVERIFY(!paperline::guardPortalFileDialogs());
+        QVERIFY(!paperline::guardPortalFileDialogs(paperline::portalAnswerDeadline()));
         QVERIFY(!QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs));
     }
 
     // Brief item 3: with no FileChooser portal the theme would hand file dialogs to its base theme
     // (KDE's makes a QtWidgets dialog and aborts a QGuiApplication; offscreen's, here, makes none).
-    // The UI library's startup guard turns native dialogs off first, so Qt Quick never asks the
-    // theme and shows its own, which still answers through DialogPath.
+    // The guard, run right after the application is constructed, turns native dialogs off first, so
+    // Qt Quick never asks the theme and shows its own, which still answers through DialogPath.
     void without_a_file_chooser_portal_the_dialogs_are_qt_quicks_own_data()
     {
         QTest::addColumn<QString>("bus");
@@ -688,7 +920,7 @@ private slots:
         QVERIFY(dir.isValid());
         QString address = QStringLiteral("unix:path=") + dir.path() + QStringLiteral("/no-bus");
         std::optional<PrivateBus> privateBus;
-        const QString connection = QStringLiteral("g54-fake-portal");
+        const QString connection = QLatin1String(kFakeConnection);
         FakeOpenUriPortal openUri;
         const auto disconnect
             = qScopeGuard([&] { QDBusConnection::disconnectFromBus(connection); });
@@ -720,6 +952,79 @@ private slots:
         QCOMPARE(runChild(QStringLiteral("fallback"), address, folder), expected);
     }
 
+    // Review M2: the app binary runs the guard itself, right after constructing its
+    // QGuiApplication (a startup function of the static UI library is not guaranteed to be linked
+    // in). With a portal theme the user chose and no session bus, it turns native dialogs off and
+    // says so (--version exits after that).
+    void the_app_runs_the_guard()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QStringLiteral("xdgdesktopportal"));
+        env.insert(QStringLiteral("DBUS_SESSION_BUS_ADDRESS"),
+            QStringLiteral("unix:path=") + dir.path() + QStringLiteral("/no-bus"));
+        env.insert(QStringLiteral("XDG_CACHE_HOME"), dir.path() + QStringLiteral("/cache"));
+        env.remove(QStringLiteral("QT_LOGGING_RULES"));
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        QProcess app;
+        app.setProcessEnvironment(env);
+        app.setProcessChannelMode(QProcess::MergedChannels);
+        app.start(QStringLiteral(PAPERLINE_APP_BINARY), {QStringLiteral("--version")});
+        QVERIFY(app.waitForFinished(60000));
+        const QString output = QString::fromUtf8(app.readAll());
+        QCOMPARE(app.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(app.exitCode(), 0);
+        QVERIFY2(output.contains(QLatin1String(kGuardLine)), qPrintable(output));
+    }
+
+    // Review M1: the guard trusts the FileChooser's answer only when it proves the theme had its
+    // own: within 1 s, and before the deadline taken right before the application was constructed
+    // (portaltheme.h). Otherwise the theme may have given up on the portal, so native dialogs go
+    // off, and with the deadline passed no call is made.
+    void the_guard_trusts_only_an_answer_in_time_data()
+    {
+        QTest::addColumn<QString>("deadline"); // "start" as main() takes it, or "expired"
+        QTest::addColumn<int>("guardAnswerMs"); // how long the guard's call waits for its answer
+        QTest::addColumn<QString>("off"); // native dialogs off
+        QTest::addColumn<int>("versionReads"); // the theme's call, then the guard's
+
+        QTest::newRow("an answer at once")
+            << QStringLiteral("start") << 0 << QStringLiteral("no") << 2;
+        QTest::newRow("an answer after the guard's second")
+            << QStringLiteral("start") << 3000 << QStringLiteral("yes") << 2;
+        QTest::newRow("the deadline passed: no call")
+            << QStringLiteral("expired") << 0 << QStringLiteral("yes") << 1;
+    }
+
+    void the_guard_trusts_only_an_answer_in_time()
+    {
+        QFETCH(QString, deadline);
+        QFETCH(int, guardAnswerMs);
+        QFETCH(QString, off);
+        QFETCH(int, versionReads);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FileChooserOnBus portal(dir.path());
+        if (portal.address().isEmpty()) {
+            QSKIP("dbus-daemon is not available (the dbus package)");
+        }
+        QVERIFY(portal.ready());
+        if (guardAnswerMs > 0) {
+            portal.fileChooser.slowRead = 2;
+            portal.fileChooser.slowMs = static_cast<unsigned long>(guardAnswerMs);
+        }
+        QMap<QString, QString> extra;
+        if (deadline == QLatin1String("expired")) {
+            extra.insert(QLatin1String(kChildDeadline), QStringLiteral("expired"));
+        }
+        QCOMPARE(runChild(QStringLiteral("guard"), portal.address(), dir.path(), extra),
+            QStringList({QStringLiteral("theme xdgdesktopportal"),
+                QStringLiteral("native dialogs off ") + off}));
+        QCOMPARE(portal.fileChooser.versionReads, versionReads);
+    }
+
     // With a FileChooser the dialogs are the portal's, and each opening of the export sheet's save
     // dialog sends its own document's name and the start folder: Qt 6.12's portal dialog suggests
     // the first name its FileDialog was ever given, so the sheet makes a new FileDialog for every
@@ -728,41 +1033,107 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        PrivateBus bus(dir.path());
-        if (bus.address().isEmpty()) {
+        FileChooserOnBus portal(dir.path());
+        if (portal.address().isEmpty()) {
             QSKIP("dbus-daemon is not available (the dbus package)");
         }
-        const QString connection = QStringLiteral("g54-fake-file-chooser");
-        const auto disconnect
-            = qScopeGuard([&] { QDBusConnection::disconnectFromBus(connection); });
-        FakeFileChooserPortal fileChooser;
-        QDBusConnection portal = QDBusConnection::connectToBus(bus.address(), connection);
-        QVERIFY(portal.isConnected());
-        QVERIFY(portal.registerObject(QLatin1String(kPortalPath), &fileChooser,
-            QDBusConnection::ExportAllProperties | QDBusConnection::ExportAllSlots));
-        QVERIFY(portal.registerService(QLatin1String(kPortalService)));
+        QVERIFY(portal.ready());
 
-        const QStringList report = runChild(QStringLiteral("portal"), bus.address(), dir.path());
+        const QStringList report = runChild(QStringLiteral("portal"), portal.address(), dir.path());
         QCOMPARE(report.size(), 8);
-        QCOMPARE(report.mid(0, 5),
-            QStringList(
-                {QStringLiteral("theme xdgdesktopportal"), QStringLiteral("native dialogs off no"),
-                    QStringLiteral("native file dialogs offered"),
-                    QStringLiteral("helper QXdgDesktopPortalFileDialog"),
-                    QStringLiteral("portal in use yes")}));
-        QVERIFY2(report.at(5).startsWith(QLatin1String("start /")), qPrintable(report.at(5)));
-        const QString start = report.at(5).mid(6);
+        QCOMPARE(report.mid(0, 5), portalPrefix());
+        const QString start = startOf(report);
         QVERIFY2(report.at(6).startsWith(QLatin1String("suggested ")), qPrintable(report.at(6)));
         QVERIFY2(report.at(7).startsWith(QLatin1String("suggested ")), qPrintable(report.at(7)));
         const QString firstName = report.at(6).mid(10);
         const QString secondName = report.at(7).mid(10);
         QVERIFY(firstName.endsWith(QLatin1String(".pdf")));
         QVERIFY(secondName.endsWith(QLatin1String(".png")));
-        QCOMPARE(fileChooser.calls,
-            QStringList({QStringLiteral("SaveFile name=") + firstName + QStringLiteral(" folder=")
-                    + start,
-                QStringLiteral("SaveFile name=") + secondName + QStringLiteral(" folder=") + start,
-                QStringLiteral("OpenFile directory folder=") + start}));
+        QCOMPARE(portal.fileChooser.calls,
+            QStringList(
+                {saveCall(firstName, start), saveCall(secondName, start), folderCall(start)}));
+    }
+
+    // Review I1: "Choose…" again while the desktop's dialog is up (a double click, or a click
+    // beside it) opens no second dialog, for the save dialog as for the folder dialog: the one up
+    // answers.
+    void with_a_file_chooser_portal_a_second_choose_opens_no_second_dialog()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FileChooserOnBus portal(dir.path());
+        if (portal.address().isEmpty()) {
+            QSKIP("dbus-daemon is not available (the dbus package)");
+        }
+        QVERIFY(portal.ready());
+
+        const QStringList report = runChild(QStringLiteral("twice"), portal.address(), dir.path());
+        QCOMPARE(report.size(), 7);
+        QCOMPARE(report.mid(0, 5), portalPrefix());
+        const QString start = startOf(report);
+        QVERIFY2(report.at(6).startsWith(QLatin1String("suggested ")), qPrintable(report.at(6)));
+        QCOMPARE(portal.fileChooser.calls,
+            QStringList({saveCall(report.at(6).mid(10), start), folderCall(start)}));
+    }
+
+    // Review M5: the desktop's dialog stays up when its form is opened again for other documents.
+    // Its answer, arriving then, reaches no form (E15 I4: nothing left over from the last use); the
+    // form's own next dialog opens, also beside the abandoned one, and its answer is taken, names
+    // with spaces, '#', '%' and non-ASCII letters included.
+    void with_a_file_chooser_portal_an_answer_reaches_only_the_form_that_asked()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FileChooserOnBus portal(dir.path());
+        if (portal.address().isEmpty()) {
+            QSKIP("dbus-daemon is not available (the dbus package)");
+        }
+        QVERIFY(portal.ready());
+
+        const QString folder = dir.path();
+        const QStringList report = runChild(QStringLiteral("answers"), portal.address(), folder);
+        QCOMPARE(report.size(), 12);
+        QCOMPARE(report.mid(0, 5), portalPrefix());
+        const QString start = startOf(report);
+        const QString firstName = report.at(6).mid(10);
+        const QString secondName = report.at(7).mid(10);
+        QVERIFY2(firstName.endsWith(QLatin1String(".pdf")), qPrintable(report.at(6)));
+        QVERIFY2(secondName.endsWith(QLatin1String(".png")), qPrintable(report.at(7)));
+        QCOMPARE(report.mid(8),
+            QStringList({QStringLiteral("dest "),
+                QStringLiteral("dest ") + folder + QStringLiteral("/a b #1 100% é.png"),
+                QStringLiteral("dest "),
+                QStringLiteral("dest ") + folder + QStringLiteral("/chosen #2 é")}));
+        QCOMPARE(portal.fileChooser.calls,
+            QStringList({saveCall(firstName, start), saveCall(secondName, start), folderCall(start),
+                folderCall(start)}));
+    }
+
+private:
+    // The portal child's first lines: the theme, the guard's verdict and the portal's dialog.
+    static QStringList portalPrefix()
+    {
+        return {QStringLiteral("theme xdgdesktopportal"), QStringLiteral("native dialogs off no"),
+            QStringLiteral("native file dialogs offered"),
+            QStringLiteral("helper QXdgDesktopPortalFileDialog"),
+            QStringLiteral("portal in use yes")};
+    }
+
+    // The export sheet's start folder, from the portal child's report.
+    static QString startOf(const QStringList &report)
+    {
+        const QString line = report.value(5);
+        return line.startsWith(QLatin1String("start /")) ? line.mid(6) : QStringLiteral("<none>");
+    }
+
+    // What the fake FileChooser records for a save dialog and a folder dialog.
+    static QString saveCall(const QString &name, const QString &folder)
+    {
+        return QStringLiteral("SaveFile name=") + name + QStringLiteral(" folder=") + folder;
+    }
+    static QString folderCall(const QString &folder)
+    {
+        return QStringLiteral("OpenFile directory folder=") + folder;
     }
 };
 

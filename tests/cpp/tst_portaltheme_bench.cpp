@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <QtCore/QByteArray>
+#include <QtCore/QDeadlineTimer>
 
 #include <optional>
 
@@ -37,12 +38,23 @@ private slots:
         QCOMPARE(value.value_or("<unset>"), QByteArray("xdgdesktopportal"));
     }
 
+    void portalAnswerDeadline()
+    {
+        QDeadlineTimer deadline;
+        QBENCHMARK {
+            deadline = paperline::portalAnswerDeadline();
+        }
+        QVERIFY(!deadline.hasExpired());
+        QVERIFY(deadline.remainingTime() > 20000);
+    }
+
     // Offscreen: not the portal theme, so nothing to guard (and no bus is asked).
     void guardPortalFileDialogs()
     {
+        const QDeadlineTimer deadline = paperline::portalAnswerDeadline();
         bool guarded = true;
         QBENCHMARK {
-            guarded = paperline::guardPortalFileDialogs();
+            guarded = paperline::guardPortalFileDialogs(deadline);
         }
         QVERIFY(!guarded);
     }

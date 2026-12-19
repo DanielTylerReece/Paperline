@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QtCore/QByteArray>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QObject>
 #include <QtQml/qqmlregistration.h>
 
@@ -33,14 +34,25 @@ std::optional<QByteArray> processEnvironment(const char *name);
 // changes nothing there.
 bool wantsPortalTheme(const EnvLookup &env, int argc, const char *const *argv);
 
-// Once the QGuiApplication exists: with Qt's xdgdesktopportal theme (also under its flatpak and
-// snap keys) but no FileChooser portal answering on the session bus, turns Qt's native dialogs off
-// (Qt::AA_DontUseNativeDialogs), so Qt Quick shows its own; returns whether it did. Without that
-// portal the theme hands file dialogs to its base theme, and KDE's then makes a QtWidgets dialog,
-// which aborts a QGuiApplication ("Cannot create a QWidget without QApplication"; Qt 6.12
-// QXdgDesktopPortalTheme::createPlatformDialogHelper). This library runs it as a startup function
-// (Q_COREAPP_STARTUP_FUNCTION), so the app, the tests and every other program linking it do.
-bool guardPortalFileDialogs();
+// The deadline for guardPortalFileDialogs, taken right before the QGuiApplication is constructed.
+// Qt's portal theme asks the FileChooser for its version while the application is constructed, so
+// after this moment, and gives up 25 s after asking (Qt D-Bus's default timeout; the theme sets
+// none). The bus delivers one connection's calls in order and the portal answers them as they come,
+// so a FileChooser answer the guard gets within 24 s of this moment proves the theme's earlier call
+// was answered in time too (a second's margin).
+QDeadlineTimer portalAnswerDeadline();
+
+// Right after the QGuiApplication is constructed, with the deadline taken right before (main()
+// calls it; a startup function of this static library could be dropped by the linker): with Qt's
+// xdgdesktopportal theme (also under its flatpak and snap keys) but no FileChooser portal answering
+// on the session bus within 1 s and before `deadline`, turns Qt's native dialogs off
+// (Qt::AA_DontUseNativeDialogs), so Qt Quick shows its own; returns whether it did. Without the
+// FileChooser's version the theme hands file dialogs to its base theme, and KDE's then makes a
+// QtWidgets dialog, which aborts a QGuiApplication ("Cannot create a QWidget without
+// QApplication"; Qt 6.12 QXdgDesktopPortalTheme::createPlatformDialogHelper). An answer after the
+// deadline does not prove the theme had one, so it counts as none. With any other theme it returns
+// at once and asks no bus.
+bool guardPortalFileDialogs(const QDeadlineTimer &deadline);
 
 // QML singleton: whether Qt Quick's FileDialog and FolderDialog open through the XDG desktop
 // portal: the platform theme is Qt's xdgdesktopportal theme and native dialogs are on (so

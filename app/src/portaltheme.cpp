@@ -49,15 +49,26 @@ bool isPortalTheme(const QString &name)
     return false;
 }
 
-// How long the FileChooser has to answer. The theme has already waited for the portal while the
-// QGuiApplication was constructed (its Settings.ReadAll call blocks), so a running portal answers
-// at once.
-constexpr int kFileChooserTimeoutMs = 5000;
+// How long the FileChooser has to answer the guard. The theme has already waited for the portal
+// while the QGuiApplication was constructed (its Settings.ReadAll call blocks), so a running portal
+// answers at once (G54 review M1).
+constexpr qint64 kFileChooserTimeoutMs = 1000;
+
+// The theme's own call for the FileChooser's version has Qt D-Bus's default timeout, 25 s
+// (libdbus's; QDBusConnection::asyncCall: "generally, 25 seconds"). An answer to the guard within
+// 24 s of the moment before the theme's call proves that call was answered too, a second before it
+// gave up.
+constexpr qint64 kThemeAnswerWindowMs = 24000;
 
 // Whether the session bus has the XDG desktop portal's FileChooser: its version property answers,
-// as it does for the theme (Properties.Get org.freedesktop.portal.FileChooser version).
-bool fileChooserAnswers()
+// as it does for the theme (Properties.Get org.freedesktop.portal.FileChooser version), within 1 s
+// and before `deadline`.
+bool fileChooserAnswersBefore(const QDeadlineTimer &deadline)
 {
+    const qint64 left = deadline.remainingTime();
+    if (left == 0) {
+        return false;
+    }
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
         return false;
@@ -67,22 +78,15 @@ bool fileChooserAnswers()
             QStringLiteral("/org/freedesktop/portal/desktop"),
             QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
     get << QStringLiteral("org.freedesktop.portal.FileChooser") << QStringLiteral("version");
-    const QDBusMessage reply = bus.call(get, QDBus::Block, kFileChooserTimeoutMs);
-    return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()
+    // remainingTime() is -1 for a deadline that never expires.
+    const qint64 timeout = left < 0 ? kFileChooserTimeoutMs : qMin(left, kFileChooserTimeoutMs);
+    const QDBusMessage reply = bus.call(get, QDBus::Block, static_cast<int>(timeout));
+    return !deadline.hasExpired() && reply.type() == QDBusMessage::ReplyMessage
+        && !reply.arguments().isEmpty()
         && qvariant_cast<QDBusVariant>(reply.arguments().constFirst()).variant().toUInt() > 0;
 }
 
-void guardAtStartup()
-{
-    guardPortalFileDialogs();
-}
-
 } // namespace
-
-// Runs guardAtStartup in every QCoreApplication constructor, once the platform theme exists
-// (QCoreApplicationPrivate::init calls startup functions after creating the event dispatcher, which
-// for a QGuiApplication creates the platform integration and theme).
-Q_COREAPP_STARTUP_FUNCTION(guardAtStartup)
 
 std::optional<QByteArray> processEnvironment(const char *name)
 {
@@ -118,14 +122,20 @@ bool wantsPortalTheme(const EnvLookup &env, int argc, const char *const *argv)
     return !namesNonDesktopPlatform(platforms);
 }
 
-bool guardPortalFileDialogs()
+QDeadlineTimer portalAnswerDeadline()
+{
+    return QDeadlineTimer(kThemeAnswerWindowMs);
+}
+
+bool guardPortalFileDialogs(const QDeadlineTimer &deadline)
 {
     const QPlatformTheme *theme = QGuiApplicationPrivate::platformTheme();
-    if (theme == nullptr || !isPortalTheme(theme->name()) || fileChooserAnswers()) {
+    if (theme == nullptr || !isPortalTheme(theme->name()) || fileChooserAnswersBefore(deadline)) {
         return false;
     }
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
-    qInfo("paperline: no FileChooser portal on the session bus; file dialogs are Qt Quick's own");
+    qInfo("paperline: no FileChooser portal answered in time on the session bus; file dialogs are "
+          "Qt Quick's own");
     return true;
 }
 

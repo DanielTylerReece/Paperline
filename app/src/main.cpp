@@ -2,6 +2,7 @@
 #include <QtCore/QCommandLineOption>
 #include <QtCore/QCommandLineParser>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -179,10 +180,16 @@ int main(int argc, char *argv[])
     if (portalTheme) {
         qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
     }
+    // Taken before the theme asks the portal anything: the guard below trusts only an answer that
+    // proves the theme had its own (G54 review M1).
+    const QDeadlineTimer portalDeadline = paperline::portalAnswerDeadline();
     QGuiApplication app(argc, argv);
     if (portalTheme) {
         qunsetenv("QT_QPA_PLATFORMTHEME");
     }
+    // With the portal theme (asked for here or chosen by the user) but no FileChooser to use, file
+    // dialogs are Qt Quick's own (G54 review M2: called here, not left to the static UI library).
+    paperline::guardPortalFileDialogs(portalDeadline);
     QGuiApplication::setApplicationName(QStringLiteral("Paperline"));
     // The Cargo workspace version; CMake checks it against project(VERSION) at configure time.
     QGuiApplication::setApplicationVersion(QStringLiteral(PAPERLINE_VERSION));
