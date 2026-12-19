@@ -1524,9 +1524,9 @@ mod tests {
         }
     }
 
-    /// For every render worker, whether it holds a document under `key`: each answers a text
-    /// request for a page it owns, with "document not open" when it holds none.
-    fn workers_holding(core: &Core, key: DocKey) -> usize {
+    /// Asks every render worker for the text of one page under `key` (page n goes to worker
+    /// n mod K); the answers, as the router hands them out.
+    fn ask_every_worker(core: &Core, key: DocKey) -> Vec<RenderEvent> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let probe: Arc<dyn RenderSink> = Arc::new(Probe(tx));
         core.render.route(key, Arc::downgrade(&probe));
@@ -1535,18 +1535,34 @@ mod tests {
             core.render
                 .with_pool(|p| p.request_text(key, u32::try_from(page).unwrap(), u64::MAX));
         }
-        let mut holding = 0;
-        for _ in 0..workers {
-            match rx.recv_timeout(WAIT).expect("every worker answers") {
-                RenderEvent::PageError {
-                    reason: RenderError::MuPdf(m),
-                    ..
-                } if m == "document not open" => {}
-                _ => holding += 1,
-            }
-        }
+        let answers = (0..workers)
+            .map(|_| rx.recv_timeout(WAIT).expect("every worker answers"))
+            .collect();
         core.render.unroute(key);
-        holding
+        answers
+    }
+
+    /// For every render worker, whether it holds a document under `key` (with no job of `key`
+    /// still queued): each answers a text request for a page it owns, with "document not open"
+    /// when it holds none. An event a worker sent for `key` earlier (the Info of a session's first
+    /// open) that the router hands out only after the probe is routed would count as an answer
+    /// (G64), so the router is drained first: every worker answers a request under a key that
+    /// names no document after everything it sent before, and the one router thread hands the
+    /// events out in the order they were sent.
+    fn workers_holding(core: &Core, key: DocKey) -> usize {
+        ask_every_worker(core, core.render.next_key());
+        ask_every_worker(core, key)
+            .into_iter()
+            .filter(|answer| {
+                !matches!(
+                    answer,
+                    RenderEvent::PageError {
+                        reason: RenderError::MuPdf(m),
+                        ..
+                    } if m == "document not open"
+                )
+            })
+            .count()
     }
 
     #[test]
@@ -1592,15 +1608,22 @@ mod tests {
         );
         wait_view(&notifier, &wake, |v| v.state == "needsPassword");
         // The pool is held, an open with the password is queued, and the window closes before
-        // the queue moves on.
-        let (gate, held) = crossbeam_channel::bounded::<()>(0);
-        pool.spawn(move || {
-            let _ = held.recv();
+        // the queue moves on. `hold` returns once its job runs (G64: a job only spawned can start
+        // after a drain turn still running has taken the password from the queue).
+        let release = hold(&pool);
+        let reached = Arc::new(AtomicBool::new(false));
+        let reaching = Arc::clone(&reached);
+        ctx.run(move |d| {
+            reaching.store(true, Ordering::SeqCst);
+            d.submit_password(Zeroizing::new(PASSWORD.to_owned()))
         });
-        ctx.run(|d| d.submit_password(Zeroizing::new(PASSWORD.to_owned())));
         ctx.close();
-        drop(gate);
+        drop(release);
         settle(&ctx);
+        assert!(
+            !reached.load(Ordering::SeqCst),
+            "the password queued before the close never reaches the driver"
+        );
         // A worker's copy of the password lives in its open document (pl-render's `OpenDoc`): a
         // worker without the document holds no password either.
         assert_eq!(
