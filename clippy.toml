@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Every SQLite connection is opened by pl_store::sqlite::open, which first builds SQLite's process-wide state once:
+# built lazily, it is a data race when two threads open the process's first connections at once (G44). The list is
+# every safe constructor of rusqlite 0.43.0's Connection and the C functions behind them. A pl-store unit test fails
+# when the pinned rusqlite is not the version named here: read the constructors again, then change it.
+disallowed-methods = [
+    { path = "rusqlite::Connection::open", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::Connection::open_in_memory", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::Connection::open_with_flags", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::Connection::open_with_flags_and_vfs", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::ffi::sqlite3_open", replacement = "pl_store::sqlite::open" },
+    { path = "rusqlite::ffi::sqlite3_open_v2", replacement = "pl_store::sqlite::open" },
+]

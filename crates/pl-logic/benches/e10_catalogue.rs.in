@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Region e10 of cases.rs: the catalogue the `SessionDriver` cases read, as one closure expression,
+// `(include!("e10_catalogue.rs.in"))(case, big)`, because cases.rs may define no items. Not a `.rs`
+// file: it is one expression, which rustfmt cannot format as a module.
+//
+// The catalogue is a copy of a fixture e10_fixture.rs.in builds once (under gungraun, in the group
+// setup of cases.rs, before any case runs). Each case opens its own copy, next to the fixture, made
+// afresh in every process: gungraun runs every case in its own Valgrind process (twice), and
+// `record_open` writes to the catalogue. What is left per case is copying a few files, opening
+// SQLite and starting the catalogue's writer.
+//
+// `big` picks the fixture (e10_fixture.rs.in lists both). Returns the catalogue, its blob cache, a
+// one-thread CPU pool and the document ids.
+|case: &str, big: bool| -> (pl_store::catalogue::StoreHandle, std::sync::Arc<pl_store::blobs::BlobCache>, std::sync::Arc<rayon::ThreadPool>, Vec<pl_format::ids::DocId>) {
+    // Through bindings: `cargo xtask bench-cases` refuses a worker case whose setup calls a function named like the
+    // case's (`open`), and these `open`s are the catalogue's and the blob cache's, not the driver's.
+    let open_store: fn(&pl_store::paths::AccountPaths) -> Result<pl_store::catalogue::StoreHandle, pl_store::error::StoreError> = pl_store::catalogue::StoreHandle::open;
+    let open_blobs: fn(&std::path::Path) -> Result<pl_store::blobs::BlobCache, pl_store::error::StoreError> = pl_store::blobs::BlobCache::open;
+    let fixture_of = include!("e10_fixture.rs.in");
+    for attempt in 0..2 {
+        let (fixture, sample, account) = fixture_of(big, attempt == 1);
+        let copy = fixture.parent().expect("the fixture root").join(format!("pl-logic-e10-case-{case}"));
+        let _ = std::fs::remove_dir_all(&copy);
+        let mut dirs = vec![std::path::PathBuf::new()];
+        while let Some(rel) = dirs.pop() {
+            std::fs::create_dir_all(copy.join(&rel)).expect("a directory of the copy");
+            for entry in std::fs::read_dir(fixture.join(&rel)).expect("the catalogue") {
+                let entry = entry.expect("an entry of the catalogue");
+                let rel = rel.join(entry.file_name());
+                if entry.file_type().expect("a file type").is_dir() {
+                    dirs.push(rel);
+                } else {
+                    std::fs::copy(entry.path(), copy.join(&rel)).expect("a copied file");
+                }
+            }
+        }
+        let paths = pl_store::paths::Paths::for_tests(&copy).account_dir(&account);
+        let store = open_store(&paths).expect("a catalogue");
+        let ids: Vec<pl_format::ids::DocId> = if big { store.snapshot().docs.iter().map(|r| r.id).collect() } else { sample };
+        let snapshot = store.snapshot();
+        let whole = snapshot.docs.len() == ids.len() && (!big || ids.len() == 1) && ids.iter().all(|id| snapshot.docs.iter().any(|r| r.id == *id));
+        if whole {
+            let blobs = open_blobs(&paths.blobs).expect("a blob cache");
+            let cpu = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a CPU pool");
+            return (store, std::sync::Arc::new(blobs), std::sync::Arc::new(cpu), ids);
+        }
+        // Not the catalogue the fixture file builds (say, a catalogue schema change rebuilt it empty): build it again.
+    }
+    panic!("the e10 bench catalogue could not be built")
+}

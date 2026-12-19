@@ -14,3 +14,13 @@
 # which case delete the entry in the same change. An entry whose case ran at neither revision is reported as
 # deletable (and as a notice annotation on GitHub Actions). Values are plain "..." strings without escapes; the
 # gate reads only package, id and reason, with bash and awk (xtask does not read this file).
+
+[[removed]]
+package = "pl-render"
+id = "gungraun::benches::test_mesh case"
+reason = "the M0 hello-canvas test mesh is gone: PageCanvas draws real pages (Task E11); tessellation is measured by the c5 and c6 cases (p10_capsule_200x100, p12_dense_20000)"
+
+[[removed]]
+package = "pl-render"
+id = "gungraun::benches::stroke_polyline case"
+reason = "mesh::stroke_polyline was the M0 quad expander; capsule ink replaced it (Task C5) and is measured by the c5 cases"

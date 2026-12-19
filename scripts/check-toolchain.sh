@@ -11,7 +11,7 @@ required=(
   /usr/lib/qt6/bin/qmlformat:qt6-declarative /usr/lib/qt6/bin/qsb:qt6-shadertools
   /usr/lib/qt6/bin/lupdate:qt6-tools /usr/lib/qt6/plugins/imageformats/libqsvg.so:qt6-svg
   valgrind:valgrind heaptrack:heaptrack gitleaks:gitleaks perf:perf cargo-deny:cargo-deny
-  cargo-audit:cargo-audit cargo-nextest:cargo-nextest mold:mold sccache:sccache
+  cargo-audit:cargo-audit cargo-nextest:cargo-nextest mold:mold sccache:sccache openssl:openssl
 )
 
 missing_packages=()

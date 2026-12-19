@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Vendored crates stay byte-identical to upstream apart from their recorded patches (vendor/README.md), and upstream is
+# not rustfmt-clean. rustfmt reads the nearest config above each file, so this one makes the pre-commit hook's
+# `rustfmt --check` on staged files (and any direct rustfmt or editor run) leave vendor/ alone. `cargo fmt --all` does
+# not visit vendor/ (not a workspace member).
+disable_all_formatting = true
