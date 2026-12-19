@@ -72,6 +72,22 @@ TextBlockDesc blockOf(std::initializer_list<const char *> paragraphs)
     }
     return b;
 }
+
+// Counts the hover enters and moves an item receives (an event filter on it).
+class HoverCount : public QObject
+{
+public:
+    int count = 0;
+
+protected:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverMove) {
+            ++count;
+        }
+        return false;
+    }
+};
 } // namespace
 
 // Receives the URLs QDesktopServices would hand to the desktop: no browser starts in a test.
@@ -1141,14 +1157,25 @@ private slots:
         // a URL is previewed by the first tap and opened by a second.
         QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
         QPointingDevice *screen = m_touchScreen.get();
+        // G57: while a finger is down, Qt Quick hovers what is under it (its frame-synchronous
+        // hover at the touch point, at most every 100 ms). A real tap often lasts that long; a
+        // test tap did only at random, under load. Each tap here holds the finger down until that
+        // hover has reached the canvas.
+        HoverCount hovers;
+        m_canvas->installEventFilter(&hovers);
         const auto tap = [&](QPoint at) {
             QTest::touchEvent(m_window, screen).press(0, at);
+            const int before = hovers.count;
+            m_canvas->update(); // the hover comes with a frame
+            const bool fingerHovered = QTest::qWaitFor([&] { return hovers.count > before; }, 5000);
             QTest::touchEvent(m_window, screen).release(0, at);
+            return fingerHovered;
         };
+        const QString url = QStringLiteral("https://example.org/paperline");
         const QPointF start = pdfPoint(49, 66);
         QTRY_VERIFY_WITH_TIMEOUT(hasText(start), 10000);
         QVERIFY(!selectBetween(start, pdfPoint(120, 66)).isEmpty());
-        tap(at(pdfPoint(300, 400)));
+        QVERIFY(tap(at(pdfPoint(300, 400))));
         QVERIFY(!m_canvas->input()->hasSelection());
         QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
         const QPoint uri = at(pdfPoint(174, 110));
@@ -1158,14 +1185,30 @@ private slots:
                     .kind
                 == 2,
             10000);
-        tap(uri);
+        // The pointer rests on the canvas, where the selection's drag ended.
+        QVERIFY(tap(uri));
         QVERIFY(!hovered.isEmpty());
-        QCOMPARE(hovered.last().at(0).toString(), QStringLiteral("https://example.org/paperline"));
+        QCOMPARE(hovered.last().at(0).toString(), url);
         QVERIFY(m_urls.urls.isEmpty());
-        tap(uri);
-        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(QStringLiteral("https://example.org/paperline"))}));
-        tap(at(pdfPoint(174, 150)));
+        QVERIFY(tap(uri));
+        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url)}));
+        // The pointer off the canvas, as with a touch screen alone: the hover the finger began
+        // ends when it lifts, and the preview stays.
+        QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50));
+        QVERIFY(tap(uri));
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QVERIFY(tap(uri));
+        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url), QUrl(url)}));
+        // A pointer that moves over the canvas hovers again, and takes a preview over.
+        QVERIFY(tap(uri));
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QTest::mouseMove(m_window, at(pdfPoint(300, 400)));
+        QCOMPARE(hovered.last().at(0).toString(), QString());
+        QTest::mouseMove(m_window, uri + QPoint(2, 0));
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QVERIFY(tap(at(pdfPoint(174, 150))));
         QTRY_COMPARE(sessionPage(), pageCount() - 1);
+        QCOMPARE(m_urls.urls.size(), 2);
     }
 
     void two_fingers_after_one_keep_the_gesture_running()

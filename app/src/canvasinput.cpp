@@ -596,6 +596,7 @@ bool CanvasInput::touch(QTouchEvent *event)
 {
     const bool cancelled = event->type() == QEvent::TouchCancel;
     const bool over = event->type() == QEvent::TouchEnd || cancelled;
+    m_touchDown = !over;
     QPointF down[2];
     QPointF lifted; // where the last finger came up (a tap's place)
     int count = 0;
@@ -677,6 +678,7 @@ void CanvasInput::tap(QPointF itemPoint)
     const Link link = linkAt(itemPoint);
     if (link.kind == 2 && !(link == m_hover)) {
         setHover(link);
+        m_tapPreview = true;
         return;
     }
     if (link.kind != 0) {
@@ -789,6 +791,7 @@ void CanvasInput::cancel()
         end(kTouchSource);
     }
     m_pinching = false;
+    m_touchDown = false;
     m_touchPanning = false;
     m_touchTap = false;
     m_pinchDistance = 0.0;
@@ -798,14 +801,25 @@ void CanvasInput::cancel()
 
 bool CanvasInput::hover(QHoverEvent *event)
 {
+    if (m_touchDown) {
+        // While a finger is down Qt Quick hovers what is under it (its frame-synchronous hover
+        // at the touch point). A finger is no pointer: what it does is the tap's to decide, or a
+        // URL under it would count as previewed and open at the first tap (G57).
+        return true;
+    }
     if (event->type() == QEvent::HoverLeave) {
+        // A tap's preview is the finger's: a pointer leaving keeps it, as does the leave with
+        // which Qt Quick ends the finger's own hover once it lifts.
         m_pointerIn = false;
-        setHover({});
+        if (!m_tapPreview) {
+            setHover({});
+        }
         return true;
     }
     m_pointerIn = true;
     m_hoverPos = event->position();
     if (m_drag == Drag::None) {
+        m_tapPreview = false; // the pointer on the canvas takes the outline over
         setHover(linkAt(m_hoverPos));
     }
     return true;
@@ -837,6 +851,7 @@ void CanvasInput::setHover(const Link &link)
         return;
     }
     m_hover = link;
+    m_tapPreview = false;
     if (link.kind == 0) {
         m_canvas->unsetCursor();
         m_canvas->setOverlay(PageCanvas::Overlay::LinkHover, {});
