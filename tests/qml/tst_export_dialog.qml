@@ -128,6 +128,8 @@ TestCase {
         // Nothing waits for this password (no export runs): the answer is dropped, and the form the user had open is
         // back.
         tryCompare(dialog, "opened", true);
+        // The prompt's row is laid out at the next polish: until then its Export button can sit where Cancel is.
+        waitForPolish(findChild(dialog, "submitPassword").Window.window);
         findChild(dialog, "exportPassword").text = "not-kept";
         mouseClick(findChild(dialog, "submitPassword"));
         verify(!findChild(dialog, "passwordRow").visible);
@@ -333,6 +335,9 @@ TestCase {
 
         function give(dialog: var, password: string) {
             tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            // The prompt's row is laid out at the next polish: until then its Export button can sit where Cancel is
+            // (a click there leaves the document out).
+            waitForPolish(findChild(dialog, "submitPassword").Window.window);
             findChild(dialog, "exportPassword").text = password;
             mouseClick(findChild(dialog, "submitPassword"));
         }
@@ -748,6 +753,7 @@ TestCase {
             const dialog = runs.libraryDialog();
             runs.startIn(dialog, [runs.protectedPdf], "pdf", runs.folder + "/x.pdf");
             tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            waitForPolish(findChild(dialog, "cancelExport").Window.window);
             mouseClick(findChild(dialog, "cancelExport"));
             compare(runs.ending(1), "passwordNeeded");
             compare(Seams.files(runs.folder), []);
@@ -772,6 +778,7 @@ TestCase {
             // Beside a document left out on purpose, both are said.
             runs.startIn(dialog, [runs.planner, runs.protectedPdf], "svg", runs.folder);
             tryVerify(() => dialog.prompting && dialog.opened, 10000);
+            waitForPolish(findChild(dialog, "cancelExport").Window.window);
             mouseClick(findChild(dialog, "cancelExport"));
             compare(runs.ending(3), "passwordNeeded");
             compare(ExportController.result.shortfall, "templateLeftOut");
