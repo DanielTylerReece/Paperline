@@ -83,6 +83,17 @@ paperline_qt_test(tst_canvasinput)                # E13
 paperline_qt_test(tst_canvasinput_bench BENCH)    # E13
 paperline_qt_test(tst_ui_goldens GPU)             # E16 (part 2)
 paperline_qt_test(tst_accessibility)              # E16 (part 2)
+paperline_qt_test(tst_portaltheme)                # G54
+paperline_qt_test(tst_portaltheme_bench BENCH)    # G54
+# tst_portaltheme reads Qt's platform theme (QPA, private headers only, as app/CMakeLists.txt does for paperline_ui; Qt's
+# warning about private API is silenced for this one find_package) and plays a desktop portal on a private session bus
+# (Qt D-Bus, which paperline_ui links too for its FileChooser check).
+block(SCOPE_FOR VARIABLES)
+  set(QT_NO_PRIVATE_MODULE_WARNING ON)
+  find_package(Qt6 REQUIRED COMPONENTS GuiPrivate DBus)
+endblock()
+target_include_directories(tst_portaltheme PRIVATE $<TARGET_PROPERTY:Qt::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(tst_portaltheme PRIVATE Qt::DBus)
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,

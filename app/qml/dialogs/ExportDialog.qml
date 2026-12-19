@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// The portal save dialog (a Component below) uses ids of this file.
+pragma ComponentBehavior: Bound
 import QtCore
 import QtQuick
 import QtQuick.Dialogs
@@ -46,6 +48,8 @@ Sheet {
     readonly property bool onScreen: dialog.toasts !== null && dialog.toasts.Window.window !== null && dialog.toasts.Window.window.visible
     property bool gone: false
     readonly property bool several: dialog.docIds.length > 1
+    // The save dialog of the last opening: `fileDialog`, or with the XDG desktop portal one of its own (G54).
+    property FileDialog saveDialog: fileDialog
 
     // Opens the form with nothing left over from its last use (E15 review I4).
     function openFor(docIds: var, pages: var, format: string) {
@@ -87,9 +91,22 @@ Sheet {
             return;
         }
         const file = dialog.dest !== "" ? dialog.dest : dialog.startFolder() + "/" + ExportController.suggestedName(dialog.docIds[0] ?? "", dialog.format);
-        fileDialog.currentFolder = DialogPath.url(file.slice(0, file.lastIndexOf("/")) || "/");
-        fileDialog.selectedFile = DialogPath.url(file);
-        fileDialog.open();
+        const save = dialog.nextSaveDialog();
+        save.currentFolder = DialogPath.url(file.slice(0, file.lastIndexOf("/")) || "/");
+        save.selectedFile = DialogPath.url(file);
+        save.open();
+    }
+
+    // The save dialog for this opening (G54). Through the XDG desktop portal a new one each time: Qt 6.12's portal dialog
+    // keeps every name its FileDialog was given and suggests the first (QXdgDesktopPortalFileDialog::selectFile appends,
+    // SaveFile sends the first as current_name), so a second export from one window suggested the first one's name. Qt
+    // Quick's own dialog stays `fileDialog`: Qt 6.12 never deletes its popup (QQuickPlatformFileDialog), so a new one
+    // would leave the last one in the window each time.
+    function nextSaveDialog(): FileDialog {
+        if (dialog.saveDialog !== null && dialog.saveDialog !== fileDialog)
+            dialog.saveDialog.destroy();
+        dialog.saveDialog = FileDialogPortal.inUse() ? portalSaveDialog.createObject(dialog.contentItem) as FileDialog : fileDialog;
+        return dialog.saveDialog;
     }
 
     // The save dialog answered: `answer` while it showed `folder`. A path typed into its name field is the answer, and
@@ -543,6 +560,19 @@ Sheet {
         fileMode: FileDialog.SaveFile
         nameFilters: [qsTr("%1 files (*.%2)").arg(dialog.format.toUpperCase()).arg(dialog.format)]
         onAccepted: dialog.choose(fileDialog.selectedFile, fileDialog.currentFolder)
+    }
+
+    // A save dialog for one opening through the XDG desktop portal (nextSaveDialog).
+    Component {
+        id: portalSaveDialog
+
+        FileDialog {
+            id: portalSave
+            objectName: "portalSaveDialog"
+            fileMode: FileDialog.SaveFile
+            nameFilters: fileDialog.nameFilters
+            onAccepted: dialog.choose(portalSave.selectedFile, portalSave.currentFolder)
+        }
     }
 
     FolderDialog {
