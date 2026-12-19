@@ -4,7 +4,8 @@
 #   scripts/approve-ui-goldens.sh [--build DIR] [NAME...]
 # tst_ui_goldens writes NAME.actual.png and NAME.diff.png to DIR/ui-goldens for every scene that is new or differs.
 # Review each pair against the approved design and the spec, then approve the intended ones; approval copies
-# NAME.actual.png over tests/goldens/ui/NAME.png. Commit the goldens with the change that caused them. Goldens show
+# NAME.actual.png over tests/goldens/ui/NAME.png. Approve only images from a FULL run of tst_ui_goldens: a scene run
+# alone can draw differently from the same scene in the full run. Commit the goldens with the change that caused them. Goldens show
 # synthetic fixtures only (index rule "Privacy of everything committed").
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)

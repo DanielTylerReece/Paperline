@@ -10,6 +10,7 @@
 #include <QtGui/QCursor>
 #include <QtGui/QImage>
 #include <QtGui/QPainter>
+#include <QtGui/QScreen>
 #include <QtGui/QStyleHints>
 #include <QtGui/QTextLayout>
 #include <QtQml/QQmlApplicationEngine>
@@ -47,7 +48,9 @@
 // and compared with tests/goldens/ui/<scene>-<scheme>.png. A new or different scene writes
 // <name>.actual.png and <name>.diff.png to $PAPERLINE_GOLDEN_OUT (default <build
 // dir>/ui-goldens) and fails; scripts/approve-ui-goldens.sh copies reviewed actual images over
-// the goldens. Nothing a scene shows depends on the calendar, the time zone, the locale, the
+// the goldens. Approve only from a full run: a scene run alone can draw differently from the
+// same scene in the full run (one differed by 4,972 pixels). Nothing a scene shows depends on
+// the calendar, the time zone, the locale, the
 // caret or an animation: the test fixes all five.
 using scenetools::find;
 
@@ -1600,7 +1603,10 @@ private slots:
         QGuiApplication::styleHints()->setCursorFlashTime(0);
         // The pointer far from every window: no hover state in any golden (Xvfb puts it in the
         // screen's centre).
-        QCursor::setPos(QGuiApplication::primaryScreen(), QPoint(1919, 1079));
+        // The pointer goes to the screen's last pixel, out of every scene, whatever the screen
+        // size.
+        QScreen *screen = QGuiApplication::primaryScreen();
+        QCursor::setPos(screen, screen->geometry().bottomRight());
         const QByteArray out = qgetenv("PAPERLINE_GOLDEN_OUT");
         // The test binary sits in <build dir>/tests.
         m_out = QDir(out.isEmpty() ? QDir(QCoreApplication::applicationDirPath())
