@@ -337,6 +337,22 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Checking again and copying the files that changed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Done</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1%</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backing up the tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Close</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1278,6 +1294,22 @@
     </message>
     <message>
         <source>Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Documents on the tablet changed during the backup.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet&apos;s search index changed during the backup. The tablet updates it in the background after it is used.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet&apos;s settings changed during the backup.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Other files on the tablet changed during the backup.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

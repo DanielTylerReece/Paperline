@@ -155,6 +155,15 @@ QtObject {
             return qsTr("Paperline is still busy with the tablet. Try again in a moment.");
         case "withdrawalsFull":
             return qsTr("Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.");
+        // G46: which kind of file changed during a backup that did not verify; E9's table carries the same texts.
+        case "changedDocuments":
+            return qsTr("Documents on the tablet changed during the backup.");
+        case "changedSearchIndex":
+            return qsTr("The tablet's search index changed during the backup. The tablet updates it in the background after it is used.");
+        case "changedSettings":
+            return qsTr("The tablet's settings changed during the backup.");
+        case "changedOther":
+            return qsTr("Other files on the tablet changed during the backup.");
         default:
             return "";
         }

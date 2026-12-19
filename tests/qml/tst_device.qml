@@ -36,6 +36,7 @@ TestCase {
         compare(DeviceController.address, "");
         compare(DeviceController.message, "");
         compare(DeviceController.messageText, "");
+        compare(DeviceController.backupChanged.length, 0);
     }
 
     function test_the_override_drives_every_state() {
@@ -74,6 +75,14 @@ TestCase {
         tryCompare(DeviceController, "backupPhase", "copying");
         compare(DeviceController.backupDone, 50);
         compare(DeviceController.backupTotal, 200);
+        // G46: the retry phase, and the kinds of file that changed (message ids, in the core's order).
+        verify(Seams.device('{"backupState": "running", "backupPhase": "recopying"}'));
+        tryCompare(DeviceController, "backupPhase", "recopying");
+        verify(Seams.device('{"backupState": "failed", "message": "mismatch", "backupChanged": ["changedOther", "changedDocuments", "bogus"]}'));
+        tryCompare(DeviceController, "backupState", "failed");
+        compare(DeviceController.backupChanged, ["changedDocuments", "changedOther"]);
+        verify(Seams.device('{"backupState": "failed", "message": "mismatch"}'));
+        tryVerify(() => DeviceController.backupChanged.length === 0);
         verify(Seams.device('{"state": "bogus", "ssh": "bogus"}'));
         tryCompare(DeviceController, "address", "");
         compare(DeviceController.state, "idle", "an unknown state shows the core's");
@@ -83,7 +92,7 @@ TestCase {
     // One text per id: the Rust table (messageText) and E2's Gates never drift.
     function test_every_message_text_is_the_gates_text() {
         // pl_logic::logic::device::MESSAGE_IDS, in its order (a Rust test pins that list to the table).
-        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy", "withdrawalsFull"];
+        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy", "withdrawalsFull", "changedDocuments", "changedSearchIndex", "changedSettings", "changedOther"];
         for (const id of ids) {
             verify(Seams.device(JSON.stringify({
                 message: id,

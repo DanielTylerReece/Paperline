@@ -9,13 +9,18 @@ import Paperline.Bridge
 // the backup incomplete, never verified, with Retry; DEV-03). Paperline only reads from the tablet (E9); the dialog says
 // so and what the copy holds (CA40), and that the destination needs a POSIX file system (CA50). A backup needs a
 // reachable tablet whose model was confirmed (E9, spec §11.3 step 2). Closing the dialog does not cancel a running
-// backup (the Settings screen then reports its end).
+// backup (the Settings screen then reports its end). While it runs, each phase has its own line, and the bar and the
+// figures sit under the phase they measure (G45); files that changed while they were copied are checked and copied
+// again in a phase of their own, and a backup that still did not verify says which kinds of file changed (G46).
 Sheet {
     id: dialog
 
     readonly property string stage: DeviceController.backupState
     readonly property bool running: dialog.stage === "estimating" || dialog.stage === "running"
     readonly property real fraction: DeviceController.backupTotal > 0 ? Math.min(1, DeviceController.backupDone / DeviceController.backupTotal) : 0
+    // The phases of a running backup, in order (E9's backupPhase ids); the last runs only when files changed.
+    readonly property var phases: ["hashing", "copying", "verifying", "recopying"]
+    readonly property int phaseIndex: dialog.phases.indexOf(DeviceController.backupPhase)
     // The size estimate (E9: the total of a running backup before its first phase), kept while the phases run.
     property real estimate: 0
     // Why a backup cannot start now, or "" when it can. The Settings screen binds it to the Tablet card's
@@ -37,6 +42,35 @@ Sheet {
             dialog.estimate = 0;
         else if (DeviceController.backupState === "running" && DeviceController.backupPhase === "")
             dialog.estimate = DeviceController.backupTotal;
+    }
+
+    function phaseName(phase: string): string {
+        switch (phase) {
+        case "hashing":
+            return qsTr("Reading checksums on the tablet");
+        case "copying":
+            return qsTr("Copying files");
+        case "verifying":
+            return qsTr("Verifying the copies");
+        case "recopying":
+            return qsTr("Checking again and copying the files that changed");
+        default:
+            return "";
+        }
+    }
+
+    // How far phase `index` is: "Done" before the current phase, its figure while it runs (checksums as a percentage,
+    // the other phases in bytes), nothing before it starts.
+    function phaseStatus(index: int): string {
+        if (index < dialog.phaseIndex)
+            return qsTr("Done");
+        if (index > dialog.phaseIndex)
+            return "";
+        if (dialog.phases[index] === "hashing")
+            return qsTr("%1%").arg(Math.floor(dialog.fraction * 100));
+        if (DeviceController.backupTotal <= 0)
+            return "";
+        return qsTr("%1 of %2").arg(Gates.dataSize(DeviceController.backupDone)).arg(Gates.dataSize(DeviceController.backupTotal));
     }
 
     // A local path as a file URL (each path segment percent-encoded).
@@ -108,6 +142,8 @@ Sheet {
     }
 
     Column {
+        // Holds the phase lines, whose items the Repeater makes: a test finds them from here.
+        objectName: "backupRunning"
         width: parent.width
         spacing: 8
         visible: dialog.running
@@ -127,53 +163,80 @@ Sheet {
                 anchors.verticalCenter: parent.verticalCenter
                 font: Theme.bodyMedium
                 color: Theme.ink
-                text: {
-                    if (dialog.stage === "estimating")
-                        return qsTr("Estimating the size…");
-                    switch (DeviceController.backupPhase) {
-                    case "hashing":
-                        return qsTr("Reading checksums on the tablet");
-                    case "verifying":
-                        return qsTr("Verifying the copies");
-                    default:
-                        return qsTr("Copying files");
-                    }
-                }
+                text: dialog.stage === "estimating" ? qsTr("Estimating the size…") : qsTr("Backing up the tablet")
             }
         }
-        Item {
-            objectName: "backupProgress"
-            readonly property real value: dialog.fraction
-            visible: dialog.stage === "running"
-            width: parent.width
-            height: 4
-            Accessible.role: Accessible.ProgressBar
-            Accessible.name: phase.text
-            Accessible.description: qsTr("%1 percent").arg(Math.round(dialog.fraction * 100))
+        // One line per phase: its name and how far it is, with the bar under the phase that runs.
+        Repeater {
+            model: dialog.stage === "running" ? dialog.phases : []
 
-            Rectangle {
-                anchors.fill: parent
-                radius: 2
-                color: Theme.rule
-            }
-            Rectangle {
-                width: parent.width * dialog.fraction
-                height: parent.height
-                radius: 2
-                color: Theme.accent
+            delegate: Column {
+                id: step
+
+                required property string modelData
+                required property int index
+                readonly property bool current: step.index === dialog.phaseIndex
+
+                objectName: "backupStep_" + step.modelData
+                // The retry phase shows only while it runs.
+                visible: step.modelData !== "recopying" || step.current
+                width: parent.width
+                spacing: 4
+                Accessible.role: Accessible.StaticText
+                Accessible.name: stepName.text + " " + stepStatus.text
+
+                Item {
+                    width: parent.width
+                    height: Math.max(stepName.implicitHeight, stepStatus.implicitHeight)
+
+                    Text {
+                        id: stepName
+                        objectName: "stepName"
+                        anchors.left: parent.left
+                        anchors.right: stepStatus.left
+                        anchors.rightMargin: 8
+                        text: dialog.phaseName(step.modelData)
+                        elide: Text.ElideRight
+                        font: step.current ? Theme.bodyMedium : Theme.body
+                        color: step.index > dialog.phaseIndex ? Theme.ink2 : Theme.ink
+                    }
+                    Text {
+                        id: stepStatus
+                        objectName: "stepStatus"
+                        anchors.right: parent.right
+                        text: dialog.phaseStatus(step.index)
+                        font: Theme.small
+                        color: Theme.ink2
+                    }
+                }
+                Item {
+                    objectName: "stepBar"
+                    readonly property real value: dialog.fraction
+                    visible: step.current
+                    width: parent.width
+                    height: 4
+                    Accessible.role: Accessible.ProgressBar
+                    Accessible.name: stepName.text
+                    Accessible.description: qsTr("%1 percent").arg(Math.round(dialog.fraction * 100))
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 2
+                        color: Theme.rule
+                    }
+                    Rectangle {
+                        width: parent.width * dialog.fraction
+                        height: parent.height
+                        radius: 2
+                        color: Theme.accent
+                    }
+                }
             }
         }
         Text {
             objectName: "backupEstimate"
             visible: dialog.stage === "running" && dialog.estimate > 0
             text: qsTr("About %1 to copy").arg(Gates.dataSize(dialog.estimate))
-            font: Theme.small
-            color: Theme.ink2
-        }
-        Text {
-            objectName: "backupCount"
-            visible: dialog.stage === "running" && DeviceController.backupPhase !== "" && DeviceController.backupTotal > 0
-            text: qsTr("%1 of %2").arg(Gates.dataSize(DeviceController.backupDone)).arg(Gates.dataSize(DeviceController.backupTotal))
             font: Theme.small
             color: Theme.ink2
         }
@@ -202,6 +265,31 @@ Sheet {
             Accessible.role: Accessible.AlertMessage
             Accessible.name: result.text
             text: dialog.resultText
+        }
+    }
+
+    // G46: which kinds of file changed during a backup that did not verify, one line each.
+    Column {
+        objectName: "backupChanged"
+        width: parent.width
+        visible: !dialog.running && dialog.stage !== "verified" && DeviceController.backupChanged.length > 0
+        spacing: 4
+
+        Repeater {
+            model: DeviceController.backupChanged
+
+            delegate: Text {
+                required property string modelData
+
+                width: parent.width
+                text: Gates.device(modelData, "")
+                textFormat: Text.PlainText
+                font: Theme.body
+                color: Theme.ink2
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
         }
     }
 

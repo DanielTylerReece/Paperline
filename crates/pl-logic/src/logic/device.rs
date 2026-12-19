@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use pl_device::backup::{
     self, BackupPhase, BackupPlan, BackupProgress, BackupReceipt, BackupSet, BackupSummary,
+    FileKind,
 };
 use pl_device::discover::{self, Candidate, DiscoveryConfig, FoundBy, Network};
 use pl_device::error::DeviceError;
@@ -104,7 +105,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The message table (plan wording unless the plan cites the spec; `%1` = the fingerprint). E2's
 /// `Gates.device` holds the same texts (`tst_device.qml` compares every id).
-const MESSAGES: [(&str, &str); 18] = [
+const MESSAGES: [(&str, &str); 22] = [
     ("noAddress", "Enter the tablet's address or press Discover."),
     (
         "notFound",
@@ -155,6 +156,23 @@ const MESSAGES: [(&str, &str); 18] = [
         "withdrawalsFull",
         "Paperline could not remove the password: the system keyring refused, and too many earlier removals are still waiting. Unlock the keyring and try again.",
     ),
+    // G46: which kind of file changed during a backup that did not verify (`backup_changed`).
+    (
+        "changedDocuments",
+        "Documents on the tablet changed during the backup.",
+    ),
+    (
+        "changedSearchIndex",
+        "The tablet's search index changed during the backup. The tablet updates it in the background after it is used.",
+    ),
+    (
+        "changedSettings",
+        "The tablet's settings changed during the backup.",
+    ),
+    (
+        "changedOther",
+        "Other files on the tablet changed during the backup.",
+    ),
 ];
 
 /// Every message id, in table order. `tst_device.qml` mirrors this list and compares each text
@@ -178,6 +196,10 @@ pub const MESSAGE_IDS: &[&str] = &[
     "keyringNotChanged",
     "busy",
     "withdrawalsFull",
+    "changedDocuments",
+    "changedSearchIndex",
+    "changedSettings",
+    "changedOther",
 ];
 
 /// The values of each view field that holds an id.
@@ -199,7 +221,14 @@ const BACKUP_STATES: [&str; 6] = [
     "failed",
     "incomplete",
 ];
-const BACKUP_PHASES: [&str; 4] = ["", "hashing", "copying", "verifying"];
+const BACKUP_PHASES: [&str; 5] = ["", "hashing", "copying", "verifying", "recopying"];
+/// The `changed…` message ids `backup_changed` may hold, in `FileKind` order.
+const CHANGED_IDS: [&str; 4] = [
+    "changedDocuments",
+    "changedSearchIndex",
+    "changedSettings",
+    "changedOther",
+];
 
 /// What `DeviceController` shows. `Default` is the empty view; a [`DeviceCore`] starts from
 /// `idle`, `notChecked` and `idle`. `Debug` leaves out the address, the banners, the fingerprints
@@ -232,7 +261,8 @@ pub struct DeviceView {
     pub message: &'static str,
     /// `idle`, `estimating`, `running`, `verified`, `failed` or `incomplete`.
     pub backup_state: &'static str,
-    /// `""`, `hashing`, `copying` or `verifying`.
+    /// `""`, `hashing`, `copying`, `verifying` or `recopying` (files that changed while they were
+    /// copied are hashed on the tablet and copied again).
     pub backup_phase: &'static str,
     /// Bytes done in the current phase (the whole phase once a backup finished).
     pub backup_done: u64,
@@ -240,6 +270,10 @@ pub struct DeviceView {
     pub backup_total: u64,
     /// The folder of the backup that finished (verified or not), else `""`.
     pub backup_path: String,
+    /// What kind of file changed during the backup that finished, one message id per kind
+    /// (`changedDocuments`, `changedSearchIndex`, `changedSettings`, `changedOther`, in that
+    /// order); empty while a backup runs and after one in which nothing changed.
+    pub backup_changed: Vec<&'static str>,
     /// Every backup folder under the backup folder, newest first (at most [`MAX_BACKUPS`]).
     pub backups: Vec<BackupSummary>,
     /// Backups that ended (`verified`, `failed` or `incomplete`, a refused start included) since
@@ -274,6 +308,7 @@ impl fmt::Debug for DeviceView {
             .field("backup_done", &self.backup_done)
             .field("backup_total", &self.backup_total)
             .field("backup_path", &redacted(&self.backup_path))
+            .field("backup_changed", &self.backup_changed)
             .field("backups", &self.backups.len())
             .field("backups_finished", &self.backups_finished)
             .finish()
@@ -535,7 +570,30 @@ fn phase_id(phase: BackupPhase) -> &'static str {
         BackupPhase::Hashing => "hashing",
         BackupPhase::Copying => "copying",
         BackupPhase::Verifying => "verifying",
+        BackupPhase::Recopying => "recopying",
     }
+}
+
+/// The message id that names `kind` when files of that kind changed during a backup.
+fn changed_id(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Documents => "changedDocuments",
+        FileKind::SearchIndex => "changedSearchIndex",
+        FileKind::Settings => "changedSettings",
+        FileKind::Other => "changedOther",
+    }
+}
+
+/// The `changed…` message ids of a finished backup: one per kind of file that changed during it,
+/// in `FileKind` order; none for a backup that ended without a receipt.
+fn changed_ids(result: &Result<BackupReceipt, DeviceError>) -> Vec<&'static str> {
+    let mut kinds = match result {
+        Ok(receipt) => receipt.changed.clone(),
+        Err(_) => Vec::new(),
+    };
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds.into_iter().map(changed_id).collect()
 }
 
 /// The keyring key of the password for the tablet with `fingerprint`.
@@ -830,6 +888,7 @@ impl DeviceCore {
             v.backup_done = 0;
             v.backup_total = 0;
             v.backup_path.clear();
+            v.backup_changed.clear();
             v.message = "";
         });
         tracing::info!(backup = "estimating", "tablet backup");
@@ -1735,11 +1794,23 @@ impl DeviceCore {
     /// Ends the backup asked for: shows `state` and `message` (and the folder of a backup that has
     /// a receipt), counts it in `backups_finished`, then frees its cancel slot.
     fn end_backup(&self, state: &'static str, message: &'static str, path: Option<String>) {
+        self.end_backup_with(state, message, path, Vec::new());
+    }
+
+    /// `end_backup`, also showing which kinds of file changed during the backup (`changed`).
+    fn end_backup_with(
+        &self,
+        state: &'static str,
+        message: &'static str,
+        path: Option<String>,
+        changed: Vec<&'static str>,
+    ) {
         // The end is shown (and `on_change` told) before the slot frees, so a Backup asked for
         // next can never have its `estimating` overwritten by this end.
         self.update(|v| {
             v.backup_state = state;
             v.message = message;
+            v.backup_changed = changed;
             if let Some(path) = path {
                 v.backup_path = path;
                 v.backup_done = v.backup_total;
@@ -1752,10 +1823,13 @@ impl DeviceCore {
     /// Shows how a backup ended, then lists the backups again.
     fn finish_backup(self: &Arc<Self>, result: Result<BackupReceipt, DeviceError>) {
         let (state, message) = backup_outcome(&result);
+        let changed = changed_ids(&result);
         match &result {
             Ok(receipt) => tracing::info!(
                 backup = state,
                 mismatches = receipt.mismatches.len(),
+                recopied = receipt.recopied,
+                changed = ?changed,
                 "tablet backup ended"
             ),
             Err(DeviceError::Refused { template }) => {
@@ -1772,7 +1846,7 @@ impl DeviceCore {
         let path = result
             .ok()
             .map(|receipt| receipt.path.to_string_lossy().into_owned());
-        self.end_backup(state, message, path);
+        self.end_backup_with(state, message, path, changed);
         self.refresh_backups();
     }
 }
@@ -1845,7 +1919,8 @@ pub fn backup_signals(shown: u64, now: u64) -> u64 {
 /// each optional; unknown fields are ignored, and so is an id field whose value is not one of its
 /// ids. `message` goes through the message table (an unknown id clears it). `candidates` is an
 /// array of `{address, banner, foundBy}` (at most [`MAX_CANDIDATES`]). `backupsFinished` sets the
-/// finished-backup counter (a test fires `backupFinished` by raising it).
+/// finished-backup counter (a test fires `backupFinished` by raising it). `backupChanged` is an
+/// array of `changed…` message ids (others are dropped; kept in their table order).
 pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     use serde_json::Value;
     let Some(fields) = json.as_object() else {
@@ -1899,6 +1974,13 @@ pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     }
     if let Some(v) = fields.get("backupsFinished").and_then(Value::as_u64) {
         view.backups_finished = v;
+    }
+    if let Some(list) = fields.get("backupChanged").and_then(Value::as_array) {
+        view.backup_changed = CHANGED_IDS
+            .iter()
+            .copied()
+            .filter(|id| list.iter().any(|v| v.as_str() == Some(*id)))
+            .collect();
     }
     match fields.get("infoReadMs") {
         Some(Value::Null) => view.info_read_ms = None,
@@ -2097,6 +2179,8 @@ mod tests {
             } else {
                 vec!["x".to_owned()]
             },
+            recopied: 0,
+            changed: Vec::new(),
         };
         assert_eq!(backup_outcome(&Ok(receipt(true))), ("verified", ""));
         assert_eq!(backup_outcome(&Ok(receipt(false))), ("failed", "mismatch"));
@@ -2125,6 +2209,46 @@ mod tests {
         ] {
             assert_eq!(backup_outcome(&Err(other)), ("failed", "backupFailed"));
         }
+    }
+
+    /// A finished backup names each kind of file that changed during it once, in `FileKind`
+    /// order, with its own message; a backup that ended without a receipt names none. Every id
+    /// is in the message table.
+    #[test]
+    fn the_kinds_of_file_that_changed_map_to_their_messages() {
+        let receipt = |changed: Vec<FileKind>| {
+            Ok(BackupReceipt {
+                path: PathBuf::from("/nonexistent/backup"),
+                verified: changed.is_empty(),
+                files: 3,
+                bytes: 3,
+                mismatches: Vec::new(),
+                recopied: 2,
+                changed,
+            })
+        };
+        assert!(changed_ids(&receipt(Vec::new())).is_empty());
+        assert_eq!(
+            changed_ids(&receipt(vec![FileKind::SearchIndex])),
+            ["changedSearchIndex"]
+        );
+        assert_eq!(
+            changed_ids(&receipt(vec![
+                FileKind::Other,
+                FileKind::Documents,
+                FileKind::Settings,
+                FileKind::Documents,
+                FileKind::SearchIndex,
+            ])),
+            CHANGED_IDS
+        );
+        assert!(changed_ids(&Err(DeviceError::Interrupted)).is_empty());
+        for id in CHANGED_IDS {
+            assert!(MESSAGE_IDS.contains(&id), "{id}");
+            assert!(!message_text(id, "").is_empty(), "{id}");
+        }
+        assert_eq!(phase_id(BackupPhase::Recopying), "recopying");
+        assert!(BACKUP_PHASES.contains(&"recopying"));
     }
 
     #[test]
@@ -2290,6 +2414,7 @@ mod tests {
                 "backupTotal": 200,
                 "backupsFinished": 3,
                 "backupPath": "/nonexistent/b",
+                "backupChanged": ["changedOther", "bogus", "changedSearchIndex", 3],
                 "infoReadMs": 7,
                 "candidates": [
                     { "address": "192.0.2.40", "banner": "SSH-2.0-dropbear_2099.1", "foundBy": "lanScan" },
@@ -2316,6 +2441,11 @@ mod tests {
         assert_eq!((view.backup_done, view.backup_total), (50, 200));
         assert_eq!(view.backups_finished, 3);
         assert_eq!(view.backup_path, "/nonexistent/b");
+        assert_eq!(
+            view.backup_changed,
+            ["changedSearchIndex", "changedOther"],
+            "only changed… ids, in table order"
+        );
         assert_eq!(view.info_read_ms, Some(7));
         assert_eq!(view.candidates.len(), 2);
         assert_eq!(view.candidates[0].found_by, "lanScan");
