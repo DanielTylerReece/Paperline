@@ -180,6 +180,13 @@ mod tests {
 
     #[test]
     fn an_encrypted_document_needs_its_password_every_time_and_is_never_cached() {
+        // A pool started and dropped first: its start builds MuPDF's AES tables once (G15), ahead
+        // of this thread's AES use (G47).
+        drop(crate::pool::RenderPool::new(
+            1,
+            0,
+            crossbeam_channel::bounded(1).0,
+        ));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("locked.pdf");
         std::fs::write(&p, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();

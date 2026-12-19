@@ -42,9 +42,20 @@ pub fn account(root: &Path) -> AccountPaths {
     Paths::for_tests(root).account_dir(&AccountKey::derive("https://sync.example.test", "reader"))
 }
 
+/// Starts and drops one render pool on the calling thread. `RenderPool::new` prepares MuPDF's
+/// lazily built global state once per process (G15), the AES tables included, and every thread
+/// that starts a pool waits for that preparation; so the AES that this thread then uses
+/// (`pl_testkit::pdf::encrypted_pdf`, an encrypted open) comes after it. Without it two test
+/// threads that build the library at once both build the AES tables, and ThreadSanitizer reports
+/// them in the nightly `tsan` job (G47).
+pub fn prepare_mupdf() {
+    drop(RenderPool::new(1, 0, crossbeam_channel::bounded(1).0));
+}
+
 /// E10's synthetic library: two notebooks, two PDFs (the second encrypted with [`PASSWORD`]) and
-/// one EPUB with its generated PDF, in that order.
+/// one EPUB with its generated PDF, in that order. Prepares MuPDF first ([`prepare_mupdf`]).
 pub fn library(seed: u64) -> Vec<FixtureDoc> {
+    prepare_mupdf();
     let pdfs = std::cell::Cell::new(0_u32);
     pl_format::fixtures::library(
         seed,
@@ -250,7 +261,9 @@ impl Rig {
 
     /// The library for `seed`, then `extra` (all downloaded; their seeds must not be `seed` to
     /// `seed + 5`, which the library's own documents use: one document id twice is refused).
+    /// Prepares MuPDF first ([`prepare_mupdf`]).
     pub fn with(seed: u64, extra: Vec<FixtureDoc>) -> Rig {
+        prepare_mupdf();
         let root = tempfile::tempdir().unwrap();
         let paths = account(root.path());
         let store = StoreHandle::open(&paths).unwrap();

@@ -196,8 +196,10 @@ fn info_and_a_far_page_tile_stay_cheap_at_2400_pages() {
 #[test]
 fn a_password_pdf_asks_once_and_renders_after_the_right_password() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write(&dir, "lock.pdf", pdf::encrypted_pdf("synthetic-pass", 1));
+    // The pool before encrypted_pdf: starting it builds MuPDF's AES tables once (G15), ahead of
+    // this thread's AES use (G47).
     let (pool, rx) = pool(3);
+    let path = write(&dir, "lock.pdf", pdf::encrypted_pdf("synthetic-pass", 1));
     pool.open(DOC, path.clone(), None);
     next(&rx, |ev| {
         matches!(ev, RenderEvent::NeedsPassword { doc } if doc == DOC).then_some(())
@@ -383,8 +385,8 @@ fn pressure_pauses_prefetch_work_and_normal_resumes_it() {
 #[test]
 fn a_locked_document_answers_info_with_password_and_a_missing_file_with_an_error() {
     let dir = tempfile::tempdir().unwrap();
+    let (pool, rx) = pool(2); // before encrypted_pdf (G47), as above
     let path = write(&dir, "lock.pdf", pdf::encrypted_pdf("synthetic-pass", 1));
-    let (pool, rx) = pool(2);
     pool.open(DOC, path, None);
     next(&rx, |ev| {
         matches!(ev, RenderEvent::NeedsPassword { doc } if doc == DOC).then_some(())

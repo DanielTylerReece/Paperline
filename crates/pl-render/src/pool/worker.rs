@@ -681,6 +681,7 @@ mod tests {
 
     #[test]
     fn a_wrong_password_leaves_the_document_locked_and_the_right_one_unlocks_it() {
+        prepare_mupdf(); // the AES tables before this thread's AES use (G47)
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock.pdf");
         std::fs::write(&path, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();
@@ -731,6 +732,10 @@ mod tests {
 
     #[test]
     fn preparing_holds_the_creation_lock_builds_the_shared_state_and_keeps_mupdf_off_the_caller() {
+        // The process's own preparation first, on this thread, so the AES warm-up of the local
+        // preparation below is never the process's first AES use (G47). The checks are all
+        // about the scoped thread, which this call leaves untouched.
+        prepare_mupdf();
         let ready = Once::new();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -777,6 +782,9 @@ mod tests {
 
     #[test]
     fn the_aes_warm_up_writes_its_probe_aes_encrypted_so_the_key_schedule_ran() {
+        // The process's preparation first (G47): the probe proves the key schedule ran, whoever
+        // built the tables.
+        prepare_mupdf();
         assert!(
             build_aes_tables().unwrap(),
             "the warm-up's PDF holds the probe as an AESV2 string"
