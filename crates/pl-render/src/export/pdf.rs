@@ -857,8 +857,11 @@ impl Overlay {
     }
 
     /// An image asset on the parallelogram of its quad's first three corners, as the device path
-    /// draws it. One that does not decode, or has a corner beyond [`COORD_LIMIT`], is left out
-    /// (debug log); one over [`MAX_IMAGE_PX`] is left out, counted and logged with its size only.
+    /// draws it. Only a PNG or JPEG is decoded: an asset that does not begin with the PNG signature
+    /// or the JPEG start is refused by its first bytes and never reaches MuPDF (G52). One refused so
+    /// or that does not decode is left out and counted in `undecodable_images` (debug log); one with
+    /// a corner beyond [`COORD_LIMIT`] is left out (debug log); one over [`MAX_IMAGE_PX`] is left
+    /// out, counted and logged with its size only.
     fn image(
         &mut self,
         out: &mut PdfDocument,
@@ -868,6 +871,11 @@ impl Overlay {
         let near = |v: f32| f64::from(v.abs()) <= COORD_LIMIT;
         if !quad.iter().flatten().all(|&v| near(v)) {
             tracing::debug!("image placement outside the drawable range; not drawn");
+            return Ok(());
+        }
+        if !asset::is_png_or_jpeg(png) {
+            self.stats.undecodable_images += 1;
+            tracing::debug!("image asset is neither PNG nor JPEG; not decoded or drawn");
             return Ok(());
         }
         let Ok(image) = Image::from_bytes(png) else {
@@ -1606,5 +1614,61 @@ mod tests {
             assert!(p.len() <= MAX_PASSWORD_BYTES, "MuPDF stores it whole");
         }
         assert_ne!(*a, *b, "fresh every time");
+    }
+
+    #[test]
+    fn an_image_neither_png_nor_jpeg_is_left_out_and_counted() {
+        // A 2 × 2 binary PPM (P6), which MuPDF reads, and the same pixels as a PNG.
+        let pixels = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend(pixels);
+        let image = Image::from_bytes(&ppm).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 2), "MuPDF reads it");
+        let png = {
+            let rgb = mupdf::Colorspace::device_rgb();
+            let mut pix = mupdf::Pixmap::new_with_w_h(&rgb, 2, 2, false).unwrap();
+            let stride = usize::try_from(pix.stride()).unwrap();
+            for (y, row) in pixels.chunks(6).enumerate() {
+                pix.samples_mut()[y * stride..y * stride + 6].copy_from_slice(row);
+            }
+            let mut png = Vec::new();
+            pix.write_to(&mut png, mupdf::ImageFormat::PNG).unwrap();
+            png
+        };
+        // The overlay of a 200 × 200 unit note page placing `bytes`: what it counted, and the
+        // image XObjects it added.
+        let overlay_of = |bytes: &[u8]| {
+            let k = 72.0 / 226.0;
+            let quad = [[-60.0, 40.0], [60.0, 40.0], [60.0, 160.0], [-60.0, 160.0]];
+            let vp = VectorPage {
+                size_pt: (200.0 * k, 200.0 * k),
+                size_units: (200.0, 200.0),
+                to_pt: [k, 0.0, 0.0, k, 100.0 * k, 0.0],
+                items: vec![
+                    VItem::Paper,
+                    VItem::Layer(LayerItems {
+                        index: 0,
+                        items: vec![LayerItem::Image {
+                            quad,
+                            png: std::sync::Arc::from(bytes),
+                        }],
+                    }),
+                ],
+                truncated: false,
+            };
+            let mut out = PdfDocument::new();
+            let pg = out.new_page((vp.size_pt.0, vp.size_pt.1)).unwrap();
+            let mut copies = ResourceCopies::new(COPY_BUDGET);
+            let mut overlay = Overlay::new(&vp, &pg, &mut copies).unwrap();
+            let set = crate::vector::FontSet::default();
+            overlay.draw(&mut out, &mut Fonts::new(&set), &vp).unwrap();
+            (overlay.stats, overlay.images.len())
+        };
+        let (stats, images) = overlay_of(&ppm);
+        assert_eq!(images, 0, "not drawn");
+        assert_eq!(stats.undecodable_images, 1, "{stats:?}");
+        // Positive control: the PNG is drawn.
+        let (stats, images) = overlay_of(&png);
+        assert_eq!((images, stats.undecodable_images), (1, 0));
     }
 }

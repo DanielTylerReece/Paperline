@@ -19,13 +19,13 @@
 //! its own `CACHEDIR.TAG` in it; any other directory is left untouched and thumbnails stay in
 //! memory. Directories are created mode 0700 and files 0600 (spec §8.2). Each file is written as a
 //! uniquely named `.part` and renamed into place, and carries its key and size in a private PNG
-//! chunk, so a file that is not exactly the thumbnail its name says (corrupt, truncated, another
-//! key's or size's) is deleted and is a miss. Only complete, exact drawings are written: an
-//! `approximated` render, or one larger than a shard's share of the disk budget, stays in memory;
-//! a render whose inputs are not those its key describes (a `.rm` or image asset not yet fetched)
-//! is returned and cached nowhere, so it never stands in for the complete picture. The directory
-//! holds at most [`THUMB_DISK_BUDGET`], least recently used thumbnails deleted first, by passes on
-//! a background thread (`disk`).
+//! chunk, so a file that is not exactly the thumbnail its name says (not a PNG by its signature,
+//! which is then never decoded; corrupt, truncated, another key's or size's) is deleted and is a
+//! miss. Only complete, exact drawings are written: an `approximated` render, or one larger than a
+//! shard's share of the disk budget, stays in memory; a render whose inputs are not those its key
+//! describes (a `.rm` or image asset not yet fetched) is returned and cached nowhere, so it never
+//! stands in for the complete picture. The directory holds at most [`THUMB_DISK_BUDGET`], least
+//! recently used thumbnails deleted first, by passes on a background thread (`disk`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -60,6 +60,7 @@ use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::error::RenderError;
+use crate::export::asset::PNG_SIGNATURE;
 use crate::export::raster::MAX_RASTER_PIXELS;
 use crate::export::{ExportPage, RgbaImage, render_page_cpu};
 use crate::geom::{Background, PageDescriptor, TemplateRef};
@@ -199,12 +200,12 @@ impl Thumbnailer {
 
     /// The thumbnail `key` from memory, else from its file on disk (then kept in memory); `None`
     /// when neither has it. Never renders. A file whose contents are not exactly this thumbnail (not
-    /// a PNG, over the size limit, without this key's identity chunk, or not of the size that
-    /// chunk records) is deleted, in Paperline's own cache directory only, and is a miss (logged at
-    /// debug level without its path), so the caller makes it again. A file that cannot be read for
-    /// another reason (permissions, too many open files) is a miss and is kept. A disk hit sets the
-    /// file's modification time to now when it is more than a day off, so eviction keeps what is
-    /// used.
+    /// a PNG by its signature, which is then never decoded; over the size limit, without this key's
+    /// identity chunk, or not of the size that chunk records) is deleted, in Paperline's own cache
+    /// directory only, and is a miss (logged at debug level without its path), so the caller makes
+    /// it again. A file that cannot be read for another reason (permissions, too many open files) is
+    /// a miss and is kept. A disk hit sets the file's modification time to now when it is more than
+    /// a day off, so eviction keeps what is used.
     ///
     /// Reads and decodes a file on the caller's thread with MuPDF's shared context: call it on a
     /// background thread, never on the GUI thread.
@@ -756,10 +757,16 @@ fn encode_png(image: &RgbaImage, id: &Hash) -> Result<Vec<u8>, RenderError> {
 }
 
 /// `bytes` decoded by MuPDF as an opaque RGBA image, if they are exactly the thumbnail with key
-/// hash `id`, `width` pixels across: an identity chunk naming `id`, `width` and a height, a PNG
-/// header of that size (read before any pixel is decoded, at most 36 Mi pixels), and RGB pixels of
-/// that size.
+/// hash `id`, `width` pixels across: the PNG signature, an identity chunk naming `id`, `width` and
+/// a height, a PNG header of that size (read before any pixel is decoded, at most 36 Mi pixels),
+/// and RGB pixels of that size. Bytes without the PNG signature are never decoded (G52): the cache
+/// directory is writable by the user, and MuPDF picks its decoder by the first bytes, so a file
+/// with the right identity chunk could otherwise reach another decoder (a TIFF's 8-byte header fits
+/// before the chunks).
 fn decode_png(bytes: &[u8], id: &Hash, width: u32) -> Option<RgbaImage> {
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return None;
+    }
     let (named, w, h) = identity(bytes)?;
     if named != *id || w != width || w == 0 || h == 0 {
         return None;
@@ -1036,6 +1043,75 @@ mod tests {
             0xCBF4_3926,
             "the CRC-32 check value"
         );
+    }
+
+    /// A cache file of `w × h` RGB pixels `rgb` with the identity chunk of `id` that is a TIFF, not
+    /// a PNG: the TIFF header's 8 bytes point into the first "chunk", which holds the TIFF's
+    /// directory and pixels; the identity chunk and `IEND` follow, and MuPDF's TIFF reader ignores
+    /// them.
+    fn tiff_in_chunks(id: &Hash, w: u16, h: u16, rgb: &[u8]) -> Vec<u8> {
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        // The first chunk's data starts after the header and the chunk's length and type.
+        let ifd = 16_u32;
+        let tags = [
+            (256, SHORT, u32::from(w)),                     // width
+            (257, SHORT, u32::from(h)),                     // height
+            (258, SHORT, 8),                                // bits per sample
+            (259, SHORT, 1),                                // no compression
+            (262, SHORT, 2),                                // RGB
+            (273, LONG, ifd + 2 + 12 * 9 + 4),              // strip offset: after the directory
+            (277, SHORT, 3),                                // samples per pixel
+            (278, SHORT, u32::from(h)),                     // rows per strip
+            (279, LONG, u32::try_from(rgb.len()).unwrap()), // strip byte count
+        ];
+        let mut data = u16::try_from(tags.len()).unwrap().to_le_bytes().to_vec();
+        for (tag, kind, value) in tags {
+            data.extend_from_slice(&u16::to_le_bytes(tag));
+            data.extend_from_slice(&kind.to_le_bytes());
+            data.extend_from_slice(&1_u32.to_le_bytes());
+            data.extend_from_slice(&u32::to_le_bytes(value));
+        }
+        data.extend_from_slice(&0_u32.to_le_bytes()); // no next directory
+        data.extend_from_slice(rgb);
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&ifd.to_le_bytes());
+        let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+        };
+        chunk(b"tiFF", &data);
+        chunk(ID_CHUNK, &identity_bytes(id, u32::from(w), u32::from(h)));
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn a_cache_file_that_is_not_a_png_is_never_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(7, 2);
+        let id = key_hash(&k);
+        let rgb = [200, 40, 40, 40, 160, 60, 30, 60, 220, 128, 128, 128];
+        let tiff = tiff_in_chunks(&id, 2, 2, &rgb);
+        assert_eq!(identity(&tiff), Some((id, 2, 2)), "the identity is right");
+        let read = Image::from_bytes(&tiff).unwrap();
+        assert_eq!(
+            (read.width(), read.height(), read.n()),
+            (2, 2, 3),
+            "MuPDF reads it as an RGB TIFF"
+        );
+        let got = decode_png(&tiff, &id, 2);
+        assert!(got.is_none(), "never decoded: {got:?}");
+        // Found in the cache, it is a miss and is deleted.
+        let t = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+        t.keep(k, &Arc::new(image(2, 2, 3)), None);
+        let path = t.file_of(&k);
+        std::fs::write(&path, &tiff).unwrap();
+        let fresh = Thumbnailer::new(dir.path().to_owned(), THUMB_BUDGET);
+        assert!(fresh.get(&k).is_none());
+        assert!(!path.exists(), "deleted");
     }
 
     #[test]

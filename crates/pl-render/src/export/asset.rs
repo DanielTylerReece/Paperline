@@ -7,6 +7,15 @@
 //! does), and then draws the image 1:1 with `fill_image` into a DeviceRGB pixmap with alpha: the
 //! draw device converts the image's own colour space (an ICC profile, CMYK, 16 bits per
 //! component) to DeviceRGB exactly as it does when the raster draws the image on a page.
+//!
+//! Only PNG and JPEG reach MuPDF (G52). A notebook's assets come from the tablet or the cloud, so
+//! they are hostile input, and MuPDF picks its decoder by an image's first bytes, whatever the
+//! caller expects: besides PNG and JPEG it reads JPEG 2000, JBIG2, TIFF, PSD, BMP, GIF, JPEG XR and
+//! PNM. The tablet writes only PNG and JPEG assets, so an asset that does not begin with the PNG
+//! signature or the JPEG start (`is_png_or_jpeg`) is refused by its first bytes and never decoded:
+//! not here, not by the export's damage check (`damaged`), and not where the CPU raster, the SVG
+//! and the PDF export draw it (they count it as an image that does not decode, so an export says it
+//! is incomplete).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,6 +41,20 @@ use crate::vector::device::MAX_IMAGE_PX;
 /// out).
 pub const MAX_ASSET_PIXELS: u64 = MAX_IMAGE_PX;
 
+/// The PNG signature: the first 8 bytes of every PNG.
+pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The first 3 bytes of every JPEG: its start-of-image marker `FF D8` and the `FF` of the marker
+/// that follows.
+const JPEG_START: [u8; 3] = [0xFF, 0xD8, 0xFF];
+
+/// Whether `bytes` begin with the whole PNG signature or the JPEG start: the only image assets the
+/// tablet writes, and the only bytes Paperline hands to MuPDF's image decoders (G52). Anything
+/// else, however MuPDF would read it, is refused by these bytes and never decoded.
+pub(crate) fn is_png_or_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&PNG_SIGNATURE) || bytes.starts_with(&JPEG_START)
+}
+
 /// What [`decode_asset`] made of an image asset.
 #[derive(Debug)]
 pub enum DecodedAsset {
@@ -44,14 +67,21 @@ pub enum DecodedAsset {
         /// Height in pixels.
         height: u32,
     },
-    /// MuPDF does not read it as an image, or drawing it failed.
+    /// It is not a PNG or JPEG by its first bytes (never decoded), MuPDF does not read it as an
+    /// image, or drawing it failed.
     NotAnImage,
 }
 
-/// Decodes an image asset (PNG or JPEG, as a page places it) to premultiplied RGBA, at most
-/// `max_pixels` pixels (held to [`MAX_ASSET_PIXELS`]). Runs on the caller's thread with MuPDF's
-/// per-thread context: call it on a worker pool, never on the GUI or render thread.
+/// Decodes an image asset to premultiplied RGBA, at most `max_pixels` pixels (held to
+/// [`MAX_ASSET_PIXELS`]). Only a PNG or JPEG is decoded: an asset that does not begin with the PNG
+/// signature or the JPEG start is refused by its first bytes and never reaches MuPDF
+/// (`NotAnImage`). Runs on the caller's thread with MuPDF's per-thread context: call it on a worker
+/// pool, never on the GUI or render thread.
 pub fn decode_asset(bytes: &[u8], max_pixels: u64) -> DecodedAsset {
+    if !is_png_or_jpeg(bytes) {
+        tracing::debug!("image asset is neither PNG nor JPEG; not decoded");
+        return DecodedAsset::NotAnImage;
+    }
     let Ok(image) = Image::from_bytes(bytes) else {
         return DecodedAsset::NotAnImage;
     };
@@ -73,24 +103,25 @@ pub fn decode_asset(bytes: &[u8], max_pixels: u64) -> DecodedAsset {
 
 /// Whether an image asset has the header of an image but not all of its pixels: MuPDF cannot decode
 /// it, or it ends early and MuPDF draws the part that is there without an error (E15 round 3 review
-/// M3). One without even a header, or over the per-image cap, is not decoded here: the drawing
-/// counts those (`ReplayStats`).
+/// M3). Only a PNG or JPEG is decoded here: one that is not one by its first bytes (`false`, never
+/// decoded), one without even a header, or one over the per-image cap is counted by the drawing
+/// instead (`ReplayStats`).
 ///
 /// Not found: pixels damaged inside a JPEG that has its end marker (its decoder guesses them and
-/// only warns, and MuPDF's Rust interface does not pass warnings on), and a file of another format
-/// than PNG and JPEG that ends early (the tablet writes none).
+/// only warns, and MuPDF's Rust interface does not pass warnings on).
 pub(crate) fn damaged(bytes: &[u8]) -> bool {
-    Image::from_bytes(bytes).is_ok_and(|image| {
-        u64::from(image.width()) * u64::from(image.height()) <= MAX_ASSET_PIXELS
-            && (image.to_pixmap().is_err() || ends_early(bytes))
-    })
+    is_png_or_jpeg(bytes)
+        && Image::from_bytes(bytes).is_ok_and(|image| {
+            u64::from(image.width()) * u64::from(image.height()) <= MAX_ASSET_PIXELS
+                && (image.to_pixmap().is_err() || ends_early(bytes))
+        })
 }
 
 /// Whether a PNG has fewer rows than its header says, or a JPEG no end marker.
 fn ends_early(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"\x89PNG") {
+    if bytes.starts_with(&PNG_SIGNATURE) {
         png_ends_early(bytes)
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+    } else if bytes.starts_with(&JPEG_START) {
         jpeg_ends_early(bytes)
     } else {
         false
@@ -289,6 +320,57 @@ mod tests {
         chunk(&mut out, b"IDAT", &zlib(&raw));
         chunk(&mut out, b"IEND", &[]);
         out
+    }
+
+    /// A binary PPM (`P6`) of `w × h` pixels from `px(x, y)`: an image MuPDF reads that is neither
+    /// PNG nor JPEG.
+    fn ppm(w: u32, h: u32, px: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                out.extend(px(x, y));
+            }
+        }
+        out
+    }
+
+    /// A Windows BMP (`BITMAPINFOHEADER`) of `w × h` pixels: `bits` per pixel, `compression`, and
+    /// `data` as its pixel data (rows bottom-up, each padded to 4 bytes).
+    fn bmp(w: i32, h: i32, bits: u16, compression: u32, data: &[u8]) -> Vec<u8> {
+        let size = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
+        let mut out = b"BM".to_vec();
+        out.extend(size(54 + data.len())); // file size
+        out.extend([0; 4]); // reserved
+        out.extend(54_u32.to_le_bytes()); // pixel data offset
+        out.extend(40_u32.to_le_bytes()); // info header size
+        out.extend(w.to_le_bytes());
+        out.extend(h.to_le_bytes());
+        out.extend(1_u16.to_le_bytes()); // planes
+        out.extend(bits.to_le_bytes());
+        out.extend(compression.to_le_bytes());
+        out.extend(size(data.len()));
+        out.extend([0; 16]); // resolution and palette counts
+        out.extend(data);
+        out
+    }
+
+    /// A 24-bit BMP of `w × h` pixels from `px(x, y)`.
+    fn bmp24(w: u32, h: u32, px: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for y in (0..h).rev() {
+            for x in 0..w {
+                let [r, g, b] = px(x, y);
+                data.extend([b, g, r]);
+            }
+            data.resize(data.len().next_multiple_of(4), 0);
+        }
+        bmp(
+            i32::try_from(w).unwrap(),
+            i32::try_from(h).unwrap(),
+            24,
+            0,
+            &data,
+        )
     }
 
     /// A v2 display RGB profile: sRGB's D50 primaries and a gamma 1.0 curve on every channel, so a
@@ -598,5 +680,96 @@ mod tests {
             decode_asset(b"not an image", u64::MAX),
             DecodedAsset::NotAnImage
         ));
+    }
+
+    /// The block colours of [`COLOURS`] as 8-bit pixels.
+    fn block_rgb(x: u32, y: u32) -> [u8; 3] {
+        COLOURS[(y / 16 * 2 + x / 16) as usize].map(|v| u8::try_from(v).unwrap())
+    }
+
+    #[test]
+    fn an_asset_neither_png_nor_jpeg_is_never_decoded() {
+        for (what, bytes) in [
+            ("PPM", ppm(32, 32, block_rgb)),
+            ("BMP", bmp24(32, 32, block_rgb)),
+        ] {
+            // MuPDF reads it: it picks its decoder by the first bytes.
+            let image = Image::from_bytes(&bytes).unwrap();
+            assert_eq!((image.width(), image.height()), (32, 32), "{what}");
+            let got = decode_asset(&bytes, MAX_ASSET_PIXELS);
+            assert!(matches!(got, DecodedAsset::NotAnImage), "{what}: {got:?}");
+        }
+        // Positive control: the same pixels as a PNG decode.
+        let png = png(32, 32, 8, 2, &[], block_of(&COLOURS));
+        assert_eq!(decoded_at(&decoded(&png), 24, 8), [200, 40, 40, 255]);
+    }
+
+    #[test]
+    fn damaged_never_decodes_an_image_neither_png_nor_jpeg() {
+        // A BMP that wraps a "PNG" that is not one: MuPDF reads its header, then fails its pixels.
+        // `damaged` would say so if it decoded it.
+        let wrapped = bmp(2, 2, 0, 5, b"no PNG in here, only bytes");
+        let image = Image::from_bytes(&wrapped).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 2));
+        assert!(image.to_pixmap().is_err(), "MuPDF fails its pixels");
+        assert!(!damaged(&wrapped), "never decoded");
+        assert!(!damaged(&ppm(2, 2, |_, _| [9, 9, 9])));
+        // Positive control: a PNG whose header promises 32 rows and whose data holds 16 is damaged.
+        let mut ihdr = 32_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&32_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut short = PNG_SIGNATURE.to_vec();
+        chunk(&mut short, b"IHDR", &ihdr);
+        chunk(&mut short, b"IDAT", &zlib(&[0; 16 * (1 + 32 * 3)]));
+        chunk(&mut short, b"IEND", &[]);
+        assert!(Image::from_bytes(&short).is_ok(), "its header reads");
+        assert!(damaged(&short));
+        assert!(!damaged(&png(32, 32, 8, 2, &[], block_of(&COLOURS))));
+    }
+
+    #[test]
+    fn only_a_png_signature_or_a_jpeg_start_passes() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        for (what, bytes, passes) in [
+            ("PNG signature", &png[..], true),
+            (
+                "PNG signature and more",
+                &b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..],
+                true,
+            ),
+            ("JPEG start", &[0xFF, 0xD8, 0xFF][..], true),
+            (
+                "JPEG start and more",
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10][..],
+                true,
+            ),
+            ("empty", &[][..], false),
+            ("1 byte", &[0x89][..], false),
+            ("4 bytes of a PNG signature", &png[..4], false),
+            ("7 bytes of a PNG signature", &png[..7], false),
+            (
+                "a PNG signature's last byte wrong",
+                &b"\x89PNG\r\n\x1a\r"[..],
+                false,
+            ),
+            ("FF D8 without its third byte", &[0xFF, 0xD8][..], false),
+            ("FF D8 then not FF", &[0xFF, 0xD8, 0x00, 0xE0][..], false),
+            ("BMP", &b"BM\x36\0\0\0\0\0"[..], false),
+            ("GIF", &b"GIF89a"[..], false),
+            ("TIFF, little-endian", &b"II*\0"[..], false),
+            ("TIFF, big-endian", &b"MM\0*"[..], false),
+            (
+                "JPEG 2000",
+                &[0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20][..],
+                false,
+            ),
+            ("JPEG 2000 codestream", &[0xFF, 0x4F, 0xFF, 0x51][..], false),
+            ("JBIG2", &[0x97, 0x4A, 0x42, 0x32][..], false),
+            ("PSD", &b"8BPS"[..], false),
+            ("PNM", &b"P6"[..], false),
+            ("JPEG XR", &b"II\xBC"[..], false),
+        ] {
+            assert_eq!(is_png_or_jpeg(bytes), passes, "{what}");
+        }
     }
 }
