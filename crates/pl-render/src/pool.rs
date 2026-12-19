@@ -944,9 +944,11 @@ mod tests {
     fn a_reopen_authenticates_again_and_records_fresh_display_lists() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock.pdf");
-        std::fs::write(&path, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();
         let (tx, rx) = bounded(64);
+        // The pool before encrypted_pdf: starting it builds MuPDF's AES tables once (G15), ahead
+        // of this thread's AES use (G47).
         let pool = RenderPool::new(1, 16 << 20, tx);
+        std::fs::write(&path, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();
         pool.open(
             DocKey(1),
             path,

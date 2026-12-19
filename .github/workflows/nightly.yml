@@ -124,7 +124,7 @@ jobs:
     # and the MuPDF worker pool and thumbnailer (pl-render), and the Qt-free app logic (pl-logic, index CA53: its
     # notifier, sessions and rigs). MuPDF's C code is instrumented too (cc reads CFLAGS_<target>), so its locks are
     # seen. pl_bridge is not here: it needs Qt 6.12, which this runner lacks. ci/tsan-suppressions.txt holds the
-    # reports triaged as upstream's (G15, G16); each rule there names the check that removes it.
+    # reports triaged as upstream's (G15, G16, G47); each rule there names the check that removes it.
     timeout-minutes: 120
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -196,6 +196,23 @@ jobs:
               echo "G15 tripwire: the vendored MuPDF has the fix and the G15 rule is gone" ;;
             *) echo "::error::G15 tripwire: cannot read fz_clone_context's memcpy and FZ_LOCK_ALLOC region in $src"; exit 1 ;;
           esac
+      - name: TSan lcms2 D50 tripwire (G47)
+        # ci/tsan-suppressions.txt hides lcms2's cmsD50_xyY race until the lcms2 that MuPDF vendors stops filling a static
+        # on every call. ci/tsan-lcms2-tripwire.sh reads cmsD50_xyY in the locked mupdf-sys and passes only while it is
+        # exactly the racy code that the rule's block describes. Once the race is gone it fails while the rule is still
+        # in the file (delete the rule and rerun this job); on any other reading it fails, because the rule may no longer
+        # be exact (re-read the function against the block). ci.yml's tripwire-tests job runs its branches on every
+        # push. Runs even when an earlier tripwire failed.
+        if: ${{ !cancelled() }}
+        run: ci/tsan-lcms2-tripwire.sh cmsD50_xyY
+      - name: TSan lcms2 gmtime tripwire (G47)
+        # The same for lcms2's _cmsGetTime race (gmtime() under lcms2's context mutex, the copy of glibc's static struct
+        # tm after the unlock). It also reads where the lcms2 build takes its flags from: a mention of HAVE_GMTIME_R or
+        # HAVE_GMTIME_S in mupdf-sys's build.rs or make.rs, MuPDF's Makefile, Makerules, Makethird or Makelists, lcms2's
+        # headers, .cargo/config.toml or this job's environment (cc reads CFLAGS_<target>, which mupdf-sys hands to
+        # MuPDF's make as XCFLAGS) reads as the race gone. Runs even when an earlier tripwire failed.
+        if: ${{ !cancelled() }}
+        run: ci/tsan-lcms2-tripwire.sh _cmsGetTime
       # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
       # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
       # anywhere else (the build host's glibc 2.44 aborts on MuPDF's siglongjmp).

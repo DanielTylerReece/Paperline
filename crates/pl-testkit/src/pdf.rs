@@ -199,6 +199,12 @@ pub fn linked_pdf(seed: u64) -> Vec<u8> {
 }
 
 /// Two text pages encrypted with AES-256; user and owner password are both `password`.
+///
+/// Writing it is AES use, and MuPDF builds its AES tables on the process's first AES use with no
+/// lock. In a test binary the nightly runs under ThreadSanitizer, start a pool first: create (or
+/// start and drop) a `pl_render::pool::RenderPool` on the calling thread before this call. Its
+/// one-time preparation builds the tables (G15); otherwise two test threads that call this at
+/// once race on them (G47).
 pub fn encrypted_pdf(password: &str, seed: u64) -> Vec<u8> {
     let (mut doc, resources) = new_doc();
     let mut rng = Rng(seed);

@@ -295,8 +295,10 @@ fn preparation_problem(
 /// (source/fitz/crypt-aes.c:105-196), and two first uses at once race on `aes_init_done` and the
 /// tables (ThreadSanitizer, the first encrypted PDF opened on idle workers). Writing a tiny
 /// encrypted PDF is the safe API's way in. MuPDF master still builds the tables this way (G15
-/// investigation), so this stays until an upstream MuPDF builds them under a lock or at compile
-/// time (`XYSSL_AES_ROM_TABLES`).
+/// investigation), so this stays until an upstream MuPDF builds them under a lock or ships
+/// constant tables. Building MuPDF with `XYSSL_AES_ROM_TABLES` is not such a fix: in this source
+/// the macro only skips the generation (crypt-aes.c:191-197), and the tables stay zero-initialised
+/// statics with no constant version (:78-96), so AES would run on zeroed tables (G47).
 ///
 /// Returns whether the written PDF holds the probe string AES-encrypted ([`reached_aes`]): the
 /// proof that the key schedule ran. `false` means a mupdf-rs change made the warm-up inert.
@@ -681,6 +683,7 @@ mod tests {
 
     #[test]
     fn a_wrong_password_leaves_the_document_locked_and_the_right_one_unlocks_it() {
+        prepare_mupdf(); // the AES tables before this thread's AES use (G47)
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock.pdf");
         std::fs::write(&path, pl_testkit::pdf::encrypted_pdf("synthetic-pass", 1)).unwrap();
@@ -731,6 +734,10 @@ mod tests {
 
     #[test]
     fn preparing_holds_the_creation_lock_builds_the_shared_state_and_keeps_mupdf_off_the_caller() {
+        // The process's own preparation first, on this thread, so the AES warm-up of the local
+        // preparation below is never the process's first AES use (G47). The checks are all
+        // about the scoped thread, which this call leaves untouched.
+        prepare_mupdf();
         let ready = Once::new();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -777,6 +784,9 @@ mod tests {
 
     #[test]
     fn the_aes_warm_up_writes_its_probe_aes_encrypted_so_the_key_schedule_ran() {
+        // The process's preparation first (G47): the probe proves the key schedule ran, whoever
+        // built the tables.
+        prepare_mupdf();
         assert!(
             build_aes_tables().unwrap(),
             "the warm-up's PDF holds the probe as an AESV2 string"
