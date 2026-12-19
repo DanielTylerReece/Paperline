@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// The portal dialogs (Components below) use ids of this file.
+pragma ComponentBehavior: Bound
 import QtCore
 import QtQuick
 import QtQuick.Dialogs
@@ -46,9 +48,15 @@ Sheet {
     readonly property bool onScreen: dialog.toasts !== null && dialog.toasts.Window.window !== null && dialog.toasts.Window.window.visible
     property bool gone: false
     readonly property bool several: dialog.docIds.length > 1
+    // The save and folder dialogs of the last "Choose…": `fileDialog` and `folderDialog`, or with the XDG desktop portal
+    // ones of their own (G54, dialogFor).
+    property FileDialog saveDialog: fileDialog
+    property FolderDialog folderChooser: folderDialog
 
-    // Opens the form with nothing left over from its last use (E15 review I4).
+    // Opens the form with nothing left over from its last use (E15 review I4), a desktop dialog still up included: its
+    // answer reaches no form (G54 review M5).
     function openFor(docIds: var, pages: var, format: string) {
+        dialog.abandonDialogs();
         dialog.docIds = docIds;
         dialog.pages = pages;
         dialog.pageScope = pages.length > 0 ? "pages" : "document";
@@ -81,15 +89,44 @@ Sheet {
     // Opens the save dialog (one document) or the folder dialog: at the destination already chosen, else in the start
     // folder, the save dialog with the document's name.
     function chooseDestination() {
+        // Pressed again while this form's dialog is up (a double click, or a click beside the desktop's dialog): that
+        // dialog answers, and none opens beside it (G54 review I1).
+        if (dialog.saveDialog.visible || dialog.folderChooser.visible)
+            return;
         if (dialog.several) {
-            folderDialog.currentFolder = DialogPath.url(dialog.dest !== "" ? dialog.dest : dialog.startFolder());
-            folderDialog.open();
+            const chooser = dialog.dialogFor(folderDialog, portalFolderDialog) as FolderDialog;
+            dialog.folderChooser = chooser;
+            chooser.currentFolder = DialogPath.url(dialog.dest !== "" ? dialog.dest : dialog.startFolder());
+            chooser.open();
             return;
         }
         const file = dialog.dest !== "" ? dialog.dest : dialog.startFolder() + "/" + ExportController.suggestedName(dialog.docIds[0] ?? "", dialog.format);
-        fileDialog.currentFolder = DialogPath.url(file.slice(0, file.lastIndexOf("/")) || "/");
-        fileDialog.selectedFile = DialogPath.url(file);
-        fileDialog.open();
+        const save = dialog.dialogFor(fileDialog, portalSaveDialog) as FileDialog;
+        dialog.saveDialog = save;
+        save.currentFolder = DialogPath.url(file.slice(0, file.lastIndexOf("/")) || "/");
+        save.selectedFile = DialogPath.url(file);
+        save.open();
+    }
+
+    // The dialog for this opening (G54): Qt Quick's own `own`, or through the XDG desktop portal a new one made from
+    // `portal`. A new one each time, because Qt 6.12's portal dialog keeps every name its FileDialog was given and
+    // suggests the first (QXdgDesktopPortalFileDialog::selectFile appends, SaveFile sends the first as current_name), so a
+    // second export from one window suggested the first one's name. Qt Quick's own stays one: Qt 6.12 never deletes its
+    // popup (QQuickPlatformFileDialog), so a new one would leave the last one in the window each time.
+    function dialogFor(own: QtObject, portal: Component): QtObject {
+        dialog.abandonDialogs();
+        return FileDialogPortal.inUse() ? portal.createObject(dialog.contentItem) : own;
+    }
+
+    // The portal dialogs of the last opening go, with any answer still to come (G54 review M5). The desktop's dialog of
+    // one still up stays on screen: Qt 6.12's portal dialog cannot close it.
+    function abandonDialogs() {
+        if (dialog.saveDialog !== null && dialog.saveDialog !== fileDialog)
+            dialog.saveDialog.destroy();
+        if (dialog.folderChooser !== null && dialog.folderChooser !== folderDialog)
+            dialog.folderChooser.destroy();
+        dialog.saveDialog = fileDialog;
+        dialog.folderChooser = folderDialog;
     }
 
     // The save dialog answered: `answer` while it showed `folder`. A path typed into its name field is the answer, and
@@ -543,6 +580,35 @@ Sheet {
         fileMode: FileDialog.SaveFile
         nameFilters: [qsTr("%1 files (*.%2)").arg(dialog.format.toUpperCase()).arg(dialog.format)]
         onAccepted: dialog.choose(fileDialog.selectedFile, fileDialog.currentFolder)
+    }
+
+    // A save dialog and a folder dialog for one opening through the XDG desktop portal (dialogFor). Only the form's last
+    // ones are answered: an abandoned one goes later than its answer may come (destroy() waits for the event loop).
+    Component {
+        id: portalSaveDialog
+
+        FileDialog {
+            id: portalSave
+            objectName: "portalSaveDialog"
+            fileMode: FileDialog.SaveFile
+            nameFilters: fileDialog.nameFilters
+            onAccepted: {
+                if (portalSave === dialog.saveDialog)
+                    dialog.choose(portalSave.selectedFile, portalSave.currentFolder);
+            }
+        }
+    }
+    Component {
+        id: portalFolderDialog
+
+        FolderDialog {
+            id: portalFolder
+            objectName: "portalFolderDialog"
+            onAccepted: {
+                if (portalFolder === dialog.folderChooser)
+                    dialog.dest = DialogPath.chosen(portalFolder.selectedFolder, portalFolder.currentFolder);
+            }
+        }
     }
 
     FolderDialog {

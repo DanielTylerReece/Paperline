@@ -135,3 +135,10 @@ function(paperline_add_ui_lint_tests)
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endfunction()
 cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL paperline_add_ui_lint_tests)
+
+# --- Task G54: native file and folder dialogs through the XDG desktop portal (main.cpp asks Qt for the theme) ---
+# Qt D-Bus: portaltheme.cpp asks the session bus whether the portal's FileChooser answers before native dialogs are
+# used (guardPortalFileDialogs). QtGui itself already loads the D-Bus library on Linux.
+find_package(Qt6 6.12 REQUIRED COMPONENTS DBus)
+target_sources(paperline_ui PRIVATE src/portaltheme.h src/portaltheme.cpp)
+target_link_libraries(paperline_ui PRIVATE Qt::DBus)

@@ -2,6 +2,7 @@
 #include <QtCore/QCommandLineOption>
 #include <QtCore/QCommandLineParser>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -13,6 +14,7 @@
 #include <QtCore/QTimer>
 #include <QtCore/QTranslator>
 #include <QtCore/QUrl>
+#include <QtCore/QtEnvironmentVariables>
 #include <QtCore/QtLogging>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
@@ -30,6 +32,7 @@
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "pl_bridge/src/library.cxxqt.h"
 #include "pl_bridge/src/settings.cxxqt.h"
+#include "portaltheme.h"
 #include "singleinstance.h"
 #include "thumbprovider.h"
 #include "windows.h"
@@ -168,7 +171,25 @@ Window {
 
 int main(int argc, char *argv[])
 {
+    // G54: file and folder dialogs are the desktop's own, through the XDG desktop portal, unless
+    // the user chose a platform theme or this is no desktop session (portaltheme.h). Qt picks the
+    // theme while the QGuiApplication is constructed
+    // (QGuiApplicationPrivate::createPlatformIntegration), so the variable is set for that moment
+    // only: programs Paperline starts (xdg-open, a browser) do not inherit it.
+    const bool portalTheme = paperline::wantsPortalTheme(paperline::processEnvironment, argc, argv);
+    if (portalTheme) {
+        qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
+    }
+    // Taken before the theme asks the portal anything: the guard below trusts only an answer that
+    // proves the theme had its own (G54 review M1).
+    const QDeadlineTimer portalDeadline = paperline::portalAnswerDeadline();
     QGuiApplication app(argc, argv);
+    if (portalTheme) {
+        qunsetenv("QT_QPA_PLATFORMTHEME");
+    }
+    // With the portal theme (asked for here or chosen by the user) but no FileChooser to use, file
+    // dialogs are Qt Quick's own (G54 review M2: called here, not left to the static UI library).
+    paperline::guardPortalFileDialogs(portalDeadline);
     QGuiApplication::setApplicationName(QStringLiteral("Paperline"));
     // The Cargo workspace version; CMake checks it against project(VERSION) at configure time.
     QGuiApplication::setApplicationVersion(QStringLiteral(PAPERLINE_VERSION));

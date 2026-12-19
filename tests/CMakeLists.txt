@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # NO_PROXY: the product HTTP client honours the system proxy (pl-sync http.rs), so a test's probe of a loopback port
 # must not reach a proxy configured on the build host (E4 fix round 1, review M4).
-set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;NO_PROXY=*;no_proxy=*")
+# QT_QPA_PLATFORMTHEME set but empty: Qt's default theme for the platform, whatever the developer's shell sets (G54 fix
+# round 1, review M3; main.cpp takes it as the user's choice, so the app never asks for the portal theme either).
+set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=;NO_PROXY=*;no_proxy=*")
 add_subdirectory(qml/seams)
 
 # paperline_qt_test(<name> [BENCH] [GPU]): a QTest executable from cpp/<name>.cpp, linked against the
@@ -83,17 +85,31 @@ paperline_qt_test(tst_canvasinput)                # E13
 paperline_qt_test(tst_canvasinput_bench BENCH)    # E13
 paperline_qt_test(tst_ui_goldens GPU)             # E16 (part 2)
 paperline_qt_test(tst_accessibility)              # E16 (part 2)
+paperline_qt_test(tst_portaltheme)                # G54
+paperline_qt_test(tst_portaltheme_bench BENCH)    # G54
+# tst_portaltheme reads Qt's platform theme (QPA, private headers only, as app/CMakeLists.txt does for paperline_ui; Qt's
+# warning about private API is silenced for this one find_package) and plays a desktop portal on a private session bus
+# (Qt D-Bus, which paperline_ui links too for its FileChooser check).
+block(SCOPE_FOR VARIABLES)
+  set(QT_NO_PRIVATE_MODULE_WARNING ON)
+  find_package(Qt6 REQUIRED COMPONENTS GuiPrivate DBus)
+endblock()
+target_include_directories(tst_portaltheme PRIVATE $<TARGET_PROPERTY:Qt::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(tst_portaltheme PRIVATE Qt::DBus)
+# It also runs the app itself: main.cpp runs the guard (G54 fix round 1, review M2).
+target_compile_definitions(tst_portaltheme PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
+add_dependencies(tst_portaltheme paperline)
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,
 # critical or fatal message (QML or C++); QT_FORCE_STDERR_LOGGING keeps those messages in the output. --data-root keeps
 # its settings, caches and logs in the build tree (and its keyring in memory); XDG_CACHE_HOME keeps Qt's own caches
-# there too.
+# there too. QT_QPA_PLATFORMTHEME is set but empty, as in PAPERLINE_TEST_ENV.
 # Scope: messages from argument parsing up to the first frame, plus the engine and window teardown. Warnings that only
 # later timers, animations or input would trigger are out of scope, and so is QGuiApplication's own construction.
 add_test(NAME app_smoke COMMAND paperline --smoke --data-root ${CMAKE_BINARY_DIR}/test-data/app_smoke)
 set_tests_properties(app_smoke PROPERTIES
-  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/app_smoke-cache"
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/app_smoke-cache"
   TIMEOUT 60)
 add_test(NAME fonts_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fonts.test.sh)
 
