@@ -256,6 +256,19 @@ void CanvasInput::afterPageChanged(int page)
 
 void CanvasInput::onViewChanged()
 {
+    if (m_tapPreview) {
+        // A tap's preview moves with its link, whatever pointer rests on the canvas: only a
+        // pointer that moves takes it over (G57). Once the link has left the canvas the preview
+        // is withdrawn, so that LinkPreview is never placed beside a link no one can see.
+        const QRectF r = itemRect(m_hover);
+        if (r.right() > 0.0 && r.left() < m_canvas->width() && r.bottom() > 0.0
+            && r.top() < m_canvas->height()) {
+            emitHover(m_hover);
+        } else {
+            setHover({});
+        }
+        return;
+    }
     // The hovered link moved with the view: report its new place, or that the pointer left it.
     if (!m_pointerIn || m_drag != Drag::None) {
         return;
@@ -862,17 +875,22 @@ void CanvasInput::setHover(const Link &link)
     emitHover(link);
 }
 
+QRectF CanvasInput::itemRect(const Link &link) const
+{
+    return QRectF(
+        m_canvas->pageToItem(link.rect.topLeft()), m_canvas->pageToItem(link.rect.bottomRight()))
+        .normalized();
+}
+
 void CanvasInput::emitHover(const Link &link)
 {
     if (link.kind == 0) {
         emit linkHovered(QString(), QRectF());
         return;
     }
-    const QRectF r(
-        m_canvas->pageToItem(link.rect.topLeft()), m_canvas->pageToItem(link.rect.bottomRight()));
     // E14's preview reads a page link as the page number the user sees (1-based).
     emit linkHovered(
-        link.kind == 1 ? QStringLiteral("page:%1").arg(link.page + 1) : link.uri, r.normalized());
+        link.kind == 1 ? QStringLiteral("page:%1").arg(link.page + 1) : link.uri, itemRect(link));
 }
 
 void CanvasInput::activate(const Link &link)

@@ -42,6 +42,13 @@ constexpr quint64 kWithDenseText = quint64(1) << 60;
 constexpr const char *kSeamDense = "73f77caf-2489-4acd-9457-7d9d50f37210";
 // Page units per PDF point (226 dpi).
 constexpr qreal kUnitsPerPt = 226.0 / 72.0;
+// The seam PDF's URI link (48-300 pt across, 100-120 pt from the top) and its target.
+constexpr const char *kSeamUrl = "https://example.org/paperline";
+// Why a held tap() failed (G57 review M3): the tests rest on Qt Quick hovering at a finger that
+// is down, which is not the product's doing.
+constexpr const char *kNoFingerHover
+    = "no hover reached the canvas at a held finger: Qt Quick no longer hovers at a finger that "
+      "is down; re-check G57's Qt premise (qquickdeliveryagent.cpp, lastMousePositionFromTouch)";
 // The canvas's size in the editor window.
 constexpr qreal kWidth = 800.0;
 constexpr qreal kHeight = 600.0;
@@ -242,6 +249,51 @@ class TestCanvasInput : public QObject
         QTest::mouseMove(m_window, (from + to) / 2);
         QTest::mouseMove(m_window, to);
         QTest::mouseRelease(m_window, button, {}, to);
+    }
+
+    // A one-finger tap at a window point. G57: while a finger is down, Qt Quick hovers what is
+    // under it (its frame-synchronous hover at the touch point, when a frame is drawn, at most
+    // every 100 ms). A real tap meets it whenever the window draws a frame during the tap; a test
+    // tap did only at random, under load. The finger is held down until that hover has reached the
+    // canvas, and lifted whatever happens. False when no hover came within 5 s (kNoFingerHover).
+    bool tap(QPoint at)
+    {
+        HoverCount hovers;
+        m_canvas->installEventFilter(&hovers);
+        QTest::touchEvent(m_window, m_touchScreen.get()).press(0, at);
+        const int before = hovers.count;
+        m_canvas->update(); // the hover comes with a frame
+        const bool fingerHovered = QTest::qWaitFor([&] { return hovers.count > before; }, 5000);
+        QTest::touchEvent(m_window, m_touchScreen.get()).release(0, at);
+        m_canvas->removeEventFilter(&hovers);
+        return fingerHovered;
+    }
+
+    // A one-finger touch pan from `from` to `to` (window points) through their midpoint.
+    void swipe(QPoint from, QPoint to)
+    {
+        QTest::touchEvent(m_window, m_touchScreen.get()).press(0, from);
+        QTest::touchEvent(m_window, m_touchScreen.get()).move(0, (from + to) / 2);
+        QTest::touchEvent(m_window, m_touchScreen.get()).move(0, to);
+        QTest::touchEvent(m_window, m_touchScreen.get()).release(0, to);
+    }
+
+    // The item rectangle of the link at a page point, as the canvas shows it now.
+    QRectF linkItemRect(QPointF pagePoint) const
+    {
+        const auto hit = m_canvas->backend()->link_at(
+            quint32(m_canvas->page()), float(pagePoint.x()), float(pagePoint.y()));
+        const QRectF page(hit.x, hit.y, hit.w, hit.h);
+        return QRectF(
+            m_canvas->pageToItem(page.topLeft()), m_canvas->pageToItem(page.bottomRight()))
+            .normalized();
+    }
+
+    // Two item rectangles within 1e-6 px of each other (a view change's arithmetic).
+    static bool sameRect(const QRectF &a, const QRectF &b)
+    {
+        return QLineF(a.topLeft(), b.topLeft()).length() < 1e-6
+            && QLineF(a.bottomRight(), b.bottomRight()).length() < 1e-6;
     }
 
     // The selected text of a drag between two page points.
@@ -1154,28 +1206,14 @@ private slots:
     void a_tap_clears_the_selection_and_follows_links()
     {
         // E13 review M8: a one-finger tap is a click without hover. An internal link is followed;
-        // a URL is previewed by the first tap and opened by a second.
+        // a URL is previewed by the first tap and opened by a second. Each tap is held until Qt
+        // Quick's hover at the finger has reached the canvas (G57, tap()).
         QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
-        QPointingDevice *screen = m_touchScreen.get();
-        // G57: while a finger is down, Qt Quick hovers what is under it (its frame-synchronous
-        // hover at the touch point, at most every 100 ms). A real tap often lasts that long; a
-        // test tap did only at random, under load. Each tap here holds the finger down until that
-        // hover has reached the canvas.
-        HoverCount hovers;
-        m_canvas->installEventFilter(&hovers);
-        const auto tap = [&](QPoint at) {
-            QTest::touchEvent(m_window, screen).press(0, at);
-            const int before = hovers.count;
-            m_canvas->update(); // the hover comes with a frame
-            const bool fingerHovered = QTest::qWaitFor([&] { return hovers.count > before; }, 5000);
-            QTest::touchEvent(m_window, screen).release(0, at);
-            return fingerHovered;
-        };
-        const QString url = QStringLiteral("https://example.org/paperline");
+        const QString url = QString::fromLatin1(kSeamUrl);
         const QPointF start = pdfPoint(49, 66);
         QTRY_VERIFY_WITH_TIMEOUT(hasText(start), 10000);
         QVERIFY(!selectBetween(start, pdfPoint(120, 66)).isEmpty());
-        QVERIFY(tap(at(pdfPoint(300, 400))));
+        QVERIFY2(tap(at(pdfPoint(300, 400))), kNoFingerHover);
         QVERIFY(!m_canvas->input()->hasSelection());
         QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
         const QPoint uri = at(pdfPoint(174, 110));
@@ -1186,29 +1224,150 @@ private slots:
                 == 2,
             10000);
         // The pointer rests on the canvas, where the selection's drag ended.
-        QVERIFY(tap(uri));
+        QVERIFY2(tap(uri), kNoFingerHover);
         QVERIFY(!hovered.isEmpty());
         QCOMPARE(hovered.last().at(0).toString(), url);
         QVERIFY(m_urls.urls.isEmpty());
-        QVERIFY(tap(uri));
+        QVERIFY2(tap(uri), kNoFingerHover);
         QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url)}));
         // The pointer off the canvas, as with a touch screen alone: the hover the finger began
         // ends when it lifts, and the preview stays.
         QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50));
-        QVERIFY(tap(uri));
+        QVERIFY2(tap(uri), kNoFingerHover);
         QCOMPARE(hovered.last().at(0).toString(), url);
-        QVERIFY(tap(uri));
+        QVERIFY2(tap(uri), kNoFingerHover);
         QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url), QUrl(url)}));
         // A pointer that moves over the canvas hovers again, and takes a preview over.
-        QVERIFY(tap(uri));
+        QVERIFY2(tap(uri), kNoFingerHover);
         QCOMPARE(hovered.last().at(0).toString(), url);
         QTest::mouseMove(m_window, at(pdfPoint(300, 400)));
         QCOMPARE(hovered.last().at(0).toString(), QString());
         QTest::mouseMove(m_window, uri + QPoint(2, 0));
         QCOMPARE(hovered.last().at(0).toString(), url);
-        QVERIFY(tap(at(pdfPoint(174, 150))));
+        QVERIFY2(tap(at(pdfPoint(174, 150))), kNoFingerHover);
         QTRY_COMPARE(sessionPage(), pageCount() - 1);
         QCOMPARE(m_urls.urls.size(), 2);
+    }
+
+    void a_pointer_on_the_previewed_link_takes_the_tap_preview_over()
+    {
+        // G57 review M1: a pointer that moves onto the link a tap previews takes the outline over
+        // without a new signal, so the pointer leaving the canvas then withdraws it.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        const QPointF link = pdfPoint(174, 110);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_canvas->backend()->link_at(0, float(link.x()), float(link.y())).kind == 2, 10000);
+        QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50)); // no cursor on the canvas
+        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(hovered.last().at(0).toString(), QString::fromLatin1(kSeamUrl));
+        const int count = int(hovered.count());
+        QTest::mouseMove(m_window, at(link) + QPoint(2, 0));
+        QCOMPARE(hovered.count(), count); // the same link: nothing new to report
+        QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50));
+        QCOMPARE(hovered.last().at(0).toString(), QString());
+        QVERIFY(m_urls.urls.isEmpty());
+    }
+
+    void a_cancelled_touch_gives_hover_back_to_the_pointer()
+    {
+        // G57 review M2: hover is ignored while the canvas has a touch sequence. A sequence that
+        // ends without its TouchEnd reaching the canvas (an ungrab: cancel()) ends that too.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        const QPointF link = pdfPoint(174, 110);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_canvas->backend()->link_at(0, float(link.x()), float(link.y())).kind == 2, 10000);
+        QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50));
+        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        const QPoint blank = at(pdfPoint(300, 400));
+        QTest::touchEvent(m_window, m_touchScreen.get()).press(0, blank);
+        m_canvas->input()->cancel();
+        QTest::mouseMove(m_window, at(link));
+        // What the pointer hovered with the finger still down, read before it lifts (the finger
+        // is lifted whatever the outcome).
+        const QString whileDown = hovered.isEmpty() ? QString() : hovered.last().at(0).toString();
+        QTest::touchEvent(m_window, m_touchScreen.get()).release(0, blank);
+        QCOMPARE(whileDown, QString::fromLatin1(kSeamUrl));
+        QCOMPARE(hovered.last().at(0).toString(), QString::fromLatin1(kSeamUrl));
+        QVERIFY(m_urls.urls.isEmpty());
+    }
+
+    void a_tap_preview_follows_its_link_as_the_view_moves()
+    {
+        // G57 review I1: LinkPreview is placed from the item rectangle linkHovered gives. A tap's
+        // preview outlives a touch pan, so that rectangle moves with the link; once the link has
+        // left the canvas, the preview is withdrawn.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_canvas->fit(QStringLiteral("width"));
+        const QPointF link = pdfPoint(174, 110);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_canvas->backend()->link_at(0, float(link.x()), float(link.y())).kind == 2, 10000);
+        QTest::mouseMove(m_window, QPoint(int(kWidth) + 50, 50)); // a touch screen alone
+        const QString url = QString::fromLatin1(kSeamUrl);
+        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        const QRectF first = hovered.last().at(1).toRectF();
+        QVERIFY(sameRect(first, linkItemRect(link)));
+        // One finger pans 100 px up from a blank spot: the preview's place moves with the link.
+        swipe(QPoint(400, 500), QPoint(400, 400));
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QVERIFY(sameRect(hovered.last().at(1).toRectF(), first.translated(0, -100)));
+        // Still the preview: a tap on the link at its new place opens it.
+        QVERIFY(m_urls.urls.isEmpty());
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url)}));
+        // Previewed again, then panned until the link has left the canvas: withdrawn.
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        swipe(QPoint(400, 500), QPoint(400, 300));
+        QVERIFY(linkItemRect(link).bottom() < 0.0);
+        QCOMPARE(hovered.last().at(0).toString(), QString());
+        QVERIFY(hovered.last().at(1).toRectF().isEmpty());
+        // Back on the canvas, the link is not previewed again: the next tap previews it.
+        swipe(QPoint(400, 300), QPoint(400, 500));
+        QCOMPARE(hovered.last().at(0).toString(), QString());
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QCOMPARE(m_urls.urls.size(), 1);
+    }
+
+    void a_view_change_under_a_resting_cursor_keeps_a_tap_preview()
+    {
+        // G57 review I1: a cursor resting on the canvas, not moving, takes nothing over. A wheel
+        // scroll or zoom under it moves a tap's preview with its link, as a touch pan does, and
+        // no longer withdraws it.
+        QVERIFY(openOnCanvas(docOfKind(QStringLiteral("pdf"))));
+        m_canvas->fit(QStringLiteral("width"));
+        const QPointF link = pdfPoint(174, 110);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_canvas->backend()->link_at(0, float(link.x()), float(link.y())).kind == 2, 10000);
+        const QPoint cursor(400, 300);
+        QVERIFY(m_canvas->backend()
+                    ->link_at(0, float(m_canvas->itemToPage(cursor).x()),
+                        float(m_canvas->itemToPage(cursor).y()))
+                    .kind
+            == 0);
+        QTest::mouseMove(m_window, cursor);
+        const QString url = QString::fromLatin1(kSeamUrl);
+        QSignalSpy hovered(m_canvas, &PageCanvas::linkHovered);
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        const QRectF first = hovered.last().at(1).toRectF();
+        // One notch down scrolls 60 px.
+        wheel(cursor, {0, -120});
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QVERIFY(sameRect(hovered.last().at(1).toRectF(), first.translated(0, -60)));
+        // Ctrl+wheel zooms about the cursor.
+        const qreal zoom = m_canvas->zoom();
+        wheel(cursor, {0, 120}, Qt::ControlModifier);
+        QVERIFY(m_canvas->zoom() > zoom);
+        QCOMPARE(hovered.last().at(0).toString(), url);
+        QVERIFY(sameRect(hovered.last().at(1).toRectF(), linkItemRect(link)));
+        // Still the preview: the second tap opens it.
+        QVERIFY(m_urls.urls.isEmpty());
+        QVERIFY2(tap(at(link)), kNoFingerHover);
+        QCOMPARE(m_urls.urls, QList<QUrl>({QUrl(url)}));
     }
 
     void two_fingers_after_one_keep_the_gesture_running()
