@@ -112,6 +112,7 @@ Item {
                     width: parent.width
                     visible: SettingsModel.loadError !== ""
                     text: root.settingsFileText(SettingsModel.loadError, "")
+                    textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.err
                     wrapMode: Text.Wrap
@@ -123,6 +124,7 @@ Item {
                     width: parent.width
                     visible: SettingsModel.saveError !== ""
                     text: root.settingsFileText(SettingsModel.saveError, SettingsModel.saveErrorReason)
+                    textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.err
                     wrapMode: Text.Wrap

@@ -134,6 +134,7 @@ Card {
             width: parent.width
             visible: PairingController.plainHttp && card.kind !== "official"
             text: Gates.pairing("plainHttp")
+            textFormat: Text.PlainText
             font: Theme.bodyMedium
             color: Theme.err
             wrapMode: Text.Wrap
@@ -288,6 +289,7 @@ Card {
                 Text {
                     objectName: "statusLabel"
                     text: !SyncStatus.paired ? qsTr("Not paired") : (SyncStatus.connected ? qsTr("Connected") : qsTr("Offline"))
+                    textFormat: Text.PlainText
                     font: Theme.bodyStrong
                     color: Theme.ink
                 }
@@ -372,6 +374,7 @@ Card {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width - 24
             text: card.unpairPendingText
+            textFormat: Text.PlainText
             font: Theme.body
             color: Theme.ink2
             wrapMode: Text.Wrap

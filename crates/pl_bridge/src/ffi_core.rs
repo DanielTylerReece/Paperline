@@ -70,6 +70,13 @@ mod ffi {
         fn seam_export_layout_answered(handle: u64) -> bool;
         /// Export (Task E15): whether that layout arrived and said it left text out.
         fn seam_export_layout_truncated(handle: u64) -> bool;
+        /// Screen versus export (Task E16, spec §8.10, §15.6): page `page` (0-based) of session `session_id` drawn on
+        /// the CPU as an export draws it, `width_px` wide, as RGBA8 rows (the height follows the page's aspect
+        /// ratio). Empty on any error, for an approximated render, and without the seams.
+        fn seam_render_page_cpu(session_id: u64, page: u32, width_px: u32) -> Vec<u8>;
+        /// The mean SSIM (pl-render's golden measure, on luminance) of two RGBA8 rasters of `width × height`; −1 when
+        /// either does not hold `width × height × 4` bytes.
+        fn seam_ssim(a: &[u8], b: &[u8], width: u32, height: u32) -> f64;
     }
 }
 
@@ -436,6 +443,173 @@ fn seam_export_layout_truncated(handle: u64) -> bool {
     seam_export_layout(handle) == Some(true)
 }
 
+/// The screen-versus-export golden's CPU render (Task E16): page `page` of session `session_id` as an export draws
+/// it, from the inputs the screen draws it with (`render_session_page`). Empty on any error and for an approximated
+/// render (CA48: a golden render is never approximated).
+#[cfg(feature = "test-seams")]
+fn seam_render_page_cpu(session_id: u64, page: u32, width_px: u32) -> Vec<u8> {
+    let Some(core) = app_core::current() else {
+        return Vec::new();
+    };
+    match render_session_page(&core, session_id, page, width_px) {
+        Ok(image) if !image.approximated => image.data,
+        Ok(_) => {
+            eprintln!("seam_render_page_cpu: the render was approximated");
+            Vec::new()
+        }
+        Err(step) => {
+            eprintln!("seam_render_page_cpu failed at: {step}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_render_page_cpu(_session_id: u64, _page: u32, _width_px: u32) -> Vec<u8> {
+    Vec::new()
+}
+
+/// The widest render the golden asks for (a page cropped from a window a few thousand pixels wide).
+#[cfg(feature = "test-seams")]
+const SEAM_RENDER_MAX_WIDTH: u32 = 8_192;
+/// The image bytes one seam render reads, at most.
+#[cfg(feature = "test-seams")]
+const SEAM_RENDER_MAX_IMAGE_BYTES: usize = 64 << 20;
+
+/// Page `page` (0-based) of session `session_id` as an `ExportPage` built from what its canvas draws it with: the
+/// session's page descriptor and `.rm`, its Methods template or the built-in one the descriptor names (E11's choice),
+/// the typed-text lines and anchors its canvas laid out (E12: `SessionLink::text_lines`), the images the page places
+/// and the hidden template bit; drawn by `render_page_cpu` at `width_px`.
+#[cfg(feature = "test-seams")]
+fn render_session_page(
+    core: &Core,
+    session_id: u64,
+    page: u32,
+    width_px: u32,
+) -> Result<pl_render::export::RgbaImage, String> {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, PoisonError};
+
+    use pl_render::export::{ExportPage, render_page_cpu};
+    use pl_render::geom::{Background, TemplateRef};
+    use pl_render::template_draw::builtin_template;
+
+    if width_px == 0 || width_px > SEAM_RENDER_MAX_WIDTH {
+        return Err(format!("a width of {width_px} px"));
+    }
+    let link = core.sessions.get(session_id).ok_or("no such session")?;
+    let blobs = core.sync.blobs().ok_or("no blob cache")?;
+    let store = core.sync.store().ok_or("no store")?;
+    let desc = usize::try_from(page)
+        .ok()
+        .and_then(|p| link.pages.load().get(p).cloned())
+        .ok_or("no such page")?;
+    let rm_bytes: Option<Arc<[u8]>> = match desc.rm {
+        Some(hash) => {
+            let bytes = blobs
+                .get(&hash)
+                .map_err(|_| "read the .rm")?
+                .ok_or("the .rm is not cached")?;
+            Some(Arc::from(&bytes[..]))
+        }
+        None => None,
+    };
+    let template: Option<Arc<[pl_format::template::TemplatePrim]>> = match &desc.background {
+        Background::Template(TemplateRef::Builtin(name)) => Some(Arc::from(builtin_template(
+            name,
+            desc.geometry.width,
+            desc.geometry.height,
+        ))),
+        Background::Template(TemplateRef::Methods(_)) => link
+            .methods
+            .load()
+            .get(&page)
+            .map(|prims| Arc::from(prims.as_slice())),
+        Background::None | Background::Pdf { .. } => None,
+    };
+    // An empty template draws nothing (a page too small, or past the whole-or-nothing budget).
+    let template = template.filter(|prims| !prims.is_empty());
+    let (text, anchors) = link
+        .text_lines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&page)
+        .map(|(lines, anchors)| (lines.as_ref().clone(), anchors.as_ref().clone()))
+        .unwrap_or_default();
+    let files = store.files_of(link.doc).map_err(|_| "list the files")?;
+    let mut images = Vec::new();
+    let mut image_bytes = 0usize;
+    for asset in rm_bytes
+        .as_deref()
+        .map(crate::logic::thumbs::placed_assets)
+        .unwrap_or_default()
+    {
+        let Some(file) = crate::logic::canvas::asset_file(&files, &asset) else {
+            continue;
+        };
+        let bytes = blobs
+            .get(&file.hash)
+            .map_err(|_| "read an image")?
+            .ok_or("an image is not cached")?;
+        image_bytes = image_bytes.saturating_add(bytes.len());
+        if image_bytes > SEAM_RENDER_MAX_IMAGE_BYTES {
+            return Err("the page's images are over the seam's budget".to_owned());
+        }
+        images.push((asset, Arc::<[u8]>::from(&bytes[..])));
+    }
+    let source_pdf = files
+        .iter()
+        .find(|f| f.name.ends_with(".pdf") && !f.name.contains('/'))
+        .map(|f| blobs.path_of(&f.hash));
+    let hidden = link.hidden.load(Ordering::Acquire);
+    let export = ExportPage {
+        desc,
+        rm_bytes,
+        template,
+        text,
+        hide_template: hidden & crate::app_core::session_link::HIDE_TEMPLATE != 0,
+        anchors,
+        images,
+    };
+    render_page_cpu(
+        &export,
+        &core.pens,
+        &core.fonts,
+        source_pdf.as_deref(),
+        width_px,
+    )
+    .map_err(|_| "render the page".to_owned())
+}
+
+/// pl-render's golden SSIM of two RGBA8 rasters of `width × height`; −1 when either holds another number of bytes
+/// (or none).
+#[cfg(feature = "test-seams")]
+fn seam_ssim(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
+    let Some(len) = usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return -1.0;
+    };
+    if len == 0 || a.len() != len || b.len() != len {
+        return -1.0;
+    }
+    let image = |data: &[u8]| pl_render::export::RgbaImage {
+        width,
+        height,
+        data: data.to_vec(),
+        approximated: false,
+    };
+    pl_render::golden::ssim(&image(a), &image(b))
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_ssim(_a: &[u8], _b: &[u8], _width: u32, _height: u32) -> f64 {
+    -1.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +687,60 @@ mod tests {
             reopen_list(&core).is_empty(),
             "\"Reopen windows\" off: nothing"
         );
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn the_seam_ssim_scores_two_rasters_and_refuses_another_size() {
+        let a: Vec<u8> = (0..32 * 32_u32)
+            .flat_map(|i| {
+                let v = u8::try_from(i * 7 % 256).unwrap();
+                [v, v, v, 255]
+            })
+            .collect();
+        assert!((seam_ssim(&a, &a, 32, 32) - 1.0).abs() < 1e-9);
+        let inverted: Vec<u8> = a
+            .chunks(4)
+            .flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], 255])
+            .collect();
+        assert!(seam_ssim(&a, &inverted, 32, 32) < 0.5);
+        assert_eq!(seam_ssim(&a, &a[..4], 32, 32), -1.0);
+        assert_eq!(seam_ssim(&a, &a, 32, 31), -1.0);
+        assert_eq!(seam_ssim(&[], &[], 0, 0), -1.0);
+        assert_eq!(seam_ssim(&a, &a, u32::MAX, u32::MAX), -1.0);
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn a_session_page_renders_on_the_cpu_from_the_sessions_own_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let shape = pl_format::fixtures::LibraryShape {
+            notebooks: 1,
+            pdfs: 0,
+            epubs: 0,
+            folders: 0,
+        };
+        seams::install_library(&core, 11, shape).unwrap();
+        let doc = core.sync.store().unwrap().snapshot().docs[0].id;
+        let id = seams::install_session(&core, &doc.0.hyphenated().to_string()).unwrap();
+        let image = render_session_page(&core, id, 0, 300).unwrap();
+        assert_eq!(image.width, 300);
+        assert!(image.height > 300, "a notebook page is taller than wide");
+        assert_eq!(image.data.len(), (image.width * image.height * 4) as usize);
+        assert!(!image.approximated);
+        assert!(
+            image.data.chunks(4).any(|p| p[0] < 200),
+            "the page's ink is drawn"
+        );
+        assert!(
+            render_session_page(&core, id, 99, 300).is_err(),
+            "no such page"
+        );
+        assert!(render_session_page(&core, id, 0, 0).is_err());
+        assert!(render_session_page(&core, id, 0, SEAM_RENDER_MAX_WIDTH + 1).is_err());
+        assert!(render_session_page(&core, u64::MAX, 0, 300).is_err());
         core.shutdown(Duration::from_millis(500));
     }
 }

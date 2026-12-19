@@ -157,6 +157,7 @@ Item {
             objectName: "discoverNote"
             width: parent.width
             text: Gates.device("discoverNote", "")
+            textFormat: Text.PlainText
             font: Theme.small
             color: Theme.ink2
             wrapMode: Text.Wrap
@@ -217,6 +218,7 @@ Item {
                     width: parent.width
                     visible: DeviceController.state === "notFound"
                     text: Gates.device("notFound", "")
+                    textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.ink2
                     wrapMode: Text.Wrap
@@ -285,6 +287,7 @@ Item {
                     Text {
                         objectName: "foundBy"
                         text: step.foundByText
+                        textFormat: Text.PlainText
                         font: Theme.body
                         color: Theme.ink
                     }
@@ -296,6 +299,7 @@ Item {
                     Text {
                         objectName: "sshState"
                         text: step.sshText
+                        textFormat: Text.PlainText
                         font: Theme.body
                         color: Theme.ink
                     }

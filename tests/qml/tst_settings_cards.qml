@@ -456,6 +456,8 @@ TestCase {
         compare(findChild(sheet, "previousKey").text, "SHA256:old");
         compare(findChild(sheet, "newKey").text, "SHA256:new");
         compare(findChild(sheet, "hostKeyText").text, Gates.device("hostKeyChanged", "SHA256:new"));
+        // E16 goldens: the sentence wraps between words ("Confir / m" before); a long fingerprint still breaks.
+        compare(findChild(sheet, "hostKeyText").wrapMode, Text.Wrap);
         for (const name of ["previousKey", "newKey", "hostKeyText"])
             compare(findChild(sheet, name).textFormat, Text.PlainText, name);
         mouseClick(findChild(sheet, "keepRefusing"));

@@ -402,6 +402,9 @@ Window {
                             paperInk: Theme.paperInk
                             Accessible.role: Accessible.Graphic
                             Accessible.name: qsTr("Page %1 of %2").arg(window.session.currentPage + 1).arg(window.session.pageCount)
+                            // Spec §4.11: the canvas is one image with a text alternative, its page number and typed
+                            // text (transcription joins it in M2).
+                            Accessible.description: window.session.pageText
                             onLinkHovered: (target, itemRect) => {
                                 const p = canvas.mapToItem(content, itemRect.x, itemRect.y);
                                 linkPreview.anchorRect = Qt.rect(p.x, p.y, itemRect.width, itemRect.height);

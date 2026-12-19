@@ -889,6 +889,10 @@ TestCase {
             fitMode: "page"
         });
         compare(findChild(header, "pageStatus").text, "Page 3 of 12 · Read-only");
+        // Before the pages are known (downloading, a password, an error) there is no "Page 1 of 0" (E16 goldens).
+        header.pageCount = 0;
+        compare(findChild(header, "pageStatus").text, "Read-only");
+        header.pageCount = 12;
         compare(findChild(header, "backButton").text, "Library");
         header.parentName = "Projects";
         compare(findChild(header, "backButton").text, "Projects");

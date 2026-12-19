@@ -173,6 +173,7 @@ Sheet {
                 font: Theme.bodyMedium
                 color: Theme.ink
                 text: dialog.stage === "estimating" ? qsTr("Estimating the size…") : qsTr("Backing up the tablet")
+                textFormat: Text.PlainText
             }
         }
         // One line per phase: its name and how far it is, with the bar under the phase that runs.
@@ -205,6 +206,7 @@ Sheet {
                         anchors.right: stepStatus.left
                         anchors.rightMargin: 8
                         text: dialog.phaseName(step.modelData)
+                        textFormat: Text.PlainText
                         elide: Text.ElideRight
                         font: step.current ? Theme.bodyMedium : Theme.body
                         color: step.index > dialog.phaseIndex ? Theme.ink2 : Theme.ink
@@ -214,6 +216,7 @@ Sheet {
                         objectName: "stepStatus"
                         anchors.right: parent.right
                         text: dialog.phaseStatus(step.index)
+                        textFormat: Text.PlainText
                         font: Theme.small
                         color: Theme.ink2
                     }
@@ -256,6 +259,7 @@ Sheet {
             objectName: "backupEstimate"
             visible: dialog.stage === "running" && dialog.estimate > 0
             text: qsTr("About %1 to copy").arg(Gates.dataSize(dialog.estimate))
+            textFormat: Text.PlainText
             font: Theme.small
             color: Theme.ink2
         }
@@ -284,6 +288,7 @@ Sheet {
             Accessible.role: Accessible.AlertMessage
             Accessible.name: result.text
             text: dialog.resultText
+            textFormat: Text.PlainText
         }
     }
 
@@ -318,6 +323,7 @@ Sheet {
         width: parent.width
         visible: !dialog.running && dialog.blockedReason !== ""
         text: dialog.blockedReason
+        textFormat: Text.PlainText
         font: Theme.body
         color: Theme.ink2
         wrapMode: Text.Wrap

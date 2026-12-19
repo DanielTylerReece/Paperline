@@ -81,6 +81,9 @@ pub mod qobject {
         // CR-E1-19: the document's thumbnail revision (CA57), so QML evaluates `thumbSource` again
         // when a page thumbnail that waited for the payload or the Info can be requested again.
         #[qproperty(i32, thumb_revision, cxx_name = "thumbRevision", READ, NOTIFY)]
+        // CR-E16-1: the current page's typed text as plain text (at most 2,000 characters; "" without typed text),
+        // the canvas's text alternative (spec §4.11).
+        #[qproperty(QString, page_text, cxx_name = "pageText", READ, NOTIFY)]
         type DocumentSession = super::DocumentSessionRust;
 
         /// Setter of `trayState`.
@@ -262,6 +265,7 @@ pub struct DocumentSessionRust {
     tray_state: QString,
     inspector_state: QString,
     thumb_revision: i32,
+    page_text: QString,
     // --- private ---
     core: Weak<Core>,
     notifier: Option<GuiNotifier<SessMsg>>,
@@ -1271,6 +1275,10 @@ impl qobject::DocumentSession {
         if !Arc::ptr_eq(&view.layers, &self.view.layers) {
             self.as_mut().rust_mut().layers = layer_list(&view.layers);
             self.as_mut().layers_changed();
+        }
+        if view.page_text != self.view.page_text {
+            self.as_mut().rust_mut().page_text = qstring(&view.page_text);
+            self.as_mut().page_text_changed();
         }
         self.as_mut().rust_mut().view = view;
     }

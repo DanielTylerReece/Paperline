@@ -828,6 +828,8 @@ pub struct SessionView {
     pub doc_info: Arc<Vec<(&'static str, String)>>,
     /// `layer_rows` of the current page.
     pub layers: Arc<Vec<LayerRow>>,
+    /// The current page's typed text as plain text ([`page_text`]): the canvas's text alternative (spec §4.11).
+    pub page_text: String,
 }
 
 /// What a parsed page tells the Layers panel.
@@ -838,6 +840,8 @@ struct PageFacts {
     more_layers: u32,
     has_text: bool,
     has_highlights: bool,
+    /// [`page_text`] of the page.
+    text: String,
 }
 
 /// One typed-text page scanned for a needle.
@@ -956,6 +960,51 @@ fn text_present(text: &TextView<'_>) -> bool {
         .any(|p| p.runs.iter().any(|r| !r.text().is_empty()))
 }
 
+/// The longest text alternative of a page (characters): what a screen reader is given for the canvas.
+pub const MAX_PAGE_TEXT_CHARS: usize = 2_000;
+
+/// The canvas's text alternative (Task E16, spec §4.11 "page number, typed text, and transcription when present"): the
+/// page's typed text as plain text, each paragraph's runs joined, paragraphs separated by `\n` (list and checkbox
+/// markers are left out: they are styles, not text), at most [`MAX_PAGE_TEXT_CHARS`] characters, cut on a character
+/// boundary. `""` for a page without typed text.
+pub fn page_text(view: &TextView<'_>) -> String {
+    join_paragraphs(
+        view.paragraphs
+            .iter()
+            .map(|p| p.runs.iter().map(pl_format::rm::scene::TextRun::text)),
+    )
+}
+
+/// Joins paragraphs of runs as [`page_text`] does: each paragraph's runs concatenated, paragraphs joined with `\n`,
+/// stopping at [`MAX_PAGE_TEXT_CHARS`] characters (on a character boundary). Reads no more than it keeps, so a page of
+/// any length costs at most the cap.
+pub(crate) fn join_paragraphs<'a, P: Iterator<Item = &'a str>>(
+    paragraphs: impl Iterator<Item = P>,
+) -> String {
+    let mut out = String::new();
+    let mut left = MAX_PAGE_TEXT_CHARS;
+    for (i, runs) in paragraphs.enumerate() {
+        if left == 0 {
+            break;
+        }
+        if i > 0 {
+            out.push('\n');
+            left -= 1;
+        }
+        for run in runs {
+            if left == 0 {
+                break;
+            }
+            // The byte length of the first `left` characters (all of the run when it is shorter).
+            let end = run.char_indices().nth(left).map_or(run.len(), |(at, _)| at);
+            let taken = &run[..end];
+            left -= taken.chars().count();
+            out.push_str(taken);
+        }
+    }
+    out
+}
+
 /// The characters of typed text, counting stops past `limit`.
 fn text_chars(text: &TextView<'_>, limit: usize) -> usize {
     let mut total = 0usize;
@@ -1004,6 +1053,7 @@ fn page_facts(blobs: &BlobCache, rm: Hash) -> Option<(PageFacts, bool)> {
         more_layers: u32::try_from(all.len().saturating_sub(MAX_LAYER_ROWS)).unwrap_or(u32::MAX),
         has_text: scene.text().is_some_and(text_present),
         has_highlights: scene.layers().iter().any(|l| has_glyph(&l.items)),
+        text: scene.text().map(page_text).unwrap_or_default(),
     };
     Some((facts, newer))
 }
@@ -1993,6 +2043,7 @@ impl SessionDriver {
             page_info: Arc::clone(&self.page_info),
             doc_info: Arc::clone(&self.doc_info),
             layers: Arc::clone(&self.layers),
+            page_text: self.facts.text.clone(),
         }
     }
 
@@ -2133,7 +2184,8 @@ fn drain(shared: &Arc<SerialShared>) {
 /// every editor state of spec §4.4.7 this way; only `ffi_core::seam_session_state` installs one). Unknown fields,
 /// values, keys and layer kinds are ignored, so the view only ever holds values the real session could produce; texts
 /// and rows are bounded as the session bounds them ([`MAX_TEXT_CHARS`], [`MAX_LABEL_CHARS`], [`MAX_LAYER_ROWS`] rows
-/// plus the "more layers" cue). `findIndex` 0 clears the current hit, `scanTotal` 0 the scan.
+/// plus the "more layers" cue, `pageText` [`MAX_PAGE_TEXT_CHARS`]). `findIndex` 0 clears the current hit, `scanTotal`
+/// 0 the scan.
 pub fn apply_session_override(view: &mut SessionView, json: &serde_json::Value) {
     use serde_json::Value;
     const STATES: [&str; 6] = [
@@ -2244,6 +2296,10 @@ pub fn apply_session_override(view: &mut SessionView, json: &serde_json::Value) 
     }
     if let Some(b) = flag("hasTypedText") {
         view.has_typed_text = b;
+    }
+    // The canvas's text alternative (E16), cut as `page_text` cuts it.
+    if let Some(s) = text("pageText") {
+        view.page_text = join_paragraphs(std::iter::once(std::iter::once(s)));
     }
     if let Some(p) = pairs("pageInfo", &PAGE_KEYS) {
         view.page_info = Arc::new(p);
@@ -3063,5 +3119,74 @@ mod tests {
         );
         assert_eq!(v.doc_info[0].1.chars().count(), MAX_TEXT_CHARS);
         assert_eq!(v.page_info[0].1.chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn page_text_joins_paragraphs_and_is_capped() {
+        use pl_format::rm::file::RmFile;
+        // `typed_text_page` (phase A: every paragraph style, inline bold and italic) is the typed-text generator.
+        let rm = pl_format::fixtures::typed_text_page(31);
+        let file = RmFile::parse(&rm).unwrap();
+        let scene = file.scene().unwrap();
+        let text = scene.text().unwrap();
+        let expected = text
+            .paragraphs
+            .iter()
+            .map(|p| p.runs.iter().map(|r| r.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !expected.is_empty() && expected.chars().count() < 2_000,
+            "the fixture's text fits"
+        );
+        assert_eq!(page_text(text), expected);
+        // Truncation, through the helper `page_text` uses: a `TextView` cannot be built with more text than a parsed
+        // page holds (`SceneView::text` lends `&TextView`; `TextRun` has no public constructor).
+        let long = "x".repeat(1_999) + "é" + "tail";
+        let capped =
+            join_paragraphs([[long.as_str()].into_iter(), ["more"].into_iter()].into_iter());
+        assert_eq!(capped.chars().count(), 2_000);
+        assert!(
+            capped.ends_with('é'),
+            "cut on a character boundary, never inside one"
+        );
+    }
+
+    #[test]
+    fn a_page_s_facts_carry_its_text_alternative_and_a_page_without_text_has_none() {
+        // The driver fills `SessionView::page_text` from the facts of the page it shows (`load_page`).
+        let root = tempfile::tempdir().unwrap();
+        let blobs = BlobCache::open(root.path()).unwrap();
+        let typed = pl_format::fixtures::typed_text_page(31);
+        let blank = pl_format::fixtures::image_page(31);
+        for rm in [&typed, &blank] {
+            blobs.put_verified(&Hash::of(rm), rm).unwrap();
+        }
+        let (facts, _) = page_facts(&blobs, Hash::of(&typed)).unwrap();
+        assert!(facts.has_text);
+        assert!(
+            facts
+                .text
+                .starts_with("Synthetic notebook\nSection\nSubsection\n"),
+            "{}",
+            facts.text
+        );
+        let (facts, _) = page_facts(&blobs, Hash::of(&blank)).unwrap();
+        assert!(!facts.has_text);
+        assert_eq!(facts.text, "");
+    }
+
+    #[test]
+    fn a_session_override_sets_the_page_text_within_its_cap() {
+        let mut v = SessionView::default();
+        apply_session_override(
+            &mut v,
+            &serde_json::json!({ "pageText": "é".repeat(MAX_PAGE_TEXT_CHARS + 5) }),
+        );
+        assert_eq!(v.page_text.chars().count(), MAX_PAGE_TEXT_CHARS);
+        apply_session_override(&mut v, &serde_json::json!({ "pageText": "Synthetic page" }));
+        assert_eq!(v.page_text, "Synthetic page");
+        apply_session_override(&mut v, &serde_json::json!({ "pageText": 3 }));
+        assert_eq!(v.page_text, "Synthetic page", "not a string: ignored");
     }
 }
