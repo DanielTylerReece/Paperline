@@ -3,11 +3,13 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDeadlineTimer>
 #include <QtCore/QDir>
+#include <QtCore/QEvent>
 #include <QtCore/QFile>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QMap>
 #include <QtCore/QProcess>
 #include <QtCore/QProcessEnvironment>
+#include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QStringList>
@@ -19,6 +21,7 @@
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusObjectPath>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QWindow>
 #include <QtGui/private/qguiapplication_p.h>
 #include <QtGui/qpa/qplatformdialoghelper.h>
 #include <QtGui/qpa/qplatformtheme.h>
@@ -46,6 +49,20 @@
 // is up (I1), and takes only the answer of the form's own last dialog (M5). The portal cases run
 // this binary again as a child with that theme and the case's session bus; this process plays the
 // portal on a private dbus-daemon.
+//
+// Under AddressSanitizer (G54ci) every child ends with nothing leaked: it opens dialogs only from a
+// window on screen, lets the portal's answers reach their dialogs before a dialog goes, and deletes
+// what Qt scheduled with deleteLater() before it exits. One leak is Qt's own and certain: without a
+// session bus the portal theme's call watcher is never deleted. Only the two children that run
+// without a bus get tst_portaltheme-lsan-suppressions.txt, and each must use every rule in it.
+
+#if defined(__SANITIZE_ADDRESS__)
+#define PAPERLINE_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PAPERLINE_ASAN 1
+#endif
+#endif
 
 namespace {
 
@@ -71,6 +88,9 @@ constexpr char kVersionCallFailed[]
     = "Call for getting org.freedesktop.portal.FileChooser version failed";
 constexpr char kPortalPath[] = "/org/freedesktop/portal/desktop";
 constexpr char kPortalService[] = "org.freedesktop.portal.Desktop";
+// LeakSanitizer's rules for the children that run without a session bus (G54ci).
+constexpr char kLsanSuppressions[]
+    = PAPERLINE_SOURCE_DIR "/tests/cpp/tst_portaltheme-lsan-suppressions.txt";
 
 // A private session bus that can activate nothing: its configuration names no service directory, so
 // no portal can start on it.
@@ -174,6 +194,46 @@ QString helperName(QPlatformTheme *theme)
     return QLatin1String(helper != nullptr ? helper->metaObject()->className() : "none");
 }
 
+// Whether `window` is on screen, within five seconds. The children open dialogs only then, as the
+// app does: a Qt Quick popup in a window of its own (Qt Quick's dialogs) opened while its parent
+// window is not yet exposed leaves behind an event filter Qt never deletes (Qt 6.12 qquickpopup.cpp
+// openPopup: its QWindowExposedObserver is released, not deleted), which LeakSanitizer reports.
+bool exposed(QObject *window)
+{
+    auto *shown = qobject_cast<QWindow *>(window);
+    return shown != nullptr && QTest::qWaitForWindowExposed(shown);
+}
+
+// Deletes every object Qt scheduled with deleteLater(), and those these deletions schedule in turn.
+// Only the event loop deletes them, and none runs after a child's window and engine go: Qt Quick's
+// dialogs and their popup windows, the export sheet's abandoned portal dialogs and the portal
+// dialogs' call watchers would be left to LeakSanitizer at exit.
+class DeferredDeletions : public QObject
+{
+public:
+    void deliver()
+    {
+        QCoreApplication::instance()->installEventFilter(this);
+        do {
+            m_delivered = 0;
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        } while (m_delivered > 0);
+        QCoreApplication::instance()->removeEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() == QEvent::DeferredDelete) {
+            ++m_delivered;
+        }
+        return false;
+    }
+
+private:
+    int m_delivered = 0;
+};
+
 // The first object under `root` named `name` that is visible, within five seconds.
 QObject *waitForVisible(QObject *root, const char *name)
 {
@@ -231,6 +291,9 @@ int fallbackChild(QPlatformTheme *theme)
     const std::unique_ptr<QObject> window(component.create());
     if (window == nullptr) {
         return childFailed(component.errorString());
+    }
+    if (!exposed(window.get())) {
+        return childFailed(QStringLiteral("the window was never exposed"));
     }
     const QString dir = qEnvironmentVariable(kChildDir);
 
@@ -308,6 +371,20 @@ bool portalBarrier()
         report(QStringLiteral("FAIL the portal did not answer: ") + barrier.errorMessage());
         return false;
     }
+    return true;
+}
+
+// The portal answered every earlier call, and the answers reached their dialogs (the barrier, then
+// the events Qt D-Bus posted for them). Qt 6.12's portal dialog deletes the watcher of its OpenFile
+// or SaveFile call when that call's answer reaches the dialog (qxdgdesktopportalfiledialog.cpp
+// openPortal); a dialog that goes first, abandoned by the form's next opening or at the child's
+// end, leaves the watcher to LeakSanitizer. The app's dialogs stay up far longer than that.
+bool portalAnswered()
+{
+    if (!portalBarrier()) {
+        return false;
+    }
+    QCoreApplication::sendPostedEvents();
     return true;
 }
 
@@ -395,6 +472,9 @@ int withExportSheet(QPlatformTheme *theme, const std::function<int(const Sheet &
     if (window == nullptr) {
         return childFailed(component.errorString());
     }
+    if (!exposed(window.get())) {
+        return childFailed(QStringLiteral("the window was never exposed"));
+    }
     QObject *exportSheet = window->findChild<QObject *>(QStringLiteral("export"));
     QString start;
     QMetaObject::invokeMethod(exportSheet, "startFolder", Q_RETURN_ARG(QString, start));
@@ -407,10 +487,12 @@ int withExportSheet(QPlatformTheme *theme, const std::function<int(const Sheet &
 int portalChild(const Sheet &sheet)
 {
     // Opens the sheet for `ids` in `format`, then its save or folder dialog, and closes that dialog
-    // again.
+    // again once the portal answered it.
+    bool answered = true;
     const auto choose = [&](const QStringList &ids, const QString &format) {
         sheet.openFor(ids, format);
         sheet.choose();
+        answered = portalAnswered() && answered;
         for (QObject *dialog : sheet.dialogs()) {
             if (dialog != nullptr && dialog->property("visible").toBool()) {
                 QMetaObject::invokeMethod(dialog, "close");
@@ -424,7 +506,7 @@ int portalChild(const Sheet &sheet)
     choose({second}, QStringLiteral("png"));
     report(QStringLiteral("suggested ") + Sheet::suggestedName(second, QStringLiteral("png")));
     choose({first, second}, QStringLiteral("pdf"));
-    return portalBarrier() ? 0 : 1;
+    return answered ? 0 : 1;
 }
 
 // Twice (review I1): "Choose…" pressed again while the desktop's save dialog, then its folder
@@ -436,11 +518,12 @@ int twiceChild(const Sheet &sheet)
     sheet.openFor({first}, QStringLiteral("pdf"));
     sheet.choose();
     sheet.choose();
+    const bool answered = portalAnswered();
     report(QStringLiteral("suggested ") + Sheet::suggestedName(first, QStringLiteral("pdf")));
     sheet.openFor({first, second}, QStringLiteral("pdf"));
     sheet.choose();
     sheet.choose();
-    return portalBarrier() ? 0 : 1;
+    return portalAnswered() && answered ? 0 : 1;
 }
 
 // The parent's FileChooser answers its call `call` (1 for the first) with `path` chosen.
@@ -503,7 +586,29 @@ int answersChild(const Sheet &sheet)
     destination();
     ok = ok && answer(4, dir + QStringLiteral("/chosen #2 é"));
     taken();
-    return ok && portalBarrier() ? 0 : 1;
+    return ok && portalAnswered() ? 0 : 1;
+}
+
+// The child's `mode` after the guard's verdict.
+int childMode(const QByteArray &mode, QPlatformTheme *theme)
+{
+    if (mode == "guard") {
+        return 0;
+    }
+    if (!theme->usePlatformNativeDialog(QPlatformTheme::FileDialog)) {
+        return childFailed(QStringLiteral("the theme offers no native file dialog"));
+    }
+    report(QStringLiteral("native file dialogs offered"));
+    if (mode == "portal") {
+        return withExportSheet(theme, portalChild);
+    }
+    if (mode == "twice") {
+        return withExportSheet(theme, twiceChild);
+    }
+    if (mode == "answers") {
+        return withExportSheet(theme, answersChild);
+    }
+    return fallbackChild(theme);
 }
 
 // The child: the application is made under the environment the parent chose, between the guard's
@@ -523,23 +628,95 @@ int childMain(int argc, char **argv)
     report(QStringLiteral("native dialogs off ")
         + QLatin1String(
             QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs) ? "yes" : "no"));
-    if (mode == "guard") {
-        return 0;
+    const int result = childMode(mode, theme);
+    DeferredDeletions().deliver();
+    return result;
+}
+
+// Whether the children's leaks are checked at exit: an AddressSanitizer build with LeakSanitizer
+// on, as CI's sanitizers job runs it (on by default; the last detect_leaks in ASAN_OPTIONS counts).
+bool leaksChecked()
+{
+#ifdef PAPERLINE_ASAN
+    static const QRegularExpression separators(QStringLiteral("[\\s,:]+"));
+    bool on = true;
+    const QStringList options
+        = qEnvironmentVariable("ASAN_OPTIONS").split(separators, Qt::SkipEmptyParts);
+    for (const QString &option : options) {
+        if (option.startsWith(QLatin1String("detect_leaks="))) {
+            const QString value = option.mid(13);
+            on = value != QLatin1String("0") && value != QLatin1String("false")
+                && value != QLatin1String("no");
+        }
     }
-    if (!theme->usePlatformNativeDialog(QPlatformTheme::FileDialog)) {
-        return childFailed(QStringLiteral("the theme offers no native file dialog"));
+    return on;
+#else
+    return false;
+#endif
+}
+
+// The rules of tst_portaltheme-lsan-suppressions.txt.
+QStringList leakRules()
+{
+    QFile file{QString::fromUtf8(kLsanSuppressions)};
+    QStringList rules;
+    if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        for (const QByteArray &line : file.readAll().split('\n')) {
+            const QByteArray rule = line.trimmed();
+            if (!rule.isEmpty() && !rule.startsWith('#')) {
+                rules.append(QString::fromUtf8(rule));
+            }
+        }
     }
-    report(QStringLiteral("native file dialogs offered"));
-    if (mode == "portal") {
-        return withExportSheet(theme, portalChild);
+    return rules;
+}
+
+// The environment of a child that runs without a session bus: its LeakSanitizer takes the rules
+// of tst_portaltheme-lsan-suppressions.txt and prints at exit how often it used each. Nothing when
+// leaks are not checked.
+QMap<QString, QString> noBusLeakRules()
+{
+    if (!leaksChecked()) {
+        return {};
     }
-    if (mode == "twice") {
-        return withExportSheet(theme, twiceChild);
+    QString options = qEnvironmentVariable("LSAN_OPTIONS");
+    if (!options.isEmpty()) {
+        options += QLatin1Char(':');
     }
-    if (mode == "answers") {
-        return withExportSheet(theme, answersChild);
+    options += QStringLiteral("suppressions=") + QString::fromUtf8(kLsanSuppressions)
+        + QStringLiteral(":print_suppressions=1");
+    return {{QStringLiteral("LSAN_OPTIONS"), options}};
+}
+
+// The rules a child's LeakSanitizer did not use: its "Suppressions used" table, printed at exit
+// after `output`'s child report, shows no count for them. Such a rule hides nothing any more (Qt
+// fixed its leak) and goes. Nothing when leaks are not checked.
+QStringList unusedLeakRules(const QString &output)
+{
+    if (!leaksChecked()) {
+        return {};
     }
-    return fallbackChild(theme);
+    // A row of the table: count, bytes and the rule's pattern (without its "leak:" type).
+    static const QRegularExpression row(QStringLiteral("^\\s*([0-9]+)\\s+[0-9]+\\s+(\\S.*?)\\s*$"));
+    QStringList used;
+    bool inTable = false;
+    for (const QString &line : output.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QLatin1String("Suppressions used:"))) {
+            inTable = true;
+        } else if (inTable && line.startsWith(QLatin1String("---"))) {
+            inTable = false;
+        } else if (const QRegularExpressionMatch match = row.match(line);
+            inTable && match.hasMatch() && match.captured(1).toInt() > 0) {
+            used.append(match.captured(2));
+        }
+    }
+    QStringList unused;
+    for (const QString &rule : leakRules()) {
+        if (!used.contains(rule.section(QLatin1Char(':'), 1))) {
+            unused.append(rule);
+        }
+    }
+    return unused;
 }
 
 // A private dbus-daemon (killed when this goes); `address` is empty when it could not start.
@@ -715,9 +892,9 @@ class TestPortalTheme : public QObject
     Q_OBJECT
 
     // Runs this binary as a child in `mode` with the portal theme and the session bus at
-    // `busAddress`, and `extra` in its environment; its report.
+    // `busAddress`, and `extra` in its environment; its report, and in `output` all it printed.
     static QStringList runChild(const QString &mode, const QString &busAddress, const QString &dir,
-        const QMap<QString, QString> &extra = {})
+        const QMap<QString, QString> &extra = {}, QString *output = nullptr)
     {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QLatin1String(kChildMode), mode);
@@ -745,18 +922,36 @@ class TestPortalTheme : public QObject
             child.kill();
             child.waitForFinished(5000);
         }
-        const QString output = QString::fromUtf8(child.readAll());
+        const QString printed = QString::fromUtf8(child.readAll());
         QStringList lines;
-        for (const QString &line : output.split(QLatin1Char('\n'))) {
+        for (const QString &line : printed.split(QLatin1Char('\n'))) {
             if (line.startsWith(QLatin1String("child: "))) {
                 lines.append(line.mid(7));
             }
         }
         if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) {
             lines.append(QStringLiteral("exit ") + QString::number(child.exitCode()));
-            qWarning().noquote() << "the child's output:\n" << output;
+            qWarning().noquote() << "the child's output:\n" << printed;
+        }
+        if (output != nullptr) {
+            *output = printed;
         }
         return lines;
+    }
+
+    // Why a child without a session bus, which printed `output`, did not use every rule of
+    // tst_portaltheme-lsan-suppressions.txt (G54ci); empty when it did. An unused rule is stale.
+    static QString staleLeakRules(const QString &output)
+    {
+        const QStringList unused = unusedLeakRules(output);
+        if (unused.isEmpty()) {
+            return {};
+        }
+        qWarning().noquote() << "the child's output:\n" << output;
+        return QStringLiteral("LeakSanitizer did not use %1 in a child without a session bus: Qt "
+                              "no longer leaks there, so delete the rule from "
+                              "tests/cpp/tst_portaltheme-lsan-suppressions.txt")
+            .arg(unused.join(QLatin1String(", ")));
     }
 
 private slots:
@@ -949,7 +1144,16 @@ private slots:
             QStringLiteral("saved ") + folder + QStringLiteral("/typed folder/a b #1 100%.pdf"),
             QStringLiteral("folder dialog is Qt Quick's own"),
             QStringLiteral("folder ") + folder + QStringLiteral("/backup #2 100%")};
-        QCOMPARE(runChild(QStringLiteral("fallback"), address, folder), expected);
+        // Only the child without a session bus gets the leak rules for Qt's leak there (G54ci).
+        const bool noBus = bus == QLatin1String("none");
+        QString output;
+        QCOMPARE(runChild(QStringLiteral("fallback"), address, folder,
+                     noBus ? noBusLeakRules() : QMap<QString, QString>(), &output),
+            expected);
+        if (noBus) {
+            const QString stale = staleLeakRules(output);
+            QVERIFY2(stale.isEmpty(), qPrintable(stale));
+        }
     }
 
     // Review M2: the app binary runs the guard itself, right after constructing its
@@ -968,15 +1172,25 @@ private slots:
         env.insert(QStringLiteral("XDG_CACHE_HOME"), dir.path() + QStringLiteral("/cache"));
         env.remove(QStringLiteral("QT_LOGGING_RULES"));
         env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        // Without a session bus: the leak rules for Qt's leak there (G54ci).
+        const QMap<QString, QString> rules = noBusLeakRules();
+        for (auto it = rules.cbegin(); it != rules.cend(); ++it) {
+            env.insert(it.key(), it.value());
+        }
         QProcess app;
         app.setProcessEnvironment(env);
         app.setProcessChannelMode(QProcess::MergedChannels);
         app.start(QStringLiteral(PAPERLINE_APP_BINARY), {QStringLiteral("--version")});
         QVERIFY(app.waitForFinished(60000));
         const QString output = QString::fromUtf8(app.readAll());
+        if (app.exitStatus() != QProcess::NormalExit || app.exitCode() != 0) {
+            qWarning().noquote() << "the app's output:\n" << output;
+        }
         QCOMPARE(app.exitStatus(), QProcess::NormalExit);
         QCOMPARE(app.exitCode(), 0);
         QVERIFY2(output.contains(QLatin1String(kGuardLine)), qPrintable(output));
+        const QString stale = staleLeakRules(output);
+        QVERIFY2(stale.isEmpty(), qPrintable(stale));
     }
 
     // Review M1: the guard trusts the FileChooser's answer only when it proves the theme had its
