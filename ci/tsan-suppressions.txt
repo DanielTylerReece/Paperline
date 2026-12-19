@@ -68,8 +68,8 @@ race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
 # G47 (2026-12-15, first seen in pl-logic's session tests on the build host; nightly run 49813307413 on 42d0f26,
 # pl-render --test pool; MuPDF 1.27.2 as vendored by mupdf-rs 80e7792, with Artifex's lcms2mt in thirdparty/lcms2).
 # cmsD50_xyY (thirdparty/lcms2/src/cmswtpnt.c:39-46) fills its function-static `cmsCIExyY D50xyY` through
-# cmsXYZ2xyY on every call, with no lock, and returns its address. Every ICC link MuPDF builds with black point
-# compensation reaches it (fz_new_icc_link -> cmsCreateTransform -> cmsDetectBlackPoint ->
+# cmsXYZ2xyY on every call, with no lock, and returns its address. ICC links that MuPDF builds with black point
+# compensation reach it on the usual path (fz_new_icc_link -> cmsCreateTransform -> cmsDetectBlackPoint ->
 # BlackPointAsDarkerColorant -> cmsCreateLab2Profile(NULL) -> cmsD50_xyY), so two pool workers that each build a
 # link in their own context family at the same time (a tile's text through fz_draw_fill_text, a text search) race
 # on it: cmsXYZ2xyY's writes (cmspcs.c:98-100) against the same writes, or a read of the result, on another
@@ -78,9 +78,9 @@ race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
 # workers (as G15 does for the AES tables) would not help; turning ICC off would change rendered colours; patching
 # the C needs a fork of mupdf-rs. Unfixed upstream in Little-CMS master and in Artifex's lcms2mt; a constant
 # initialiser would end it. Exact: the function writes only its own static, every write to that static is inside
-# it, and its callees read only that static and the constant D50 XYZ, so every race on the static has this frame
-# on a stack and no other race does. Accepted risk: a reader of the static in lcms2 racing a second fill is hidden
-# with it; it reads the values it would have read anyway.
+# it, and its callees write only that static and read only cmsD50_XYZ's static, which nothing writes, so every race
+# on the static has this frame on a stack and no other race does. Accepted risk: a reader of the static in lcms2
+# racing a second fill is hidden with it; it reads the values it would have read anyway.
 # REMOVE when the vendored cmswtpnt.c's cmsD50_xyY no longer fills a non-const static through cmsXYZ2xyY (a
 # constant initialiser, for example): the job's "TSan lcms2 D50 tripwire (G47)" step fails then. Delete this rule
 # and rerun the tsan job.
