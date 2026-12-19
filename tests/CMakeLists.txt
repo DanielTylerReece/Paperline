@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # NO_PROXY: the product HTTP client honours the system proxy (pl-sync http.rs), so a test's probe of a loopback port
-# must not reach a proxy configured on the build host (E4 fix round 1, review M4).
-set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;NO_PROXY=*;no_proxy=*")
+# must not reach a proxy configured on the build host (E4 fix round 1, review M4). reqwest's matcher (hyper-util) lets
+# "*" match host names only, never an IP address such as 127.0.0.1, so every address range is listed too (E16 fix
+# round 1, review M7; scripts/test-gpu.sh sets the same for the gpu tests).
+set(PAPERLINE_TEST_ENV "QT_QPA_PLATFORM=offscreen;NO_PROXY=*,0.0.0.0/0,::/0;no_proxy=*,0.0.0.0/0,::/0")
 add_subdirectory(qml/seams)
 
 # paperline_qt_test(<name> [BENCH] [GPU]): a QTest executable from cpp/<name>.cpp, linked against the
