@@ -197,67 +197,22 @@ jobs:
             *) echo "::error::G15 tripwire: cannot read fz_clone_context's memcpy and FZ_LOCK_ALLOC region in $src"; exit 1 ;;
           esac
       - name: TSan lcms2 D50 tripwire (G47)
-        # ci/tsan-suppressions.txt hides lcms2's cmsD50_xyY race until the lcms2 that MuPDF vendors stops filling a
-        # static on every call (a constant initialiser would end it). This step reads the vendored
-        # thirdparty/lcms2/src/cmswtpnt.c of the locked mupdf-sys and fails when cmsD50_xyY no longer fills a non-const
-        # static (its own or one at file scope) through cmsXYZ2xyY while the G47 rule is still in the file: delete the
-        # rule and rerun this job. The rule is found by name, on any race: line that is not a comment. Comments in the C
-        # are skipped. It fails closed when it cannot find the file, the function's definition or its closing brace at
-        # the start of a line, or when a comment never ends. Runs even when an earlier tripwire failed.
+        # ci/tsan-suppressions.txt hides lcms2's cmsD50_xyY race until the lcms2 that MuPDF vendors stops filling a static
+        # on every call. ci/tsan-lcms2-tripwire.sh reads cmsD50_xyY in the locked mupdf-sys and passes only while it is
+        # exactly the racy code that the rule's block describes. Once the race is gone it fails while the rule is still
+        # in the file (delete the rule and rerun this job); on any other reading it fails, because the rule may no longer
+        # be exact (re-read the function against the block). ci.yml's tripwire-tests job runs its branches on every
+        # push. Runs even when an earlier tripwire failed.
         if: ${{ !cancelled() }}
-        run: |
-          meta=$(cargo +"$NIGHTLY" metadata --locked --format-version 1)
-          manifest=$(jq -r '.packages[] | select(.name == "mupdf-sys") | .manifest_path' <<<"$meta")
-          [ "$(wc -l <<<"$manifest")" = 1 ] && [ -n "$manifest" ] || { echo "::error::G47 tripwire: no single mupdf-sys package in cargo metadata"; exit 1; }
-          src="$(dirname "$manifest")/mupdf/thirdparty/lcms2/src/cmswtpnt.c"
-          [ -f "$src" ] || { echo "::error::G47 tripwire: no $src"; exit 1; }
-          # Prints unfixed, fixed or unknown: comments removed, then the body of cmsD50_xyY (from its definition to the
-          # first line that starts with "}") and the file-scope statics; unfixed when a cmsXYZ2xyY call in the body
-          # passes &name of a static declared without const.
-          state=$(awk '
-            { src = src $0 "\n" }
-            END {
-              while ((i = index(src, "/*")) > 0) {
-                j = index(substr(src, i + 2), "*/")
-                if (!j) { print "unknown"; exit }
-                c = substr(src, i, j + 3); n = gsub(/\n/, "", c); nls = ""
-                while (n-- > 0) nls = nls "\n"
-                src = substr(src, 1, i - 1) " " nls substr(src, i + j + 3)
-              }
-              nl = split(src, L, "\n")
-              for (k = 1; k <= nl; k++) {
-                line = L[k]; sub(/\/\/.*$/, "", line)
-                if (!f && !done && line ~ /^[^[:space:]#]/ && line ~ /(^|[^A-Za-z0-9_])cmsD50_xyY[[:space:]]*\(/ && line !~ /;[[:space:]]*$/) { f = 1; found = 1; continue }
-                if (f && line ~ /^}/) { f = 0; done = 1; continue }
-                if (f) body = body " " line
-                else if (line ~ /^static[[:space:]]/ && line !~ /\(/) scope = scope ";" line
-              }
-              if (!found || !done) { print "unknown"; exit }
-              ns = split(scope ";" body, S, /[;{}]/)
-              for (k = 1; k <= ns; k++) {
-                t = S[k]; sub(/^[[:space:]]+/, "", t)
-                if (t !~ /^static[[:space:]]/ || t ~ /(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)/) continue
-                sub(/[[:space:]]*=.*$/, "", t); sub(/[[:space:]]*\[.*$/, "", t); sub(/[[:space:]]+$/, "", t)
-                m = split(t, W, /[^A-Za-z0-9_]+/)
-                if (W[m] != "") statics[W[m]] = 1
-              }
-              nb = split(body, B, /[;{}]/)
-              for (k = 1; k <= nb; k++) {
-                if (B[k] !~ /cmsXYZ2xyY[[:space:]]*\(/) continue
-                for (v in statics) if (B[k] ~ ("&[[:space:]]*" v "([^A-Za-z0-9_]|$)")) fills = 1
-              }
-              print (fills ? "unfixed" : "fixed")
-            }' "$src")
-          case "$state" in
-            unfixed) echo "G47 tripwire: the vendored cmsD50_xyY still fills a non-const static through cmsXYZ2xyY, so the G47 rule is still needed" ;;
-            fixed)
-              if grep -qE '^[[:space:]]*race:[^#]*cmsD50_xyY' ci/tsan-suppressions.txt; then
-                echo "::error::G47 tripwire: the vendored cmsD50_xyY no longer fills a non-const static through cmsXYZ2xyY: delete the G47 rule from ci/tsan-suppressions.txt and rerun the tsan job"
-                exit 1
-              fi
-              echo "G47 tripwire: the vendored cmsD50_xyY fills no non-const static and the G47 rule is gone" ;;
-            *) echo "::error::G47 tripwire: cannot read cmsD50_xyY's body in $src"; exit 1 ;;
-          esac
+        run: ci/tsan-lcms2-tripwire.sh cmsD50_xyY
+      - name: TSan lcms2 gmtime tripwire (G47)
+        # The same for lcms2's _cmsGetTime race (gmtime() under lcms2's context mutex, the copy of glibc's static struct
+        # tm after the unlock). It also reads where the lcms2 build takes its flags from: a mention of HAVE_GMTIME_R or
+        # HAVE_GMTIME_S in mupdf-sys's build.rs or make.rs, MuPDF's Makefile, Makerules, Makethird or Makelists, lcms2's
+        # headers, .cargo/config.toml or this job's environment (cc reads CFLAGS_<target>, which mupdf-sys hands to
+        # MuPDF's make as XCFLAGS) reads as the race gone. Runs even when an earlier tripwire failed.
+        if: ${{ !cancelled() }}
+        run: ci/tsan-lcms2-tripwire.sh _cmsGetTime
       # One step per crate, each run even when an earlier one failed, and --no-fail-fast on every command, so an
       # expected failure in one crate never hides another. pl-render goes first: its lib and pool tests get no TSan run
       # anywhere else (the build host's glibc 2.44 aborts on MuPDF's siglongjmp).

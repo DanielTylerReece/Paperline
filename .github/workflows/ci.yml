@@ -403,6 +403,20 @@ jobs:
         if: always()
         run: rm -rf target/guardrail-selftest
 
+  tripwire-tests:
+    # The branches of ci/tsan-lcms2-tripwire.sh, the nightly tsan job's lcms2 tripwires (G47), on synthetic trees. The
+    # nightly runs that script on this bare runner image, so its tests run here with the same bash, awk, grep and jq on
+    # every push; the Arch container of fmt and lint has another awk. The test also runs every case under mawk and
+    # gawk --posix where they are installed.
+    timeout-minutes: 10
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/tests/tsan-lcms2-tripwire.test.sh
+
   secrets:
     timeout-minutes: 10
     if: github.event_name != 'schedule'
