@@ -440,6 +440,8 @@ TestCase {
         }));
         tryVerify(() => findChild(card, "trustKey").visible);
         compare(findChild(card, "hostKeyMessage").text, Gates.device("confirmHostKey", "SHA256:first"));
+        // Words stay whole when the sentence wraps (E16 goldens; fix round 1, review M1).
+        compare(findChild(card, "hostKeyMessage").wrapMode, Text.Wrap);
         verify(!findChild(card, "deviceMessage").visible, "the key prompt is shown once");
     }
 
