@@ -337,6 +337,46 @@ impl Drop for SshFixture {
     }
 }
 
+/// `stream` (an SFTP channel) as a pipe whose incoming side is read as fast as the client sends,
+/// into a queue without a bound. russh's server hands each request to the channel and waits until
+/// the channel takes it, so a busy SFTP task would stop the whole connection, window adjustments
+/// included, while that task waits for window to send its replies: with many requests on the way
+/// (a backup copies several files at once), neither moves until the client gives up. A tablet's
+/// SSH server never waits like that (dropbear runs one event loop over buffered channels); the
+/// queue keeps the fixture from doing so.
+fn unblocked<S>(stream: S) -> tokio::io::DuplexStream
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (server_end, pump_end) = tokio::io::duplex(1 << 20);
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+    let (mut from_server, mut to_server) = tokio::io::split(pump_end);
+    let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(read) = from_client.read(&mut buf).await {
+            match buf.get(..read).filter(|chunk| !chunk.is_empty()) {
+                Some(chunk) if queue.send(chunk.to_vec()).is_ok() => {}
+                _ => break,
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(chunk) = queued.recv().await {
+            if to_server.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = to_server.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    });
+    server_end
+}
+
 /// Copies `from` to `to`, each chunk held back until `delay` after it was read: a reader task
 /// stamps every chunk and a writer task sends it when it is due, so chunks are on the way at the
 /// same time and keep their order. Returns both tasks' handles, for `drop_connections`.
@@ -480,8 +520,9 @@ impl server::Handler for Conn {
                     open: HashMap::new(),
                     next: 0,
                 };
+                let stream = unblocked(channel.into_stream());
                 tokio::spawn(async move {
-                    russh_sftp::server::run(channel.into_stream(), sftp).await;
+                    russh_sftp::server::run(stream, sftp).await;
                 });
                 Ok(())
             }
