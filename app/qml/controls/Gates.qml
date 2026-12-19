@@ -33,6 +33,9 @@ QtObject {
     // The library's Export controls until E15 connects the export dialog (controller ruling, E6 review M8: never a
     // hollow control). Plan wording.
     readonly property string exportUnavailable: qsTr("Export is not available yet.")
+    // "Now" for relativeDate in ms since the epoch; 0 is the clock. The UI goldens (Task E16) fix it, so "Today" and
+    // "Yesterday" do not move with the calendar.
+    property real fixedNow: 0
 
     // Message ids published by the bridge (part 1: E4's notice and pairing tables, E9's device table, E10's session
     // table) as translatable text (SET-02). Screens show these, never the bridge's English, so every visible string
@@ -224,7 +227,7 @@ QtObject {
     function relativeDate(ms: real): string {
         if (!(ms > 0))
             return "";
-        const now = new Date();
+        const now = new Date(fixedNow > 0 ? fixedNow : Date.now());
         const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
         if (ms >= today)
             return qsTr("Today");

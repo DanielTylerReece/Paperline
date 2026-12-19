@@ -60,6 +60,7 @@ Item {
         Text {
             width: parent.width
             text: Gates.pairing("codeIncomplete")
+            textFormat: Text.PlainText
             font: Theme.serif(26)
             color: Theme.ink
             wrapMode: Text.Wrap
@@ -71,6 +72,7 @@ Item {
             width: parent.width
             // OD-E7-1: the official cloud's codes come from the reMarkable account's device page.
             text: PairingController.serverKind === "official" ? qsTr("Create it on your reMarkable account's device page. It works once.") : qsTr("Create it on your sync server's device page. It works once.")
+            textFormat: Text.PlainText
             font: Theme.body
             color: Theme.ink2
             wrapMode: Text.Wrap

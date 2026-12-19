@@ -149,6 +149,7 @@ Card {
         width: parent.width
         visible: card.shows([qsTr("Tablet address"), qsTr("Discover")])
         text: Gates.device("discoverNote", "")
+        textFormat: Text.PlainText
         font: Theme.small
         color: Theme.ink2
         wrapMode: Text.Wrap
@@ -214,6 +215,7 @@ Card {
                 width: parent.width
                 visible: DeviceController.state === "notFound"
                 text: Gates.device("notFound", "")
+                textFormat: Text.PlainText
                 font: Theme.body
                 color: Theme.ink2
                 wrapMode: Text.Wrap
@@ -255,6 +257,7 @@ Card {
                             lanScan: qsTr("Local network scan"),
                             manual: qsTr("Entered manually")
                         })[DeviceController.foundBy] ?? qsTr("—")
+                    textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.ink
                 }
@@ -266,6 +269,7 @@ Card {
                 Text {
                     objectName: "sshState"
                     text: card.sshText
+                    textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.ink
                 }
@@ -325,7 +329,8 @@ Card {
             textFormat: Text.PlainText
             font: Theme.body
             color: Theme.ink
-            wrapMode: Text.WrapAnywhere
+            // Words stay whole; only a fingerprint too long for a line breaks inside (E16 goldens).
+            wrapMode: Text.Wrap
         }
         PlButton {
             objectName: "trustKey"
@@ -534,6 +539,7 @@ Card {
             objectName: "pageSizeNote"
             width: parent.width
             text: Gates.newNotebooks
+            textFormat: Text.PlainText
             font: Theme.small
             color: Theme.ink2
             wrapMode: Text.Wrap
@@ -567,7 +573,7 @@ Card {
         Text {
             objectName: "hostKeyText"
             width: parent.width
-            wrapMode: Text.WrapAnywhere
+            wrapMode: Text.Wrap
             textFormat: Text.PlainText
             font: Theme.body
             color: Theme.ink

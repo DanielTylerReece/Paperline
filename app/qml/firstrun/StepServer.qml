@@ -203,6 +203,7 @@ Item {
             width: parent.width
             visible: serverStep.kind === "rmfakecloud" && serverStep.serverShown && PairingController.plainHttp
             text: Gates.pairing("plainHttp")
+            textFormat: Text.PlainText
             font: Theme.bodyMedium
             color: Theme.err
             wrapMode: Text.Wrap

@@ -642,6 +642,17 @@ TestCase {
         verify(Gates.dateTime(older.getTime()) !== "");
         compare(Gates.dataSize(-5), Gates.dataSize(0), "a negative size reads as zero");
         verify(Gates.dataSize(2048) !== Gates.dataSize(0));
+        // A fixed "now" (the UI goldens, E16): relative dates follow it, not the clock; 0 is the clock again.
+        const fixed = new Date(2026, 0, 1, 12).getTime();
+        Gates.fixedNow = fixed;
+        compare(Gates.relativeDate(fixed - 3600000), "Today");
+        compare(Gates.relativeDate(new Date(2025, 11, 31, 12).getTime()), "Yesterday");
+        const before = new Date(2025, 11, 20, 12);
+        compare(Gates.relativeDate(before.getTime()), before.toLocaleDateString(Qt.locale(), Locale.ShortFormat));
+        Gates.fixedNow = 0;
+        compare(Gates.relativeDate(today.getTime() + 60000), "Today");
+        const lastYear = new Date(2025, 11, 31, 12);
+        compare(Gates.relativeDate(lastYear.getTime()), lastYear.toLocaleDateString(Qt.locale(), Locale.ShortFormat));
     }
 
     // Gates message tables: every id part 1 publishes has text (E4, E9, E10 tables).

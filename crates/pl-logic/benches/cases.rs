@@ -1581,6 +1581,18 @@ macro_rules! cases {
                 run: |d: &pl_logic::logic::session::SessionDriver| pl_logic::logic::session::SessionDriver::password(d),
             }
             // --- end e15 ---
+            // --- e16: accessibility ---
+            // The canvas's text alternative of a two-paragraph page (a heading and a body paragraph, the library's
+            // typed-text page): its scene borrows its file, so both live in statics built in setup.
+            session_page_text => pl_logic::logic::session::page_text {
+                setup: {
+                    static F: std::sync::OnceLock<Result<pl_format::rm::file::RmFile, pl_format::ids::FormatError>> = std::sync::OnceLock::new();
+                    static S: std::sync::OnceLock<pl_format::rm::scene::SceneView<'static>> = std::sync::OnceLock::new();
+                    S.get_or_init(|| { let page = pl_format::fixtures::notebook(16, 1, &pl_format::fixtures::PageSpec { strokes: 0, points_per_stroke: 0, layers: 1, text: true, template: "Blank" }).files.into_iter().find(|(name, _)| name.ends_with(".rm")).expect("a page").1; F.get_or_init(|| pl_format::rm::file::RmFile::parse(&page)).as_ref().expect("the page parses").scene().expect("its scene") }).text().expect("its typed text")
+                },
+                run: |text: &'static pl_format::rm::scene::TextView<'static>| pl_logic::logic::session::page_text(text),
+            }
+            // --- end e16 ---
         }
     };
 }

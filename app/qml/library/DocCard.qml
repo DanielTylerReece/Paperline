@@ -287,10 +287,14 @@ Item {
             }
 
             Row {
+                id: metaRow
+                width: parent.width
                 leftPadding: 4
+                rightPadding: 4
                 spacing: 8
 
                 Text {
+                    id: kindBadge
                     objectName: "kindBadge"
                     anchors.verticalCenter: parent.verticalCenter
                     leftPadding: 6
@@ -312,10 +316,13 @@ Item {
                 Text {
                     objectName: "meta"
                     anchors.verticalCenter: parent.verticalCenter
+                    // Within the card at its narrowest (a long locale date overran the frame; E16 goldens).
+                    width: Math.min(implicitWidth, metaRow.width - metaRow.leftPadding - metaRow.rightPadding - kindBadge.width - metaRow.spacing)
                     text: card.metaText
                     textFormat: Text.PlainText
                     font: Theme.small
                     color: Theme.ink2
+                    elide: Text.ElideRight
                 }
             }
         }

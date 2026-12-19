@@ -31,6 +31,7 @@ class TestCore
 public:
     explicit TestCore(bool withInstances = true)
     {
+        s_current = this;
         if (!m_root.isValid()) {
             qFatal("TestCore: no temporary directory");
         }
@@ -69,6 +70,7 @@ public:
     {
         m_instances.reset();
         paperline::bridge::core_shutdown();
+        s_current = nullptr;
     }
     TestCore(const TestCore &) = delete;
     TestCore &operator=(const TestCore &) = delete;
@@ -80,8 +82,15 @@ public:
     {
         return m_root.path();
     }
+    // The one TestCore of the run (Task E16: a test reaches its bridge instances through it), or
+    // null outside its lifetime.
+    static TestCore *current()
+    {
+        return s_current;
+    }
 
 private:
+    static inline TestCore *s_current = nullptr;
     QTranslator m_translator; // declared first, destroyed last
     QTemporaryDir m_root;
     std::unique_ptr<BridgeInstances> m_instances;

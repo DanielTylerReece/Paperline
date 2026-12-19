@@ -131,7 +131,8 @@ Rectangle {
                     id: status
                     objectName: "pageStatus"
                     anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("Page %1 of %2 · %3").arg(header.currentPage + 1).arg(header.pageCount).arg(qsTr("Read-only"))
+                    // No page number before the pages are known (downloading, a password, an error): never "Page 1 of 0".
+                    text: header.pageCount > 0 ? qsTr("Page %1 of %2 · %3").arg(header.currentPage + 1).arg(header.pageCount).arg(qsTr("Read-only")) : qsTr("Read-only")
                     textFormat: Text.PlainText
                     font: Theme.body
                     color: Theme.ink2

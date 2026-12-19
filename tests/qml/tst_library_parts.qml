@@ -104,6 +104,18 @@ TestCase {
             zoom: 1
         });
         compare(findChild(single, "meta").text, "1 page", "no date without a modification time");
+        // E16 goldens: on the narrowest card a long date stays inside the card (elided), never past its frame.
+        const narrow = make("DocCard", {
+            index: 3,
+            model: row({
+                modified: new Date(2025, 11, 28, 12).getTime()
+            }),
+            zoom: 1,
+            width: Theme.cardMinWidth
+        });
+        const meta = findChild(narrow, "meta");
+        verify(meta.mapToItem(narrow, meta.width, 0).x <= narrow.width, "meta ends at " + meta.mapToItem(narrow, meta.width, 0).x);
+        compare(meta.elide, Text.ElideRight);
     }
 
     function test_card_names_are_plain_text() {

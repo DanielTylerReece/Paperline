@@ -186,6 +186,7 @@ Item {
                     objectName: "eyebrow"
                     visible: root.step >= 2
                     text: root.eyebrows[root.stepIndex]
+                    textFormat: Text.PlainText
                     font: Theme.smallStrong
                     color: root.step >= 5 ? Theme.ok : Theme.accent
                 }
