@@ -150,7 +150,8 @@ pub struct ExportedFile {
     /// Its drawing is not exact: an eraser plan was over its work budget and merged masks, or a
     /// page's ink was over its memory budget and only what fitted was drawn.
     pub approximated: bool,
-    /// An image it places was left out: it does not decode, or declares more than 64 Mi pixels.
+    /// An image it places was left out: it is neither PNG nor JPEG (refused by its first bytes,
+    /// never decoded), it does not decode, or it declares more than 64 Mi pixels.
     pub incomplete: bool,
 }
 
@@ -200,7 +201,9 @@ pub(crate) struct ImageCheck {
 }
 
 impl ImageCheck {
-    /// Whether an image `vp` places does not decode.
+    /// Whether an image `vp` places is PNG or JPEG but does not decode whole (`asset::damaged`).
+    /// One of another format, or without even a header, is counted by the drawing instead
+    /// (`ReplayStats::undecodable_images`).
     fn any_damaged(&mut self, vp: &VectorPage) -> bool {
         let mut any = false;
         for item in &vp.items {

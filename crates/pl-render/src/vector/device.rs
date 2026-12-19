@@ -978,8 +978,9 @@ mod tests {
     #[test]
     fn an_image_neither_png_nor_jpeg_is_left_out_and_counted() {
         // A 2 × 2 binary PPM (P6), which MuPDF reads: red, green on top; blue, white below.
+        let pixels = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
         let mut ppm = b"P6\n2 2\n255\n".to_vec();
-        ppm.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        ppm.extend(pixels);
         let image = Image::from_bytes(&ppm).unwrap();
         assert_eq!((image.width(), image.height()), (2, 2), "MuPDF reads it");
         let quad = [[-60.0, 40.0], [60.0, 40.0], [60.0, 160.0], [-60.0, 160.0]];
@@ -999,6 +1000,31 @@ mod tests {
         assert!(
             !stats.approximated(),
             "a page without it is no approximation"
+        );
+        // Positive control: the same pixels as a PNG are drawn where the PPM was not.
+        let png = {
+            let rgb = mupdf::Colorspace::device_rgb();
+            let mut pix = mupdf::Pixmap::new_with_w_h(&rgb, 2, 2, false).unwrap();
+            let stride = usize::try_from(pix.stride()).unwrap();
+            for (y, row) in pixels.chunks(6).enumerate() {
+                pix.samples_mut()[y * stride..y * stride + 6].copy_from_slice(row);
+            }
+            let mut png = Vec::new();
+            pix.write_to(&mut png, mupdf::ImageFormat::PNG).unwrap();
+            png
+        };
+        let (data, stats) = render_at(
+            vec![LayerItem::Image {
+                quad,
+                png: std::sync::Arc::from(png),
+            }],
+            MAX_MASKS,
+        );
+        assert_eq!(stats.undecodable_images, 0, "{stats:?}");
+        assert_eq!(
+            (px(&data, 60, 60), px(&data, 140, 60)),
+            ([255, 0, 0], [0, 255, 0]),
+            "drawn: red and green on top"
         );
     }
 
