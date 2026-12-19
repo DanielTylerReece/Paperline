@@ -35,6 +35,7 @@ use mupdf::{
 };
 
 use crate::error::RenderError;
+use crate::export::asset;
 use crate::ink::{Blend, HighlightRect, PAGE_INK_BUDGET};
 use crate::pens::models::StrokeGeom;
 use crate::vector::scene::BYTES_PER_SEGMENT;
@@ -121,7 +122,8 @@ pub(crate) struct ReplayStats {
     pub(crate) merged_layers: usize,
     /// Image assets left out for declaring more than [`MAX_IMAGE_PX`] pixels.
     pub(crate) oversized_images: usize,
-    /// Image assets left out because they do not decode.
+    /// Image assets left out because they do not decode, or are not PNG or JPEG by their first
+    /// bytes (never decoded).
     pub(crate) undecodable_images: usize,
 }
 
@@ -498,15 +500,22 @@ impl Replay<'_> {
         Ok((image, upp as f32))
     }
 
-    /// An image placed on the parallelogram of its quad's first three corners. One that does not
-    /// decode, or has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged; the
-    /// first kind is counted);
+    /// An image placed on the parallelogram of its quad's first three corners. Only a PNG or JPEG
+    /// is decoded: an asset that does not begin with the PNG signature or the JPEG start is refused
+    /// by its first bytes and never reaches MuPDF (G52). One refused so or that does not decode, or
+    /// that has a corner beyond [`COORD_LIMIT`], is left out (debug log, ids never logged; the first
+    /// two kinds are counted in `undecodable_images`);
     /// one that declares more than [`MAX_IMAGE_PX`] pixels is left out, counted in
     /// `oversized_images` and logged as a warning with its size only.
     fn image(&mut self, quad: &[[f32; 2]; 4], png: &[u8]) -> Result<(), RenderError> {
         let near = |v: f32| f64::from(v.abs()) <= COORD_LIMIT;
         if !quad.iter().flatten().all(|&v| near(v)) {
             tracing::debug!("image placement outside the drawable range; not drawn");
+            return Ok(());
+        }
+        if !asset::is_png_or_jpeg(png) {
+            self.stats.undecodable_images += 1;
+            tracing::debug!("image asset is neither PNG nor JPEG; not decoded or drawn");
             return Ok(());
         }
         let Ok(image) = Image::from_bytes(png) else {
@@ -964,6 +973,33 @@ mod tests {
         // display list swallows).
         let (_, stats) = render_at(vec![image(4, 4)], MAX_MASKS);
         assert_eq!(stats.oversized_images, 0);
+    }
+
+    #[test]
+    fn an_image_neither_png_nor_jpeg_is_left_out_and_counted() {
+        // A 2 × 2 binary PPM (P6), which MuPDF reads: red, green on top; blue, white below.
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let image = Image::from_bytes(&ppm).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 2), "MuPDF reads it");
+        let quad = [[-60.0, 40.0], [60.0, 40.0], [60.0, 160.0], [-60.0, 160.0]];
+        let (data, stats) = render_at(
+            vec![LayerItem::Image {
+                quad,
+                png: std::sync::Arc::from(ppm),
+            }],
+            MAX_MASKS,
+        );
+        assert_eq!(
+            (px(&data, 60, 60), px(&data, 140, 60)),
+            ([0, 0, 255], [0, 0, 255]),
+            "not drawn: the template shows"
+        );
+        assert_eq!(stats.undecodable_images, 1, "{stats:?}");
+        assert!(
+            !stats.approximated(),
+            "a page without it is no approximation"
+        );
     }
 
     #[test]

@@ -413,6 +413,13 @@ fn an_exported_page_without_its_damaged_image_says_so() {
     let mut broken = whole.clone();
     let middle = broken.len() / 2;
     broken[middle..middle + 64].fill(0xFF);
+    // The same pixels as a binary PPM, which MuPDF reads but Paperline never hands it (G52).
+    let mut ppm = b"P6\n64 64\n255\n".to_vec();
+    ppm.extend_from_slice(pixels(64).samples());
+    assert!(
+        mupdf::Image::from_bytes(&ppm).is_ok(),
+        "MuPDF reads the PPM"
+    );
     let of_image = |bytes: &[u8]| {
         let mut page = note_page(Some(rm.clone()), Background::None);
         page.images = vec![(asset, Arc::from(bytes))];
@@ -433,6 +440,7 @@ fn an_exported_page_without_its_damaged_image_says_so() {
             ("only a header", format, &whole[..33]),
             ("half a JPEG", format, &jpeg[..jpeg.len() / 2]),
             ("a JPEG without its end", format, &jpeg[..jpeg.len() - 2]),
+            ("a PPM image", format, &ppm[..]),
         ]
     }) {
         let dir = tempfile::tempdir().unwrap();
