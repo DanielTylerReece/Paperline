@@ -18,9 +18,12 @@ Sheet {
     readonly property string stage: DeviceController.backupState
     readonly property bool running: dialog.stage === "estimating" || dialog.stage === "running"
     readonly property real fraction: DeviceController.backupTotal > 0 ? Math.min(1, DeviceController.backupDone / DeviceController.backupTotal) : 0
-    // The phases of a running backup, in order (E9's backupPhase ids); the last runs only when files changed.
+    // The phases of a running backup, in order (E9's backupPhase ids); the last runs only when files changed, once per
+    // retry pass: the tablet checks its files again ("rechecking"), then the files that changed are copied again
+    // ("recopying"). Both show on the last line, whose figure the passes share (G46 fix round 1).
     readonly property var phases: ["hashing", "copying", "verifying", "recopying"]
-    readonly property int phaseIndex: dialog.phases.indexOf(DeviceController.backupPhase)
+    readonly property int phaseIndex: dialog.phases.indexOf(DeviceController.backupPhase === "rechecking" ? "recopying" : DeviceController.backupPhase)
+    readonly property bool rechecking: DeviceController.backupPhase === "rechecking"
     // The size estimate (E9: the total of a running backup before its first phase), kept while the phases run.
     property real estimate: 0
     // Why a backup cannot start now, or "" when it can. The Settings screen binds it to the Tablet card's
@@ -60,7 +63,8 @@ Sheet {
     }
 
     // How far phase `index` is: "Done" before the current phase, its figure while it runs (checksums as a percentage,
-    // the other phases in bytes), nothing before it starts.
+    // the retry passes as their pass and a percentage of their one figure, the other phases in bytes), nothing before
+    // it starts.
     function phaseStatus(index: int): string {
         if (index < dialog.phaseIndex)
             return qsTr("Done");
@@ -68,6 +72,11 @@ Sheet {
             return "";
         if (dialog.phases[index] === "hashing")
             return qsTr("%1%").arg(Math.floor(dialog.fraction * 100));
+        if (dialog.phases[index] === "recopying") {
+            if (dialog.rechecking)
+                return qsTr("Pass %1 of %2").arg(DeviceController.backupPass).arg(DeviceController.backupPasses);
+            return qsTr("Pass %1 of %2: %3%").arg(DeviceController.backupPass).arg(DeviceController.backupPasses).arg(Math.floor(dialog.fraction * 100));
+        }
         if (DeviceController.backupTotal <= 0)
             return "";
         return qsTr("%1 of %2").arg(Gates.dataSize(DeviceController.backupDone)).arg(Gates.dataSize(DeviceController.backupTotal));
@@ -208,6 +217,16 @@ Sheet {
                         font: Theme.small
                         color: Theme.ink2
                     }
+                }
+                Text {
+                    // While a retry pass waits for the tablet: say what it is doing.
+                    objectName: "stepDetail"
+                    visible: step.current && step.modelData === "recopying" && dialog.rechecking
+                    width: parent.width
+                    text: qsTr("The tablet is checking its files again.")
+                    font: Theme.small
+                    color: Theme.ink2
+                    wrapMode: Text.Wrap
                 }
                 Item {
                     objectName: "stepBar"

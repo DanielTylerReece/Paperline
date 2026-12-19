@@ -92,6 +92,9 @@ pub(crate) struct FileEntry {
     pub(crate) local: Option<[u8; 32]>,
     /// Why it is not a verified copy (yet); `None` before its copy and once its copy matched.
     pub(crate) problem: Option<Problem>,
+    /// It needed a second copy: its first copy did not match, or a retry manifest showed that it
+    /// changed after its copy (G46; the receipt's `recopied` counts these, copied or not).
+    pub(crate) needed_again: bool,
 }
 
 impl FileEntry {
@@ -104,6 +107,7 @@ impl FileEntry {
             copied: false,
             local: None,
             problem: None,
+            needed_again: false,
         }
     }
 }
@@ -127,10 +131,10 @@ pub(crate) struct ReceiptFile {
     pub(crate) links: u64,
     /// Bytes copied.
     pub(crate) bytes: u64,
-    /// True only when every hash matched.
+    /// True only when every file's local hash equals the hash of the last manifest that listed it.
     pub(crate) verified: bool,
-    /// Files copied a second time because they changed while they were copied (G46; 0 in a
-    /// receipt written before there were retry passes).
+    /// Files that needed a second copy because they changed during the backup, whether or not a
+    /// retry pass could copy them (G46; 0 in a receipt written before there were retry passes).
     #[serde(default)]
     pub(crate) recopied: u64,
     /// What did not match or could not be backed up.
@@ -279,27 +283,77 @@ fn gnu_unescape(name: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The tablet's hashes of `wanted` (sorted, distinct paths) in a manifest that `sha256sum` printed
-/// again (a retry pass), in the order of `wanted`: `Some` for a path listed exactly once, `None`
-/// for one not listed or listed more than once. Only the lines of wanted paths count; any other
-/// line, refused or not, is skipped (the first manifest already recorded what it refused).
-pub(crate) fn pick_hashes(text: &[u8], roots: &[&str], wanted: &[&str]) -> Vec<Option<[u8; 32]>> {
-    let mut found: Vec<(u32, Option<[u8; 32]>)> = vec![(0, None); wanted.len()];
-    for line in text.split(|b| *b == b'\n') {
-        let Some((hash, path)) = manifest_line(line, roots) else {
-            continue;
-        };
-        if let Ok(at) = wanted.binary_search(&path.as_str())
-            && let Some((count, slot)) = found.get_mut(at)
+/// A retry pass's manifest as `(path, hash)` pairs sorted by path, holding only the paths it
+/// lists exactly once (a path listed twice is as good as not listed). Every other line, refused
+/// or not, is skipped: the first manifest already recorded what it refused, and a file it did not
+/// list is not part of the backup. Bounded like the first manifest: the text is at most
+/// `MANIFEST_CAP` bytes, and a pair holds no more than its line.
+pub(crate) fn parse_listing(text: &[u8], roots: &[&str]) -> Vec<(String, [u8; 32])> {
+    let mut lines: Vec<(String, [u8; 32])> = text
+        .split(|b| *b == b'\n')
+        .filter_map(|line| manifest_line(line, roots))
+        .map(|(hash, path)| (path, hash))
+        .collect();
+    lines.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // Keep the paths that occur once, in place.
+    let mut kept = 0;
+    let mut at = 0;
+    while at < lines.len() {
+        let mut next = at + 1;
+        while lines
+            .get(next)
+            .is_some_and(|line| lines.get(at).is_some_and(|first| first.0 == line.0))
         {
-            *count = count.saturating_add(1);
-            *slot = Some(hash);
+            next += 1;
+        }
+        if next == at + 1 {
+            lines.swap(kept, at);
+            kept += 1;
+        }
+        at = next;
+    }
+    lines.truncate(kept);
+    lines
+}
+
+/// Compares a retry pass's `listing` (from [`parse_listing`]) with every one of `entries`, both
+/// sorted by path, in one linear walk, and returns, sorted, the entries the pass copies again:
+/// - a file still wrong (a [`Problem::retryable`] one) that the listing holds takes its hash;
+/// - a file whose copy verified, and whose hash in the listing differs from the one it was
+///   verified against, takes the new hash, becomes [`Problem::Changed`] and is marked
+///   `needed_again`: it changed after its copy;
+/// - a file still wrong that the listing does not hold is given up ([`Problem::Unlisted`]);
+/// - a verified file the listing does not hold keeps the hash of the last manifest that listed it,
+///   and every other file (a name clash, one given up) stays as it is.
+pub(crate) fn join_listing(
+    entries: &mut [FileEntry],
+    listing: &[(String, [u8; 32])],
+) -> Vec<usize> {
+    let mut again = Vec::new();
+    let mut listed = listing.iter().peekable();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        while listed.next_if(|(path, _)| *path < entry.path).is_some() {}
+        let hash = listed
+            .next_if(|(path, _)| *path == entry.path)
+            .map(|(_, hash)| *hash);
+        match (hash, entry.problem) {
+            (Some(hash), Some(problem)) if problem.retryable() => {
+                entry.tablet = hash;
+                again.push(index);
+            }
+            (Some(hash), None) if entry.copied && hash != entry.tablet => {
+                entry.tablet = hash;
+                entry.problem = Some(Problem::Changed);
+                entry.needed_again = true;
+                again.push(index);
+            }
+            (None, Some(problem)) if problem.retryable() => {
+                entry.problem = Some(Problem::Unlisted);
+            }
+            _ => {}
         }
     }
-    found
-        .into_iter()
-        .map(|(count, hash)| hash.filter(|_| count == 1))
-        .collect()
+    again
 }
 
 /// Parses the symlink list (one path per line) into sorted, distinct, checked paths.
@@ -867,36 +921,89 @@ mod tests {
         assert!(!Problem::Clash.retryable() && !Problem::Clash.changed_on_tablet());
     }
 
-    /// A retry pass reads only the wanted paths' hashes from the new manifest: in both
-    /// sha256sum flavours, `None` for a path not listed or listed twice, every other line
-    /// skipped (refused ones included).
+    fn hash_of(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        hex::decode_to_slice(text, &mut out).unwrap();
+        out
+    }
+
+    /// A retry pass's manifest gives, sorted by path, the paths it lists exactly once, in both
+    /// sha256sum flavours; a path listed twice, a refused line and a path outside the roots are
+    /// left out.
     #[test]
-    fn a_new_manifest_gives_the_hashes_of_the_wanted_paths_only() {
+    fn a_retry_listing_holds_the_paths_listed_once_sorted() {
         let other = "f".repeat(64);
         let text = format!(
-            "{HASH}  etc/a\nnot a line\n{other}  etc/b\n\\{HASH}  etc/back\\\\slash\n{HASH}  etc/twice\n{other}  etc/twice\n{HASH}  ../escape\n{HASH}  etc/unwanted\n"
+            "{HASH}  etc/twice\n{HASH}  etc/b\nnot a line\n{other}  etc/a\n\\{HASH}  etc/back\\\\slash\n{other}  etc/twice\n{HASH}  ../escape\n{HASH}  etc/twice\n{other}  home/root/z\n"
         );
-        let wanted = ["etc/a", "etc/b", "etc/back\\slash", "etc/gone", "etc/twice"];
-        let mut sorted = wanted;
-        sorted.sort_unstable();
-        assert_eq!(sorted, wanted, "the test's list is sorted");
-        let hash = |text: &str| {
-            let mut out = [0u8; 32];
-            hex::decode_to_slice(text, &mut out).unwrap();
-            out
-        };
+        let listing = parse_listing(text.as_bytes(), ROOTS);
         assert_eq!(
-            pick_hashes(text.as_bytes(), ROOTS, &wanted),
+            listing,
             vec![
-                Some(hash(HASH)),
-                Some(hash(&other)),
-                Some(hash(HASH)),
-                None,
-                None
+                ("etc/a".to_owned(), hash_of(&other)),
+                ("etc/b".to_owned(), hash_of(HASH)),
+                ("etc/back\\slash".to_owned(), hash_of(HASH)),
+                ("home/root/z".to_owned(), hash_of(&other)),
             ]
         );
-        assert_eq!(pick_hashes(b"", ROOTS, &wanted), vec![None; 5]);
-        assert!(pick_hashes(text.as_bytes(), ROOTS, &[]).is_empty());
+        assert!(parse_listing(b"", ROOTS).is_empty());
+    }
+
+    /// The join compares the listing with every entry: a file still wrong takes its new hash and
+    /// is copied again; a verified file whose hash changed is copied again too, marked as needing
+    /// a second copy; a file still wrong that is not listed is given up; a verified file that is
+    /// not listed, or listed unchanged, stays verified; a name clash or a file given up stays as
+    /// it is; a listed path that is not an entry is ignored.
+    #[test]
+    fn a_retry_listing_is_joined_with_every_file() {
+        let (old, new) = (hash_of(HASH), hash_of(&"f".repeat(64)));
+        let entry = |path: &str, copied: bool, problem: Option<Problem>| {
+            let mut entry = FileEntry::new(path.to_owned(), old);
+            entry.copied = copied;
+            entry.problem = problem;
+            entry.local = copied.then_some(old);
+            entry
+        };
+        let mut entries = vec![
+            entry("etc/a-same", true, None),
+            entry("etc/b-changed", true, None),
+            entry("etc/c-wrong", true, Some(Problem::Changed)),
+            entry("etc/d-gone", false, Some(Problem::Unreadable)),
+            entry("etc/e-verified-unlisted", true, None),
+            entry("etc/f-clash", false, Some(Problem::Clash)),
+            entry("etc/g-given-up", false, Some(Problem::Unlisted)),
+            entry("etc/h-grew", false, Some(Problem::Grew)),
+        ];
+        let listing = vec![
+            ("etc/a-same".to_owned(), old),
+            ("etc/b-changed".to_owned(), new),
+            ("etc/c-wrong".to_owned(), new),
+            ("etc/ca-new-file".to_owned(), new),
+            ("etc/f-clash".to_owned(), new),
+            ("etc/g-given-up".to_owned(), new),
+            ("etc/h-grew".to_owned(), old),
+            ("etc/z-new-file".to_owned(), new),
+        ];
+        assert_eq!(join_listing(&mut entries, &listing), [1, 2, 7]);
+        let state: Vec<(&str, [u8; 32], Option<Problem>, bool)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.tablet, e.problem, e.needed_again))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                ("etc/a-same", old, None, false),
+                ("etc/b-changed", new, Some(Problem::Changed), true),
+                ("etc/c-wrong", new, Some(Problem::Changed), false),
+                ("etc/d-gone", old, Some(Problem::Unlisted), false),
+                ("etc/e-verified-unlisted", old, None, false),
+                ("etc/f-clash", old, Some(Problem::Clash), false),
+                ("etc/g-given-up", old, Some(Problem::Unlisted), false),
+                ("etc/h-grew", old, Some(Problem::Grew), false),
+            ]
+        );
+        assert!(join_listing(&mut [], &listing).is_empty());
+        assert!(join_listing(&mut entries, &[]).is_empty());
     }
 
     #[test]

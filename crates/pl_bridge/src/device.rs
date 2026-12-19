@@ -84,6 +84,9 @@ pub mod qobject {
         #[qproperty(QString, message_text, cxx_name = "messageText", READ, NOTIFY)]
         #[qproperty(QString, backup_state, cxx_name = "backupState", READ, NOTIFY)]
         #[qproperty(QString, backup_phase, cxx_name = "backupPhase", READ, NOTIFY)]
+        // G46 fix round 1: the retry pass shown (0 outside them) and how many there are at most.
+        #[qproperty(i32, backup_pass, cxx_name = "backupPass", READ, NOTIFY)]
+        #[qproperty(i32, backup_passes, cxx_name = "backupPasses", READ, CONSTANT, FINAL)]
         #[qproperty(f64, backup_done, cxx_name = "backupDone", READ, NOTIFY)]
         #[qproperty(f64, backup_total, cxx_name = "backupTotal", READ, NOTIFY)]
         #[qproperty(QString, backup_path, cxx_name = "backupPath", READ, NOTIFY)]
@@ -164,6 +167,8 @@ pub struct DeviceControllerRust {
     message_text: QString,
     backup_state: QString,
     backup_phase: QString,
+    backup_pass: i32,
+    backup_passes: i32,
     backup_done: f64,
     backup_total: f64,
     backup_path: QString,
@@ -464,6 +469,10 @@ impl qobject::DeviceController {
             self.as_mut().rust_mut().has_password = view.has_password;
             self.as_mut().has_password_changed();
         }
+        if view.backup_pass != old.backup_pass {
+            self.as_mut().rust_mut().backup_pass = i32::try_from(view.backup_pass).unwrap_or(0);
+            self.as_mut().backup_pass_changed();
+        }
         if view.backup_done != old.backup_done {
             // A double holds every byte count up to 2^53 exactly.
             self.as_mut().rust_mut().backup_done = view.backup_done as f64;
@@ -517,7 +526,10 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::DeviceController {
     }
 
     fn new((): ()) -> DeviceControllerRust {
-        DeviceControllerRust::default()
+        DeviceControllerRust {
+            backup_passes: i32::try_from(pl_device::backup::RETRY_PASSES).unwrap_or(i32::MAX),
+            ..DeviceControllerRust::default()
+        }
     }
 
     /// Runs once, right after construction: builds the tablet core over the app core (its

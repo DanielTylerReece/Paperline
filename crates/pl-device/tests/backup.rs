@@ -284,8 +284,9 @@ async fn a_full_backup_is_verified_and_matches_the_tablet() {
         BackupPhase::Hashing => 0,
         BackupPhase::Copying => 1,
         BackupPhase::Verifying => 2,
-        BackupPhase::Recopying => 3,
+        BackupPhase::Rechecking | BackupPhase::Recopying => 3,
     };
+    assert!(events.iter().all(|p| p.pass == 0), "no retry pass");
     assert!(
         events.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
         "{events:?}"
@@ -296,7 +297,11 @@ async fn a_full_backup_is_verified_and_matches_the_tablet() {
             .all(|w| w[0].phase != w[1].phase || w[0].done_bytes <= w[1].done_bytes),
         "{events:?}"
     );
-    assert!(events.iter().all(|p| p.phase != BackupPhase::Recopying));
+    assert!(
+        events
+            .iter()
+            .all(|p| !matches!(p.phase, BackupPhase::Rechecking | BackupPhase::Recopying))
+    );
     assert_eq!(events.first().map(|p| p.phase), Some(BackupPhase::Hashing));
     let last = events.last().unwrap();
     assert_eq!(
@@ -347,28 +352,62 @@ async fn a_file_that_changes_once_is_copied_again_and_the_backup_verifies() {
         2,
         "the backup's and one retry pass"
     );
-    // One Recopying phase after the copies were verified, never past its total, ending whole.
+    // After the copies were verified: pass 1 starts with the tablet checking again, then copies
+    // again; one meter, never past its total, ending whole. Before the retry pass, pass is 0.
     let events = events.into_inner().unwrap();
     let first = events
         .iter()
-        .position(|p| p.phase == BackupPhase::Recopying)
+        .position(|p| p.phase == BackupPhase::Rechecking)
         .expect("a retry pass");
     assert!(
         events[..first]
             .iter()
             .any(|p| p.phase == BackupPhase::Verifying)
     );
-    let recopying = &events[first..];
-    assert!(recopying.iter().all(|p| p.phase == BackupPhase::Recopying));
-    assert!(recopying.iter().all(|p| p.done_bytes <= p.total_bytes));
-    assert!(
-        recopying
-            .windows(2)
-            .all(|w| w[0].done_bytes <= w[1].done_bytes)
-    );
-    let last = recopying.last().unwrap();
-    assert_eq!(last.done_bytes, last.total_bytes);
+    assert!(events[..first].iter().all(|p| p.pass == 0));
+    let retry = &events[first..];
+    assert!(retry.iter().all(|p| p.pass == 1), "{retry:?}");
+    assert!(retry.iter().any(|p| p.phase == BackupPhase::Recopying));
+    assert_retry_progress(retry);
     assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// The retry passes' progress (G46 fix round 1): one meter from the first pass to the end, so the
+/// bar runs to 100 % once. Each pass starts with the tablet checking again (`Rechecking`), during
+/// which the figure stands still, then copies again (`Recopying`); passes count up from 1; the
+/// figure only moves forward, never passes its total (the same in every report) and ends there.
+fn assert_retry_progress(retry: &[BackupProgress]) {
+    let first = retry.first().expect("retry reports");
+    assert_eq!((first.phase, first.pass), (BackupPhase::Rechecking, 1));
+    let total = first.total_bytes;
+    assert!(total > 0);
+    assert!(retry.iter().all(|p| p.total_bytes == total), "{retry:?}");
+    assert!(
+        retry
+            .iter()
+            .all(|p| matches!(p.phase, BackupPhase::Rechecking | BackupPhase::Recopying)),
+        "{retry:?}"
+    );
+    assert!(
+        retry
+            .windows(2)
+            .all(|w| w[0].done_bytes <= w[1].done_bytes && w[0].pass <= w[1].pass),
+        "{retry:?}"
+    );
+    for w in retry.windows(2) {
+        if w[1].pass > w[0].pass {
+            assert_eq!(
+                w[1].phase,
+                BackupPhase::Rechecking,
+                "a pass starts checking"
+            );
+        }
+        if w[0].phase == BackupPhase::Rechecking && w[1].phase == BackupPhase::Rechecking {
+            assert_eq!(w[0].done_bytes, w[1].done_bytes);
+        }
+    }
+    let last = retry.last().unwrap();
+    assert_eq!(last.done_bytes, total, "the meter ends whole");
 }
 
 /// The tablet rewrites its search index after every hashing, as a tablet in use does: the copy
@@ -387,9 +426,26 @@ async fn a_file_that_keeps_changing_fails_after_the_last_pass_and_its_kind_is_na
     let rig = rig().await;
     std::fs::write(rig.tree.path().join(INDEX), b"synthetic index\n").unwrap();
     rig.fixture.churn(INDEX, &[Churn::Rewrite], true);
-    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+    let events = Mutex::new(Vec::new());
+    let record = |p: BackupProgress| events.lock().unwrap().push(p);
+    let receipt = backup(&rig.session, &rig.plan(), &record, CancellationToken::new())
         .await
         .unwrap();
+    // One meter across the three passes, each starting with the tablet checking again.
+    let events = events.into_inner().unwrap();
+    let first = events
+        .iter()
+        .position(|p| p.phase == BackupPhase::Rechecking)
+        .expect("retry passes");
+    assert_retry_progress(&events[first..]);
+    let passes: Vec<u32> = events[first..]
+        .iter()
+        .filter(|p| p.phase == BackupPhase::Rechecking)
+        .map(|p| p.pass)
+        .collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
+        .collect();
+    assert_eq!(passes, (1..=RETRY_PASSES as u32).collect::<Vec<u32>>());
     assert!(!receipt.verified);
     assert_eq!(receipt.mismatches, vec![INDEX.to_owned()]);
     assert_eq!(receipt.changed, vec![FileKind::SearchIndex]);
@@ -485,7 +541,10 @@ async fn more_changed_files_than_a_backup_copies_again_end_it_at_once() {
             assert_eq!(manifests(&rig.fixture), 2);
         } else {
             assert!(!receipt.verified);
-            assert_eq!(receipt.recopied, 0);
+            assert_eq!(
+                receipt.recopied, count as u64,
+                "every file that needed a second copy, counted before the bound"
+            );
             assert_eq!(receipt.mismatches, names);
             assert_eq!(receipt.changed, vec![FileKind::Other]);
             assert_eq!(manifests(&rig.fixture), 1, "no retry pass");
@@ -499,6 +558,94 @@ async fn more_changed_files_than_a_backup_copies_again_end_it_at_once() {
     }
 }
 
+/// The settings file the I1 tests watch: verified in the first copy, then changed on the tablet.
+const VERIFIED_FIRST: &str = "etc/hosts";
+
+/// A file whose first copy verified, and that changes on the tablet after its copy: a later retry
+/// manifest (each is compared with every file) shows its new hash, so that pass copies it again
+/// and the backup verifies with the file as that manifest listed it. Another file, which changes
+/// twice, keeps the retry passes going.
+#[tokio::test]
+async fn a_file_verified_earlier_that_changes_later_is_copied_again() {
+    let rig = rig().await;
+    rig.fixture
+        .churn(CHANGED, &[Churn::Rewrite, Churn::Rewrite], false);
+    // Unchanged after the backup's manifest (its first copy verifies), rewritten after the
+    // first retry manifest, so the second one lists its new content.
+    rig.fixture
+        .churn(VERIFIED_FIRST, &[Churn::Keep, Churn::Rewrite], false);
+    let before = std::fs::read(rig.tree.path().join(VERIFIED_FIRST)).unwrap();
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert_eq!(receipt.recopied, 2, "both files needed a second copy");
+    assert_eq!(
+        manifests(&rig.fixture),
+        3,
+        "the backup's and two retry passes"
+    );
+    let now = std::fs::read(rig.tree.path().join(VERIFIED_FIRST)).unwrap();
+    assert_ne!(now, before, "the tablet changed it");
+    let dir = only_backup(rig.dest.path());
+    assert_eq!(
+        std::fs::read(dir.join("files").join(VERIFIED_FIRST)).unwrap(),
+        now,
+        "copied again as the last manifest listed it"
+    );
+    let row = tsv_row(&dir, VERIFIED_FIRST);
+    assert_eq!(
+        (row[3].as_str(), row[4].as_str()),
+        (sha256_hex(&now).as_str(), sha256_hex(&now).as_str())
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// A file whose first copy verified, and that the tablet then rewrites after every retry
+/// manifest, while the search index keeps the passes going: the second pass's manifest shows it
+/// changed, its copies never match the manifest before them, and with no pass left the backup
+/// ends unverified and names it. Its manifest row holds the last manifest's hash and the last
+/// copy's.
+#[tokio::test]
+async fn a_file_verified_earlier_that_keeps_changing_makes_the_backup_unverified() {
+    let rig = rig().await;
+    std::fs::write(rig.tree.path().join(INDEX), b"synthetic index\n").unwrap();
+    rig.fixture.churn(INDEX, &[Churn::Rewrite], true);
+    rig.fixture
+        .churn(VERIFIED_FIRST, &[Churn::Keep, Churn::Rewrite], true);
+    let receipt = backup(&rig.session, &rig.plan(), &ignore, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!receipt.verified);
+    assert_eq!(
+        receipt.mismatches,
+        vec![VERIFIED_FIRST.to_owned(), INDEX.to_owned()]
+    );
+    assert_eq!(
+        receipt.changed,
+        vec![FileKind::SearchIndex, FileKind::Settings]
+    );
+    assert_eq!(receipt.recopied, 2);
+    assert_eq!(manifests(&rig.fixture), 1 + RETRY_PASSES);
+    let dir = only_backup(rig.dest.path());
+    let now = std::fs::read(rig.tree.path().join(VERIFIED_FIRST)).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("files").join(VERIFIED_FIRST)).unwrap(),
+        now
+    );
+    let row = tsv_row(&dir, VERIFIED_FIRST);
+    assert_eq!(
+        row[4],
+        sha256_hex(&now),
+        "the local hash is the last copy's"
+    );
+    assert_ne!(
+        row[3], row[4],
+        "the last manifest listed the content before"
+    );
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
 /// A tablet that refuses the retry pass's manifest ends the retries, not the backup: the copy is
 /// done, so the backup still finishes, unverified, with its receipt and the changed file named.
 #[tokio::test]
@@ -506,8 +653,9 @@ async fn a_refused_retry_pass_still_finishes_the_backup_unverified() {
     let rig = rig().await;
     rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
     let refused = AtomicBool::new(false);
+    // The first report of the retry pass comes before its manifest runs.
     let on_progress = |p: BackupProgress| {
-        if p.phase == BackupPhase::Recopying && !refused.swap(true, Ordering::SeqCst) {
+        if p.phase == BackupPhase::Rechecking && !refused.swap(true, Ordering::SeqCst) {
             rig.fixture.refuse_commands();
         }
     };
@@ -523,21 +671,25 @@ async fn a_refused_retry_pass_still_finishes_the_backup_unverified() {
     assert!(!receipt.verified);
     assert_eq!(receipt.mismatches, vec![CHANGED.to_owned()]);
     assert_eq!(receipt.changed, vec![FileKind::Settings]);
-    assert_eq!(receipt.recopied, 0);
+    assert_eq!(
+        receipt.recopied, 1,
+        "it needed a second copy, though none was made"
+    );
     let dir = only_backup(rig.dest.path());
     assert!(!dir.join("INCOMPLETE").exists() && dir.join("receipt.toml").is_file());
     assert_eq!(rig.fixture.write_attempts(), 0);
 }
 
-/// A cancel or a lost connection during a retry pass ends the backup incomplete, like one in any
-/// other phase: no receipt, no `manifest.tsv` (written after the retry passes).
+/// A cancel or a lost connection while the tablet checks its files again for a retry pass ends
+/// the backup incomplete, like one in any other phase: no receipt, no `manifest.tsv` (written
+/// after the retry passes).
 #[tokio::test]
-async fn a_cut_while_copying_again_leaves_the_backup_incomplete() {
+async fn a_cut_while_the_tablet_checks_again_leaves_the_backup_incomplete() {
     for cut in [Cut::Cancel, Cut::Connection] {
         let rig = rig().await;
         rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
         let dir = interrupted(&rig, cut, &|p: &BackupProgress| {
-            p.phase == BackupPhase::Recopying
+            p.phase == BackupPhase::Rechecking
         })
         .await;
         assert!(
@@ -546,6 +698,111 @@ async fn a_cut_while_copying_again_leaves_the_backup_incomplete() {
         );
         assert!(!dir.join("manifest.tsv").exists());
     }
+}
+
+/// A cancel or a lost connection in the middle of a retry pass's own SFTP copy (a 16 MiB file
+/// copied again, cut at its first progress report past the pass's start) ends the backup
+/// incomplete: no receipt, no `manifest.tsv`, the retry manifest kept.
+#[tokio::test]
+async fn a_cut_while_a_retry_pass_copies_leaves_the_backup_incomplete() {
+    const BIG: &str = "home/root/big.bin";
+    const SIZE: usize = 16 << 20;
+    for cut in [Cut::Cancel, Cut::Connection] {
+        let rig = rig().await;
+        std::fs::write(rig.tree.path().join(BIG), vec![7u8; SIZE]).unwrap();
+        rig.fixture.churn(BIG, &[Churn::Rewrite], false);
+        // The pass's first Recopying report is its start; the next one comes from the copy,
+        // every 4 MiB, so while the 16 MiB file is still being read.
+        let start = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let cut_at = std::sync::atomic::AtomicU64::new(0);
+        let when = |p: &BackupProgress| {
+            if p.phase != BackupPhase::Recopying {
+                return false;
+            }
+            let first = start.load(Ordering::SeqCst);
+            if first == u64::MAX {
+                start.store(p.done_bytes, Ordering::SeqCst);
+                return false;
+            }
+            cut_at.store(p.done_bytes - first, Ordering::SeqCst);
+            p.done_bytes > first
+        };
+        let dir = interrupted(&rig, cut, &when).await;
+        let into_copy = cut_at.load(Ordering::SeqCst);
+        assert!(
+            into_copy > 0 && into_copy < SIZE as u64,
+            "cut {into_copy} bytes into the copy"
+        );
+        assert!(dir.join("manifest-tablet-retry-1.txt").is_file());
+        assert!(!dir.join("manifest.tsv").exists());
+    }
+}
+
+/// A retry manifest that exits non-zero (the tablet could not hash some file) still gives the
+/// hashes it lists: the file that changed is copied again from its line and the backup verifies.
+/// The backup's own manifest exited 0, so it holds every file.
+#[tokio::test]
+async fn a_retry_manifest_that_exits_non_zero_still_gives_the_hashes_it_lists() {
+    let rig = rig().await;
+    rig.fixture.churn(CHANGED, &[Churn::Rewrite], false);
+    let failing = AtomicBool::new(false);
+    let on_progress = |p: BackupProgress| {
+        if p.phase == BackupPhase::Rechecking && !failing.swap(true, Ordering::SeqCst) {
+            rig.fixture.tamper_manifest(b"", 1);
+        }
+    };
+    let receipt = backup(
+        &rig.session,
+        &rig.plan(),
+        &on_progress,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(failing.load(Ordering::SeqCst), "the trigger never fired");
+    assert!(receipt.verified, "{:?}", receipt.mismatches);
+    assert_eq!((receipt.recopied, receipt.files), (1, FILES as u64));
+    assert_eq!(manifests(&rig.fixture), 2);
+    let now = std::fs::read(rig.tree.path().join(CHANGED)).unwrap();
+    let dir = only_backup(rig.dest.path());
+    assert_eq!(std::fs::read(dir.join("files").join(CHANGED)).unwrap(), now);
+    assert_eq!(rig.fixture.write_attempts(), 0);
+}
+
+/// The scenario of the bench case `backup_backup_changed` (benches/cases.rs), run as a test so it
+/// cannot silently stop measuring a retry: the same rig and the same file rewritten after the
+/// backup's manifest give exactly one retry pass, one file needing a second copy, and a verified
+/// backup.
+#[test]
+fn the_bench_scenario_runs_one_retry_pass_and_verifies() {
+    let rig = pl_testkit::ssh::BenchRig::start();
+    rig.churn(
+        "home/root/.config/remarkable/xochitl.conf",
+        &[Churn::Rewrite],
+        false,
+    );
+    let session = rig
+        .block_on(SshSession::connect(
+            &pl_device::ssh::SshConfig {
+                host: rig.host(),
+                port: rig.port(),
+                known_fingerprint: Some(rig.fingerprint()),
+            },
+            &secret(pl_testkit::ssh::BenchRig::PASSWORD),
+        ))
+        .unwrap();
+    let plan = BackupPlan {
+        dest_root: rig.dest().to_path_buf(),
+        set: BackupSet::bundled(),
+    };
+    let receipt = rig
+        .block_on(backup(&session, &plan, &ignore, CancellationToken::new()))
+        .unwrap();
+    assert!(receipt.recopied == 1 && receipt.verified, "{receipt:?}");
+    let dir = only_backup(rig.dest());
+    assert!(dir.join("manifest-tablet-retry-1.txt").is_file());
+    assert!(!dir.join("manifest-tablet-retry-2.txt").exists());
+    assert_eq!(rig.write_attempts(), 0);
 }
 
 #[tokio::test]
@@ -789,17 +1046,23 @@ async fn a_file_that_keeps_growing_is_cut_one_byte_past_its_size_each_time() {
     const GROWTH: u64 = 1 << 20;
     let rig = rig().await;
     std::fs::write(rig.tree.path().join(BIG), vec![7u8; SIZE as usize]).unwrap();
-    // Each copy phase reports from 0; the first report past 4 MiB in it comes while the big file
-    // is copied (the others hold well under 4 MiB), with far more than russh-sftp's read-ahead
-    // (16 reads of 256 KiB) still to come, so no read has met the old end yet: it grows then.
+    // A copy starts at the Copying phase's 0, or at a retry pass's start (its Rechecking reports,
+    // where the one meter of the passes stands). The first report 4 MiB past that start comes
+    // while the big file is copied (the others hold well under 4 MiB), with far more than
+    // russh-sftp's read-ahead (16 reads of 256 KiB) still to come, so no read has met the old end
+    // yet: it grows then.
     let armed = AtomicBool::new(false);
+    let start = std::sync::atomic::AtomicU64::new(0);
     let growths = std::sync::atomic::AtomicU64::new(0);
     let target = rig.tree.path().join(BIG);
     let on_progress = |p: BackupProgress| {
-        if p.done_bytes == 0 {
+        let copy_starts = (p.phase == BackupPhase::Copying && p.done_bytes == 0)
+            || p.phase == BackupPhase::Rechecking;
+        if copy_starts {
+            start.store(p.done_bytes, Ordering::SeqCst);
             armed.store(true, Ordering::SeqCst);
         } else if matches!(p.phase, BackupPhase::Copying | BackupPhase::Recopying)
-            && p.done_bytes >= 4 << 20
+            && p.done_bytes >= start.load(Ordering::SeqCst) + (4 << 20)
             && armed.swap(false, Ordering::SeqCst)
         {
             use std::io::Write as _;

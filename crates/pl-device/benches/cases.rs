@@ -282,10 +282,12 @@ macro_rules! cases {
             // --- g46: backup retry pass ---
             backup_backup_changed => pl_device::backup::backup {
                 // The tablet rewrites one file right after it hashed it, so the backup runs one
-                // retry pass: the manifest again, that file copied again and read back. The local
-                // re-hash runs twice (the copy's and the pass's) and `worker:` needs exactly one
-                // run, so the case counts the client's own thread only; `backup_backup` counts
-                // the re-hash.
+                // retry pass: the manifest again, compared with every file, and that file copied
+                // again and read back. The local re-hash runs twice (the copy's and the pass's)
+                // and `worker:` needs exactly one run, so the case counts the client's own thread
+                // only; `backup_backup` counts the re-hash. The test
+                // `the_bench_scenario_runs_one_retry_pass_and_verifies` (tests/backup.rs) runs this
+                // setup and checks that it gives one retry pass and a verified backup.
                 setup: {
                     let rig = pl_testkit::ssh::BenchRig::start();
                     rig.churn(

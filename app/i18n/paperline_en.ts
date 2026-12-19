@@ -349,7 +349,19 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Pass %1 of %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pass %1 of %2: %3%</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Backing up the tablet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The tablet is checking its files again.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

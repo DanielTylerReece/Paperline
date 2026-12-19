@@ -734,10 +734,32 @@ fn a_search_index_that_keeps_changing_fails_and_says_so() {
     let r = reachable();
     std::fs::write(r.tree.path().join(INDEX), b"synthetic index\n").unwrap();
     r.fixture.churn(INDEX, &[Churn::Rewrite], true);
+    // Every view shown while it runs: the retry passes show the tablet checking again, then the
+    // copy, with their pass.
+    let shown: Arc<Mutex<Vec<(&'static str, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let shown = Arc::clone(&shown);
+        *r.hook.action.lock().unwrap() = Some(Arc::new(move |core: &Arc<DeviceCore>| {
+            let v = core.view();
+            shown.lock().unwrap().push((v.backup_phase, v.backup_pass));
+        }));
+    }
     r.core.backup();
     let v = wait(&r.core, "backup end", backup_ended);
     assert_eq!((v.backup_state, v.message), ("failed", "mismatch"));
     assert_eq!(v.backup_changed, ["changedSearchIndex"]);
+    let shown = shown.lock().unwrap().clone();
+    for pass in 1..=3 {
+        assert!(shown.contains(&("rechecking", pass)), "{shown:?}");
+        assert!(shown.contains(&("recopying", pass)), "{shown:?}");
+    }
+    assert!(
+        shown
+            .iter()
+            .all(|(phase, pass)| (*pass > 0) == matches!(*phase, "rechecking" | "recopying")),
+        "a pass only during the retry passes: {shown:?}"
+    );
+    *r.hook.action.lock().unwrap() = None;
     assert_eq!(
         message_text("changedSearchIndex", ""),
         "The tablet's search index changed during the backup. The tablet updates it in the background after it is used."
@@ -747,8 +769,8 @@ fn a_search_index_that_keeps_changing_fails_and_says_so() {
     assert!(!v.backups[0].verified);
     r.core.backup();
     assert!(
-        r.core.view().backup_changed.is_empty(),
-        "a new backup starts with nothing named"
+        r.core.view().backup_changed.is_empty() && r.core.view().backup_pass == 0,
+        "a new backup starts with nothing named and no pass"
     );
     let v = wait(&r.core, "second backup end", |v| {
         backup_ended(v) && v.backups_finished == 2

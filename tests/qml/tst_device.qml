@@ -37,6 +37,8 @@ TestCase {
         compare(DeviceController.message, "");
         compare(DeviceController.messageText, "");
         compare(DeviceController.backupChanged.length, 0);
+        compare(DeviceController.backupPass, 0);
+        compare(DeviceController.backupPasses, 3);
     }
 
     function test_the_override_drives_every_state() {
@@ -76,8 +78,14 @@ TestCase {
         compare(DeviceController.backupDone, 50);
         compare(DeviceController.backupTotal, 200);
         // G46: the retry phase, and the kinds of file that changed (message ids, in the core's order).
-        verify(Seams.device('{"backupState": "running", "backupPhase": "recopying"}'));
+        verify(Seams.device('{"backupState": "running", "backupPhase": "rechecking", "backupPass": 2}'));
+        tryCompare(DeviceController, "backupPhase", "rechecking");
+        compare(DeviceController.backupPass, 2);
+        verify(Seams.device('{"backupState": "running", "backupPhase": "recopying", "backupPass": 3}'));
         tryCompare(DeviceController, "backupPhase", "recopying");
+        compare(DeviceController.backupPass, 3);
+        verify(Seams.device('{"backupState": "running", "backupPhase": "recopying", "backupPass": 9}'));
+        tryCompare(DeviceController, "backupPass", 0);
         verify(Seams.device('{"backupState": "failed", "message": "mismatch", "backupChanged": ["changedOther", "changedDocuments", "bogus"]}'));
         tryCompare(DeviceController, "backupState", "failed");
         compare(DeviceController.backupChanged, ["changedDocuments", "changedOther"]);

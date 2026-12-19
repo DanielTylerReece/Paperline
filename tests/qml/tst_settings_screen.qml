@@ -216,16 +216,34 @@ TestCase {
         tryCompare(findChild(step("hashing"), "stepStatus"), "text", "25%");
         verify(bar("hashing").visible && !bar("copying").visible);
         compare(status("copying"), "", "the checksums' figure is a percentage, not the copy's bytes");
+        // G46 fix round 1: a retry pass first shows the tablet checking again, with its pass; then the
+        // copy, as a percentage of the passes' one figure, with its pass.
+        compare(DeviceController.backupPasses, 3);
         verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
             backupState: "running",
-            backupPhase: "recopying",
+            backupPhase: "rechecking",
+            backupPass: 2,
             backupDone: 10,
             backupTotal: 40
         }))));
         tryVerify(() => step("recopying").visible);
         compare(findChild(step("recopying"), "stepName").text, "Checking again and copying the files that changed");
-        compare(status("recopying"), Gates.dataSize(10) + " of " + Gates.dataSize(40));
+        compare(status("recopying"), "Pass 2 of 3");
+        const detail = findChild(step("recopying"), "stepDetail");
+        verify(detail.visible);
+        compare(detail.text, "The tablet is checking its files again.");
+        verify(Math.abs(bar("recopying").value - 0.25) < 1e-6, "one figure across the passes");
         compare([status("hashing"), status("copying"), status("verifying")], ["Done", "Done", "Done"]);
+        verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
+            backupState: "running",
+            backupPhase: "recopying",
+            backupPass: 2,
+            backupDone: 20,
+            backupTotal: 40
+        }))));
+        tryCompare(findChild(step("recopying"), "stepStatus"), "text", "Pass 2 of 3: 50%");
+        verify(!detail.visible, "the tablet has finished checking");
+        verify(step("recopying").visible && bar("recopying").visible);
         verify(!findChild(dialog, "backupChanged").visible, "nothing is named while a backup runs");
         verify(Seams.device(JSON.stringify(Object.assign({}, testCase.deviceReady, {
             backupState: "verified",

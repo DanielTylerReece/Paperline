@@ -221,7 +221,14 @@ const BACKUP_STATES: [&str; 6] = [
     "failed",
     "incomplete",
 ];
-const BACKUP_PHASES: [&str; 5] = ["", "hashing", "copying", "verifying", "recopying"];
+const BACKUP_PHASES: [&str; 6] = [
+    "",
+    "hashing",
+    "copying",
+    "verifying",
+    "rechecking",
+    "recopying",
+];
 /// The `changed…` message ids `backup_changed` may hold, in `FileKind` order.
 const CHANGED_IDS: [&str; 4] = [
     "changedDocuments",
@@ -261,9 +268,12 @@ pub struct DeviceView {
     pub message: &'static str,
     /// `idle`, `estimating`, `running`, `verified`, `failed` or `incomplete`.
     pub backup_state: &'static str,
-    /// `""`, `hashing`, `copying`, `verifying` or `recopying` (files that changed while they were
-    /// copied are hashed on the tablet and copied again).
+    /// `""`, `hashing`, `copying`, `verifying`, `rechecking` or `recopying` (a retry pass: the
+    /// tablet hashes every file again, then the files that changed are copied again).
     pub backup_phase: &'static str,
+    /// The retry pass shown, from 1 to `pl_device::backup::RETRY_PASSES`; 0 outside them. The
+    /// retry passes share one `backup_done` / `backup_total` figure.
+    pub backup_pass: u32,
     /// Bytes done in the current phase (the whole phase once a backup finished).
     pub backup_done: u64,
     /// Bytes the current phase covers.
@@ -305,6 +315,7 @@ impl fmt::Debug for DeviceView {
             .field("message", &self.message)
             .field("backup_state", &self.backup_state)
             .field("backup_phase", &self.backup_phase)
+            .field("backup_pass", &self.backup_pass)
             .field("backup_done", &self.backup_done)
             .field("backup_total", &self.backup_total)
             .field("backup_path", &redacted(&self.backup_path))
@@ -570,6 +581,7 @@ fn phase_id(phase: BackupPhase) -> &'static str {
         BackupPhase::Hashing => "hashing",
         BackupPhase::Copying => "copying",
         BackupPhase::Verifying => "verifying",
+        BackupPhase::Rechecking => "rechecking",
         BackupPhase::Recopying => "recopying",
     }
 }
@@ -889,6 +901,7 @@ impl DeviceCore {
             v.backup_total = 0;
             v.backup_path.clear();
             v.backup_changed.clear();
+            v.backup_pass = 0;
             v.message = "";
         });
         tracing::info!(backup = "estimating", "tablet backup");
@@ -1775,10 +1788,12 @@ impl DeviceCore {
             let mut view = lock(&self.view);
             let mut last = lock(&self.last_progress);
             let due = view.backup_phase != phase
+                || view.backup_pass != progress.pass
                 || now.saturating_duration_since(*last) >= PROGRESS_INTERVAL;
             if due && view.backup_state == "running" {
                 *last = now;
                 view.backup_phase = phase;
+                view.backup_pass = progress.pass;
                 view.backup_done = progress.done_bytes;
                 view.backup_total = progress.total_bytes;
                 true
@@ -1920,7 +1935,8 @@ pub fn backup_signals(shown: u64, now: u64) -> u64 {
 /// ids. `message` goes through the message table (an unknown id clears it). `candidates` is an
 /// array of `{address, banner, foundBy}` (at most [`MAX_CANDIDATES`]). `backupsFinished` sets the
 /// finished-backup counter (a test fires `backupFinished` by raising it). `backupChanged` is an
-/// array of `changed…` message ids (others are dropped; kept in their table order).
+/// array of `changed…` message ids (others are dropped; kept in their table order); `backupPass`
+/// a retry pass from 0 to `pl_device::backup::RETRY_PASSES` (others are ignored).
 pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     use serde_json::Value;
     let Some(fields) = json.as_object() else {
@@ -1974,6 +1990,13 @@ pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     }
     if let Some(v) = fields.get("backupsFinished").and_then(Value::as_u64) {
         view.backups_finished = v;
+    }
+    if let Some(pass) = fields
+        .get("backupPass")
+        .and_then(Value::as_u64)
+        .filter(|pass| *pass <= backup::RETRY_PASSES as u64)
+    {
+        view.backup_pass = u32::try_from(pass).unwrap_or(0);
     }
     if let Some(list) = fields.get("backupChanged").and_then(Value::as_array) {
         view.backup_changed = CHANGED_IDS
@@ -2248,7 +2271,8 @@ mod tests {
             assert!(!message_text(id, "").is_empty(), "{id}");
         }
         assert_eq!(phase_id(BackupPhase::Recopying), "recopying");
-        assert!(BACKUP_PHASES.contains(&"recopying"));
+        assert_eq!(phase_id(BackupPhase::Rechecking), "rechecking");
+        assert!(BACKUP_PHASES.contains(&"recopying") && BACKUP_PHASES.contains(&"rechecking"));
     }
 
     #[test]
@@ -2415,6 +2439,7 @@ mod tests {
                 "backupsFinished": 3,
                 "backupPath": "/nonexistent/b",
                 "backupChanged": ["changedOther", "bogus", "changedSearchIndex", 3],
+                "backupPass": 2,
                 "infoReadMs": 7,
                 "candidates": [
                     { "address": "192.0.2.40", "banner": "SSH-2.0-dropbear_2099.1", "foundBy": "lanScan" },
@@ -2446,6 +2471,11 @@ mod tests {
             ["changedSearchIndex", "changedOther"],
             "only changed… ids, in table order"
         );
+        assert_eq!(view.backup_pass, 2);
+        apply_override(&mut view, &serde_json::json!({ "backupPass": 4 }));
+        assert_eq!(view.backup_pass, 2, "a pass past the last is ignored");
+        apply_override(&mut view, &serde_json::json!({ "backupPass": 0 }));
+        assert_eq!(view.backup_pass, 0);
         assert_eq!(view.info_read_ms, Some(7));
         assert_eq!(view.candidates.len(), 2);
         assert_eq!(view.candidates[0].found_by, "lanScan");

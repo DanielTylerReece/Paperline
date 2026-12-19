@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tablet backup (spec §11.4, DEV-03). The tablet hashes every file of the bundled set with a
 //! fixed template; each file is then copied over SFTP read straight to disk, read back and
-//! hashed locally. A backup is verified only when every file's local hash equals the hash the
-//! tablet computed for it last. A lost connection or a cancel leaves the folder marked
-//! incomplete. Nothing here writes to the tablet, and nothing here ever deletes a backup.
+//! hashed locally. A backup is verified only when every file's local hash equals the hash of the
+//! last manifest that listed it (the backup's own, or a retry pass's, below). A lost connection
+//! or a cancel leaves the folder marked incomplete. Nothing here writes to the tablet, and
+//! nothing here ever deletes a backup.
 //!
 //! The copy keeps up to [`COPY_IN_FLIGHT`] files on the way at once (G45): over Wi-Fi every SFTP
 //! request waits a round trip, and copying one file after another spent most of a backup waiting
@@ -12,12 +13,14 @@
 //! A file the tablet changed while it was copied (its copy does not match, it grew, or it was gone
 //! when its turn came) is not given up at once (G46). Up to [`RETRY_PASSES`] times, the tablet
 //! hashes every file again with the same manifest template (the only hashing command Paperline
-//! has: no command line ever carries a name), and those files are copied again from that hash
-//! and read back. Each pass's manifest is kept next to the first one
-//! (`manifest-tablet-retry-<n>.txt`). When more than [`RETRY_FILES`] files changed, nothing is
-//! copied again: the tablet is busy, and the backup ends unverified at once. The receipt counts
-//! the files copied again and the dialog names the kinds of file that changed ([`FileKind`]), never
-//! a path beyond the receipt's mismatch list.
+//! has: no command line ever carries a name), and that manifest is compared with every file: the
+//! files still wrong, and any file whose copy verified but whose hash has changed since, are
+//! copied again from the new hash and read back. Each pass's manifest is kept next to the first
+//! one (`manifest-tablet-retry-<n>.txt`). When more than [`RETRY_FILES`] files are to be copied
+//! again, none is: the tablet is busy, and the backup ends unverified. A file still wrong after
+//! the last pass makes the backup unverified. The receipt counts the files that needed a second
+//! copy and the dialog names the kinds of file that changed ([`FileKind`]), never a path beyond
+//! the receipt's mismatch list.
 //!
 //! With the bundled roots a backup holds `/etc/shadow` (the tablet's root password hash) and the
 //! tablet's SSH host private keys: every file is created 0600 and every folder 0700, and the
@@ -147,13 +150,21 @@ pub enum BackupPhase {
     Copying,
     /// The copies are read back and compared with the tablet's hashes.
     Verifying,
-    /// Only when files changed while they were copied, once per retry pass: the tablet hashes
-    /// every file again, then those files are copied again and read back. The total is twice
-    /// their bytes (each is copied once and read back once).
+    /// A retry pass begins (only when files changed during the backup): the tablet hashes every
+    /// file again. The retry passes share one figure, see [`BackupProgress`].
+    Rechecking,
+    /// A retry pass copies again the files that changed and reads them back.
     Recopying,
 }
 
 /// One progress report; `done_bytes ≤ total_bytes` always.
+///
+/// The retry passes ([`BackupPhase::Rechecking`] and [`BackupPhase::Recopying`]) share one
+/// figure from the first pass to the end, so it runs to its total once: each of the
+/// [`RETRY_PASSES`] passes has an equal share of the total, twice the bytes of the files the
+/// first pass copies again (each is copied once and read back once). The figure stands at the
+/// start of its pass's share while the tablet checks, fills the share as the pass copies and
+/// reads back, and reaches the total when the retries end, after fewer passes too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackupProgress {
     /// The current phase.
@@ -162,6 +173,8 @@ pub struct BackupProgress {
     pub done_bytes: u64,
     /// Bytes this phase covers (the tablet's size report while hashing and copying).
     pub total_bytes: u64,
+    /// The retry pass, from 1 to [`RETRY_PASSES`]; 0 before the retry passes.
+    pub pass: u32,
 }
 
 /// What a finished backup found.
@@ -169,7 +182,8 @@ pub struct BackupProgress {
 pub struct BackupReceipt {
     /// The backup folder.
     pub path: PathBuf,
-    /// True only when every file's local SHA-256 equals the tablet's last one and nothing was
+    /// True only when every file's local SHA-256 equals the hash of the last manifest that listed
+    /// it (the backup's own, or a retry pass's, each compared with every file) and nothing was
     /// refused.
     pub verified: bool,
     /// Regular files copied.
@@ -178,7 +192,8 @@ pub struct BackupReceipt {
     pub bytes: u64,
     /// Paths that changed or could not be copied, and labels of refused or failed tablet output.
     pub mismatches: Vec<String>,
-    /// Files copied a second time because they changed while they were copied (a count only).
+    /// Files that needed a second copy because they changed during the backup, whether or not a
+    /// retry pass could copy them (a count only).
     pub recopied: u64,
     /// The kinds of the listed files that changed during the backup and are not verified copies,
     /// each once, in [`FileKind`] order; empty when none did.
@@ -417,13 +432,19 @@ struct Job<'a> {
     estimate: u64,
 }
 
-/// The progress of one phase, fed by the files on the way at once: bytes as they move, reported
-/// every [`PROGRESS_STEP`] bytes and after every file. Every future of a phase runs on the
-/// backup's one task, so the counters only need to be shareable, not ordered.
+/// The progress of one phase, or of one step of the retry passes' shared figure, fed by the
+/// files on the way at once: bytes as they move, reported every [`PROGRESS_STEP`] bytes and after
+/// every file. Its figure starts at `floor` and stops at `ceil` within the phase's `total`. Every
+/// future of a phase runs on the backup's one task, so the counters only need to be shareable,
+/// not ordered.
 struct Meter<'a> {
     progress: &'a (dyn Fn(BackupProgress) + Send + Sync),
     phase: BackupPhase,
+    /// The retry pass (0 outside them).
+    pass: u32,
     total: u64,
+    floor: u64,
+    ceil: u64,
     done: AtomicU64,
     reported: AtomicU64,
 }
@@ -435,10 +456,26 @@ impl<'a> Meter<'a> {
         phase: BackupPhase,
         total: u64,
     ) -> Meter<'a> {
+        Meter::span(progress, phase, 0, total, 0, total)
+    }
+
+    /// A step of retry pass `pass` within a figure over `total`: it starts at `floor` (reported at
+    /// once) and never goes past `ceil`.
+    fn span(
+        progress: &'a (dyn Fn(BackupProgress) + Send + Sync),
+        phase: BackupPhase,
+        pass: u32,
+        total: u64,
+        floor: u64,
+        ceil: u64,
+    ) -> Meter<'a> {
         let meter = Meter {
             progress,
             phase,
+            pass,
             total,
+            floor,
+            ceil,
             done: AtomicU64::new(0),
             reported: AtomicU64::new(0),
         };
@@ -464,17 +501,23 @@ impl<'a> Meter<'a> {
         self.report(self.done.load(Ordering::Relaxed));
     }
 
-    /// The phase is over: reports it whole.
+    /// The step is over: reports its end (`ceil`; the total for a whole phase).
     fn finish(&self) {
-        self.report(self.total);
+        self.emit(self.ceil);
     }
 
+    /// Reports `done` bytes of this step, from `floor` and at most `ceil`.
     fn report(&self, done: u64) {
         self.reported.store(done, Ordering::Relaxed);
+        self.emit(self.floor.saturating_add(done).min(self.ceil));
+    }
+
+    fn emit(&self, figure: u64) {
         (self.progress)(BackupProgress {
             phase: self.phase,
-            done_bytes: done.min(self.total),
+            done_bytes: figure.min(self.total),
             total_bytes: self.total,
+            pass: self.pass,
         });
     }
 }
@@ -487,6 +530,18 @@ struct Copied {
     size: u64,
     /// Why the copy is not the whole file, if it is not.
     problem: Option<Problem>,
+}
+
+/// Where one retry pass sits in the passes' one progress figure (`BackupProgress`).
+#[derive(Debug, Clone, Copy)]
+struct Shares {
+    /// The pass, from 1.
+    pass: u32,
+    /// The figure's total.
+    total: u64,
+    /// The pass's share: from `floor` to `ceil`.
+    floor: u64,
+    ceil: u64,
 }
 
 impl Copied {
@@ -527,7 +582,8 @@ impl Job<'_> {
         self.verify(&files_dir, &mut entries, &all, &verifying)
             .await?;
         verifying.finish();
-        let recopied = self.retry(&files_dir, &mut entries).await?;
+        let entries = self.retry(&files_dir, entries).await?;
+        let recopied = entries.iter().filter(|entry| entry.needed_again).count() as u64;
         let links = self.write_manifest(&entries, &links, &mut notes).await?;
         let files = entries.iter().filter(|entry| entry.copied).count() as u64;
         let bytes = entries
@@ -714,7 +770,10 @@ impl Job<'_> {
         if !stat.regular {
             return Ok(Copied::none(stat.mode, Problem::Unreadable));
         }
-        let _share = guard(self.cancel, async {
+        // The share is given back only after the remote file is closed: it is declared before
+        // `source`, so every early return drops `source` first, and the end drops both
+        // explicitly in that order. Dropping a russh-sftp file sends its close at once.
+        let share = guard(self.cancel, async {
             budget
                 .acquire_many(read_ahead_kib(stat.size))
                 .await
@@ -760,6 +819,9 @@ impl Job<'_> {
                 break;
             }
         }
+        // Close the remote file (its read-ahead ends with it), then give the share back.
+        drop(source);
+        drop(share);
         target.flush().await?;
         target.sync_data().await?;
         Ok(Copied {
@@ -815,78 +877,115 @@ impl Job<'_> {
         Ok(total)
     }
 
-    /// The retry passes (G46): while files whose copy does not match are left, and at most
-    /// [`RETRY_PASSES`] times, the tablet hashes every file again and those files are copied
-    /// again and read back. None is copied again when more than [`RETRY_FILES`] are left after
-    /// the copy. A file the new manifest no longer lists (once, as a regular file) is given up.
-    /// Returns how many files were copied a second time: the first pass's, since a later pass
-    /// only copies files the one before copied.
-    async fn retry(&self, files_dir: &Path, entries: &mut [FileEntry]) -> Result<u64, DeviceError> {
-        let mut left: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.problem.is_some_and(Problem::retryable))
-            .map(|(index, _)| index)
-            .collect();
+    /// The retry passes (G46). They run when files are wrong after the copy (their copy does not
+    /// match, they grew, or they were gone), at most [`RETRY_PASSES`] times and while files are
+    /// still wrong. Each pass has the tablet hash every file again and compares that manifest with
+    /// every file ([`manifest::join_listing`]): a file still wrong takes its new hash; a file
+    /// whose copy verified but whose hash has changed since is wrong again; both are copied again
+    /// and read back. A file still wrong that the manifest no longer lists is given up. So every
+    /// file ends compared with the last manifest that listed it. More than [`RETRY_FILES`] files
+    /// to copy, after the copy or in a pass, end the retries and those files stay wrong; a tablet
+    /// that refuses the manifest ends them too. Every file that needed a second copy, copied or
+    /// not, is marked `needed_again`. The entries go in and come back: each pass's comparison runs
+    /// on the blocking pool, like every manifest parse.
+    async fn retry(
+        &self,
+        files_dir: &Path,
+        mut entries: Vec<FileEntry>,
+    ) -> Result<Vec<FileEntry>, DeviceError> {
+        let mut left: Vec<usize> = Vec::new();
+        for (index, entry) in entries.iter_mut().enumerate() {
+            if entry.problem.is_some_and(Problem::retryable) {
+                entry.needed_again = true;
+                left.push(index);
+            }
+        }
         if left.len() > RETRY_FILES {
             tracing::info!(
                 step = "backup",
                 files = left.len(),
                 "too many files changed during the copy to copy them again"
             );
-            return Ok(0);
+            return Ok(entries);
         }
-        let mut recopied = 0u64;
+        if left.is_empty() {
+            return Ok(entries);
+        }
+        // One figure for all passes (`BackupProgress`): each pass's share is twice the bytes of
+        // the files the first pass copies again, as their last copies hold them.
+        let bytes: u64 = left
+            .iter()
+            .filter_map(|index| entries.get(*index))
+            .map(|entry| entry.size)
+            .fold(0, u64::saturating_add);
+        let share = bytes.saturating_mul(2).max(1);
+        let total = share.saturating_mul(RETRY_PASSES as u64);
+        let mut last = 1;
         for pass in 1..=RETRY_PASSES {
             if left.is_empty() {
                 break;
             }
-            let again = self.retry_pass(pass, files_dir, entries, &left).await?;
-            if pass == 1 {
-                recopied = again.len() as u64;
-            }
-            left = again
-                .into_iter()
-                .filter(|index| {
-                    entries
-                        .get(*index)
-                        .is_some_and(|entry| entry.problem.is_some_and(Problem::retryable))
-                })
-                .collect();
+            last = u32::try_from(pass).unwrap_or(u32::MAX);
+            let floor = share.saturating_mul(pass as u64 - 1);
+            let shares = Shares {
+                pass: last,
+                total,
+                floor,
+                ceil: floor.saturating_add(share),
+            };
+            let (back, next) = self.retry_pass(files_dir, entries, shares).await?;
+            entries = back;
+            let Some(next) = next else {
+                break;
+            };
+            left = next;
             tracing::info!(
                 step = "backup",
                 pass,
-                recopied,
+                needed_again = entries.iter().filter(|entry| entry.needed_again).count(),
                 left = left.len(),
                 "files copied again"
             );
         }
-        Ok(recopied)
-    }
-
-    /// One retry pass over the entries at `left` (sorted, distinct): the manifest again, kept as
-    /// `manifest-tablet-retry-<pass>.txt`; each file it lists takes that hash and is copied again
-    /// and read back; one it no longer lists is `Unlisted`. Only these files' lines are read: a
-    /// failing exit status of the manifest concerns files this pass does not use (a file of its
-    /// own that could not be hashed has no line). A tablet that now refuses the manifest ends the
-    /// retries, not the backup: the files keep their problem and the receipt is still written.
-    /// Returns the entries copied again.
-    async fn retry_pass(
-        &self,
-        pass: usize,
-        files_dir: &Path,
-        entries: &mut [FileEntry],
-        left: &[usize],
-    ) -> Result<Vec<usize>, DeviceError> {
-        let before: u64 = left
-            .iter()
-            .filter_map(|index| entries.get(*index))
-            .map(|entry| entry.size)
-            .sum();
-        let meter = Meter::start(
+        // The retries are over, after fewer passes too: the figure ends whole.
+        Meter::span(
             self.progress,
             BackupPhase::Recopying,
-            before.saturating_mul(2),
+            last,
+            total,
+            total,
+            total,
+        );
+        Ok(entries)
+    }
+
+    /// One retry pass: the manifest again, kept as `manifest-tablet-retry-<pass>.txt`, compared
+    /// with every entry ([`manifest::join_listing`]), then the files it marks copied again and
+    /// read back. `shares` places the pass in the passes' one figure. Returns the entries and the
+    /// files still wrong after it, or `None` when the retries end: the tablet refused the
+    /// manifest, or more than [`RETRY_FILES`] files are to be copied. A failing exit status of the
+    /// manifest is not an error here: the backup's own manifest decided what the backup holds,
+    /// and a file the tablet could not hash now has no line and is treated as not listed.
+    async fn retry_pass(
+        &self,
+        files_dir: &Path,
+        entries: Vec<FileEntry>,
+        shares: Shares,
+    ) -> Result<(Vec<FileEntry>, Option<Vec<usize>>), DeviceError> {
+        let Shares {
+            pass,
+            total,
+            floor,
+            ceil,
+        } = shares;
+        // While the tablet checks, the figure stands at the start of the pass's share.
+        let _checking = Meter::span(
+            self.progress,
+            BackupPhase::Rechecking,
+            pass,
+            total,
+            floor,
+            floor,
         );
         let path = self.dir.join(format!("{MANIFEST_RETRY}-{pass}.txt"));
         let mut file = create_private(&path).await?;
@@ -900,38 +999,49 @@ impl Job<'_> {
             Ok(_) | Err(DeviceError::Remote { .. }) => {}
             Err(DeviceError::Refused { template }) => {
                 tracing::warn!(step = "backup", pass, template, "retry pass refused");
-                meter.finish();
-                return Ok(Vec::new());
+                return Ok((entries, None));
             }
             Err(error) => return Err(error),
         }
         file.sync_all().await?;
         drop(file);
-        let wanted: Vec<String> = left
-            .iter()
-            .filter_map(|index| entries.get(*index))
-            .map(|entry| entry.path.clone())
-            .collect();
-        let hashes = blocking(move || pick_from_manifest_file(&path, &wanted)).await?;
-        let mut again = Vec::with_capacity(left.len());
-        for (index, hash) in left.iter().zip(hashes) {
-            let Some(entry) = entries.get_mut(*index) else {
-                continue;
-            };
-            match hash {
-                Some(hash) => {
-                    entry.tablet = hash;
-                    again.push(*index);
-                }
-                // Its copy, if one was made, stays as it is: the receipt names the path.
-                None => entry.problem = Some(Problem::Unlisted),
-            }
+        let (mut entries, again) = blocking(move || {
+            let mut entries = entries;
+            let listing = listing_from_file(&path)?;
+            let again = manifest::join_listing(&mut entries, &listing);
+            Ok((entries, again))
+        })
+        .await?;
+        if again.len() > RETRY_FILES {
+            tracing::info!(
+                step = "backup",
+                pass,
+                files = again.len(),
+                "too many files changed to copy them again"
+            );
+            return Ok((entries, None));
         }
-        self.copy_files(files_dir, entries, &again, &meter, true)
+        let meter = Meter::span(
+            self.progress,
+            BackupPhase::Recopying,
+            pass,
+            total,
+            floor,
+            ceil,
+        );
+        self.copy_files(files_dir, &mut entries, &again, &meter, true)
             .await?;
-        self.verify(files_dir, entries, &again, &meter).await?;
+        self.verify(files_dir, &mut entries, &again, &meter).await?;
         meter.finish();
-        Ok(again)
+        let still: Vec<usize> = again
+            .into_iter()
+            .filter(|index| {
+                entries
+                    .get(*index)
+                    .is_some_and(|entry| entry.problem.is_some_and(Problem::retryable))
+            })
+            .collect();
+        Ok((entries, Some(still)))
     }
 
     /// Writes `manifest.tsv`: the header, one row per listed file, then one row per symlink with
@@ -1020,6 +1130,7 @@ impl Job<'_> {
             phase,
             done_bytes: done.min(total),
             total_bytes: total,
+            pass: 0,
         });
     }
 }
@@ -1044,21 +1155,17 @@ async fn guard<T>(
     }
 }
 
-/// The hashes a retry pass's manifest at `path` gives for `wanted` (sorted, distinct), read
-/// through a read-only memory map like the first manifest ([`manifest::pick_hashes`]).
-fn pick_from_manifest_file(
-    path: &Path,
-    wanted: &[String],
-) -> Result<Vec<Option<[u8; 32]>>, DeviceError> {
-    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+/// A retry pass's manifest at `path` as sorted `(path, hash)` pairs ([`manifest::parse_listing`]),
+/// read through a read-only memory map like the first manifest.
+fn listing_from_file(path: &Path) -> Result<Vec<(String, [u8; 32])>, DeviceError> {
     let file = std::fs::File::open(path)?;
     if file.metadata()?.len() == 0 {
-        return Ok(vec![None; wanted.len()]);
+        return Ok(Vec::new());
     }
     // SAFETY: as in `parse_manifest_file`: the file is private to this backup and nothing writes
     // to it any more.
     let map = unsafe { memmap2::Mmap::map(&file) }?;
-    Ok(manifest::pick_hashes(&map, BUNDLED_ROOTS, &wanted))
+    Ok(manifest::parse_listing(&map, BUNDLED_ROOTS))
 }
 
 /// Parses the streamed tablet manifest through a read-only memory map.
@@ -1944,6 +2051,39 @@ mod tests {
         );
         assert!(debug.contains("InvalidFilename"), "{debug}");
         assert!(debug.contains(&format!("{:?}", error.kind())), "{debug}");
+    }
+
+    /// A step of the retry passes' one figure starts at its floor, never passes its ceiling, and
+    /// carries its pass; a step that only stands (the tablet checking) reports its floor.
+    #[test]
+    fn a_meter_step_stays_within_its_share_of_the_total() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let record = |p: BackupProgress| {
+            seen.lock()
+                .unwrap()
+                .push((p.phase, p.done_bytes, p.total_bytes, p.pass))
+        };
+        let total = 30 * PROGRESS_STEP;
+        let (floor, ceil) = (10 * PROGRESS_STEP, 20 * PROGRESS_STEP);
+        let checking = Meter::span(&record, BackupPhase::Rechecking, 2, total, floor, floor);
+        checking.file_done();
+        let copying = Meter::span(&record, BackupPhase::Recopying, 2, total, floor, ceil);
+        copying.add(PROGRESS_STEP);
+        copying.count(50 * PROGRESS_STEP);
+        copying.file_done();
+        copying.finish();
+        let (check, copy) = (BackupPhase::Rechecking, BackupPhase::Recopying);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (check, floor, total, 2),
+                (check, floor, total, 2),
+                (copy, floor, total, 2),
+                (copy, floor + PROGRESS_STEP, total, 2),
+                (copy, ceil, total, 2),
+                (copy, ceil, total, 2),
+            ]
+        );
     }
 
     /// A file's share of the read-ahead budget is its size in KiB, rounded up, from 1 KiB to the
