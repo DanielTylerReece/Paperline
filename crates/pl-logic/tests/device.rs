@@ -1622,6 +1622,9 @@ fn a_marker_goes_only_with_its_delete() {
     });
     let mut expected: Vec<String> = seeds[1..].to_vec();
     expected.push(format!("127.0.0.1 {fingerprint}"));
+    // The refusal's message and the oldest marker's removal are separate updates: wait for the second
+    // too, not only the message (under load the removal can land after the message).
+    wait_until("the oldest marker's removal", || markers(&r) == expected);
     assert_eq!(
         markers(&r),
         expected,
