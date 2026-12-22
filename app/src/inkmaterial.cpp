@@ -54,7 +54,7 @@ constexpr quint32 kMaxStencilRef = 255;
 // device coordinates (2 across the viewport), scaled to the viewport's width in pixels.
 float pixelsPerUnit(const QMatrix4x4 &m, int viewportWidth)
 {
-    return float(std::hypot(m(0, 0), m(1, 0)) * viewportWidth / 2.0);
+    return std::hypot(m(0, 0), m(1, 0)) * float(viewportWidth) / 2.0F;
 }
 
 // The blend factors of `blend` for premultiplied output.
@@ -600,7 +600,7 @@ InkStrokeNode::InkStrokeNode() = default;
 
 InkStrokeNode::~InkStrokeNode()
 {
-    releaseResources();
+    InkStrokeNode::releaseResources(); // this class's own: no virtual dispatch in a destructor
 }
 
 void InkStrokeNode::setMesh(rust::Slice<const paperline::bridge::InkVertexPod> vertices,
@@ -804,7 +804,7 @@ int roundUp(int v)
 
 std::uint32_t pipelineKey(Frag frag, Colour colour, Stencil stencil)
 {
-    return (std::uint32_t(frag) << 16) | (std::uint32_t(colour) << 8) | std::uint32_t(stencil);
+    return (std::uint32_t(frag) << 16U) | (std::uint32_t(colour) << 8U) | std::uint32_t(stencil);
 }
 } // namespace
 
@@ -880,7 +880,7 @@ InkLayerNode::InkLayerNode() = default;
 
 InkLayerNode::~InkLayerNode()
 {
-    releaseResources();
+    InkLayerNode::releaseResources(); // this class's own: no virtual dispatch in a destructor
 }
 
 void InkLayerNode::addMesh(Kind kind, InkMode mode, InkBlend blend, std::uint32_t order,
@@ -1181,8 +1181,8 @@ void InkLayerNode::prepare()
     if (rebind) {
         // Texture pipelines were built with compositeSrb[0]: build them again with the new one.
         for (auto it = g.offscreen.begin(); it != g.offscreen.end();) {
-            it = (it->first >> 16) == std::uint32_t(Frag::Texture) ? g.offscreen.erase(it)
-                                                                   : std::next(it);
+            it = (it->first >> 16U) == std::uint32_t(Frag::Texture) ? g.offscreen.erase(it)
+                                                                    : std::next(it);
         }
         g.frame.clear();
         g.imageSrb.clear();
@@ -1418,7 +1418,7 @@ void InkLayerNode::prepare()
     g.drawnMvp = mvp;
     g.drawnRegion = region;
     g.drawnFrame = frameSize;
-    g.drawnImages = textures;
+    g.drawnImages = std::move(textures);
     g.hasK = hasK;
     m_contentDirty = false;
     ++m_renders;

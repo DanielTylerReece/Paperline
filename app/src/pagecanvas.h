@@ -288,7 +288,7 @@ private:
     QTimer m_settle;
     QTimer m_recheck;
     bool m_visibleState = false;
-    std::int8_t m_level = 0; // the zoom level of the last settled view (render thread reads)
+    int m_level = 0; // the zoom level of the last settled view (render thread reads)
     std::atomic<bool> m_releaseGpu{false};
     std::atomic<bool> m_resetScene{false};
     std::atomic<bool> m_hidden{false};
@@ -297,7 +297,7 @@ private:
     std::unique_ptr<TileCache> m_tiles;
     Nodes *m_nodes = nullptr;
     bool m_builtOnce = false;
-    std::int8_t m_coverLevel = 0;
+    int m_coverLevel = 0;
     bool m_haveCover = false;
     quint32 m_coverPage = 0;
     QHash<quint64, MeshNode> m_meshNodes;

@@ -27,7 +27,7 @@ class QSGTexture;
 const QSGGeometry::AttributeSet &inkAttributes();
 
 // Ink modes in the shaders' `mode` uniform (3, an eraser's coverage, is InkLayerNode's own).
-enum class InkMode : int { Opaque = 0, Pencil = 1, Brush = 2 };
+enum class InkMode : std::uint8_t { Opaque = 0, Pencil = 1, Brush = 2 };
 
 // Capsule SDF material: ballpoint, fineliner, marker, calligraphy, mechanical pencil (§8.4), and
 // the template meshes.
@@ -49,7 +49,7 @@ private:
 
 // Translucent outlines: Highlighter and Shader (multiply), Pencil and Paintbrush (grain, normal
 // blend). Erasers are drawn by their layer's InkLayerNode.
-enum class InkBlend : int { Normal = 0, Multiply = 1, DestinationOut = 2 };
+enum class InkBlend : std::uint8_t { Normal = 0, Multiply = 1, DestinationOut = 2 };
 class TranslucentInkMaterial : public QSGMaterial
 {
 public:

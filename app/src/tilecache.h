@@ -33,7 +33,7 @@ class TileCache
 {
 public:
     // logic::canvas::GPU_TILE_BUDGET (crates/pl-logic/src/logic/canvas.rs).
-    static constexpr std::int64_t kDefaultBudget = std::int64_t(192) << 20;
+    static constexpr std::int64_t kDefaultBudget = std::int64_t(192) * 1024 * 1024;
     explicit TileCache(std::int64_t budgetBytes = kDefaultBudget);
     ~TileCache();
     TileCache(const TileCache &) = delete;
