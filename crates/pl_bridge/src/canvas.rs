@@ -2563,6 +2563,159 @@ mod tests {
         core.shutdown(Duration::from_millis(500));
     }
 
+    /// Hands a session's render events to its registered canvas, as the session's own sink does
+    /// (`session.rs`), and the document's Info to the test; says when a page's text went past.
+    struct ToCanvas {
+        link: Weak<SessionLink>,
+        info: crossbeam_channel::Sender<pl_render::geom::PdfInfo>,
+        text: crossbeam_channel::Sender<u32>,
+    }
+
+    impl crate::app_core::render_router::RenderSink for ToCanvas {
+        fn on_render(&self, event: RenderEvent) {
+            let text = match &event {
+                RenderEvent::Text { page, .. } => Some(*page),
+                _ => None,
+            };
+            match event {
+                RenderEvent::Info { info: Ok(info), .. } => {
+                    let _ = self.info.send(info);
+                }
+                RenderEvent::Info { .. }
+                | RenderEvent::NeedsPassword { .. }
+                | RenderEvent::SearchHits { .. } => {}
+                event => {
+                    if let Some(canvas) = self.link.upgrade().and_then(|l| l.canvas()) {
+                        canvas.on_render(event);
+                    }
+                }
+            }
+            if let Some(page) = text {
+                let _ = self.text.send(page);
+            }
+        }
+    }
+
+    /// Keeps the render router in its first event until the test drops the sender.
+    struct Hold(crossbeam_channel::Receiver<()>);
+
+    impl crate::app_core::render_router::RenderSink for Hold {
+        fn on_render(&self, _event: RenderEvent) {
+            let _ = self.0.recv();
+        }
+    }
+
+    /// Says that an event of its document reached the router.
+    struct Answered(crossbeam_channel::Sender<()>);
+
+    impl crate::app_core::render_router::RenderSink for Answered {
+        fn on_render(&self, _event: RenderEvent) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Documents nobody opened, for [`hold_worker_0`]; far above any key `pdf_link` or the core
+    /// hands out.
+    const HELD: u64 = 1 << 40;
+
+    /// Holds render worker 0 (page 0's) until the returned sender is dropped, so whatever is queued
+    /// on it meanwhile waits in its queue, in order: the router stays in the answer to the first of
+    /// 700 info requests for documents nobody opened (all on worker 0), the event channel (512)
+    /// fills with the next answers, and worker 0 waits to send one of them, at most 514 in, with
+    /// the rest queued behind it. The sink returned must outlive the hold.
+    fn hold_worker_0(
+        core: &crate::app_core::Core,
+    ) -> (
+        crossbeam_channel::Sender<()>,
+        Arc<dyn crate::app_core::render_router::RenderSink>,
+    ) {
+        let (release, held) = crossbeam_channel::bounded(0);
+        let hold: Arc<dyn crate::app_core::render_router::RenderSink> = Arc::new(Hold(held));
+        core.render.route(DocKey(HELD), Arc::downgrade(&hold));
+        core.render
+            .with_pool(|p| {
+                for i in 0..700 {
+                    p.request_info(DocKey(HELD + i));
+                }
+            })
+            .unwrap();
+        (release, hold)
+    }
+
+    #[test]
+    fn a_canvas_made_again_gets_the_page_text_while_the_old_canvas_request_waits() {
+        // G65: the session's canvas asks for its PDF page's text once, when it enters the page
+        // (`enter_pdf_page`), under its page epoch; the pool answers latest-wins per page and
+        // drops a request whose epoch is stale. The window's canvas takes its epoch while the
+        // document loads (no PDF page yet) and asks for the text when the pages arrive; a canvas
+        // made again for the session (the window's replaced) asks again under a newer epoch. With
+        // the old request still waiting on a held worker, the new canvas's text must still come.
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::app_core::Core::start(crate::app_core::CoreConfig {
+            root: Some(root.path().to_owned()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        })
+        .unwrap();
+        crate::app_core::install(Arc::clone(&core));
+        let pdf = root.path().join("g65-text.pdf");
+        std::fs::write(
+            &pdf,
+            crate::app_core::seams::synthetic_pdf(2, 612.0, 792.0, true, false),
+        )
+        .unwrap();
+        // Loading: the session has neither Info nor pages yet.
+        let link = Arc::new(SessionLink::new(1, DocId(uuid::Uuid::nil()), DocKey(1)));
+        let (info_tx, info_rx) = crossbeam_channel::unbounded();
+        let (text_tx, text_rx) = crossbeam_channel::unbounded();
+        let sink: Arc<dyn crate::app_core::render_router::RenderSink> = Arc::new(ToCanvas {
+            link: Arc::downgrade(&link),
+            info: info_tx,
+            text: text_tx,
+        });
+        core.render.route(link.key, Arc::downgrade(&sink));
+        core.render
+            .with_pool(|p| {
+                p.open(link.key, pdf, None);
+                p.request_info(link.key);
+            })
+            .unwrap();
+        let info = info_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut first = backend(&link);
+        view(&mut first, 0);
+        let first_epoch = first.shared.epoch.load(Ordering::Acquire);
+        // The pages arrive (the session publishes the Info first, CA43) while worker 0 is held:
+        // the first canvas's text request waits in its queue.
+        link.pdf_info.store(Some(Arc::new(info)));
+        link.pages.store(Arc::new((0..2).map(pdf_page).collect()));
+        let (release, _hold) = hold_worker_0(&core);
+        view(&mut first, 0);
+        drop(first);
+        let mut second = backend(&link);
+        view(&mut second, 0);
+        assert!(second.shared.epoch.load(Ordering::Acquire) > first_epoch);
+        // Answered on worker 0 after every request queued above (one lane, in order), so the text,
+        // if any comes, reaches the canvas before it.
+        let (done_tx, done) = crossbeam_channel::bounded(1);
+        let barrier: Arc<dyn crate::app_core::render_router::RenderSink> =
+            Arc::new(Answered(done_tx));
+        core.render
+            .route(DocKey(HELD - 1), Arc::downgrade(&barrier));
+        core.render
+            .with_pool(|p| p.request_info(DocKey(HELD - 1)))
+            .unwrap();
+        drop(release);
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("worker 0 answers after the hold");
+        assert_eq!(text_rx.try_iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(
+            second.copy_selection(0, 0, 8),
+            "Paperline",
+            "the page's text reached the canvas made again"
+        );
+        core.shutdown(Duration::from_millis(500));
+    }
+
     #[test]
     fn a_stale_tile_is_dropped() {
         let link = pdf_link(1);
