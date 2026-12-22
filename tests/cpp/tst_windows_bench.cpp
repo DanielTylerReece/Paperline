@@ -148,6 +148,19 @@ private slots:
         }
         QCOMPARE(m_windows->openCount(), 0);
     }
+
+    // E17, the last slot: a manager becomes instance() when constructed, and its destruction
+    // leaves no instance, as after main()'s teardown, so no slot after it could use m_windows.
+    void bench_constructor()
+    {
+        bool current = true;
+        QBENCHMARK {
+            WindowManager made(&m_engine, nullptr);
+            current = current && WindowManager::instance() == &made && made.openCount() == 0;
+        }
+        QVERIFY(current);
+        QVERIFY(WindowManager::instance() == nullptr);
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchWindows)

@@ -68,4 +68,11 @@ TestCase {
     function test_seams_are_on() {
         verify(Seams.enabled());
     }
+
+    function benchmark_Main_create() {
+        const component = Qt.createComponent("Paperline", "Main", Component.PreferSynchronous);
+        component.createObject(null, {
+            visible: false
+        }).destroy();
+    }
 }

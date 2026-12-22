@@ -83,6 +83,21 @@ private slots:
         QVERIFY(state->finishedPosted);
         QCOMPARE(state->error, QStringLiteral("cancelled"));
     }
+
+    // E17: a response registers itself on its state and its destruction unregisters it.
+    void ThumbResponse_construct()
+    {
+        auto state = filled();
+        bool registered = true;
+        QBENCHMARK {
+            ThumbResponse response(state);
+            QMutexLocker lock(&state->mutex);
+            registered = registered && state->response == &response;
+        }
+        QVERIFY(registered);
+        QMutexLocker lock(&state->mutex);
+        QVERIFY(state->response == nullptr);
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchThumbProvider)

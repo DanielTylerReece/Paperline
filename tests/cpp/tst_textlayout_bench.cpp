@@ -428,6 +428,17 @@ private slots:
         QVERIFY(engine.layouts().empty());
     }
 
+    // An engine and its destruction, with nothing laid out (E17: the constructor's slot).
+    void bench_constructor()
+    {
+        bool empty = false;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            empty = engine.lines().empty() && engine.layouts().empty() && !engine.truncated();
+        }
+        QVERIFY(empty);
+    }
+
     // ExportLayoutPump (Task E15): one slot per public method, each asserting its result.
     void bench_ExportLayoutPump_constructor()
     {

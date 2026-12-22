@@ -556,6 +556,54 @@ private slots:
         QVERIFY(std::abs(corner.y() - (up ? 0.0 : 600.0)) < 0.01);
         m_canvas->fit(QStringLiteral("page"));
     }
+
+    // E17: the constructor (PageCanvas makes one per canvas), here a second input object on the
+    // canvas, which connects to it and its window; its destruction leaves the canvas as it was.
+    void bench_constructor()
+    {
+        const qsizetype children = m_canvas->children().size();
+        bool idle = false;
+        QBENCHMARK {
+            CanvasInput extra(m_canvas.get());
+            idle = !extra.hasSelection();
+        }
+        QVERIFY(idle);
+        QCOMPARE(m_canvas->children().size(), children);
+    }
+
+    // E17: press and release called directly (bench_press and bench_release reach them through
+    // send()), on the middle button, which pans over text without a text or link lookup.
+    void bench_press_middle_button_starts_a_pan()
+    {
+        const QPointF at = item(60, 66);
+        bool consumed = true;
+        QBENCHMARK {
+            QMouseEvent e(QEvent::MouseButtonPress, at, m_canvas->mapToScene(at),
+                m_canvas->mapToGlobal(at), Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
+            consumed = input()->press(&e) && consumed;
+            input()->cancel();
+        }
+        QVERIFY(consumed);
+        QVERIFY(!m_canvas->gestureActive());
+        QVERIFY(!input()->hasSelection());
+    }
+
+    void bench_release_ends_a_middle_button_pan()
+    {
+        const QPointF at = item(300, 400);
+        bool consumed = true;
+        QBENCHMARK {
+            QMouseEvent down(QEvent::MouseButtonPress, at, m_canvas->mapToScene(at),
+                m_canvas->mapToGlobal(at), Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
+            input()->press(&down);
+            QMouseEvent up(QEvent::MouseButtonRelease, at, m_canvas->mapToScene(at),
+                m_canvas->mapToGlobal(at), Qt::MiddleButton, Qt::NoButton, Qt::NoModifier);
+            consumed = input()->release(&up) && consumed;
+        }
+        QVERIFY(consumed);
+        QVERIFY(!m_canvas->gestureActive());
+        QCOMPARE(m_canvas->page(), 0);
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchCanvasInput)

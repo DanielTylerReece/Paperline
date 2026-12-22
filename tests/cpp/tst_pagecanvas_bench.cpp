@@ -457,6 +457,25 @@ private slots:
         QCOMPARE(canvas->maxUploadsInOneFrame(), 8);
         delete canvas;
     }
+
+    // E17: two rectangles outside the view, above and below it, brought in turn to its edge.
+    void bench_ensureVisible()
+    {
+        auto canvas = sized();
+        canvas->fit(QStringLiteral("width"));
+        canvas->zoomAt(2.0, QPointF(550, 400));
+        const QRectF view(canvas->itemToPage({0, 0}), canvas->itemToPage({1100, 800}));
+        const QRectF above(view.left() + 10, view.top() - 200, 20, 20);
+        const QRectF below(view.left() + 10, view.bottom() + 200, 20, 20);
+        bool up = false;
+        QBENCHMARK {
+            up = !up;
+            canvas->ensureVisible(up ? above : below);
+        }
+        const QRectF shown = up ? above : below;
+        const QPointF corner = canvas->pageToItem(up ? shown.topLeft() : shown.bottomLeft());
+        QVERIFY(std::abs(corner.y() - (up ? 0.0 : 800.0)) < 0.01);
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchPageCanvas)
