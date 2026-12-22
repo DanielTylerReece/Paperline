@@ -159,8 +159,12 @@ class TestCanvasInput : public QObject
     }
 
     // WindowManager::openDocument, then a PageCanvas child of the window's content item bound to
-    // the session (E14 is not merged: the editor window has no canvas of its own), with focus,
-    // once the session is ready and the canvas knows the page.
+    // the session in place of the window's own canvas (E14), with focus, once the session is ready
+    // and the canvas knows the page. The window's canvas is taken off the session first: the app
+    // drives a session from one canvas. Two race in the render pool (G65): the window's took its
+    // page epoch while the document loaded and asked for the page's text when the pages came,
+    // after this one had; latest-wins replaced this one's request with it, the pool dropped it as
+    // stale, and neither asked again.
     bool openOnCanvas(const QString &docId)
     {
         if (docId.isEmpty()) {
@@ -172,6 +176,11 @@ class TestCanvasInput : public QObject
         if (m_window == nullptr || m_session == nullptr) {
             return false;
         }
+        auto *own = m_window->findChild<PageCanvas *>(QStringLiteral("canvas"));
+        if (own == nullptr || own->session() != m_session) {
+            return false;
+        }
+        own->setSession(nullptr);
         if (!QTest::qWaitFor(
                 [this] { return m_session->property("state").toString() == u"ready"; }, 10000)) {
             return false;
