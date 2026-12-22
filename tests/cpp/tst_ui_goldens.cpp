@@ -5,7 +5,10 @@
 #include <QtCore/QHash>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QMutex>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QSet>
+#include <QtCore/QTimer>
 #include <QtGui/QColor>
 #include <QtGui/QCursor>
 #include <QtGui/QImage>
@@ -18,15 +21,18 @@
 #include <QtQml/QQmlProperty>
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGRendererInterface>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "bridgeinstances.h"
 #include "pagecanvas.h"
@@ -1949,6 +1955,148 @@ Window {
                      uint32_t(w), uint32_t(h) - 1),
             -1.0);
         closeEditors();
+    }
+
+    // Spike R4 §7 #5 (Task E17): the canvas's frame times on the RHI backend in use
+    // (QSG_RHI_BACKEND), for OpenGL against Vulkan; scripts/spike-rhi-backends.sh runs it once per
+    // backend. The notebook of the scenes' library with the most pages, in an editor window at
+    // 1100 × 800 fitted to the page width: 300 frames each scroll it 24 px down (a page's foot
+    // turns to the next page, through the session as CA65 asks), then 120 frames each zoom it
+    // 2 % around the canvas's centre. Each frame's interval is the time between the swap of the
+    // frame before and its own (frameSwapped, timed on the thread that emits it). Prints one line,
+    // `frame-times backend=<api> frames=<n> p50=<ms> p95=<ms> p99=<ms> max=<ms>`. Not a golden:
+    // skipped unless PAPERLINE_SPIKE_FRAMES=1.
+    void spike_frame_times()
+    {
+        if (qEnvironmentVariable("PAPERLINE_SPIKE_FRAMES") != QLatin1String("1")) {
+            QSKIP("spike #5 runs with PAPERLINE_SPIKE_FRAMES=1 (scripts/spike-rhi-backends.sh)");
+        }
+        if (!m_gpu) {
+            QSKIP("spike #5 draws real frames: scripts/test-gpu.sh or a desktop session");
+        }
+        QVERIFY(mainAt(kWindow, QStringLiteral("library")) != nullptr);
+        // The library's notebooks with their page counts, folders walked breadth first.
+        QAbstractItemModel *rows = scenetools::libraryRows();
+        QString doc;
+        int most = 0;
+        QStringList folders{QString()};
+        while (!folders.isEmpty()) {
+            QVERIFY(scenetools::openFolder(folders.takeFirst()));
+            for (int row = 0; row < rows->rowCount(); ++row) {
+                const QModelIndex at = rows->index(row, 0);
+                const QString kind = at.data(scenetools::kKindRole).toString();
+                if (kind == QLatin1String("folder")) {
+                    folders << at.data(scenetools::kDocIdRole).toString();
+                } else if (kind == QLatin1String("notebook")
+                    && at.data(Qt::UserRole + 5).toInt() > most) {
+                    most = at.data(Qt::UserRole + 5).toInt();
+                    doc = at.data(scenetools::kDocIdRole).toString();
+                }
+            }
+        }
+        QVERIFY(scenetools::openFolder(QString()));
+        QVERIFY(!doc.isEmpty());
+        QQuickWindow *editor
+            = openEditor(doc, kWindow, QStringLiteral("tray"), QStringLiteral("open"));
+        QVERIFY(editor != nullptr);
+        QObject *session = sessionOf(editor);
+        auto *canvas
+            = qobject_cast<PageCanvas *>(find(editor->contentItem(), QStringLiteral("canvas")));
+        QVERIFY(canvas != nullptr);
+        const int pages = session->property("pageCount").toInt();
+        QVERIFY(pages > 0);
+        canvas->fit(QStringLiteral("width"));
+        frames(editor, 3);
+
+        QElapsedTimer clock;
+        clock.start();
+        QMutex mutex;
+        std::vector<qint64> swaps; // ns since `clock` started, one per frame swapped
+        swaps.reserve(1024);
+        const auto timed = QObject::connect(
+            editor, &QQuickWindow::frameSwapped, editor,
+            [&] {
+                const qint64 now = clock.nsecsElapsed();
+                const QMutexLocker lock(&mutex);
+                swaps.push_back(now);
+            },
+            Qt::DirectConnection);
+        // A queued call per swap wakes the wait below; the timer bounds it.
+        const auto wake = QObject::connect(
+            editor, &QQuickWindow::frameSwapped, editor, [] { }, Qt::QueuedConnection);
+        // On every way out (a failed check returns at once) the window and its render thread go
+        // before `mutex` and `swaps`, which a swap under way when the connection went could reach.
+        const auto cleanup = qScopeGuard([&] {
+            QObject::disconnect(timed);
+            QObject::disconnect(wake);
+            closeEditors();
+        });
+        QTimer tick;
+        tick.start(20);
+        const auto swapped = [&] {
+            const QMutexLocker lock(&mutex);
+            return swaps.size();
+        };
+        // The swap after `seen` swaps, or -1 when none came within kFrameMs.
+        const auto nextSwap = [&](std::size_t seen) -> qint64 {
+            QElapsedTimer waited;
+            waited.start();
+            while (swapped() <= seen) {
+                if (waited.elapsed() > kFrameMs) {
+                    return -1;
+                }
+                QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents);
+            }
+            const QMutexLocker lock(&mutex);
+            return swaps[seen];
+        };
+        const QPointF centre(canvas->width() / 2, canvas->height() / 2);
+        constexpr int kScrollFrames = 300;
+        constexpr int kZoomFrames = 120;
+        editor->update();
+        qint64 last = nextSwap(0);
+        QVERIFY2(last >= 0, "the editor drew no frame");
+        std::vector<double> intervals; // ms
+        for (int i = 0; i < kScrollFrames + kZoomFrames; ++i) {
+            const std::size_t seen = swapped();
+            if (i < kScrollFrames) {
+                if (!canvas->scrollBy(0, 24)) {
+                    QMetaObject::invokeMethod(session, "goToPage", Qt::DirectConnection,
+                        Q_ARG(int, (session->property("currentPage").toInt() + 1) % pages));
+                }
+            } else {
+                canvas->zoomAt(1.02, centre);
+            }
+            editor->update(); // a frame even when the view did not change (the zoom's limit)
+            const qint64 swap = nextSwap(seen);
+            QVERIFY2(swap >= 0, qPrintable(QStringLiteral("no frame %1").arg(i)));
+            intervals.push_back(double(swap - last) / 1e6);
+            last = swap;
+        }
+        QString api;
+        switch (editor->rendererInterface()->graphicsApi()) {
+        case QSGRendererInterface::OpenGL:
+            api = QStringLiteral("opengl");
+            break;
+        case QSGRendererInterface::Vulkan:
+            api = QStringLiteral("vulkan");
+            break;
+        case QSGRendererInterface::Software:
+            api = QStringLiteral("software");
+            break;
+        default:
+            api = QString::number(int(editor->rendererInterface()->graphicsApi()));
+        }
+        std::sort(intervals.begin(), intervals.end());
+        const auto percentile = [&intervals](int p) {
+            const std::size_t rank = (intervals.size() * std::size_t(p) + 99) / 100;
+            return intervals[std::max<std::size_t>(rank, 1) - 1];
+        };
+        qInfo("spike #5: a notebook of %d pages", pages);
+        std::printf("frame-times backend=%s frames=%d p50=%.2f p95=%.2f p99=%.2f max=%.2f\n",
+            qPrintable(api), int(intervals.size()), percentile(50), percentile(95), percentile(99),
+            intervals.back());
+        std::fflush(stdout);
     }
 };
 
