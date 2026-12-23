@@ -889,6 +889,8 @@ TestCase {
         for (const name of ["backupTaken", "backupDetails", "backupSize"])
             compare(findChild(row, name).textFormat, Text.PlainText, name);
         compare(findChild(row, "backupDetails").text, "<b>board</b> · Verified");
+        compare(row.Accessible.role, Accessible.ListItem);
+        compare(row.Accessible.name, DeviceController.backups[0].takenAt + ", <b>board</b> · Verified, " + Gates.dataSize(1024));
         const show = findChild(row, "showBackupFolder");
         compare(show.Accessible.role, Accessible.Button);
         compare(show.Accessible.name, "Show the folder of the backup taken " + DeviceController.backups[0].takenAt);
@@ -910,6 +912,33 @@ TestCase {
         verify(findChild(card, "backupList").visible);
         card.filter = "host key";
         verify(!findChild(card, "backupList").visible);
+    }
+
+    // Tab reaches the Show folder buttons of rows below the five shown (the list's cache): each one it focuses scrolls
+    // its row into view, so keyboard focus never sits on a clipped row (G39 review Minor 3).
+    function test_tab_to_a_row_below_the_shown_ones_scrolls_it_into_view() {
+        const card = make("TabletCard");
+        const list = [];
+        for (let i = 7; i >= 0; --i)
+            list.push(backup(i, 1024));
+        verify(testCase.device({
+            backups: list
+        }));
+        const rows = findChild(card, "backupRows");
+        tryCompare(rows, "count", 8);
+        tryVerify(() => findChild(card, "backupRow-7") !== null, 5000, "the rows below the shown ones are made (cache)");
+        waitForPolish(card.Window.window);
+        compare(rows.contentY, rows.originY);
+        const button = index => findChild(findChild(card, "backupRow-" + index), "showBackupFolder");
+        button(0).forceActiveFocus(Qt.TabFocusReason);
+        verify(button(0).activeFocus);
+        for (let i = 1; i < 8; ++i) {
+            keyClick(Qt.Key_Tab);
+            tryVerify(() => findChild(card, "backupRow-" + i) !== null && button(i).activeFocus, 5000, "Tab focuses row " + i);
+            const row = findChild(card, "backupRow-" + i);
+            tryVerify(() => row.y >= rows.contentY && row.y + row.height <= rows.contentY + rows.height, 5000, "row " + i + " in view, y " + row.y + ", contentY " + rows.contentY);
+        }
+        verify(rows.contentY > rows.originY, "the list scrolled");
     }
 
     // Appearance

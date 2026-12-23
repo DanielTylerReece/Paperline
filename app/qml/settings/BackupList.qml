@@ -11,9 +11,11 @@ import Paperline.Bridge
 // backup was taken (the card's time format, takenAt), the tablet model, whether it verified, its size, and Show folder
 // (the open-folder action of the backup dialog). Sizes and the total go through Gates.backupSize: "at least" for a size
 // the listing could count only in part (bytesApproximate), and for a total over such a size, over a list cut at its
-// bound (backupsCut) or over a folder read only in part (backupsMessage). The list is read again off the GUI thread
+// bound (backupsCut) or over a folder read only in part or not found (backupsMessage: a chosen folder that is not there,
+// such as on a drive that is not connected, is not "No backups yet."). The list is read again off the GUI thread
 // (E9) when it is created (Settings opens) and when a backup finishes; the core also reads it again by itself when the
-// backup folder setting changes. Times, models and paths are shown as plain text.
+// backup folder setting changes. Times, models and paths are shown as plain text. A Show folder button that Tab reaches
+// below the rows shown scrolls its row into view.
 Column {
     id: list
 
@@ -125,7 +127,8 @@ Column {
                 width: ListView.view.width
                 height: list.rowHeight
                 Accessible.role: Accessible.ListItem
-                Accessible.name: [taken.text, details.text, size.text].join(", ")
+                // When it was taken, the model and whether it verified, and its size (the separator translated, as Chip's).
+                Accessible.name: qsTr("%1, %2, %3").arg(taken.text).arg(details.text).arg(size.text)
 
                 Rectangle {
                     visible: row.index > 0
@@ -185,6 +188,11 @@ Column {
                     toolTipText: qsTr("Show folder")
                     Accessible.name: qsTr("Show the folder of the backup taken %1").arg(row.modelData.takenAt)
                     onClicked: Qt.openUrlExternally(Gates.fileUrl(row.modelData.path))
+                    // Tab reaches the rows below the ones shown (the list's cache): the focused row scrolls into view.
+                    onActiveFocusChanged: {
+                        if (show.activeFocus)
+                            rows.positionViewAtIndex(row.index, ListView.Contain);
+                    }
                 }
             }
         }
