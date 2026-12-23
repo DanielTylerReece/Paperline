@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtGui/QFontInfo>
+#include <QtQuick/QQuickItem>
+#include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGRendererInterface>
+#include <QtQuick/QSGTextNode>
 
 #include <memory>
+#include <string>
 
 #include "test_main.h"
 #include "textlayout.h"
@@ -106,6 +112,86 @@ std::unique_ptr<TextLayoutEngine> laidOut()
     engine->layout(corpusBlock());
     return engine;
 }
+
+// The code points `cps` as a string, built at run time: no bidi control sits in a literal (GCC's
+// -Wbidi-chars).
+QString codePoints(std::initializer_list<char32_t> cps)
+{
+    return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
+}
+
+// One Body paragraph of one run: the code points of `pattern` repeated to `chars` code points.
+TextBlockDesc codePointParagraph(const QString &pattern, int chars)
+{
+    const std::u32string unit = pattern.toStdU32String();
+    std::u32string text;
+    text.reserve(std::size_t(chars));
+    for (int i = 0; i < chars; ++i) {
+        text += unit[std::size_t(i) % unit.size()];
+    }
+    TextBlockDesc b;
+    b.present = true;
+    b.width = 936.0f;
+    ParagraphDesc p;
+    p.style = 3;
+    RunDesc run;
+    run.text = rust::String(QString::fromStdU32String(text).toStdString());
+    p.runs.push_back(std::move(run));
+    b.paragraphs.push_back(std::move(p));
+    return b;
+}
+
+// G27's hostile rows (G38): 262,144 code points (MAX_TEXT_CHARS) of each pattern, given to C++
+// directly, which cuts them where Rust's kept() does; "kept" is that cut, in code points.
+void hostileRows()
+{
+    QTest::addColumn<QString>("pattern");
+    QTest::addColumn<int>("kept");
+    // G27's three: a ZWJ emoji sequence (man, ZWJ, woman) and bidi isolates (LRI, "ab c", PDI, a
+    // space), both at their cut, and plane-2 Han, which no font on the build host maps.
+    QTest::newRow("zwj-emoji") << codePoints({0x1F468, 0x200D, 0x1F469}) << 65536;
+    QTest::newRow("bidi-isolates")
+        << codePoints({0x2066, 'a', 'b', ' ', 'c', 0x2069, ' '}) << 114688;
+    QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6}) << 262144;
+    // One character repeated: an unpaired LRI (nesting past the UBA's depth of 125), a symbol and
+    // an emoji that installed fonts map, a private-use character that none maps.
+    QTest::newRow("lri-repeated") << codePoints({0x2066}) << 262144;
+    QTest::newRow("star-repeated") << codePoints({0x2605}) << 262144;
+    QTest::newRow("emoji-repeated") << codePoints({0x1F600}) << 262144;
+    QTest::newRow("private-use-repeated") << codePoints({0xE001}) << 262144;
+    // Two emoji alternating (one Qt item of emoji), at their cut.
+    QTest::newRow("emoji-pair") << codePoints({0x1F468, 0x1F469}) << 65536;
+    // The reference: R3's costliest alternating-script row (bench_layout_mixed_scripts).
+    QTest::newRow("reference-han-kana") << codePoints({0x4E2D, 0x304B}) << 65536;
+}
+
+// Draws an engine's paragraph layouts as PageCanvas::syncText does (one QSGTextNode, each layout
+// added at its position) and keeps how long the last frame's node build took.
+class TextNodeItem : public QQuickItem
+{
+public:
+    TextNodeItem()
+    {
+        setFlag(ItemHasContents);
+    }
+    const TextLayoutEngine *engine = nullptr;
+    qint64 buildNs = -1;
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
+    {
+        delete old;
+        QElapsedTimer timer;
+        timer.start();
+        QSGTextNode *node = window()->createTextNode();
+        node->setColor(Qt::black);
+        for (const auto &layout : engine->layouts()) {
+            node->addTextLayout(layout->position(), layout.get());
+        }
+        buildNs = timer.nsecsElapsed();
+        return node;
+    }
+};
 } // namespace
 
 class BenchTextLayout : public QObject
@@ -414,6 +500,56 @@ private slots:
         }
         qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
         QVERIFY(lines > 0);
+    }
+
+    void bench_layout_hostile_text_data()
+    {
+        hostileRows();
+    }
+
+    void bench_layout_hostile_text()
+    {
+        QFETCH(QString, pattern);
+        QFETCH(int, kept);
+        const TextBlockDesc b = codePointParagraph(pattern, 262144);
+        QString laidOut;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            laidOut = engine.layouts().at(0)->text();
+        }
+        QCOMPARE(laidOut.toUcs4().size(), qsizetype(kept));
+    }
+
+    void bench_text_node_hostile_text_data()
+    {
+        // The costliest row of bench_layout_hostile_text.
+        QTest::addColumn<QString>("pattern");
+        QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6});
+    }
+
+    void bench_text_node_hostile_text()
+    {
+        // The render thread's side of a hostile row: the QSGTextNode PageCanvas::syncText builds
+        // from the layout (ctest runs offscreen: the software scene graph; scripts/test-gpu.sh: the
+        // RHI). The frame is measured; the node build alone is reported.
+        QFETCH(QString, pattern);
+        TextLayoutEngine engine;
+        engine.layout(codePointParagraph(pattern, 262144));
+        QQuickWindow window;
+        window.resize(600, 800);
+        auto *item = new TextNodeItem;
+        item->engine = &engine;
+        item->setParentItem(window.contentItem());
+        item->setSize(QSizeF(600, 800));
+        QBENCHMARK_ONCE
+        {
+            window.grabWindow();
+        }
+        qInfo("QSGTextNode build (graphics API %d): %lld ms",
+            int(window.rendererInterface()->graphicsApi()), item->buildNs / 1000000);
+        QVERIFY(item->buildNs >= 0);
+        delete item;
     }
 
     void bench_clear()
