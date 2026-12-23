@@ -137,12 +137,13 @@ pub const MAX_PARAGRAPHS: usize = 4_096;
 /// draws tabs without font fallback). The text past the limit is left out ([`Block::truncated`]).
 /// Measured per layout on the GUI thread of the build host (G38, Debug, two cores, load 1-5): R3's
 /// alternating rows up to 0.2 s at their cut; G27's hostile rows (ZWJ emoji, bidi isolates,
-/// plane-2 Han), one character repeated and Hangul without spaces up to 0.7 s (plane-2 Han; 1.4 s
-/// at load 11); E12 accepted about 1.5 s. Accepted residual, not charged (G38): a script of the
-/// table whose font comes far down Qt's fallback list costs Qt that search for each character,
-/// uncut, so the cost grows with the fallback families the host lists before the script's font. On
-/// the build host (981 fonts, load 1-5): Mandaic 0.7 s, Samaritan 1.2 s, Tibetan 1.3 s (Samaritan
-/// 2.5 s at load 11); a script no installed font maps up to 2.6 s, as plane-2 Han cost uncut.
+/// plane-2 Han), any one character outside the stretch table repeated, and Hangul without spaces
+/// up to 0.7 s (plane-2 Han); E12 accepted about 1.5 s. Accepted residual, not charged (G38): a
+/// script of the table whose font comes far down Qt's fallback list costs Qt that search for each
+/// character, uncut (a run of one such letter repeated as well, being one stretch), so the cost
+/// grows with the fallback families the host lists before the script's font. On the build host
+/// (981 fonts, load 1-5): Mandaic 0.66-0.76 s, Samaritan 1.09-1.34 s, Tibetan 1.25-1.32 s; a script
+/// no installed font maps up to 2.6 s, as plane-2 Han cost uncut.
 pub const MAX_RUNS: usize = 65_536;
 /// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
 /// Lines past it are not laid out and the engine reports itself truncated.
