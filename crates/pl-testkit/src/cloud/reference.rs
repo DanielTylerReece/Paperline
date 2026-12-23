@@ -68,9 +68,23 @@ pub struct ReferenceLibrary {
     pub special: SpecialDocs,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Payloads asked of [`payload`] and [`encrypted_pdf`] on this thread, in unit tests only: `tests` proves with
+    /// it that [`ReferenceLibrary::manifest_and_scenarios`] generates none.
+    static PAYLOADS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one payload in `PAYLOADS_MADE` in unit tests; does nothing otherwise.
+fn count_payload() {
+    #[cfg(test)]
+    PAYLOADS_MADE.with(|n| n.set(n.get() + 1));
+}
+
 /// Payload bytes for `fixtures::library`: MuPDF-generated placeholder-text PDFs (612 × 792 pt), tablet-style EPUB
 /// PDFs (445 × 594 pt) and the EPUB placeholder.
 pub fn payload(kind: PayloadKind, seed: u64, pages: u32) -> Vec<u8> {
+    count_payload();
     match kind {
         PayloadKind::Pdf => pdf::text_pdf(pages, 612.0, 792.0, seed),
         PayloadKind::EpubPdf => pdf::epub_style_pdf(pages, seed),
@@ -86,6 +100,7 @@ pub fn payload(kind: PayloadKind, seed: u64, pages: u32) -> Vec<u8> {
 /// first AES use at once (the unlocked AES tables `encrypted_pdf`'s doc comment warns about).
 fn encrypted_pdf(seed: u64) -> Vec<u8> {
     static MEMO: OnceLock<Mutex<BTreeMap<u64, Vec<u8>>>> = OnceLock::new();
+    count_payload();
     let mut memo = MEMO
         .get_or_init(Mutex::default)
         .lock()
@@ -339,5 +354,32 @@ impl ReferenceLibrary {
             ("mem", wrap("mem", mem)),
             ("idle", wrap("idle", idle)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payloads_made() -> usize {
+        PAYLOADS_MADE.with(std::cell::Cell::get)
+    }
+
+    /// `manifest_and_scenarios` is equal to `build`'s manifest and scenarios (tests/reference.rs), so going back to
+    /// `build` there would pass every equality test and bring back the MuPDF cost. The counter is per thread and the
+    /// library is generated on the calling thread, so tests running alongside cannot move it.
+    #[test]
+    fn the_manifest_and_scenarios_generate_no_payload() {
+        let before = payloads_made();
+        let _ = ReferenceLibrary::build(Shape::Small, 3);
+        assert!(
+            payloads_made() > before,
+            "the counter sees build's payloads"
+        );
+        for shape in [Shape::Small, Shape::Reference] {
+            let before = payloads_made();
+            let _ = ReferenceLibrary::manifest_and_scenarios(shape, REFERENCE_SEED);
+            assert_eq!(payloads_made(), before, "{shape:?}: no payload generated");
+        }
     }
 }

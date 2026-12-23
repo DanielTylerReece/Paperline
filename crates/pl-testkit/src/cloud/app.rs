@@ -31,7 +31,9 @@ const CUT: &str = "\n[pl-testkit: the rest was cut]\n";
 const RESULT_CAP: usize = 16 << 20;
 /// `NO_PROXY` for the app, as `scripts/test-gpu.sh` sets it: a proxy configured on the host never sees a request.
 const NO_PROXY: &str = "*,0.0.0.0/0,::/0";
-/// How long a timed-out run's process group has between SIGTERM and SIGKILL (Xvfb removes its lock and socket).
+/// How long a timed-out run's process group has between SIGTERM and SIGKILL (Xvfb removes its lock and socket), and
+/// then the most `launch` waits to reap the leader. [`launch`] and [`AppLaunch::timeout`] state twice this (4 s) as
+/// a timed-out launch's tail: change them with it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The process group of one launch (the spawned command leads it: `process_group(0)`, so the group id is the
@@ -127,8 +129,9 @@ pub struct AppLaunch {
     pub scenario: Value,
     /// Extra environment (pairing variables, PAPERLINE_SEAM_SSH_PORT, …), set last so it wins.
     pub env: Vec<(String, String)>,
-    /// How long the run may take, output included; the app's whole process group is killed after it. Keep it below
-    /// the suite's nextest slow-timeout ([`launch`] says why).
+    /// How long the run may take, output included; then the app's whole process group is killed, and a timed-out
+    /// [`launch`] returns up to 4 s later. Keep `timeout` + 4 s, plus what the test spends outside `launch`, below
+    /// the suite's nextest termination, slow-timeout × terminate-after ([`launch`] says why).
     pub timeout: Duration,
     /// Command placed before `dbus-run-session` (e.g. `["scripts/test-gpu.sh"]` or a heaptrack line); empty = none.
     pub wrapper: Vec<String>,
@@ -228,12 +231,14 @@ pub fn scenario(name: &str, steps: Vec<Value>) -> Value {
 ///
 /// The command runs in a process group of its own, which holds the wrapper (xvfb-run and its Xvfb),
 /// `dbus-run-session` and its `dbus-daemon`, and the app with everything it starts. At the timeout (then an error
-/// [`TestkitError::Timeout`]) the whole group gets SIGTERM, 2 s later SIGKILL, and the leader is reaped; a `launch`
-/// that is cancelled or unwinds SIGKILLs the group as well. A process that leaves the group (`setsid`) is out of
-/// reach. So is the group itself when the test process is SIGKILLed (nextest's `terminate-after`) or a terminal's
-/// Ctrl-C reaches only the test's group: keep every [`AppLaunch::timeout`] below the suite's nextest slow-timeout.
-/// For that case only, GNU `timeout -k <grace> <secs>` as the first words of [`AppLaunch::wrapper`] is a belt that
-/// survives the test process.
+/// [`TestkitError::Timeout`]) the whole group gets SIGTERM, 2 s later SIGKILL, and the leader is reaped within
+/// another 2 s: a timed-out `launch` returns up to [`AppLaunch::timeout`] + 4 s after the spawn. A `launch` that is
+/// cancelled or unwinds SIGKILLs the group at once. A process that leaves the group (`setsid`) is out of reach. So
+/// is the group itself when the test process is killed (nextest's `terminate-after`) or a terminal's Ctrl-C reaches
+/// only the test's group. A test killed inside those 4 s leaves a group that got SIGTERM and never SIGKILL, so keep
+/// every [`AppLaunch::timeout`] + 4 s, plus what the test spends outside `launch`, below the suite's nextest
+/// termination (slow-timeout × terminate-after). For the kill and Ctrl-C cases only, GNU `timeout -k <grace> <secs>`
+/// as the first words of [`AppLaunch::wrapper`] is a belt that survives the test process.
 pub async fn launch(root: &AppRoot, launch: &AppLaunch) -> Result<AppRun, TestkitError> {
     let scenario_file = root.path().join("scenario.json");
     std::fs::write(
