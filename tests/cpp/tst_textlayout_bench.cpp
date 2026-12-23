@@ -90,38 +90,8 @@ qint64 peakRssKb()
     return -1;
 }
 
-// One Body paragraph of one run: `pattern` repeated to `chars` UTF-16 units (BMP patterns only).
-TextBlockDesc repeatedParagraph(const QString &pattern, int chars)
-{
-    TextBlockDesc b;
-    b.present = true;
-    b.width = 936.0f;
-    ParagraphDesc p;
-    p.style = 3;
-    RunDesc run;
-    run.text
-        = rust::String(pattern.repeated(chars / int(pattern.size()) + 1).left(chars).toStdString());
-    p.runs.push_back(std::move(run));
-    b.paragraphs.push_back(std::move(p));
-    return b;
-}
-
-std::unique_ptr<TextLayoutEngine> laidOut()
-{
-    auto engine = std::make_unique<TextLayoutEngine>();
-    engine->layout(corpusBlock());
-    return engine;
-}
-
-// The code points `cps` as a string, built at run time: no bidi control sits in a literal (GCC's
-// -Wbidi-chars).
-QString codePoints(std::initializer_list<char32_t> cps)
-{
-    return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
-}
-
 // One Body paragraph of one run: the code points of `pattern` repeated to `chars` code points.
-TextBlockDesc codePointParagraph(const QString &pattern, int chars)
+TextBlockDesc repeatedParagraph(const QString &pattern, int chars)
 {
     const std::u32string unit = pattern.toStdU32String();
     std::u32string text;
@@ -139,6 +109,20 @@ TextBlockDesc codePointParagraph(const QString &pattern, int chars)
     p.runs.push_back(std::move(run));
     b.paragraphs.push_back(std::move(p));
     return b;
+}
+
+std::unique_ptr<TextLayoutEngine> laidOut()
+{
+    auto engine = std::make_unique<TextLayoutEngine>();
+    engine->layout(corpusBlock());
+    return engine;
+}
+
+// The code points `cps` as a string, built at run time: no bidi control sits in a literal (GCC's
+// -Wbidi-chars).
+QString codePoints(std::initializer_list<char32_t> cps)
+{
+    return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
 }
 
 // G27's hostile rows (G38): 262,144 code points (MAX_TEXT_CHARS) of each pattern, given to C++
@@ -516,7 +500,7 @@ private slots:
     {
         QFETCH(QString, pattern);
         QFETCH(int, kept);
-        const TextBlockDesc b = codePointParagraph(pattern, 262144);
+        const TextBlockDesc b = repeatedParagraph(pattern, 262144);
         QString laidOut;
         QBENCHMARK {
             TextLayoutEngine engine;
@@ -528,11 +512,13 @@ private slots:
 
     void bench_text_node_hostile_text_data()
     {
-        // The costliest rows of bench_layout_hostile_text: of G27's three (plane-2 Han), and of
-        // all (Samaritan, uncut).
+        // The costliest layout of G27's three rows (plane-2 Han). Left out: the emoji rows, whose
+        // node build is the costliest only under the software scene graph ctest runs (Qt decodes
+        // each emoji glyph's colour bitmap: 13-19 s at the cut, load 10; at most 27 ms on the RHI),
+        // which would add about a minute to every gate run; and Samaritan, whose layout row
+        // already records its cost (laid out again, 1.3-2.5 s, for a node build under 0.15 s).
         QTest::addColumn<QString>("pattern");
         QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6});
-        QTest::newRow("samaritan") << codePoints({0x0800, 0x0801});
     }
 
     void bench_text_node_hostile_text()
@@ -542,7 +528,7 @@ private slots:
         // RHI). The frame is measured; the node build alone is reported.
         QFETCH(QString, pattern);
         TextLayoutEngine engine;
-        engine.layout(codePointParagraph(pattern, 262144));
+        engine.layout(repeatedParagraph(pattern, 262144));
         QQuickWindow window;
         window.resize(600, 800);
         auto *item = new TextNodeItem;
