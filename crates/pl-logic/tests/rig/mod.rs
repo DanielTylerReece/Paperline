@@ -368,3 +368,410 @@ impl Rig {
         info
     }
 }
+
+// --- The phase E end gate's executors (tests/phase_e_smoke.rs) ---
+//
+// What the bridge's shells do around the logic, as thin wrappers: E1's sync hub (the engine config), E10's
+// DocumentSession (the driver's commands against the sync engine and a render pool), E15's ExportController (the
+// whole payload before an export) and E9's DeviceController (first contact with a tablet, then a backup). Failure
+// messages name states, kinds and counts only: never a path, a document id or a name.
+
+/// Paperline's device id in the end gate (synthetic).
+pub const APP_DEVICE: uuid::Uuid = uuid::uuid!("22222222-0000-4000-8000-0000000000e2");
+
+/// The app's sync side as E1's sync hub starts it: the server the pairing screen chose (stored and
+/// read back as the hub reads it), temporary data directories, a memory keyring and the CPU pool.
+pub struct App {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    server: pl_sync::server::ServerKind,
+    cpu: Arc<rayon::ThreadPool>,
+}
+
+impl App {
+    /// The app after the pairing screen chose `choice`.
+    pub fn new(choice: &pl_logic::logic::pairing::ServerChoice) -> App {
+        let mut settings = pl_store::settings::Settings::default();
+        pl_logic::logic::pairing::apply_server(&mut settings, choice);
+        let server = pl_logic::logic::pairing::configured_server(&settings)
+            .expect("the chosen server is configured");
+        let dir = tempfile::tempdir().expect("app directory");
+        App {
+            paths: Paths::for_tests(dir.path()),
+            _dir: dir,
+            server,
+            cpu: Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .expect("CPU pool"),
+            ),
+        }
+    }
+
+    /// The engine config the sync hub builds (its user agent and timeout), polling only when asked.
+    pub fn engine_config(&self) -> pl_sync::engine::EngineConfig {
+        pl_sync::engine::EngineConfig {
+            server: self.server.clone(),
+            http: pl_sync::http::HttpConfig {
+                user_agent: format!("Paperline/{}", env!("CARGO_PKG_VERSION")),
+                extra_ca_pem: None,
+                timeout: Duration::from_secs(30),
+            },
+            paths: self.paths.clone(),
+            secrets: Arc::new(pl_secrets::memory::MemoryStore::new()),
+            device_id: APP_DEVICE,
+            schedule: pl_sync::notify::PollSchedule {
+                interval: None,
+                at_startup: false,
+            },
+            cpu: Some(Arc::clone(&self.cpu)),
+        }
+    }
+
+    /// The CPU pool, shared with the sessions as in the app.
+    pub fn cpu(&self) -> Arc<rayon::ThreadPool> {
+        Arc::clone(&self.cpu)
+    }
+}
+
+/// The variant of a sync event, never its payload (an account or a document id).
+pub fn event_kind(event: &pl_sync::engine::SyncEvent) -> &'static str {
+    use pl_sync::engine::SyncEvent as E;
+    match event {
+        E::Paired(_) => "Paired",
+        E::PairFailed(_) => "PairFailed",
+        E::Unpaired => "Unpaired",
+        E::UnpairFailed => "UnpairFailed",
+        E::RemoteChanged => "RemoteChanged",
+        E::MirrorDone(_) => "MirrorDone",
+        E::Offline => "Offline",
+        E::Online => "Online",
+        E::AuthNeeded { .. } => "AuthNeeded",
+        E::Sync10Refused => "Sync10Refused",
+        E::PayloadReady(_) => "PayloadReady",
+        E::PayloadFailed(_) => "PayloadFailed",
+        E::Verified(_) => "Verified",
+        E::VerifyFailed => "VerifyFailed",
+        E::Progress => "Progress",
+    }
+}
+
+/// The first event `want` accepts within `limit`; `None` after logging the kinds of the others.
+pub fn wait_for(
+    events: &crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>,
+    limit: Duration,
+    want: impl Fn(&pl_sync::engine::SyncEvent) -> bool,
+) -> Option<pl_sync::engine::SyncEvent> {
+    let deadline = Instant::now() + limit;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match events.recv_timeout(left) {
+            Ok(event) if want(&event) => return Some(event),
+            Ok(event) => seen.push(event_kind(&event)),
+            Err(_) => break,
+        }
+    }
+    eprintln!("no matching sync event within {limit:?}; saw {seen:?}");
+    None
+}
+
+/// The first catalogued document of `kind` (`notebook`, `pdf` or `epub`) in id order, outside the
+/// trash.
+pub fn first(snapshot: &pl_store::catalogue::CatalogueSnapshot, kind: &str) -> DocId {
+    use pl_format::json::{DocKind, FileType, Parent};
+    let file_type = match kind {
+        "notebook" => FileType::Notebook,
+        "pdf" => FileType::Pdf,
+        "epub" => FileType::Epub,
+        _ => panic!("unknown document kind {kind}"),
+    };
+    snapshot
+        .docs
+        .iter()
+        .find(|d| {
+            d.kind == DocKind::Document && d.file_type == file_type && d.parent != Parent::Trash
+        })
+        .unwrap_or_else(|| panic!("the library has no {kind} outside the trash"))
+        .id
+}
+
+/// A render pool and its events, and the CPU pool sessions use, as E1's render core holds them.
+pub struct RenderRig {
+    pool: RenderPool,
+    events: crossbeam_channel::Receiver<RenderEvent>,
+    cpu: Arc<rayon::ThreadPool>,
+    keys: std::cell::Cell<u64>,
+}
+
+/// A two-worker render pool sharing `cpu` with the sessions. Prepares MuPDF first ([`prepare_mupdf`]).
+pub fn render_pool(cpu: Arc<rayon::ThreadPool>) -> RenderRig {
+    prepare_mupdf();
+    let (tx, events) = crossbeam_channel::unbounded();
+    RenderRig {
+        pool: RenderPool::new(2, 0, tx),
+        events,
+        cpu,
+        keys: std::cell::Cell::new(0),
+    }
+}
+
+impl RenderRig {
+    /// A render-pool key no session used before.
+    pub fn next_key(&self) -> DocKey {
+        self.keys.set(self.keys.get() + 1);
+        DocKey(self.keys.get())
+    }
+
+    /// The CPU pool.
+    pub fn cpu(&self) -> Arc<rayon::ThreadPool> {
+        Arc::clone(&self.cpu)
+    }
+
+    fn execute(&self, key: DocKey, cmd: pl_logic::logic::session::PoolCmd) {
+        use pl_logic::logic::session::PoolCmd;
+        match cmd {
+            PoolCmd::Open { path, password } => self.pool.open(key, path, password),
+            PoolCmd::Close => self.pool.close(key),
+            PoolCmd::Info => self.pool.request_info(key),
+            PoolCmd::Search {
+                page,
+                needle,
+                epoch,
+            } => self.pool.request_search(key, page, needle, epoch),
+        }
+    }
+}
+
+/// What a DocumentSession shell talks to: the sync engine and its events, and the render pool.
+pub struct Shell<'a> {
+    /// The engine (payload downloads).
+    pub sync: &'a pl_sync::engine::SyncHandle,
+    /// Its events.
+    pub events: &'a crossbeam_channel::Receiver<pl_sync::engine::SyncEvent>,
+    /// The render pool.
+    pub render: &'a RenderRig,
+}
+
+impl Shell<'_> {
+    /// Runs `cmds` as DocumentSession's `execute` does, and the commands the answers bring, until
+    /// `done` holds for the driver's view; panics with the state after `limit`.
+    fn drive(
+        &self,
+        driver: &mut pl_logic::logic::session::SessionDriver,
+        doc: DocId,
+        key: DocKey,
+        cmds: Vec<pl_logic::logic::session::DriverCmd>,
+        limit: Duration,
+        done: impl Fn(&pl_logic::logic::session::SessionView) -> bool,
+    ) -> pl_logic::logic::session::SessionView {
+        use pl_logic::logic::session::DriverCmd;
+        use pl_sync::engine::SyncEvent;
+        let deadline = Instant::now() + limit;
+        let mut queue: std::collections::VecDeque<DriverCmd> = cmds.into();
+        loop {
+            while let Some(cmd) = queue.pop_front() {
+                match cmd {
+                    DriverCmd::Fetch(pages) => self.sync.fetch_payload(doc, pages),
+                    DriverCmd::Pool(cmd) => self.render.execute(key, cmd),
+                    DriverCmd::ScanText => queue.extend(driver.scan_text()),
+                    DriverCmd::RecordOpen(open) => {
+                        // The local open record (LIB-16: never sent to the server).
+                        open.store
+                            .record_local_open(open.doc, open.page, open.at_ms)
+                            .expect("the local open record");
+                        driver.on_open_recorded();
+                    }
+                }
+            }
+            let view = driver.view();
+            if done(&view) {
+                return view;
+            }
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("the session is still {} after {limit:?}", view.state));
+            crossbeam_channel::select! {
+                recv(self.render.events) -> event => {
+                    let event = event.expect("the render pool stopped");
+                    if key_of(&event) == key {
+                        queue.extend(driver.on_render(event));
+                    }
+                }
+                recv(self.events) -> event => match event.expect("the sync engine stopped") {
+                    SyncEvent::PayloadReady(d) if d == doc => queue.extend(driver.on_payload(true)),
+                    SyncEvent::PayloadFailed(d) if d == doc => queue.extend(driver.on_payload(false)),
+                    _ => {}
+                },
+                default(left) => panic!("the session is still {} after {limit:?}", view.state),
+            }
+        }
+    }
+
+    /// Opens `doc` in `driver` (key `key`) and runs it until it is no longer loading or downloading.
+    pub fn open(
+        &self,
+        driver: &mut pl_logic::logic::session::SessionDriver,
+        doc: DocId,
+        key: DocKey,
+        limit: Duration,
+    ) -> pl_logic::logic::session::SessionView {
+        let cmds = driver.open();
+        self.drive(driver, doc, key, cmds, limit, |v| {
+            !matches!(v.state, "" | "loading" | "downloading")
+        })
+    }
+
+    /// Finds `needle` in the whole open document; the hits once the scan ended.
+    pub fn find(
+        &self,
+        driver: &mut pl_logic::logic::session::SessionDriver,
+        doc: DocId,
+        key: DocKey,
+        needle: &str,
+        limit: Duration,
+    ) -> u32 {
+        let cmds = driver.find(needle, false);
+        self.drive(driver, doc, key, cmds, limit, |v| v.find_scanning.is_none())
+            .find_count
+    }
+
+    /// Downloads the whole of `doc` as ExportController does before an export (E15: `fetch_payload` of every
+    /// page), until every file a `.rmdoc` holds is cached.
+    pub fn fetch_whole(
+        &self,
+        planner: &pl_logic::logic::export::ExportPlanner,
+        doc: DocId,
+        limit: Duration,
+    ) {
+        use pl_logic::logic::export::PlanError;
+        use pl_sync::engine::SyncEvent;
+        let deadline = Instant::now() + limit;
+        loop {
+            match planner.rmdoc_files(doc) {
+                Ok(_) => return,
+                Err(PlanError::NotCached(missing)) => {
+                    self.sync.fetch_payload(doc, Vec::new());
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let outcome = wait_for(
+                        self.events,
+                        left,
+                        |e| matches!(e, SyncEvent::PayloadReady(d) | SyncEvent::PayloadFailed(d) if *d == doc),
+                    );
+                    match outcome {
+                        Some(SyncEvent::PayloadReady(_)) => {}
+                        Some(_) => panic!("the download of {} files failed", missing.len()),
+                        None => panic!("{} files not downloaded within {limit:?}", missing.len()),
+                    }
+                }
+                Err(_) => panic!("the document cannot be exported"),
+            }
+        }
+    }
+}
+
+/// What a backup ended with.
+pub struct BackupOutcome {
+    /// `DeviceView::backup_state`: `verified`, `failed` or `incomplete`.
+    pub state: &'static str,
+    /// Regular files copied into the backup's `files` folder.
+    pub files: u64,
+}
+
+/// A DeviceController environment for the in-process tablet `ssh`: the address the user typed (loopback), the
+/// fixture's port, `settings`, a memory keyring, no LAN (an empty fake network) and `backups` as the backup
+/// folder. Runs on the calling runtime.
+pub fn device_env(
+    ssh: &pl_testkit::ssh::SshFixture,
+    settings: Arc<pl_logic::logic::MemorySettings>,
+    backups: PathBuf,
+) -> pl_logic::logic::device::DeviceEnv {
+    use pl_logic::logic::SettingsAccess;
+    settings.set_str(pl_logic::logic::device::ADDRESS_KEY, "127.0.0.1");
+    pl_logic::logic::device::DeviceEnv {
+        settings,
+        secrets: Arc::new(pl_secrets::memory::MemoryStore::new()),
+        rt: tokio::runtime::Handle::current(),
+        on_change: Box::new(|| {}),
+        network: Some(Arc::new(pl_device::discover::FakeNetwork::new())),
+        ssh_port: ssh.addr().port(),
+        default_backup_dir: backups,
+        discovery: pl_device::discover::DiscoveryConfig::default(),
+    }
+}
+
+/// `device`'s view once `f` accepts it; panics with the view's states after `limit`.
+fn wait_device(
+    device: &pl_logic::logic::device::DeviceCore,
+    limit: Duration,
+    what: &str,
+    f: impl Fn(&pl_logic::logic::device::DeviceView) -> bool,
+) -> pl_logic::logic::device::DeviceView {
+    let deadline = Instant::now() + limit;
+    loop {
+        let v = device.view();
+        if f(&v) {
+            return v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {what} within {limit:?}: ssh {}, backup {}, message {}",
+            v.ssh,
+            v.backup_state,
+            v.message
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Regular files under `dir`, links not followed.
+fn regular_files(dir: &Path) -> u64 {
+    let mut count = 0;
+    let mut todo = vec![dir.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a backup folder") {
+            let entry = entry.expect("a backup entry");
+            let kind = entry.file_type().expect("an entry's type");
+            if kind.is_dir() {
+                todo.push(entry.path());
+            } else if kind.is_file() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// First contact as the first-run and Settings screens drive DeviceController (E7, E8, E9): check the
+/// address, see the unknown host key (it must be the tablet's), give the password, accept the key; then
+/// one backup. Every step is the core's own; the fixture is the tablet.
+pub fn backup_once(
+    device: &Arc<pl_logic::logic::device::DeviceCore>,
+    ssh: &pl_testkit::ssh::SshFixture,
+    password: &str,
+    limit: Duration,
+) -> BackupOutcome {
+    device.check();
+    let v = wait_device(device, limit, "host key to confirm", |v| {
+        v.ssh == "hostKeyUnknown"
+    });
+    assert_eq!(
+        v.host_key_fingerprint,
+        ssh.fingerprint(),
+        "the key shown is the tablet's"
+    );
+    device.set_password(pl_secrets::secret::Secret::new(
+        password.as_bytes().to_vec(),
+    ));
+    wait_device(device, limit, "password kept", |v| v.has_password);
+    device.accept_host_key(&v.host_key_fingerprint);
+    wait_device(device, limit, "reachable tablet", |v| v.ssh == "reachable");
+    device.backup();
+    let v = wait_device(device, limit, "backup end", |v| {
+        matches!(v.backup_state, "verified" | "failed" | "incomplete")
+    });
+    BackupOutcome {
+        state: v.backup_state,
+        files: regular_files(&Path::new(&v.backup_path).join("files")),
+    }
+}
