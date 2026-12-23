@@ -1018,6 +1018,65 @@ private slots:
         QVERIFY2(cutMs < 5000 && wholeMs < 5000, "seconds, not minutes");
     }
 
+    void the_paragraph_direction_is_resolved_once_as_qt_resolves_it()
+    {
+        // G38: left at Qt::LayoutDirectionAuto, every QTextLine::cursorToX scans the paragraph for
+        // its first strong character outside isolates, so text without one (emoji, symbols, a
+        // paragraph of isolates) was scanned whole for every line: 2.5-61 s per layout at the
+        // limits. The engine resolves the direction once, as Qt does, and every line keeps the
+        // breaks and cursor positions Qt's own resolution gives it.
+        const auto text = [](std::initializer_list<char32_t> cps) {
+            return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
+        };
+        const QString cases[] = {
+            QStringLiteral("abc def "),
+            text({0x05E9, 0x05DC, 0x05D5, 0x05DD, ' ', 'a', 'b', ' '}), // Hebrew first
+            text({'1', '2', ' ', 0x05D0, 0x05D1, ' ', 'a', ' '}), // neutrals, then Hebrew
+            text({0x2066, 0x05D0, 0x05D1, 0x2069, ' ', 'a', 'b', ' '}), // Hebrew isolated, Latin
+            text({0x2067, 'a', 'b', 0x2069, ' ', 0x05D0, ' '}), // Latin isolated, Hebrew
+            text({0x2066, 'a', 'b', ' ', 'c', 0x2069, ' '}), // nothing strong outside isolates
+            text({0x1F600, 0x2605, ' ', 0x1F468, ' '}), // nothing strong at all
+            text({0x200F, 'a', 'b', ' '}), // a right-to-left mark first
+        };
+        for (const QString &typed : cases) {
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.width = 200.0f; // several lines
+            b.paragraphs[0].runs[0].text = rust::String(typed.repeated(8).toStdString());
+            TextLayoutEngine engine;
+            engine.layout(b);
+            const QTextLayout &laid = *engine.layouts().at(0);
+            QCOMPARE(laid.textOption().textDirection(),
+                laid.text().isRightToLeft() ? Qt::RightToLeft : Qt::LeftToRight);
+            QVERIFY(laid.lineCount() > 1);
+            // Qt's own resolution of the same text, formats, options and lines.
+            QTextLayout reference(laid.text(), laid.font());
+            QTextOption option = laid.textOption();
+            option.setTextDirection(Qt::LayoutDirectionAuto);
+            reference.setTextOption(option);
+            reference.setFormats(laid.formats());
+            reference.beginLayout();
+            for (int i = 0; i < laid.lineCount(); ++i) {
+                QTextLine line = reference.createLine();
+                line.setLineWidth(laid.lineAt(i).width());
+                line.setPosition(laid.lineAt(i).position());
+            }
+            reference.endLayout();
+            for (int i = 0; i < laid.lineCount(); ++i) {
+                const QTextLine got = laid.lineAt(i);
+                const QTextLine want = reference.lineAt(i);
+                QCOMPARE(got.textStart(), want.textStart());
+                QCOMPARE(got.textLength(), want.textLength());
+                for (int c = got.textStart(); c <= got.textStart() + got.textLength(); ++c) {
+                    QCOMPARE(got.cursorToX(c), want.cursorToX(c));
+                }
+            }
+        }
+        // An empty paragraph keeps Qt's own (it has nothing to scan).
+        TextLayoutEngine empty;
+        empty.layout(blockOf({paragraph(3, {{"", false, false}})}));
+        QCOMPARE(empty.layouts().at(0)->textOption().textDirection(), Qt::LayoutDirectionAuto);
+    }
+
     void checked_checkboxes_get_pl_renders_strike_bar()
     {
         // The bar export draws (pl-render's STRIKE_CENTRE 0.3 and STRIKE_HALF 0.025 of the size,

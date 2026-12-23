@@ -640,6 +640,13 @@ std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size
     // Unhinted, unrounded advances: the layout is in page units and only scaled for the screen,
     // and pl-render's export draws the fonts' design advances too.
     option.setUseDesignMetrics(true);
+    // The paragraph's direction, resolved once as Qt resolves Qt::LayoutDirectionAuto (its first
+    // strong character outside isolates). Left at Auto, every QTextLine::cursorToX scans the text
+    // again, all of it when no such character exists (emoji, symbols, isolates): O(lines × text),
+    // up to 61 s for one paragraph at the limits (G38). An empty paragraph keeps Auto.
+    if (!layout->text().isEmpty()) {
+        option.setTextDirection(layout->text().isRightToLeft() ? Qt::RightToLeft : Qt::LeftToRight);
+    }
     layout->setTextOption(option);
     layout->setCacheEnabled(true);
     const qreal pitch = styleRow(p.style).pitch;
