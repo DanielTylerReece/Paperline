@@ -678,6 +678,15 @@ private slots:
         windows.openDocument(doc);
         QObject *session = windows.sessionFor(doc);
         QVERIFY(session != nullptr);
+        // The editor window's own canvas (E14) is taken off the session first: the app drives a
+        // session from one canvas. Two race in the render pool (G65, G67): the older canvas's
+        // request for the page's text can replace this one's in the latest-wins queue, and the
+        // text never comes.
+        QQuickWindow *window = windows.windowFor(doc);
+        QVERIFY(window != nullptr);
+        auto *own = window->findChild<PageCanvas *>(QStringLiteral("canvas"));
+        QVERIFY(own != nullptr && own->session() == session);
+        own->setSession(nullptr);
         CanvasView view;
         view.canvas.setSession(session);
         QVERIFY(view.show());
