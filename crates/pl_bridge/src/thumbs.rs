@@ -16,7 +16,8 @@
 //! came, at most three times), so `LibraryModel` and `DocumentSession` give its thumbnails a new
 //! URL and QML asks again. The same happens to a request pushed out of the queue (`too many
 //! thumbnails waiting`), once the queue has drained, and when a document's index changes after
-//! one of its thumbnails was delivered (QML caches images by URL). Nothing polls.
+//! one of its thumbnails was drawn from it, also while it was being drawn (QML caches images by
+//! URL). Nothing polls.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
@@ -507,16 +508,18 @@ fn draw(core: &Arc<Core>, id: &ThumbId) {
         tracing::error!("a thumbnail render panicked");
         Err(Failure::Final(RENDER_FAILED))
     });
+    #[cfg(test)]
+    tests::after_make();
     let sinks = lock(&QUEUE).take(id);
     match made {
         Ok(made) => {
+            // Stamped before the image goes out (G73): a change seen by whoever got the image is
+            // then always compared with the stamp at its tick.
+            if stamp_delivered(core, id.doc, made.index) {
+                notify();
+            }
             for sink in &sinks {
                 sink.deliver(&made.image);
-            }
-            let mut retry = lock(&RETRY);
-            retry.delivered(&id.doc);
-            if let Some(index) = made.index {
-                retry.stamp(id.doc, index);
             }
         }
         Err(failure) => {
@@ -528,6 +531,32 @@ fn draw(core: &Arc<Core>, id: &ThumbId) {
     }
 }
 
+/// Records that a thumbnail of `doc` drawn from the document index `index` (read by `make` before
+/// its files) is delivered, and stamps it with that index. A change of the document whose tick ran
+/// while the thumbnail was drawn found no stamp, and no later tick may come: so the index is
+/// compared with the catalogue now, under the same lock as the stamp (a tick after this sees the
+/// stamp, a tick before it is seen here), and a changed document gets its new revision at once.
+/// `true` when a revision went up (the caller notifies, without the lock).
+fn stamp_delivered(core: &Core, doc: DocId, index: Option<Hash>) -> bool {
+    let mut retry = lock(&RETRY);
+    retry.delivered(&doc);
+    let Some(index) = index else {
+        return false;
+    };
+    retry.stamp(doc, index);
+    let Some(snapshot) = core.sync.store().map(|store| store.snapshot()) else {
+        return false;
+    };
+    let now = snapshot
+        .docs
+        .binary_search_by(|d| d.id.cmp(&doc))
+        .ok()
+        .and_then(|i| snapshot.docs.get(i))
+        .map(|d| d.index_hash);
+    // Only on a change: the catalogue-wide comparison is the tick's (O(stamped x log documents)).
+    now != Some(index) && !retry.content_changed(&snapshot).is_empty()
+}
+
 // --- Drawing one thumbnail ---
 
 /// Draws the thumbnail `id`, or says why not (Step 4 items 3-7). Blocking: background pool only.
@@ -537,7 +566,8 @@ fn make(core: &Arc<Core>, id: &ThumbId) -> Result<Made, Failure> {
     let store = core.sync.store().ok_or(Failure::Final(NOT_PAIRED))?;
     let blobs = core.sync.blobs().ok_or(Failure::Final(NOT_PAIRED))?;
     let thumbs = core.thumbs.load_full().ok_or(Failure::Final(NOT_PAIRED))?;
-    // Read before the files, so a document changed meanwhile is noticed at the next tick.
+    // Read before the files, so a document changed meanwhile is noticed when the thumbnail is
+    // stamped (`stamp_delivered`) or at the next tick.
     let index = {
         let snapshot = store.snapshot();
         snapshot
@@ -1291,6 +1321,37 @@ mod tests {
         )
     }
 
+    /// A sink that runs `then` on the worker as the image is handed over (`draw` goes on only after
+    /// it), and sends what it returned.
+    struct HandOverSink<F>(Mutex<Option<(F, mpsc::Sender<u32>)>>);
+
+    impl<F: FnOnce() -> u32 + Send> Deliver for HandOverSink<F> {
+        fn deliver(&self, _: &RgbaImage) {
+            let taken = lock(&self.0).take();
+            if let Some((then, tx)) = taken {
+                let _ = tx.send(then());
+            }
+        }
+        fn fail(&self, _: &str) {
+            // Dropping the sender ends the test's wait with an error.
+            lock(&self.0).take();
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// `doc` with its page's ink replaced: another `.rm`, so another document index.
+    fn edited(doc: &FixtureDoc) -> FixtureDoc {
+        let mut edited = doc.clone();
+        for (name, bytes) in &mut edited.files {
+            if name.ends_with(".rm") {
+                *bytes = pl_format::fixtures::image_page(13);
+            }
+        }
+        edited
+    }
+
     /// A sink whose request was already cancelled.
     fn cancelled_sink() -> (Box<dyn Deliver>, mpsc::Receiver<Outcome>) {
         let (tx, rx) = mpsc::channel();
@@ -1307,6 +1368,17 @@ mod tests {
     pub(super) static MAKES: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// Run once by `draw` on the worker after `make` read the document's index and drew the
+    /// thumbnail, before anything is recorded or handed over (tests only).
+    static AFTER_MAKE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    pub(super) fn after_make() {
+        let hook = lock(&AFTER_MAKE).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Tests share the module's process-wide state (`RETRY`, `LISTENERS`, `INFO`, `DOCS`, `QUEUE`):
     /// each test holds this lock for its whole run and starts from a clean state, so plain
     /// `cargo test` (threads in one process) is as safe as nextest (one process per test).
@@ -1320,6 +1392,7 @@ mod tests {
         *lock(&DOCS) = DocCache::default();
         *lock(&QUEUE) = Queue::default();
         *lock(&STARTED) = None;
+        *lock(&AFTER_MAKE) = None;
         MAKES.store(0, std::sync::atomic::Ordering::SeqCst);
         guard
     }
@@ -1733,6 +1806,71 @@ mod tests {
         on_tick(&core);
         assert_eq!(revision(&edited.id), 1, "once per change");
         quiesce();
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// G73: the stamp is recorded before the image goes out, so a change that whoever got it sees
+    /// at once (QML, or here the sink itself, before `draw` goes on) is noticed at its tick.
+    #[test]
+    fn a_document_changed_as_its_thumbnail_is_handed_over_gets_a_new_revision() {
+        let _serial = serial();
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = pl_format::fixtures::notebook(15, 1, &spec());
+        install(&core, 1, std::slice::from_ref(&doc), &[]);
+        let edited = edited(&doc);
+        let worker_core = Arc::clone(&core);
+        let (tx, rx) = mpsc::channel();
+        let then = move || {
+            install(&worker_core, 2, std::slice::from_ref(&edited), &[]);
+            on_tick(&worker_core);
+            revision(&edited.id)
+        };
+        request(
+            &core,
+            cover(&doc, 128),
+            Box::new(HandOverSink(Mutex::new(Some((then, tx))))),
+        );
+        let seen = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the image is handed over");
+        assert_eq!(seen, 1, "the tick right after the hand-over saw the stamp");
+        quiesce();
+        on_tick(&core);
+        assert_eq!(revision(&doc.id), 1, "once per change");
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// G73: a document that changes while its thumbnail is drawn (after `make` read its index), and
+    /// whose tick runs before the thumbnail is stamped, gets a new revision when it is stamped: no
+    /// later tick may ever come.
+    #[test]
+    fn a_document_changed_while_its_thumbnail_is_drawn_gets_a_new_revision() {
+        let _serial = serial();
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = pl_format::fixtures::notebook(16, 1, &spec());
+        install(&core, 1, std::slice::from_ref(&doc), &[]);
+        let edited = edited(&doc);
+        let worker_core = Arc::clone(&core);
+        let (ticked_tx, ticked) = mpsc::channel();
+        *lock(&AFTER_MAKE) = Some(Box::new(move || {
+            install(&worker_core, 2, std::slice::from_ref(&edited), &[]);
+            on_tick(&worker_core);
+            let _ = ticked_tx.send(revision(&edited.id));
+        }));
+        let (s, rx) = sink();
+        request(&core, cover(&doc, 128), s);
+        assert!(matches!(outcome(&rx), Outcome::Image(..)));
+        assert_eq!(
+            ticked.recv_timeout(Duration::from_secs(5)),
+            Ok(0),
+            "the tick during the draw found nothing stamped"
+        );
+        assert_eq!(revision(&doc.id), 1, "noticed when it was stamped");
+        quiesce();
+        on_tick(&core);
+        assert_eq!(revision(&doc.id), 1, "once per change");
         core.shutdown(Duration::from_millis(500));
     }
 
