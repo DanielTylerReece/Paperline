@@ -4,6 +4,7 @@
 #include <QtGui/QFontDatabase>
 #include <QtGui/QFontInfo>
 #include <QtGui/QFontMetricsF>
+#include <QtGui/QGlyphRun>
 #include <QtGui/QRawFont>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
@@ -1060,7 +1061,7 @@ private slots:
         // its first strong character outside isolates, so text without one (emoji, symbols, a
         // paragraph of isolates) was scanned whole for every line: 2.5-61 s per layout at the
         // limits. The engine resolves the direction once, as Qt does, and every line keeps the
-        // breaks and cursor positions Qt's own resolution gives it.
+        // breaks, cursor positions and drawn glyphs Qt's own resolution gives it.
         const auto text = [](std::initializer_list<char32_t> cps) {
             return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
         };
@@ -1105,6 +1106,18 @@ private slots:
                 for (int c = got.textStart(); c <= got.textStart() + got.textLength(); ++c) {
                     QCOMPARE(got.cursorToX(c), want.cursorToX(c));
                 }
+            }
+            // What QSGTextNode draws (PageCanvas::syncText): the glyph runs, with their glyphs,
+            // positions, font and direction.
+            const QList<QGlyphRun> drawn = laid.glyphRuns();
+            const QList<QGlyphRun> qtDrawn = reference.glyphRuns();
+            QVERIFY(!drawn.isEmpty());
+            QCOMPARE(drawn.size(), qtDrawn.size());
+            for (qsizetype r = 0; r < drawn.size(); ++r) {
+                QCOMPARE(drawn[r].glyphIndexes(), qtDrawn[r].glyphIndexes());
+                QCOMPARE(drawn[r].positions(), qtDrawn[r].positions());
+                QCOMPARE(drawn[r].isRightToLeft(), qtDrawn[r].isRightToLeft());
+                QVERIFY(drawn[r] == qtDrawn[r]); // the font and flags too
             }
         }
         // An empty paragraph keeps Qt's own (it has nothing to scan).
