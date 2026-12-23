@@ -306,6 +306,11 @@ pub struct BackupListing {
     /// not exist yet holds no backups), such as no permission, a file where the folder should be,
     /// or a read that failed part way. `backups` holds what was read before, if anything.
     pub unreadable: bool,
+    /// The folder does not exist (`NotFound`, also when a folder above it is gone): `backups` is
+    /// empty. The default folder is made by the first backup, so before it this is no backups;
+    /// a folder the user chose existed when it was chosen, so this can also be a drive that is
+    /// not connected (the caller knows which, G39 fix round 1).
+    pub missing: bool,
 }
 
 /// The newest backup folders under `dest_root`, newest first: at most [`LIST_MAX`]. Other files
@@ -333,6 +338,7 @@ fn list_with(dest_root: &Path, mut walk: Walk) -> BackupListing {
             .collect(),
         cut: newest.cut,
         unreadable: newest.unreadable,
+        missing: newest.missing,
     }
 }
 
@@ -356,18 +362,22 @@ struct Newest {
     cut: bool,
     /// The folder, or part of it, could not be read.
     unreadable: bool,
+    /// The folder does not exist.
+    missing: bool,
 }
 
 /// The newest [`LIST_MAX`] backup folders under `dest_root`, newest first. A folder older than
 /// every kept one is dropped as it is read, so at most `LIST_MAX` are held however many there are.
-/// A folder that does not exist holds none; any other error is `unreadable`, and a read that fails
-/// part way keeps what it read before.
+/// A folder that does not exist holds none and is `missing`; any other error is `unreadable`, and
+/// a read that fails part way keeps what it read before.
 fn newest_backups(dest_root: &Path) -> Newest {
     let entries = match std::fs::read_dir(dest_root) {
         Ok(entries) => entries,
         Err(error) => {
+            let missing = error.kind() == std::io::ErrorKind::NotFound;
             return Newest {
-                unreadable: error.kind() != std::io::ErrorKind::NotFound,
+                unreadable: !missing,
+                missing,
                 ..Newest::default()
             };
         }
@@ -424,6 +434,7 @@ fn newest_backups(dest_root: &Path) -> Newest {
             .collect(),
         cut,
         unreadable,
+        missing: false,
     }
 }
 
@@ -1787,20 +1798,31 @@ mod tests {
         assert_eq!((newer.backups.len(), newer.cut), (LIST_MAX, true));
     }
 
-    /// G39: a backup folder that does not exist yet holds no backups; one that cannot be read
-    /// says so, with nothing listed (Settings shows an error, not "No backups yet.").
+    /// G39: a backup folder that does not exist holds no backups and says it is missing, also when
+    /// a folder above it is gone (an unplugged drive takes its mount point with it); the caller
+    /// decides whether that is "No backups yet." or an error (fix round 1). One that cannot be
+    /// read says so, with nothing listed (Settings shows an error, not "No backups yet.").
     #[test]
-    fn a_folder_that_cannot_be_read_is_unreadable_and_a_missing_one_is_empty() {
+    fn a_folder_that_cannot_be_read_is_unreadable_and_a_missing_one_says_so() {
         let dest = tempfile::tempdir().unwrap();
         let root = dest.path();
         let missing = list_backup_folder(&root.join("missing"));
-        assert_eq!(missing, BackupListing::default());
+        assert_eq!(
+            missing,
+            BackupListing {
+                missing: true,
+                ..BackupListing::default()
+            }
+        );
+        let unplugged = list_backup_folder(&root.join("unplugged-drive").join("backups"));
+        assert!(unplugged.missing && !unplugged.unreadable && unplugged.backups.is_empty());
 
         // A file where the folder should be (ENOTDIR also as root, so CI checks it too).
         let file = root.join("not-a-folder");
         std::fs::write(&file, "a file").unwrap();
         let listing = list_backup_folder(&file);
-        assert!(listing.unreadable && !listing.cut && listing.backups.is_empty());
+        assert!(listing.unreadable && !listing.missing);
+        assert!(!listing.cut && listing.backups.is_empty());
 
         // A folder this user may not read (root may, and then there is nothing to check).
         use std::os::unix::fs::PermissionsExt as _;
@@ -1814,7 +1836,7 @@ mod tests {
             assert!(listing.unreadable && listing.backups.is_empty());
         }
         let open = list_backup_folder(&closed);
-        assert!(!open.unreadable && open.backups.len() == 1);
+        assert!(!open.unreadable && !open.missing && open.backups.len() == 1);
     }
 
     /// When the bound cuts through the copies of one second, the highest copy numbers stay, also
