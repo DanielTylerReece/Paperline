@@ -135,11 +135,14 @@ pub const MAX_PARAGRAPHS: usize = 4_096;
 /// for one no installed font maps, so a character outside the table costs a stretch every time it
 /// occurs (G38). A tab stretch is also a `QTextLayout::FormatRange` of its own (`TextLayoutEngine`
 /// draws tabs without font fallback). The text past the limit is left out ([`Block::truncated`]).
-/// Measured per layout on the GUI thread of the build host (G38, two cores, load 3-5): R3's
+/// Measured per layout on the GUI thread of the build host (G38, Debug, two cores, load 1-5): R3's
 /// alternating rows up to 0.2 s at their cut; G27's hostile rows (ZWJ emoji, bidi isolates,
-/// plane-2 Han) and one character repeated up to 0.7 s; E12 accepted about 1.5 s. A script of the
-/// table whose font comes late in the fallback order costs Qt the same search per character
-/// uncut: up to 2.3 s on the build host (Samaritan; G38 report).
+/// plane-2 Han), one character repeated and Hangul without spaces up to 0.7 s (plane-2 Han; 1.4 s
+/// at load 11); E12 accepted about 1.5 s. Accepted residual, not charged (G38): a script of the
+/// table whose font comes far down Qt's fallback list costs Qt that search for each character,
+/// uncut, so the cost grows with the fallback families the host lists before the script's font. On
+/// the build host (981 fonts, load 1-5): Mandaic 0.7 s, Samaritan 1.2 s, Tibetan 1.3 s (Samaritan
+/// 2.5 s at load 11); a script no installed font maps up to 2.6 s, as plane-2 Han cost uncut.
 pub const MAX_RUNS: usize = 65_536;
 /// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
 /// Lines past it are not laid out and the engine reports itself truncated.
@@ -1801,9 +1804,9 @@ mod tests {
     #[test]
     fn a_character_outside_the_table_costs_a_stretch_every_time() {
         // G38: Qt searches the fallback fonts for each character the paragraph's font lacks, and
-        // all of them for one no font maps (3-5 s for 262,144 of one such character on the build
-        // host), so a class of its own never joins itself: a run of one such character is cut at
-        // MAX_RUNS characters, as alternating ones are.
+        // all of them for one no font maps (1.2-2.6 s for 262,144 such characters on the build
+        // host, load 1-5), so a class of its own never joins itself: a run of one such character
+        // is cut at MAX_RUNS characters, as alternating ones are.
         let count = |text: &str| fit(text, usize::MAX, usize::MAX).2;
         assert_eq!(count("★★"), 2);
         assert_eq!(count("a★★a"), 4);
@@ -1965,7 +1968,7 @@ mod tests {
         // Review R3-M2: 262,144 characters alternating scripts or bidi classes cost one shaping
         // call each in Qt, and a character outside the table one fallback-font search each (G38);
         // they are cut at MAX_RUNS stretches. At the cut, a layout costs up to 0.7 s on the build
-        // host (G38; MAX_RUNS says what was measured).
+        // host at load 1-5 (G38; MAX_RUNS says what was measured).
         let kept_chars = |pattern: &str| {
             let text: String = pattern.chars().cycle().take(MAX_TEXT_CHARS).collect();
             let file = parse(&one_run(&text));

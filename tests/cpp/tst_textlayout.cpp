@@ -791,12 +791,13 @@ private slots:
         // Review R3-M2: Qt shapes text item by item and font run by font run, so 262,144
         // characters alternating scripts, bidi classes or fonts cost one shaping call each, and a
         // character outside the table one fallback-font search each (G38). Cut at MAX_RUNS
-        // stretches, a layout costs up to 0.7 s on the build host (G38; logic::textstyle's
-        // MAX_RUNS says what was measured). The engine counts stretches as Rust's fit() does: the
-        // whole paragraphs given to C++ directly are cut exactly where Rust cuts them. The rows are
-        // logic::textstyle's SHARED_CUTS: its alternating_scripts_count_against_the_run_limit
-        // expects the same cuts and checks that the rows between the markers are its own. Lengths
-        // count code points (Rust's characters), not UTF-16 units.
+        // stretches, a layout costs up to 0.7 s on the build host at load 1-5 (G38;
+        // logic::textstyle's MAX_RUNS says what was measured). The engine counts stretches as
+        // Rust's fit() does: the whole paragraphs given to C++ directly are cut exactly where Rust
+        // cuts them. The rows are logic::textstyle's SHARED_CUTS: its
+        // alternating_scripts_count_against_the_run_limit expects the same cuts and checks that the
+        // rows between the markers are its own. Lengths count code points (Rust's characters), not
+        // UTF-16 units.
         const auto layoutOf = [](const QString &pattern, int chars) {
             const std::u32string unit = pattern.toStdU32String();
             std::u32string text;

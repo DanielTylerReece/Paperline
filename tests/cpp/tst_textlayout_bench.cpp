@@ -148,7 +148,8 @@ void hostileRows()
     // Hangul syllables without a space: one word to Qt's layout (its Korean line-break tailoring).
     QTest::newRow("hangul-syllables") << codePoints({0xAC00, 0xAC01}) << 262144;
     // A script of the table whose font comes late in fallback order on the build host (Samaritan,
-    // one installed font): Qt searches the fallback fonts for each character, uncut.
+    // one installed font): Qt searches the fallback fonts for each character, uncut. The residual
+    // G38 accepted (logic::textstyle's MAX_RUNS gives what it costs).
     QTest::newRow("samaritan") << codePoints({0x0800, 0x0801}) << 262144;
     // The reference: R3's costliest alternating-script row (bench_layout_mixed_scripts).
     QTest::newRow("reference-han-kana") << codePoints({0x4E2D, 0x304B}) << 65536;
@@ -516,7 +517,7 @@ private slots:
         // node build is the costliest only under the software scene graph ctest runs (Qt decodes
         // each emoji glyph's colour bitmap: 13-19 s at the cut, load 10; at most 27 ms on the RHI),
         // which would add about a minute to every gate run; and Samaritan, whose layout row
-        // already records its cost (laid out again, 1.3-2.5 s, for a node build under 0.15 s).
+        // already records its cost (laid out again, 1.1-2.5 s, for a node build under 0.15 s).
         QTest::addColumn<QString>("pattern");
         QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6});
     }
