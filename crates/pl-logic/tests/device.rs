@@ -476,6 +476,17 @@ fn wait(core: &DeviceCore, what: &str, f: impl Fn(&DeviceView) -> bool) -> Devic
     }
 }
 
+/// After `set_password` and then `check` on a fresh rig, with a password the tablet accepts: the
+/// password's check and the one `check` queued behind it each sign in once, so waits until both
+/// signed in, then until the view shows what `f` accepts. The first check's outcome does not mean
+/// the second is done: until it is, a sign-in, a read or an ignored backup can still land (while
+/// it runs, ssh is `waiting`). The second shows `waiting` and clears the message before it signs
+/// in, so what `f` sees from then on is its outcome (G77).
+fn wait_both_checks(r: &Rig, what: &str, f: impl Fn(&DeviceView) -> bool) -> DeviceView {
+    wait_until("both checks signed in", || r.fixture.auth_attempts() == 2);
+    wait(&r.core, what, f)
+}
+
 /// `core` keeps showing what `f` accepts for `how_long`.
 fn stays(core: &DeviceCore, how_long: Duration, f: impl Fn(&DeviceView) -> bool) -> DeviceView {
     let start = Instant::now();
@@ -821,7 +832,7 @@ fn a_backup_is_verified_and_listed() {
         .set_str("tablet.host_key_fp", &r.fixture.fingerprint());
     r.core.set_password(password(PASSWORD));
     r.core.check();
-    wait(&r.core, "reachable", |v| v.ssh == "reachable");
+    wait_both_checks(&r, "reachable", |v| v.ssh == "reachable");
     r.core.backup();
     let v = wait(&r.core, "backup end", backup_ended);
     assert_eq!(v.backup_state, "verified", "{v:?}");
@@ -1180,7 +1191,7 @@ fn a_refused_read_is_reported_and_creates_nothing() {
     r.fixture.refuse_commands();
     r.core.set_password(password(PASSWORD));
     r.core.check();
-    let v = wait(&r.core, "refused", |v| v.message == "refused");
+    let v = wait_both_checks(&r, "refused", |v| v.message == "refused");
     assert_eq!(
         v.ssh, "reachable",
         "the sign-in worked; only the read was refused"
@@ -1221,7 +1232,7 @@ fn an_unknown_model_is_not_confirmed_as_a_tablet() {
         .set_str("tablet.host_key_fp", &r.fixture.fingerprint());
     r.core.set_password(password(PASSWORD));
     r.core.check();
-    let v = wait(&r.core, "notATablet", |v| v.message == "notATablet");
+    let v = wait_both_checks(&r, "notATablet", |v| v.message == "notATablet");
     assert_eq!(v.ssh, "reachable");
     assert!(!v.model.is_empty(), "the model is still shown: {v:?}");
     assert_eq!(v.model, "Synthetic Board 1.0");
