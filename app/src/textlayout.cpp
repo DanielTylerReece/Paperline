@@ -325,8 +325,6 @@ constexpr ScriptRange kScripts[] = {
     {0xFB1D, 0xFB4F, 7}, // Hebrew
     {0xFB50, 0xFDFF, 8}, // Arabic
     {0xFE70, 0xFEFE, 8}, // Arabic
-    {0x20000, 0x2FFFF, 46}, // Han, plane 2
-    {0x30000, 0x3FFFF, 47}, // Han, plane 3
 };
 // clang-format on
 // END SCRIPT TABLE
@@ -344,12 +342,13 @@ std::uint32_t classOf(char32_t c)
 
 // Whether `c` opens a new stretch after the run's `current` class, which it moves on (Rust's
 // opens(): a neutral joins a neutral stretch or one of letters the faces map; such a letter takes
-// over a neutral stretch; any other change of class opens a stretch).
+// over a neutral stretch; a class of its own opens one every time, G38; any other change of class
+// opens a stretch).
 bool opens(std::optional<std::uint32_t> &current, char32_t c)
 {
     const std::uint32_t cls = classOf(c);
     const auto covered = [](std::uint32_t k) { return k >= kLatin && k <= kLastCovered; };
-    if (current && *current == cls) {
+    if (current && *current == cls && cls < kEach) {
         return false;
     }
     if (current && cls == kNeutral && (*current == kNeutral || covered(*current))) {

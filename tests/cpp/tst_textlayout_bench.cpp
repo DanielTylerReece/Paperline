@@ -147,18 +147,18 @@ void hostileRows()
 {
     QTest::addColumn<QString>("pattern");
     QTest::addColumn<int>("kept");
-    // G27's three: a ZWJ emoji sequence (man, ZWJ, woman) and bidi isolates (LRI, "ab c", PDI, a
-    // space), both at their cut, and plane-2 Han, which no font on the build host maps.
+    // G27's three: a ZWJ emoji sequence (man, ZWJ, woman), bidi isolates (LRI, "ab c", PDI, a
+    // space) and plane-2 Han, which no font on the build host maps.
     QTest::newRow("zwj-emoji") << codePoints({0x1F468, 0x200D, 0x1F469}) << 65536;
     QTest::newRow("bidi-isolates")
         << codePoints({0x2066, 'a', 'b', ' ', 'c', 0x2069, ' '}) << 114688;
-    QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6}) << 262144;
+    QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6}) << 65536;
     // One character repeated: an unpaired LRI (nesting past the UBA's depth of 125), a symbol and
     // an emoji that installed fonts map, a private-use character that none maps.
-    QTest::newRow("lri-repeated") << codePoints({0x2066}) << 262144;
-    QTest::newRow("star-repeated") << codePoints({0x2605}) << 262144;
-    QTest::newRow("emoji-repeated") << codePoints({0x1F600}) << 262144;
-    QTest::newRow("private-use-repeated") << codePoints({0xE001}) << 262144;
+    QTest::newRow("lri-repeated") << codePoints({0x2066}) << 65536;
+    QTest::newRow("star-repeated") << codePoints({0x2605}) << 65536;
+    QTest::newRow("emoji-repeated") << codePoints({0x1F600}) << 65536;
+    QTest::newRow("private-use-repeated") << codePoints({0xE001}) << 65536;
     // Two emoji alternating (one Qt item of emoji), at their cut.
     QTest::newRow("emoji-pair") << codePoints({0x1F468, 0x1F469}) << 65536;
     // The reference: R3's costliest alternating-script row (bench_layout_mixed_scripts).
@@ -293,15 +293,15 @@ private slots:
     {
         // Representative classes (review R4-M1), each a binary search of the script table: a
         // covered Latin letter, Hebrew and Han (blocks the faces lack), a combining mark the faces
-        // map (neutral), and astral code points, one in the table's last rows (plane-2 Han) and
-        // one past them (a class of its own). "expected": logic::textstyle's SCRIPTS class.
+        // map (neutral), and astral code points past the table's last row, each a class of its own
+        // (plane-2 Han since G38, an emoji). "expected": logic::textstyle's SCRIPTS class.
         QTest::addColumn<uint>("codePoint");
         QTest::addColumn<uint>("expected");
         QTest::newRow("latin") << 0x00E9u << 3u;
         QTest::newRow("hebrew") << 0x05D0u << 7u;
         QTest::newRow("han") << 0x4E2Du << 43u;
         QTest::newRow("combining-mark") << 0x0301u << 0u;
-        QTest::newRow("astral-han") << 0x20000u << 46u;
+        QTest::newRow("astral-han") << 0x20000u << (16777216u | 0x20000u);
         QTest::newRow("astral-emoji") << 0x1F600u << (16777216u | 0x1F600u);
     }
 

@@ -788,9 +788,11 @@ private slots:
     void alternating_scripts_cost_bounded_stretches_as_rust_counts_them()
     {
         // Review R3-M2: Qt shapes text item by item and font run by font run, so 262,144
-        // characters alternating scripts, bidi classes or fonts cost one shaping call each (up to
-        // 1.5 s, measured). The engine counts stretches as Rust's fit() does: the whole paragraphs
-        // given to C++ directly are cut exactly where Rust cuts them. The rows are
+        // characters alternating scripts, bidi classes or fonts cost one shaping call each, and a
+        // character outside the table one fallback-font search each (G38). Cut at MAX_RUNS
+        // stretches, a layout costs up to 0.7 s on the build host (G38; logic::textstyle's
+        // MAX_RUNS says what was measured). The engine counts stretches as Rust's fit() does: the
+        // whole paragraphs given to C++ directly are cut exactly where Rust cuts them. The rows are
         // logic::textstyle's SHARED_CUTS: its alternating_scripts_count_against_the_run_limit
         // expects the same cuts and checks that the rows between the markers are its own. Lengths
         // count code points (Rust's characters), not UTF-16 units.
@@ -836,11 +838,11 @@ private slots:
             {u"a\uFE0F", 65536},
             {u"ab\uFE0F ", 131071},
             {u"\U0001F600a", 65536},
-            {u"\U00020000\U0002A6D6", 262144},
+            {u"\U00020000\U0002A6D6", 65536},
             {u"\U00020000\u4E2D", 65536},
             {u"\u202Ea\u202C", 65536},
             {u"\u2066ab c\u2069 ", 114688},
-            {u"\u2067\u20681\u2069\u2069 ", 78643},
+            {u"\u2067\u20681\u2069\u2069 ", 65536},
             // END SHARED CUTS
         };
         QElapsedTimer timer;
@@ -861,6 +863,34 @@ private slots:
             // No tab: one format range, whatever the stretches (rendering is unchanged).
             QCOMPARE(engine->layouts().at(0)->formats().size(), qsizetype(1));
         }
+        // One character repeated (G38), built from its code point: a lone bidi control in a
+        // literal trips GCC's -Wbidi-chars. The rows are logic::textstyle's SHARED_REPEATS.
+        const struct
+        {
+            char32_t c;
+            int kept;
+        } repeats[] = {
+            // BEGIN SHARED REPEATS
+            {0x2066, 65536},
+            {0x202B, 65536},
+            {0x202C, 65536},
+            {0x200D, 65536},
+            {0xE001, 65536},
+            {0x2605, 65536},
+            {0x1F600, 65536},
+            {0x20000, 65536},
+            {0x4E2D, 262144},
+            // END SHARED REPEATS
+        };
+        for (const auto &r : repeats) {
+            const auto engine = layoutOf(QString::fromUcs4(&r.c, 1), 262144);
+            QVERIFY2(keptOf(*engine) == qsizetype(r.kept),
+                qPrintable(QStringLiteral("U+%1 repeated: C++ keeps %2 characters, Rust %3")
+                        .arg(uint(r.c), 4, 16, QLatin1Char('0'))
+                        .arg(keptOf(*engine))
+                        .arg(r.kept)));
+            QCOMPARE(engine->truncated(), r.kept < 262144);
+        }
         // What Rust hands over is laid out whole: cuts between pairs (one of them astral, stepped
         // over in surrogate pairs) and inside a pattern.
         const std::pair<const char16_t *, int> passedOn[] = {
@@ -874,7 +904,8 @@ private slots:
             QCOMPARE(keptOf(*engine), qsizetype(kept));
             QVERIFY(!engine->truncated());
         }
-        qInfo("28 layouts of mixed-script paragraphs: %lld ms", timer.elapsed());
+        qInfo("37 layouts of mixed-script and repeated-character paragraphs: %lld ms",
+            timer.elapsed());
     }
 
     void stretch_classes_of_representative_characters()
@@ -899,9 +930,14 @@ private slots:
             {0x2069, each | 0x2069},
             {0x1F600, each | 0x1F600}, // an astral emoji
             {0x1F468, each | 0x1F468},
-            {0x20000, 46}, // Han, plane 2
-            {0x2A6D6, 46},
-            {0x30000, 47}, // Han, plane 3
+            {0x20000, each | 0x20000}, // Han, plane 2: past the table since G38
+            {0x2A6D6, each | 0x2A6D6},
+            {0x30000, each | 0x30000}, // Han, plane 3
+            {0xE001, each | 0xE001}, // private use
+            {0x2605, each | 0x2605}, // a symbol the faces lack
+            {0x202A, each | 0x202A}, // LRE, RLE, LRO: G38's repeats
+            {0x202B, each | 0x202B},
+            {0x202D, each | 0x202D},
             {0x10FFFF, each | 0x10FFFF}, // past the last row
         };
         for (const auto &[c, cls] : classes) {

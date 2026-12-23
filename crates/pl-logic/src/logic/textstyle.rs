@@ -127,13 +127,19 @@ pub const MAX_TEXT_CHARS: usize = 262_144;
 /// (E12 review I2). The rest is left out ([`Block::truncated`]).
 pub const MAX_PARAGRAPHS: usize = 4_096;
 /// The most stretches one page's block lays out: a run costs one per maximal stretch of characters
-/// of one stretch class ([`SCRIPTS`]). Qt shapes a paragraph item by item, splitting items at every
-/// change of script or bidi level, and font run by font run inside an item, so a paragraph that
-/// alternates such characters costs one shaping call per character (review R3-M2: up to 1.5 s for
-/// 262,144 characters on the GUI thread, measured); the classes change wherever Qt can split one
-/// character from the next. A tab stretch is also a `QTextLayout::FormatRange` of its own
-/// (`TextLayoutEngine` draws tabs without font fallback). The text past the limit is left out
-/// ([`Block::truncated`]).
+/// of one stretch class ([`SCRIPTS`]), and one per character outside the table. Qt shapes a
+/// paragraph item by item, splitting items at every change of script or bidi level, and font run
+/// by font run inside an item, so a paragraph that alternates such characters costs one shaping
+/// call per character (review R3-M2); the classes change wherever Qt can split one character from
+/// the next. Qt also searches the fallback fonts for each character its font lacks, all of them
+/// for one no installed font maps, so a character outside the table costs a stretch every time it
+/// occurs (G38). A tab stretch is also a `QTextLayout::FormatRange` of its own (`TextLayoutEngine`
+/// draws tabs without font fallback). The text past the limit is left out ([`Block::truncated`]).
+/// Measured per layout on the GUI thread of the build host (G38, two cores, load 3-5): R3's
+/// alternating rows up to 0.2 s at their cut; G27's hostile rows (ZWJ emoji, bidi isolates,
+/// plane-2 Han) and one character repeated up to 0.7 s; E12 accepted about 1.5 s. A script of the
+/// table whose font comes late in the fallback order costs Qt the same search per character
+/// uncut: up to 2.3 s on the build host (Samaritan; G38 report).
 pub const MAX_RUNS: usize = 65_536;
 /// The most lines the Qt layout makes for one block (`TextLayoutEngine`; the C++ copy is pinned).
 /// Lines past it are not laid out and the engine reports itself truncated.
@@ -414,20 +420,22 @@ const TAB: u32 = 2;
 const LATIN: u32 = 3;
 /// The last class of letters the bundled faces map: a neutral stretch joins a stretch of these.
 const LAST_COVERED: u32 = 5;
-/// A character outside [`SCRIPTS`] is a stretch class of its own: `EACH | code point`.
+/// A character outside [`SCRIPTS`] is a stretch class of its own: `EACH | code point`. It opens a
+/// stretch every time, even after itself (G38).
 const EACH: u32 = 1 << 24;
 
 /// Stretch classes, `(first, last, class)`: sorted, not overlapping (`TextLayoutEngine` carries the
 /// same table; `the_cpp_tables_match_this_file` keeps them equal). Classes 0-5 are the characters
 /// every bundled face maps (`fc-query` over `assets/fonts`, checked against the faces by
 /// `tst_textlayout`), so Qt shapes them with the paragraph's own font; 6 and up are Unicode blocks
-/// the faces do not map, one script and one fallback font each (Arabic digits and number signs, of
-/// another bidi class, apart from Arabic letters). Every other character (the faces' gaps, symbols,
-/// emoji, bidi controls, rare scripts) is a class of its own. Classes are coarse on purpose: a
-/// stretch never holds two characters Qt shapes apart one by one, and extra stretches only cut
-/// hostile text sooner.
+/// of the BMP the faces do not map, one script and one fallback font each (Arabic digits and number
+/// signs, of another bidi class, apart from Arabic letters). Every other character (the faces'
+/// gaps, symbols, emoji, bidi controls, rare scripts, every astral code point) is a class of its
+/// own, which costs a stretch every time ([`EACH`]). Classes are coarse on purpose: a stretch never
+/// holds two characters Qt shapes apart one by one, and extra stretches only cut hostile text
+/// sooner.
 #[rustfmt::skip]
-const SCRIPTS: [(u32, u32, u32); 195] = [
+const SCRIPTS: [(u32, u32, u32); 193] = [
     (0x0000, 0x002F, 0), // neutral
     (0x0030, 0x0039, 1), // digit
     (0x003A, 0x0040, 0), // neutral
@@ -621,8 +629,6 @@ const SCRIPTS: [(u32, u32, u32); 195] = [
     (0xFB1D, 0xFB4F, 7), // Hebrew
     (0xFB50, 0xFDFF, 8), // Arabic
     (0xFE70, 0xFEFE, 8), // Arabic
-    (0x20000, 0x2FFFF, 46), // Han, plane 2
-    (0x30000, 0x3FFFF, 47), // Han, plane 3
 ];
 
 /// The stretch class of `c`.
@@ -650,12 +656,14 @@ fn class_of(c: char) -> u32 {
 
 /// Whether `c` opens a new stretch after the run's `current` class, which it moves on. A neutral
 /// character joins a neutral stretch or one of letters the faces map (same font, script and
-/// level); such a letter takes over a neutral stretch. Any other change of class opens a stretch.
+/// level); such a letter takes over a neutral stretch. A class of its own (`EACH`) opens one every
+/// time, even after itself: Qt searches the fallback fonts for each such character, all of them
+/// for one no installed font maps (G38). Any other change of class opens a stretch.
 fn opens(current: &mut Option<u32>, c: char) -> bool {
     let class = class_of(c);
     let covered = |k: u32| (LATIN..=LAST_COVERED).contains(&k);
     match *current {
-        Some(now) if now == class => false,
+        Some(now) if now == class && class < EACH => false,
         Some(now) if class == NEUTRAL && (now == NEUTRAL || covered(now)) => false,
         Some(NEUTRAL) if covered(class) => {
             *current = Some(class);
@@ -1729,6 +1737,12 @@ mod tests {
                 .iter()
                 .all(|&(_, last, class)| last <= 0x10_FFFF && class != TAB && class < 64)
         );
+        // No astral row (G38): no bundled face maps an astral code point, and no installed font
+        // may (plane-2 Han on the build host), so each is a class of its own.
+        assert!(SCRIPTS.iter().all(|&(_, last, _)| last <= 0xFFFF));
+        for c in ['\u{20000}', '\u{2A6D6}', '\u{30000}', '\u{1F600}'] {
+            assert_eq!(class_of(c), EACH | u32::from(c), "{c:?}");
+        }
         for c in (0u8..0x80).map(char::from).filter(|&c| c != '\t') {
             assert_eq!(class_of(c), table_class(c), "{c:?}");
         }
@@ -1769,7 +1783,6 @@ mod tests {
         assert_eq!(count("中か"), 2);
         assert_eq!(count("aŦ"), 2);
         assert_eq!(count("a★a"), 3);
-        assert_eq!(count("★★"), 1, "the same character");
         assert_eq!(count("★☆"), 2);
         // Neutrals and digits do not join text in a fallback font or of another bidi level.
         assert_eq!(count("שלום עולם"), 3);
@@ -1783,6 +1796,35 @@ mod tests {
             "a bidi control is a class of its own"
         );
         assert_eq!(count("\t "), 2);
+    }
+
+    #[test]
+    fn a_character_outside_the_table_costs_a_stretch_every_time() {
+        // G38: Qt searches the fallback fonts for each character the paragraph's font lacks, and
+        // all of them for one no font maps (3-5 s for 262,144 of one such character on the build
+        // host), so a class of its own never joins itself: a run of one such character is cut at
+        // MAX_RUNS characters, as alternating ones are.
+        let count = |text: &str| fit(text, usize::MAX, usize::MAX).2;
+        assert_eq!(count("★★"), 2);
+        assert_eq!(count("a★★a"), 4);
+        assert_eq!(count(&"\u{E001}".repeat(5)), 5, "private use, no font");
+        assert_eq!(count("\u{20000}\u{20000}\u{2A6D6}"), 3, "plane-2 Han");
+        assert_eq!(count("\u{1F600}\u{1F600}"), 2, "an emoji");
+        for control in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}'] {
+            assert_eq!(count(&control.to_string().repeat(3)), 3, "{control:?}");
+        }
+        for control in ['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200D}'] {
+            assert_eq!(count(&control.to_string().repeat(3)), 3, "{control:?}");
+        }
+        // The table's classes still join themselves (positive controls).
+        assert_eq!(count("中中中"), 1);
+        assert_eq!(count("aaa"), 1);
+        assert_eq!(count("\t\t\t"), 1);
+        // The cut: at most MAX_RUNS characters of one such character.
+        let all = usize::MAX;
+        assert_eq!(fit("★★★", all, 2), (6, 2, 2));
+        let text = "\u{E001}".repeat(MAX_TEXT_CHARS);
+        assert_eq!(fit(&text, all, MAX_RUNS).1, MAX_RUNS);
     }
 
     /// The shared cuts (reviews R3-M2, R4-M2): a paragraph of `pattern` repeated to
@@ -1816,17 +1858,61 @@ mod tests {
         // which the next letter takes over.
         ("a\u{FE0F}", 65_536),
         ("ab\u{FE0F} ", 131_071),
-        // Astral code points, read whole: an emoji, and plane-2 Han (one class with itself, another
-        // than BMP Han).
+        // Astral code points, read whole: an emoji, and plane-2 Han (each a class of its own, G38).
         ("\u{1F600}a", 65_536),
-        ("\u{20000}\u{2A6D6}", 262_144),
+        ("\u{20000}\u{2A6D6}", 65_536),
         ("\u{20000}中", 65_536),
-        // Bidi controls, each a class of its own (paired in each pattern, as GCC's -Wbidi-chars
-        // wants of the C++ literals; the classes do not depend on it).
+        // Bidi controls, each a class of its own that never joins itself (paired in each pattern, as
+        // GCC's -Wbidi-chars wants of the C++ literals; SHARED_REPEATS has unpaired ones).
         ("\u{202E}a\u{202C}", 65_536),
         ("\u{2066}ab c\u{2069} ", 114_688),
-        ("\u{2067}\u{2068}1\u{2069}\u{2069} ", 78_643),
+        ("\u{2067}\u{2068}1\u{2069}\u{2069} ", 65_536),
     ];
+
+    /// The shared repeats (G38): a paragraph of one character repeated to `MAX_TEXT_CHARS`
+    /// characters keeps its first `kept` characters. tst_textlayout builds its paragraphs from the
+    /// code points (a lone bidi control in a C++ literal trips GCC's -Wbidi-chars) and expects the
+    /// same cuts, from the same rows (`cpp_shared_repeats`).
+    const SHARED_REPEATS: [(char, usize); 9] = [
+        // A class of its own costs a stretch every time: cut at MAX_RUNS characters.
+        ('\u{2066}', 65_536), // LRI, unpaired, nesting past the UBA's depth of 125
+        ('\u{202B}', 65_536), // RLE
+        ('\u{202C}', 65_536), // PDF, with nothing to close
+        ('\u{200D}', 65_536), // ZWJ
+        ('\u{E001}', 65_536), // private use, which no installed font maps
+        ('★', 65_536),        // a symbol the faces lack
+        ('\u{1F600}', 65_536),
+        ('\u{20000}', 65_536),
+        // A class of the table: whole (positive control).
+        ('中', 262_144),
+    ];
+
+    /// The rows between the `SHARED REPEATS` markers of tst_textlayout.cpp, `{0x<code point>,
+    /// <kept>},`.
+    fn cpp_shared_repeats() -> Vec<(char, usize)> {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cpp/tst_textlayout.cpp"
+        ))
+        .expect("tests/cpp/tst_textlayout.cpp");
+        between(&src, "// BEGIN SHARED REPEATS", "// END SHARED REPEATS")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(|l| {
+                let (cp, kept) = l
+                    .strip_prefix("{0x")
+                    .and_then(|r| r.strip_suffix("},"))
+                    .and_then(|r| r.split_once(", "))
+                    .unwrap_or_else(|| panic!("a shared-repeat row: {l}"));
+                let c = u32::from_str_radix(cp, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or_else(|| panic!("a code point: {l}"));
+                (c, kept.parse().expect("a character count"))
+            })
+            .collect()
+    }
 
     /// The rows between the `SHARED CUTS` markers of tst_textlayout.cpp, `{u"<pattern>", <kept>},`,
     /// the pattern's `\uXXXX` and `\UXXXXXXXX` escapes decoded.
@@ -1877,7 +1963,9 @@ mod tests {
     #[test]
     fn alternating_scripts_count_against_the_run_limit() {
         // Review R3-M2: 262,144 characters alternating scripts or bidi classes cost one shaping
-        // call each in Qt (up to 1.5 s, measured); they are cut at MAX_RUNS stretches.
+        // call each in Qt, and a character outside the table one fallback-font search each (G38);
+        // they are cut at MAX_RUNS stretches. At the cut, a layout costs up to 0.7 s on the build
+        // host (G38; MAX_RUNS says what was measured).
         let kept_chars = |pattern: &str| {
             let text: String = pattern.chars().cycle().take(MAX_TEXT_CHARS).collect();
             let file = parse(&one_run(&text));
@@ -1897,12 +1985,24 @@ mod tests {
                 "{pattern:?}"
             );
         }
-        // The C++ count is checked against the same rows (review R4-M2).
+        for (c, kept) in SHARED_REPEATS {
+            assert_eq!(
+                kept_chars(&c.to_string()),
+                (kept, kept < MAX_TEXT_CHARS),
+                "{c:?}"
+            );
+        }
+        // The C++ count is checked against the same rows (review R4-M2, G38).
         let rows: Vec<(String, usize)> = SHARED_CUTS
             .iter()
             .map(|&(pattern, kept)| (pattern.to_owned(), kept))
             .collect();
         assert_eq!(cpp_shared_cuts(), rows, "tst_textlayout's shared cuts");
+        assert_eq!(
+            cpp_shared_repeats(),
+            SHARED_REPEATS,
+            "tst_textlayout's shared repeats"
+        );
     }
 
     #[test]
