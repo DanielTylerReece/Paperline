@@ -170,6 +170,10 @@ reason = "cancels the running backup's token in O(1); the backup's own end is pl
 path = "pl_logic::logic::device::DeviceCore::refresh_backups"
 reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
 
+[[exempt]]
+path = "pl_logic::logic::device::DeviceCore::backup_dir_changed"
+reason = "one settings read and a path compare under a lock, then at most refresh_backups (exempt above: one task spawned in O(1); the listing is pl-device's list_backup_folder case) (Task G39)"
+
 # --- pl-bench ---
 [[exempt]]
 path = "pl_bench::rt"

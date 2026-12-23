@@ -843,6 +843,96 @@ fn the_backup_folder_setting_is_used() {
     wait(&r.core, "backups listed", |v| v.backups.len() == 1);
 }
 
+/// The name of a backup folder started `n` seconds after 2023-11-14 22:00:00 UTC (`n` < 3,600).
+fn backup_folder(n: usize) -> String {
+    format!("rm2-20231114-22{:02}{:02}", n / 60, n % 60)
+}
+
+/// G39: the list follows the backup folder the settings name. A change lists the new folder (the
+/// bridge calls `backup_dir_changed` after every settings change); a settings change that leaves
+/// the folder as it was reads nothing again; a setting the core cannot use means the default.
+#[test]
+fn a_new_backup_folder_is_listed_when_the_setting_changes() {
+    let r = rig(None);
+    std::fs::create_dir(r.dest.path().join(backup_folder(0))).unwrap();
+    r.core.refresh_backups();
+    wait(&r.core, "the default folder listed", |v| {
+        v.backups.len() == 1
+    });
+    let chosen = tempfile::tempdir().unwrap();
+    for n in [1, 2] {
+        std::fs::create_dir(chosen.path().join(backup_folder(n))).unwrap();
+    }
+    r.settings
+        .set_str("tablet.backup_dir", chosen.path().to_str().unwrap());
+    r.core.backup_dir_changed();
+    let v = wait(&r.core, "the chosen folder listed", |v| {
+        v.backups.len() == 2
+    });
+    assert!(v.backups.iter().all(|b| b.path.starts_with(chosen.path())));
+    // Another setting changed: the folder is the same, so it is not read again.
+    std::fs::create_dir(chosen.path().join(backup_folder(3))).unwrap();
+    r.settings.set_str("tablet.address", "192.0.2.40");
+    r.core.backup_dir_changed();
+    stays(&r.core, Duration::from_millis(300), |v| {
+        v.backups.len() == 2
+    });
+    r.settings.set_str("tablet.backup_dir", "relative/folder");
+    r.core.backup_dir_changed();
+    let v = wait(&r.core, "the default folder again", |v| {
+        v.backups.len() == 1
+    });
+    assert!(v.backups[0].path.starts_with(r.dest.path()));
+}
+
+/// G39: a backup folder that cannot be read says so (Settings then shows an error, not "No
+/// backups yet."), apart from the tablet's own message; a later read that works clears it.
+#[test]
+fn a_backup_folder_that_cannot_be_read_says_so() {
+    let r = rig(None);
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path().join("backups");
+    // A file where the folder should be: unreadable also as root (CI).
+    std::fs::write(&folder, b"not a folder").unwrap();
+    r.settings
+        .set_str("tablet.backup_dir", folder.to_str().unwrap());
+    r.core.backup_dir_changed();
+    let v = wait(&r.core, "backupsUnreadable", |v| {
+        v.backups_message == "backupsUnreadable"
+    });
+    assert!(v.backups.is_empty() && !v.backups_cut);
+    assert_eq!(v.message, "", "the tablet's message is not the list's");
+    assert_eq!(
+        message_text("backupsUnreadable", ""),
+        "Paperline could not read the backup folder, so backups may be missing from this list."
+    );
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::create_dir_all(folder.join(backup_folder(0))).unwrap();
+    r.core.refresh_backups();
+    let v = wait(&r.core, "the folder listed", |v| v.backups.len() == 1);
+    assert_eq!(v.backups_message, "");
+}
+
+/// G39: a backup folder that holds more backups than the list keeps says the list was cut, so the
+/// total can say "at least"; once it holds no more than the list, it is not cut.
+#[test]
+fn a_backup_list_cut_at_its_bound_says_so() {
+    use pl_logic::logic::device::MAX_BACKUPS;
+    let r = rig(None);
+    for n in 0..=MAX_BACKUPS {
+        std::fs::create_dir(r.dest.path().join(backup_folder(n))).unwrap();
+    }
+    r.core.refresh_backups();
+    let v = wait(&r.core, "the cut list", |v| v.backups.len() == MAX_BACKUPS);
+    assert!(v.backups_cut, "{v:?}");
+    assert_eq!(v.backups_message, "");
+    std::fs::remove_dir(r.dest.path().join(backup_folder(0))).unwrap();
+    r.core.refresh_backups();
+    wait(&r.core, "the whole list", |v| {
+        v.backups.len() == MAX_BACKUPS && !v.backups_cut
+    });
+}
+
 #[test]
 fn a_backup_needs_a_checked_tablet() {
     let r = rig(None);
