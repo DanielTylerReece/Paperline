@@ -16,10 +16,15 @@ use pl_logic::logic::library::{Filter, Query, compute};
 use pl_logic::logic::pairing::{choose_server, normalize_code};
 use pl_logic::logic::session::SessionDriver;
 use pl_sync::engine::{SyncEngine, SyncEvent};
+use pl_sync::http::MethodCounts;
 use pl_testkit::cloud::FakeCloud;
 use pl_testkit::seed::SeedClient;
 
 mod rig;
+
+/// Bytes one root write adds to rmfakecloud's `.root.history`: a 20-character RFC 3339 time, a space, 64 hex and a
+/// newline (R2 §3.1; pl-testkit's `seeding_writes_exactly_one_history_line`, pl-sync's protocol `readonly.rs`).
+const ONE_ROOT: usize = 86;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "container test: CI's phase-e-smoke job runs it with PAPERLINE_PROTOCOL=1"]
@@ -190,9 +195,69 @@ async fn the_app_logic_pairs_mirrors_opens_finds_exports_and_backs_up_without_wr
     // transport (`MethodCounts.other` counts anything else and is structurally 0), and the root history did not move.
     let counts = handle.transport_counts();
     println!("smoke: server writes {}", counts.other);
-    assert_eq!(counts.other, 0);
-    assert_eq!(cloud.root_history(&user), history_before);
+    assert_read_only(&history_before, &cloud.root_history(&user), &counts);
     handle.shutdown();
     cloud.stop().await;
     Ok(())
+}
+
+/// The read-only proof's checks, apart from the container run so the tests below can show what they refuse. Neither
+/// half may pass vacuously (as pl-sync's protocol `readonly.rs` guards its own): the history compared is the seeded
+/// one, and the counts are the live transport's (pairing POSTs a token, mirroring GETs).
+fn assert_read_only(before: &[u8], after: &[u8], counts: &MethodCounts) {
+    assert_eq!(before.len(), ONE_ROOT, "the seed wrote exactly one root");
+    assert!(
+        counts.get > 0 && counts.post_token >= 1,
+        "the counts are the live transport's"
+    );
+    assert_eq!(
+        counts.other, 0,
+        "a request other than a read left the transport"
+    );
+    assert_eq!(after, before, "the root history moved");
+}
+
+/// `n` lines of `.root.history`: one line per root write.
+fn history(n: usize) -> Vec<u8> {
+    vec![b'h'; ONE_ROOT * n]
+}
+
+/// The transport counts of a run that paired (a token POST) and mirrored (GETs).
+fn live() -> MethodCounts {
+    MethodCounts {
+        get: 40,
+        post_token: 2,
+        ws_upgrade: 1,
+        other: 0,
+    }
+}
+
+#[test]
+fn the_read_only_proof_accepts_a_live_run_that_wrote_nothing() {
+    assert_read_only(&history(1), &history(1), &live());
+}
+
+#[test]
+#[should_panic(expected = "the seed wrote exactly one root")]
+fn the_read_only_proof_refuses_an_empty_history() {
+    assert_read_only(&[], &[], &live());
+}
+
+#[test]
+#[should_panic(expected = "the counts are the live transport's")]
+fn the_read_only_proof_refuses_counts_that_are_not_the_live_transports() {
+    assert_read_only(&history(1), &history(1), &MethodCounts::default());
+}
+
+#[test]
+#[should_panic(expected = "the root history moved")]
+fn the_read_only_proof_refuses_a_moved_root_history() {
+    assert_read_only(&history(1), &history(2), &live());
+}
+
+#[test]
+#[should_panic(expected = "a request other than a read")]
+fn the_read_only_proof_refuses_a_counted_write() {
+    let counts = MethodCounts { other: 1, ..live() };
+    assert_read_only(&history(1), &history(1), &counts);
 }
