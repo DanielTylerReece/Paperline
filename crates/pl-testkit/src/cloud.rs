@@ -4,8 +4,11 @@
 //! Nothing in this module talks to a server it did not start, except [`dev::DevAccount`], which
 //! talks only to the one account named in its file.
 
+pub mod app;
 pub mod dev;
 mod engine;
+pub mod reference;
+pub mod serverlog;
 
 use std::collections::HashSet;
 use std::os::unix::fs::OpenOptionsExt;

@@ -16,6 +16,11 @@ test-support = true
 [lib]
 bench = false
 
+# Its tests run the stop path (SIGTERM or the end of stdin) as a process (F2b fix round 1).
+[[example]]
+name = "reflib_serve"
+test = true
+
 [dependencies]
 pl-format = { workspace = true, features = ["fixtures"] }
 pl-secrets.workspace = true
@@ -26,6 +31,8 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["process", "signal", "io-std"] }
 tokio-util.workspace = true
+# The app harness kills the launched app's whole process group (killpg) on a timeout (F2b fix round 1).
+libc.workspace = true
 url.workspace = true
 uuid.workspace = true
 sha2.workspace = true
