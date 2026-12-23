@@ -7,12 +7,16 @@
 //! **Order.** Everything that reads or changes the SSH state (check, choose, an entered address,
 //! accept or forget the key, set or remove the password, the start of a backup) runs in call order
 //! on one lane: a task on the runtime that takes one command at a time from a bounded queue. A
-//! check never sees half of an accept, and a password followed at once by Check sends the password
-//! once. Discovery and the backup copy run beside the lane: Cancel must stop a scan at once, and a
-//! copy may take minutes while the user checks the tablet again.
+//! check never sees half of an accept, and a password followed at once by Check signs in in that
+//! order: a password the tablet refused is sent once (the Check does not send it again, see "No
+//! retry loop"), an accepted one signs in twice. Discovery and the backup copy run beside the
+//! lane: Cancel must stop a scan at once, and a copy may take minutes while the user checks the
+//! tablet again.
 //!
 //! The lane's queue is bounded; a command that does not fit is not run and the view says `busy`
-//! (never a silent drop). A backup shows `estimating` and owns its cancel token from the call on.
+//! (never a silent drop). A backup shows `estimating` and owns its cancel token from the call on,
+//! until its end is shown: the end and the freed token are one step, so a Backup asked for as soon
+//! as the end shows starts (G78).
 //!
 //! **No retry loop (spec §13.1).** A password the tablet refused is not sent again to the same
 //! address and host key until the user gives a password again, removes it, or accepts a key.
@@ -2538,7 +2542,7 @@ impl DeviceCore {
     }
 
     /// Ends the backup asked for: shows `state` and `message` (and the folder of a backup that has
-    /// a receipt), counts it in `backups_finished`, then frees its cancel slot.
+    /// a receipt), counts it in `backups_finished` and frees its cancel slot in one step.
     fn end_backup(&self, state: &'static str, message: &'static str, path: Option<String>) {
         self.end_backup_with(state, message, path, Vec::new());
     }
@@ -2551,9 +2555,11 @@ impl DeviceCore {
         path: Option<String>,
         changed: Vec<&'static str>,
     ) {
-        // The end is shown (and `on_change` told) before the slot frees, so a Backup asked for
-        // next can never have its `estimating` overwritten by this end.
-        self.update(|v| {
+        // The slot frees under the view lock that shows the end (G78), the order `backup` takes
+        // them in. Whoever sees the end (on_change, or a view read) can start the next backup, and
+        // that backup's `estimating` comes after this end, so this end never overwrites it.
+        {
+            let mut v = lock(&self.view);
             v.backup_state = state;
             v.message = message;
             v.backup_changed = changed;
@@ -2563,9 +2569,10 @@ impl DeviceCore {
                 v.backup_done = v.backup_total;
             }
             v.backups_finished = v.backups_finished.saturating_add(1);
-        });
+            lock(&self.backup_cancel).take();
+        }
+        (self.env.on_change)();
         self.settle_removal_message();
-        lock(&self.backup_cancel).take();
     }
 
     /// Shows how a backup ended, then lists the backups again.
