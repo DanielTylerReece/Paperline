@@ -325,8 +325,6 @@ constexpr ScriptRange kScripts[] = {
     {0xFB1D, 0xFB4F, 7}, // Hebrew
     {0xFB50, 0xFDFF, 8}, // Arabic
     {0xFE70, 0xFEFE, 8}, // Arabic
-    {0x20000, 0x2FFFF, 46}, // Han, plane 2
-    {0x30000, 0x3FFFF, 47}, // Han, plane 3
 };
 // clang-format on
 // END SCRIPT TABLE
@@ -344,12 +342,13 @@ std::uint32_t classOf(char32_t c)
 
 // Whether `c` opens a new stretch after the run's `current` class, which it moves on (Rust's
 // opens(): a neutral joins a neutral stretch or one of letters the faces map; such a letter takes
-// over a neutral stretch; any other change of class opens a stretch).
+// over a neutral stretch; a class of its own opens one every time, G38; any other change of class
+// opens a stretch).
 bool opens(std::optional<std::uint32_t> &current, char32_t c)
 {
     const std::uint32_t cls = classOf(c);
     const auto covered = [](std::uint32_t k) { return k >= kLatin && k <= kLastCovered; };
-    if (current && *current == cls) {
+    if (current && *current == cls && cls < kEach) {
         return false;
     }
     if (current && cls == kNeutral && (*current == kNeutral || covered(*current))) {
@@ -376,14 +375,30 @@ char32_t codePointAt(const QString &s, int i, int end)
 // longer stretch wraps anywhere instead (as Qt does inside such a word anyway).
 constexpr int kMaxWord = 1024;
 
-// The longest stretch of `text` between two line-break opportunities (Qt's own line breaking,
-// UAX #14), in UTF-16 units.
+// Whether UTF-16 unit `u` is Hangul that QTextLayout breaks as a letter (line-break class AL):
+// syllables and jamo (classes H2, H3, JL, JV, JT) and compatibility jamo. QTextEngine asks for
+// QUnicodeTools::HangulLineBreakTailoring (UAX #14 LB27's Korean customization: break at spaces);
+// QTextBoundaryFinder does not. Whole blocks, so the check errs towards a longer word.
+bool hangulLetter(char16_t u)
+{
+    return (u >= 0x1100 && u <= 0x11FF) || (u >= 0x3130 && u <= 0x318F)
+        || (u >= 0xA960 && u <= 0xA97F) || (u >= 0xAC00 && u <= 0xD7FF);
+}
+
+// The longest stretch of `text` between two line-break opportunities as QTextLayout breaks it
+// (UAX #14 with Qt's Korean tailoring), in UTF-16 units. A break QTextBoundaryFinder finds next to
+// Hangul counts only after a space: Qt breaks Hangul as letters, so 262,144 syllables without a
+// space were one word to its wrapping and none here, and took 7-11 s (G38).
 int longestWord(const QString &text)
 {
     QTextBoundaryFinder breaks(QTextBoundaryFinder::Line, text);
     int longest = 0;
     int last = 0;
     for (qsizetype at = breaks.toNextBoundary(); at != -1; at = breaks.toNextBoundary()) {
+        if (at > 0 && at < text.size() && !text.at(at - 1).isSpace()
+            && (hangulLetter(text.at(at - 1).unicode()) || hangulLetter(text.at(at).unicode()))) {
+            continue;
+        }
         longest = std::max(longest, int(at) - last);
         last = int(at);
     }
@@ -640,6 +655,13 @@ std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size
     // Unhinted, unrounded advances: the layout is in page units and only scaled for the screen,
     // and pl-render's export draws the fonts' design advances too.
     option.setUseDesignMetrics(true);
+    // The paragraph's direction, resolved once as Qt resolves Qt::LayoutDirectionAuto (its first
+    // strong character outside isolates). Left at Auto, every QTextLine::cursorToX scans the text
+    // again, all of it when no such character exists (emoji, symbols, isolates): O(lines × text),
+    // up to 61 s for one paragraph at the limits (G38). An empty paragraph keeps Auto.
+    if (!layout->text().isEmpty()) {
+        option.setTextDirection(layout->text().isRightToLeft() ? Qt::RightToLeft : Qt::LeftToRight);
+    }
     layout->setTextOption(option);
     layout->setCacheEnabled(true);
     const qreal pitch = styleRow(p.style).pitch;

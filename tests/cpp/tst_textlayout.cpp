@@ -4,6 +4,7 @@
 #include <QtGui/QFontDatabase>
 #include <QtGui/QFontInfo>
 #include <QtGui/QFontMetricsF>
+#include <QtGui/QGlyphRun>
 #include <QtGui/QRawFont>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
@@ -678,6 +679,15 @@ private slots:
         windows.openDocument(doc);
         QObject *session = windows.sessionFor(doc);
         QVERIFY(session != nullptr);
+        // The editor window's own canvas (E14) is taken off the session first: the app drives a
+        // session from one canvas. Two race in the render pool (G65, G67): the older canvas's
+        // request for the page's text can replace this one's in the latest-wins queue, and the
+        // text never comes.
+        QQuickWindow *window = windows.windowFor(doc);
+        QVERIFY(window != nullptr);
+        auto *own = window->findChild<PageCanvas *>(QStringLiteral("canvas"));
+        QVERIFY(own != nullptr && own->session() == session);
+        own->setSession(nullptr);
         CanvasView view;
         view.canvas.setSession(session);
         QVERIFY(view.show());
@@ -779,12 +789,15 @@ private slots:
     void alternating_scripts_cost_bounded_stretches_as_rust_counts_them()
     {
         // Review R3-M2: Qt shapes text item by item and font run by font run, so 262,144
-        // characters alternating scripts, bidi classes or fonts cost one shaping call each (up to
-        // 1.5 s, measured). The engine counts stretches as Rust's fit() does: the whole paragraphs
-        // given to C++ directly are cut exactly where Rust cuts them. The rows are
-        // logic::textstyle's SHARED_CUTS: its alternating_scripts_count_against_the_run_limit
-        // expects the same cuts and checks that the rows between the markers are its own. Lengths
-        // count code points (Rust's characters), not UTF-16 units.
+        // characters alternating scripts, bidi classes or fonts cost one shaping call each, and a
+        // character outside the table one fallback-font search each (G38). Cut at MAX_RUNS
+        // stretches, a layout costs up to 0.7 s on the build host at load 1-5 (G38;
+        // logic::textstyle's MAX_RUNS says what was measured). The engine counts stretches as
+        // Rust's fit() does: the whole paragraphs given to C++ directly are cut exactly where Rust
+        // cuts them. The rows are logic::textstyle's SHARED_CUTS: its
+        // alternating_scripts_count_against_the_run_limit expects the same cuts and checks that the
+        // rows between the markers are its own. Lengths count code points (Rust's characters), not
+        // UTF-16 units.
         const auto layoutOf = [](const QString &pattern, int chars) {
             const std::u32string unit = pattern.toStdU32String();
             std::u32string text;
@@ -827,11 +840,11 @@ private slots:
             {u"a\uFE0F", 65536},
             {u"ab\uFE0F ", 131071},
             {u"\U0001F600a", 65536},
-            {u"\U00020000\U0002A6D6", 262144},
+            {u"\U00020000\U0002A6D6", 65536},
             {u"\U00020000\u4E2D", 65536},
             {u"\u202Ea\u202C", 65536},
             {u"\u2066ab c\u2069 ", 114688},
-            {u"\u2067\u20681\u2069\u2069 ", 78643},
+            {u"\u2067\u20681\u2069\u2069 ", 65536},
             // END SHARED CUTS
         };
         QElapsedTimer timer;
@@ -852,6 +865,34 @@ private slots:
             // No tab: one format range, whatever the stretches (rendering is unchanged).
             QCOMPARE(engine->layouts().at(0)->formats().size(), qsizetype(1));
         }
+        // One character repeated (G38), built from its code point: a lone bidi control in a
+        // literal trips GCC's -Wbidi-chars. The rows are logic::textstyle's SHARED_REPEATS.
+        const struct
+        {
+            char32_t c;
+            int kept;
+        } repeats[] = {
+            // BEGIN SHARED REPEATS
+            {0x2066, 65536},
+            {0x202B, 65536},
+            {0x202C, 65536},
+            {0x200D, 65536},
+            {0xE001, 65536},
+            {0x2605, 65536},
+            {0x1F600, 65536},
+            {0x20000, 65536},
+            {0x4E2D, 262144},
+            // END SHARED REPEATS
+        };
+        for (const auto &r : repeats) {
+            const auto engine = layoutOf(QString::fromUcs4(&r.c, 1), 262144);
+            QVERIFY2(keptOf(*engine) == qsizetype(r.kept),
+                qPrintable(QStringLiteral("U+%1 repeated: C++ keeps %2 characters, Rust %3")
+                        .arg(uint(r.c), 4, 16, QLatin1Char('0'))
+                        .arg(keptOf(*engine))
+                        .arg(r.kept)));
+            QCOMPARE(engine->truncated(), r.kept < 262144);
+        }
         // What Rust hands over is laid out whole: cuts between pairs (one of them astral, stepped
         // over in surrogate pairs) and inside a pattern.
         const std::pair<const char16_t *, int> passedOn[] = {
@@ -865,7 +906,8 @@ private slots:
             QCOMPARE(keptOf(*engine), qsizetype(kept));
             QVERIFY(!engine->truncated());
         }
-        qInfo("28 layouts of mixed-script paragraphs: %lld ms", timer.elapsed());
+        qInfo("37 layouts of mixed-script and repeated-character paragraphs: %lld ms",
+            timer.elapsed());
     }
 
     void stretch_classes_of_representative_characters()
@@ -890,9 +932,14 @@ private slots:
             {0x2069, each | 0x2069},
             {0x1F600, each | 0x1F600}, // an astral emoji
             {0x1F468, each | 0x1F468},
-            {0x20000, 46}, // Han, plane 2
-            {0x2A6D6, 46},
-            {0x30000, 47}, // Han, plane 3
+            {0x20000, each | 0x20000}, // Han, plane 2: past the table since G38
+            {0x2A6D6, each | 0x2A6D6},
+            {0x30000, each | 0x30000}, // Han, plane 3
+            {0xE001, each | 0xE001}, // private use
+            {0x2605, each | 0x2605}, // a symbol the faces lack
+            {0x202A, each | 0x202A}, // LRE, RLE, LRO: G38's repeats
+            {0x202B, each | 0x202B},
+            {0x202D, each | 0x202D},
             {0x10FFFF, each | 0x10FFFF}, // past the last row
         };
         for (const auto &[c, cls] : classes) {
@@ -1007,6 +1054,118 @@ private slots:
         qInfo(
             "tab-dense layout: %lld ms for 65,536 characters, %lld ms for 262,144", cutMs, wholeMs);
         QVERIFY2(cutMs < 5000 && wholeMs < 5000, "seconds, not minutes");
+    }
+
+    void the_paragraph_direction_is_resolved_once_as_qt_resolves_it()
+    {
+        // G38: left at Qt::LayoutDirectionAuto, every QTextLine::cursorToX scans the paragraph for
+        // its first strong character outside isolates, so text without one (emoji, symbols, a
+        // paragraph of isolates) was scanned whole for every line: 2.5-61 s per layout at the
+        // limits. The engine resolves the direction once, as Qt does, and every line keeps the
+        // breaks, cursor positions and drawn glyphs Qt's own resolution gives it.
+        const auto text = [](std::initializer_list<char32_t> cps) {
+            return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
+        };
+        const QString cases[] = {
+            QStringLiteral("abc def "),
+            text({0x05E9, 0x05DC, 0x05D5, 0x05DD, ' ', 'a', 'b', ' '}), // Hebrew first
+            text({'1', '2', ' ', 0x05D0, 0x05D1, ' ', 'a', ' '}), // neutrals, then Hebrew
+            text({0x2066, 0x05D0, 0x05D1, 0x2069, ' ', 'a', 'b', ' '}), // Hebrew isolated, Latin
+            text({0x2067, 'a', 'b', 0x2069, ' ', 0x05D0, ' '}), // Latin isolated, Hebrew
+            text({0x2066, 'a', 'b', ' ', 'c', 0x2069, ' '}), // nothing strong outside isolates
+            text({0x1F600, 0x2605, ' ', 0x1F468, ' '}), // nothing strong at all
+            text({0x200F, 'a', 'b', ' '}), // a right-to-left mark first
+        };
+        for (const QString &typed : cases) {
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.width = 200.0f; // several lines
+            b.paragraphs[0].runs[0].text = rust::String(typed.repeated(8).toStdString());
+            TextLayoutEngine engine;
+            engine.layout(b);
+            const QTextLayout &laid = *engine.layouts().at(0);
+            QCOMPARE(laid.textOption().textDirection(),
+                laid.text().isRightToLeft() ? Qt::RightToLeft : Qt::LeftToRight);
+            QVERIFY(laid.lineCount() > 1);
+            // Qt's own resolution of the same text, formats, options and lines.
+            QTextLayout reference(laid.text(), laid.font());
+            QTextOption option = laid.textOption();
+            option.setTextDirection(Qt::LayoutDirectionAuto);
+            reference.setTextOption(option);
+            reference.setFormats(laid.formats());
+            reference.beginLayout();
+            for (int i = 0; i < laid.lineCount(); ++i) {
+                QTextLine line = reference.createLine();
+                line.setLineWidth(laid.lineAt(i).width());
+                line.setPosition(laid.lineAt(i).position());
+            }
+            reference.endLayout();
+            for (int i = 0; i < laid.lineCount(); ++i) {
+                const QTextLine got = laid.lineAt(i);
+                const QTextLine want = reference.lineAt(i);
+                QCOMPARE(got.textStart(), want.textStart());
+                QCOMPARE(got.textLength(), want.textLength());
+                for (int c = got.textStart(); c <= got.textStart() + got.textLength(); ++c) {
+                    QCOMPARE(got.cursorToX(c), want.cursorToX(c));
+                }
+            }
+            // What QSGTextNode draws (PageCanvas::syncText): the glyph runs, with their glyphs,
+            // positions, font and direction.
+            const QList<QGlyphRun> drawn = laid.glyphRuns();
+            const QList<QGlyphRun> qtDrawn = reference.glyphRuns();
+            QVERIFY(!drawn.isEmpty());
+            QCOMPARE(drawn.size(), qtDrawn.size());
+            for (qsizetype r = 0; r < drawn.size(); ++r) {
+                QCOMPARE(drawn[r].glyphIndexes(), qtDrawn[r].glyphIndexes());
+                QCOMPARE(drawn[r].positions(), qtDrawn[r].positions());
+                QCOMPARE(drawn[r].isRightToLeft(), qtDrawn[r].isRightToLeft());
+                QVERIFY(drawn[r] == qtDrawn[r]); // the font and flags too
+            }
+        }
+        // An empty paragraph keeps Qt's own (it has nothing to scan).
+        TextLayoutEngine empty;
+        empty.layout(blockOf({paragraph(3, {{"", false, false}})}));
+        QCOMPARE(empty.layouts().at(0)->textOption().textDirection(), Qt::LayoutDirectionAuto);
+    }
+
+    void hangul_without_spaces_is_one_word_as_qt_lays_it_out()
+    {
+        // G38: QTextLayout lays out Hangul as letters (Qt's HangulLineBreakTailoring, UAX #14
+        // LB27: Korean breaks at spaces), QTextBoundaryFinder as ideographs. Syllables without a
+        // space were one word to Qt's wrapping but none to the 1,024-unit word check, and Qt's
+        // word-boundary wrapping took 7-11 s for 262,144 of them. Such a stretch counts as one
+        // word: past 1,024 units the paragraph wraps anywhere.
+        const auto hangul = [](int count) {
+            QString s;
+            for (int i = 0; i < count; ++i) {
+                s += QChar(char16_t(0xAC00 + i % 64));
+            }
+            return s;
+        };
+        const auto laidOut = [](const QString &text) {
+            auto engine = std::make_unique<TextLayoutEngine>();
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text = rust::String(text.toStdString());
+            engine->layout(b);
+            return engine;
+        };
+        const auto wrapOf = [&](const QString &text) {
+            return laidOut(text)->layouts().at(0)->textOption().wrapMode();
+        };
+        QCOMPARE(wrapOf(hangul(1024)), QTextOption::WrapAtWordBoundaryOrAnywhere);
+        QCOMPARE(wrapOf(hangul(1025)), QTextOption::WrapAnywhere);
+        QCOMPARE(wrapOf(QStringLiteral("lorem ") + hangul(1025)), QTextOption::WrapAnywhere);
+        // The same at the line: a word of 1,024 syllables goes to the next line whole, a longer
+        // one starts on the first.
+        const auto firstLineEnd = [&](int word) {
+            return laidOut(QStringLiteral("lorem ipsum ") + hangul(word))->lines().at(0).char_count;
+        };
+        QCOMPARE(firstLineEnd(1024), 12u);
+        QVERIFY(firstLineEnd(1025) > 12u);
+        // Korean with spaces keeps wrapping at them (positive controls), also next to other text.
+        QCOMPARE(
+            wrapOf((hangul(8) + u' ').repeated(400)), QTextOption::WrapAtWordBoundaryOrAnywhere);
+        QCOMPARE(wrapOf((hangul(8) + QStringLiteral(". abc ")).repeated(200)),
+            QTextOption::WrapAtWordBoundaryOrAnywhere);
     }
 
     void checked_checkboxes_get_pl_renders_strike_bar()

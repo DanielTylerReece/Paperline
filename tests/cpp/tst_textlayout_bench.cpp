@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtGui/QFontInfo>
+#include <QtQuick/QQuickItem>
+#include <QtQuick/QQuickWindow>
+#include <QtQuick/QSGRendererInterface>
+#include <QtQuick/QSGTextNode>
 
 #include <memory>
+#include <string>
 
 #include "test_main.h"
 #include "textlayout.h"
@@ -84,17 +90,22 @@ qint64 peakRssKb()
     return -1;
 }
 
-// One Body paragraph of one run: `pattern` repeated to `chars` UTF-16 units (BMP patterns only).
+// One Body paragraph of one run: the code points of `pattern` repeated to `chars` code points.
 TextBlockDesc repeatedParagraph(const QString &pattern, int chars)
 {
+    const std::u32string unit = pattern.toStdU32String();
+    std::u32string text;
+    text.reserve(std::size_t(chars));
+    for (int i = 0; i < chars; ++i) {
+        text += unit[std::size_t(i) % unit.size()];
+    }
     TextBlockDesc b;
     b.present = true;
     b.width = 936.0f;
     ParagraphDesc p;
     p.style = 3;
     RunDesc run;
-    run.text
-        = rust::String(pattern.repeated(chars / int(pattern.size()) + 1).left(chars).toStdString());
+    run.text = rust::String(QString::fromStdU32String(text).toStdString());
     p.runs.push_back(std::move(run));
     b.paragraphs.push_back(std::move(p));
     return b;
@@ -106,6 +117,71 @@ std::unique_ptr<TextLayoutEngine> laidOut()
     engine->layout(corpusBlock());
     return engine;
 }
+
+// The code points `cps` as a string, built at run time: no bidi control sits in a literal (GCC's
+// -Wbidi-chars).
+QString codePoints(std::initializer_list<char32_t> cps)
+{
+    return QString::fromUcs4(cps.begin(), qsizetype(cps.size()));
+}
+
+// G27's hostile rows (G38): 262,144 code points (MAX_TEXT_CHARS) of each pattern, given to C++
+// directly, which cuts them where Rust's kept() does; "kept" is that cut, in code points.
+void hostileRows()
+{
+    QTest::addColumn<QString>("pattern");
+    QTest::addColumn<int>("kept");
+    // G27's three: a ZWJ emoji sequence (man, ZWJ, woman), bidi isolates (LRI, "ab c", PDI, a
+    // space) and plane-2 Han, which no font on the build host maps.
+    QTest::newRow("zwj-emoji") << codePoints({0x1F468, 0x200D, 0x1F469}) << 65536;
+    QTest::newRow("bidi-isolates")
+        << codePoints({0x2066, 'a', 'b', ' ', 'c', 0x2069, ' '}) << 114688;
+    QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6}) << 65536;
+    // One character repeated: an unpaired LRI (nesting past the UBA's depth of 125), a symbol and
+    // an emoji that installed fonts map, a private-use character that none maps.
+    QTest::newRow("lri-repeated") << codePoints({0x2066}) << 65536;
+    QTest::newRow("star-repeated") << codePoints({0x2605}) << 65536;
+    QTest::newRow("emoji-repeated") << codePoints({0x1F600}) << 65536;
+    QTest::newRow("private-use-repeated") << codePoints({0xE001}) << 65536;
+    // Two emoji alternating (one Qt item of emoji), at their cut.
+    QTest::newRow("emoji-pair") << codePoints({0x1F468, 0x1F469}) << 65536;
+    // Hangul syllables without a space: one word to Qt's layout (its Korean line-break tailoring).
+    QTest::newRow("hangul-syllables") << codePoints({0xAC00, 0xAC01}) << 262144;
+    // A script of the table whose font comes late in fallback order on the build host (Samaritan,
+    // one installed font): Qt searches the fallback fonts for each character, uncut. The residual
+    // G38 accepted (logic::textstyle's MAX_RUNS gives what it costs).
+    QTest::newRow("samaritan") << codePoints({0x0800, 0x0801}) << 262144;
+    // The reference: R3's costliest alternating-script row (bench_layout_mixed_scripts).
+    QTest::newRow("reference-han-kana") << codePoints({0x4E2D, 0x304B}) << 65536;
+}
+
+// Draws an engine's paragraph layouts as PageCanvas::syncText does (one QSGTextNode, each layout
+// added at its position) and keeps how long the last frame's node build took.
+class TextNodeItem : public QQuickItem
+{
+public:
+    TextNodeItem()
+    {
+        setFlag(ItemHasContents);
+    }
+    const TextLayoutEngine *engine = nullptr;
+    qint64 buildNs = -1;
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
+    {
+        delete old;
+        QElapsedTimer timer;
+        timer.start();
+        QSGTextNode *node = window()->createTextNode();
+        node->setColor(Qt::black);
+        for (const auto &layout : engine->layouts()) {
+            node->addTextLayout(layout->position(), layout.get());
+        }
+        buildNs = timer.nsecsElapsed();
+        return node;
+    }
+};
 } // namespace
 
 class BenchTextLayout : public QObject
@@ -207,15 +283,15 @@ private slots:
     {
         // Representative classes (review R4-M1), each a binary search of the script table: a
         // covered Latin letter, Hebrew and Han (blocks the faces lack), a combining mark the faces
-        // map (neutral), and astral code points, one in the table's last rows (plane-2 Han) and
-        // one past them (a class of its own). "expected": logic::textstyle's SCRIPTS class.
+        // map (neutral), and astral code points past the table's last row, each a class of its own
+        // (plane-2 Han since G38, an emoji). "expected": logic::textstyle's SCRIPTS class.
         QTest::addColumn<uint>("codePoint");
         QTest::addColumn<uint>("expected");
         QTest::newRow("latin") << 0x00E9u << 3u;
         QTest::newRow("hebrew") << 0x05D0u << 7u;
         QTest::newRow("han") << 0x4E2Du << 43u;
         QTest::newRow("combining-mark") << 0x0301u << 0u;
-        QTest::newRow("astral-han") << 0x20000u << 46u;
+        QTest::newRow("astral-han") << 0x20000u << (16777216u | 0x20000u);
         QTest::newRow("astral-emoji") << 0x1F600u << (16777216u | 0x1F600u);
     }
 
@@ -414,6 +490,60 @@ private slots:
         }
         qInfo("peak RSS raised by %lld kB", peakRssKb() - before);
         QVERIFY(lines > 0);
+    }
+
+    void bench_layout_hostile_text_data()
+    {
+        hostileRows();
+    }
+
+    void bench_layout_hostile_text()
+    {
+        QFETCH(QString, pattern);
+        QFETCH(int, kept);
+        const TextBlockDesc b = repeatedParagraph(pattern, 262144);
+        QString laidOut;
+        QBENCHMARK {
+            TextLayoutEngine engine;
+            engine.layout(b);
+            laidOut = engine.layouts().at(0)->text();
+        }
+        QCOMPARE(laidOut.toUcs4().size(), qsizetype(kept));
+    }
+
+    void bench_text_node_hostile_text_data()
+    {
+        // The costliest layout of G27's three rows (plane-2 Han). Left out: the emoji rows, whose
+        // node build is the costliest only under the software scene graph ctest runs (Qt decodes
+        // each emoji glyph's colour bitmap: 13-19 s at the cut, load 10; at most 27 ms on the RHI),
+        // which would add about a minute to every gate run; and Samaritan, whose layout row
+        // already records its cost (laid out again, 1.1-2.5 s, for a node build under 0.15 s).
+        QTest::addColumn<QString>("pattern");
+        QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6});
+    }
+
+    void bench_text_node_hostile_text()
+    {
+        // The render thread's side of a hostile row: the QSGTextNode PageCanvas::syncText builds
+        // from the layout (ctest runs offscreen: the software scene graph; scripts/test-gpu.sh: the
+        // RHI). The frame is measured; the node build alone is reported.
+        QFETCH(QString, pattern);
+        TextLayoutEngine engine;
+        engine.layout(repeatedParagraph(pattern, 262144));
+        QQuickWindow window;
+        window.resize(600, 800);
+        auto *item = new TextNodeItem;
+        item->engine = &engine;
+        item->setParentItem(window.contentItem());
+        item->setSize(QSizeF(600, 800));
+        QBENCHMARK_ONCE
+        {
+            window.grabWindow();
+        }
+        qInfo("QSGTextNode build (graphics API %d): %lld ms",
+            int(window.rendererInterface()->graphicsApi()), item->buildNs / 1000000);
+        QVERIFY(item->buildNs >= 0);
+        delete item;
     }
 
     void bench_clear()
