@@ -351,9 +351,10 @@ pub struct DeviceView {
     /// The backup folder holds more backup folders than `backups` lists (more than
     /// [`MAX_BACKUPS`]): their total is a lower bound (G39).
     pub backups_cut: bool,
-    /// `backupsUnreadable` when the backup folder, or part of it, could not be read (`backups` may
-    /// leave some out, and their total is a lower bound), else `""` (G39; a message id of
-    /// [`message_text`]).
+    /// `backupsUnreadable` when the backup folder, or part of it, could not be read, or the folder
+    /// chosen in the settings is not there (`backups` may leave some out, and their total is a
+    /// lower bound), else `""` (G39; a message id of [`message_text`]). A default folder not made
+    /// yet is `""`: no backups.
     pub backups_message: &'static str,
     /// Backups that ended (`verified`, `failed` or `incomplete`, a refused start included) since
     /// the core started: `backupFinished` is emitted once per increment ([`backup_signals`]), so a
@@ -1258,14 +1259,42 @@ impl DeviceCore {
 
     /// Lists the backup folders again (a blocking directory read on the runtime's blocking pool),
     /// with whether the list was cut at [`MAX_BACKUPS`] and whether the folder could be read (G39).
+    /// A folder chosen in the settings that is not there could not be read either: it existed when
+    /// it was chosen, so it is on a drive that is not connected or was removed, and its backups
+    /// may exist. The default folder is made by the first backup: before it, no backups.
     pub fn refresh_backups(self: &Arc<Self>) {
-        let dest = self.backup_root();
-        let epoch = {
-            // The folder and the epoch change together, so `backup_dir_changed` compares with the
-            // folder of the newest request.
+        self.list_backups(false);
+    }
+
+    /// The settings changed: when the backup folder (`tablet.backup_dir`, or the default when it
+    /// is not set or not usable) is not the one the newest list request read, the backups are
+    /// listed again (G39: the list under "Backup destination" is always of that folder). The bridge
+    /// calls it after every settings change (on the settings' own thread); without a change it
+    /// returns at once.
+    pub fn backup_dir_changed(self: &Arc<Self>) {
+        self.list_backups(true);
+    }
+
+    /// Requests a listing of the backup folder the settings name; with `only_if_moved`, only when
+    /// that is not the folder the newest request read.
+    fn list_backups(self: &Arc<Self>, only_if_moved: bool) {
+        let (dest, chosen, epoch) = {
+            // The settings are read and the epoch taken under one lock (G39 fix round 1), so the
+            // newest request lists the folder the settings named last, and `backup_dir_changed`
+            // compares with the folder of that request. A refresh that read the folder before a
+            // concurrent change took the lock would otherwise get the newer epoch with the older
+            // folder.
             let mut listed = lock(&self.listed_root);
+            let (dest, chosen) = match self.chosen_backup_dir() {
+                Some(dir) => (dir, true),
+                None => (self.env.default_backup_dir.clone(), false),
+            };
+            if only_if_moved && *listed == dest {
+                return;
+            }
             listed.clone_from(&dest);
-            self.backups_epoch.fetch_add(1, Ordering::SeqCst) + 1
+            let epoch = self.backups_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            (dest, chosen, epoch)
         };
         let core = Arc::clone(self);
         self.env.rt.spawn(async move {
@@ -1275,34 +1304,33 @@ impl DeviceCore {
             let Ok(listing) = listed else {
                 return;
             };
-            let (count, cut, unreadable) = (listing.backups.len(), listing.cut, listing.unreadable);
+            let (count, cut, unreadable, missing) = (
+                listing.backups.len(),
+                listing.cut,
+                listing.unreadable,
+                listing.missing,
+            );
             core.update(|v| {
                 // Only the newest request's listing is shown.
                 if core.backups_epoch.load(Ordering::SeqCst) == epoch {
                     v.backups = listing.backups;
                     v.backups_cut = listing.cut;
-                    v.backups_message = if listing.unreadable {
+                    v.backups_message = if unreadable || (missing && chosen) {
                         "backupsUnreadable"
                     } else {
                         ""
                     };
                 }
             });
-            tracing::debug!(count, cut, unreadable, "tablet backups listed");
+            tracing::debug!(
+                count,
+                cut,
+                unreadable,
+                missing,
+                chosen,
+                "tablet backups listed"
+            );
         });
-    }
-
-    /// The settings changed: when the backup folder (`tablet.backup_dir`, or the default when it
-    /// is not set or not usable) is not the one the newest list request read, the backups are
-    /// listed again (G39: the list under "Backup destination" is always of that folder). The bridge
-    /// calls it after every settings change (on the settings' own thread); without a change it
-    /// returns at once.
-    pub fn backup_dir_changed(self: &Arc<Self>) {
-        let root = self.backup_root();
-        let changed = *lock(&self.listed_root) != root;
-        if changed {
-            self.refresh_backups();
-        }
     }
 
     /// Applies `f` to the view, then calls `on_change`.
@@ -1396,11 +1424,17 @@ impl DeviceCore {
 
     /// The backup folder: `tablet.backup_dir` when usable, else the default.
     fn backup_root(&self) -> PathBuf {
+        self.chosen_backup_dir()
+            .unwrap_or_else(|| self.env.default_backup_dir.clone())
+    }
+
+    /// The backup folder the user chose: `tablet.backup_dir` when it is usable.
+    fn chosen_backup_dir(&self) -> Option<PathBuf> {
         self.env
             .settings
             .get_str(BACKUP_DIR_KEY)
             .filter(|d| usable_dir(d))
-            .map_or_else(|| self.env.default_backup_dir.clone(), PathBuf::from)
+            .map(PathBuf::from)
     }
 
     /// At start: whether the keyring holds a password for `fingerprint` (unless a password command

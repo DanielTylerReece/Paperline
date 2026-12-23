@@ -112,6 +112,10 @@ struct TestSettings {
     withheld: Mutex<Vec<SavedFn>>,
     /// Such writes asked for.
     asked: AtomicUsize,
+    /// Run once, by the next read of `tablet.backup_dir`, after it read the value and before it
+    /// returns it (G39 fix round 1: a settings change that lands just after a list request read
+    /// the backup folder).
+    on_backup_dir_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TestSettings {
@@ -152,7 +156,14 @@ impl TestSettings {
 
 impl SettingsAccess for TestSettings {
     fn get_str(&self, key: &str) -> Option<String> {
-        self.memory.get_str(key)
+        let value = self.memory.get_str(key);
+        if key == "tablet.backup_dir" {
+            let hook = self.on_backup_dir_read.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        value
     }
     fn get_bool(&self, key: &str) -> Option<bool> {
         self.memory.get_bool(key)
@@ -911,6 +922,96 @@ fn a_backup_folder_that_cannot_be_read_says_so() {
     r.core.refresh_backups();
     let v = wait(&r.core, "the folder listed", |v| v.backups.len() == 1);
     assert_eq!(v.backups_message, "");
+}
+
+/// G39 fix round 1: a backup folder chosen in the settings that is not there says it cannot be
+/// read. It existed when it was chosen, so it is on a drive that is not connected or was removed,
+/// and its backups may well exist: the list is not "No backups yet.". Once it is back, it is
+/// listed.
+#[test]
+fn a_chosen_backup_folder_that_is_not_there_cannot_be_read() {
+    let r = rig(None);
+    let scratch = tempfile::tempdir().unwrap();
+    // An unplugged drive takes its mount point with it: the folder above the chosen one is gone.
+    let chosen = scratch.path().join("unplugged-drive").join("backups");
+    r.settings
+        .set_str("tablet.backup_dir", chosen.to_str().unwrap());
+    r.core.backup_dir_changed();
+    let v = wait(&r.core, "backupsUnreadable", |v| {
+        v.backups_message == "backupsUnreadable"
+    });
+    assert!(v.backups.is_empty() && !v.backups_cut);
+    assert_eq!(v.message, "", "the tablet's message is not the list's");
+    std::fs::create_dir_all(chosen.join(backup_folder(0))).unwrap();
+    r.core.refresh_backups();
+    let v = wait(&r.core, "the folder listed once it is back", |v| {
+        v.backups.len() == 1
+    });
+    assert_eq!(v.backups_message, "");
+}
+
+/// G39 fix round 1: the default backup folder is made by the first backup, so while it is not
+/// there the list has no backups ("No backups yet."), not an error.
+#[test]
+fn a_default_backup_folder_not_made_yet_has_no_backups() {
+    let r = rig(None);
+    let first = r.dest.path().join(backup_folder(0));
+    std::fs::create_dir(&first).unwrap();
+    r.core.refresh_backups();
+    wait(&r.core, "the default folder listed", |v| {
+        v.backups.len() == 1
+    });
+    std::fs::remove_dir(&first).unwrap();
+    std::fs::remove_dir(r.dest.path()).unwrap();
+    r.core.refresh_backups();
+    let v = wait(&r.core, "the missing default folder listed", |v| {
+        v.backups.is_empty()
+    });
+    assert_eq!((v.backups_message, v.backups_cut), ("", false), "{v:?}");
+    // The rig's temporary folder removes it again.
+    std::fs::create_dir(r.dest.path()).unwrap();
+}
+
+/// G39 fix round 1 (review Minor 1): a list request reads the backup folder and takes its epoch
+/// together, so a backup folder change that lands just after another request read the folder can
+/// never leave the list showing the old folder while the settings name the new one. The change and
+/// its `backup_dir_changed` run on another thread (as the settings' own thread calls it) right
+/// after the refresh read the old folder, and the refresh waits up to a second for them: they
+/// finish at once when the folder is read outside the request's lock, and wait for the refresh
+/// when it is read inside.
+#[test]
+fn a_backup_folder_change_during_a_refresh_lists_the_new_folder() {
+    let r = rig(None);
+    let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(old.path().join(backup_folder(0))).unwrap();
+    for n in [1, 2] {
+        std::fs::create_dir(new.path().join(backup_folder(n))).unwrap();
+    }
+    r.settings
+        .set_str("tablet.backup_dir", old.path().to_str().unwrap());
+    r.core.backup_dir_changed();
+    wait(&r.core, "the old folder listed", |v| v.backups.len() == 1);
+    let settings = Arc::clone(&r.settings);
+    let core = Arc::downgrade(&r.core);
+    let new_dir = new.path().to_str().unwrap().to_owned();
+    *r.settings.on_backup_dir_read.lock().unwrap() = Some(Box::new(move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            settings.set_str("tablet.backup_dir", &new_dir);
+            if let Some(core) = core.upgrade() {
+                core.backup_dir_changed();
+            }
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(Duration::from_secs(1));
+    }));
+    r.core.refresh_backups();
+    let v = wait(&r.core, "the new folder listed", |v| v.backups.len() == 2);
+    assert!(v.backups.iter().all(|b| b.path.starts_with(new.path())));
+    stays(&r.core, Duration::from_millis(500), |v| {
+        v.backups.len() == 2
+    });
+    assert!(r.settings.on_backup_dir_read.lock().unwrap().is_none());
 }
 
 /// G39: a backup folder that holds more backups than the list keeps says the list was cut, so the
