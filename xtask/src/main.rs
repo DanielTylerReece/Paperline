@@ -35,8 +35,7 @@
 //! runs cargo (`$CARGO`, else `cargo`) from the workspace root with inherited output and exits
 //! with its code, so xtask never links MuPDF; exit 2 on bad arguments or when cargo cannot start.
 //!
-//! Reserved (index CA26), each answering exit 2 until its task fills it: `gen-library` (Task
-//! F2b), `perf-report` (Task F2d).
+//! Reserved (index CA26), each answering exit 2 until its task fills it: `perf-report` (Task F2d).
 
 mod bench_affected;
 mod bench_cases;
@@ -401,12 +400,10 @@ mod tests {
     #[test]
     fn reserved_commands_exit_2_naming_the_task_that_fills_them() {
         let dir = tempfile::tempdir().unwrap();
-        // C11a's commands are real now and start cargo builds: `render::tests` covers them
-        // without starting one.
-        for (args, task) in [
-            (&["gen-library", "--shape", "small"][..], "F2b"),
-            (&["perf-report", "r"][..], "F2d"),
-        ] {
+        // C11a's and F2b's commands are real now and start cargo builds: `render::tests` and
+        // `reflib::tests` cover them without starting one.
+        #[expect(clippy::single_element_loop, reason = "F2d removes this loop")]
+        for (args, task) in [(&["perf-report", "r"][..], "F2d")] {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             let expected = format!("{}: arrives with Task {task}\n", args[0]);
             assert_eq!(cli(&args, dir.path()), (2, String::new(), expected));
