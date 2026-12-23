@@ -54,6 +54,9 @@ mod ffi {
         fn seam_pairing(json: &str) -> bool;
         fn seam_session_state(doc_id: &str, json: &str) -> bool;
         fn seam_forget_window(doc_id: &str) -> bool;
+        /// The folder the tablet's backups go to while `tablet.backup_dir` is not set (G39: QML
+        /// tests put synthetic backups where the list looks); `""` without the seams or a core.
+        fn seam_backup_root() -> String;
         fn seam_session(doc_id: &str) -> u64;
         fn seam_encrypted_pdf() -> String;
         /// Export (Task E15): installs a library of three documents as the account's store: the
@@ -284,6 +287,22 @@ fn seam_forget_window(doc_id: &str) -> bool {
 #[cfg(not(feature = "test-seams"))]
 fn seam_forget_window(_doc_id: &str) -> bool {
     false
+}
+
+#[cfg(feature = "test-seams")]
+fn seam_backup_root() -> String {
+    app_core::current()
+        .map(|core| {
+            crate::device::default_backup_dir(&core.paths)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_backup_root() -> String {
+    String::new()
 }
 
 #[cfg(feature = "test-seams")]
