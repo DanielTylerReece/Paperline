@@ -159,21 +159,44 @@ class TestCanvasInput : public QObject
     }
 
     // WindowManager::openDocument, then a PageCanvas child of the window's content item bound to
-    // the session (E14 is not merged: the editor window has no canvas of its own), with focus,
-    // once the session is ready and the canvas knows the page.
+    // the session in place of the window's own canvas (E14), with focus, once the session is ready
+    // and the canvas knows the page. The window's canvas is taken off the session first: the app
+    // drives a session from one canvas. Two race in the render pool (G65): the window's took its
+    // page epoch while the document loaded and asked for the page's text when the pages came,
+    // after this one had; latest-wins replaced this one's request with it, the pool dropped it as
+    // stale, and neither asked again. Each failure says which step failed (G65 fix round 1), never
+    // which document.
     bool openOnCanvas(const QString &docId)
     {
         if (docId.isEmpty()) {
+            qWarning("openOnCanvas: the library has no document of that kind");
             return false;
         }
         m_windows->openDocument(docId);
         m_window = m_windows->windowFor(docId);
         m_session = m_windows->sessionFor(docId);
-        if (m_window == nullptr || m_session == nullptr) {
+        if (m_window == nullptr) {
+            qWarning("openOnCanvas: the document has no editor window");
             return false;
         }
+        if (m_session == nullptr) {
+            qWarning("openOnCanvas: the document has no session");
+            return false;
+        }
+        auto *own = m_window->findChild<PageCanvas *>(QStringLiteral("canvas"));
+        if (own == nullptr) {
+            qWarning("openOnCanvas: the editor window has no PageCanvas named \"canvas\"");
+            return false;
+        }
+        if (own->session() != m_session) {
+            qWarning("openOnCanvas: the editor window's canvas is not on the session");
+            return false;
+        }
+        own->setSession(nullptr);
         if (!QTest::qWaitFor(
                 [this] { return m_session->property("state").toString() == u"ready"; }, 10000)) {
+            qWarning("openOnCanvas: the session was not ready in 10 s (state \"%s\")",
+                qPrintable(m_session->property("state").toString()));
             return false;
         }
         m_canvas = new InputCanvas;
@@ -182,15 +205,22 @@ class TestCanvasInput : public QObject
         m_canvas->setSession(m_session);
         m_window->requestActivate();
         if (!QTest::qWaitForWindowActive(m_window)) {
+            qWarning("openOnCanvas: the editor window did not become active");
             return false;
         }
         m_canvas->forceActiveFocus();
-        return QTest::qWaitFor(
-            [this] {
-                return m_canvas->backend()->page_geometry(quint32(m_canvas->page())).valid
-                    && m_canvas->hasActiveFocus();
-            },
-            10000);
+        const auto known = [this] {
+            return m_canvas->backend()->page_geometry(quint32(m_canvas->page())).valid;
+        };
+        if (!QTest::qWaitFor([&] { return known() && m_canvas->hasActiveFocus(); }, 10000)) {
+            if (!known()) {
+                qWarning("openOnCanvas: the canvas did not know its page in 10 s");
+            } else {
+                qWarning("openOnCanvas: the canvas did not get the active focus in 10 s");
+            }
+            return false;
+        }
+        return true;
     }
 
     void wheel(QPoint at, QPoint angle, Qt::KeyboardModifiers mods = Qt::NoModifier)

@@ -17,6 +17,10 @@ pub(crate) trait RenderSink: Send + Sync {
 
 type Routes = Arc<Mutex<HashMap<DocKey, Weak<dyn RenderSink>>>>;
 
+/// Events the pool's channel to the router holds. A worker with an answer for a full channel waits
+/// (backpressure); the canvas tests hold a render worker that way (G65).
+pub(crate) const EVENT_CAP: usize = 512;
+
 /// The pool, its router thread and the key allocator.
 pub(crate) struct RenderPoolHandle {
     pool: RwLock<Option<RenderPool>>,
@@ -30,7 +34,7 @@ pub(crate) struct RenderPoolHandle {
 impl RenderPoolHandle {
     /// Starts `workers` MuPDF workers (0 = automatic, spec §5.5) with the 192 MiB store.
     pub(crate) fn start(workers: usize) -> RenderPoolHandle {
-        let (tx, rx) = crossbeam_channel::bounded::<RenderEvent>(512);
+        let (tx, rx) = crossbeam_channel::bounded::<RenderEvent>(EVENT_CAP);
         let pool = RenderPool::new(workers, 192 << 20, tx);
         let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
         let table = Arc::clone(&routes);
