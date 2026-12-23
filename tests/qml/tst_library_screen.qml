@@ -921,6 +921,10 @@ TestCase {
         compare(LibraryModel.selectedTags, [name]);
         keyClick(Qt.Key_Space);
         compare(LibraryModel.selectedTags, []);
+        // The tag counts land after a selection change (the model computes them off the GUI thread), and new counts
+        // give the tabs new labels: their row is rebuilt, and its segments sit stacked at x 0 until the row's polish
+        // lays them out (a click then hits "Documents" on top). Laid out first, then clicked (G75).
+        waitForPolish(screen.Window.window);
         mouseClick(findChild(findChild(screen, "tagTabs"), "segment1"));
         compare(LibraryModel.tagTab, "pages");
     }
