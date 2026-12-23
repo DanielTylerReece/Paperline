@@ -133,8 +133,10 @@ sleep 60"#,
     }
 }
 
-/// Asserts that no process is left in the group the hung app noted. The killed processes' new parent reaps them a
-/// moment later (until then they show as zombies of the group), so this allows 1 s.
+/// Asserts that no live process is left in the group the hung app noted. The killed processes' new parent reaps them a
+/// moment later (until then they show as zombies of the group), so this allows 1 s; a zombie counts as gone, because
+/// when the group's leader dies first its children are reparented to PID 1, and the PID 1 of a CI job container
+/// (`tail -f /dev/null`) never reaps them (CI run 51288397175: every process left was `Z`).
 async fn assert_group_gone(root: &AppRoot) {
     let pgid: i32 = std::fs::read_to_string(root.path().join("pgid"))
         .expect("the hung app noted its process group")
@@ -153,7 +155,8 @@ async fn assert_group_gone(root: &AppRoot) {
     );
 }
 
-/// Every process (other than this test) whose process group is `pgid`, as `pid comm`, read from `/proc/<pid>/stat`.
+/// Every live process (other than this test; zombies, state `Z`, left out) whose process group is `pgid`, as
+/// `pid comm`, read from `/proc/<pid>/stat`.
 fn group_members(pgid: i32) -> Vec<String> {
     let me = std::process::id().to_string();
     let pgid = pgid.to_string();
@@ -170,7 +173,9 @@ fn group_members(pgid: i32) -> Vec<String> {
         let Some((head, tail)) = stat.rsplit_once(')') else {
             continue;
         };
-        if tail.split_whitespace().nth(2) == Some(pgid.as_str()) {
+        let mut fields = tail.split_whitespace();
+        let (state, pgrp) = (fields.next(), fields.nth(1));
+        if pgrp == Some(pgid.as_str()) && state != Some("Z") {
             let comm = head.split_once('(').map_or("", |(_, comm)| comm);
             members.push(format!("{pid} {comm}"));
         }
