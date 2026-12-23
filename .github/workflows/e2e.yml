@@ -61,3 +61,7 @@ jobs:
           cache-on-failure: true # a failed run still leaves its dependency builds for the next one (as ci.yml's test job)
       - run: scripts/ci/podman-in-container.sh
       - run: scripts/phase-e-smoke.sh --container
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose
