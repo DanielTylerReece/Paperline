@@ -456,9 +456,9 @@ impl RenderPool {
     }
 
     /// Asks for tiles of one page; answered with one [`RenderEvent::Tile`] per tile inside the
-    /// page (tiles outside it are skipped). Latest wins per (document, page, priority); the level
-    /// is clamped to `MIN_LEVEL..=MAX_LEVEL`. Skipped, also between tiles, once the request's
-    /// epoch is stale.
+    /// page (tiles outside it are skipped). Latest wins per (document, page, priority), unless it
+    /// is older than the waiting request's epoch; the level is clamped to `MIN_LEVEL..=MAX_LEVEL`.
+    /// Skipped, also between tiles, once the request's epoch is stale.
     pub fn request_tiles(&self, req: TileRequest) {
         let TileRequest {
             doc,
