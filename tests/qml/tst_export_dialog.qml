@@ -210,6 +210,11 @@ TestCase {
         compare(DialogPath.local(DialogPath.url("/a b/100% #1?.pdf")), "/a b/100% #1?.pdf");
     }
 
+    // E17: the DialogPath singleton's answer for a typed full path (both URL conversions and the split).
+    function benchmark_DialogPath_chosen() {
+        DialogPath.chosen(DialogPath.url("/a/b//home/me/out/notes"), DialogPath.url("/a/b"));
+    }
+
     // U4: the choice to keep a password is shown only where there can be one.
     function test_keep_password_shows_for_documents_that_can_have_one() {
         dialog.openFor([testCase.doc], [], "pdf");

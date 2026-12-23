@@ -19,6 +19,10 @@
 
 namespace {
 
+// The fields in the order of the style table below, which the_cpp_tables_match_this_file reads row
+// by row against Rust's STYLES: reordering them to save the 8 padding bytes of a 4-row constant
+// table would break that check.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct StyleRow
 {
     int code;
@@ -88,6 +92,13 @@ const StyleRow &styleRow(int code)
     return kStyles[code >= 0 && code <= 2 ? code : kBody];
 }
 
+// The face of style `code` (styleCode's range, 0-6; any other code is Body's), bold and italic.
+std::uint8_t faceOf(int code, bool bold, bool italic)
+{
+    const auto row = std::size_t(code >= 0 && code <= kCheckbox ? code : kBody);
+    return kFaces[row][bold ? 1 : 0][italic ? 1 : 0];
+}
+
 QFont makeFont(const char *family, int weight, float sizePx, bool italic)
 {
     QFont f;
@@ -119,7 +130,8 @@ constexpr char16_t kNotdef = 0xE000;
 // stretches, counted exactly as Rust's fit() counts them, so Rust's cut is never cut again here.
 // BEGIN SCRIPT TABLE
 constexpr std::uint32_t kNeutral = 0;
-constexpr std::uint32_t kDigit = 1;
+// Rust's DIGIT, pinned with the rest though no C++ code reads it.
+[[maybe_unused]] constexpr std::uint32_t kDigit = 1;
 constexpr std::uint32_t kTab = 2;
 constexpr std::uint32_t kLatin = 3;
 constexpr std::uint32_t kLastCovered = 5;
@@ -591,7 +603,7 @@ std::unique_ptr<QTextLayout> build(Paragraph &p, std::size_t maxLines, std::size
     std::array<std::optional<QTextCharFormat>, 8> shared;
     const auto format = [&](bool bold, bool italic, bool notdef) -> const QTextCharFormat & {
         std::optional<QTextCharFormat> &slot
-            = shared.at(std::size_t((bold ? 4 : 0) | (italic ? 2 : 0) | (notdef ? 1 : 0)));
+            = shared.at(std::size_t((bold ? 4U : 0U) | (italic ? 2U : 0U) | (notdef ? 1U : 0U)));
         if (!slot) {
             QFont font = TextLayoutEngine::font(p.style, bold, italic);
             if (notdef) {
@@ -873,7 +885,7 @@ void TextLayoutEngine::layout(const paperline::bridge::TextBlockDesc &block)
                 d.x = float(origin.x() + std::min(x0, x1));
                 d.baseline_y = baseline;
                 d.size_px = s.sizePx;
-                d.face = kFaces[p.style][seg.bold ? 1 : 0][seg.italic ? 1 : 0];
+                d.face = faceOf(p.style, seg.bold, seg.italic);
                 d.text = toRust(QStringView(p.exported).sliced(a, b - a));
                 d.strike = p.struck();
                 if (d.strike && x1 != x0) {

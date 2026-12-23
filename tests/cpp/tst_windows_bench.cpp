@@ -148,6 +148,34 @@ private slots:
         }
         QCOMPARE(m_windows->openCount(), 0);
     }
+
+    // E17: a manager becomes instance() when constructed, and its destruction leaves no instance,
+    // as after main()'s teardown. The fixture's manager is then made anew with the documents the
+    // old one had open, so the slots after this one, in any order, find it as instance() (E17 fix
+    // round 1, review M4).
+    void bench_constructor()
+    {
+        bool current = true;
+        QBENCHMARK {
+            WindowManager made(&m_engine, nullptr);
+            current = current && WindowManager::instance() == &made && made.openCount() == 0;
+        }
+        QVERIFY(current);
+        QVERIFY(WindowManager::instance() == nullptr);
+        QStringList open;
+        for (int row = 0; row < 3; ++row) {
+            if (m_windows->windowFor(docAt(row)) != nullptr) {
+                open << docAt(row);
+            }
+        }
+        QCOMPARE(open.size(), m_windows->openCount());
+        m_windows = std::make_unique<WindowManager>(&m_engine, nullptr);
+        for (const QString &doc : std::as_const(open)) {
+            m_windows->openDocument(doc);
+        }
+        QCOMPARE(m_windows->openCount(), open.size());
+        QCOMPARE(WindowManager::instance(), m_windows.get());
+    }
 };
 
 PAPERLINE_TEST_MAIN(BenchWindows)

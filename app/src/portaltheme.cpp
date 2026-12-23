@@ -23,8 +23,10 @@ namespace {
 // and lowercases the name (init_platform).
 bool namesNonDesktopPlatform(const QByteArray &platforms)
 {
-    for (const QByteArray &entry : platforms.split(';')) {
-        for (const QByteArray &part : entry.split(':')) {
+    const QList<QByteArray> entries = platforms.split(';');
+    for (const QByteArray &entry : entries) {
+        const QList<QByteArray> parts = entry.split(':');
+        for (const QByteArray &part : parts) {
             if (part.isEmpty()) {
                 continue;
             }

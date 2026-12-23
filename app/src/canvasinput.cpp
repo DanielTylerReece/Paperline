@@ -330,7 +330,8 @@ void CanvasInput::returnToColumn()
     if (!m_lockColumn) {
         return;
     }
-    const qreal column = *std::exchange(m_lockColumn, std::nullopt);
+    const qreal column = *m_lockColumn;
+    m_lockColumn.reset();
     if (m_canvas->panLock()) {
         m_canvas->scrollBy((column - m_canvas->center().x()) * m_canvas->zoom(), 0.0);
     }
@@ -519,7 +520,7 @@ int CanvasInput::pageCount() const
     }
     int lo = 0; // exists
     int hi = 1;
-    while (hi < (1 << 24) && exists(hi)) {
+    while (hi < 16'777'216 && exists(hi)) { // 2^24
         lo = hi;
         hi *= 2;
     }
@@ -933,7 +934,8 @@ QUrl CanvasInput::openableUrl(const QUrl &url)
     static const QStringList kept = {QStringLiteral("to"), QStringLiteral("cc"),
         QStringLiteral("bcc"), QStringLiteral("subject"), QStringLiteral("body")};
     QList<std::pair<QString, QString>> items;
-    for (const auto &[name, value] : QUrlQuery(url).queryItems(QUrl::FullyEncoded)) {
+    const QList<std::pair<QString, QString>> query = QUrlQuery(url).queryItems(QUrl::FullyEncoded);
+    for (const auto &[name, value] : query) {
         if (kept.contains(QUrl::fromPercentEncoding(name.toUtf8()), Qt::CaseInsensitive)) {
             items.append({name, value});
         }

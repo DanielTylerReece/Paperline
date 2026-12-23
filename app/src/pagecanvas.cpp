@@ -62,7 +62,7 @@ constexpr std::uint8_t kKindPdf = 1;
 // The offscreen textures of a page's eraser layers (InkLayerNode: the layer's colour and stencil,
 // and its backdrop factor when it has multiply ink), each counted at the frame's size. Layers past
 // it, from the top, are not drawn and the page is partial.
-constexpr qint64 kEraserLayerBudget = qint64(256) << 20;
+constexpr qint64 kEraserLayerBudget = qint64(256) * 1024 * 1024;
 // logic::canvas::RING_BUDGET: three quarters of the GPU tile budget.
 constexpr qint64 kRingBudget = TileCache::kDefaultBudget / 4 * 3;
 // The page size until the session describes the page (a reMarkable 1/2 note page).
@@ -197,7 +197,7 @@ QString fromRust(const rust::String &s)
 
 quint64 tileKey(int level, int tx, int ty)
 {
-    return (quint64(quint8(level)) << 32) | (quint64(quint16(tx)) << 16) | quint64(quint16(ty));
+    return (quint64(quint8(level)) << 32U) | (quint64(quint16(tx)) << 16U) | quint64(quint16(ty));
 }
 
 // A geometry node of plain coloured triangles (find hits, selection, highlights).
@@ -219,7 +219,7 @@ struct Rgba
 
 Rgba rgbaOf(std::uint32_t v)
 {
-    return {uchar(v >> 24), uchar(v >> 16), uchar(v >> 8), uchar(v)};
+    return {uchar(v >> 24U), uchar(v >> 16U), uchar(v >> 8U), uchar(v)};
 }
 
 Rgba rgbaOf(const QColor &c)
@@ -684,7 +684,7 @@ void PageCanvas::pushViewport(bool settled, bool armRecheck)
     m_backend->set_viewport(quint32(m_page), m_lastView[0], m_lastView[1], m_lastView[2],
         m_lastView[3], float(m_zoom), float(dpr), settled);
     if (settled) {
-        m_level = std::int8_t(levelFor(m_zoom * dpr));
+        m_level = levelFor(m_zoom * dpr);
         if (armRecheck) {
             m_recheck.start();
         }
@@ -1632,7 +1632,7 @@ void PageCanvas::layoutTiles()
     const bool topCovers = !topIds.isEmpty() && covers(top, topIds);
     int under = std::numeric_limits<int>::min();
     if (topCovers) {
-        m_coverLevel = std::int8_t(top);
+        m_coverLevel = top;
         m_haveCover = true;
     } else if (m_haveCover && m_coverLevel != top) {
         under = m_coverLevel;
@@ -1644,7 +1644,8 @@ void PageCanvas::layoutTiles()
     // has left, so a level change at deep zoom on a 4K surface stays within it too (review round 2,
     // minor 5); the rest of that level is not drawn this frame.
     const TileSpan span = extendedTiles(m_lastView, float(pw), float(g.height), m_level);
-    for (const TileId &id : idsAt(m_level)) {
+    const QList<TileId> current = idsAt(m_level);
+    for (const TileId &id : current) {
         if (span.contains(id.tx, id.ty)) {
             m_tiles->find(id);
         }
@@ -1685,7 +1686,7 @@ void PageCanvas::layoutTiles()
             container->setMatrix(m);
         }
         QSet<quint64> wanted;
-        for (const TileId &id : ids) {
+        for (const TileId &id : std::as_const(ids)) {
             if (!inRect(id, view, level)) {
                 continue;
             }
@@ -1784,7 +1785,7 @@ QSGNode *PageCanvas::meshParent(std::uint8_t layer, std::int32_t anchor)
         return container;
     }
     // Anchored meshes move with their typed-text character (E12 sets the offset).
-    const quint64 key = (quint64(layer) << 32) | quint32(anchor);
+    const quint64 key = (quint64(layer) << 32U) | quint32(anchor);
     QSGTransformNode *node = m_anchorNodes.value(key);
     if (node == nullptr) {
         node = new QSGTransformNode;
@@ -1840,8 +1841,8 @@ void PageCanvas::admitEraserLayers(QSize frame)
     if (skipped > 0 && (admitted != m_admitted || frame != m_admitFrame)) {
         qWarning("PageCanvas: %zu of %zu eraser layers are past the %lld MiB budget for a %dx%d "
                  "frame and are not drawn",
-            skipped, m_eraserLayerList.size(), kEraserLayerBudget >> 20, frame.width(),
-            frame.height());
+            skipped, m_eraserLayerList.size(), kEraserLayerBudget / (qint64(1024) * 1024),
+            frame.width(), frame.height());
     }
     m_admitted = admitted;
     m_admitFrame = frame;
@@ -1914,7 +1915,7 @@ void PageCanvas::removeMeshNode(quint64 id)
     }
     delete node;
     if (it->anchor >= 0 && parent != nullptr && parent->childCount() == 0) {
-        const quint64 key = (quint64(it->layer) << 32) | quint32(it->anchor);
+        const quint64 key = (quint64(it->layer) << 32U) | quint32(it->anchor);
         if (QSGTransformNode *anchor = m_anchorNodes.take(key)) {
             anchor->parent()->removeChildNode(anchor);
             delete anchor;
