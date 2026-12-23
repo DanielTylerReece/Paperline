@@ -60,49 +60,61 @@ tst_singleinstance_bench	socketPath	16632
 tst_textlayout_bench	bench_ExportLayoutPump_active	80
 tst_textlayout_bench	bench_ExportLayoutPump_constructor	2231
 tst_textlayout_bench	bench_ExportLayoutPump_laidOut	66
-tst_textlayout_bench	bench_ExportLayoutPump_pump	647818
-tst_textlayout_bench	bench_ExportLayoutPump_setActive	1153
+tst_textlayout_bench	bench_ExportLayoutPump_pump	646271
+tst_textlayout_bench	bench_ExportLayoutPump_setActive	1184
 tst_textlayout_bench	bench_anchors	72
 tst_textlayout_bench	bench_cacheHits	66
 tst_textlayout_bench	bench_cacheMisses	67
-tst_textlayout_bench	bench_clear	7193789
+tst_textlayout_bench	bench_clear	7223087
 tst_textlayout_bench	bench_constructor	140
 tst_textlayout_bench	bench_font	1014
-tst_textlayout_bench	bench_layout_at_the_line_limit	420410319
-tst_textlayout_bench	bench_layout_at_the_paragraph_limit	725008186
-tst_textlayout_bench	bench_layout_cold	7228427
-tst_textlayout_bench	bench_layout_mixed_scripts "han-kana/limit"	906447469
-tst_textlayout_bench	bench_layout_mixed_scripts "han-kana/passed-on"	889484781
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-arabic/limit"	911324320
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-arabic/passed-on"	901176534
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-greek/limit"	832774577
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-greek/passed-on"	822593362
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-han/limit"	858077369
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-han/passed-on"	846091192
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-hebrew/limit"	841623697
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-hebrew/passed-on"	831508203
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-only/limit"	624428145
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-only/passed-on"	624427769
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-symbol/limit"	415193527
-tst_textlayout_bench	bench_layout_mixed_scripts "latin-symbol/passed-on"	403042179
-tst_textlayout_bench	bench_layout_mixed_scripts "ltr-rtl-digits/limit"	712357753
-tst_textlayout_bench	bench_layout_mixed_scripts "ltr-rtl-digits/passed-on"	703403067
-tst_textlayout_bench	bench_layout_mixed_scripts "rtl-digits/limit"	845381993
-tst_textlayout_bench	bench_layout_mixed_scripts "rtl-digits/passed-on"	835201467
-tst_textlayout_bench	bench_layout_tab_dense_paragraph	915604771
-tst_textlayout_bench	bench_layout_tab_dense_paragraph_uncut	921274634
-tst_textlayout_bench	bench_layout_warm	660973
+tst_textlayout_bench	bench_layout_at_the_line_limit	417395223
+tst_textlayout_bench	bench_layout_at_the_paragraph_limit	725182216
+tst_textlayout_bench	bench_layout_cold	7219006
+tst_textlayout_bench	bench_layout_hostile_text "bidi-isolates"	768148281
+tst_textlayout_bench	bench_layout_hostile_text "emoji-pair"	338415126
+tst_textlayout_bench	bench_layout_hostile_text "emoji-repeated"	345772442
+tst_textlayout_bench	bench_layout_hostile_text "hangul-syllables"	1009331787
+tst_textlayout_bench	bench_layout_hostile_text "lri-repeated"	220461616
+tst_textlayout_bench	bench_layout_hostile_text "plane2-han"	5418158408
+tst_textlayout_bench	bench_layout_hostile_text "private-use-repeated"	3393797921
+tst_textlayout_bench	bench_layout_hostile_text "reference-han-kana"	912357485
+tst_textlayout_bench	bench_layout_hostile_text "samaritan"	12699245259
+tst_textlayout_bench	bench_layout_hostile_text "star-repeated"	252083163
+tst_textlayout_bench	bench_layout_hostile_text "zwj-emoji"	3144399838
+tst_textlayout_bench	bench_layout_mixed_scripts "han-kana/limit"	909597585
+tst_textlayout_bench	bench_layout_mixed_scripts "han-kana/passed-on"	893045531
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-arabic/limit"	911150627
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-arabic/passed-on"	901035135
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-greek/limit"	832693218
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-greek/passed-on"	822643504
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-han/limit"	860366240
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-han/passed-on"	848446621
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-hebrew/limit"	840941515
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-hebrew/passed-on"	830857545
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-only/limit"	624063145
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-only/passed-on"	624062244
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-symbol/limit"	414836380
+tst_textlayout_bench	bench_layout_mixed_scripts "latin-symbol/passed-on"	402651758
+tst_textlayout_bench	bench_layout_mixed_scripts "ltr-rtl-digits/limit"	711909593
+tst_textlayout_bench	bench_layout_mixed_scripts "ltr-rtl-digits/passed-on"	703086350
+tst_textlayout_bench	bench_layout_mixed_scripts "rtl-digits/limit"	844888555
+tst_textlayout_bench	bench_layout_mixed_scripts "rtl-digits/passed-on"	834838884
+tst_textlayout_bench	bench_layout_tab_dense_paragraph	915414111
+tst_textlayout_bench	bench_layout_tab_dense_paragraph_uncut	920954500
+tst_textlayout_bench	bench_layout_warm	639616
 tst_textlayout_bench	bench_layouts	70
 tst_textlayout_bench	bench_lines	71
 tst_textlayout_bench	bench_markerLayouts	70
-tst_textlayout_bench	bench_rects	8103
-tst_textlayout_bench	bench_stretchClass "astral-emoji"	171
-tst_textlayout_bench	bench_stretchClass "astral-han"	170
+tst_textlayout_bench	bench_rects	7479
+tst_textlayout_bench	bench_stretchClass "astral-emoji"	161
+tst_textlayout_bench	bench_stretchClass "astral-han"	161
 tst_textlayout_bench	bench_stretchClass "combining-mark"	166
-tst_textlayout_bench	bench_stretchClass "han"	166
-tst_textlayout_bench	bench_stretchClass "hebrew"	166
+tst_textlayout_bench	bench_stretchClass "han"	158
+tst_textlayout_bench	bench_stretchClass "hebrew"	156
 tst_textlayout_bench	bench_stretchClass "latin"	154
 tst_textlayout_bench	bench_strikes	71
+tst_textlayout_bench	bench_text_node_hostile_text "plane2-han"	105199144
 tst_textlayout_bench	bench_truncated	67
 tst_thumbprovider_bench	ThumbResponse_construct	1531
 tst_thumbprovider_bench	bucket	71
