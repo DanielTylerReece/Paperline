@@ -161,6 +161,11 @@ void hostileRows()
     QTest::newRow("private-use-repeated") << codePoints({0xE001}) << 65536;
     // Two emoji alternating (one Qt item of emoji), at their cut.
     QTest::newRow("emoji-pair") << codePoints({0x1F468, 0x1F469}) << 65536;
+    // Hangul syllables without a space: one word to Qt's layout (its Korean line-break tailoring).
+    QTest::newRow("hangul-syllables") << codePoints({0xAC00, 0xAC01}) << 262144;
+    // A script of the table whose font comes late in fallback order on the build host (Samaritan,
+    // one installed font): Qt searches the fallback fonts for each character, uncut.
+    QTest::newRow("samaritan") << codePoints({0x0800, 0x0801}) << 262144;
     // The reference: R3's costliest alternating-script row (bench_layout_mixed_scripts).
     QTest::newRow("reference-han-kana") << codePoints({0x4E2D, 0x304B}) << 65536;
 }
@@ -523,9 +528,11 @@ private slots:
 
     void bench_text_node_hostile_text_data()
     {
-        // The costliest row of bench_layout_hostile_text.
+        // The costliest rows of bench_layout_hostile_text: of G27's three (plane-2 Han), and of
+        // all (Samaritan, uncut).
         QTest::addColumn<QString>("pattern");
         QTest::newRow("plane2-han") << codePoints({0x20000, 0x2A6D6});
+        QTest::newRow("samaritan") << codePoints({0x0800, 0x0801});
     }
 
     void bench_text_node_hostile_text()

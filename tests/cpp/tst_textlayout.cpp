@@ -1113,6 +1113,47 @@ private slots:
         QCOMPARE(empty.layouts().at(0)->textOption().textDirection(), Qt::LayoutDirectionAuto);
     }
 
+    void hangul_without_spaces_is_one_word_as_qt_lays_it_out()
+    {
+        // G38: QTextLayout lays out Hangul as letters (Qt's HangulLineBreakTailoring, UAX #14
+        // LB27: Korean breaks at spaces), QTextBoundaryFinder as ideographs. Syllables without a
+        // space were one word to Qt's wrapping but none to the 1,024-unit word check, and Qt's
+        // word-boundary wrapping took 7-11 s for 262,144 of them. Such a stretch counts as one
+        // word: past 1,024 units the paragraph wraps anywhere.
+        const auto hangul = [](int count) {
+            QString s;
+            for (int i = 0; i < count; ++i) {
+                s += QChar(char16_t(0xAC00 + i % 64));
+            }
+            return s;
+        };
+        const auto laidOut = [](const QString &text) {
+            auto engine = std::make_unique<TextLayoutEngine>();
+            TextBlockDesc b = blockOf({paragraph(3, {{"", false, false}})});
+            b.paragraphs[0].runs[0].text = rust::String(text.toStdString());
+            engine->layout(b);
+            return engine;
+        };
+        const auto wrapOf = [&](const QString &text) {
+            return laidOut(text)->layouts().at(0)->textOption().wrapMode();
+        };
+        QCOMPARE(wrapOf(hangul(1024)), QTextOption::WrapAtWordBoundaryOrAnywhere);
+        QCOMPARE(wrapOf(hangul(1025)), QTextOption::WrapAnywhere);
+        QCOMPARE(wrapOf(QStringLiteral("lorem ") + hangul(1025)), QTextOption::WrapAnywhere);
+        // The same at the line: a word of 1,024 syllables goes to the next line whole, a longer
+        // one starts on the first.
+        const auto firstLineEnd = [&](int word) {
+            return laidOut(QStringLiteral("lorem ipsum ") + hangul(word))->lines().at(0).char_count;
+        };
+        QCOMPARE(firstLineEnd(1024), 12u);
+        QVERIFY(firstLineEnd(1025) > 12u);
+        // Korean with spaces keeps wrapping at them (positive controls), also next to other text.
+        QCOMPARE(
+            wrapOf((hangul(8) + u' ').repeated(400)), QTextOption::WrapAtWordBoundaryOrAnywhere);
+        QCOMPARE(wrapOf((hangul(8) + QStringLiteral(". abc ")).repeated(200)),
+            QTextOption::WrapAtWordBoundaryOrAnywhere);
+    }
+
     void checked_checkboxes_get_pl_renders_strike_bar()
     {
         // The bar export draws (pl-render's STRIKE_CENTRE 0.3 and STRIKE_HALF 0.025 of the size,
