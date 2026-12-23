@@ -326,6 +326,36 @@ macro_rules! cases {
                 },
             }
             // --- end g46 ---
+            // --- g39: backups in Settings ---
+            list_backup_folder => pl_device::backup::list_backup_folder {
+                // `list_backups`'s two verified backup folders (written here, as there), listed with
+                // whether the list was cut and whether the folder could be read: the same single
+                // read of the folder. Setup checks the listing, so a change of the receipt format
+                // fails loudly instead of measuring a fallback.
+                setup: {
+                    let dest = tempfile::tempdir().expect("bench folder");
+                    for (n, taken) in ["2023-11-14T22:13:20Z", "2023-11-14T22:13:21Z"].iter().enumerate() {
+                        let folder = dest.path().join(format!("rm2-20231114-22132{n}"));
+                        std::fs::create_dir_all(folder.join("files/etc")).expect("backup folder");
+                        std::fs::write(folder.join("files/etc/hosts"), b"127.0.0.1 localhost\n").expect("copy");
+                        let receipt = format!(
+                            "# Paperline tablet backup receipt (spec 11.4). Written once, never changed.\n\
+                             format = 1\nmodel = \"rm2\"\nsoftware = \"20261101120000\"\ntaken = \"{taken}\"\n\
+                             roots = [\"home/root\", \"etc\", \"usr/local\"]\nfiles = 15\nlinks = 1\n\
+                             bytes = 337045\nverified = true\nmismatches = []\n"
+                        );
+                        std::fs::write(folder.join("receipt.toml"), receipt).expect("receipt");
+                    }
+                    let listing = pl_device::backup::list_backup_folder(dest.path());
+                    assert!(
+                        listing.backups.len() == 2 && listing.backups.iter().all(|s| s.verified) && !listing.cut && !listing.unreadable,
+                        "receipts must parse: {listing:?}"
+                    );
+                    dest
+                },
+                run: |dest: &tempfile::TempDir| pl_device::backup::list_backup_folder(dest.path()),
+            }
+            // --- end g39 ---
         }
     };
 }
