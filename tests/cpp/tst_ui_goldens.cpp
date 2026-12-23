@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFileInfo>
 #include <QtCore/QHash>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QSet>
+#include <QtCore/QTimeZone>
 #include <QtGui/QColor>
 #include <QtGui/QCursor>
 #include <QtGui/QImage>
@@ -143,7 +146,10 @@ const QList<std::pair<QString, QStringList>> &sceneFamilies()
                 QStringLiteral("settings-backup-running"),
                 QStringLiteral("settings-backup-verified"),
                 QStringLiteral("settings-backup-incomplete"), QStringLiteral("settings-unpair"),
-                QStringLiteral("settings-filtered"), QStringLiteral("settings-minimum")}},
+                QStringLiteral("settings-filtered"), QStringLiteral("settings-minimum"),
+                QStringLiteral("settings-backups-list"),
+                QStringLiteral("settings-backups-unreadable"),
+                QStringLiteral("settings-backups-cut")}},
         {QStringLiteral("editor"),
             {QStringLiteral("editor-tray"), QStringLiteral("editor-rail"),
                 QStringLiteral("editor-focus"), QStringLiteral("editor-find"),
@@ -195,6 +201,29 @@ QString merged(const char *base, const char *extra)
         object.insert(it.key(), it.value());
     }
     return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+// One backup of the Settings backup list (G39 fix round 1), in the keys the device seam takes: the
+// model as its folder-name slug, `taken` in RFC 3339 UTC (shown in UTC: the scenes set TZ).
+QJsonObject backupRow(
+    const QString &taken, const char *model, qint64 bytes, bool approximate, bool verified)
+{
+    return QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("/nonexistent/paperline-backups/%1").arg(taken)},
+        {QStringLiteral("model"), QString::fromLatin1(model)}, {QStringLiteral("taken"), taken},
+        {QStringLiteral("bytes"), bytes}, {QStringLiteral("bytesApproximate"), approximate},
+        {QStringLiteral("verified"), verified}};
+}
+
+// kDeviceReady with a backup list: `rows` newest first, whether pl-device cut it at LIST_MAX, and
+// the list's message id. Byte counts stay JSON integers (the seam reads them as u64).
+QByteArray readyWithBackups(const QJsonArray &rows, bool cut, const char *message)
+{
+    QJsonObject object = QJsonDocument::fromJson(QByteArray(kDeviceReady)).object();
+    object.insert(QStringLiteral("backups"), rows);
+    object.insert(QStringLiteral("backupsCut"), cut);
+    object.insert(QStringLiteral("backupsMessage"), QString::fromLatin1(message));
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
 }
 
 rust::Str rustStr(const std::string &text)
@@ -1232,6 +1261,49 @@ class TestUiGoldens : public QObject
         });
         m_scenes.insert(
             QStringLiteral("settings-minimum"), [this] { return settingsScene(kMinimum, "{}"); });
+        // The Tablet card's backup list (spec §11.4, G39 fix round 1), scrolled to the top once
+        // the list shows the seam's state: `rows` rows, or the list's message when it has none.
+        const auto backups = [this](const QByteArray &deviceJson, int rows) {
+            return settingsScene(kWindow, deviceJson.constData(), [rows](QObject *s) {
+                const bool shown = QTest::qWaitFor(
+                    [s, rows] {
+                        QObject *list = find(s, QStringLiteral("backupRows"));
+                        QObject *message = find(s, QStringLiteral("backupsMessage"));
+                        return rows > 0
+                            ? list != nullptr && list->property("count").toInt() == rows
+                            : message != nullptr && message->property("visible").toBool();
+                    },
+                    kFrameMs);
+                return shown && reveal(s, QStringLiteral("backupList"));
+            });
+        };
+        // Newest first; one size the listing counted only in part, so it and the total say
+        // "at least"; one backup not verified.
+        m_scenes.insert(QStringLiteral("settings-backups-list"), [backups] {
+            const QJsonArray rows{backupRow(QStringLiteral("2025-12-31T09:10:00Z"), "paper-pro",
+                                      1288490189, false, true),
+                backupRow(QStringLiteral("2025-12-24T18:45:00Z"), "rm2", 734003200, true, false),
+                backupRow(QStringLiteral("2025-12-17T08:05:00Z"), "rm2", 1181116006, false, true),
+                backupRow(QStringLiteral("2025-11-30T20:30:00Z"), "rm1", 524288000, false, true)};
+            return backups(readyWithBackups(rows, false, ""), int(rows.size()));
+        });
+        // A backup folder that cannot be read, or a chosen one that is not there: the list's
+        // message, not "No backups yet.".
+        m_scenes.insert(QStringLiteral("settings-backups-unreadable"), [backups] {
+            return backups(readyWithBackups(QJsonArray(), false, "backupsUnreadable"), 0);
+        });
+        // pl-device's LIST_MAX (256) newest backups of a folder that holds more: every size
+        // exact, the total "at least".
+        m_scenes.insert(QStringLiteral("settings-backups-cut"), [backups] {
+            constexpr int kListMax = 256;
+            const QDateTime newest(QDate(2025, 12, 31), QTime(6, 0), QTimeZone::UTC);
+            QJsonArray rows;
+            for (int i = 0; i < kListMax; ++i) {
+                rows.append(backupRow(newest.addSecs(qint64(i) * -6 * 3600).toString(Qt::ISODate),
+                    "rm2", 1073741824 + qint64(i % 7) * 52428800, false, true));
+            }
+            return backups(readyWithBackups(rows, true, ""), kListMax);
+        });
 
         // editor
         m_scenes.insert(QStringLiteral("editor-tray"), [this] {
