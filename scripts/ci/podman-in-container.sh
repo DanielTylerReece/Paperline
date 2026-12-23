@@ -24,6 +24,9 @@ if [[ ${1:-} == --diagnose ]]; then
     shift
     "$@" 2>&1 < /dev/null || echo "(exit $?)"
   }
+  show "storage configs podman may read" sh -c 'for f in /etc/containers/storage.conf /usr/share/containers/storage.conf "$HOME/.config/containers/storage.conf" "${XDG_CONFIG_HOME:-/nonexistent}/containers/storage.conf"; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done; echo "--- CONTAINERS_STORAGE_CONF=${CONTAINERS_STORAGE_CONF-unset} HOME=$HOME"; ls -la /etc/containers /etc/containers/storage.conf.d 2>&1'
+  show "podman storage debug" sh -c 'podman --log-level=debug info 2>&1 | grep -i -E "storage|graph|driver|config" | head -40'
+  show "filesystem of /var/lib/containers" sh -c 'mkdir -p /var/lib/containers && stat -f -c %T /var/lib/containers'
   show "podman info" podman info
   show "containers" podman ps --all
   show "container events (names, exit codes)" podman events --stream=false
@@ -81,10 +84,13 @@ graphroot = "/var/lib/containers/storage"
 EOF
 # Read whole, then compared: `podman info | grep -q` could end podman with SIGPIPE, which pipefail reports.
 info=$(podman info --format '{{.Host.CgroupManager}} {{.Store.GraphDriverName}}')
-if [[ "$info" != "cgroupfs vfs" ]]; then
-  echo "podman-in-container: podman reports \"$info\", not \"cgroupfs vfs\"" >&2
+# vfs as configured above, or overlay if podman 6 does not read this storage.conf: e2e.yml mounts a volume at
+# /var/lib/containers, so overlay is not stacked on the job container's overlayfs either way.
+if [[ "$info" != "cgroupfs vfs" && "$info" != "cgroupfs overlay" ]]; then
+  echo "podman-in-container: podman reports \"$info\", not \"cgroupfs vfs\" or \"cgroupfs overlay\"" >&2
   exit 1
 fi
+echo "podman-in-container: $info"
 # The tests' own first engine call would pull with no deadline, so the image is pulled here, with one.
 pulled=0
 for attempt in 1 2 3; do

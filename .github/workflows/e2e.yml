@@ -42,6 +42,11 @@ jobs:
     container:
       image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
       options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+      # podman's storage on the runner's own filesystem, not the job container's overlayfs: overlay cannot stack on
+      # overlayfs (CI run 51375574087: "'overlay' is not supported over overlayfs"), and this anonymous volume works
+      # whichever storage driver podman settles on (scripts/ci/podman-in-container.sh accepts vfs or overlay).
+      volumes:
+        - /var/lib/containers
     steps:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
