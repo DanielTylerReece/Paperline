@@ -6,7 +6,7 @@
 # Both tools read a copy of compile_commands.json without the GCC-only flags clang rejects (Qt adds
 # -mno-direct-extern-access to every target that links it; clazy-standalone has no --removed-arg), and lint one file per
 # CPU this shell may use. A file's output is printed only when it has findings; clazy's whole output goes to
-# <build dir>/clazy.log.
+# <build dir>/clazy.log. Needs cargo (`cargo xtask gcc-only-flags`).
 set -euo pipefail
 (($# == 1)) || { echo "usage: scripts/check-cpp-lint.sh <build dir>" >&2; exit 2; }
 build=$1
@@ -22,9 +22,10 @@ if ((${#missing[@]} > 0)); then
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# The GCC-only flags, as GCC_ONLY in xtask/src/cpp_coverage.rs lists them; removed from `command` strings and from
-# `arguments` arrays alike.
-gcc_only=(-mno-direct-extern-access)
+# The GCC-only flags (`cargo xtask gcc-only-flags`: GCC_ONLY in xtask/src/cpp_coverage.rs, the one list of them),
+# removed from `command` strings and from `arguments` arrays alike.
+flags=$(cd "$root" && cargo xtask gcc-only-flags) || { echo "check-cpp-lint: cargo xtask gcc-only-flags failed" >&2; exit 2; }
+mapfile -t gcc_only <<<"$flags"
 edits=()
 for flag in "${gcc_only[@]}"; do
   edits+=(-e "s/ ${flag}\([ \"]\)/\1/g" -e "s/\"${flag}\", *//g")
