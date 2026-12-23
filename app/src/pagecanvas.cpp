@@ -30,6 +30,7 @@
 
 #include "canvasinput.h"
 #include "inkmaterial.h"
+#include "perfmarks.h"
 
 namespace {
 // Mirrors of logic::canvas (crates/pl-logic/src/logic/canvas.rs); tst_pagecanvas pins them against
@@ -420,6 +421,11 @@ void PageCanvas::setSessionId(quint64 id)
     }
     m_sessionId = id;
     m_backend = paperline::bridge::canvas_backend_for(id);
+    // F2a: the new session's viewport is marked afresh.
+    m_perfEpoch = UINT64_MAX;
+    m_perfPage = UINT32_MAX;
+    m_perfLevel = 0;
+    m_perfAnyPage = false;
     if (m_visibleState) {
         m_backend->set_visible(true);
     }
@@ -1140,6 +1146,29 @@ QSGNode *PageCanvas::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     layoutTiles();
     replaced.clear();
     syncInk();
+    // Task F2a: viewport_any and viewport_sharp land on the swap that shows what take_tiles and
+    // take_ink just handed over.
+    if (paperline::PerfMarks::enabled()) {
+        const auto vs = m_backend->viewport_state();
+        if (vs.epoch != m_perfEpoch) {
+            m_perfEpoch = vs.epoch;
+            m_perfLevel = 0;
+        }
+        if (vs.page != m_perfPage) {
+            m_perfPage = vs.page;
+            m_perfAnyPage = false;
+        }
+        if (vs.level >= 1 && !m_perfAnyPage) {
+            m_perfAnyPage = true;
+            paperline::PerfMarks::markAtNextSwap(
+                window(), paperline::PerfMarks::ViewportAny, vs.page);
+        }
+        if (vs.level == 2 && m_perfLevel < 2) {
+            paperline::PerfMarks::markAtNextSwap(
+                window(), paperline::PerfMarks::ViewportSharp, vs.page);
+        }
+        m_perfLevel = vs.level;
+    }
     if (m_anchorsDirty.exchange(false)) {
         applyAnchors();
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! C++-facing core functions: start and stop, window persistence (E10 uses them from
-//! `windows.cpp`), the font directory, and the test seams.
+//! `windows.cpp`), the font directory, the performance marks (F2a) and the test seams.
 use std::time::Duration;
 
 use crate::app_core::{self, Core, CoreConfig, seams};
@@ -26,6 +26,14 @@ mod ffi {
         other: u64,
     }
 
+    /// The latest occurrence of a mark (`perf_last`).
+    #[namespace = "paperline::bridge"]
+    struct PerfLast {
+        t_ns: u64,
+        arg: i64,
+        seen: bool,
+    }
+
     /// What `core_start` returns.
     #[namespace = "paperline::bridge"]
     struct CoreStartResult {
@@ -45,6 +53,17 @@ mod ffi {
         #[allow(clippy::ptr_arg)]
         fn core_set_open_documents(doc_ids: &Vec<String>);
         fn core_font_dir() -> String;
+        /// Performance marks (Task F2a): opens the PAPERLINE_PERF_MARKS sink once and records `main`; true when on.
+        fn perf_init() -> bool;
+        fn perf_enabled() -> bool;
+        /// Records mark `mark` (a `logic::perf::Mark` code; an unknown code records nothing) with `arg`.
+        fn perf_mark(mark: u8, arg: i64);
+        fn perf_frame(window: u32, sync_ns: u32, gui_ns: u32, render_ns: u32);
+        fn perf_last(mark: u8) -> PerfLast;
+        /// Writes everything queued; false when marks are off or the writer did not answer in time.
+        fn perf_flush(timeout_ms: u32) -> bool;
+        /// Nanoseconds on the marks clock; 0 when marks are off.
+        fn perf_now_ns() -> u64;
         fn seam_enabled() -> bool;
         fn seam_library(seed: u64, notebooks: u32, pdfs: u32, epubs: u32, folders: u32) -> bool;
         fn seam_sync_status(json: &str) -> bool;
@@ -189,6 +208,47 @@ fn core_font_dir() -> String {
 
 fn seam_enabled() -> bool {
     cfg!(feature = "test-seams")
+}
+
+fn perf_init() -> bool {
+    app_core::perf::init()
+}
+
+fn perf_enabled() -> bool {
+    app_core::perf::enabled()
+}
+
+fn perf_mark(mark: u8, arg: i64) {
+    if let Some(m) = crate::logic::perf::Mark::from_code(mark) {
+        app_core::perf::mark(m, arg);
+    }
+}
+
+fn perf_frame(window: u32, sync_ns: u32, gui_ns: u32, render_ns: u32) {
+    app_core::perf::frame(window, sync_ns, gui_ns, render_ns);
+}
+
+fn perf_last(mark: u8) -> ffi::PerfLast {
+    match crate::logic::perf::Mark::from_code(mark).and_then(app_core::perf::last) {
+        Some((t_ns, arg)) => ffi::PerfLast {
+            t_ns,
+            arg,
+            seen: true,
+        },
+        None => ffi::PerfLast {
+            t_ns: 0,
+            arg: 0,
+            seen: false,
+        },
+    }
+}
+
+fn perf_flush(timeout_ms: u32) -> bool {
+    app_core::perf::flush(Duration::from_millis(u64::from(timeout_ms)))
+}
+
+fn perf_now_ns() -> u64 {
+    app_core::perf::now_ns()
 }
 
 #[cfg(feature = "test-seams")]

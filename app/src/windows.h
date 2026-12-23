@@ -82,4 +82,6 @@ private:
     BridgeInstances *m_instances = nullptr;
     QPointer<QQmlComponent> m_component;
     QHash<QString, QPointer<QQuickWindow>> m_open;
+    // Performance marks (Task F2a): document windows are numbered from 1 in creation order.
+    quint32 m_perfWindowCount = 0;
 };

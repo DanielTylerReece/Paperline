@@ -8,6 +8,7 @@
 //! expectation that becomes unfulfilled there could not be removed.
 pub(crate) mod fonts;
 pub(crate) mod logging;
+pub(crate) mod perf;
 pub(crate) mod pools;
 pub(crate) mod render_router;
 pub(crate) mod seams;
@@ -306,7 +307,19 @@ impl Core {
     /// pool, runtime. Idempotent. One step has no limit of its own: `SettingsHandle::stop` waits for
     /// the actor's last apply and save, which ends at once unless the kernel holds the write (a
     /// network home folder that stopped answering); the exit then waits for it, as a save would.
+    /// First, before anything stops, the engine's transport counts go to the log (F-CR9: the end-to-end tests read
+    /// them; counts only).
     pub(crate) fn shutdown(&self, budget: Duration) {
+        if let Some(handle) = self.sync.handle() {
+            let c = handle.transport_counts();
+            tracing::info!(
+                get = c.get,
+                post_token = c.post_token,
+                ws_upgrade = c.ws_upgrade,
+                other = c.other,
+                "transport counts at shutdown"
+            );
+        }
         self.sync.shutdown();
         self.settings.flush(budget / 2);
         self.settings.stop();
@@ -527,5 +540,94 @@ mod tests {
         .unwrap();
         assert_eq!(second.device_id, id);
         second.shutdown(Duration::from_millis(500));
+    }
+
+    /// A `MakeWriter` over a shared buffer, for a scoped subscriber.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The events with message `message` that `f` logs on this thread, as the log's JSON objects.
+    fn events_of(message: &str, f: impl FnOnce()) -> Vec<serde_json::Value> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        tracing::subscriber::with_default(tracing_subscriber::Registry::default().with(layer), f);
+        let text = String::from_utf8(lock(&captured.0).clone()).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["fields"]["message"] == message)
+            .collect()
+    }
+
+    fn started_core(root: &std::path::Path) -> Arc<Core> {
+        let core = Core::start(CoreConfig {
+            root: Some(root.to_owned()),
+            font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+            memory_keyring: true,
+        })
+        .unwrap();
+        let start = Instant::now();
+        while core.secrets.get().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the keyring never answered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core
+    }
+
+    #[test]
+    fn shutdown_logs_the_engines_transport_counts_once_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        let core = started_core(root.path());
+        // A closed loopback port; the engine is never paired, so it sends nothing (as sync_hub's tests do).
+        core.settings.set_str("server.kind", "rmfakecloud");
+        core.settings.set_str("server.url", "http://127.0.0.1:9/");
+        core.sync.restart(&core);
+        assert!(
+            core.sync.handle().is_some(),
+            "a configured server starts an engine"
+        );
+        let events = events_of("transport counts at shutdown", || {
+            core.shutdown(Duration::from_millis(500));
+            core.shutdown(Duration::from_millis(500)); // idempotent: the engine is gone
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event["level"], "INFO");
+        for field in ["get", "post_token", "ws_upgrade", "other"] {
+            assert_eq!(event["fields"][field], 0, "{field}: {event}");
+        }
+        assert_eq!(
+            event["fields"].as_object().map(serde_json::Map::len),
+            Some(5),
+            "the message and the four counts only: {event}"
+        );
+    }
+
+    #[test]
+    fn a_core_that_never_ran_an_engine_logs_no_transport_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let core = started_core(root.path());
+        assert!(core.sync.handle().is_none());
+        let events = events_of("transport counts at shutdown", || {
+            core.shutdown(Duration::from_millis(500));
+        });
+        assert!(events.is_empty(), "{events:?}");
     }
 }

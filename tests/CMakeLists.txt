@@ -104,6 +104,8 @@ target_link_libraries(tst_portaltheme PRIVATE Qt::DBus)
 # It also runs the app itself: main.cpp runs the guard (G54 fix round 1, review M2).
 target_compile_definitions(tst_portaltheme PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
 add_dependencies(tst_portaltheme paperline)
+paperline_qt_test(tst_perfmarks GPU)              # F2a
+paperline_qt_test(tst_perfmarks_bench BENCH)      # F2a
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,

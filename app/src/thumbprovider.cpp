@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "paperline/thumb_sink.h"
+#include "perfmarks.h"
 #include "pl_bridge/src/thumbs.cxxqt.h"
 
 namespace {
@@ -17,13 +18,15 @@ namespace {
 constexpr std::uint32_t kMaxSide = 16384;
 
 // Posts `finished` once (queued: the engine connects to it only after requestImageResponse
-// returns). The caller holds state.mutex.
+// returns). The caller holds state.mutex. Every path that finishes a response (image, error,
+// cancel) comes here once, so the performance marks count one finish per request (Task F2a).
 void postFinishedLocked(ThumbState &state)
 {
     if (state.finishedPosted) {
         return;
     }
     state.finishedPosted = true;
+    paperline::PerfMarks::thumbFinished();
     if (state.response != nullptr) {
         QMetaObject::invokeMethod(
             state.response, &QQuickImageResponse::finished, Qt::QueuedConnection);
@@ -106,6 +109,7 @@ int ThumbnailProvider::bucket(int width)
 QQuickImageResponse *ThumbnailProvider::requestImageResponse(
     const QString &id, const QSize &requestedSize)
 {
+    paperline::PerfMarks::thumbRequested();
     QString request = id;
     std::uint32_t width = 0;
     if (requestedSize.width() > 0) {
@@ -135,6 +139,12 @@ ThumbResponse::~ThumbResponse()
 {
     QMutexLocker lock(&m_state->mutex);
     m_state->response = nullptr;
+    // Deleted before it finished (the engine going away): it counts as finished for the
+    // performance marks, and a late delivery is dropped as it would be after a cancel.
+    if (!m_state->finishedPosted) {
+        m_state->finishedPosted = true;
+        paperline::PerfMarks::thumbFinished();
+    }
 }
 
 QQuickTextureFactory *ThumbResponse::textureFactory() const

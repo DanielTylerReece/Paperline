@@ -31,7 +31,7 @@ qt_add_qml_module(paperline_ui
   SOURCES
     src/bridgeinstances.h src/bridgeinstances.cpp src/canvasinput.h src/canvasinput.cpp
     src/inkmaterial.h src/inkmaterial.cpp src/pagecanvas.h src/pagecanvas.cpp src/textlayout.h src/textlayout.cpp
-    src/singleinstance.h src/singleinstance.cpp
+    src/perfmarks.h src/perfmarks.cpp src/singleinstance.h src/singleinstance.cpp
     src/thumbprovider.h src/thumbprovider.cpp src/tilecache.h src/tilecache.cpp src/windows.h src/windows.cpp
   IMPORT_PATH ${PAPERLINE_BRIDGE_TOOLING_DIR}
 )

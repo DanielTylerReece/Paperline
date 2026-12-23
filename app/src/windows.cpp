@@ -17,6 +17,7 @@
 
 #include "bridgeinstances.h"
 #include "paperline/instance_singleton.h"
+#include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "pl_bridge/src/sync_status.cxxqt.h"
 
@@ -148,6 +149,9 @@ void WindowManager::openDocument(const QString &docId)
             sync->windowFocused();
         }
     });
+    // Before the first frame, so every frame of the window is timed (inert without
+    // PAPERLINE_PERF_MARKS).
+    paperline::PerfMarks::attach(window, ++m_perfWindowCount);
     window->show();
 }
 

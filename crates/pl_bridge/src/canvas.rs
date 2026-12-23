@@ -8,6 +8,8 @@
 //! epoch), and `updatePaintNode` only takes what is ready. Typed text (Task E12): the ink job also
 //! builds the page's text block (`logic::textstyle::block_of`), `text_block` hands it to the Qt
 //! layout and `set_text_lines` keeps the layout's lines and anchor positions for export.
+//! Performance marks (Task F2a): a `ViewportTracker` counts the visible tiles and the ink handed
+//! over against each viewport epoch, and `viewport_state` reports it to `PageCanvas`.
 #[cxx_qt::bridge]
 mod ffi {
     /// A tile ready to upload. `handle` names its pixels for `take_tile_buffer`.
@@ -295,6 +297,7 @@ use crate::logic::canvas::{
     TEMPLATE_VERTEX_BUDGET, asset_file, extended_tiles, needs_per_stroke, stroke_starts,
     template_mesh, template_vertices,
 };
+use crate::logic::perf::{Mark, ViewportTracker};
 use crate::logic::textstyle::{
     ANCHOR_NOT_FOUND, ANCHOR_UNRESOLVED, AnchorRequest, Block, DEFAULT_WIDTH, MAX_ANCHOR_REQUESTS,
     MAX_ANCHORS, block_of, face_of,
@@ -545,6 +548,9 @@ struct InkFrame {
     /// `text`'s identity for `text_stamp`: from [`TEXT_STAMP`], kept while a later job of the page
     /// builds an equal block (0 without one).
     text_stamp: u64,
+    /// The ink job generation that published it (`Shared::publish` sets it; F2a's viewport
+    /// tracker settles the ink only on the latest job's frame).
+    job: u64,
 }
 
 impl InkFrame {
@@ -560,6 +566,7 @@ impl InkFrame {
             starts: Vec::new(),
             text: None,
             text_stamp: 0,
+            job: 0,
         }
     }
 
@@ -588,6 +595,11 @@ impl InkFrame {
 /// window closed and opened on the same session, a recreated item) therefore takes its epochs from
 /// here, above any epoch a canvas set before, instead of starting at 1 again.
 static PAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Viewport-tracker epochs of every canvas (Task F2a), from one rising counter, never 0:
+/// `PageCanvas` counts completion afresh whenever the epoch it reads changes, also across a
+/// backend made again.
+static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Identities of text blocks (E12 `text_stamp`), from one rising counter, never 0.
 static TEXT_STAMP: AtomicU64 = AtomicU64::new(0);
@@ -687,8 +699,9 @@ impl Shared {
 
     /// Publishes `frame` unless a newer job started since `epoch` (checked under the frame lock, so
     /// an older job can never overwrite a newer one).
-    fn publish(&self, frame: InkFrame, epoch: u64, error: Option<&'static str>) -> bool {
+    fn publish(&self, mut frame: InkFrame, epoch: u64, error: Option<&'static str>) -> bool {
         let page = frame.page;
+        frame.job = epoch;
         {
             let mut slot = lock(&self.frame);
             if self.ink_epoch.load(Ordering::Acquire) != epoch {
@@ -889,6 +902,12 @@ struct CanvasBackend {
     resend: bool,
     next_mesh_id: u64,
     visible: bool,
+    /// How much of the visible viewport is handed over (Task F2a, `viewport_state`).
+    tracker: ViewportTracker,
+    /// The generation of the latest ink job started (`start_ink`), and that of the frame
+    /// `take_ink` last handed over: the visible ink is outstanding while the second is behind.
+    ink_wanted: u64,
+    ink_taken: u64,
 }
 
 fn canvas_backend_for(session_id: u64) -> Box<CanvasBackend> {
@@ -965,6 +984,9 @@ impl CanvasBackend {
             resend: false,
             next_mesh_id: 1,
             visible: false,
+            tracker: ViewportTracker::new(),
+            ink_wanted: 0,
+            ink_taken: 0,
         }
     }
 
@@ -1038,21 +1060,34 @@ impl CanvasBackend {
                 || zoom_dpr * RETESSELLATE_FACTOR < self.built_zoom);
         // New descriptions, Methods templates or hidden bits (pages_changed) change the ink job's
         // result; moved find highlights alone do not.
-        if page_changed || inputs_changed || zoom_moved {
+        let ink_started = page_changed || inputs_changed || zoom_moved;
+        if ink_started {
             self.start_ink(&link, page, zoom_dpr);
         }
         let level = match (settled, self.level) {
             (false, Some(kept)) => kept,
             _ => level_for(zoom_dpr),
         };
-        let view_changed =
-            pdf_changed || self.view != Some(view) || self.level != Some(level) || stale;
+        let view_moved = self.view != Some(view);
+        let view_changed = pdf_changed || view_moved || self.level != Some(level) || stale;
         self.view = Some(view);
         self.level = Some(level);
+        if view_moved {
+            // F2a: one relaxed load when the marks are off.
+            app_core::perf::mark(Mark::Viewport, (zoom * 1000.0).round() as i64);
+        }
+        // F2a: a new plan or a new ink job is a new viewport epoch.
+        let track = view_changed || ink_started;
         let (Some(desc), Some(pdf_page)) = (desc, pdf_page) else {
+            if track {
+                self.track_viewport(page, 0, &[]); // no PDF page: no tiles, only ink
+            }
             return;
         };
         if !self.document_visible() {
+            if track {
+                self.track_viewport(page, 0, &[]); // the document layer is hidden: no tiles
+            }
             return;
         }
         // GPU scaling while a gesture runs (spec §8.3): the plan stays at the kept level.
@@ -1092,6 +1127,9 @@ impl CanvasBackend {
                 .retain(|t| t.0 == level && keep.contains(&(t.1, t.2)));
             self.requested
                 .retain(|t, _| t.0 == level && keep.contains(&(t.1, t.2)));
+        }
+        if track {
+            self.track_viewport(page, plan.level, &plan.visible);
         }
         let now = Instant::now();
         let missing = self.missing(pdf_page, plan.level, &plan.visible);
@@ -1244,10 +1282,30 @@ impl CanvasBackend {
         }
     }
 
+    /// Starts a viewport epoch (Task F2a): `visible` are the visible tiles of `page` at `level`
+    /// the plan wants (none without a document layer). Those PageCanvas already holds count as
+    /// handed over; the ink is outstanding until the latest ink job's frame is handed over.
+    /// O(visible tiles).
+    fn track_viewport(&mut self, page: u32, level: i8, visible: &[(u16, u16)]) {
+        let tiles: Vec<(u32, i8, u16, u16)> = visible
+            .iter()
+            .map(|&(tx, ty)| (page, level, tx, ty))
+            .collect();
+        let epoch = VIEW_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tracker
+            .begin(epoch, page, &tiles, self.ink_taken < self.ink_wanted);
+        for &(tx, ty) in visible {
+            if self.delivered.contains(&(level, tx, ty)) {
+                self.tracker.tile_delivered(page, level, tx, ty);
+            }
+        }
+    }
+
     /// Starts the ink job of `page` on the interactive pool; an older job stops at its next check.
     fn start_ink(&mut self, link: &Arc<SessionLink>, page: u32, zoom_dpr: f32) {
         let epoch = self.shared.ink_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.built_zoom = zoom_dpr;
+        self.ink_wanted = epoch;
         let Some(core) = app_core::current() else {
             return;
         };
@@ -1294,6 +1352,7 @@ impl CanvasBackend {
             });
             self.uploading.insert(handle, buf);
             self.delivered.insert((key.level, key.tx, key.ty));
+            self.tracker.tile_delivered(page, key.level, key.tx, key.ty);
         }
         out
     }
@@ -1373,6 +1432,15 @@ impl CanvasBackend {
                     per_stroke: frame.starts.get(i).is_some_and(Option::is_some),
                 });
             }
+        }
+        // F2a: the meshes are the current page's (`current_frame`); the latest job's frame
+        // settles the visible ink, an older one handed over again (device loss) does not.
+        if out.iter().any(|r| !r.removed) {
+            self.tracker.ink_delivered(frame.page);
+        }
+        if frame.job >= self.ink_wanted {
+            self.ink_taken = frame.job;
+            self.tracker.ink_settled();
         }
         out
     }
@@ -1717,19 +1785,25 @@ impl CanvasBackend {
         self.uploading.clear();
         self.delivered.clear();
         self.requested.clear();
-        if let Some(v) = self.view.take() {
-            self.set_viewport(v.page, v.x, v.y, v.w, v.h, v.zoom, v.dpr, true);
-        }
         // The images' pixels went to textures that are gone: decode them again (a new job, whose
-        // ink comes from the mesh cache).
+        // ink comes from the mesh cache). Started before the viewport is applied again, so the
+        // new viewport epoch waits for that job's frame (F2a); the job does not depend on it.
         self.shared.images_lost.store(true, Ordering::Release);
         if let (Some(link), Some(page)) = (self.link.clone(), self.page) {
             self.start_ink(&link, page, self.built_zoom);
         }
+        if let Some(v) = self.view.take() {
+            self.set_viewport(v.page, v.x, v.y, v.w, v.h, v.zoom, v.dpr, true);
+        }
     }
 
     fn viewport_state(&self) -> ViewportStatePod {
-        ViewportStatePod::default()
+        let s = self.tracker.state();
+        ViewportStatePod {
+            epoch: s.epoch,
+            page: s.page,
+            level: s.level,
+        }
     }
 }
 
@@ -2415,6 +2489,7 @@ mod tests {
             anchors: vec![-1; n],
             text: None,
             text_stamp: 0,
+            job: 0,
         }
     }
 
@@ -2883,6 +2958,178 @@ mod tests {
             "",
             "a good job clears the page's ink error"
         );
+    }
+
+    // --- viewport completion (Task F2a)
+
+    fn tile_at(page: u32, level: i8, tx: u16, ty: u16, epoch: u64) -> RenderEvent {
+        RenderEvent::Tile {
+            key: TileKey {
+                doc: DocKey(1),
+                page,
+                level,
+                tx,
+                ty,
+            },
+            buf: test_buffer(64),
+            epoch,
+        }
+    }
+
+    /// A session link of `pages` notebook pages: no PDF behind them, so no tiles, only ink.
+    fn note_link(pages: u32) -> Arc<SessionLink> {
+        let link = Arc::new(SessionLink::new(1, DocId(uuid::Uuid::nil()), DocKey(1)));
+        link.pages.store(Arc::new(
+            (0..pages)
+                .map(|i| PageDescriptor {
+                    geometry: PageGeometry::note(1404.0, 1872.0),
+                    background: Background::None,
+                    ..pdf_page(i)
+                })
+                .collect(),
+        ));
+        link
+    }
+
+    /// `pdf_link` with the PDF's Info, so tiles are planned (the planner plans none before Info).
+    fn pdf_link_with_info(pages: u32) -> Arc<SessionLink> {
+        let link = pdf_link(pages);
+        let page = PdfPageBox {
+            crop_w_pt: 612.0,
+            crop_h_pt: 792.0,
+            rotate: 0,
+        };
+        link.pdf_info.store(Some(Arc::new(pl_render::geom::PdfInfo {
+            pages: vec![page; usize::try_from(pages).unwrap()],
+        })));
+        link
+    }
+
+    /// `viewport_state` as `(epoch, page, level)`.
+    fn drawn(b: &CanvasBackend) -> (u64, u32, u8) {
+        let s = b.viewport_state();
+        (s.epoch, s.page, s.level)
+    }
+
+    /// Hands over every tile `set_viewport` asked for (the render pool's answer, then `take_tiles`).
+    fn answer_requests(b: &mut CanvasBackend, page: u32) -> usize {
+        let epoch = b.shared.epoch.load(Ordering::Acquire);
+        let wanted: Vec<(i8, u16, u16)> = b.requested.keys().copied().collect();
+        for &(level, tx, ty) in &wanted {
+            b.shared.on_render(tile_at(page, level, tx, ty, epoch));
+        }
+        b.take_tiles(u32::MAX).len()
+    }
+
+    /// Publishes a one-mesh frame of `page` as the latest ink job's, then hands it over.
+    fn answer_ink(b: &mut CanvasBackend, page: u32) {
+        let job = b.shared.ink_epoch.load(Ordering::Acquire);
+        let ink = page_ink(vec![mesh(0, InkClass::Capsule, Blend::Normal)]);
+        assert!(b.shared.publish(frame(page, ink, vec![true]), job, None));
+        assert!(b.take_ink().iter().any(|r| !r.removed));
+    }
+
+    #[test]
+    fn the_viewport_is_drawn_once_every_visible_tile_and_the_latest_ink_were_handed_over() {
+        let link = pdf_link_with_info(2);
+        let mut b = backend(&link);
+        assert_eq!(drawn(&b), (0, 0, 0), "nothing yet");
+        view(&mut b, 0);
+        let (first, page, level) = drawn(&b);
+        assert_eq!((page, level), (0, 0));
+        assert!(first > 0);
+        let wanted: Vec<(i8, u16, u16)> = b.requested.keys().copied().collect();
+        assert!(wanted.len() >= 2, "{wanted:?}");
+        let epoch = b.shared.epoch.load(Ordering::Acquire);
+        let (level, tx, ty) = wanted[0];
+        b.shared.on_render(tile_at(0, level, tx, ty, epoch));
+        assert_eq!(b.take_tiles(8).len(), 1);
+        assert_eq!(drawn(&b), (first, 0, 1), "something of the page is drawn");
+        for &(level, tx, ty) in &wanted[1..] {
+            b.shared.on_render(tile_at(0, level, tx, ty, epoch));
+        }
+        assert_eq!(b.take_tiles(u32::MAX).len(), wanted.len() - 1);
+        assert_eq!(
+            drawn(&b),
+            (first, 0, 1),
+            "every tile, but the ink job has not answered"
+        );
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b), (first, 0, 2));
+        // A pan over tiles already handed over: a new epoch, drawn at once (PageCanvas keeps them).
+        b.set_viewport(0, -299.0, 0.0, 600.0, 800.0, 1.0, 1.0, true);
+        let panned = drawn(&b);
+        assert!(panned.0 > first);
+        assert_eq!((panned.1, panned.2), (0, 2));
+        // An unchanged viewport is no new epoch.
+        b.set_viewport(0, -299.0, 0.0, 600.0, 800.0, 1.0, 1.0, true);
+        assert_eq!(drawn(&b), panned);
+        // A zoom: tiles of another level are wanted; the page still shows something.
+        b.set_viewport(0, -100.0, 0.0, 200.0, 260.0, 3.0, 1.0, true);
+        let zoomed = drawn(&b);
+        assert!(zoomed.0 > panned.0);
+        assert_eq!((zoomed.1, zoomed.2), (0, 1));
+        // A page turn: nothing of the new page yet.
+        view(&mut b, 1);
+        let (_, page, level) = drawn(&b);
+        assert_eq!((page, level), (1, 0));
+        assert!(answer_requests(&mut b, 1) > 0);
+        answer_ink(&mut b, 1);
+        assert_eq!(drawn(&b).2, 2);
+    }
+
+    #[test]
+    fn a_page_without_tiles_is_drawn_once_its_ink_is_handed_over() {
+        let link = note_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        assert!(b.requested.is_empty(), "a notebook page has no tiles");
+        let (epoch, page, level) = drawn(&b);
+        assert!(epoch > 0);
+        assert_eq!((page, level), (0, 0), "its ink job runs");
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b), (epoch, 0, 2));
+    }
+
+    #[test]
+    fn only_the_latest_ink_jobs_frame_settles_the_ink_after_a_device_loss() {
+        let link = note_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b).2, 2);
+        // Every texture is gone: a new ink job runs, and take_ink hands the old frame over again meanwhile.
+        b.invalidate_gpu();
+        assert_eq!(drawn(&b).2, 1, "the meshes are being handed over again");
+        assert!(b.take_ink().iter().any(|r| !r.removed));
+        assert_eq!(
+            drawn(&b).2,
+            1,
+            "the older job's frame does not settle the ink"
+        );
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b).2, 2);
+    }
+
+    #[test]
+    fn every_viewport_change_is_marked_with_its_zoom_when_marks_are_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marks.jsonl");
+        assert!(crate::app_core::perf::init_at(&path));
+        let link = pdf_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        view(&mut b, 0); // unchanged: no mark
+        b.set_viewport(0, -100.0, 0.0, 200.0, 260.0, 2.5, 1.0, false);
+        assert!(crate::app_core::perf::flush(Duration::from_secs(5)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let marks: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("\"m\":\"viewport\""))
+            .collect();
+        assert_eq!(marks.len(), 2, "{text}");
+        assert!(marks[0].ends_with("\"a\":1000}"), "{text}");
+        assert!(marks[1].ends_with("\"a\":2500}"), "{text}");
     }
 
     /// One page's text from the render pool (`PageText` has no public constructor).

@@ -18,6 +18,7 @@
 #include <QtCore/QtLogging>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtGui/QWindow>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/qqmlextensionplugin.h>
@@ -29,6 +30,7 @@
 #include <string>
 
 #include "bridgeinstances.h"
+#include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "pl_bridge/src/library.cxxqt.h"
 #include "pl_bridge/src/settings.cxxqt.h"
@@ -171,6 +173,12 @@ Window {
 
 int main(int argc, char *argv[])
 {
+    // Task F2a: the performance marks clock starts here, so `main` is time zero. Inert unless
+    // PAPERLINE_PERF_MARKS names a file; one that cannot be created leaves the marks off.
+    const bool perfOn = paperline::bridge::perf_init();
+    if (qEnvironmentVariableIsSet("PAPERLINE_PERF_MARKS") && !perfOn) {
+        std::fputs("paperline: PAPERLINE_PERF_MARKS: cannot create the file\n", stderr);
+    }
     // G54: file and folder dialogs are the desktop's own, through the XDG desktop portal, unless
     // the user chose a platform theme or this is no desktop session (portaltheme.h). Qt picks the
     // theme while the QGuiApplication is constructed
@@ -296,6 +304,17 @@ int main(int argc, char *argv[])
             armSmoke(engine);
         }
         engine.loadFromModule("Paperline", "Main");
+        // F2a: the library window is window 0; attached before its first frame (the loop has not
+        // run yet).
+        if (paperline::PerfMarks::enabled()) {
+            if (auto *library = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))) {
+                paperline::PerfMarks::attach(library, 0);
+                if (const QScreen *screen = library->screen()) {
+                    paperline::PerfMarks::mark(
+                        paperline::PerfMarks::Screen, qRound64(screen->refreshRate() * 1000.0));
+                }
+            }
+        }
         QObject::connect(&guard, &paperline::SingleInstance::raiseRequested, &engine, [&engine] {
             if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().value(0))) {
                 window->show();
@@ -309,6 +328,9 @@ int main(int argc, char *argv[])
         }
         QObject::connect(&app, &QCoreApplication::aboutToQuit, &windows, &WindowManager::saveAll);
         result = QGuiApplication::exec();
+        // F2a: no frame follows; everything marked so far is written before the teardown.
+        paperline::PerfMarks::mark(paperline::PerfMarks::Quit);
+        paperline::bridge::perf_flush(2000);
     } // windows, engine and singletons are destroyed here, still under the smoke message handler
 
     paperline::bridge::core_shutdown(); // P23
