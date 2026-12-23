@@ -62,7 +62,17 @@ pub(crate) struct Job {
     pub(crate) kind: JobKind,
 }
 
-/// Three latest-wins FIFO lanes, served Visible, then Prefetch, then Thumbnail.
+impl Job {
+    /// The highest view epoch under which this job is still current: its own epoch, or
+    /// `u64::MAX` for `None` (never stale; `Some(u64::MAX)` never goes stale either). Of two jobs,
+    /// the one that ranks higher goes stale no earlier than the other.
+    fn fresh_until(&self) -> u64 {
+        self.epoch.unwrap_or(u64::MAX)
+    }
+}
+
+/// Three latest-wins FIFO lanes, served Visible, then Prefetch, then Thumbnail; a request made
+/// under an older epoch never replaces a waiting newer one.
 #[derive(Default)]
 pub(crate) struct JobQueue {
     lanes: [VecDeque<Job>; 3],
@@ -75,11 +85,18 @@ impl JobQueue {
         JobQueue::default()
     }
 
-    /// Adds or replaces (latest wins); returns `true` when a full lane dropped its oldest job.
+    /// Adds or replaces (latest wins unless older); returns `true` when a full lane dropped its
+    /// oldest job.
     ///
     /// A job with the same `doc`, `page` and [`JobKind::tag`] already waiting in the lane is
     /// overwritten in place: the newer payload wins and keeps the older one's queue position, so a
-    /// page asked for repeatedly is not starved.
+    /// page asked for repeatedly is not starved. Unless `job` was made under an older epoch than
+    /// the waiting one ([`Job::fresh_until`] ranks `None` above every epoch): then `job` is
+    /// discarded and the waiting job stays, because replacing it would lose the newer request. For
+    /// canvas tiles and text the worker would then also drop the older job as stale, so neither is
+    /// answered; a find's epochs are never raised in the registry, so an older search would run
+    /// with its old needle instead. Neither a replacement nor that discard is a capacity drop: both
+    /// return `false`.
     pub(crate) fn push(&mut self, job: Job) -> bool {
         let Some(lane) = self.lanes.get_mut(job.priority as usize) else {
             return false;
@@ -89,7 +106,9 @@ impl JobQueue {
             .iter_mut()
             .find(|j| j.doc == job.doc && j.page == job.page && j.kind.tag() == tag)
         {
-            *slot = job;
+            if job.fresh_until() >= slot.fresh_until() {
+                *slot = job;
+            }
             return false;
         }
         let mut dropped = false;
@@ -204,6 +223,14 @@ mod tests {
                 level: 0,
                 tiles: vec![(tile, 0)],
             },
+        }
+    }
+
+    /// A Visible tile job of document 1, page 0, under `epoch` (`None`: never stale).
+    fn page0(epoch: Option<u64>, tile: u16) -> Job {
+        Job {
+            epoch,
+            ..tiles(1, 0, Priority::Visible, 0, tile)
         }
     }
 
@@ -337,6 +364,96 @@ mod tests {
             "page 0 kept its place"
         );
         assert_eq!(q.pop(false).unwrap().page, 1);
+    }
+
+    #[test]
+    fn an_older_request_never_replaces_a_waiting_newer_one() {
+        let mut q = JobQueue::new();
+        q.push(page0(Some(5), 1));
+        assert!(
+            !q.push(page0(Some(4), 2)),
+            "the older request is no capacity drop"
+        );
+        assert_eq!(q.len(), 1);
+        let kept = q.pop(false).unwrap();
+        assert_eq!(
+            (kept.epoch, tile_of(&kept)),
+            (Some(5), 1),
+            "the newer request still waits"
+        );
+        q.push(page0(Some(5), 1));
+        q.push(page0(Some(5), 3));
+        let equal = q.pop(false).unwrap();
+        assert_eq!(
+            (equal.epoch, tile_of(&equal)),
+            (Some(5), 3),
+            "an equal epoch replaces: latest wins"
+        );
+    }
+
+    #[test]
+    fn an_epochless_request_ranks_as_never_stale() {
+        let mut q = JobQueue::new();
+        q.push(page0(None, 1));
+        q.push(page0(Some(u64::MAX - 1), 2));
+        let kept = q.pop(false).unwrap();
+        assert_eq!(
+            (kept.epoch, tile_of(&kept)),
+            (None, 1),
+            "a request that can go stale never replaces one that cannot"
+        );
+        q.push(page0(Some(3), 1));
+        q.push(page0(None, 2));
+        let replaced = q.pop(false).unwrap();
+        assert_eq!((replaced.epoch, tile_of(&replaced)), (None, 2));
+        q.push(page0(None, 1));
+        q.push(page0(None, 3));
+        let latest = q.pop(false).unwrap();
+        assert_eq!(
+            (latest.epoch, tile_of(&latest)),
+            (None, 3),
+            "two epochless requests: latest wins"
+        );
+        q.push(page0(None, 1));
+        q.push(page0(Some(u64::MAX), 4));
+        let never_stale = q.pop(false).unwrap();
+        assert_eq!(
+            (never_stale.epoch, tile_of(&never_stale)),
+            (Some(u64::MAX), 4),
+            "the highest epoch can never go stale either, so it ties with `None`"
+        );
+    }
+
+    #[test]
+    fn in_a_full_lane_an_older_request_is_discarded_and_the_refreshed_job_keeps_its_place() {
+        let mut q = JobQueue::new();
+        q.push(page0(Some(5), 1));
+        for page in 1..LANE_CAP as u32 {
+            q.push(tiles(1, page, Priority::Visible, 5, 0));
+        }
+        assert_eq!(q.len(), LANE_CAP);
+        let front = |q: &JobQueue| {
+            let j = q.lanes[Priority::Visible as usize].front().unwrap();
+            (j.page, j.epoch, tile_of(j))
+        };
+        assert!(
+            !q.push(page0(Some(4), 2)),
+            "an older request evicts nothing"
+        );
+        assert_eq!(q.len(), LANE_CAP);
+        assert_eq!(front(&q), (0, Some(5), 1), "the newer request still waits");
+        assert!(!q.push(page0(Some(6), 3)), "a refresh evicts nothing");
+        assert_eq!(
+            front(&q),
+            (0, Some(6), 3),
+            "refreshed in place: the front carries the newest epoch"
+        );
+        assert!(
+            q.push(tiles(1, 5000, Priority::Visible, 6, 0)),
+            "a new page evicts the front"
+        );
+        assert_eq!(q.len(), LANE_CAP);
+        assert_eq!(front(&q).0, 1, "page 0 was the front, and went");
     }
 
     #[test]
