@@ -383,7 +383,8 @@ impl RenderPool {
         page as usize % self.handles.len().max(1)
     }
 
-    /// Queues `job` on worker `index`, latest wins (spec §5.5).
+    /// Queues `job` on worker `index`, latest wins unless older than the waiting job's epoch
+    /// (spec §5.5; [`JobQueue::push`](queue::JobQueue::push)).
     fn enqueue(&self, index: usize, job: Job) {
         let Some(handle) = self.handles.get(index) else {
             self.reject(&job);
@@ -456,8 +457,9 @@ impl RenderPool {
     }
 
     /// Asks for tiles of one page; answered with one [`RenderEvent::Tile`] per tile inside the
-    /// page (tiles outside it are skipped). Latest wins per (document, page, priority), unless it
-    /// is older than the waiting request's epoch; the level is clamped to `MIN_LEVEL..=MAX_LEVEL`.
+    /// page (tiles outside it are skipped). Latest wins per (document, page, priority), unless the
+    /// new request's epoch is older than the waiting one's; the level is clamped to
+    /// `MIN_LEVEL..=MAX_LEVEL`.
     /// Skipped, also between tiles, once the request's epoch is stale.
     pub fn request_tiles(&self, req: TileRequest) {
         let TileRequest {

@@ -85,15 +85,18 @@ impl JobQueue {
         JobQueue::default()
     }
 
-    /// Adds or replaces (latest wins); returns `true` when a full lane dropped its oldest job.
+    /// Adds or replaces (latest wins unless older); returns `true` when a full lane dropped its
+    /// oldest job.
     ///
     /// A job with the same `doc`, `page` and [`JobKind::tag`] already waiting in the lane is
     /// overwritten in place: the newer payload wins and keeps the older one's queue position, so a
     /// page asked for repeatedly is not starved. Unless `job` was made under an older epoch than
     /// the waiting one ([`Job::fresh_until`] ranks `None` above every epoch): then `job` is
-    /// discarded and the waiting job stays, because the worker would drop the older request as
-    /// stale and the newer one would go unanswered. Neither a replacement nor that discard is a
-    /// capacity drop: both return `false`.
+    /// discarded and the waiting job stays, because replacing it would lose the newer request. For
+    /// canvas tiles and text the worker would then also drop the older job as stale, so neither is
+    /// answered; a find's epochs are never raised in the registry, so an older search would run
+    /// with its old needle instead. Neither a replacement nor that discard is a capacity drop: both
+    /// return `false`.
     pub(crate) fn push(&mut self, job: Job) -> bool {
         let Some(lane) = self.lanes.get_mut(job.priority as usize) else {
             return false;

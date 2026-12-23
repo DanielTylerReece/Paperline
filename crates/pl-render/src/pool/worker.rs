@@ -56,7 +56,8 @@ pub(crate) struct Shared {
     pub(crate) reopens: AtomicU64,
     /// Jobs that failed or panicked.
     pub(crate) page_errors: AtomicU64,
-    /// Jobs a full queue lane dropped (its oldest; latest-wins makes it the stalest request).
+    /// Jobs a full queue lane dropped (the job queued longest; not always the stalest request,
+    /// because a refreshed job keeps its place).
     pub(crate) queue_drops: AtomicU64,
     /// Display lists recorded: page-entry cache misses.
     pub(crate) lists_recorded: AtomicU64,
