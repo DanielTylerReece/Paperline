@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Phase E end gate, container half: the bridge logic end to end (pair, mirror, browse, open, find, export, back up,
+# write nothing) against the pinned rmfakecloud container and the in-process SSH fixture. The test links no Qt (pl-logic,
+# index CA53); the job needs a container engine and keeps the Qt image phase F's app-driving jobs here use,
+# so it runs in the privileged Arch Qt container with rootful podman (the shape of phase F's
+# scenario-mem job; scripts/ci/podman-in-container.sh).
+# Phase F adds its jobs (scenario-paths, the nightly scenario-mem, e2e, e2e-asan) next to phase-e-smoke and reuses
+# the workflow env, the job shape and scripts/ci/podman-in-container.sh; phase-e-smoke already skips scheduled runs,
+# so a nightly trigger added for scenario-mem leaves it as it is.
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # As ci.yml: a push run is keyed by its commit; a pull request's runs share one group and a new push cancels the
+  # superseded run; manual runs get a group per event and ref.
+  group: e2e-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCH_ARCHIVE_DATE: "2026/11/27"
+  LANG: C.UTF-8
+  PAPERLINE_CONTAINER_ENGINE: podman
+
+jobs:
+  phase-e-smoke:
+    timeout-minutes: 120
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-e2e
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus podman crun netavark aardvark-dns passt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed run still leaves its dependency builds for the next one (as ci.yml's test job)
+      - run: scripts/ci/podman-in-container.sh
+      - run: scripts/phase-e-smoke.sh --container
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose

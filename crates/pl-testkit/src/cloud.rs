@@ -418,7 +418,8 @@ impl FakeCloud {
         ui_mint_code(&self.http, &self.base, &user.name, &user.password).await
     }
 
-    /// Bytes of the user's `.root.history` (empty when the file does not exist yet).
+    /// Bytes of the user's `.root.history` (empty when the file does not exist yet). Panics when the file is there but
+    /// cannot be read, so a read-only proof never compares two empty reads.
     pub fn root_history(&self, user: &TestUser) -> Vec<u8> {
         let path = self
             .data
@@ -427,7 +428,7 @@ impl FakeCloud {
             .join(&user.name)
             .join("sync")
             .join(".root.history");
-        std::fs::read(path).unwrap_or_default()
+        read_history(&path)
     }
 
     /// The server's own output so far (index CA34): container stdout, then stderr. In rmfakecloud v0.0.32 gin writes
@@ -462,6 +463,16 @@ impl Drop for FakeCloud {
             self.engine.remove_blocking(&self.container);
         }
         release_port(self.port);
+    }
+}
+
+/// [`FakeCloud::root_history`]'s read: a file not written yet is empty, any other read error panics (the message
+/// carries the error kind, not the path).
+fn read_history(path: &Path) -> Vec<u8> {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("root history unreadable: {e}"),
     }
 }
 
@@ -594,6 +605,25 @@ mod body_tests {
             b"0123456789",
             "positive control: exactly the cap is read"
         );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn a_history_not_written_yet_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_history(&dir.path().join("sync").join(".root.history")).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "root history unreadable")]
+    fn a_history_that_cannot_be_read_fails_the_test_instead_of_reading_as_empty() {
+        // A directory in the file's place: the read fails with something other than "not found".
+        let dir = tempfile::tempdir().unwrap();
+        read_history(dir.path());
     }
 }
 
