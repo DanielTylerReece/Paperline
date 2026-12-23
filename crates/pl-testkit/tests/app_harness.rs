@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use pl_testkit::cloud::TestkitError;
 use pl_testkit::cloud::app::{AppLaunch, AppRoot, launch, scenario};
 use serde_json::json;
 
@@ -90,24 +91,91 @@ async fn a_failed_scenario_is_not_ok_and_a_hung_app_is_killed() {
     assert_eq!(run.exit, Some(3));
     assert!(!run.ok());
     let bin2 = tempfile::tempdir().unwrap();
-    let hung = fake_app(bin2.path(), "sleep 60");
     let started = std::time::Instant::now();
-    let err = launch(
-        &root,
-        &AppLaunch {
-            app: hung,
-            scenario: scenario("h", vec![]),
-            env: vec![],
-            timeout: Duration::from_secs(2),
-            wrapper: vec![],
-        },
-    )
-    .await;
-    assert!(err.is_err());
+    let err = launch(&root, &hung_launch(bin2.path(), Duration::from_secs(2))).await;
+    assert!(
+        matches!(err, Err(TestkitError::Timeout(_))),
+        "a hung app is a timeout"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "killed at the timeout"
     );
+    assert_group_gone(&root).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_launch_kills_the_app_group() {
+    let root = AppRoot::new().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let hung = hung_launch(bin.path(), Duration::from_secs(60));
+    // The caller gives up first (its own timeout, a select, a panic elsewhere): the launch future is dropped.
+    let cancelled = tokio::time::timeout(Duration::from_millis(1500), launch(&root, &hung)).await;
+    assert!(cancelled.is_err(), "the hung app is still running");
+    assert_group_gone(&root).await;
+}
+
+/// A stand-in for a hung app: it notes its process group in `<root>/pgid` and leaves a background child behind, as
+/// a real app's helpers (and dbus-run-session's dbus-daemon, and Xvfb under the wrapper) would.
+fn hung_launch(dir: &std::path::Path, timeout: Duration) -> AppLaunch {
+    let app = fake_app(
+        dir,
+        r#"ps -o pgid= -p $$ > "${XDG_STATE_HOME%/state}/pgid"
+sleep 60 &
+sleep 60"#,
+    );
+    AppLaunch {
+        app,
+        scenario: scenario("h", vec![]),
+        env: vec![],
+        timeout,
+        wrapper: vec![],
+    }
+}
+
+/// Asserts that no process is left in the group the hung app noted. The killed processes' new parent reaps them a
+/// moment later (until then they show as zombies of the group), so this allows 1 s.
+async fn assert_group_gone(root: &AppRoot) {
+    let pgid: i32 = std::fs::read_to_string(root.path().join("pgid"))
+        .expect("the hung app noted its process group")
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut left = group_members(pgid);
+    while !left.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        left = group_members(pgid);
+    }
+    assert!(
+        left.is_empty(),
+        "processes left in the app's group {pgid}: {left:?}"
+    );
+}
+
+/// Every process (other than this test) whose process group is `pgid`, as `pid comm`, read from `/proc/<pid>/stat`.
+fn group_members(pgid: i32) -> Vec<String> {
+    let me = std::process::id().to_string();
+    let pgid = pgid.to_string();
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+            continue;
+        }
+        // `pid (comm) state ppid pgrp …`; comm may hold spaces and parentheses, so cut at the last `)`.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue; // it ended while being read
+        };
+        let Some((head, tail)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if tail.split_whitespace().nth(2) == Some(pgid.as_str()) {
+            let comm = head.split_once('(').map_or("", |(_, comm)| comm);
+            members.push(format!("{pid} {comm}"));
+        }
+    }
+    members
 }
 
 #[test]

@@ -111,8 +111,34 @@ fn dense_notebook(seed: u64) -> FixtureDoc {
 }
 
 impl ReferenceLibrary {
-    /// Builds the library of `shape` from `seed` (deterministic).
+    /// Builds the library of `shape` from `seed`.
+    ///
+    /// What is the same in every process: the documents, their order and ids, the special documents, and every
+    /// file's bytes except the small library's protected PDF. That one PDF is the same only within one process
+    /// ([`encrypted_pdf`] memoises it, because MuPDF's AES-256 writer draws random values), so a comparison across
+    /// processes (a library seeded by `gen_library`, checked against one built elsewhere) must not expect its bytes.
     pub fn build(shape: Shape, seed: u64) -> ReferenceLibrary {
+        Self::generate(shape, seed, true)
+    }
+
+    /// What [`build`](Self::build)`(shape, seed)`'s [`manifest`](Self::manifest) and
+    /// [`scenarios`](Self::scenarios) return, without generating a payload. pl-format's fixtures draw every id from
+    /// the seed, ahead of and never from a payload's bytes, so a library with empty PDFs and EPUBs has the same ids,
+    /// document count and special documents; it never leaves this function, so it cannot be seeded by mistake.
+    /// `gen_library --scenarios-only` uses it: the reference shape's payloads are 400 generated PDFs and the 500-,
+    /// 60- and 2,400-page ones, all through MuPDF.
+    pub fn manifest_and_scenarios(shape: Shape, seed: u64) -> (Value, Vec<(&'static str, Value)>) {
+        let outline = Self::generate(shape, seed, false);
+        (outline.manifest(), outline.scenarios())
+    }
+
+    /// The library of `shape` from `seed`; without `payloads` every PDF and EPUB is empty (`bytes` gives them).
+    fn generate(shape: Shape, seed: u64, payloads: bool) -> ReferenceLibrary {
+        let bytes: &dyn Fn(PayloadKind, u64, u32) -> Vec<u8> = if payloads {
+            &payload
+        } else {
+            &|_, _, _| Vec::new()
+        };
         let lib_shape = match shape {
             Shape::Reference => LibraryShape {
                 notebooks: 600,
@@ -127,7 +153,7 @@ impl ReferenceLibrary {
                 folders: 0,
             },
         };
-        let mut docs = fixtures::library(seed, &lib_shape, &payload);
+        let mut docs = fixtures::library(seed, &lib_shape, bytes);
         let notebook = docs
             .first()
             .map(|d| d.id)
@@ -136,9 +162,11 @@ impl ReferenceLibrary {
             Shape::Reference => (500, 60),
             Shape::Small => (40, 20),
         };
+        // The special documents' payloads are the generated ones' kinds too: [`payload`]`(Pdf, …)` is the
+        // 612 × 792 pt text PDF and `payload(EpubPdf, …)` the tablet-style EPUB PDF.
         let pdf_long = fixtures::pdf_shell(
             seed ^ 0x500,
-            pdf::text_pdf(long_pages, 612.0, 792.0, seed ^ 0x500),
+            bytes(PayloadKind::Pdf, seed ^ 0x500, long_pages),
             long_pages,
             &[0, 1, 2, long_pages / 2],
         );
@@ -146,7 +174,7 @@ impl ReferenceLibrary {
         let epub = fixtures::epub_shell(
             seed ^ 0xE9,
             EPUB_PLACEHOLDER.to_vec(),
-            Some(pdf::epub_style_pdf(epub_pages, seed ^ 0xE9)),
+            Some(bytes(PayloadKind::EpubPdf, seed ^ 0xE9, epub_pages)),
             epub_pages,
         );
         let mut special = SpecialDocs {
@@ -163,7 +191,7 @@ impl ReferenceLibrary {
             Shape::Reference => {
                 let big = fixtures::pdf_shell(
                     seed ^ 0x2400,
-                    pdf::text_pdf(2400, 612.0, 792.0, seed ^ 0x2400),
+                    bytes(PayloadKind::Pdf, seed ^ 0x2400, 2400),
                     2400,
                     &[0, 1200, 2399],
                 );
@@ -173,7 +201,11 @@ impl ReferenceLibrary {
             Shape::Small => {
                 let protected = fixtures::pdf_shell(
                     seed ^ 0xE7,
-                    encrypted_pdf(seed ^ 0xE7),
+                    if payloads {
+                        encrypted_pdf(seed ^ 0xE7)
+                    } else {
+                        Vec::new()
+                    },
                     ENCRYPTED_PDF_PAGES,
                     &[],
                 );

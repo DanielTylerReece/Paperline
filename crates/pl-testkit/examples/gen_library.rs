@@ -18,6 +18,7 @@ use pl_testkit::cloud::reference::{
     REFERENCE_SEED, REFERENCE_USER, ReferenceLibrary, SEED_DEVICE, Shape,
 };
 use pl_testkit::seed::SeedClient;
+use serde_json::Value;
 
 const USAGE: &str =
     "usage: gen_library <dir> [--shape reference|small] [--force] [--scenarios-only]";
@@ -96,16 +97,19 @@ fn remove(path: &Path, dir: bool) -> Result<(), &'static str> {
 
 /// Writes <dir>/scenarios/<name>.json and <dir>/manifest.json (the manifest last, so a run cut short leaves no
 /// manifest behind).
-fn write_scenarios(dir: &Path, lib: &ReferenceLibrary) -> Result<(), &'static str> {
+fn write_scenarios(
+    dir: &Path,
+    manifest: &Value,
+    scenarios: &[(&str, Value)],
+) -> Result<(), &'static str> {
     std::fs::create_dir_all(dir.join("scenarios"))
         .map_err(|_| "cannot create the scenarios directory")?;
-    for (name, scenario) in lib.scenarios() {
-        let bytes = serde_json::to_vec_pretty(&scenario).map_err(|_| "cannot encode a scenario")?;
+    for (name, scenario) in scenarios {
+        let bytes = serde_json::to_vec_pretty(scenario).map_err(|_| "cannot encode a scenario")?;
         std::fs::write(dir.join("scenarios").join(format!("{name}.json")), bytes)
             .map_err(|_| "cannot write a scenario")?;
     }
-    let manifest =
-        serde_json::to_vec_pretty(&lib.manifest()).map_err(|_| "cannot encode the manifest")?;
+    let manifest = serde_json::to_vec_pretty(manifest).map_err(|_| "cannot encode the manifest")?;
     std::fs::write(dir.join("manifest.json"), manifest).map_err(|_| "cannot write the manifest")
 }
 
@@ -137,7 +141,7 @@ async fn seed(dir: &Path, lib: &ReferenceLibrary) -> Result<(), &'static str> {
         .await
         .map_err(|_| "upload failed")?;
     cloud.stop().await;
-    write_scenarios(dir, lib)
+    write_scenarios(dir, &lib.manifest(), &lib.scenarios())
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -159,8 +163,9 @@ async fn main() {
         if std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()) {
             fail("--scenarios-only writes into a new or empty directory");
         }
-        write_scenarios(&dir, &ReferenceLibrary::build(shape, REFERENCE_SEED))
-            .unwrap_or_else(|e| fail(e));
+        // Ids and counts only: no payload is generated (the reference shape's would all go through MuPDF).
+        let (manifest, scenarios) = ReferenceLibrary::manifest_and_scenarios(shape, REFERENCE_SEED);
+        write_scenarios(&dir, &manifest, &scenarios).unwrap_or_else(|e| fail(e));
         println!(
             "gen-library: scenarios only ({shape_name}) in {}",
             dir.display()

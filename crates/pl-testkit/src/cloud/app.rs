@@ -31,6 +31,43 @@ const CUT: &str = "\n[pl-testkit: the rest was cut]\n";
 const RESULT_CAP: usize = 16 << 20;
 /// `NO_PROXY` for the app, as `scripts/test-gpu.sh` sets it: a proxy configured on the host never sees a request.
 const NO_PROXY: &str = "*,0.0.0.0/0,::/0";
+/// How long a timed-out run's process group has between SIGTERM and SIGKILL (Xvfb removes its lock and socket).
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// The process group of one launch (the spawned command leads it: `process_group(0)`, so the group id is the
+/// leader's pid). Dropping it SIGKILLs the whole group, so a `launch` that is cancelled, unwinds or returns early
+/// leaves nothing running; [`disarm`] it once the leader has exited normally and been reaped.
+///
+/// The kernel does not hand the id to a new group while any process of this one lives, the leader's zombie
+/// included, and `launch` signals the group before it reaps the leader. Only after a leader that exited and was
+/// reaped on its own, with every member gone too (output held open by a process outside the group), could the id
+/// in principle name a new group by then: a recycled pid that made itself a group leader within the timeout.
+///
+/// [`disarm`]: ProcessGroup::disarm
+struct ProcessGroup {
+    pgid: Option<libc::pid_t>,
+}
+
+impl ProcessGroup {
+    /// Sends `signal` to every process of the group; a group that is already gone (`ESRCH`) is fine.
+    fn signal(&self, signal: libc::c_int) {
+        if let Some(pgid) = self.pgid {
+            // SAFETY: killpg only sends a signal: it takes no pointers and touches no memory of this process.
+            unsafe { libc::killpg(pgid, signal) };
+        }
+    }
+
+    /// Stops the drop from signalling the group.
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+    }
+}
 
 /// Panics unless PAPERLINE_PROTOCOL=1 and PAPERLINE_APP names an executable: app tests run only through
 /// scripts/app-tests.sh.
@@ -90,7 +127,8 @@ pub struct AppLaunch {
     pub scenario: Value,
     /// Extra environment (pairing variables, PAPERLINE_SEAM_SSH_PORT, …), set last so it wins.
     pub env: Vec<(String, String)>,
-    /// How long the run may take, output included; the app is killed after it.
+    /// How long the run may take, output included; the app's whole process group is killed after it. Keep it below
+    /// the suite's nextest slow-timeout ([`launch`] says why).
     pub timeout: Duration,
     /// Command placed before `dbus-run-session` (e.g. `["scripts/test-gpu.sh"]` or a heaptrack line); empty = none.
     pub wrapper: Vec<String>,
@@ -184,9 +222,18 @@ pub fn scenario(name: &str, steps: Vec<Value>) -> Value {
     json!({"schema": 1, "name": name, "steps": steps})
 }
 
-/// Runs the app once with `launch.scenario` in `root`, waits for it and for its output to close (killing it at the
-/// timeout, which is then an error) and collects the result, marks and output. A previous run's `result.json` and
-/// `marks.jsonl` are removed first, so what is collected is this run's.
+/// Runs the app once with `launch.scenario` in `root`, waits for it and for its output to close and collects the
+/// result, marks and output. A previous run's `result.json` and `marks.jsonl` are removed first, so what is
+/// collected is this run's.
+///
+/// The command runs in a process group of its own, which holds the wrapper (xvfb-run and its Xvfb),
+/// `dbus-run-session` and its `dbus-daemon`, and the app with everything it starts. At the timeout (then an error
+/// [`TestkitError::Timeout`]) the whole group gets SIGTERM, 2 s later SIGKILL, and the leader is reaped; a `launch`
+/// that is cancelled or unwinds SIGKILLs the group as well. A process that leaves the group (`setsid`) is out of
+/// reach. So is the group itself when the test process is SIGKILLed (nextest's `terminate-after`) or a terminal's
+/// Ctrl-C reaches only the test's group: keep every [`AppLaunch::timeout`] below the suite's nextest slow-timeout.
+/// For that case only, GNU `timeout -k <grace> <secs>` as the first words of [`AppLaunch::wrapper`] is a belt that
+/// survives the test process.
 pub async fn launch(root: &AppRoot, launch: &AppLaunch) -> Result<AppRun, TestkitError> {
     let scenario_file = root.path().join("scenario.json");
     std::fs::write(
@@ -228,8 +275,13 @@ pub async fn launch(root: &AppRoot, launch: &AppLaunch) -> Result<AppRun, Testki
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
+    // Declared after `child`, so it is dropped first: the group dies before kill_on_drop's reaping of the leader.
+    let mut group = ProcessGroup {
+        pgid: child.id().and_then(|id| libc::pid_t::try_from(id).ok()),
+    };
     let stdout = child.stdout.take().ok_or(TestkitError::Format("stdout"))?;
     let stderr = child.stderr.take().ok_or(TestkitError::Format("stderr"))?;
     // The timeout covers the output too: a process the app leaves behind holding a pipe open is a hang as well.
@@ -242,12 +294,23 @@ pub async fn launch(root: &AppRoot, launch: &AppLaunch) -> Result<AppRun, Testki
     })
     .await;
     let Ok((status, stdout, stderr)) = finished else {
-        let _ = child.kill().await;
+        // The whole group: the wrapper (xvfb-run and its Xvfb), dbus-run-session and its dbus-daemon, the app and
+        // whatever it started. SIGTERM lets them clean up; SIGKILL ends the rest; then the leader is reaped.
+        group.signal(libc::SIGTERM);
+        tokio::time::sleep(KILL_GRACE).await;
+        group.signal(libc::SIGKILL);
+        let _ = child.start_kill(); // the leader at least, should its pid not have fitted a group id
+        if let Ok(Ok(_)) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
+            group.disarm();
+        }
         return Err(TestkitError::Timeout("app scenario"));
     };
+    let status = status?;
+    // The leader ended by itself and is reaped: from here on its id may name another group.
+    group.disarm();
     let result = read_result(&out_dir.join("result.json"), RESULT_CAP);
     Ok(AppRun {
-        exit: status?.code(),
+        exit: status.code(),
         result,
         out_dir,
         marks,

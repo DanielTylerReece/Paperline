@@ -105,9 +105,18 @@ fn auth(line: &str) -> Option<ServerLogLine> {
 }
 
 /// What in `lines` contradicts "read-only, and only `device_id` talked": a method other than GET or POST, a POST
-/// outside the token paths, or an authenticated request from another device (or from none).
+/// outside the token paths, or an authenticated request from another device (or from none). Lines without a single
+/// request are `no request line parsed`: an empty log, or one whose request lines all came in a shape the parser
+/// does not know (a changed log format), proves nothing and never reads as clean. A violation names a method, a path
+/// or a device id, never a token.
 pub fn read_only_violations(lines: &[ServerLogLine], device_id: &str) -> Vec<String> {
     let mut out = Vec::new();
+    if !lines
+        .iter()
+        .any(|line| matches!(line, ServerLogLine::Request { .. }))
+    {
+        out.push("no request line parsed".to_owned());
+    }
     for line in lines {
         match line {
             ServerLogLine::Request { method, path, .. } if method != "GET" && method != "POST" => {
@@ -222,19 +231,38 @@ mod tests {
 
     #[test]
     fn an_auth_line_without_a_device_id_is_a_violation() {
-        let lines = parse_server_log(
+        let lines = parse_server_log(concat!(
             "time=\"x\" level=info msg=\"[auth-middleware] UserId: u deviceId:  newSync: false\"\n",
-        );
+            "[GIN] 2026/11/29 - 10:15:03 | 200 |      2.1ms |      192.0.2.10 | GET      \"/sync/v3/root\"\n",
+        ));
         assert_eq!(
-            lines,
-            [ServerLogLine::Auth {
+            lines[0],
+            ServerLogLine::Auth {
                 device_id: String::new()
-            }]
+            }
         );
         assert_eq!(
             read_only_violations(&lines, DEVICE),
             ["request without a device id"]
         );
+    }
+
+    #[test]
+    fn a_log_without_a_request_line_is_a_violation() {
+        // Empty, unrelated, auth lines only, or request lines in a shape the parser does not know (a changed format):
+        // such a log proves nothing, so it must not read as a clean read-only run.
+        for log in [
+            "",
+            "hello\n",
+            "time=\"x\" level=info msg=\"[auth-middleware] UserId: u deviceId: 22222222-0000-4000-8000-000000000001 newSync: true\"\n",
+            "time=\"x\" level=info msg=\"[GIN] 2026-11-29T10:15:04Z status=200 PUT /sync/v3/root\"\n",
+        ] {
+            assert_eq!(
+                read_only_violations(&parse_server_log(log), DEVICE),
+                ["no request line parsed"],
+                "{log:?}"
+            );
+        }
     }
 
     #[test]

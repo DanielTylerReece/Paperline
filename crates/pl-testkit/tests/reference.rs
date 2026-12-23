@@ -32,6 +32,9 @@ fn the_dense_notebook_starts_with_the_20000_point_page() {
 
 #[test]
 fn the_same_seed_builds_the_same_library() {
+    // Both builds run in this process. For the protected PDF that proves the per-process memo, not the generator:
+    // MuPDF encrypts it differently in each process (`ReferenceLibrary::build`'s doc). Every other file's bytes come
+    // from the seed alone.
     let a = ReferenceLibrary::build(Shape::Small, 5);
     let b = ReferenceLibrary::build(Shape::Small, 5);
     assert_eq!(
@@ -65,9 +68,23 @@ fn the_manifest_and_scenarios_name_the_special_documents() {
 }
 
 #[test]
+fn the_manifest_and_scenarios_need_no_payload() {
+    for seed in [3, REFERENCE_SEED] {
+        let lib = ReferenceLibrary::build(Shape::Small, seed);
+        let (manifest, scenarios) = ReferenceLibrary::manifest_and_scenarios(Shape::Small, seed);
+        assert_eq!(manifest, lib.manifest(), "seed {seed}");
+        assert_eq!(scenarios, lib.scenarios(), "seed {seed}");
+    }
+}
+
+#[test]
 #[ignore = "slow: builds the full reference library (2,400-page and 500-page PDFs, 1,004 documents)"]
 fn the_reference_library_matches_spec_14() {
     let lib = ReferenceLibrary::build(Shape::Reference, REFERENCE_SEED);
+    let (manifest, scenarios) =
+        ReferenceLibrary::manifest_and_scenarios(Shape::Reference, REFERENCE_SEED);
+    assert_eq!(manifest, lib.manifest(), "the payload-free manifest");
+    assert_eq!(scenarios, lib.scenarios(), "the payload-free scenarios");
     assert_eq!(lib.docs.len(), 1004);
     assert_eq!(
         lib.docs

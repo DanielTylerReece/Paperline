@@ -4,8 +4,8 @@
 //! library and seeds it into a persistent rmfakecloud data directory, so xtask itself never links MuPDF or starts a
 //! container. The default directory is `$HOME/.cache/paperline/reflib/<shape>`, outside the repository; a relative
 //! directory is made absolute against the directory the command was typed in, because cargo runs from the workspace
-//! root. Output is inherited and the command exits with cargo's code; 2 on bad arguments, without HOME for the
-//! default directory, or when cargo cannot start.
+//! root. Output is inherited and the command exits with cargo's code; 2 on bad arguments, without a HOME that is set
+//! and valid Unicode when the default directory is needed, or when cargo cannot start.
 
 use std::env::VarError;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,11 @@ fn parse(args: &[String], home: Option<&str>) -> Result<Gen, String> {
             .join("paperline")
             .join("reflib")
             .join(shape),
-        (None, _) => return Err("gen-library: HOME is not set".to_owned()),
+        (None, _) => {
+            return Err(
+                "gen-library: HOME is not set or not valid Unicode; give the directory".to_owned(),
+            );
+        }
     };
     Ok(Gen { shape, force, dir })
 }
@@ -100,21 +104,17 @@ fn cargo_line(g: &Gen) -> Vec<String> {
     line
 }
 
+/// The command `args` (after the command word) asks for, with `home` the HOME variable as `std::env::var` reads it.
+/// An unset HOME and one that is not valid Unicode are both no HOME, which [`parse`] refuses only when it needs the
+/// default directory: a directory given needs no HOME.
+fn command(args: &[String], home: Result<String, VarError>) -> Result<Gen, String> {
+    parse(args, home.ok().as_deref())
+}
+
 /// Runs the command in `args` (its name first): (exit code, stdout, stderr). Seeding needs a container engine
 /// (`gen_library` starts the pinned rmfakecloud), so on the build host it runs in CI only (M1-OPEN-DECISIONS #21).
 pub fn run(args: &[String]) -> (u8, String, String) {
-    let home = match std::env::var("HOME") {
-        Ok(home) => Some(home),
-        Err(VarError::NotPresent) => None,
-        Err(VarError::NotUnicode(_)) => {
-            return (
-                2,
-                String::new(),
-                "gen-library: HOME is not valid Unicode; give the directory\n".to_owned(),
-            );
-        }
-    };
-    let g = match parse(args.get(1..).unwrap_or_default(), home.as_deref()) {
+    let g = match command(args.get(1..).unwrap_or_default(), std::env::var("HOME")) {
         Ok(g) => g,
         Err(e) => return (2, String::new(), format!("{e}\n")),
     };
@@ -251,6 +251,32 @@ mod tests {
         }
         // A directory given needs no HOME.
         assert_eq!(parse(&s(&["/x"]), None).map(|g| g.dir), Ok("/x".into()));
+    }
+
+    #[test]
+    fn home_is_needed_only_for_the_default_directory() {
+        use std::os::unix::ffi::OsStringExt;
+        let not_unicode = || {
+            Err(VarError::NotUnicode(std::ffi::OsString::from_vec(vec![
+                b'/', 0xFF,
+            ])))
+        };
+        // A directory given: an unset or non-Unicode HOME does not matter.
+        for home in [not_unicode(), Err(VarError::NotPresent)] {
+            assert_eq!(command(&s(&["/x"]), home).map(|g| g.dir), Ok("/x".into()));
+        }
+        // The default directory: HOME must be set and valid Unicode.
+        for home in [not_unicode(), Err(VarError::NotPresent)] {
+            let err = command(&s(&[]), home).unwrap_err();
+            assert!(
+                err.contains("HOME") && err.contains("give the directory"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            command(&s(&[]), Ok("/h".to_owned())).map(|g| g.dir),
+            Ok("/h/.cache/paperline/reflib/reference".into())
+        );
     }
 
     #[test]
