@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{
-    QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QTimeZone, QVariant,
+    DateFormat, QDateTime, QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QTimeZone,
+    QVariant,
 };
 use pl_device::discover::DiscoveryConfig;
 use pl_device::ssh::TabletModel;
 use pl_device::ssh::info::default_page_size;
 use pl_secrets::secret::Secret;
 
+use crate::app_core::settings_actor::SettingsHandle;
 use crate::app_core::{self, seams};
 use crate::logic::device::{
     self, CandidateView, DeviceCore, DeviceEnv, DeviceView, PendingKeyring,
@@ -93,6 +95,10 @@ pub mod qobject {
         // G46: the message ids of the kinds of file that changed during the finished backup.
         #[qproperty(QStringList, backup_changed, cxx_name = "backupChanged", READ, NOTIFY)]
         #[qproperty(QList_QVariant, backups, READ, NOTIFY)]
+        // G39: the backup folder holds more backups than `backups` lists (their total is a lower
+        // bound), and the list's message id (`backupsUnreadable`, or "").
+        #[qproperty(bool, backups_cut, cxx_name = "backupsCut", READ, NOTIFY)]
+        #[qproperty(QString, backups_message, cxx_name = "backupsMessage", READ, NOTIFY)]
         type DeviceController = super::DeviceControllerRust;
 
         /// Looks for the tablet on the local network.
@@ -174,6 +180,8 @@ pub struct DeviceControllerRust {
     backup_path: QString,
     backup_changed: QStringList,
     backups: QList<QVariant>,
+    backups_cut: bool,
+    backups_message: QString,
     /// Wakes `drain_gui` (every change of the core's view, the test seam).
     notifier: Option<GuiNotifier<()>>,
     /// The tablet (one per controller, for the whole session).
@@ -237,9 +245,10 @@ fn candidate_list(candidates: &[CandidateView]) -> QList<QVariant> {
     list
 }
 
-/// The backup folders as a QVariantList of `{path, model, taken, bytes, bytesApproximate,
-/// verified}` (the model as its product name where the slug names one; `bytesApproximate` when
-/// `bytes` is a lower bound, to be shown as "at least").
+/// The backup folders as a QVariantList of `{path, model, taken, takenAt, bytes,
+/// bytesApproximate, verified}` (the model as its product name where the slug names one; `takenAt`
+/// the start time as `infoReadAt` shows a time, G39; `bytesApproximate` when `bytes` is a lower
+/// bound, to be shown as "at least").
 fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> {
     let mut list = QList::<QVariant>::default();
     for backup in backups {
@@ -253,6 +262,12 @@ fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> 
             text_variant(&device::model_name(&backup.model)),
         );
         item.insert(QString::from("taken"), text_variant(&backup.taken));
+        item.insert(
+            QString::from("takenAt"),
+            QVariant::from(
+                &taken_ms(&backup.taken).map_or_else(|| QString::from(&backup.taken), read_at),
+            ),
+        );
         // A double holds every size up to 2^53 bytes exactly.
         item.insert(
             QString::from("bytes"),
@@ -268,8 +283,15 @@ fn backup_list(backups: &[pl_device::backup::BackupSummary]) -> QList<QVariant> 
     list
 }
 
-/// When the tablet information was read: the local date (ISO) and the local time in the user's
-/// short format (the same time format as `SyncStatus.lastSync`).
+/// A backup's start time (`BackupSummary::taken`, RFC 3339 UTC: `2023-11-14T22:13:20Z`) in ms
+/// since the epoch, or `None` when it is not such a time.
+fn taken_ms(taken: &str) -> Option<i64> {
+    QDateTime::from_string(&QString::from(taken), DateFormat::ISODate)
+        .map(|time| time.to_msecs_since_epoch())
+}
+
+/// When the tablet information was read (or a backup was taken): the local date (ISO) and the
+/// local time in the user's short format (the same time format as `SyncStatus.lastSync`).
 fn read_at(ms: i64) -> QString {
     let zone = QTimeZone::system_time_zone();
     let date = QDateTime::from_msecs_since_epoch(ms, &zone)
@@ -277,6 +299,26 @@ fn read_at(ms: i64) -> QString {
         .format(&QString::from("yyyy-MM-dd"));
     let time = crate::sync_status::qobject::format_local_time(ms);
     QString::from(&format!("{date} {time}"))
+}
+
+/// Where backups go when `tablet.backup_dir` is not set: `<XDG data>/paperline/tablet-backups`
+/// (OD-E9-1). The QML tests' seam reads it too (G39), to put synthetic backups where the list looks.
+pub(crate) fn default_backup_dir(paths: &pl_store::paths::Paths) -> std::path::PathBuf {
+    paths.data.join("tablet-backups")
+}
+
+/// Tells `device` about every settings change, on the settings' own thread once the change is in
+/// their snapshot: an address typed in Settings (`address_changed`) and another backup folder
+/// (`backup_dir_changed`, G39: the list in Settings is of the folder it names). Each returns at once
+/// when its setting did not change.
+fn follow_settings(settings: &SettingsHandle, device: &Arc<DeviceCore>) {
+    let watcher = Arc::downgrade(device);
+    settings.on_change(Box::new(move || {
+        if let Some(device) = watcher.upgrade() {
+            device.address_changed();
+            device.backup_dir_changed();
+        }
+    }));
 }
 
 impl qobject::DeviceController {
@@ -498,6 +540,14 @@ impl qobject::DeviceController {
             self.as_mut().rust_mut().backups = backup_list(&view.backups);
             self.as_mut().backups_changed();
         }
+        if view.backups_cut != old.backups_cut {
+            self.as_mut().rust_mut().backups_cut = view.backups_cut;
+            self.as_mut().backups_cut_changed();
+        }
+        if view.backups_message != old.backups_message {
+            self.as_mut().rust_mut().backups_message = QString::from(view.backups_message);
+            self.as_mut().backups_message_changed();
+        }
         // One signal per finished backup (the core's counter), so a backup that started and
         // ended between two drains, or the same failure twice, still signals.
         let signals = device::backup_signals(old.backups_finished, view.backups_finished);
@@ -555,15 +605,10 @@ impl cxx_qt::Constructor<(*mut QObject,)> for qobject::DeviceController {
             on_change: Box::new(move || on_change.poke()),
             network: None,
             ssh_port: ssh_port(),
-            default_backup_dir: core.paths.data.join("tablet-backups"),
+            default_backup_dir: default_backup_dir(&core.paths),
             discovery: DiscoveryConfig::default(),
         });
-        let watcher = Arc::downgrade(&device);
-        core.settings.on_change(Box::new(move || {
-            if let Some(device) = watcher.upgrade() {
-                device.address_changed();
-            }
-        }));
+        follow_settings(&core.settings, &device);
         let on_seam = notifier.sender();
         seams::on_override(Box::new(move || on_seam.poke()));
         self.as_mut().rust_mut().notifier = Some(notifier);
@@ -653,7 +698,36 @@ mod tests {
         assert_eq!(field(0, "bytes").value::<f64>(), Some(10.0));
         assert_eq!(field(1, "bytesApproximate").value::<bool>(), Some(false));
         assert_eq!(field(1, "bytes").value::<f64>(), Some(42.0));
-        assert_eq!(item(0).len(), 6);
+        assert_eq!(item(0).len(), 7);
+    }
+
+    /// G39: each listed backup carries when it was taken as the card shows times (`infoReadAt`'s
+    /// local date and short time), from its RFC 3339 start time; a start time that is not one is
+    /// shown as it is.
+    #[test]
+    fn the_backup_list_shows_when_each_backup_was_taken() {
+        assert_eq!(taken_ms("2023-11-14T22:13:20Z"), Some(1_700_000_000_000));
+        assert_eq!(taken_ms("not a time"), None);
+        let summary = |taken: &str| BackupSummary {
+            path: std::path::PathBuf::from("/backups/rm2-20231114-221320"),
+            model: "rm2".to_owned(),
+            taken: taken.to_owned(),
+            bytes: 1,
+            bytes_approximate: false,
+            verified: true,
+        };
+        let list = backup_list(&[summary("2023-11-14T22:13:20Z"), summary("not a time")]);
+        let taken_at = |index: isize| {
+            list.get(index)
+                .and_then(|item| item.value::<QMap<QMapPair_QString_QVariant>>())
+                .and_then(|item| item.get(&QString::from("takenAt")))
+                .and_then(|value| value.value::<QString>())
+                .map(|text| text.to_string())
+        };
+        let expected = read_at(1_700_000_000_000).to_string();
+        assert!(expected.contains("2023-11-1"), "{expected}");
+        assert_eq!(taken_at(0), Some(expected));
+        assert_eq!(taken_at(1).as_deref(), Some("not a time"));
     }
 }
 
@@ -675,7 +749,9 @@ mod settings_tests {
 
     use crate::app_core::settings_actor::SettingsHandle;
     use crate::logic::SettingsAccess;
-    use crate::logic::device::{ADDRESS_KEY, DeviceCore, DeviceEnv, HOST_KEY_KEY, WITHDRAWN_KEY};
+    use crate::logic::device::{
+        ADDRESS_KEY, BACKUP_DIR_KEY, DeviceCore, DeviceEnv, HOST_KEY_KEY, WITHDRAWN_KEY,
+    };
 
     const KEY: &str = "SHA256:synthetic-tablet-key";
     const PASSWORD: &str = "fixture-password";
@@ -909,6 +985,28 @@ mod settings_tests {
             );
             settings.stop();
         }
+    }
+
+    /// G39: a backup folder chosen in Settings reaches the core through the app's settings actor,
+    /// and the list shows that folder's backups without anyone asking for a refresh.
+    #[test]
+    fn a_backup_folder_chosen_in_the_settings_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let settings = SettingsHandle::start(dir.path().join("settings.toml"));
+        let device = core_with(&rt, &settings, dir.path(), Keyring::new(false), 1);
+        super::follow_settings(&settings, &device);
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(chosen.join("rm2-20231114-221320")).unwrap();
+        settings.set_str(BACKUP_DIR_KEY, chosen.to_str().unwrap());
+        wait_for("the chosen folder's backup", || {
+            device
+                .view()
+                .backups
+                .first()
+                .is_some_and(|b| b.path.starts_with(&chosen))
+        });
+        settings.stop();
     }
 
     /// G29 fix round 1, Minor 2: forgetting the key reaches settings.toml however many updates

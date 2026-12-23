@@ -43,6 +43,12 @@ public:
     // Forgets document docId's saved window size and panel states (E10's window.<id>.* keys), so
     // a test leaves the windows it opened as it found them (E14).
     Q_INVOKABLE bool forgetWindow(const QString &docId);
+    // G39: the folder DeviceController lists while tablet.backup_dir is not set (the test core's
+    // own), "" without the seams. makeBackupDir creates the folder `name` in it (one level, no
+    // '/'); removeBackupDir removes that folder with what is in it. Whether it could.
+    Q_INVOKABLE QString backupRoot() const;
+    Q_INVOKABLE bool makeBackupDir(const QString &name) const;
+    Q_INVOKABLE bool removeBackupDir(const QString &name) const;
     // Installs a library of one password-protected two-page PDF (password "open-sesame") as the
     // account's store; its document id, "" on failure (E10's password flow test).
     Q_INVOKABLE QString encryptedPdf();

@@ -147,7 +147,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The message table (plan wording unless the plan cites the spec; `%1` = the fingerprint). E2's
 /// `Gates.device` holds the same texts (`tst_device.qml` compares every id).
-const MESSAGES: [(&str, &str); 24] = [
+const MESSAGES: [(&str, &str); 25] = [
     ("noAddress", "Enter the tablet's address or press Discover."),
     (
         "notFound",
@@ -224,10 +224,16 @@ const MESSAGES: [(&str, &str); 24] = [
         "changedOther",
         "Other files on the tablet changed during the backup.",
     ),
+    // G39: the backup folder, or part of it, could not be read (`backups_message`, never `message`).
+    (
+        "backupsUnreadable",
+        "Paperline could not read the backup folder, so backups may be missing from this list.",
+    ),
 ];
 
 /// Every message id, in table order. `tst_device.qml` mirrors this list and compares each text
-/// with `Gates.device`. `discoverNote` is static text under Discover, never a state's message.
+/// with `Gates.device`. `discoverNote` is static text under Discover, never a state's message;
+/// `backupsUnreadable` is the backup list's own (`DeviceView::backups_message`).
 pub const MESSAGE_IDS: &[&str] = &[
     "noAddress",
     "notFound",
@@ -253,6 +259,7 @@ pub const MESSAGE_IDS: &[&str] = &[
     "changedSearchIndex",
     "changedSettings",
     "changedOther",
+    "backupsUnreadable",
 ];
 
 /// The values of each view field that holds an id.
@@ -289,6 +296,8 @@ const CHANGED_IDS: [&str; 4] = [
     "changedSettings",
     "changedOther",
 ];
+/// The values `backups_message` may hold (G39).
+const BACKUPS_MESSAGES: [&str; 2] = ["", "backupsUnreadable"];
 
 /// What `DeviceController` shows. `Default` is the empty view; a [`DeviceCore`] starts from
 /// `idle`, `notChecked` and `idle`. `Debug` leaves out the address, the banners, the fingerprints
@@ -339,6 +348,14 @@ pub struct DeviceView {
     pub backup_changed: Vec<&'static str>,
     /// Every backup folder under the backup folder, newest first (at most [`MAX_BACKUPS`]).
     pub backups: Vec<BackupSummary>,
+    /// The backup folder holds more backup folders than `backups` lists (more than
+    /// [`MAX_BACKUPS`]): their total is a lower bound (G39).
+    pub backups_cut: bool,
+    /// `backupsUnreadable` when the backup folder, or part of it, could not be read, or the folder
+    /// chosen in the settings is not there (`backups` may leave some out, and their total is a
+    /// lower bound), else `""` (G39; a message id of [`message_text`]). A default folder not made
+    /// yet is `""`: no backups.
+    pub backups_message: &'static str,
     /// Backups that ended (`verified`, `failed` or `incomplete`, a refused start included) since
     /// the core started: `backupFinished` is emitted once per increment ([`backup_signals`]), so a
     /// backup that starts and ends between two drains, or the same failure twice, still signals.
@@ -374,6 +391,8 @@ impl fmt::Debug for DeviceView {
             .field("backup_path", &redacted(&self.backup_path))
             .field("backup_changed", &self.backup_changed)
             .field("backups", &self.backups.len())
+            .field("backups_cut", &self.backups_cut)
+            .field("backups_message", &self.backups_message)
             .field("backups_finished", &self.backups_finished)
             .finish()
     }
@@ -468,6 +487,8 @@ pub struct DeviceCore {
     discover_epoch: AtomicU64,
     /// Bumped by every backup list request; only the newest listing is shown.
     backups_epoch: AtomicU64,
+    /// The backup folder the newest list request reads, for [`DeviceCore::backup_dir_changed`].
+    listed_root: Mutex<PathBuf>,
 }
 
 /// A lane command.
@@ -1036,6 +1057,7 @@ impl DeviceCore {
             password_epoch: AtomicU64::new(0),
             discover_epoch: AtomicU64::new(0),
             backups_epoch: AtomicU64::new(0),
+            listed_root: Mutex::new(PathBuf::new()),
             markers: Arc::clone(&marker_state),
             marker_send: Mutex::new(()),
             fingerprint_written: Mutex::new(None),
@@ -1235,25 +1257,79 @@ impl DeviceCore {
         }
     }
 
-    /// Lists the backup folders again (a blocking directory read on the runtime's blocking pool).
+    /// Lists the backup folders again (a blocking directory read on the runtime's blocking pool),
+    /// with whether the list was cut at [`MAX_BACKUPS`] and whether the folder could be read (G39).
+    /// A folder chosen in the settings that is not there could not be read either: it existed when
+    /// it was chosen, so it is on a drive that is not connected or was removed, and its backups
+    /// may exist. The default folder is made by the first backup: before it, no backups.
     pub fn refresh_backups(self: &Arc<Self>) {
-        let epoch = self.backups_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let dest = self.backup_root();
+        self.list_backups(false);
+    }
+
+    /// The settings changed: when the backup folder (`tablet.backup_dir`, or the default when it
+    /// is not set or not usable) is not the one the newest list request read, the backups are
+    /// listed again (G39: the list under "Backup destination" is always of that folder). The bridge
+    /// calls it after every settings change (on the settings' own thread); without a change it
+    /// returns at once.
+    pub fn backup_dir_changed(self: &Arc<Self>) {
+        self.list_backups(true);
+    }
+
+    /// Requests a listing of the backup folder the settings name; with `only_if_moved`, only when
+    /// that is not the folder the newest request read.
+    fn list_backups(self: &Arc<Self>, only_if_moved: bool) {
+        let (dest, chosen, epoch) = {
+            // The settings are read and the epoch taken under one lock (G39 fix round 1), so the
+            // newest request lists the folder the settings named last, and `backup_dir_changed`
+            // compares with the folder of that request. A refresh that read the folder before a
+            // concurrent change took the lock would otherwise get the newer epoch with the older
+            // folder.
+            let mut listed = lock(&self.listed_root);
+            let (dest, chosen) = match self.chosen_backup_dir() {
+                Some(dir) => (dir, true),
+                None => (self.env.default_backup_dir.clone(), false),
+            };
+            if only_if_moved && *listed == dest {
+                return;
+            }
+            listed.clone_from(&dest);
+            let epoch = self.backups_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            (dest, chosen, epoch)
+        };
         let core = Arc::clone(self);
         self.env.rt.spawn(async move {
             // At most `MAX_BACKUPS` (= `backup::LIST_MAX`), the newest.
-            let listed = tokio::task::spawn_blocking(move || backup::list_backups(&dest)).await;
-            let Ok(found) = listed else {
+            let listed =
+                tokio::task::spawn_blocking(move || backup::list_backup_folder(&dest)).await;
+            let Ok(listing) = listed else {
                 return;
             };
-            let count = found.len();
+            let (count, cut, unreadable, missing) = (
+                listing.backups.len(),
+                listing.cut,
+                listing.unreadable,
+                listing.missing,
+            );
             core.update(|v| {
                 // Only the newest request's listing is shown.
                 if core.backups_epoch.load(Ordering::SeqCst) == epoch {
-                    v.backups = found;
+                    v.backups = listing.backups;
+                    v.backups_cut = listing.cut;
+                    v.backups_message = if unreadable || (missing && chosen) {
+                        "backupsUnreadable"
+                    } else {
+                        ""
+                    };
                 }
             });
-            tracing::debug!(count, "tablet backups listed");
+            tracing::debug!(
+                count,
+                cut,
+                unreadable,
+                missing,
+                chosen,
+                "tablet backups listed"
+            );
         });
     }
 
@@ -1348,11 +1424,17 @@ impl DeviceCore {
 
     /// The backup folder: `tablet.backup_dir` when usable, else the default.
     fn backup_root(&self) -> PathBuf {
+        self.chosen_backup_dir()
+            .unwrap_or_else(|| self.env.default_backup_dir.clone())
+    }
+
+    /// The backup folder the user chose: `tablet.backup_dir` when it is usable.
+    fn chosen_backup_dir(&self) -> Option<PathBuf> {
         self.env
             .settings
             .get_str(BACKUP_DIR_KEY)
             .filter(|d| usable_dir(d))
-            .map_or_else(|| self.env.default_backup_dir.clone(), PathBuf::from)
+            .map(PathBuf::from)
     }
 
     /// At start: whether the keyring holds a password for `fingerprint` (unless a password command
@@ -2606,7 +2688,8 @@ pub fn backup_signals(shown: u64, now: u64) -> u64 {
 /// array of `{address, banner, foundBy}` (at most [`MAX_CANDIDATES`]). `backupsFinished` sets the
 /// finished-backup counter (a test fires `backupFinished` by raising it). `backupChanged` is an
 /// array of `changed…` message ids (others are dropped; kept in their table order); `backupPass`
-/// a retry pass from 0 to `pl_device::backup::RETRY_PASSES` (others are ignored).
+/// a retry pass from 0 to `pl_device::backup::RETRY_PASSES` (others are ignored). `backups`,
+/// `backupsCut` and `backupsMessage` set the backup list (`override_backup_list`, G39).
 pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
     use serde_json::Value;
     let Some(fields) = json.as_object() else {
@@ -2702,6 +2785,53 @@ pub fn apply_override(view: &mut DeviceView, json: &serde_json::Value) {
                 }
             })
             .collect();
+    }
+    override_backup_list(view, fields);
+}
+
+/// The backup list's part of [`apply_override`] (G39): `backups` is an array of `{path, model,
+/// taken, bytes, bytesApproximate, verified}` (the model as its slug, as a folder name holds it;
+/// at most [`MAX_BACKUPS`]; entries that are not objects are dropped, missing fields are empty,
+/// 0 or false), `backupsCut` a bool, `backupsMessage` `""` or `backupsUnreadable` (others are
+/// ignored).
+fn override_backup_list(
+    view: &mut DeviceView,
+    fields: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value;
+    if let Some(list) = fields.get("backups").and_then(Value::as_array) {
+        view.backups = list
+            .iter()
+            .take(MAX_BACKUPS)
+            .filter_map(Value::as_object)
+            .map(|b| {
+                let text = |name: &str| b.get(name).and_then(Value::as_str).unwrap_or_default();
+                let flag = |name: &str| b.get(name).and_then(Value::as_bool).unwrap_or_default();
+                BackupSummary {
+                    path: PathBuf::from(text("path")),
+                    model: text("model").to_owned(),
+                    taken: text("taken").to_owned(),
+                    bytes: b.get("bytes").and_then(Value::as_u64).unwrap_or_default(),
+                    bytes_approximate: flag("bytesApproximate"),
+                    verified: flag("verified"),
+                }
+            })
+            .collect();
+    }
+    if let Some(v) = fields.get("backupsCut").and_then(Value::as_bool) {
+        view.backups_cut = v;
+    }
+    if let Some(v) = fields
+        .get("backupsMessage")
+        .and_then(Value::as_str)
+        .and_then(|value| {
+            BACKUPS_MESSAGES
+                .iter()
+                .find(|known| **known == value)
+                .copied()
+        })
+    {
+        view.backups_message = v;
     }
 }
 
@@ -3249,6 +3379,67 @@ mod tests {
             MAX_CANDIDATES,
             "not an object: ignored"
         );
+    }
+
+    /// G39: the seam's synthetic backup list (each entry a `BackupSummary` by its bridge key
+    /// names, the model as its slug), whether it was cut, and the list's message.
+    #[test]
+    fn the_override_sets_the_backup_list() {
+        let mut view = DeviceView::default();
+        apply_override(
+            &mut view,
+            &serde_json::json!({
+                "backups": [
+                    { "path": "/nonexistent/rm2-20231114-221321", "model": "rm2", "taken": "2023-11-14T22:13:21Z",
+                      "bytes": 42, "bytesApproximate": true, "verified": false },
+                    { "path": "/nonexistent/rm2-20231114-221320", "model": "paper-pro", "taken": "2023-11-14T22:13:20Z",
+                      "bytes": 7, "verified": true },
+                    "not an object"
+                ],
+                "backupsCut": true,
+                "backupsMessage": "backupsUnreadable"
+            }),
+        );
+        assert_eq!(
+            view.backups,
+            [
+                BackupSummary {
+                    path: PathBuf::from("/nonexistent/rm2-20231114-221321"),
+                    model: "rm2".to_owned(),
+                    taken: "2023-11-14T22:13:21Z".to_owned(),
+                    bytes: 42,
+                    bytes_approximate: true,
+                    verified: false,
+                },
+                BackupSummary {
+                    path: PathBuf::from("/nonexistent/rm2-20231114-221320"),
+                    model: "paper-pro".to_owned(),
+                    taken: "2023-11-14T22:13:20Z".to_owned(),
+                    bytes: 7,
+                    bytes_approximate: false,
+                    verified: true,
+                },
+            ]
+        );
+        assert!(view.backups_cut);
+        assert_eq!(view.backups_message, "backupsUnreadable");
+        apply_override(&mut view, &serde_json::json!({ "backupsMessage": "busy" }));
+        assert_eq!(
+            view.backups_message, "backupsUnreadable",
+            "not one of the list's ids: ignored"
+        );
+        apply_override(
+            &mut view,
+            &serde_json::json!({ "backupsMessage": "", "backupsCut": false }),
+        );
+        assert_eq!((view.backups_message, view.backups_cut), ("", false));
+        let many: Vec<serde_json::Value> = (0..MAX_BACKUPS + 10)
+            .map(|n| serde_json::json!({ "path": format!("/nonexistent/{n}"), "bytes": n }))
+            .collect();
+        apply_override(&mut view, &serde_json::json!({ "backups": many }));
+        assert_eq!(view.backups.len(), MAX_BACKUPS);
+        apply_override(&mut view, &serde_json::json!({ "backups": [] }));
+        assert!(view.backups.is_empty());
     }
 
     #[test]

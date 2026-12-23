@@ -11,7 +11,8 @@ import Paperline.Bridge
 // §12.2): it never shows a stored password, and it clears itself the moment its text is handed over. Back up opens
 // the backup dialog; Reconnect is M1-disabled. Backup, Forget host key and Remove password wait while a check or a
 // backup runs, and a backup needs a reachable tablet whose model was confirmed (E9, spec §11.3 step 2). Every string
-// the tablet reports (model, software, banner, fingerprints) and the backup folder are shown as plain text.
+// the tablet reports (model, software, banner, fingerprints) and the backup folder are shown as plain text. Under Back
+// up, BackupList shows the backups in the backup folder with their total size (spec §11.4, G39).
 Card {
     id: card
 
@@ -20,7 +21,7 @@ Card {
     // The last address typed here that the settings refused (shown as invalid until it changes).
     property string refusedAddress: ""
     readonly property bool titleMatches: card.filter.trim() !== "" && card.title.toLowerCase().indexOf(card.filter.trim().toLowerCase()) >= 0
-    readonly property bool matches: card.shows([qsTr("Tablet address"), qsTr("Discover"), qsTr("Check tablet"), qsTr("SSH password"), qsTr("Host key"), qsTr("Backup destination"), qsTr("New notebook page size"), qsTr("Back up tablet"), qsTr("Reconnect to sync server")])
+    readonly property bool matches: card.shows([qsTr("Tablet address"), qsTr("Discover"), qsTr("Check tablet"), qsTr("SSH password"), qsTr("Host key"), qsTr("Backup destination"), qsTr("New notebook page size"), qsTr("Back up tablet"), qsTr("Reconnect to sync server"), qsTr("Backups")])
     readonly property string sshText: ({
             notChecked: qsTr("not checked"),
             waiting: qsTr("waiting"),
@@ -563,6 +564,12 @@ Card {
             enabled: false
             disabledReason: Gates.proxyRepair
         }
+    }
+
+    BackupList {
+        // Spec §11.4: the backups in the backup folder and their total size (G39), under the action that makes them.
+        width: parent.width
+        visible: card.shows([qsTr("Backups")])
     }
 
     Sheet {

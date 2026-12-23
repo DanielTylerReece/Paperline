@@ -100,7 +100,7 @@ TestCase {
     // One text per id: the Rust table (messageText) and E2's Gates never drift.
     function test_every_message_text_is_the_gates_text() {
         // pl_logic::logic::device::MESSAGE_IDS, in its order (a Rust test pins that list to the table).
-        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy", "withdrawalsFull", "withdrawalNotSaved", "oldPasswordKept", "changedDocuments", "changedSearchIndex", "changedSettings", "changedOther"];
+        const ids = ["noAddress", "notFound", "unreachable", "confirmHostKey", "hostKeyChanged", "passwordNeeded", "authFailed", "incomplete", "noSpace", "mismatch", "backupFailed", "refused", "notATablet", "discoverNote", "keyringLocked", "keyringNotChanged", "busy", "withdrawalsFull", "withdrawalNotSaved", "oldPasswordKept", "changedDocuments", "changedSearchIndex", "changedSettings", "changedOther", "backupsUnreadable"];
         for (const id of ids) {
             verify(Seams.device(JSON.stringify({
                 message: id,
@@ -113,6 +113,42 @@ TestCase {
         verify(Seams.device('{"message": "notAMessage"}'));
         tryCompare(DeviceController, "message", "");
         compare(DeviceController.messageText, "");
+    }
+
+    // G39: the backup list through the seam (each backup's map, with takenAt in the card's time format), whether the
+    // folder held more than the list, and the list's own message (apart from the tablet's).
+    function test_the_backup_list_says_when_it_is_cut_or_unreadable() {
+        verify(Seams.device("{}"));
+        tryCompare(DeviceController, "backupsCut", false);
+        compare(DeviceController.backupsMessage, "");
+        verify(Seams.device(JSON.stringify({
+            backups: [
+                {
+                    path: "/nonexistent/rm2-20231114-221320",
+                    model: "rm2",
+                    taken: "2023-11-14T22:13:20Z",
+                    bytes: 1024,
+                    bytesApproximate: true,
+                    verified: false
+                }
+            ],
+            backupsCut: true,
+            backupsMessage: "backupsUnreadable"
+        })));
+        tryCompare(DeviceController, "backupsCut", true);
+        compare(DeviceController.backupsMessage, "backupsUnreadable");
+        compare(DeviceController.message, "", "the tablet's message is not the list's");
+        compare(DeviceController.backups.length, 1);
+        const backup = DeviceController.backups[0];
+        compare(backup.path, "/nonexistent/rm2-20231114-221320");
+        compare(backup.model, "reMarkable 2");
+        compare(backup.bytes, 1024);
+        compare(backup.bytesApproximate, true);
+        compare(backup.verified, false);
+        verify(backup.takenAt.startsWith("2023-11-1"), backup.takenAt);
+        verify(Seams.device('{"backupsMessage": "busy"}'));
+        tryCompare(DeviceController, "backupsCut", false);
+        compare(DeviceController.backupsMessage, "", "only the list's own ids");
     }
 
     // One backupFinished per finished backup (the core's counter, controller ruling E9): a backup that started

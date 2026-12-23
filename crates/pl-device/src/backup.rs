@@ -292,19 +292,54 @@ pub async fn backup(
     }
 }
 
+/// What [`list_backup_folder`] found in the backup folder (G39: Settings shows the backups and
+/// their total size, spec §11.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupListing {
+    /// The newest backup folders, newest first: at most [`LIST_MAX`] (what [`list_backups`]
+    /// returns).
+    pub backups: Vec<BackupSummary>,
+    /// The folder holds more than [`LIST_MAX`] backup folders: `backups` leaves the oldest out,
+    /// so their sizes add up to less than the backups take.
+    pub cut: bool,
+    /// The folder, or part of it, could not be read: any error but `NotFound` (a folder that does
+    /// not exist yet holds no backups), such as no permission, a file where the folder should be,
+    /// or a read that failed part way. `backups` holds what was read before, if anything.
+    pub unreadable: bool,
+    /// The folder does not exist (`NotFound`, also when a folder above it is gone): `backups` is
+    /// empty. The default folder is made by the first backup, so before it this is no backups;
+    /// a folder the user chose existed when it was chosen, so this can also be a drive that is
+    /// not connected (the caller knows which, G39 fix round 1).
+    pub missing: bool,
+}
+
 /// The newest backup folders under `dest_root`, newest first: at most [`LIST_MAX`]. Other files
 /// and folders are ignored. The folder is read once and only the newest `LIST_MAX` names are kept
 /// while it is read; receipts are read, and sizes counted, for those alone.
 pub fn list_backups(dest_root: &Path) -> Vec<BackupSummary> {
+    list_backup_folder(dest_root).backups
+}
+
+/// [`list_backups`], and whether that list was cut at [`LIST_MAX`] or the folder could not be read
+/// in full (the same single read of the folder).
+pub fn list_backup_folder(dest_root: &Path) -> BackupListing {
     list_with(dest_root, WALK)
 }
 
-/// [`list_backups`] with the walk budget `walk`, spent on the folders in the order they are listed.
-fn list_with(dest_root: &Path, mut walk: Walk) -> Vec<BackupSummary> {
-    newest_backups(dest_root)
-        .into_iter()
-        .map(|found| summarize(found, &mut walk))
-        .collect()
+/// [`list_backup_folder`] with the walk budget `walk`, spent on the folders in the order they are
+/// listed.
+fn list_with(dest_root: &Path, mut walk: Walk) -> BackupListing {
+    let newest = newest_backups(dest_root);
+    BackupListing {
+        backups: newest
+            .kept
+            .into_iter()
+            .map(|found| summarize(found, &mut walk))
+            .collect(),
+        cut: newest.cut,
+        unreadable: newest.unreadable,
+        missing: newest.missing,
+    }
 }
 
 /// A backup folder found by its name, before anything inside it is read. The derived order is
@@ -318,18 +353,53 @@ struct Found {
     model: String,
 }
 
+/// The backup folders [`newest_backups`] kept, newest first, and what it left out or could not
+/// read.
+#[derive(Default)]
+struct Newest {
+    kept: Vec<Found>,
+    /// More than [`LIST_MAX`] backup folders were found.
+    cut: bool,
+    /// The folder, or part of it, could not be read.
+    unreadable: bool,
+    /// The folder does not exist.
+    missing: bool,
+}
+
 /// The newest [`LIST_MAX`] backup folders under `dest_root`, newest first. A folder older than
 /// every kept one is dropped as it is read, so at most `LIST_MAX` are held however many there are.
-fn newest_backups(dest_root: &Path) -> Vec<Found> {
-    let Ok(entries) = std::fs::read_dir(dest_root) else {
-        return Vec::new();
+/// A folder that does not exist holds none and is `missing`; any other error is `unreadable`, and
+/// a read that fails part way keeps what it read before.
+fn newest_backups(dest_root: &Path) -> Newest {
+    let entries = match std::fs::read_dir(dest_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let missing = error.kind() == std::io::ErrorKind::NotFound;
+            return Newest {
+                unreadable: !missing,
+                missing,
+                ..Newest::default()
+            };
+        }
     };
     // The newest so far; the top of the heap is the oldest of them.
     let mut kept = BinaryHeap::<Reverse<Found>>::new();
-    for entry in entries.flatten() {
-        // `file_type` does not follow links: a link to a folder is not a backup.
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
+    let (mut cut, mut unreadable) = (false, false);
+    for entry in entries {
+        // A failed read of the folder ends it (std's iterator stops after one anyway).
+        let Ok(entry) = entry else {
+            unreadable = true;
+            break;
+        };
+        // `file_type` does not follow links: a link to a folder is not a backup. An entry removed
+        // while the folder was read is simply gone.
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                unreadable |= error.kind() != std::io::ErrorKind::NotFound;
+                continue;
+            }
         }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -346,17 +416,26 @@ fn newest_backups(dest_root: &Path) -> Vec<Found> {
         };
         if kept.len() < LIST_MAX {
             kept.push(Reverse(found));
-        } else if let Some(mut oldest) = kept.peek_mut()
+            continue;
+        }
+        cut = true;
+        if let Some(mut oldest) = kept.peek_mut()
             && found > oldest.0
         {
             *oldest = Reverse(found);
         }
     }
-    // Ascending `Reverse` order is newest first.
-    kept.into_sorted_vec()
-        .into_iter()
-        .map(|Reverse(found)| found)
-        .collect()
+    Newest {
+        // Ascending `Reverse` order is newest first.
+        kept: kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(found)| found)
+            .collect(),
+        cut,
+        unreadable,
+        missing: false,
+    }
 }
 
 /// One folder as the listing shows it: from its receipt when one can be read, else unverified
@@ -1683,6 +1762,83 @@ mod tests {
         assert_eq!(listed_names(root), newest_first(1, LIST_MAX as i64 + 1));
     }
 
+    /// G39: the listing says when it was cut at `LIST_MAX`, so a total of the sizes it lists can
+    /// say "at least". Exactly `LIST_MAX` backup folders are not cut, whatever else the folder
+    /// holds; one more, older or newer, is.
+    #[test]
+    fn a_listing_cut_at_list_max_says_so() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path();
+        for secs in 0..LIST_MAX as i64 {
+            std::fs::create_dir(root.join(backup_name(secs, 1))).unwrap();
+        }
+        for n in 0..8 {
+            std::fs::create_dir(root.join(format!("photos-{n}"))).unwrap();
+            std::fs::write(root.join(backup_name(1_000 + n, 1)), "a file, not a folder").unwrap();
+        }
+        let all = list_backup_folder(root);
+        assert_eq!(
+            (all.backups.len(), all.cut, all.unreadable),
+            (LIST_MAX, false, false)
+        );
+
+        std::fs::create_dir(root.join(backup_name(-1, 1))).unwrap();
+        let older = list_backup_folder(root);
+        assert_eq!((older.backups.len(), older.cut), (LIST_MAX, true));
+        assert_eq!(
+            older.backups, all.backups,
+            "the older one is the one left out"
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        for secs in 0..=LIST_MAX as i64 {
+            std::fs::create_dir(other.path().join(backup_name(secs, 1))).unwrap();
+        }
+        let newer = list_backup_folder(other.path());
+        assert_eq!((newer.backups.len(), newer.cut), (LIST_MAX, true));
+    }
+
+    /// G39: a backup folder that does not exist holds no backups and says it is missing, also when
+    /// a folder above it is gone (an unplugged drive takes its mount point with it); the caller
+    /// decides whether that is "No backups yet." or an error (fix round 1). One that cannot be
+    /// read says so, with nothing listed (Settings shows an error, not "No backups yet.").
+    #[test]
+    fn a_folder_that_cannot_be_read_is_unreadable_and_a_missing_one_says_so() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path();
+        let missing = list_backup_folder(&root.join("missing"));
+        assert_eq!(
+            missing,
+            BackupListing {
+                missing: true,
+                ..BackupListing::default()
+            }
+        );
+        let unplugged = list_backup_folder(&root.join("unplugged-drive").join("backups"));
+        assert!(unplugged.missing && !unplugged.unreadable && unplugged.backups.is_empty());
+
+        // A file where the folder should be (ENOTDIR also as root, so CI checks it too).
+        let file = root.join("not-a-folder");
+        std::fs::write(&file, "a file").unwrap();
+        let listing = list_backup_folder(&file);
+        assert!(listing.unreadable && !listing.missing);
+        assert!(!listing.cut && listing.backups.is_empty());
+
+        // A folder this user may not read (root may, and then there is nothing to check).
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = root.join("closed");
+        std::fs::create_dir_all(closed.join(backup_name(0, 1))).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = std::fs::read_dir(&closed).is_err();
+        let listing = list_backup_folder(&closed);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if refused {
+            assert!(listing.unreadable && listing.backups.is_empty());
+        }
+        let open = list_backup_folder(&closed);
+        assert!(!open.unreadable && !open.missing && open.backups.len() == 1);
+    }
+
     /// When the bound cuts through the copies of one second, the highest copy numbers stay, also
     /// past `-9` (a plain name order would keep `-9` over `-10`).
     #[test]
@@ -1828,6 +1984,7 @@ mod tests {
         }
         let sizes = |budget: usize| -> Vec<(u64, bool)> {
             list_with(root, walk(budget, 8))
+                .backups
                 .into_iter()
                 .map(|s| (s.bytes, s.bytes_approximate))
                 .collect()

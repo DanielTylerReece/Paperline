@@ -75,6 +75,31 @@ bool Seams::forgetWindow(const QString &docId)
     return paperline::bridge::seam_forget_window(utf8(id));
 }
 
+QString Seams::backupRoot() const
+{
+    const rust::String root = paperline::bridge::seam_backup_root();
+    return QString::fromUtf8(root.data(), static_cast<qsizetype>(root.size()));
+}
+
+bool Seams::makeBackupDir(const QString &name) const
+{
+    const QString root = backupRoot();
+    if (root.isEmpty() || name.isEmpty() || name.contains(u'/') || name == u".." || name == u".") {
+        return false;
+    }
+    return QDir().mkpath(root + u'/' + name);
+}
+
+bool Seams::removeBackupDir(const QString &name) const
+{
+    const QString root = backupRoot();
+    if (root.isEmpty() || name.isEmpty() || name.contains(u'/') || name == u".." || name == u".") {
+        return false;
+    }
+    QDir dir(root + u'/' + name);
+    return !dir.exists() || dir.removeRecursively();
+}
+
 QString Seams::encryptedPdf()
 {
     const rust::String id = paperline::bridge::seam_encrypted_pdf();
