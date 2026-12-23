@@ -1962,10 +1962,13 @@ Window {
     // backend. The notebook of the scenes' library with the most pages, in an editor window at
     // 1100 × 800 fitted to the page width: 300 frames each scroll it 24 px down (a page's foot
     // turns to the next page, through the session as CA65 asks), then 120 frames each zoom it
-    // 2 % around the canvas's centre. Each frame's interval is the time between the swap of the
-    // frame before and its own (frameSwapped, timed on the thread that emits it). Prints one line,
-    // `frame-times backend=<api> frames=<n> p50=<ms> p95=<ms> p99=<ms> max=<ms>`. Not a golden:
-    // skipped unless PAPERLINE_SPIKE_FRAMES=1.
+    // 2 % around the canvas's centre. A driven frame's interval is the time between the swap just
+    // before its own, whichever frame that was, and its own (frameSwapped, timed on the thread
+    // that emits it): a frame the canvas schedules itself in between (a tile upload's update())
+    // is neither a sample nor folded into the next driven frame's interval, and is counted as
+    // `extra` (E17 fix round 1, review M5). Prints one line, `frame-times backend=<api>
+    // frames=<n> p50=<ms> p95=<ms> p99=<ms> max=<ms> extra=<n>`. Not a golden: skipped unless
+    // PAPERLINE_SPIKE_FRAMES=1.
     void spike_frame_times()
     {
         if (qEnvironmentVariable("PAPERLINE_SPIKE_FRAMES") != QLatin1String("1")) {
@@ -2054,15 +2057,17 @@ Window {
         constexpr int kScrollFrames = 300;
         constexpr int kZoomFrames = 120;
         editor->update();
-        qint64 last = nextSwap(0);
-        QVERIFY2(last >= 0, "the editor drew no frame");
-        std::vector<double> intervals; // ms
+        QVERIFY2(nextSwap(0) >= 0, "the editor drew no frame");
+        std::vector<double> intervals; // ms, one per driven frame
+        std::size_t previous = 0; // the index in `swaps` of the last driven frame
+        std::size_t extra = 0; // frames the canvas drew between driven frames
         for (int i = 0; i < kScrollFrames + kZoomFrames; ++i) {
             const std::size_t seen = swapped();
             if (i < kScrollFrames) {
                 if (!canvas->scrollBy(0, 24)) {
-                    QMetaObject::invokeMethod(session, "goToPage", Qt::DirectConnection,
-                        Q_ARG(int, (session->property("currentPage").toInt() + 1) % pages));
+                    const int next = (session->property("currentPage").toInt() + 1) % pages;
+                    QVERIFY(QMetaObject::invokeMethod(
+                        session, "goToPage", Qt::DirectConnection, Q_ARG(int, next)));
                 }
             } else {
                 canvas->zoomAt(1.02, centre);
@@ -2070,8 +2075,10 @@ Window {
             editor->update(); // a frame even when the view did not change (the zoom's limit)
             const qint64 swap = nextSwap(seen);
             QVERIFY2(swap >= 0, qPrintable(QStringLiteral("no frame %1").arg(i)));
-            intervals.push_back(double(swap - last) / 1e6);
-            last = swap;
+            const QMutexLocker lock(&mutex);
+            intervals.push_back(double(swap - swaps[seen - 1]) / 1e6);
+            extra += seen - previous - 1;
+            previous = seen;
         }
         QString api;
         switch (editor->rendererInterface()->graphicsApi()) {
@@ -2093,9 +2100,10 @@ Window {
             return intervals[std::max<std::size_t>(rank, 1) - 1];
         };
         qInfo("spike #5: a notebook of %d pages", pages);
-        std::printf("frame-times backend=%s frames=%d p50=%.2f p95=%.2f p99=%.2f max=%.2f\n",
+        std::printf(
+            "frame-times backend=%s frames=%d p50=%.2f p95=%.2f p99=%.2f max=%.2f extra=%zu\n",
             qPrintable(api), int(intervals.size()), percentile(50), percentile(95), percentile(99),
-            intervals.back());
+            intervals.back(), extra);
         std::fflush(stdout);
     }
 };
