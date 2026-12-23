@@ -15,7 +15,7 @@ set(PAPERLINE_QML_FILES
   qml/firstrun/StepTablet.qml qml/firstrun/StepPaired.qml
   qml/settings/SettingsScreen.qml qml/settings/AccountCard.qml qml/settings/TabletCard.qml
   qml/settings/AppearanceCard.qml qml/settings/ShortcutsCard.qml qml/settings/AboutSheet.qml
-  qml/settings/BackupDialog.qml
+  qml/settings/BackupDialog.qml qml/settings/BackupList.qml
   qml/editor/EditorWindow.qml qml/editor/EditorHeader.qml qml/editor/ToolTray.qml qml/editor/ToolRail.qml
   qml/editor/Filmstrip.qml qml/editor/PageOverview.qml qml/editor/EditorInspector.qml
   qml/editor/LayersSection.qml qml/editor/PageTab.qml qml/editor/InfoTab.qml qml/editor/FindBar.qml

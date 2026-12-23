@@ -20,6 +20,8 @@ TestCase {
     height: 900
 
     property var made: []
+    // The backup folders a test made in the test core's backup folder (G39), removed by cleanup() if still there.
+    property var madeBackups: []
     // The settings this file writes, as the file found them (restored after every test).
     property var saved: ({})
     readonly property var syncBase: ({
@@ -123,6 +125,13 @@ TestCase {
         SettingsModel.set("sync.interval_min", testCase.saved.interval);
         SettingsModel.set("sync.at_startup", testCase.saved.atStartup);
         SettingsModel.set("notebook.page_size", testCase.saved.pageSize);
+        // A G39 test that stopped early leaves its backup folders: removed, and the list read again.
+        if (testCase.madeBackups.length > 0) {
+            for (const name of testCase.madeBackups)
+                Seams.removeBackupDir(name);
+            testCase.madeBackups = [];
+            DeviceController.refreshBackups();
+        }
     }
 
     function cleanupTestCase() {
@@ -715,6 +724,194 @@ TestCase {
         tryCompare(findChild(card, "deviceMessage"), "text", Gates.device("noAddress", ""));
     }
 
+    // G39: the backups in the backup folder and their total size (spec §11.4). The core's own listing reads the test
+    // core's backup folder, where the seams make synthetic backup folders (removed again by each test, and by cleanup()
+    // if a test stopped early); the other states come from the seam's synthetic list.
+
+    // A synthetic backup for the seam's list, taken `secs` seconds after 2023-11-14 22:13:20 UTC.
+    function backup(secs, bytes, extra) {
+        const taken = new Date(Date.UTC(2023, 10, 14, 22, 13, 20 + secs)).toISOString().replace(".000Z", "Z");
+        return Object.assign({
+            path: "/nonexistent/backups/rm2-" + secs,
+            model: "rm2",
+            taken: taken,
+            bytes: bytes,
+            bytesApproximate: false,
+            verified: true
+        }, extra || {});
+    }
+
+    // The text of `name` in row `index` of the card's backup list, once the row exists.
+    function rowText(card, index, name) {
+        tryVerify(() => findChild(card, "backupRow-" + index) !== null, 5000, "row " + index);
+        return findChild(findChild(card, "backupRow-" + index), name).text;
+    }
+
+    // Makes the backup folder `name` in the test core's backup folder (cleanup() removes it).
+    function makeBackup(name) {
+        testCase.madeBackups.push(name);
+        verify(Seams.makeBackupDir(name), name);
+    }
+
+    // Removes the backup folders this test made and waits until the core lists none again.
+    function removeBackups() {
+        for (const name of testCase.madeBackups)
+            verify(Seams.removeBackupDir(name), name);
+        testCase.madeBackups = [];
+        DeviceController.refreshBackups();
+        tryVerify(() => DeviceController.backups.length === 0, 5000, "the backup folder is empty again");
+    }
+
+    // Newest first, with when each was taken, the model's product name, whether it verified and its size; the card reads
+    // the folder when it is created (Settings opening), so backups made before are listed with nothing else asking.
+    function test_backups_are_listed_newest_first_when_the_card_opens() {
+        for (const name of ["rm2-20231114-221321", "paper-pro-20231114-221322", "rm2-20231114-221320"])
+            makeBackup(name);
+        // The newest finished and verified: its receipt (pl-device's format) gives its size.
+        verify(Seams.writeFile(Seams.backupRoot() + "/paper-pro-20231114-221322/receipt.toml", "format = 1\nmodel = \"paper-pro\"\nsoftware = \"20261101120000\"\ntaken = \"2023-11-14T22:13:22Z\"\nroots = [\"home/root\", \"etc\", \"usr/local\"]\nfiles = 15\nlinks = 1\nbytes = 337045\nverified = true\nmismatches = []\n"));
+        const card = make("TabletCard");
+        tryVerify(() => DeviceController.backups.length === 3, 5000, "the folder read when the card opened");
+        compare(DeviceController.backups.map(b => b.taken), ["2023-11-14T22:13:22Z", "2023-11-14T22:13:21Z", "2023-11-14T22:13:20Z"]);
+        tryCompare(findChild(card, "backupRows"), "count", 3);
+        for (let i = 0; i < 3; ++i)
+            compare(rowText(card, i, "backupTaken"), DeviceController.backups[i].takenAt, "row " + i);
+        verify(DeviceController.backups[0].model !== "paper-pro", "the product name, not the folder's slug");
+        compare(rowText(card, 0, "backupDetails"), DeviceController.backups[0].model + " · Verified");
+        compare(rowText(card, 0, "backupSize"), Gates.dataSize(337045));
+        compare(rowText(card, 1, "backupDetails"), "reMarkable 2 · Not verified");
+        compare(rowText(card, 1, "backupSize"), Gates.dataSize(0));
+        compare(findChild(card, "backupsTotal").text, "Total " + Gates.dataSize(337045));
+        verify(!findChild(card, "noBackups").visible);
+        removeBackups();
+    }
+
+    // A backup that finishes reads the folder again (backupFinished), so the backup it made is listed.
+    function test_a_finished_backup_reads_the_folder_again() {
+        makeBackup("rm2-20231114-221320");
+        const card = make("TabletCard");
+        tryVerify(() => DeviceController.backups.length === 1, 5000, "the folder read when the card opened");
+        makeBackup("rm2-20231114-221321");
+        verify(testCase.device({
+            backupState: "verified",
+            backupsFinished: 1
+        }));
+        tryVerify(() => DeviceController.backups.length === 2, 5000, "the folder read again after backupFinished");
+        tryCompare(findChild(card, "backupRows"), "count", 2);
+        removeBackups();
+    }
+
+    // Sizes and the total go through one helper: "at least" for a size the listing could count only in part, and for
+    // a total over one.
+    function test_approximate_sizes_and_their_total_say_at_least() {
+        compare(Gates.backupSize(2048, true), "at least " + Gates.dataSize(2048));
+        compare(Gates.backupSize(2048, false), Gates.dataSize(2048));
+        const card = make("TabletCard");
+        verify(testCase.device({
+            backups: [backup(1, 2048, {
+                    bytesApproximate: true,
+                    verified: false
+                }), backup(0, 1024)]
+        }));
+        tryCompare(findChild(card, "backupsTotal"), "text", "Total at least " + Gates.dataSize(3072));
+        tryCompare(findChild(card, "backupRows"), "count", 2);
+        compare(rowText(card, 0, "backupSize"), "at least " + Gates.dataSize(2048));
+        compare(rowText(card, 1, "backupSize"), Gates.dataSize(1024));
+        verify(testCase.device({
+            backups: [backup(1, 2048), backup(0, 1024)]
+        }));
+        tryCompare(findChild(card, "backupsTotal"), "text", "Total " + Gates.dataSize(3072));
+        tryVerify(() => rowText(card, 0, "backupSize") === Gates.dataSize(2048));
+    }
+
+    // A list cut at pl-device's bound (256, newest kept): the total says "at least", each listed size stays exact, and
+    // the list scrolls inside the card.
+    function test_a_cut_list_total_says_at_least() {
+        const card = make("TabletCard");
+        const full = [];
+        for (let i = 255; i >= 0; --i)
+            full.push(backup(i, 1024));
+        verify(testCase.device({
+            backups: full,
+            backupsCut: true
+        }));
+        tryCompare(findChild(card, "backupsTotal"), "text", "Total at least " + Gates.dataSize(256 * 1024));
+        const rows = findChild(card, "backupRows");
+        tryCompare(rows, "count", 256);
+        verify(rows.interactive, "a long list scrolls");
+        compare(rows.height, 5 * 48);
+        compare(rowText(card, 0, "backupSize"), Gates.dataSize(1024));
+        verify(testCase.device({
+            backups: full
+        }));
+        tryCompare(findChild(card, "backupsTotal"), "text", "Total " + Gates.dataSize(256 * 1024));
+    }
+
+    // Nothing in the folder: "No backups yet." A folder that cannot be read: the list's message instead, and a total over
+    // what was read says "at least".
+    function test_no_backups_yet_and_an_unreadable_folder() {
+        const card = make("TabletCard");
+        verify(testCase.device({
+            backups: []
+        }));
+        tryCompare(findChild(card, "noBackups"), "visible", true);
+        compare(findChild(card, "noBackups").text, "No backups yet.");
+        compare(findChild(card, "noBackups").text, Gates.noBackups);
+        verify(!findChild(card, "backupsTotal").visible);
+        verify(!findChild(card, "backupsMessage").visible);
+        verify(testCase.device({
+            backups: [],
+            backupsMessage: "backupsUnreadable"
+        }));
+        tryCompare(findChild(card, "backupsMessage"), "visible", true);
+        compare(findChild(card, "backupsMessage").text, Gates.device("backupsUnreadable", ""));
+        verify(!findChild(card, "noBackups").visible, "an unreadable folder is not an empty one");
+        verify(testCase.device({
+            backups: [backup(0, 1024)],
+            backupsMessage: "backupsUnreadable"
+        }));
+        tryCompare(findChild(card, "backupsTotal"), "text", "Total at least " + Gates.dataSize(1024));
+        verify(findChild(card, "backupsMessage").visible);
+    }
+
+    // The model, the time and the size are plain text; each row offers only Show folder (a percent-encoded file URL,
+    // named for its backup); nothing deletes a backup. "Find a setting" finds the list by its title.
+    function test_backup_rows_are_plain_text_with_show_folder_only() {
+        const card = make("TabletCard");
+        verify(testCase.device({
+            backups: [backup(0, 1024, {
+                    model: "<b>board</b>",
+                    path: "/nonexistent/a b#c/rm2"
+                })]
+        }));
+        tryCompare(findChild(card, "backupRows"), "count", 1);
+        tryVerify(() => findChild(card, "backupRow-0") !== null);
+        const row = findChild(card, "backupRow-0");
+        for (const name of ["backupTaken", "backupDetails", "backupSize"])
+            compare(findChild(row, name).textFormat, Text.PlainText, name);
+        compare(findChild(row, "backupDetails").text, "<b>board</b> · Verified");
+        const show = findChild(row, "showBackupFolder");
+        compare(show.Accessible.role, Accessible.Button);
+        compare(show.Accessible.name, "Show the folder of the backup taken " + DeviceController.backups[0].takenAt);
+        compare(show.toolTipText, "Show folder");
+        compare(Gates.fileUrl("/nonexistent/a b#c/rm2"), "file:///nonexistent/a%20b%23c/rm2");
+        const buttons = [];
+        const collect = item => {
+            for (let i = 0; i < item.children.length; ++i) {
+                const child = item.children[i];
+                if (child.Accessible.role === Accessible.Button)
+                    buttons.push(child.objectName);
+                collect(child);
+            }
+        };
+        collect(findChild(card, "backupList"));
+        compare(buttons, ["showBackupFolder"]);
+        card.filter = "backups";
+        verify(card.matches);
+        verify(findChild(card, "backupList").visible);
+        card.filter = "host key";
+        verify(!findChild(card, "backupList").visible);
+    }
+
     // Appearance
 
     function test_appearance_tiles_set_the_theme() {
@@ -862,6 +1059,9 @@ TestCase {
     }
     function benchmark_AppearanceCard_create() {
         testCase.create("AppearanceCard").destroy();
+    }
+    function benchmark_BackupList_create() {
+        testCase.create("BackupList").destroy();
     }
     function benchmark_ShortcutsCard_create() {
         testCase.create("ShortcutsCard", {

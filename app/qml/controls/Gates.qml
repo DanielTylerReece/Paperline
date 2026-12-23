@@ -33,6 +33,8 @@ QtObject {
     // The library's Export controls until E15 connects the export dialog (controller ruling, E6 review M8: never a
     // hollow control). Plan wording.
     readonly property string exportUnavailable: qsTr("Export is not available yet.")
+    // The Settings list of tablet backups with nothing in the backup folder (spec §11.4, G39).
+    readonly property string noBackups: qsTr("No backups yet.")
     // "Now" for relativeDate in ms since the epoch; 0 is the clock. The UI goldens (Task E16) fix it, so "Today" and
     // "Yesterday" do not move with the calendar.
     property real fixedNow: 0
@@ -173,6 +175,9 @@ QtObject {
             return qsTr("The tablet's settings changed during the backup.");
         case "changedOther":
             return qsTr("Other files on the tablet changed during the backup.");
+        // G39: the backup folder (or part of it) could not be read, so the Settings list may be short.
+        case "backupsUnreadable":
+            return qsTr("Paperline could not read the backup folder, so backups may be missing from this list.");
         default:
             return "";
         }
@@ -243,6 +248,18 @@ QtObject {
 
     function dataSize(bytes: real): string {
         return Qt.locale().formattedDataSize(Math.max(0, bytes));
+    }
+
+    // A tablet backup's size, or the total of the backups listed (spec §11.4, G39): "at least" when it is a lower bound,
+    // which is a size the listing could count only in part (G26 bytesApproximate), and a total over such a size, over a
+    // list cut at its bound or over a backup folder read only in part.
+    function backupSize(bytes: real, approximate: bool): string {
+        return approximate ? qsTr("at least %1").arg(dataSize(bytes)) : dataSize(bytes);
+    }
+
+    // A local path as a file URL, each path segment percent-encoded (the backup "Show folder" actions).
+    function fileUrl(path: string): string {
+        return "file://" + path.split("/").map(part => encodeURIComponent(part)).join("/");
     }
 
     // Stores the tablet address typed in first run or Settings. Returns "" when it is stored (or was already), else

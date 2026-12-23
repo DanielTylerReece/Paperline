@@ -390,6 +390,37 @@
     </message>
 </context>
 <context>
+    <name>BackupList</name>
+    <message>
+        <source>Backups</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Total %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Verified</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not verified</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 · %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show the folder of the backup taken %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>Chip</name>
     <message>
         <source>%1, %2</source>
@@ -1325,6 +1356,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>No backups yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Offline</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1517,6 +1552,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Paperline could not read the backup folder, so backups may be missing from this list.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Update Paperline to view</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1569,6 +1608,10 @@
     </message>
     <message>
         <source>Yesterday</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>at least %1</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2943,6 +2986,10 @@
     </message>
     <message>
         <source>Reconnect to sync server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Backups</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

@@ -82,11 +82,6 @@ Sheet {
         return qsTr("%1 of %2").arg(Gates.dataSize(DeviceController.backupDone)).arg(Gates.dataSize(DeviceController.backupTotal));
     }
 
-    // A local path as a file URL (each path segment percent-encoded).
-    function fileUrl(path: string): string {
-        return "file://" + path.split("/").map(part => encodeURIComponent(part)).join("/");
-    }
-
     objectName: "backupDialog"
     title: qsTr("Back up tablet")
 
@@ -339,7 +334,7 @@ Sheet {
             objectName: "showFolder"
             visible: dialog.stage === "verified" && DeviceController.backupPath !== ""
             text: qsTr("Show folder")
-            onClicked: Qt.openUrlExternally(dialog.fileUrl(DeviceController.backupPath))
+            onClicked: Qt.openUrlExternally(Gates.fileUrl(DeviceController.backupPath))
         },
         PlButton {
             objectName: "cancelBackup"
