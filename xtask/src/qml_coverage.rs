@@ -143,6 +143,161 @@ fn bases_in(source: &str) -> Vec<String> {
     bases
 }
 
+/// `<TestCase name>::<function>` for every `benchmark_*` function of `tests/qml/tst_*.qml`, the
+/// name QuickTest selects a function by (it has no `-functions` list; `cargo xtask
+/// qml-benchmarks`, for `scripts/cpp-bench-gate.sh`): the functions declared directly in a
+/// `TestCase { … }` object, named by that object's `name: "…"`. Files in name order, functions in
+/// source order. Errors: a benchmark in a TestCase with no literal name (QuickTest could not
+/// select it alone), and a `<name>::<function>` found twice (its baseline row would be ambiguous).
+pub fn benchmark_functions(root: &Path) -> Result<Vec<String>, String> {
+    let dir = root.join("tests/qml");
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("tests/qml: {e}"))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("tests/qml: {e}"))?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && name.starts_with("tst_")
+            && name.ends_with(".qml")
+            && entry.path().is_file()
+        {
+            files.push(name.to_owned());
+        }
+    }
+    files.sort();
+    let mut seen = std::collections::BTreeMap::new();
+    let mut functions = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(dir.join(&file))
+            .map_err(|e| format!("tests/qml/{file}: {e}"))?;
+        let text = blank_comments(&source);
+        let line = |at: usize| text[..at].matches('\n').count() + 1;
+        for (name, found) in test_cases(&text) {
+            for (function, at) in found {
+                let place = format!("tests/qml/{file}:{}", line(at));
+                let Some(name) = &name else {
+                    return Err(format!(
+                        "{place}: {function} is in a TestCase without a name"
+                    ));
+                };
+                let key = format!("{name}::{function}");
+                if let Some(first) = seen.insert(key.clone(), place.clone()) {
+                    return Err(format!("{place}: {key} is also at {first}"));
+                }
+                functions.push(key);
+            }
+        }
+    }
+    Ok(functions)
+}
+
+/// One `TestCase` object: its `name:` string, if it has one, and its own `benchmark_*` functions
+/// with their byte offsets.
+type TestCase = (Option<String>, Vec<(String, usize)>);
+
+/// The `TestCase { … }` objects of a test file (comments blanked), in source order: each one's
+/// `name:` string, if it has one, and its own `benchmark_*` functions with their offsets. A
+/// function of an object nested in the TestCase is not the TestCase's.
+fn test_cases(text: &str) -> Vec<TestCase> {
+    let bytes = text.as_bytes();
+    let word_at = |i: usize| {
+        let end = (i..bytes.len())
+            .find(|&k| !is_ident(bytes[k]))
+            .unwrap_or(bytes.len());
+        &text[i..end]
+    };
+    let skip_space = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut cases = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_string(bytes, i),
+            b'\\' => i += 2,
+            b if is_ident(b) => {
+                let word = word_at(i);
+                let after = skip_space(i + word.len());
+                let qualified = i > 0 && bytes[i - 1] == b'.';
+                if word == "TestCase"
+                    && !qualified
+                    && bytes.get(after) == Some(&b'{')
+                    && let Some(close) = matching_brace(bytes, after)
+                {
+                    cases.push(test_case(text, after, close));
+                }
+                i += word.len();
+            }
+            _ => i += 1,
+        }
+    }
+    cases
+}
+
+/// The `name:` string and the `benchmark_*` functions declared at the top level of the object
+/// whose braces are at `open` and `close`.
+fn test_case(text: &str, open: usize, close: usize) -> TestCase {
+    let bytes = text.as_bytes();
+    let mut name = None;
+    let mut functions = Vec::new();
+    let mut depth = 0usize;
+    // Whether the last significant byte starts a statement (`{`, `;`, `}` or a line break).
+    let mut statement_start = true;
+    let mut i = open + 1;
+    while i < close {
+        let b = bytes[i];
+        match b {
+            b'"' | b'\'' | b'`' => {
+                i = skip_string(bytes, i);
+                statement_start = false;
+                continue;
+            }
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && is_ident(b) && (i == 0 || !is_ident(bytes[i - 1])) {
+            let end = (i..close).find(|&k| !is_ident(bytes[k])).unwrap_or(close);
+            let word = &text[i..end];
+            let rest = text[end..close].trim_start();
+            if word == "name" && statement_start && rest.starts_with(':') {
+                let value = rest[1..].trim_start();
+                if value.starts_with('"')
+                    && let Some(len) = value[1..].find('"')
+                {
+                    name = Some(value[1..=len].to_owned());
+                }
+            } else if word == "function" {
+                let at = end + (text[end..close].len() - rest.len());
+                let function_end = (at..close).find(|&k| !is_ident(bytes[k])).unwrap_or(close);
+                let function = &text[at..function_end];
+                if function.starts_with("benchmark_")
+                    && text[function_end..close].trim_start().starts_with('(')
+                {
+                    functions.push((function.to_owned(), i));
+                }
+            }
+            statement_start = false;
+            i = end;
+            continue;
+        }
+        if b == b'\n' || b == b';' || b == b'{' || b == b'}' {
+            statement_start = true;
+        } else if !b.is_ascii_whitespace() {
+            statement_start = false;
+        }
+        i += 1;
+    }
+    (name, functions)
+}
+
 fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -303,6 +458,60 @@ mod tests {
             function benchmark_After() { y(); }\n\
             function notbenchmark_X() { z(); }\n}\n";
         assert_eq!(bases_in(source), vec!["Braces", "After"]);
+    }
+
+    // E17 fix round 1, review M7: scripts/cpp-bench-gate.sh selects the QML benchmarks with this
+    // list (`cargo xtask qml-benchmarks`) instead of its own scan.
+    #[test]
+    fn benchmark_functions_are_named_by_their_test_case() {
+        let t = tempfile::tempdir().unwrap();
+        write(
+            t.path(),
+            "tests/qml/tst_b.qml",
+            "import QtTest\nTestCase {\n    name: \"Bee\"\n    function benchmark_Main_create() { x(); }\n\
+             Item {\n        function benchmark_nested() { y(); }\n    }\n    function test_plain() { z(); }\n\
+             // function benchmark_commented() {}\n    property string s: \"TestCase { function benchmark_s() {} }\"\n\
+             TestCase {\n        name: \"Inner\"; when: true\n        function benchmark_once_inner() {}\n    }\n\
+             function benchmark_last(): void { const r = /^\\}/; const s = \"}\"; }\n}\n",
+        );
+        write(
+            t.path(),
+            "tests/qml/tst_a.qml",
+            "TestCase { name: \"Ay\"; function benchmark_first() {} }\n",
+        );
+        write(
+            t.path(),
+            "tests/qml/helper.qml",
+            "TestCase { function benchmark_no() {} }\n",
+        );
+        assert_eq!(
+            benchmark_functions(t.path()).unwrap(),
+            vec![
+                "Ay::benchmark_first",
+                "Bee::benchmark_Main_create",
+                "Bee::benchmark_last",
+                "Inner::benchmark_once_inner"
+            ]
+        );
+        // A benchmark QuickTest cannot select alone, and one a baseline row could not tell apart.
+        write(
+            t.path(),
+            "tests/qml/tst_c.qml",
+            "TestCase {\n    function benchmark_x() {}\n}\n",
+        );
+        assert_eq!(
+            benchmark_functions(t.path()).unwrap_err(),
+            "tests/qml/tst_c.qml:2: benchmark_x is in a TestCase without a name"
+        );
+        write(
+            t.path(),
+            "tests/qml/tst_c.qml",
+            "TestCase {\n    name: \"Ay\"\n    function benchmark_first() {}\n}\n",
+        );
+        assert_eq!(
+            benchmark_functions(t.path()).unwrap_err(),
+            "tests/qml/tst_c.qml:3: Ay::benchmark_first is also at tests/qml/tst_a.qml:1"
+        );
     }
 
     #[test]

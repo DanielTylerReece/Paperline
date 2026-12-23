@@ -5,28 +5,36 @@
 //!
 //! Matching rules:
 //! - Classes: the classes and structs a token scan finds defined in those headers (`class|struct
-//!   <Name>` followed by `:`, `{` or `final`; forward declarations, `enum class` and `friend class`
-//!   are not definitions), qualified with their namespaces and enclosing classes as clang prints
-//!   them (`paperline::SingleInstance`, `CanvasInput::TextPos`); templates are named as written,
-//!   without their parameters. A nested class declared in a private or protected section is no
-//!   public API and is skipped.
+//!   <Name>` followed by `:`, `{` or `final`, with any attributes, macros and calls such as
+//!   `EXPORT_MACRO` or `alignas(16)` before the name; forward declarations, elaborated types,
+//!   template parameters, `enum class` and `friend class` are not definitions; an `extern "C"`
+//!   block is namespace scope), qualified with their namespaces and enclosing classes as clang
+//!   prints them (`paperline::SingleInstance`, `CanvasInput::TextPos`); templates are named as
+//!   written, without their parameters. A nested class declared in a private or protected section
+//!   is no public API and is skipped. The scan fails closed: the definition of a template
+//!   specialization or of a qualified name (`class Foo<int> {`, `class Outer::Inner {`) is an
+//!   error, and so is a class clang does not define (code under `#if 0`).
 //! - Counted members, read from clang's JSON AST of each class: public member functions
 //!   (constructors included; destructors, operators, conversion functions, deleted, defaulted and
 //!   implicit members excluded), public slots, and `Q_INVOKABLE` members of any access; one per
 //!   name (overloads count once). Not counted: signals (members after `Q_SIGNALS`, or marked
-//!   `Q_SIGNAL`), inherited constructors (`using Base::Base`), and the members `Q_OBJECT` and the
-//!   `QML_*` macros declare (`metaObject`, `qt_metacast`, `qt_metacall`, `qt_static_metacall`,
-//!   `tr`, `trUtf8`).
+//!   `Q_SIGNAL`), inherited constructors (`using Base::Base`), the members `Q_OBJECT` and
+//!   `Q_GADGET` declare (`metaObject`, `qt_metacast`, `qt_metacall`, `qt_static_metacall`, `tr`,
+//!   `trUtf8`, `qt_check_for_QGADGET_macro`), and any member a macro from a header outside the
+//!   repository declares (Qt's `QML_*` markers too; [`from_outside_macro`]).
 //! - Bench file: a class declared in `<dir>/<name>.h` is benchmarked in
 //!   `tests/cpp/tst_<name>_bench.cpp`.
 //! - A private slot (after `private slots:` or `private Q_SLOTS:`) covers `Class::method` when its
-//!   body contains `QBENCHMARK`, its name, after an optional `bench_` prefix (the prefix most
-//!   phase-E bench files use), is `method`, `method_<suffix>`, `Class_method` or
+//!   body contains `QBENCHMARK` or `QBENCHMARK_ONCE`, its name, after an optional `bench_` prefix
+//!   (the prefix most phase-E bench files use), is `method`, `method_<suffix>`, `Class_method` or
 //!   `Class_method_<suffix>` (`Class` unqualified; `method` also in snake case, `open_document`
 //!   for `openDocument`, as tst_windows_bench names its slots; a constructor's slot uses
 //!   `construct` or `constructor` for `method`), and its body calls the method (`method(`) or, for a
 //!   constructor, constructs the class (`Class(`, `Class{`, `new Class`, `Class` followed by a
-//!   variable name). Comments and string literals never count.
+//!   variable name). Comments and string literals never count. The `bench_` prefix, `constructor`
+//!   and the snake-case spelling widen the brief's slot-name rule, and the body must still call the
+//!   method: a controller ruling (E17 fix round 1, ruling 4, 2026-12-22), so reviewers do not flag
+//!   it again.
 //! - Exemptions: `[[exempt_cpp]] class = "…" method = "…" reason = "…"` in `bench-exempt.toml`
 //!   (`method = "*"` exempts a whole class); one that names no counted member (or, with `*`, no
 //!   class) is stale, and stale exemptions fail the check.
@@ -83,19 +91,23 @@ const HEADER_DIRS: [&str; 2] = ["app/src", "crates/pl_bridge/include/paperline"]
 /// `-mno-direct-extern-access` to every target that links it).
 pub const GCC_ONLY: &[&str] = &["-mno-direct-extern-access"];
 
-/// Members `Q_OBJECT`, `Q_GADGET` and the `QML_*` macros declare.
-const META_MEMBERS: [&str; 6] = [
+/// Members `Q_OBJECT` and `Q_GADGET` declare, by name (a member that a macro from outside the
+/// repository declares is also skipped by its location: [`from_outside_macro`]).
+const META_MEMBERS: [&str; 7] = [
     "metaObject",
     "qt_metacast",
     "qt_metacall",
     "qt_static_metacall",
     "tr",
     "trUtf8",
+    "qt_check_for_QGADGET_macro",
 ];
 
 /// The members to benchmark, from clang's JSON AST of one record (spec §16.2). `class` is the
-/// record's name as the dump gives it, unqualified; [`run`] qualifies it.
-pub fn members_of(record: &Value, header: &str) -> Vec<Member> {
+/// record's name as the dump gives it, unqualified; [`run`] qualifies it. `root` is the
+/// repository.
+pub fn members_of(record: &Value, header: &str, root: &Path) -> Vec<Member> {
+    let root = canonical(root);
     let class = record["name"].as_str().unwrap_or_default().to_owned();
     let mut access = if record["tagUsed"] == "class" {
         "private"
@@ -112,13 +124,13 @@ pub fn members_of(record: &Value, header: &str) -> Vec<Member> {
             }
             Some("FunctionTemplateDecl") => {
                 for templated in inner(node) {
-                    if let Some(name) = counted(templated, access, signal_section) {
+                    if let Some(name) = counted(templated, access, signal_section, &root) {
                         names.insert(name);
                     }
                 }
             }
             _ => {
-                if let Some(name) = counted(node, access, signal_section) {
+                if let Some(name) = counted(node, access, signal_section, &root) {
                     names.insert(name);
                 }
             }
@@ -134,8 +146,9 @@ pub fn members_of(record: &Value, header: &str) -> Vec<Member> {
         .collect()
 }
 
-/// The name of `node` when it is a counted member in a section of `access`.
-fn counted(node: &Value, access: &str, signal_section: bool) -> Option<String> {
+/// The name of `node` when it is a counted member in a section of `access` (`root`: the
+/// repository, canonical).
+fn counted(node: &Value, access: &str, signal_section: bool, root: &Path) -> Option<String> {
     if !matches!(
         node["kind"].as_str(),
         Some("CXXMethodDecl" | "CXXConstructorDecl")
@@ -147,7 +160,10 @@ fn counted(node: &Value, access: &str, signal_section: bool) -> Option<String> {
         return None;
     }
     let name = node["name"].as_str()?;
-    if name.starts_with("operator") || META_MEMBERS.contains(&name) {
+    if name.starts_with("operator")
+        || META_MEMBERS.contains(&name)
+        || from_outside_macro(node, root)
+    {
         return None;
     }
     let marks = annotations(node);
@@ -155,6 +171,19 @@ fn counted(node: &Value, access: &str, signal_section: bool) -> Option<String> {
         return None;
     }
     (access == "public" || marks.iter().any(|a| a == "qt_invokable")).then(|| name.to_owned())
+}
+
+/// Whether `node` was declared by a macro defined in a header outside the repository at `root`
+/// (Qt's `Q_OBJECT`, `Q_GADGET`, `QML_*`): its location is a macro expansion spelled in a file
+/// with an absolute path outside `root`. clang prints a location's `file` only when it differs
+/// from the location printed before it, and the one before a member's is an expansion in the
+/// class's own header, so a spelling with no `file` is in that header or in a macro of the
+/// repository: such a member counts, as does one spelled in `<scratch space>` (token pasting).
+fn from_outside_macro(node: &Value, root: &Path) -> bool {
+    node["loc"]["spellingLoc"]["file"]
+        .as_str()
+        .map(Path::new)
+        .is_some_and(|file| file.is_absolute() && !canonical(file).starts_with(root))
 }
 
 fn inner(node: &Value) -> &[Value] {
@@ -177,7 +206,8 @@ fn annotations(node: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The private slots of a bench file that contain QBENCHMARK, with their bodies.
+/// The private slots of a bench file that contain `QBENCHMARK` or `QBENCHMARK_ONCE`, with their
+/// bodies.
 pub fn bench_slots(source: &str) -> Vec<(String, String)> {
     let tokens = tokens(source);
     let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
@@ -214,7 +244,7 @@ pub fn bench_slots(source: &str) -> Vec<(String, String)> {
                         let close = matching(&tokens, open);
                         if tokens[open + 1..close]
                             .iter()
-                            .any(|t| t.text == "QBENCHMARK")
+                            .any(|t| matches!(t.text, "QBENCHMARK" | "QBENCHMARK_ONCE"))
                         {
                             let body = &source[tokens[open].end..tokens[close].start];
                             slots.push((text(i + 1).to_owned(), body.to_owned()));
@@ -341,7 +371,7 @@ pub fn run(
         for header in headers_in(root, dir)? {
             let source = std::fs::read_to_string(root.join(&header))
                 .map_err(|e| format!("{header}: {e}"))?;
-            for (qualified, path) in classes_in(&source) {
+            for (qualified, path) in classes_in(&source).map_err(|e| format!("{header}: {e}"))? {
                 classes.push(Class {
                     qualified,
                     path,
@@ -373,7 +403,7 @@ pub fn run(
                 class.header, class.qualified
             )
         })?;
-        for member in members_of(record, &class.header) {
+        for member in members_of(record, &class.header, root) {
             members.insert(Member {
                 class: class.qualified.clone(),
                 ..member
@@ -451,7 +481,7 @@ fn headers_in(root: &Path, dir: &str) -> Result<Vec<String>, String> {
 
 /// The publicly reachable classes and structs a header defines: (qualified name, names from the
 /// outermost class inward).
-fn classes_in(source: &str) -> Vec<(String, Vec<String>)> {
+fn classes_in(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     enum Scope {
         Namespace(Vec<String>),
         Class { name: String, public: bool },
@@ -502,15 +532,21 @@ fn classes_in(source: &str) -> Vec<(String, Vec<String>)> {
                 };
                 continue;
             }
-            "class" | "struct"
-                if is_ident(text(i + 1)) && matches!(text(i + 2), ":" | "{" | "final") =>
-            {
-                let name = text(i + 1).to_owned();
-                let mut open = i + 2;
-                while open < tokens.len() && !matches!(text(open), "{" | ";") {
-                    open += 1;
+            "extern" if text(i + 1) == "{" => {
+                // `extern "C" {` (the tokens leave the string out): its body is namespace scope.
+                pending = Some(Scope::Namespace(Vec::new()));
+            }
+            "class" | "struct" => match class_head(&tokens, i + 1) {
+                Head::Other => {}
+                Head::Unreadable => {
+                    let line = source[..tokens[i].start].matches('\n').count() + 1;
+                    return Err(format!(
+                        "line {line}: a class definition the scan cannot read (a template \
+                         specialization or a qualified name); define the class under its own name"
+                    ));
                 }
-                if text(open) == "{" {
+                Head::Definition { name, open } => {
+                    let name = text(name).to_owned();
                     let reachable = scopes.iter().all(|s| match s {
                         Scope::Class { public, .. } => *public,
                         Scope::Namespace(_) => true,
@@ -540,7 +576,7 @@ fn classes_in(source: &str) -> Vec<(String, Vec<String>)> {
                     i = open;
                     continue;
                 }
-            }
+            },
             "Q_OBJECT" | "Q_GADGET" | "Q_GADGET_EXPORT" => {
                 // These macros end in `private:`.
                 if let Some(Scope::Class { public, .. }) = scopes.last_mut() {
@@ -559,7 +595,87 @@ fn classes_in(source: &str) -> Vec<(String, Vec<String>)> {
         }
         i += 1;
     }
-    found
+    Ok(found)
+}
+
+/// What follows a `class` or `struct` keyword (tokens from `start`).
+enum Head {
+    /// A definition: the token index of its name and of its `{`. Attributes (`[[…]]`), macros and
+    /// calls (`EXPORT_MACRO`, `alignas(16)`) may come before the name, `final` and a base clause
+    /// after it.
+    Definition { name: usize, open: usize },
+    /// The definition of a template specialization (`class Foo<int> {`) or of a qualified name
+    /// (`class Outer::Inner {`): the scan does not read these, so it refuses them.
+    Unreadable,
+    /// No definition: a forward declaration, an elaborated type (`struct stat *p`), a template
+    /// parameter, an anonymous class.
+    Other,
+}
+
+fn class_head(tokens: &[Token], start: usize) -> Head {
+    let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
+    // The token after the brackets that open at `open` and close with their match.
+    let after = |open: usize, left: &str, right: &str| {
+        let mut depth = 0usize;
+        for (i, token) in tokens.iter().enumerate().skip(open) {
+            if token.text == left {
+                depth += 1;
+            } else if token.text == right {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        tokens.len()
+    };
+    // The `{` or `;` that comes first from `from`, if it is a `{`.
+    let body = |from: usize| {
+        (from..tokens.len())
+            .find(|&k| matches!(text(k), "{" | ";"))
+            .filter(|&k| text(k) == "{")
+    };
+    let mut j = start;
+    let mut name = None;
+    loop {
+        if text(j) == "[" && text(j + 1) == "[" {
+            j = after(j, "[", "]");
+        } else if is_ident(text(j)) && text(j) != "final" {
+            if text(j + 1) == "(" {
+                j = after(j + 1, "(", ")");
+                name = None;
+            } else {
+                name = Some(j);
+                j += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(name) = name else {
+        return Head::Other;
+    };
+    match text(j) {
+        "{" | ":" | "final" => body(j).map_or(Head::Other, |open| Head::Definition { name, open }),
+        "<" | "::" => {
+            let mut k = j;
+            loop {
+                if text(k) == "<" {
+                    k = after(k, "<", ">");
+                } else if text(k) == "::" && is_ident(text(k + 1)) {
+                    k += 2;
+                } else {
+                    break;
+                }
+            }
+            if matches!(text(k), "{" | ":" | "final") && body(k).is_some() {
+                Head::Unreadable
+            } else {
+                Head::Other
+            }
+        }
+        _ => Head::Other,
+    }
 }
 
 /// One entry of `compile_commands.json`: the working directory, the source file, the arguments.
@@ -1052,7 +1168,11 @@ private:
             template <typename T, class U = int> class T1 : public U { friend class a::Other; };\n\
             class X final : public Y<Z> {\n    Q_OBJECT\n    struct Hidden { void f(); };\npublic:\n    struct In {\n        struct Deep {};\n    };\nprotected:\n    class Prot {};\n};\n\
             // class Commented {\n}\nstruct S { int f() { struct Local {}; return 0; } };\n";
-        let found: Vec<String> = classes_in(header).into_iter().map(|(q, _)| q).collect();
+        let found: Vec<String> = classes_in(header)
+            .unwrap()
+            .into_iter()
+            .map(|(q, _)| q)
+            .collect();
         assert_eq!(
             found,
             vec![
@@ -1064,7 +1184,7 @@ private:
             ]
         );
         assert_eq!(
-            classes_in(header)[3].1,
+            classes_in(header).unwrap()[3].1,
             vec!["X".to_owned(), "In".to_owned(), "Deep".to_owned()]
         );
     }
@@ -1125,6 +1245,106 @@ private:
         assert_eq!(
             bench_slots(src),
             vec![("a".to_owned(), " QBENCHMARK { f(); } ".to_owned())]
+        );
+    }
+
+    // E17 fix round 1, review M1.
+    #[test]
+    fn a_qbenchmark_once_slot_is_a_benchmark() {
+        let src = "class B {\nprivate slots:\n    void once() { QBENCHMARK_ONCE { f(); } }\n};\n";
+        assert_eq!(
+            bench_slots(src),
+            vec![("once".to_owned(), " QBENCHMARK_ONCE { f(); } ".to_owned())]
+        );
+    }
+
+    /// A fixture whose `app/src/widget.h` is `header`, compiled with `-I<include>`.
+    fn fixture_with(header: &str, include: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (t, _) = fixture();
+        let root = t.path();
+        std::fs::write(root.join("app/src/widget.h"), header).unwrap();
+        std::fs::write(root.join("tests/cpp/tst_widget_bench.cpp"), "").unwrap();
+        let commands = serde_json::json!([{
+            "directory": root.join("app/src"),
+            "command": format!(
+                "clang++ -std=c++20 -I{} -c {} -o widget.o",
+                include.display(),
+                root.join("app/src/widget.cpp").display()
+            ),
+            "file": root.join("app/src/widget.cpp"),
+        }]);
+        let cc = root.join("compile_commands.json");
+        std::fs::write(&cc, serde_json::to_vec(&commands).unwrap()).unwrap();
+        (t, cc)
+    }
+
+    // E17 fix round 1, review M2: Q_GADGET's public `qt_check_for_QGADGET_macro()`, and any member
+    // a macro from a header outside the repository declares (Qt's Q_OBJECT, Q_GADGET, QML_*), is
+    // no API of the class; a member a macro of the repository declares still is.
+    #[test]
+    fn members_declared_by_a_macro_from_outside_the_repository_are_not_counted() {
+        let qt = tempfile::tempdir().unwrap();
+        std::fs::write(
+            qt.path().join("fakeqt.h"),
+            "#define FAKE_GADGET public: void qt_check_for_QGADGET_macro(); void qt_qmlMarker_x(); private:\n",
+        )
+        .unwrap();
+        let header = "#include \"fakeqt.h\"\n#define LOCAL_MEMBERS public: void declaredByLocalMacro();\n\
+            struct Gadget {\n    FAKE_GADGET\npublic:\n    Gadget();\n    LOCAL_MEMBERS\n};\n\
+            struct Literal {\n    void qt_check_for_QGADGET_macro();\n    void kept();\n};\n";
+        let (t, cc) = fixture_with(header, qt.path());
+        let report = run(t.path(), &cc, &BTreeSet::new()).unwrap();
+        let names: Vec<String> = report
+            .missing
+            .iter()
+            .map(|m| format!("{}::{}", m.class, m.method))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Gadget::Gadget",
+                "Gadget::declaredByLocalMacro",
+                "Literal::kept"
+            ]
+        );
+    }
+
+    // E17 fix round 1, review M3: the scan reads export macros, attributes and `extern "C"`
+    // blocks, and refuses a class definition it cannot read instead of skipping it.
+    #[test]
+    fn the_class_scan_reads_macros_and_extern_blocks_and_refuses_forms_it_cannot_read() {
+        let header = "extern \"C\" {\nstruct C { void f(); };\n}\n\
+            class EXPORT_MACRO Exported : public Base {\n};\n\
+            class alignas(16) [[nodiscard]] EXPORT(x) Aligned final {};\n\
+            struct stat *info();\nstd::vector<struct Item> items{};\n\
+            struct Bits { struct Flags flags : 3; };\ntemplate <class T, class... U> class Tpl;\n";
+        let found: Vec<String> = classes_in(header)
+            .unwrap()
+            .into_iter()
+            .map(|(q, _)| q)
+            .collect();
+        assert_eq!(found, vec!["C", "Exported", "Aligned", "Bits"]);
+        for (source, line) in [
+            ("namespace a {\n\ntemplate <> class Foo<int> {\n};\n}\n", 3),
+            ("class Outer::Inner : public Base {\n};\n", 1),
+        ] {
+            let error = classes_in(source).unwrap_err();
+            assert!(
+                error.starts_with(&format!("line {line}: ")),
+                "{source:?}: {error}"
+            );
+        }
+    }
+
+    // Code under `#if 0` is tokenized but never defined, so clang has no definition: an error.
+    #[test]
+    fn a_class_clang_does_not_define_is_an_error() {
+        let header = "#if 0\nclass Gone {\npublic:\n    void f();\n};\n#endif\nclass Here { public: void g(); };\n";
+        let (t, cc) = fixture_with(header, Path::new("/nonexistent"));
+        let error = run(t.path(), &cc, &BTreeSet::new()).unwrap_err();
+        assert!(
+            error.contains("clang printed no definition of Gone"),
+            "{error}"
         );
     }
 }

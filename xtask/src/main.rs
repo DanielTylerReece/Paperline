@@ -29,6 +29,13 @@
 //! changed path lies in no member or in xtask (Task G12b, `bench_affected.rs`). Exit codes: 0, 2
 //! errors.
 //!
+//! `cargo xtask qml-benchmarks` prints `<TestCase name>::<function>` for every `benchmark_*`
+//! function of `tests/qml/tst_*.qml`, one per line, the names QuickTest selects them by
+//! (`qml_coverage.rs`); `scripts/cpp-bench-gate.sh` runs them under Callgrind. Exit codes: 0, or
+//! 2 on a benchmark in a TestCase without a name or a name found twice (stderr). `cargo xtask
+//! gcc-only-flags` prints the GCC-only compile flags clang rejects, one per line (`GCC_ONLY` in
+//! `cpp_coverage.rs`), for `scripts/check-cpp-lint.sh`. (Task E17 fix round 1.)
+//!
 //! `cargo xtask readonly-gate` proves M1's read-only rule from the sources: `reqwest` named only
 //! in `crates/pl-sync/src/http.rs` and listed only by `crates/pl-sync/Cargo.toml`, no other HTTP
 //! client, no write verb in product code, no generic request in `http.rs`, and `pl-testkit` only
@@ -92,6 +99,15 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
         }
         [command, base] if command == "bench-affected" => bench_affected(cwd, base),
         [command] if command == "readonly-gate" => readonly_gate(cwd),
+        [command] if command == "qml-benchmarks" => qml_benchmarks(cwd),
+        [command] if command == "gcc-only-flags" => (
+            0,
+            cpp_coverage::GCC_ONLY
+                .iter()
+                .map(|flag| format!("{flag}\n"))
+                .collect(),
+            String::new(),
+        ),
         [command, ..] if matches!(command.as_str(), "render-demo" | "golden" | "calib-scrub") => {
             render::run(args, cwd)
         }
@@ -99,6 +115,20 @@ fn cli(args: &[String], cwd: &Path) -> (u8, String, String) {
         [command, ..] if command == "gen-library" => reflib::run(args),
         [command, ..] if command == "perf-report" => perf_report::run(args),
         _ => usage(),
+    }
+}
+
+/// `qml-benchmarks`, for the workspace containing `cwd`: `<TestCase name>::<function>` per line.
+fn qml_benchmarks(cwd: &Path) -> (u8, String, String) {
+    let listed =
+        workspace::workspace_root(cwd).and_then(|root| qml_coverage::benchmark_functions(&root));
+    match listed {
+        Ok(functions) => (
+            0,
+            functions.iter().map(|f| format!("{f}\n")).collect(),
+            String::new(),
+        ),
+        Err(error) => (2, String::new(), format!("qml-benchmarks: {error}\n")),
     }
 }
 
@@ -270,7 +300,7 @@ fn worker_calls(
 }
 
 /// Every command, the reserved ones included; the tasks that fill them keep this text.
-const USAGE: &str = "usage: cargo xtask <bench-coverage [--compile-commands <file>] | bench-cases <cases.rs> | worker-calls [--saved-baseline <name>] <cases.rs> <benches-dir> | bench-affected <base-rev> | readonly-gate | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
+const USAGE: &str = "usage: cargo xtask <bench-coverage [--compile-commands <file>] | bench-cases <cases.rs> | worker-calls [--saved-baseline <name>] <cases.rs> <benches-dir> | bench-affected <base-rev> | readonly-gate | qml-benchmarks | gcc-only-flags | render-demo [dir] | golden [--approve] | calib-scrub <dir> | gen-library [--shape reference|small] [--force] [dir] | perf-report <run-dir> [--assert reference|ci|none]>\n";
 
 fn usage() -> (u8, String, String) {
     (2, String::new(), USAGE.to_owned())
@@ -513,6 +543,52 @@ mod tests {
         ] {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             assert_eq!(cli(&args, dir.path()), (2, String::new(), USAGE.to_owned()));
+        }
+    }
+
+    // E17 fix round 1, review M7: the bench gate's QML function list and the lint script's
+    // GCC-only flags come from here, not from copies in the scripts.
+    #[test]
+    fn qml_benchmarks_and_gcc_only_flags_print_one_per_line() {
+        let dir = workspace("pub fn a() {}\n", "");
+        fixture::write(
+            dir.path(),
+            "tests/qml/tst_main.qml",
+            "TestCase {\n    name: \"Main\"\n    function benchmark_Main_create() { create(); }\n}\n",
+        );
+        assert_eq!(
+            cli(&["qml-benchmarks".to_owned()], &dir.path().join("x/src")),
+            (0, "Main::benchmark_Main_create\n".to_owned(), String::new())
+        );
+        fixture::write(
+            dir.path(),
+            "tests/qml/tst_other.qml",
+            "TestCase {\n    function benchmark_x() {}\n}\n",
+        );
+        assert_eq!(
+            cli(&["qml-benchmarks".to_owned()], dir.path()),
+            (
+                2,
+                String::new(),
+                "qml-benchmarks: tests/qml/tst_other.qml:2: benchmark_x is in a TestCase without a name\n"
+                    .to_owned()
+            )
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let (code, _, err) = cli(&["qml-benchmarks".to_owned()], outside.path());
+        assert_eq!(code, 2);
+        assert!(
+            err.starts_with("qml-benchmarks: cargo locate-project failed:"),
+            "{err}"
+        );
+        assert_eq!(
+            cli(&["gcc-only-flags".to_owned()], outside.path()),
+            (0, "-mno-direct-extern-access\n".to_owned(), String::new())
+        );
+        for extra in ["qml-benchmarks", "gcc-only-flags"] {
+            let args = [extra.to_owned(), "x".to_owned()];
+            assert_eq!(cli(&args, outside.path()).0, 2);
+            assert!(USAGE.contains(extra), "{extra}");
         }
     }
 
