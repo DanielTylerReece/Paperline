@@ -368,7 +368,11 @@ else
 fi
 same run-toml-nothing-else "$(grep -c . "$out/run.toml" 2> /dev/null || echo 0)" 10
 has report-last "$log" "cargo xtask perf-report $out --assert none | cwd=$root"
-same report-is-the-last-call "$(tail -n 1 "$log")" "cargo xtask perf-report $out --assert none | cwd=$root"
+# The report is the last thing the run starts; only the exit trap's keyring lookup comes after it.
+same report-is-the-last-call "$(grep -v '^busctl .* GetConnectionUnixProcessID ' "$log" | tail -n 1)" \
+  "cargo xtask perf-report $out --assert none | cwd=$root"
+same keyring-stopped-after-the-report "$(tail -n 1 "$log")" \
+  "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.freedesktop.secrets"
 
 # --- dry run 2: ci class, idle and mem only, idle fails: the report still runs, the run exits 1 -----------------------
 log="$work/calls2"

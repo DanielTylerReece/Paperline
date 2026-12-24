@@ -4,11 +4,12 @@
 # are reduced to classes (phase F's Privacy rule). PL_PERF_SYSFS and PL_PERF_MEMINFO point the class helpers at other
 # files (scripts/tests/perf-lib.test.sh); they default to /sys and /proc/meminfo.
 
-# pl_cpu_class: "<arch>, <n> logical cores", with ", hybrid P/E" when the kernel lists both core types.
+# pl_cpu_class: "<arch>, <n> logical cores", with ", hybrid P/E" when the kernel lists both core types. The machine's
+# cores (nproc --all), not the ones a taskset or OMP_NUM_THREADS leaves this process.
 pl_cpu_class() {
   local sys=${PL_PERF_SYSFS:-/sys} hybrid=""
   if [[ -d $sys/devices/cpu_core && -d $sys/devices/cpu_atom ]]; then hybrid=", hybrid P/E"; fi
-  printf '%s, %s logical cores%s\n' "$(uname -m)" "$(nproc)" "$hybrid"
+  printf '%s, %s logical cores%s\n' "$(uname -m)" "$(nproc --all)" "$hybrid"
 }
 
 # pl_ram_class: the installed RAM as a class; each bound sits 0.5 GiB low because the kernel keeps some memory for
@@ -61,12 +62,27 @@ pl_build_class() {
   printf '%s, %s, PAPERLINE_PROFILING=%s\n' "${type:-no build type}" "$seams" "${profiling:-unknown}"
 }
 
+# _pl_fstype <path>: the filesystem type stat names for <path> (empty when it cannot tell).
+_pl_fstype() { stat -f -c %T -- "$1" 2> /dev/null || true; }
+
 # pl_evict <path>...: drops every regular file under the paths from the page cache (vmtouch -e when installed, else
 # dd's nocache flag, which issues POSIX_FADV_DONTNEED for the whole file) and prints the bytes fincore still finds
-# resident (0 when fincore is missing; run-scenarios.sh requires it). Dirty pages cannot be dropped, so the paths'
-# filesystems are written back first: a root copied or written just before would otherwise stay resident.
+# resident (0 when fincore is missing; run-scenarios.sh requires it). It fails closed, printing a residue above 0:
+#   - when a path is on ZFS, which keeps file data in its ARC: fadvise does not reach the ARC and fincore cannot see
+#     it, so eviction can be neither done nor confirmed there (named on stderr);
+#   - for each file fincore cannot read, which counts as resident.
+# Dirty pages cannot be dropped, so the paths' filesystems are written back first: a root copied or written just
+# before would otherwise stay resident.
 pl_evict() {
-  local f left=0 res
+  local f p left=0 res blind=""
+  for p in "$@"; do
+    if [[ $(_pl_fstype "$p") == zfs ]]; then blind+=" $p"; fi
+  done
+  if [[ -n $blind ]]; then
+    echo "pl_evict: eviction cannot be confirmed on zfs (its ARC is outside the page cache fincore reads):$blind" >&2
+    echo 1
+    return 0
+  fi
   sync -f -- "$@" 2> /dev/null || sync
   while IFS= read -r -d '' f; do
     if command -v vmtouch > /dev/null 2>&1; then
@@ -75,10 +91,12 @@ pl_evict() {
       dd if="$f" iflag=nocache count=0 status=none 2> /dev/null || true
     fi
     if command -v fincore > /dev/null 2>&1; then
-      res=$(fincore --bytes --noheadings --output RES "$f" 2> /dev/null || echo 0)
-      res=${res//[[:space:]]/}
-      [[ $res =~ ^[0-9]+$ ]] || res=0
-      left=$((left + res))
+      if res=$(fincore --bytes --noheadings --output RES "$f" 2> /dev/null) && res=${res//[[:space:]]/} \
+        && [[ $res =~ ^[0-9]+$ ]]; then
+        left=$((left + res))
+      else
+        left=$((left + 1)) # fincore could not read it: counted as resident
+      fi
     fi
   done < <(find "$@" -type f -print0 2> /dev/null)
   echo "$left"

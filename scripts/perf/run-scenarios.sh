@@ -4,23 +4,26 @@
 # prepare (pair, mirror, open each special document once), then cold x n, warm x n (after one unmeasured warm-up),
 # interact x n, idle, mem and, with --heaptrack, mem under heaptrack; then cargo xtask perf-report <out>.
 #   --app <paperline>  the paperline binary of a -DPAPERLINE_TEST_SEAMS=ON build (its CMakeCache.txt names the build)
-#   --reflib <dir>     a library from cargo xtask gen-library (manifest.json, secret, scenarios/)
+#   --reflib <dir>     a library from cargo xtask gen-library (manifest.json, secret, scenarios/); its shape must be
+#                      reference unless the class is build-host
 #   --out <dir>        a new or empty directory: run.toml, results.toml, <scenario>/<n>/{result.json,marks.jsonl}
 #   --class <class>    reference (asserts every budget), ci (P21b and P22c) or build-host (none; the default)
 #   --runs <n>         measured cold, warm and interact runs, 1-100 (default 5; class ci: 1)
 #   --only <list>      some of cold,warm,interact,idle,mem (default: all five); prepare always runs
-#   --heaptrack        also mem under heaptrack, for P21b
+#   --heaptrack        also mem under heaptrack, for P21b (its analysis is kept in heaptrack_print.txt)
 #   --rhi <api>        vulkan or opengl (QSG_RHI_BACKEND); default: QSG_RHI_BACKEND as set, else Qt's choice
 # Needs a display, dbus-run-session, busctl, gnome-keyring-daemon, fincore, pgrep, cargo and a container engine
 # (pl-testkit's reflib_serve serves the library from the pinned rmfakecloud). The run uses a private session bus with
-# a throwaway keyring and private XDG directories under <out>; every launch after prepare gets its own copy of the
-# prepared root (<out>/roots/), because a run that quits with documents open reopens them in the next one.
+# a throwaway keyring (stopped at exit), private XDG directories under <out> and Qt Quick's threaded render loop
+# (P7b's condition); every launch after prepare gets its own copy of the prepared root (<out>/roots/), because a run
+# that quits with documents open reopens them in the next one. Cold runs need a page-cache filesystem: on ZFS the
+# eviction cannot be confirmed, so P1 has no data.
 # Exit 0 every asserted budget passed, 1 one failed or a launch failed, 2 usage or environment error.
-# (Lines 3-18 are the --help text.)
+# (Lines 3-21 are the --help text.)
 set -euo pipefail
 usage_line="usage: scripts/perf/run-scenarios.sh --app <paperline> --reflib <dir> --out <dir> [--class reference|ci|build-host] [--runs <n>] [--only <scenario,...>] [--heaptrack] [--rhi vulkan|opengl]"
 usage() {
-  sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'
   echo "$usage_line"
 }
 die() {
@@ -75,6 +78,14 @@ case $class in
   reference | ci | build-host) ;;
   *) die "--class must be reference, ci or build-host" ;;
 esac
+# The small library's interact cannot pass (its long PDF has 40 pages) and its P21b and P22c would pass on a far
+# smaller library than spec §14's, so only an informational build-host run may use it.
+manifest=$(< "$reflib/manifest.json")
+shape=unknown
+if [[ $manifest =~ \"shape\"[[:space:]]*:[[:space:]]*\"([a-z]+)\" ]]; then shape=${BASH_REMATCH[1]}; fi
+if [[ $class != build-host && $shape != reference ]]; then
+  die "--class $class needs the reference library (cargo xtask gen-library --shape reference), not shape $shape"
+fi
 if [[ -z $runs ]]; then
   if [[ $class == ci ]]; then runs=1; else runs=5; fi
 fi
@@ -167,14 +178,15 @@ root="$out/root"
 use_root "$root"
 if [[ -n $rhi ]]; then export QSG_RHI_BACKEND=$rhi; fi
 rhi_name=${QSG_RHI_BACKEND:-default}
-if ! pl_keyring "$root/data" "$out/keyring-control" 2> "$out/keyring.log"; then
-  tail -n 20 "$out/keyring.log" >&2 || true
-  environment "the throwaway keyring did not start (gnome-keyring-daemon with a default Secret Service collection)"
+# GUI-thread time per frame (P7b) holds only with the threaded render loop (index CA104); on the basic loop it reads
+# about 0, so the runs never inherit another loop from the shell.
+if [[ -n ${QSG_RENDER_LOOP:-} && $QSG_RENDER_LOOP != threaded ]]; then
+  echo "run-scenarios: QSG_RENDER_LOOP was $QSG_RENDER_LOOP; the measurement runs use threaded (P7b's condition)" >&2
 fi
+export QSG_RENDER_LOOP=threaded
 
-# 5. The reference server: built first (its first build is slow), then started with its stdin on a fifo this script
-# holds open; closing fd 9 stops it, on every exit path.
-serve_pid="" fifo_open=0
+# Cleanup on every exit path: the reference server (below) and the throwaway keyring daemon.
+serve_pid="" fifo_open=0 keyring_started=0
 stop_server() {
   if [[ -z $serve_pid ]]; then return; fi
   if ((fifo_open)); then
@@ -186,9 +198,33 @@ stop_server() {
   wait "$serve_pid" 2> /dev/null || true
   serve_pid=""
 }
-trap stop_server EXIT
+# The daemon forks away from pl_keyring; the private bus names it as the Secret Service's owner, so only that process
+# (on this run's own bus, never the user's) is stopped.
+# shellcheck disable=SC2329 # run by on_exit, the EXIT trap
+stop_keyring() {
+  if ((!keyring_started)); then return; fi
+  keyring_started=0
+  local pid
+  pid=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    GetConnectionUnixProcessID s org.freedesktop.secrets 2> /dev/null | awk '{ print $2 }' || true)
+  if [[ $pid =~ ^[0-9]+$ ]] && ((pid > 1 && pid != $$)); then kill "$pid" 2> /dev/null || true; fi
+}
+# shellcheck disable=SC2329 # the EXIT trap
+on_exit() {
+  stop_server
+  stop_keyring
+}
+trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+keyring_started=1
+if ! pl_keyring "$root/data" "$out/keyring-control" 2> "$out/keyring.log"; then
+  tail -n 20 "$out/keyring.log" >&2 || true
+  environment "the throwaway keyring did not start (gnome-keyring-daemon with a default Secret Service collection)"
+fi
+
+# 5. The reference server: built first (its first build is slow), then started with its stdin on a fifo this script
+# holds open; closing fd 9 stops it.
 cd "$repo"
 echo "run-scenarios: building the reference server"
 if ! cargo build --locked --release -p pl-testkit --example reflib_serve > "$out/serve-build.log" 2>&1; then
@@ -242,11 +278,19 @@ launch() { # launch <label> <scenario> <dir> [wrapper...]
     failed=1
     tail -n 30 "$dir/output.log" >&2 || true
   fi
+  # A run whose marks could not be flushed is invalid though the app exits 0 (index CA104); perf-report leaves it out
+  # too, from the same line.
+  if grep -qF "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete" "$dir/output.log"; then
+    failed=1
+    echo "run-scenarios: $label: the marks file is incomplete, so the run is invalid" >&2
+  fi
 }
 fresh_root() { # fresh_root <name>: a copy of the prepared root for one launch, made the XDG base directories
   local dest="$out/roots/$1"
   mkdir -p "$dest"
   cp -a -- "$root/." "$dest/"
+  # Written back now, not during the measured launch (a copy can be hundreds of MB on the reference library).
+  sync -f -- "$dest" 2> /dev/null || sync
   use_root "$dest"
 }
 
@@ -298,10 +342,16 @@ else
     if ((${#traces[@]} != 1)); then
       failed=1
       echo "run-scenarios: heaptrack left ${#traces[@]} traces (heaptrack.zst or heaptrack.gz), not one" >&2
-    elif ! heaptrack_print -M "$heap/heaptrack.massif" "${traces[0]}" > /dev/null 2> "$heap/heaptrack_print.log"; then
+    elif ! heaptrack_print --peak-limit=40 -M "$heap/heaptrack.massif" "${traces[0]}" \
+      > "$heap/heaptrack_print.txt" 2> "$heap/heaptrack_print.log"; then
       failed=1
       tail -n 20 "$heap/heaptrack_print.log" >&2 || true
       echo "run-scenarios: heaptrack_print failed" >&2
+    else
+      # The analysis (peak consumers by backtrace) is kept for the by-component reading of a P21b failure; heaptrack's
+      # own peak, exact where the massif snapshots are sampled, goes to the log beside P21b's figure.
+      peak=$(grep -m 1 "peak heap memory consumption" "$heap/heaptrack_print.txt" || true)
+      if [[ -n $peak ]]; then echo "run-scenarios: heaptrack: $peak"; fi
     fi
   fi
 fi
@@ -323,6 +373,7 @@ commit=$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)
   echo "ram_class = \"$(toml_text "$(pl_ram_class)")\""
   echo "runs = $runs"
   echo "rhi = \"$(toml_text "$rhi_name")\""
+  echo "render_loop = \"$(toml_text "$QSG_RENDER_LOOP")\""
 } > "$out/run.toml"
 
 # 9. The report; a failed launch fails the run even when every asserted budget passed.
@@ -333,6 +384,10 @@ case $class in
 esac
 status=0
 cargo xtask perf-report "$out" --assert "$assert" || status=$?
+case $status in
+  0 | 1 | 2) ;;
+  *) environment "perf-report ended with exit $status (a failed build of xtask, or a crash)" ;;
+esac
 if ((failed)); then
   echo "run-scenarios: a launch failed (see its directory's exit and output.log)" >&2
   exit 1
