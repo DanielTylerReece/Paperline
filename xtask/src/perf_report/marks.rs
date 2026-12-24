@@ -160,6 +160,8 @@ pub fn steps(result: &Value) -> Vec<StepWindow> {
 /// One scenario run: its marks and its `result.json`.
 #[derive(Debug)]
 pub struct Run {
+    /// `<scenario>/<n>`, as the run directory is named.
+    pub name: String,
     /// The parsed marks file.
     pub marks: Marks,
     /// The parsed `result.json`.

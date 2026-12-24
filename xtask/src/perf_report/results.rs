@@ -33,6 +33,9 @@ pub struct ResultsFile {
     pub display: String,
     /// The graphics API asked for (`vulkan`, `opengl` or `default`).
     pub rhi: String,
+    /// The Qt Quick render loop the runs asked for (`threaded` from run-scenarios.sh; `unknown` when run.toml has
+    /// none). P7b is read only from a threaded run (index CA104).
+    pub render_loop: String,
     /// Build type, test seams, profiling.
     pub build: String,
     /// Measured runs per scenario.
@@ -80,6 +83,7 @@ pub fn from_run(
         gpu_class,
         display,
         rhi,
+        render_loop: String::new(),
         build,
         runs,
         result,
@@ -119,7 +123,7 @@ mod tests {
         toml::from_str(
             "schema = 1\nclass = \"reference\"\ndate = \"2026-12-05\"\ncommit = \"0123abc\"\n\
              build = \"Release, test seams, PAPERLINE_PROFILING=OFF\"\ncpu_class = \"x86_64, 12 logical cores, hybrid P/E\"\n\
-             ram_class = \"16-31 GiB\"\nruns = 5\nrhi = \"vulkan\"\n",
+             ram_class = \"16-31 GiB\"\nruns = 5\nrhi = \"vulkan\"\nrender_loop = \"threaded\"\n",
         )
         .unwrap()
     }
@@ -169,10 +173,20 @@ mod tests {
                 gpu_class: "cpu".to_owned(),
                 display: "dpr 1, 60 Hz".to_owned(),
                 rhi: "vulkan".to_owned(),
+                render_loop: "threaded".to_owned(),
                 build: "Release, test seams, PAPERLINE_PROFILING=OFF".to_owned(),
                 runs: 5,
                 result: Vec::new(),
             }
+        );
+        // A run.toml from before fix round 1 has no render_loop: unknown, so P7b cannot be read from it.
+        let mut older = run_toml();
+        older.remove("render_loop");
+        assert_eq!(
+            from_run(&older, String::new(), String::new(), Vec::new())
+                .unwrap()
+                .render_loop,
+            "unknown"
         );
         let mut missing = run_toml();
         missing.remove("ram_class");

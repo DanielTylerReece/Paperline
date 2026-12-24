@@ -155,10 +155,11 @@ fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String>
             if scenario == "cold" {
                 set.cold_evicted.push(evicted(&run_dir, n, notes)?);
             }
-            set.runs
-                .entry(scenario.to_owned())
-                .or_default()
-                .push(Run { marks, result });
+            set.runs.entry(scenario.to_owned()).or_default().push(Run {
+                name: format!("{scenario}/{n}"),
+                marks,
+                result,
+            });
         }
     }
     let massif = dir.join("mem-heaptrack").join("1").join("heaptrack.massif");
@@ -338,7 +339,8 @@ mod tests {
 
     const RUN_TOML: &str = "schema = 1\nclass = \"ci\"\ndate = \"2026-12-24\"\ncommit = \"0123abc\"\n\
                             build = \"RelWithDebInfo, test seams, PAPERLINE_PROFILING=OFF\"\n\
-                            cpu_class = \"x86_64, 4 logical cores\"\nram_class = \"16-31 GiB\"\nruns = 1\nrhi = \"default\"\n";
+                            cpu_class = \"x86_64, 4 logical cores\"\nram_class = \"16-31 GiB\"\nruns = 1\nrhi = \"default\"\n\
+                            render_loop = \"threaded\"\n";
 
     const MAIN: &str = "{\"t\":0,\"m\":\"main\",\"a\":0}\n";
 
@@ -355,9 +357,17 @@ mod tests {
 
     /// A run directory as CI's `scenario-mem` job leaves it (`--only idle,mem --heaptrack`), with heaptrack's massif
     /// peak at `peak_mib`.
+    /// A launch as run-scenarios.sh leaves it: result.json, marks, its exit status and the app's output.
+    fn launched(dir: &Path, rel: &str, result: &str) {
+        write(dir, &format!("{rel}/result.json"), result);
+        write(dir, &format!("{rel}/marks.jsonl"), MAIN);
+        write(dir, &format!("{rel}/exit"), "0\n");
+        write(dir, &format!("{rel}/output.log"), "qt.qpa: a warning\n");
+    }
+
     fn ci_run(dir: &Path, peak_mib: u64) {
         write(dir, "run.toml", RUN_TOML);
-        write(dir, "prepare/marks.jsonl", "not read\n");
+        launched(dir, "prepare", &result(vec![]));
         let idle = result(vec![
             proc_sample("p20", 60, 10, 5),
             proc_sample("idle_visible_begin", 60, 10, 5),
@@ -365,16 +375,13 @@ mod tests {
             proc_sample("idle_min_begin", 365, 13, 20),
             proc_sample("idle_min_end", 665, 13, 26),
         ]);
-        write(dir, "idle/1/result.json", &idle);
-        write(dir, "idle/1/marks.jsonl", MAIN);
-        write(
+        launched(dir, "idle/1", &idle);
+        launched(
             dir,
-            "mem/1/result.json",
+            "mem/1",
             &result(vec![proc_sample("p21_peak", 90, 1, 1)]),
         );
-        write(dir, "mem/1/marks.jsonl", MAIN);
-        write(dir, "mem-heaptrack/1/result.json", &result(vec![]));
-        write(dir, "mem-heaptrack/1/marks.jsonl", MAIN);
+        launched(dir, "mem-heaptrack/1", &result(vec![]));
         write(
             dir,
             "mem-heaptrack/1/heaptrack.massif",
@@ -465,6 +472,7 @@ mod tests {
                 Some("default")
             )
         );
+        assert_eq!(table["render_loop"].as_str(), Some("threaded"));
         assert_eq!(table["result"].as_array().unwrap().len(), 18);
         let p21b = row(&table, "P21b");
         assert_eq!(
@@ -541,10 +549,10 @@ mod tests {
         );
     }
 
-    /// `warm/0` is the unmeasured warm-up; a run that left no `result.json` (it failed) is left out and named; a cold
-    /// run whose eviction did not hold is left out of P1.
+    /// `warm/0` is the unmeasured warm-up; a cold run whose eviction did not hold is left out of P1 but still logged;
+    /// a run directory without a `result.json` is unreadable input (exit 2), never a run quietly left out.
     #[test]
-    fn the_warm_up_failed_runs_and_unevicted_cold_runs_are_left_out() {
+    fn the_warm_up_and_unevicted_cold_runs_are_left_out_and_a_missing_result_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let d = dir.to_str().unwrap();
@@ -557,28 +565,33 @@ mod tests {
             )
         };
         for (rel, first) in [("warm/0", 5000), ("warm/1", 500), ("cold/1", 900)] {
+            launched(dir, rel, &result(vec![]));
             write(dir, &format!("{rel}/marks.jsonl"), &start(first));
-            write(dir, &format!("{rel}/result.json"), &result(vec![]));
         }
-        write(dir, "warm/2/marks.jsonl", MAIN);
         write(dir, "cold/1/evicted", "no\n");
         let (code, out, err) = run(&args(&[d]));
         assert_eq!(code, 0, "{err}");
-        assert!(
-            err.contains("perf-report: warm/2: no result.json (the run failed), left out\n"),
-            "{err}"
-        );
         let table = results_toml(dir);
         let p2 = row(&table, "P2");
         assert_eq!(
-            (p2["measured"].as_float(), p2["statistic"].as_str()),
-            (Some(500.0), Some("median of 1"))
+            (
+                p2["measured"].as_float(),
+                p2["statistic"].as_str(),
+                p2["note"].as_str()
+            ),
+            (
+                Some(500.0),
+                Some("median of 1"),
+                Some("each run (ms): warm/1 500")
+            )
         );
         let p1a = row(&table, "P1a");
         assert!(p1a.get("measured").is_none());
         assert_eq!(
             p1a["note"].as_str(),
-            Some("1 cold run left out: its page-cache eviction did not hold")
+            Some(
+                "no data; each run (ms): cold/1 900 (left out); 1 cold run left out: its page-cache eviction did not hold"
+            )
         );
         assert!(
             out.contains(
@@ -586,5 +599,91 @@ mod tests {
             ),
             "{out}"
         );
+        assert!(out.contains("- P2: each run (ms): warm/1 500\n"), "{out}");
+
+        write(dir, "warm/2/marks.jsonl", MAIN);
+        write(dir, "warm/2/exit", "139\n");
+        let (code, _, err) = run(&args(&[d]));
+        assert_eq!(code, 2);
+        assert!(
+            err.contains(&format!(
+                "{d}/warm/2/result.json: missing (the launch wrote no result; its exit status was 139)"
+            )),
+            "{err}"
+        );
+    }
+
+    /// Fix round 1 (review I2, I3, M3): a run that exited non-zero, says `ok: false`, reported an incomplete marks
+    /// file or dropped marks is left out and named; its rows fail when asserted, the massif of a left-out
+    /// mem-heaptrack run is not read, and under --assert ci or reference any such run (prepare included) fails the
+    /// check. With --assert none it is informational.
+    #[test]
+    fn a_failed_or_invalid_run_fails_an_asserted_check() {
+        let incomplete = "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete\n";
+        let cases: [(&str, &str, &str, &str); 6] = [
+            (
+                "mem-heaptrack/1/exit",
+                "3\n",
+                "mem-heaptrack/1: exit 3",
+                "P21b",
+            ),
+            (
+                "idle/1/result.json",
+                "{\"schema\":1,\"ok\":false,\"steps\":[],\"proc\":[]}",
+                "idle/1: the scenario failed (ok: false)",
+                "P22c",
+            ),
+            (
+                "idle/1/output.log",
+                incomplete,
+                "idle/1: the marks file is incomplete",
+                "P22c",
+            ),
+            (
+                "mem-heaptrack/1/marks.jsonl",
+                "{\"t\":0,\"m\":\"main\",\"a\":0}\n{\"t\":9,\"dropped\":4}\n",
+                "mem-heaptrack/1: the marks sink dropped 4 records",
+                "P21b",
+            ),
+            ("mem/1/exit", "3\n", "mem/1: exit 3", "P21a"),
+            ("prepare/exit", "2\n", "prepare: exit 2", ""),
+        ];
+        for (file, text, why, id) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let d = dir.to_str().unwrap();
+            ci_run(dir, 300);
+            write(dir, file, text);
+            let (code, _, err) = run(&args(&[d, "--assert", "ci"]));
+            assert_eq!(code, 1, "{file}: {err}");
+            assert!(
+                err.contains(&format!("perf-report: {why}, left out\n")),
+                "{file}: {err}"
+            );
+            if !id.is_empty() {
+                let r = row(&results_toml(dir), id);
+                assert_eq!(
+                    r["note"]
+                        .as_str()
+                        .map(|n| n.contains(&format!("left out: {why}"))),
+                    Some(true),
+                    "{file}: {r:?}"
+                );
+                if id != "P21a" {
+                    assert_eq!(r["pass"].as_bool(), Some(false), "{file}");
+                }
+            }
+            if id == "P21b" {
+                assert!(
+                    row(&results_toml(dir), "P21b").get("measured").is_none(),
+                    "{file}: the left-out run's massif must not be read"
+                );
+            }
+            assert_eq!(
+                run(&args(&[d])).0,
+                0,
+                "{file}: informational without --assert"
+            );
+        }
     }
 }

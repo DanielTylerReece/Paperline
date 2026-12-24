@@ -18,6 +18,9 @@ const SHARP_BEFORE: &str = "sharp before the step";
 /// The refresh rate assumed when a run reports none (`screen.refresh_mhz` 0 or absent), in mHz.
 const DEFAULT_REFRESH_MHZ: f64 = 60_000.0;
 
+/// Fix round 1: a stub until the GREEN commit.
+pub const WHEEL_SETTLE_MS: f64 = 0.0;
+
 /// Nanoseconds to milliseconds.
 fn ms(ns: f64) -> f64 {
     ns / 1e6
@@ -369,6 +372,10 @@ pub struct RunSet {
     pub massif: Option<String>,
     /// Per `cold` run, in the same order: whether page-cache eviction held before it.
     pub cold_evicted: Vec<bool>,
+    /// Per scenario, the runs left out because they failed or are invalid (`<scenario>/<n>: <why>`).
+    pub left_out: BTreeMap<String, Vec<String>>,
+    /// The Qt Quick render loop the runs asked for (`run.toml`'s `render_loop`; empty when unknown).
+    pub render_loop: String,
 }
 
 /// What one row measured, before rounding and judging.
@@ -698,7 +705,12 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     fn run(marks: &str, result: serde_json::Value) -> Run {
+        named_run("run/1", marks, result)
+    }
+
+    fn named_run(name: &str, marks: &str, result: serde_json::Value) -> Run {
         Run {
+            name: name.to_owned(),
             marks: parse(marks).unwrap(),
             result,
         }
@@ -706,6 +718,13 @@ mod tests {
 
     fn step(index: u64, op: &str, measure: &str, b: u64, e: u64) -> serde_json::Value {
         json!({"index": index, "op": op, "measure": measure, "ok": true, "t_begin": b, "t_end": e, "detail": ""})
+    }
+
+    /// A gesture step as the driver records it: `events <n>, <input>` (wheel, pinch or ctrl-wheel; index CA109).
+    fn gesture_step(index: u64, op: &str, input: &str, b: u64, e: u64) -> serde_json::Value {
+        let mut s = step(index, op, "P7", b, e);
+        s["detail"] = json!(format!("events 30, {input}"));
+        s
     }
 
     fn failed(index: u64, op: &str, measure: &str, b: u64, e: u64) -> serde_json::Value {
@@ -904,16 +923,93 @@ mod tests {
         let r = run(
             &m,
             json!({"steps": [
-                step(4, "fling", "P7", 0, 1600 * MS),
+                gesture_step(4, "zoom", "pinch", 0, 1600 * MS),
                 step(5, "wait_sharp", "P8", 1600 * MS, 1900 * MS),
-                step(6, "zoom", "P7", 1900 * MS, 3500 * MS),
+                gesture_step(6, "zoom", "pinch", 1900 * MS, 3500 * MS),
                 sharp_before,
-                step(8, "zoom", "P7", 4600 * MS, 6200 * MS),
+                gesture_step(8, "zoom", "pinch", 4600 * MS, 6200 * MS),
                 step(9, "wait_sharp", "P8", 6200 * MS, 6500 * MS),
                 step(10, "zoom", "", 6590 * MS, 7000 * MS),
             ]}),
         );
         assert_eq!(settle_ms(&r), vec![120.0]);
+    }
+
+    /// Controller ruling (fix round 1): a wheel gesture (every fling, and a zoom that fell back to Ctrl+wheel)
+    /// settles WHEEL_SETTLE_MS after its `gesture_end`, and P8 runs from there; a sharp frame before the settle point
+    /// counts 0. A pinch settles at its `gesture_end`.
+    #[test]
+    fn a_wheel_gesture_is_measured_from_its_settle_point() {
+        let mut m = String::new();
+        m += &mark(10, "gesture_begin", 0);
+        m += &mark(1000, "gesture_end", 0);
+        m += &mark(1350, "viewport_sharp", 0);
+        m += &mark(2010, "gesture_begin", 0);
+        m += &mark(3000, "gesture_end", 0);
+        m += &mark(3120, "viewport_sharp", 0);
+        m += &mark(4010, "gesture_begin", 0);
+        m += &mark(5000, "gesture_end", 0);
+        m += &mark(5100, "viewport_sharp", 0);
+        let r = run(
+            &m,
+            json!({"steps": [
+                gesture_step(1, "fling", "wheel", 0, 1100 * MS),
+                gesture_step(3, "zoom", "pinch", 2000 * MS, 3100 * MS),
+                gesture_step(5, "zoom", "ctrl-wheel", 4000 * MS, 5050 * MS),
+            ]}),
+        );
+        assert_eq!(WHEEL_SETTLE_MS, 200.0);
+        assert_eq!(settle_ms(&r), vec![150.0, 120.0, 0.0]);
+    }
+
+    /// WHEEL_SETTLE_MS is CanvasInput's wheel-end timer plus PageCanvas's settle timer, the driver's own fling
+    /// settle; a change to either timer fails here instead of drifting.
+    #[test]
+    fn the_wheel_settle_constant_matches_the_canvas_timers() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let constant = |file: &str, name: &str| -> f64 {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let at = text
+                .find(&format!("{name} = "))
+                .unwrap_or_else(|| panic!("{name} in {file}"));
+            let digits: String = text[at + name.len() + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '\'')
+                .filter(char::is_ascii_digit)
+                .collect();
+            digits.parse().unwrap()
+        };
+        let wheel_end = constant("app/src/canvasinput.cpp", "kWheelEndMs");
+        let settle = constant("app/src/pagecanvas.h", "kSettleMs");
+        let driver = constant("app/src/scenario/scenariorunner.h", "kFlingSettleNs") / 1e6;
+        assert_eq!(WHEEL_SETTLE_MS, wheel_end + settle);
+        assert_eq!(WHEEL_SETTLE_MS, driver);
+    }
+
+    /// Index CA104's hand-off: `gui` holds only with one window drawing, so a gesture during which another window
+    /// (the library window included) swapped gives no P7b values; its intervals and sync times still count.
+    #[test]
+    fn gui_times_come_only_from_gestures_with_one_window_drawing() {
+        let mut m = mark(0, "gesture_begin", 0);
+        m += &frame(10, 1);
+        m += &frame(15, 0);
+        m += &frame(26, 1);
+        m += &mark(30, "gesture_end", 0);
+        m += &mark(100, "gesture_begin", 0);
+        m += &frame(110, 1);
+        m += &frame(126, 1);
+        m += &mark(130, "gesture_end", 0);
+        let r = run(
+            &m,
+            json!({"steps": [
+                gesture_step(1, "fling", "wheel", 0, 40 * MS),
+                gesture_step(2, "fling", "wheel", 90 * MS, 140 * MS),
+            ]}),
+        );
+        let (intervals, gui, sync) = gesture_frames(&r);
+        assert_eq!(intervals, vec![16.0, 16.0]);
+        assert_eq!(gui.len(), 2, "only the second gesture's two frames");
+        assert_eq!(sync.len(), 4);
     }
 
     #[test]
@@ -983,9 +1079,19 @@ mod tests {
             ]
         );
         for o in &rows {
+            let note = match o.id {
+                "P7b" => {
+                    "no data; P7b is read only from a threaded one-window run, and this run's render loop is unknown"
+                }
+                "P8" => {
+                    "no data; measured from the settle point: gesture_end + 200 ms for a wheel gesture (a fling, a \
+                     Ctrl+wheel zoom), gesture_end for a pinch"
+                }
+                _ => "no data",
+            };
             assert_eq!(
                 (o.measured, o.asserted, o.pass, o.note.as_str()),
-                (None, false, None, "no data"),
+                (None, false, None, note),
                 "{}",
                 o.id
             );
@@ -1029,8 +1135,9 @@ mod tests {
     }
 
     fn full_set() -> RunSet {
-        let start = |first: u64, thumbs: u64| {
-            run(
+        let start = |name: &str, first: u64, thumbs: u64| {
+            named_run(
+                name,
                 &format!(
                     "{}{}{}",
                     mark(0, "main", 0),
@@ -1075,8 +1182,11 @@ mod tests {
             json!({"steps": [], "rhi": {"api": "vulkan", "device_type": "cpu"}}),
         );
         let mut runs = BTreeMap::new();
-        runs.insert("cold".to_owned(), vec![start(800, 1300), start(900, 1400)]);
-        runs.insert("warm".to_owned(), vec![start(500, 700)]);
+        runs.insert(
+            "cold".to_owned(),
+            vec![start("cold/1", 800, 1300), start("cold/2", 900, 1400)],
+        );
+        runs.insert("warm".to_owned(), vec![start("warm/1", 500, 700)]);
         runs.insert("interact".to_owned(), vec![interact]);
         runs.insert("idle".to_owned(), vec![idle]);
         runs.insert("mem".to_owned(), vec![mem]);
@@ -1085,6 +1195,8 @@ mod tests {
             runs,
             massif: Some("snapshot=0\nmem_heap_B=314572800\n".to_owned()),
             cold_evicted: vec![true, false],
+            render_loop: "threaded".to_owned(),
+            ..RunSet::default()
         }
     }
 
@@ -1097,12 +1209,22 @@ mod tests {
             (p1a.measured, p1a.samples, p1a.statistic.as_str(), p1a.pass),
             (Some(800.0), 1, "median of 1", Some(true))
         );
+        // "Each run logged" (the brief's table), the unevicted one marked.
         assert_eq!(
             p1a.note,
-            "1 cold run left out: its page-cache eviction did not hold"
+            "each run (ms): cold/1 800, cold/2 900 (left out); 1 cold run left out: its page-cache eviction did not hold"
         );
         assert_eq!(row("P1b").measured, Some(1300.0));
+        assert_eq!(
+            row("P1b").note,
+            "each run (ms): cold/1 1300, cold/2 1400 (left out); 1 cold run left out: its page-cache eviction did not hold"
+        );
         assert_eq!(row("P2").measured, Some(500.0));
+        assert_eq!(row("P2").note, "each run (ms): warm/1 500");
+        // The threaded loop and one window drawing: P7b is read (1 ns of GUI work rounds to 0 ms).
+        let p7b = row("P7b");
+        assert_eq!((p7b.measured, p7b.pass), (Some(0.0), Some(true)));
+        assert_eq!(p7b.note, "P7b is read only from a threaded one-window run");
         let p5 = row("P5");
         assert_eq!(
             (p5.measured, p5.samples, p5.statistic.as_str(), p5.pass),
@@ -1130,5 +1252,77 @@ mod tests {
             (Some(42.0), "worst thread: pl-perf", Some(false))
         );
         assert_eq!(row("P3").pass, Some(false), "no P3 step: asserted, no data");
+    }
+
+    /// Index CA104's hand-off: on any other render loop `gui` reads about 0, so P7b has no data and fails when asserted.
+    #[test]
+    fn p7b_needs_the_threaded_render_loop() {
+        let set = RunSet {
+            render_loop: "basic".to_owned(),
+            ..full_set()
+        };
+        let rows = evaluate(&set, AssertMode::Reference);
+        let p7b = rows.iter().find(|o| o.id == "P7b").unwrap();
+        assert_eq!((p7b.measured, p7b.pass), (None, Some(false)));
+        assert_eq!(
+            p7b.note,
+            "no data; P7b is read only from a threaded one-window run, and this run's render loop is basic"
+        );
+        let p7a = rows.iter().find(|o| o.id == "P7a").unwrap();
+        assert_eq!(p7a.measured, Some(8.0), "frame intervals do not need it");
+    }
+
+    /// Fix round 1 (review I2): a run left out because it failed or is invalid gives its rows no samples, and every
+    /// row of its scenario fails when asserted, even with data from the other runs; unasserted, the row is measured
+    /// from the rest and says what was left out.
+    #[test]
+    fn a_row_whose_runs_were_left_out_fails_when_asserted() {
+        let mut left_out = BTreeMap::new();
+        left_out.insert("idle".to_owned(), vec!["idle/2: exit 3".to_owned()]);
+        left_out.insert(
+            "interact".to_owned(),
+            vec![
+                "interact/2: the marks file is incomplete".to_owned(),
+                "interact/3: the scenario failed (ok: false)".to_owned(),
+            ],
+        );
+        let set = RunSet {
+            left_out,
+            ..full_set()
+        };
+        let row = |rows: &[Outcome], id: &str| rows.iter().find(|o| o.id == id).unwrap().clone();
+        let reference = evaluate(&set, AssertMode::Reference);
+        let p20 = row(&reference, "P20");
+        assert_eq!((p20.measured, p20.pass), (Some(100.0), Some(false)));
+        assert_eq!(p20.note, "left out: idle/2: exit 3");
+        let p5 = row(&reference, "P5");
+        assert_eq!((p5.measured, p5.pass), (Some(1.0), Some(false)));
+        assert_eq!(
+            p5.note,
+            "left out: interact/2: the marks file is incomplete, interact/3: the scenario failed (ok: false)"
+        );
+        assert_eq!(row(&reference, "P21a").pass, Some(true), "mem lost nothing");
+        assert_eq!(
+            row(&evaluate(&full_set(), AssertMode::Ci), "P21b").pass,
+            Some(true)
+        );
+        let mut heaptrack_failed = set.left_out.clone();
+        heaptrack_failed.insert(
+            "mem-heaptrack".to_owned(),
+            vec!["mem-heaptrack/1: exit 2".to_owned()],
+        );
+        let ci = evaluate(
+            &RunSet {
+                left_out: heaptrack_failed,
+                ..full_set()
+            },
+            AssertMode::Ci,
+        );
+        let p21b = row(&ci, "P21b");
+        assert_eq!((p21b.measured, p21b.pass), (Some(300.0), Some(false)));
+        assert_eq!(p21b.note, "left out: mem-heaptrack/1: exit 2");
+        assert_eq!(row(&ci, "P20").pass, Some(true), "not asserted in CI");
+        let none = evaluate(&set, AssertMode::None);
+        assert_eq!(row(&none, "P20").pass, Some(true));
     }
 }
