@@ -48,21 +48,68 @@ pub struct Marks {
 
 /// Parses a marks file. Empty lines are skipped; a malformed line is refused as `line N: <reason>`.
 pub fn parse(text: &str) -> Result<Marks, String> {
-    let _ = text;
-    Ok(Marks::default())
+    let mut out = Marks::default();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+            return Err(format!("line {n}: not a JSON object"));
+        };
+        let unsigned = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("line {n}: missing {key}"))
+        };
+        let t = unsigned("t")?;
+        if let Some(name) = obj.get("m") {
+            let name = name
+                .as_str()
+                .ok_or_else(|| format!("line {n}: m is not a string"))?;
+            let arg = obj
+                .get("a")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| format!("line {n}: missing a"))?;
+            out.marks.push(MarkLine {
+                t,
+                name: name.to_owned(),
+                arg,
+            });
+        } else if obj.contains_key("f") {
+            let window = u32::try_from(unsigned("f")?)
+                .map_err(|_| format!("line {n}: f is not a window number"))?;
+            out.frames.push(FrameLine {
+                t,
+                window,
+                sync: unsigned("sync")?,
+                gui: unsigned("gui")?,
+                render: unsigned("render")?,
+            });
+        } else if obj.contains_key("dropped") {
+            out.dropped = out.dropped.saturating_add(unsigned("dropped")?);
+        } else {
+            return Err(format!(
+                "line {n}: neither a mark, a frame nor a dropped count"
+            ));
+        }
+    }
+    // Stable: records with equal times keep their file order.
+    out.marks.sort_by_key(|m| m.t);
+    out.frames.sort_by_key(|f| f.t);
+    Ok(out)
 }
 
 impl Marks {
     /// The first mark named `name` at or after `t`.
     pub fn first_after(&self, name: &str, t: u64) -> Option<&MarkLine> {
-        let _ = (name, t);
-        None
+        self.marks.iter().find(|m| m.name == name && m.t >= t)
     }
 
     /// Every mark named `name`, by time.
     pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MarkLine> + 'a {
-        let _ = name;
-        self.marks.iter().take(0)
+        self.marks.iter().filter(move |m| m.name == name)
     }
 }
 
@@ -87,8 +134,27 @@ pub struct StepWindow {
 
 /// The `steps` of a `result.json`, missing fields as zero, empty or false.
 pub fn steps(result: &Value) -> Vec<StepWindow> {
-    let _ = result;
-    Vec::new()
+    let Some(list) = result.get("steps").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let text = |step: &Value, key: &str| {
+        step.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let number = |step: &Value, key: &str| step.get(key).and_then(Value::as_u64).unwrap_or(0);
+    list.iter()
+        .map(|step| StepWindow {
+            index: number(step, "index"),
+            op: text(step, "op"),
+            measure: text(step, "measure"),
+            t_begin: number(step, "t_begin"),
+            t_end: number(step, "t_end"),
+            ok: step.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            detail: text(step, "detail"),
+        })
+        .collect()
 }
 
 /// One scenario run: its marks and its `result.json`.

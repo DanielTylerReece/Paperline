@@ -10,92 +10,315 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::perf_report::marks::Run;
+use crate::perf_report::marks::{MarkLine, Run, StepWindow, steps};
+
+/// A `wait_sharp` step's detail when the view was already sharp after a fling (index CA109): no settle to measure.
+const SHARP_BEFORE: &str = "sharp before the step";
+
+/// The refresh rate assumed when a run reports none (`screen.refresh_mhz` 0 or absent), in mHz.
+const DEFAULT_REFRESH_MHZ: f64 = 60_000.0;
+
+/// Nanoseconds to milliseconds.
+fn ms(ns: f64) -> f64 {
+    ns / 1e6
+}
+
+/// `t` − `origin` in ms (negative when `t` is earlier).
+fn since(t: u64, origin: u64) -> f64 {
+    ms(t as f64 - origin as f64)
+}
+
+fn sorted(values: &[f64]) -> Vec<f64> {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    v
+}
 
 /// The median; `None` for no values.
 pub fn median(values: &[f64]) -> Option<f64> {
-    let _ = values;
-    None
+    let v = sorted(values);
+    let n = v.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(v[n / 2]),
+        _ => Some((v[n / 2 - 1] + v[n / 2]) / 2.0),
+    }
 }
 
 /// The nearest-rank percentile: `sorted[ceil(p / 100 * n) - 1]`; `None` for no values.
 pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
-    let _ = (values, p);
-    None
+    let v = sorted(values);
+    let last = v.len().checked_sub(1)?;
+    // p × n first: exact for whole numbers, so p = 99 of 100 values is rank 99, never 99.000…01 rounded up to 100.
+    let rank = (p * v.len() as f64 / 100.0).ceil();
+    // A rank below 1 (p = 0, or NaN) is the smallest value: the cast saturates at 0.
+    Some(v[(rank as usize).saturating_sub(1).min(last)])
 }
 
 /// P1/P2: (`first_frame` − `main`, last `thumbs_drawn` − `main`) in ms.
 pub fn start_ms(run: &Run) -> (Option<f64>, Option<f64>) {
-    let _ = run;
-    (None, None)
+    let marks = &run.marks;
+    // The sink's clock starts at perf_init, so `main` is about 0 when it is missing.
+    let main = marks.first_after("main", 0).map_or(0, |m| m.t);
+    let first = marks
+        .first_after("first_frame", 0)
+        .map(|m| since(m.t, main));
+    let thumbs = marks.named("thumbs_drawn").last().map(|m| since(m.t, main));
+    (first, thumbs)
+}
+
+/// The steps of `run` that succeeded and measure `measure`.
+fn measured_steps(run: &Run, measure: &str) -> Vec<StepWindow> {
+    steps(&run.result)
+        .into_iter()
+        .filter(|s| s.ok && s.measure == measure)
+        .collect()
+}
+
+/// The marks named `name` inside `step`'s window, both ends included.
+fn inside<'a>(
+    run: &'a Run,
+    name: &'a str,
+    step: &StepWindow,
+) -> impl Iterator<Item = &'a MarkLine> + 'a {
+    let (begin, end) = (step.t_begin, step.t_end);
+    run.marks
+        .named(name)
+        .filter(move |m| m.t >= begin && m.t <= end)
+}
+
+/// The first mark named `name` for page `page` at or after `t`.
+fn first_of_page<'a>(run: &'a Run, name: &str, page: i64, t: u64) -> Option<&'a MarkLine> {
+    run.marks
+        .marks
+        .iter()
+        .find(|m| m.name == name && m.arg == page && m.t >= t)
 }
 
 /// P3/P4: per `open` step measuring `measure`, its `open_requested` to the first `viewport_sharp` after it, in ms.
 pub fn open_ms(run: &Run, measure: &str) -> Vec<f64> {
-    let _ = (run, measure);
-    Vec::new()
+    measured_steps(run, measure)
+        .iter()
+        .filter(|s| s.op == "open")
+        .filter_map(|s| {
+            let open = run
+                .marks
+                .named("open_requested")
+                .find(|m| m.t >= s.t_begin && m.t < s.t_end)?;
+            let sharp = run.marks.first_after("viewport_sharp", open.t)?;
+            Some(since(sharp.t, open.t))
+        })
+        .collect()
+}
+
+/// Whether one prefetched turn showed its page in the next frame without a dropped frame (rule 5).
+fn turn_passes(run: &Run, turn: &MarkLine, period_ns: f64) -> bool {
+    let frames = &run.marks.frames;
+    let Some(next) = frames.iter().find(|f| f.window != 0 && f.t > turn.t) else {
+        return false;
+    };
+    if (next.t - turn.t) as f64 > 2.0 * period_ns {
+        return false;
+    }
+    let shown = run.marks.marks.iter().any(|m| {
+        (m.name == "viewport_any" || m.name == "viewport_sharp")
+            && m.arg == turn.arg
+            && m.t >= turn.t
+            && m.t as f64 <= next.t as f64 + 0.5e6
+    });
+    let Some(sharp) = first_of_page(run, "viewport_sharp", turn.arg, turn.t) else {
+        return false;
+    };
+    let window: Vec<u64> = frames
+        .iter()
+        .filter(|f| f.window == next.window && f.t >= turn.t && f.t <= sharp.t)
+        .map(|f| f.t)
+        .collect();
+    shown
+        && window
+            .windows(2)
+            .all(|w| (w[1] - w[0]) as f64 <= 1.5 * period_ns)
 }
 
 /// P5: (turns, turns that passed) over the `P5` steps, with `period_ns` the display's refresh period.
 pub fn page_turns(run: &Run, period_ns: f64) -> (usize, usize) {
-    let _ = (run, period_ns);
-    (0, 0)
+    let (mut turns, mut passed) = (0, 0);
+    for step in measured_steps(run, "P5") {
+        for turn in inside(run, "page_turn", &step) {
+            turns += 1;
+            if turn_passes(run, turn, period_ns) {
+                passed += 1;
+            }
+        }
+    }
+    (turns, passed)
 }
 
 /// P6: per `P6` step, its `page_turn` to the target page's first `viewport_any` and first `viewport_sharp`, in ms.
 pub fn jumps_ms(run: &Run) -> (Vec<f64>, Vec<f64>) {
-    let _ = run;
-    (Vec::new(), Vec::new())
+    let (mut any, mut sharp) = (Vec::new(), Vec::new());
+    for step in measured_steps(run, "P6") {
+        let Some(turn) = inside(run, "page_turn", &step).next() else {
+            continue;
+        };
+        if let Some(m) = first_of_page(run, "viewport_any", turn.arg, turn.t) {
+            any.push(since(m.t, turn.t));
+        }
+        if let Some(m) = first_of_page(run, "viewport_sharp", turn.arg, turn.t) {
+            sharp.push(since(m.t, turn.t));
+        }
+    }
+    (any, sharp)
+}
+
+/// The gesture of a `P7` step: its first `gesture_begin` and the first `gesture_end` after it, both inside the step.
+fn gesture(run: &Run, step: &StepWindow) -> Option<(u64, u64)> {
+    let begin = inside(run, "gesture_begin", step).next()?;
+    let end = inside(run, "gesture_end", step).find(|m| m.t >= begin.t)?;
+    Some((begin.t, end.t))
 }
 
 /// P7: over the `P7` steps' gestures, the frame intervals per document window, and every frame's GUI and sync
 /// times, in ms.
 pub fn gesture_frames(run: &Run) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let _ = run;
-    (Vec::new(), Vec::new(), Vec::new())
+    let (mut intervals, mut gui, mut sync) = (Vec::new(), Vec::new(), Vec::new());
+    for step in measured_steps(run, "P7") {
+        let Some((begin, end)) = gesture(run, &step) else {
+            continue;
+        };
+        let mut last: BTreeMap<u32, u64> = BTreeMap::new();
+        for f in run
+            .marks
+            .frames
+            .iter()
+            .filter(|f| f.window != 0 && f.t >= begin && f.t <= end)
+        {
+            if let Some(previous) = last.insert(f.window, f.t) {
+                intervals.push(ms((f.t - previous) as f64));
+            }
+            gui.push(ms(f.gui as f64));
+            sync.push(ms(f.sync as f64));
+        }
+    }
+    (intervals, gui, sync)
 }
 
 /// P8: per `P7` gesture, its `gesture_end` to the first `viewport_sharp` after it and before the next
 /// `gesture_begin`, in ms.
 pub fn settle_ms(run: &Run) -> Vec<f64> {
-    let _ = run;
-    Vec::new()
+    let all = steps(&run.result);
+    let mut out = Vec::new();
+    for step in all.iter().filter(|s| s.ok && s.measure == "P7") {
+        let already_sharp = all
+            .iter()
+            .any(|s| s.index == step.index + 1 && s.op == "wait_sharp" && s.detail == SHARP_BEFORE);
+        if already_sharp {
+            continue;
+        }
+        let Some((_, end)) = gesture(run, step) else {
+            continue;
+        };
+        let next_begin = run
+            .marks
+            .named("gesture_begin")
+            .find(|m| m.t > end)
+            .map_or(u64::MAX, |m| m.t);
+        if let Some(sharp) = run
+            .marks
+            .named("viewport_sharp")
+            .find(|m| m.t > end)
+            .filter(|m| m.t < next_begin)
+        {
+            out.push(since(sharp.t, end));
+        }
+    }
+    out
 }
 
 /// The `proc` sample of `result.json` labelled `label`.
 pub fn sample<'a>(run: &'a Run, label: &str) -> Option<&'a Value> {
-    let _ = (run, label);
-    None
+    run.result
+        .get("proc")?
+        .as_array()?
+        .iter()
+        .find(|s| s.get("label").and_then(Value::as_str) == Some(label))
+}
+
+/// A sample's non-negative integer field; `None` when it is absent or -1 (could not be read).
+fn field(sample: &Value, key: &str) -> Option<u64> {
+    sample.get(key).and_then(Value::as_u64)
 }
 
 /// CPU use between two samples, in % of one core.
 pub fn cpu_percent(begin: &Value, end: &Value) -> Option<f64> {
-    let _ = (begin, end);
-    None
+    let ticks = |s: &Value| field(s, "utime")?.checked_add(field(s, "stime")?);
+    let used = ticks(end)?.checked_sub(ticks(begin)?)?;
+    let clk_tck = field(end, "clk_tck").filter(|&c| c > 0)?;
+    let elapsed = field(end, "t")?
+        .checked_sub(field(begin, "t")?)
+        .filter(|&d| d > 0)?;
+    Some(used as f64 / clk_tck as f64 / (elapsed as f64 / 1e9) * 100.0)
+}
+
+/// Voluntary context switches per thread name, threads of one name summed.
+fn switches_by_name(sample: &Value) -> BTreeMap<String, u64> {
+    let mut sums = BTreeMap::new();
+    let threads = sample.get("threads").and_then(Value::as_array);
+    for thread in threads.into_iter().flatten() {
+        let (Some(name), Some(voluntary)) = (
+            thread.get("name").and_then(Value::as_str),
+            field(thread, "voluntary"),
+        ) else {
+            continue;
+        };
+        let sum: &mut u64 = sums.entry(name.to_owned()).or_default();
+        *sum = sum.saturating_add(voluntary);
+    }
+    sums
 }
 
 /// The thread name with the most voluntary context switches between two samples, and that count.
 pub fn worst_wakeups(begin: &Value, end: &Value) -> Option<(u64, String)> {
-    let _ = (begin, end);
-    None
+    let before = switches_by_name(begin);
+    let mut worst: Option<(u64, String)> = None;
+    // By name, so a tie goes to the first name; a thread that started after `begin` counts from 0.
+    for (name, after) in switches_by_name(end) {
+        let woke = after.saturating_sub(before.get(&name).copied().unwrap_or(0));
+        if worst.as_ref().is_none_or(|(most, _)| woke > *most) {
+            worst = Some((woke, name));
+        }
+    }
+    worst
 }
 
 /// The §8.3 heap budget in MiB for a scene graph on `device_type`.
 pub fn heap_budget_mib(device_type: &str) -> f64 {
-    let _ = device_type;
-    0.0
+    // MuPDF store 192 + CPU tiles 64 + ink meshes 64 + thumbnails 32; a CPU device keeps GPU textures (192) in heap.
+    let caches = 192.0 + 64.0 + 64.0 + 32.0;
+    if device_type == "cpu" {
+        caches + 192.0
+    } else {
+        caches
+    }
 }
 
 /// The largest `mem_heap_B` of heaptrack's massif output, in MiB.
 pub fn massif_peak_mib(text: &str) -> Option<f64> {
-    let _ = text;
-    None
+    text.lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("mem_heap_B=")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .map(|bytes| bytes as f64 / 1_048_576.0)
 }
 
 /// The P7a budget for a display refreshing at `refresh_mhz` (mHz): 8.3 ms at 100 Hz or more, else 16.7 ms.
 pub fn frame_budget_ms(refresh_mhz: f64) -> f64 {
-    let _ = refresh_mhz;
-    0.0
+    if refresh_mhz >= 100_000.0 { 8.3 } else { 16.7 }
 }
 
 /// Which rows a run asserts: every row on a reference-class machine, P21b and P22c in CI, none on the build host.
@@ -148,10 +371,322 @@ pub struct RunSet {
     pub cold_evicted: Vec<bool>,
 }
 
+/// What one row measured, before rounding and judging.
+struct Measured {
+    value: Option<f64>,
+    statistic: String,
+    samples: usize,
+    note: String,
+    /// Replaces `value <= budget` (P5: every turn passed).
+    pass: Option<bool>,
+}
+
+impl Measured {
+    fn median(values: &[f64]) -> Measured {
+        Measured {
+            value: median(values),
+            statistic: format!("median of {}", values.len()),
+            samples: values.len(),
+            note: String::new(),
+            pass: None,
+        }
+    }
+
+    fn p99(values: &[f64]) -> Measured {
+        Measured {
+            value: percentile(values, 99.0),
+            statistic: format!("p99 of {} frames", values.len()),
+            samples: values.len(),
+            note: String::new(),
+            pass: None,
+        }
+    }
+
+    fn sample(value: Option<f64>) -> Measured {
+        Measured {
+            value,
+            statistic: "sample".to_owned(),
+            samples: usize::from(value.is_some()),
+            note: String::new(),
+            pass: None,
+        }
+    }
+
+    fn noted(self, note: String) -> Measured {
+        Measured { note, ..self }
+    }
+}
+
+/// One row of the measurement table.
+struct Row {
+    id: &'static str,
+    metric: &'static str,
+    unit: &'static str,
+    budget: f64,
+}
+
+/// Rounds to `places` decimals.
+fn round_to(value: f64, places: i32) -> f64 {
+    let scale = 10_f64.powi(places);
+    (value * scale).round() / scale
+}
+
+/// The row's outcome: `measured` rounded for its unit (ms to the µs, MiB to 0.01, fractions and % to 0.0001, counts
+/// whole) and judged as rounded, so the file never shows a value that passes as a failure.
+fn judge(row: Row, m: Measured, asserted: bool) -> Outcome {
+    let places = match row.unit {
+        "ms" => 3,
+        "MiB" => 2,
+        "%" | "fraction" => 4,
+        _ => 0,
+    };
+    let measured = m
+        .value
+        .filter(|v| v.is_finite())
+        .map(|v| round_to(v, places));
+    let pass = match measured {
+        Some(v) => Some(m.pass.unwrap_or(v <= row.budget)),
+        None => asserted.then_some(false),
+    };
+    let note = if measured.is_none() && m.note.is_empty() {
+        "no data".to_owned()
+    } else {
+        m.note
+    };
+    Outcome {
+        id: row.id,
+        metric: row.metric,
+        unit: row.unit,
+        budget: row.budget,
+        measured,
+        statistic: m.statistic,
+        samples: m.samples,
+        asserted,
+        pass,
+        note,
+    }
+}
+
+/// A run's display refresh rate in mHz, 60 Hz when it reports none.
+fn refresh_mhz(run: &Run) -> f64 {
+    run.result
+        .pointer("/screen/refresh_mhz")
+        .and_then(Value::as_f64)
+        .filter(|r| *r > 0.0)
+        .unwrap_or(DEFAULT_REFRESH_MHZ)
+}
+
 /// One [`Outcome`] per row of the measurement table, in its order.
 pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
-    let _ = (set, mode);
-    Vec::new()
+    let runs = |name: &str| set.runs.get(name).map_or(&[][..], Vec::as_slice);
+    let (cold, warm, interact, idle, mem) = (
+        runs("cold"),
+        runs("warm"),
+        runs("interact"),
+        runs("idle"),
+        runs("mem"),
+    );
+    let row = |id, metric, unit, budget| Row {
+        id,
+        metric,
+        unit,
+        budget,
+    };
+    let mut rows: Vec<(Row, Measured)> = Vec::with_capacity(18);
+
+    // P1 reads only the cold runs whose page-cache eviction held.
+    let evicted = set.cold_evicted.iter().chain(std::iter::repeat(&false));
+    let starts: Vec<_> = cold
+        .iter()
+        .zip(evicted)
+        .filter(|(_, held)| **held)
+        .map(|(r, _)| start_ms(r))
+        .collect();
+    let eviction = match cold.len() - starts.len() {
+        0 => String::new(),
+        1 => "1 cold run left out: its page-cache eviction did not hold".to_owned(),
+        n => format!("{n} cold runs left out: their page-cache eviction did not hold"),
+    };
+    let p1a: Vec<f64> = starts.iter().filter_map(|s| s.0).collect();
+    let p1b: Vec<f64> = starts.iter().filter_map(|s| s.1).collect();
+    rows.push((
+        row("P1a", "Cold start to first frame", "ms", 1000.0),
+        Measured::median(&p1a).noted(eviction.clone()),
+    ));
+    rows.push((
+        row(
+            "P1b",
+            "Cold start until every visible thumbnail is drawn",
+            "ms",
+            1500.0,
+        ),
+        Measured::median(&p1b).noted(eviction),
+    ));
+    let p2: Vec<f64> = warm.iter().filter_map(|r| start_ms(r).0).collect();
+    rows.push((
+        row("P2", "Warm start to first frame", "ms", 600.0),
+        Measured::median(&p2),
+    ));
+
+    let opens =
+        |measure: &str| -> Vec<f64> { interact.iter().flat_map(|r| open_ms(r, measure)).collect() };
+    rows.push((
+        row(
+            "P3",
+            "Open notebook (dense page) to fully drawn first page",
+            "ms",
+            150.0,
+        ),
+        Measured::median(&opens("P3")),
+    ));
+    rows.push((
+        row(
+            "P4",
+            "Open PDF (500 pages, cached) to first sharp page",
+            "ms",
+            200.0,
+        ),
+        Measured::median(&opens("P4")),
+    ));
+
+    let (turns, passed) = interact.iter().fold((0, 0), |(t, p), r| {
+        let (rt, rp) = page_turns(r, 1e12 / refresh_mhz(r));
+        (t + rt, p + rp)
+    });
+    rows.push((
+        row("P5", "Page turn, prefetched", "fraction", 1.0),
+        Measured {
+            value: (turns > 0).then(|| passed as f64 / turns as f64),
+            statistic: "every turn".to_owned(),
+            samples: turns,
+            note: String::new(),
+            pass: Some(passed == turns),
+        },
+    ));
+
+    let (mut any, mut sharp) = (Vec::new(), Vec::new());
+    let (mut intervals, mut gui, mut sync) = (Vec::new(), Vec::new(), Vec::new());
+    let mut settle = Vec::new();
+    for r in interact {
+        let (a, s) = jumps_ms(r);
+        any.extend(a);
+        sharp.extend(s);
+        let (i, g, y) = gesture_frames(r);
+        intervals.extend(i);
+        gui.extend(g);
+        sync.extend(y);
+        settle.extend(settle_ms(r));
+    }
+    rows.push((
+        row("P6a", "Page turn, not prefetched, to low-res", "ms", 100.0),
+        Measured::median(&any),
+    ));
+    rows.push((
+        row("P6b", "Page turn, not prefetched, to sharp", "ms", 200.0),
+        Measured::median(&sharp),
+    ));
+    let frame_budget = frame_budget_ms(interact.first().map_or(0.0, refresh_mhz));
+    rows.push((
+        row("P7a", "Pan and zoom frame time", "ms", frame_budget),
+        Measured::p99(&intervals),
+    ));
+    rows.push((
+        row("P7b", "GUI-thread work per frame", "ms", 4.0),
+        Measured::p99(&gui),
+    ));
+    rows.push((
+        row("P7c", "Render-thread sync", "ms", 2.0),
+        Measured::p99(&sync),
+    ));
+    rows.push((
+        row("P8", "Sharp tiles after a gesture settles", "ms", 150.0),
+        Measured::median(&settle),
+    ));
+
+    let kib = |runs: &[Run], label: &str, key: &str| {
+        runs.iter()
+            .find_map(|r| field(sample(r, label)?, key))
+            .map(|k| k as f64 / 1024.0)
+    };
+    rows.push((
+        row("P20", "Idle memory", "MiB", 180.0),
+        Measured::sample(kib(idle, "p20", "rss_kib")),
+    ));
+    rows.push((
+        row("P21a", "Peak memory", "MiB", 750.0),
+        Measured::sample(kib(mem, "p21_peak", "hwm_kib")),
+    ));
+    let device = runs("mem-heaptrack")
+        .iter()
+        .chain(mem)
+        .find_map(|r| {
+            r.result
+                .pointer("/rhi/device_type")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+        })
+        .unwrap_or_default();
+    rows.push((
+        row(
+            "P21b",
+            "Peak heap",
+            "MiB",
+            round_to(1.1 * heap_budget_mib(device), 1),
+        ),
+        Measured::sample(set.massif.as_deref().and_then(massif_peak_mib)),
+    ));
+
+    let window = |begin: &str, end: &str| {
+        idle.iter()
+            .find_map(|r| Some((sample(r, begin)?, sample(r, end)?)))
+    };
+    let visible = window("idle_visible_begin", "idle_visible_end");
+    let minimised = window("idle_min_begin", "idle_min_end");
+    rows.push((
+        row("P22a", "Idle CPU, visible window", "%", 0.3),
+        Measured::sample(visible.and_then(|(b, e)| cpu_percent(b, e))),
+    ));
+    rows.push((
+        row("P22b", "Idle CPU, minimised", "%", 0.05),
+        Measured::sample(minimised.and_then(|(b, e)| cpu_percent(b, e))),
+    ));
+    let worst = [visible, minimised]
+        .into_iter()
+        .flatten()
+        .filter_map(|(b, e)| worst_wakeups(b, e));
+    let (mut most, mut windows): (Option<(u64, String)>, usize) = (None, 0);
+    for (woke, name) in worst {
+        windows += 1;
+        if most.as_ref().is_none_or(|(m, _)| woke > *m) {
+            most = Some((woke, name));
+        }
+    }
+    rows.push((
+        row("P22c", "Timer wakeups", "wakeups", 30.0),
+        Measured {
+            value: most.as_ref().map(|(woke, _)| *woke as f64),
+            statistic: most
+                .as_ref()
+                .map_or("worst thread".to_owned(), |(_, name)| {
+                    format!("worst thread: {name}")
+                }),
+            samples: windows,
+            note: String::new(),
+            pass: None,
+        },
+    ));
+
+    let asserted = |id: &str| match mode {
+        AssertMode::Reference => true,
+        AssertMode::Ci => matches!(id, "P21b" | "P22c"),
+        AssertMode::None => false,
+    };
+    rows.into_iter()
+        .map(|(row, m)| {
+            let asserted = asserted(row.id);
+            judge(row, m, asserted)
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -48,14 +48,48 @@ pub fn from_run(
     display: String,
     result: Vec<Outcome>,
 ) -> Result<ResultsFile, String> {
-    let _ = (run, gpu_class, display, result);
-    Err(String::new())
+    if run.get("schema").and_then(toml::Value::as_integer) != Some(1) {
+        return Err("run.toml: schema must be 1".to_owned());
+    }
+    let text = |key: &str| {
+        run.get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("run.toml: {key} is missing or not a string"))
+    };
+    let class = text("class")?;
+    let date = text("date")?;
+    let commit = text("commit")?;
+    let build = text("build")?;
+    let cpu_class = text("cpu_class")?;
+    let ram_class = text("ram_class")?;
+    let runs = run
+        .get("runs")
+        .and_then(toml::Value::as_integer)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "run.toml: runs is missing or not a positive integer".to_owned())?;
+    let rhi = text("rhi")?;
+    Ok(ResultsFile {
+        schema: 1,
+        milestone: "M1".to_owned(),
+        date,
+        commit,
+        class,
+        cpu_class,
+        ram_class,
+        gpu_class,
+        display,
+        rhi,
+        build,
+        runs,
+        result,
+    })
 }
 
 /// The file's text: the header comments, then the TOML.
 pub fn render(file: &ResultsFile) -> Result<String, String> {
-    let _ = file;
-    Ok(String::new())
+    let body = toml::to_string(file).map_err(|e| format!("results.toml: {e}"))?;
+    Ok(format!("{HEADER}{body}"))
 }
 
 #[cfg(test)]

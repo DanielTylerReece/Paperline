@@ -1,18 +1,319 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `cargo xtask perf-report`: reserved by A1 (index CA26), filled by Task F2d.
+//! `cargo xtask perf-report <run-dir> [--assert reference|ci|none]` (Task F2d; reserved by A1, index CA26): turns one
+//! `scripts/perf/run-scenarios.sh` run into `<run-dir>/results.toml` (schema 1, `results.rs`) and a Markdown table on
+//! stdout, and checks the spec §14 budgets the run's class asserts (`--assert`, default `none`: build-host numbers are
+//! informational).
+//!
+//! It reads `run.toml`; `<scenario>/<n>/{marks.jsonl,result.json}` for the scenarios `cold`, `warm`, `interact`,
+//! `idle`, `mem` and `mem-heaptrack`, `n` from 1 (`warm/0` is the unmeasured warm-up, `prepare/` is never measured);
+//! `cold/<n>/evicted` (`yes` or `no`); and `mem-heaptrack/1/heaptrack.massif`. A run directory without a
+//! `result.json` (its launch failed) is left out and named on stderr, as is a run whose marks sink dropped records.
+//! Every count and size is bounded before it is read. Exit codes: 0; 1 when an asserted row failed (an asserted row
+//! without data fails); 2 on bad arguments or unreadable input (the message names the file).
 
 mod budgets;
 mod marks;
 mod results;
 
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use budgets::{AssertMode, Outcome, RunSet};
+use marks::Run;
+
+/// The usage line, printed with every argument error.
+const USAGE: &str = "usage: cargo xtask perf-report <run-dir> [--assert reference|ci|none]";
+
+/// The measured scenarios, as run-scenarios.sh names their directories.
+const SCENARIOS: [&str; 6] = ["cold", "warm", "interact", "idle", "mem", "mem-heaptrack"];
+
+/// Run directories per scenario at most.
+const MAX_RUNS: usize = 1000;
+/// `run.toml` and `evicted` at most.
+const MAX_SMALL: u64 = 1 << 20;
+/// A `result.json` at most (its `proc` samples list up to 4,096 threads each).
+const MAX_RESULT: u64 = 64 << 20;
+/// A marks file at most.
+const MAX_MARKS: u64 = 1 << 30;
+/// heaptrack's massif output at most; it is streamed and only its `mem_heap_B=` lines are kept.
+const MAX_MASSIF: u64 = 16 << 30;
+/// A massif line is read in pieces of at most this many bytes.
+const MAX_LINE: u64 = 1 << 20;
+
 /// Runs the command in `args` (its name first): (exit code, stdout, stderr).
 pub fn run(args: &[String]) -> (u8, String, String) {
-    let command = args.first().map_or("", String::as_str);
-    (
-        2,
-        String::new(),
-        format!("{command}: arrives with Task F2d\n"),
-    )
+    let (dir, mode) = match parse(args.get(1..).unwrap_or_default()) {
+        Ok(parsed) => parsed,
+        Err(why) => return (2, String::new(), format!("perf-report: {why}\n{USAGE}\n")),
+    };
+    let mut notes = String::new();
+    let (run_toml, set) = match load(&dir, &mut notes) {
+        Ok(loaded) => loaded,
+        Err(why) => return (2, String::new(), format!("{notes}perf-report: {why}\n")),
+    };
+    let outcomes = budgets::evaluate(&set, mode);
+    let failed = outcomes.iter().any(|o| o.asserted && o.pass == Some(false));
+    let table = markdown(&outcomes);
+    let (gpu_class, display) = facts(&set);
+    let text = results::from_run(&run_toml, gpu_class, display, outcomes)
+        .and_then(|file| results::render(&file));
+    let path = dir.join("results.toml");
+    match text.map(|text| fs::write(&path, text)) {
+        Ok(Ok(())) => (u8::from(failed), table, notes),
+        Ok(Err(e)) => (
+            2,
+            String::new(),
+            format!("{notes}perf-report: {}: {e}\n", path.display()),
+        ),
+        Err(why) => (
+            2,
+            String::new(),
+            format!("{notes}perf-report: {}: {why}\n", dir.display()),
+        ),
+    }
+}
+
+/// Parses the arguments after the command word: the run directory and the assert mode.
+fn parse(args: &[String]) -> Result<(PathBuf, AssertMode), String> {
+    let (mut dir, mut mode) = (None, None);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--assert" if mode.is_some() => return Err("--assert given twice".to_owned()),
+            "--assert" => {
+                mode = Some(match words.next().map(String::as_str) {
+                    Some("reference") => AssertMode::Reference,
+                    Some("ci") => AssertMode::Ci,
+                    Some("none") => AssertMode::None,
+                    _ => return Err("--assert needs reference, ci or none".to_owned()),
+                });
+            }
+            option if option.starts_with('-') => {
+                return Err(format!("unknown option `{option}`"));
+            }
+            _ if dir.is_some() => return Err("one run directory at most".to_owned()),
+            path => dir = Some(PathBuf::from(path)),
+        }
+    }
+    let dir = dir.ok_or_else(|| "give the run directory".to_owned())?;
+    Ok((dir, mode.unwrap_or(AssertMode::None)))
+}
+
+/// Reads `path` as text, refusing a file larger than `limit` bytes.
+fn read_capped(path: &Path, limit: u64) -> Result<String, String> {
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(named)?;
+    let len = file.metadata().map_err(named)?.len();
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(named)?;
+    if len > limit || text.len() as u64 > limit {
+        return Err(format!(
+            "{}: larger than the {limit} bytes this report reads",
+            path.display()
+        ));
+    }
+    Ok(text)
+}
+
+/// The run directory's `run.toml` and runs; notes about runs left out go to `notes`.
+fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String> {
+    let toml_path = dir.join("run.toml");
+    let run_toml: toml::Table = toml::from_str(&read_capped(&toml_path, MAX_SMALL)?)
+        .map_err(|e| format!("{}: {e}", toml_path.display()))?;
+    // Checked before any run is read: a broken run.toml fails at once.
+    results::from_run(&run_toml, String::new(), String::new(), Vec::new())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut set = RunSet::default();
+    for scenario in SCENARIOS {
+        for (n, run_dir) in numbered(&dir.join(scenario))? {
+            let result_path = run_dir.join("result.json");
+            if !result_path.exists() {
+                notes.push_str(&format!(
+                    "perf-report: {scenario}/{n}: no result.json (the run failed), left out\n"
+                ));
+                continue;
+            }
+            let result: Value = serde_json::from_str(&read_capped(&result_path, MAX_RESULT)?)
+                .map_err(|e| format!("{}: {e}", result_path.display()))?;
+            if !result.is_object() {
+                return Err(format!("{}: not a JSON object", result_path.display()));
+            }
+            let marks_path = run_dir.join("marks.jsonl");
+            let marks = marks::parse(&read_capped(&marks_path, MAX_MARKS)?)
+                .map_err(|e| format!("{}: {e}", marks_path.display()))?;
+            if marks.dropped > 0 {
+                notes.push_str(&format!(
+                    "perf-report: {scenario}/{n}: the marks sink dropped {} records\n",
+                    marks.dropped
+                ));
+            }
+            if scenario == "cold" {
+                set.cold_evicted.push(evicted(&run_dir, n, notes)?);
+            }
+            set.runs
+                .entry(scenario.to_owned())
+                .or_default()
+                .push(Run { marks, result });
+        }
+    }
+    let massif = dir.join("mem-heaptrack").join("1").join("heaptrack.massif");
+    if massif.exists() {
+        set.massif = Some(massif_heap_lines(&massif)?);
+    }
+    Ok((run_toml, set))
+}
+
+/// A scenario directory's run directories by number, from 1 (0 is the unmeasured warm-up), named in plain decimal;
+/// none when the scenario did not run.
+fn numbered(dir: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut runs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(n) = name
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok().filter(|n| n.to_string() == s))
+        else {
+            continue;
+        };
+        if n == 0 || !entry.path().is_dir() {
+            continue;
+        }
+        if runs.len() == MAX_RUNS {
+            return Err(format!("{}: more than {MAX_RUNS} runs", dir.display()));
+        }
+        runs.push((n, entry.path()));
+    }
+    runs.sort_unstable_by_key(|(n, _)| *n);
+    Ok(runs)
+}
+
+/// Whether cold run `n`'s page-cache eviction held (`evicted` is `yes`); a missing record counts as not evicted.
+fn evicted(run_dir: &Path, n: u32, notes: &mut String) -> Result<bool, String> {
+    let path = run_dir.join("evicted");
+    if !path.exists() {
+        notes.push_str(&format!(
+            "perf-report: cold/{n}: no evicted record, taken as not evicted\n"
+        ));
+        return Ok(false);
+    }
+    match read_capped(&path, MAX_SMALL)?.trim() {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(format!("{}: expected yes or no", path.display())),
+    }
+}
+
+/// The `mem_heap_B=` lines of heaptrack's massif output, read as a stream, so a large file costs one line of memory.
+fn massif_heap_lines(path: &Path) -> Result<String, String> {
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(named)?;
+    if file.metadata().map_err(named)?.len() > MAX_MASSIF {
+        return Err(format!(
+            "{}: larger than the {MAX_MASSIF} bytes this report reads",
+            path.display()
+        ));
+    }
+    let mut reader = BufReader::new(file.take(MAX_MASSIF));
+    let (mut line, mut kept) = (Vec::new(), String::new());
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+            .map_err(named)?
+            == 0
+        {
+            return Ok(kept);
+        }
+        if line.starts_with(b"mem_heap_B=") {
+            kept.push_str(&String::from_utf8_lossy(&line));
+            if !kept.ends_with('\n') {
+                kept.push('\n');
+            }
+        }
+    }
+}
+
+/// The results file's `gpu_class` and `display`: what the runs reported, the interact runs first; `unknown` when no
+/// run reported them.
+fn facts(set: &RunSet) -> (String, String) {
+    let order = ["interact", "mem-heaptrack", "mem", "idle", "warm", "cold"];
+    let results: Vec<&Value> = order
+        .iter()
+        .flat_map(|s| set.runs.get(*s).into_iter().flatten())
+        .map(|r| &r.result)
+        .collect();
+    let gpu = results
+        .iter()
+        .find_map(|r| {
+            r.pointer("/rhi/device_type")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty() && *d != "unknown")
+        })
+        .unwrap_or("unknown")
+        .to_owned();
+    let display = results
+        .iter()
+        .find_map(|r| {
+            let screen = r.get("screen")?;
+            let mhz = screen.get("refresh_mhz")?.as_f64().filter(|m| *m > 0.0)?;
+            let dpr = screen.get("dpr")?.as_f64()?;
+            Some(format!("dpr {dpr}, {} Hz", (mhz / 100.0).round() / 10.0))
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    (gpu, display)
+}
+
+/// The Markdown table of the outcomes, then a line per note.
+fn markdown(rows: &[Outcome]) -> String {
+    let mut out = String::from(
+        "| Id | Metric | Budget | Measured | Statistic | Asserted | Pass |\n|---|---|---|---|---|---|---|\n",
+    );
+    let mut notes = String::new();
+    for o in rows {
+        let unit = if o.unit == "fraction" {
+            String::new()
+        } else {
+            format!(" {}", o.unit)
+        };
+        let budget = if o.id == "P5" {
+            format!(">= {}", o.budget)
+        } else {
+            format!("<= {}{unit}", o.budget)
+        };
+        let measured = o
+            .measured
+            .map_or_else(|| "no data".to_owned(), |m| format!("{m}{unit}"));
+        let pass = match o.pass {
+            Some(true) => "pass",
+            Some(false) => "FAIL",
+            None => "-",
+        };
+        let asserted = if o.asserted { "yes" } else { "no" };
+        out.push_str(&format!(
+            "| {} | {} | {budget} | {measured} | {} | {asserted} | {pass} |\n",
+            o.id, o.metric, o.statistic
+        ));
+        if !o.note.is_empty() && o.note != "no data" {
+            notes.push_str(&format!("- {}: {}\n", o.id, o.note));
+        }
+    }
+    if !notes.is_empty() {
+        out.push('\n');
+        out.push_str(&notes);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -184,7 +485,7 @@ mod tests {
         assert_eq!(row(&table, "P22a")["measured"].as_float(), Some(0.01));
         assert!(
             row(&table, "P1a").get("pass").is_none(),
-            "not asserted in CI"
+            "no data, and not asserted in CI"
         );
 
         // Above (352 + 192) MiB + 10 %: CI fails; without --assert nothing is asserted.
@@ -281,7 +582,7 @@ mod tests {
         );
         assert!(
             out.contains(
-                "| P2 | Warm start to first frame | <= 600 ms | 500 ms | median of 1 | no | - |\n"
+                "| P2 | Warm start to first frame | <= 600 ms | 500 ms | median of 1 | no | pass |\n"
             ),
             "{out}"
         );
