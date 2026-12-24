@@ -871,6 +871,148 @@ pub(crate) use synthetic::{
     install_encrypted_pdf, install_export_library, install_library, install_session,
 };
 
+// The module is compiled for its unit tests too; the seams (ffi_core) use it with the feature only.
+#[cfg(feature = "test-seams")]
+pub(crate) use scenario::{account_id, device_id, transport_counts, watch_account};
+
+/// What the scenario driver's `result.json` reports about the run (F-CR4, index CA34; Task F2c):
+/// the device id, the engine's request counts and the paired account. Test seams only; compiled for
+/// the unit tests as well, so they run in every `cargo nextest` run.
+#[cfg(any(test, feature = "test-seams"))]
+mod scenario {
+    use std::sync::{Mutex, MutexGuard};
+
+    use pl_sync::engine::SyncEvent;
+    use pl_sync::http::MethodCounts;
+
+    use super::super::Core;
+
+    /// The account id of the last `SyncEvent::Paired` the hub of the core [`watch_account`] last
+    /// watched delivered; `""` before one.
+    static ACCOUNT: Mutex<String> = Mutex::new(String::new());
+
+    fn account() -> MutexGuard<'static, String> {
+        ACCOUNT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The core's device id (lowercase, hyphenated), `""` without a core.
+    pub(crate) fn device_id(core: Option<&Core>) -> String {
+        core.map(|c| c.device_id.hyphenated().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The running engine's request counts; zeros without a core or an engine (no server
+    /// configured yet).
+    pub(crate) fn transport_counts(core: Option<&Core>) -> MethodCounts {
+        core.and_then(|c| c.sync.handle())
+            .map(|h| h.transport_counts())
+            .unwrap_or_default()
+    }
+
+    /// Forgets the account of an earlier core and remembers the account of every `Paired` event
+    /// `core`'s hub delivers from now on (core_start calls it for the process core).
+    pub(crate) fn watch_account(core: &Core) {
+        account().clear();
+        core.sync.on_event(Box::new(|event| {
+            if let SyncEvent::Paired(info) = event {
+                info.account_id.clone_into(&mut account());
+            }
+        }));
+    }
+
+    /// The account id of the last `Paired` event since [`watch_account`], `""` before one.
+    pub(crate) fn account_id() -> String {
+        account().clone()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use pl_sync::auth::AccountInfo;
+        use pl_sync::engine::SyncEvent;
+
+        use super::super::super::CoreConfig;
+        use super::*;
+
+        fn core(root: &std::path::Path) -> Arc<Core> {
+            Core::start(CoreConfig {
+                root: Some(root.to_owned()),
+                font_dir: std::path::PathBuf::from("/nonexistent-paperline-fonts"),
+                memory_keyring: true,
+            })
+            .unwrap()
+        }
+
+        fn paired(account: &str) -> SyncEvent {
+            SyncEvent::Paired(AccountInfo {
+                account_id: account.to_owned(),
+                scopes: Vec::new(),
+                sync15: true,
+                level: None,
+                expires_ms: 0,
+            })
+        }
+
+        /// Waits up to 5 s for `account_id()` to read `want` (the hub delivers on its own thread).
+        fn account_becomes(want: &str) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if account_id() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        #[test]
+        fn the_device_id_is_the_cores_in_its_one_text_form_and_empty_without_a_core() {
+            let root = tempfile::tempdir().unwrap();
+            let core = core(root.path());
+            let id = device_id(Some(&core));
+            assert_eq!(id, core.device_id.hyphenated().to_string());
+            assert_eq!(uuid::Uuid::parse_str(&id).unwrap(), core.device_id);
+            assert_eq!(device_id(None), "");
+            core.shutdown(Duration::from_millis(500));
+        }
+
+        #[test]
+        fn transport_counts_are_zero_without_a_core_or_an_engine() {
+            let root = tempfile::tempdir().unwrap();
+            let core = core(root.path());
+            assert!(core.sync.handle().is_none(), "no server is configured");
+            assert_eq!(transport_counts(Some(&core)), MethodCounts::default());
+            assert_eq!(transport_counts(None), MethodCounts::default());
+            core.shutdown(Duration::from_millis(500));
+        }
+
+        #[test]
+        fn the_account_is_the_last_paired_events_and_a_new_core_forgets_it() {
+            let root = tempfile::tempdir().unwrap();
+            let first = core(root.path());
+            watch_account(&first);
+            assert_eq!(account_id(), "");
+            first.sync.inject_event(paired("synthetic-account-1"));
+            assert!(account_becomes("synthetic-account-1"), "{:?}", account_id());
+            // Another event leaves it; a later Paired replaces it.
+            first.sync.inject_event(SyncEvent::Unpaired);
+            first.sync.inject_event(paired("synthetic-account-2"));
+            assert!(account_becomes("synthetic-account-2"), "{:?}", account_id());
+            first.shutdown(Duration::from_millis(500));
+            // A new core starts with no account.
+            let other = tempfile::tempdir().unwrap();
+            let second = core(other.path());
+            watch_account(&second);
+            assert_eq!(account_id(), "");
+            second.shutdown(Duration::from_millis(500));
+        }
+    }
+}
+
 /// The synthetic library and canvas-only sessions (test seams only).
 #[cfg(feature = "test-seams")]
 mod synthetic {

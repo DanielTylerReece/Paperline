@@ -147,6 +147,9 @@ fn core_start(cfg: &CoreStartConfig) -> CoreStartResult {
     match Core::start(config) {
         Ok(core) => {
             let reopen = reopen_list(&core);
+            // F-CR4 (Task F2c): `seam_account_id` hears every Paired event of this core.
+            #[cfg(feature = "test-seams")]
+            seams::watch_account(&core);
             pl_render::export::resume();
             app_core::install(core);
             CoreStartResult {
@@ -427,12 +430,30 @@ fn seam_export_library() -> String {
     String::new()
 }
 
-// Reserved for the scenario driver (index CA34): Task F2c fills these three for test-seams builds. Until then,
-// and always without the feature, they return "" and zeros.
+// F-CR4 (index CA34; Task F2c): what the scenario driver's `result.json` reports, in test-seams builds; without the
+// feature they return "" and zeros.
+#[cfg(feature = "test-seams")]
+fn seam_device_id() -> String {
+    seams::device_id(app_core::current().as_deref())
+}
+
+#[cfg(not(feature = "test-seams"))]
 fn seam_device_id() -> String {
     String::new()
 }
 
+#[cfg(feature = "test-seams")]
+fn seam_transport_counts() -> ffi::TransportCountsPod {
+    let c = seams::transport_counts(app_core::current().as_deref());
+    ffi::TransportCountsPod {
+        get: c.get,
+        post_token: c.post_token,
+        ws_upgrade: c.ws_upgrade,
+        other: c.other,
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
 fn seam_transport_counts() -> ffi::TransportCountsPod {
     ffi::TransportCountsPod {
         get: 0,
@@ -442,6 +463,12 @@ fn seam_transport_counts() -> ffi::TransportCountsPod {
     }
 }
 
+#[cfg(feature = "test-seams")]
+fn seam_account_id() -> String {
+    seams::account_id()
+}
+
+#[cfg(not(feature = "test-seams"))]
 fn seam_account_id() -> String {
     String::new()
 }
