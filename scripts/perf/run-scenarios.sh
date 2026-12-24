@@ -186,7 +186,7 @@ fi
 export QSG_RENDER_LOOP=threaded
 
 # Cleanup on every exit path: the reference server (below) and the throwaway keyring daemon.
-serve_pid="" fifo_open=0 keyring_started=0
+serve_pid="" fifo_open=0 keyring_pid=""
 stop_server() {
   if [[ -z $serve_pid ]]; then return; fi
   if ((fifo_open)); then
@@ -198,16 +198,30 @@ stop_server() {
   wait "$serve_pid" 2> /dev/null || true
   serve_pid=""
 }
-# The daemon forks away from pl_keyring; the private bus names it as the Secret Service's owner, so only that process
-# (on this run's own bus, never the user's) is stopped.
+# The PID the private bus names as the Secret Service's owner (empty when the name has no owner). The bus driver
+# answers itself, so the call can start nothing.
+keyring_owner() {
+  busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    GetConnectionUnixProcessID s org.freedesktop.secrets 2> /dev/null | awk '{ print $2 }' || true
+}
+# Before each launch and after the last: the throwaway keyring must still own the Secret Service. If it died, the
+# app's next Secret Service call could not reach it (and a service started in its place would hold no pairing), so the
+# run stops there.
+keyring_check() {
+  if [[ -n $keyring_pid && $(keyring_owner) != "$keyring_pid" ]]; then
+    environment "the throwaway keyring stopped during the run (the Secret Service name has another owner or none); nothing more is launched"
+  fi
+}
+# The daemon forks away from pl_keyring; only the process the private bus still names as the Secret Service's owner,
+# and that is a gnome-keyring-daemon, is stopped (never this script, never PID 1, never anything on the user's bus).
 # shellcheck disable=SC2329 # run by on_exit, the EXIT trap
 stop_keyring() {
-  if ((!keyring_started)); then return; fi
-  keyring_started=0
-  local pid
-  pid=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
-    GetConnectionUnixProcessID s org.freedesktop.secrets 2> /dev/null | awk '{ print $2 }' || true)
-  if [[ $pid =~ ^[0-9]+$ ]] && ((pid > 1 && pid != $$)); then kill "$pid" 2> /dev/null || true; fi
+  local pid=$keyring_pid comm=""
+  keyring_pid=""
+  if [[ ! $pid =~ ^[0-9]+$ ]] || ((pid <= 1 || pid == $$)); then return 0; fi
+  [[ $(keyring_owner) == "$pid" ]] || return 0
+  read -r comm < "/proc/$pid/comm" 2> /dev/null || return 0
+  if [[ $comm == gnome-keyring-d* ]]; then kill "$pid" 2> /dev/null || true; fi
 }
 # shellcheck disable=SC2329 # the EXIT trap
 on_exit() {
@@ -217,10 +231,14 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-keyring_started=1
 if ! pl_keyring "$root/data" "$out/keyring-control" 2> "$out/keyring.log"; then
   tail -n 20 "$out/keyring.log" >&2 || true
-  environment "the throwaway keyring did not start (gnome-keyring-daemon with a default Secret Service collection)"
+  environment "the throwaway keyring did not start (gnome-keyring-daemon owning the Secret Service, with a default collection)"
+fi
+keyring_pid=$(keyring_owner)
+if [[ ! $keyring_pid =~ ^[0-9]+$ ]]; then
+  keyring_pid=""
+  environment "the throwaway keyring did not start (no process owns the Secret Service name)"
 fi
 
 # 5. The reference server: built first (its first build is slow), then started with its stdin on a fifo this script
@@ -268,6 +286,7 @@ failed=0 last=0
 launch() { # launch <label> <scenario> <dir> [wrapper...]
   local label=$1 scenario=$2 dir=$3 started=$SECONDS
   shift 3
+  keyring_check
   mkdir -p "$dir"
   last=0
   PAPERLINE_PERF_MARKS="$dir/marks.jsonl" timeout -k 10 "$launch_timeout" "$@" "$app" \
@@ -355,6 +374,7 @@ else
     fi
   fi
 fi
+keyring_check
 stop_server
 
 # 8. run.toml: the run's class facts (nothing else about the machine).

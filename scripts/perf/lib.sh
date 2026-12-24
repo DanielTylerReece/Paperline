@@ -102,15 +102,25 @@ pl_evict() {
   echo "$left"
 }
 
-# pl_keyring <data-dir> <control-dir>: a throwaway gnome-keyring on the current (private) session bus, unlocked,
-# keeping its keyring under <data-dir>/keyrings; fails unless the Secret Service has a default collection. The
-# password is random per run and never stored: it reaches gnome-keyring-daemon on stdin only.
+# pl_keyring <root>/data <control-dir>: a throwaway gnome-keyring on the current (private) session bus, unlocked,
+# keeping its keyring under <root>/data/keyrings; fails unless it owns the Secret Service name and has a default
+# collection. The password is random per run and never stored: it reaches gnome-keyring-daemon on stdin only.
+# Nothing on the private bus may start the system's activatable Secret Service against the user's real data: before
+# anything runs, the bus's activation environment gets <root>'s HOME and XDG layout (so whatever it starts keeps its
+# data under <root>), and every call is made with --auto-start=no (so a missing owner fails the check instead of
+# starting one).
 pl_keyring() {
-  local pw
+  local pw home=${1%/*}
+  busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    UpdateActivationEnvironment 'a{ss}' 5 HOME "$home" XDG_DATA_HOME "$1" XDG_CONFIG_HOME "$home/config" \
+    XDG_CACHE_HOME "$home/cache" XDG_STATE_HOME "$home/state" > /dev/null || return 1
   mkdir -p "$1" "$2" || return 1
   chmod 700 "$2" || return 1
   pw=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') || return 1
   printf '%s' "$pw" | XDG_DATA_HOME="$1" gnome-keyring-daemon --unlock --components=secrets --control-directory="$2" > /dev/null || return 1
   XDG_DATA_HOME="$1" gnome-keyring-daemon --start --components=secrets --control-directory="$2" > /dev/null || return 1
-  busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default | grep -v -q '"/"$'
+  busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    GetNameOwner s org.freedesktop.secrets > /dev/null || return 1
+  busctl --user --auto-start=no call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service \
+    ReadAlias s default | grep -v -q '"/"$'
 }
