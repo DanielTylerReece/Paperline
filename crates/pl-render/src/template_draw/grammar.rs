@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Paperline's own grammar of built-in template names (spec §8.8, §20 #20): an orientation, a
-//! family and a size word. Names are interchange keys (the value a `.content` stores), so
-//! Paperline recognises them by this pattern and draws its own look-alike; the tablet's template
-//! files and names list are never read. Every spacing is Paperline's choice.
+//! family and a size word, or one of six fixed forms with no size word, in portrait only (G50).
+//! Names are interchange keys (the value a `.content` stores), so Paperline recognises them by
+//! this pattern and draws its own look-alike; the tablet's template files and names list are
+//! never read. Every spacing is Paperline's choice.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,6 +33,25 @@ pub(crate) enum Family {
     GridMargin(f64),
     /// A dot grid.
     Dots(f64),
+    /// A fixed form, drawn by `forms` from its own numbers (G50).
+    Form(Form),
+}
+
+/// The fixed forms (G50): built-in names with no size word, each drawn by `forms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// Boxes beside ruled lines.
+    Checklist,
+    /// A cue column, a note area and a summary band.
+    Cornell,
+    /// A heading band above ruled lines.
+    LinedHeading,
+    /// Legal ruling with a left margin rule.
+    UsLegal,
+    /// Small dots below a blank top band.
+    DotsBottom,
+    /// A header band above hour rows.
+    Day,
 }
 
 /// The name that draws nothing.
@@ -42,6 +62,18 @@ const ORIENTS: [&str; 2] = ["P ", "LS "];
 const WORDS: &[(&str, usize)] = &[("small", 0), ("medium", 1), ("med", 1), ("large", 2)];
 /// The dot sizes.
 const LETTERS: &[(&str, usize)] = &[("S", 0), ("M", 1), ("L", 2)];
+/// The fixed forms by the rest of their name, in names-list order. No source says the tablet has
+/// a landscape form of any of them, so only the portrait name (`P ` and this) is recognised.
+const FORMS: [(&str, Form); 6] = [
+    ("Checklist", Form::Checklist),
+    ("Cornell", Form::Cornell),
+    ("Lined heading", Form::LinedHeading),
+    ("US Legal", Form::UsLegal),
+    ("Dots S bottom", Form::DotsBottom),
+    ("Day", Form::Day),
+];
+/// The orientation the fixed forms have.
+const PORTRAIT: &str = "P ";
 
 /// One family of the grammar.
 struct Row {
@@ -96,10 +128,11 @@ const ROWS: [Row; 4] = [
     },
 ];
 
-/// The canonical names: `Blank`, then each orientation × family × size in [`ROWS`] order. Kept
-/// as literals so `template_names` can hand out a `'static` slice; a test checks them against
-/// [`expansion`], which builds the same list from the tables above.
-pub(crate) static NAMES: [&str; 25] = [
+/// The canonical names: `Blank`, then for each orientation its family × size names in [`ROWS`]
+/// order followed by its fixed forms in [`FORMS`] order (portrait only). Kept as literals so
+/// `template_names` can hand out a `'static` slice; a test checks them against [`expansion`],
+/// which builds the same list from the tables above.
+pub(crate) static NAMES: [&str; 31] = [
     "Blank",
     "P Lines small",
     "P Lines medium",
@@ -113,6 +146,12 @@ pub(crate) static NAMES: [&str; 25] = [
     "P Dots S",
     "P Dots M",
     "P Dots L",
+    "P Checklist",
+    "P Cornell",
+    "P Lined heading",
+    "P US Legal",
+    "P Dots S bottom",
+    "P Day",
     "LS Lines small",
     "LS Lines medium",
     "LS Lines large",
@@ -132,6 +171,12 @@ pub(crate) fn parse(name: &str) -> Option<Family> {
     if name == BLANK {
         return Some(Family::Blank);
     }
+    if let Some(form) = name
+        .strip_prefix(PORTRAIT)
+        .and_then(|rest| FORMS.iter().find(|(stem, _)| *stem == rest))
+    {
+        return Some(Family::Form(form.1));
+    }
     let rest = ORIENTS.iter().find_map(|o| name.strip_prefix(o))?;
     ROWS.iter().find_map(|row| {
         let word = rest.strip_prefix(row.prefix)?;
@@ -149,6 +194,9 @@ pub(crate) fn expansion() -> Vec<String> {
             for size in row.canonical {
                 names.push(format!("{orient}{}{size}", row.prefix));
             }
+        }
+        if orient == PORTRAIT {
+            names.extend(FORMS.iter().map(|(stem, _)| format!("{orient}{stem}")));
         }
     }
     names
@@ -178,6 +226,12 @@ mod tests {
             ("P Dots S", Dots(44.0)),
             ("LS Dots M", Dots(60.0)),
             ("P Dots L", Dots(80.0)),
+            ("P Checklist", Form(super::Form::Checklist)),
+            ("P Cornell", Form(super::Form::Cornell)),
+            ("P Lined heading", Form(super::Form::LinedHeading)),
+            ("P US Legal", Form(super::Form::UsLegal)),
+            ("P Dots S bottom", Form(super::Form::DotsBottom)),
+            ("P Day", Form(super::Form::Day)),
         ] {
             assert_eq!(parse(name), Some(want), "{name:?}");
         }
@@ -207,6 +261,19 @@ mod tests {
             "blank",
             "P Lines medium\0",
             "P Lines médium",
+            // The fixed forms: portrait only, exact, no size word.
+            "LS Checklist",
+            "LS Day",
+            "Checklist",
+            "P checklist",
+            "P Checklist ",
+            "P  Cornell",
+            "P US legal",
+            "P Lined Heading",
+            "P Dots M bottom",
+            "P Dots S bottom large",
+            "P Day small",
+            "P Dots bottom",
         ] {
             assert_eq!(parse(name), None, "{name:?}");
         }
@@ -215,11 +282,11 @@ mod tests {
     #[test]
     fn the_expansion_has_one_spelling_per_size() {
         let names = expansion();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 31);
         let mut sorted = names.clone();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), 25, "no duplicates");
+        assert_eq!(sorted.len(), 31, "no duplicates");
         assert!(
             !names
                 .iter()

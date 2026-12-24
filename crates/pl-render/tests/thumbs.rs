@@ -812,6 +812,12 @@ fn golden_cases(dir: &Path) -> Vec<(&'static str, u32, ExportPage, Option<PathBu
         "P Grid medium",
         "P Grid margin med",
         "P Dots M",
+        "P Checklist",
+        "P Cornell",
+        "P Lined heading",
+        "P US Legal",
+        "P Dots S bottom",
+        "P Day",
     ] {
         assert!(
             pl_render::template_draw::template_names().contains(&name),
@@ -865,6 +871,14 @@ fn golden_cases(dir: &Path) -> Vec<(&'static str, u32, ExportPage, Option<PathBu
         Some(src),
     ));
     cases
+}
+
+/// Where the golden case "ink, image, template" is in `cases`.
+fn composite(cases: &[(&'static str, u32, ExportPage, Option<PathBuf>)]) -> usize {
+    cases
+        .iter()
+        .position(|(name, ..)| *name == "ink, image, template")
+        .unwrap()
 }
 
 /// The goldens' directory.
@@ -1056,7 +1070,7 @@ fn measure_golden_noise() {
         }
     }
     // Localized changes: one of the image's 16 source pixels moved by `d` in green.
-    let (_, width, page, _) = &cases[6];
+    let (_, width, page, _) = &cases[composite(&cases)];
     let g = rgb(&t
         .make(
             key_for(3000, page, *width),
@@ -1128,7 +1142,7 @@ fn thumbnails_match_their_goldens() {
     }
     assert!(
         changed.is_empty(),
-        "thumbnail output changed: bump THUMB_KEY_LAYOUT (the '2' in the layout tag) and approve the \
+        "thumbnail output changed: bump THUMB_KEY_LAYOUT (the version in the layout tag) and approve the \
          goldens again (PL_THUMB_GOLDEN_APPROVE=1); or, if no drawing code changed, this host's \
          MuPDF build or libm draws differently from the one that approved them beyond the \
          tolerance: then approve them again only. {changed:?}"
@@ -1167,8 +1181,7 @@ fn a_real_drawing_change_fails_the_golden_comparison() {
     }
     // The composite without its image.
     let mut cases = golden_cases(dir.path());
-    let (name, width, mut page, _) = cases.swap_remove(6);
-    assert_eq!(name, "ink, image, template");
+    let (name, width, mut page, _) = cases.swap_remove(composite(&cases));
     page.images.clear();
     let d = distance(&draw(2, &page, width), &read_golden(&golden_file(name)));
     assert!(!within(d), "the image is part of the golden: {d:?}");
@@ -1181,8 +1194,7 @@ fn a_change_confined_to_a_few_hundred_pixels_fails_the_golden_comparison() {
     let dir = tempfile::tempdir().unwrap();
     let t = Thumbnailer::new(dir.path().join("thumbs"), 0);
     let mut cases = golden_cases(dir.path());
-    let (name, width, mut page, _) = cases.swap_remove(6);
-    assert_eq!(name, "ink, image, template");
+    let (name, width, mut page, _) = cases.swap_remove(composite(&cases));
     page.images = vec![(page.images[0].0, Arc::from(small_png_with(5, 16)))];
     let img = t
         .make(

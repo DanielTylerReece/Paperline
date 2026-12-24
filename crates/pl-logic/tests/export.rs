@@ -672,7 +672,7 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
     .remove(0);
     no_asset.files.retain(|(name, _)| !name.ends_with(".png"));
     let mut hidden = rig::notebook_with_rms(976, vec![hidden_template_rm()]);
-    rename_template(&mut hidden, "P Cornell");
+    rename_template(&mut hidden, "P Isometric");
     let cases = [
         (
             "a built-in",
@@ -682,7 +682,7 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
         ("Blank", on_template(981, 1, "Blank"), Shortfall::Nothing),
         (
             "a built-in Paperline does not draw",
-            on_template(982, 1, "P Cornell"),
+            on_template(982, 1, "P Isometric"),
             Shortfall::TemplateLeftOut,
         ),
         (
@@ -717,6 +717,11 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
         ),
         ("an image without its file", no_asset, Shortfall::Incomplete),
         ("a hidden template layer", hidden, Shortfall::Nothing),
+        (
+            "a fixed form Paperline draws (G50)",
+            on_template(989, 1, "P Cornell"),
+            Shortfall::Nothing,
+        ),
     ];
     let mut docs = vec![drawn, text, broken, huge, empty];
     let templates = docs.len();

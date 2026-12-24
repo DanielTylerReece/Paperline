@@ -208,12 +208,18 @@ fn on_pdf(source: &[u8], page: &ExportPage, width: u32) -> RgbaImage {
 }
 
 /// Every golden case.
-const CASES: [&str; 14] = [
+const CASES: [&str; 20] = [
     "pen_matrix",
     "dense_20000",
     "template_lines_medium",
     "template_grid_margin_med",
     "template_dots_m",
+    "template_checklist",
+    "template_cornell",
+    "template_lined_heading",
+    "template_us_legal",
+    "template_dots_s_bottom",
+    "template_day",
     "pdf_text_annotated",
     "pdf_rotated_cropped_r0",
     "pdf_rotated_cropped_r90",

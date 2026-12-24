@@ -633,6 +633,16 @@ macro_rules! cases {
                 setup: (),
                 run: |unit: ()| { let () = unit; pl_render::template_draw::builtin_template("P Dots S", 1404.0, 1872.0) },
             }
+            // The densest fixed form (G50) at the note size: "P Dots S bottom", 1,056 dots.
+            builtin_template_dots_s_bottom => pl_render::template_draw::builtin_template {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::builtin_template("P Dots S bottom", 1404.0, 1872.0) },
+            }
+            // The fixed form with boxes (G50) at the note size: "P Checklist", 21 rules and 21 boxes.
+            builtin_template_checklist => pl_render::template_draw::builtin_template {
+                setup: (),
+                run: |unit: ()| { let () = unit; pl_render::template_draw::builtin_template("P Checklist", 1404.0, 1872.0) },
+            }
             template_names => pl_render::template_draw::template_names {
                 setup: (),
                 run: |unit: ()| { let () = unit; pl_render::template_draw::template_names() },
