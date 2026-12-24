@@ -169,10 +169,18 @@ TestCase {
     }
 
     // CA39: a page past pl-render's ink budget shows the partial-page notice (E11 `pagePartial`; the canvas seam
-    // stands in for a 24 MiB page).
+    // stands in for a 24 MiB page). G58: so does a page with an image the canvas cannot draw. The synthetic library's
+    // first notebook places on its first page an asset that is neither PNG nor JPEG (pl_format's fixture placeholder),
+    // so that page is partial, as its export is incomplete; the next page is whole.
     function test_partial_page_notice() {
         const notice = findChild(win.contentItem, "pagePartialText");
-        verify(!notice.visible);
+        verify(win.session.pageCount > 1);
+        win.session.goToPage(0);
+        tryCompare(win.session, "currentPage", 0);
+        tryVerify(() => notice.visible, 5000, "page 0's image is not drawn");
+        win.session.goToPage(1);
+        tryCompare(win.session, "currentPage", 1);
+        tryVerify(() => !notice.visible, 5000, "page 1 is whole");
         verify(Seams.canvas('{"pagePartial": true}'));
         tryVerify(() => notice.visible, 3000);
         compare(notice.text, "This page has more ink than Paperline draws at once; part of it is not shown");
