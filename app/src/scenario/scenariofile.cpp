@@ -91,9 +91,9 @@ Field text(const char *name, double lo, double hi, bool required = true)
     return {QString::fromLatin1(name), Kind::Text, required, lo, hi, {}, {}};
 }
 
-Field boolean(const char *name)
+Field boolean(const char *name, bool required = true)
 {
-    return {QString::fromLatin1(name), Kind::Boolean, true, 0, 0, {}, {}};
+    return {QString::fromLatin1(name), Kind::Boolean, required, 0, 0, {}, {}};
 }
 
 Field uuid(const char *name)
@@ -128,8 +128,9 @@ QList<Field> fieldsOf(Op op)
 {
     switch (op) {
     case Op::Pair:
+        // report_account: result.json names the paired account (the dev-account check, F4).
         return {choice("kind", "server kind", {QStringLiteral("rmfakecloud")}),
-            envName("server_env"), envName("code_env")};
+            envName("server_env"), envName("code_env"), boolean("report_account", false)};
     case Op::WaitMirror:
         return {integer("expect_docs", 0, 1000000, false)};
     case Op::WaitRows:
@@ -505,6 +506,13 @@ qint64 stepBudgetMs(const Step &step)
     default:
         return timeout;
     }
+}
+
+bool reportsAccount(const ScenarioFile &scenario)
+{
+    return std::any_of(scenario.steps.cbegin(), scenario.steps.cend(), [](const Step &step) {
+        return step.op == Op::Pair && step.fields.value(QLatin1String("report_account")).toBool();
+    });
 }
 
 } // namespace paperline::scenario

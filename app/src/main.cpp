@@ -337,6 +337,12 @@ int main(int argc, char *argv[])
         std::fputs("paperline: no scenario driver in this build\n", stderr);
         return 2;
     }
+#else
+    // Task F2c: --smoke exits 0 after one frame, which would end a scenario without its result.
+    if (smoke && scenario) {
+        std::fputs("paperline: scenario: --smoke and --scenario exclude each other\n", stderr);
+        return 2;
+    }
 #endif
     const QString dataRoot = parser.value(dataRootOption);
 
@@ -345,6 +351,14 @@ int main(int argc, char *argv[])
     // not answer, try once more to become the first before saying it is running.
     paperline::SingleInstance guard(paperline::SingleInstance::socketPath(dataRoot));
     bool first = guard.listen();
+#ifdef PAPERLINE_HAS_SCENARIO
+    // Task F2c: a scenario run's exit status is its result, so it neither raises the other
+    // instance (exit 0 with no result.json) nor waits on the "already running" notice.
+    if (!first && scenario) {
+        std::fputs("paperline: scenario: another instance holds this data root\n", stderr);
+        return 2;
+    }
+#endif
     if (!first) {
         if (guard.notifyRunning(2000)) {
             return EXIT_SUCCESS; // the first instance raises its window
@@ -449,6 +463,14 @@ int main(int argc, char *argv[])
         }
         QObject::connect(&app, &QCoreApplication::aboutToQuit, &windows, &WindowManager::saveAll);
         result = QGuiApplication::exec();
+#ifdef PAPERLINE_HAS_SCENARIO
+        // Task F2c: the app quit before the scenario ended (its window closed, Quit): the result
+        // says so and the run exits 3, never 0 without a result.json.
+        if (runner && !runner->isOver()) {
+            runner->abort(QStringLiteral("scenario: the app quit before the scenario ended"));
+            result = 3;
+        }
+#endif
         // F2a: no frame follows; everything marked so far is written before the teardown (2 s in
         // all). A flush that fails (a write error such as a full disk, or a writer that does not
         // answer) leaves an incomplete file: said on stderr, without the path.

@@ -107,6 +107,9 @@ add_dependencies(tst_portaltheme paperline)
 paperline_qt_test(tst_perfmarks GPU)              # F2a
 paperline_qt_test(tst_perfmarks_bench BENCH)      # F2a
 paperline_qt_test(tst_scenariofile)               # F2c
+# tst_scenariofile also runs the app itself (a scenario run on a data root another instance holds).
+target_compile_definitions(tst_scenariofile PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
+add_dependencies(tst_scenariofile paperline)
 paperline_qt_test(tst_scenariofile_bench BENCH)   # F2c
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when

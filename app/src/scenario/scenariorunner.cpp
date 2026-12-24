@@ -11,6 +11,7 @@
 #include "pl_bridge/src/settings.cxxqt.h"
 #include "pl_bridge/src/sync_status.cxxqt.h"
 #include "scenario/inputsynth.h"
+#include "scenario/invoke.h"
 #include "scenario/procsample.h"
 #include "windows.h"
 
@@ -22,6 +23,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QMetaMethod>
 #include <QtCore/QMetaObject>
+#include <QtCore/QMetaProperty>
 #include <QtCore/QSaveFile>
 #include <QtCore/QVariant>
 #include <QtCore/QtEnvironmentVariables>
@@ -47,10 +49,6 @@ constexpr qint64 kWatchdogSlackMs = 60000;
 constexpr qint64 kMirrorQuietMs = 2000;
 // wait_thumbs: no newer thumbs_drawn for this long.
 constexpr quint64 kThumbsQuietNs = 500'000'000;
-// find: settled when no page scan showed within this long of the call.
-constexpr qint64 kFindQuietMs = 500;
-// wait_sharp: a view sharp before the step counts once no viewport mark came for this long.
-constexpr quint64 kSharpQuietNs = 1'000'000'000;
 constexpr quint32 kFlushMs = 2000;
 constexpr int kExitOk = 0;
 constexpr int kExitFailed = 3;
@@ -96,23 +94,11 @@ qint64 number(const QJsonObject &f, const char *key)
     return f.value(QLatin1String(key)).toInteger();
 }
 
-// Calls `object`'s invokable `name` (its QML-visible name, contract C7) on this thread; false when
-// there is no such method with that many parameters. QMetaMethod::invoke compares the arguments'
-// types, not spellings (QVariantList is QList<QVariant>).
-template <typename... Args> bool call(QObject *object, const char *name, Args &&...arguments)
+// The marks clock reading of a mark's latest occurrence.
+MarkTime markTime(PerfMarks::Mark mark)
 {
-    if (object == nullptr) {
-        return false;
-    }
-    const QMetaObject *meta = object->metaObject();
-    for (int i = 0; i < meta->methodCount(); ++i) {
-        const QMetaMethod method = meta->method(i);
-        if (method.methodType() != QMetaMethod::Signal && method.name() == name
-            && method.parameterCount() == static_cast<int>(sizeof...(Args))) {
-            return method.invoke(object, Qt::DirectConnection, std::forward<Args>(arguments)...);
-        }
-    }
-    return false;
+    const bridge::PerfLast last = bridge::perf_last(mark);
+    return {last.seen, last.t_ns};
 }
 
 bool isOpened(const QString &state)
@@ -171,6 +157,46 @@ QString n(qint64 value)
 
 } // namespace
 
+std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
+    MarkTime viewport, MarkTime viewportAny, quint64 nowNs)
+{
+    if (sharp.seen && sharp.tNs > sinceNs) {
+        return QString();
+    }
+    if (after != SharpAfter::Fling) {
+        return std::nullopt;
+    }
+    // The fling's quiet rule: the view was drawn sharp after its last change, and nothing changed
+    // it since the canvas settled.
+    const bool drawnSharp = sharp.seen && (!viewport.seen || sharp.tNs > viewport.tNs);
+    quint64 quietSince = sinceNs + kFlingSettleNs;
+    for (const MarkTime &mark : {viewport, viewportAny, sharp}) {
+        if (mark.seen) {
+            quietSince = std::max(quietSince, mark.tNs);
+        }
+    }
+    if (drawnSharp && nowNs > quietSince && nowNs - quietSince >= kSharpQuietNs) {
+        return QStringLiteral("sharp before the step");
+    }
+    return std::nullopt;
+}
+
+std::optional<QString> findVerdict(const FindProgress &progress)
+{
+    if (progress.scanning) {
+        return std::nullopt;
+    }
+    QString hits = QStringLiteral("hits ") + QString::number(progress.count);
+    if (progress.scanSeen || progress.count != progress.countBefore
+        || progress.index != progress.indexBefore) {
+        return hits;
+    }
+    if (progress.elapsedMs >= kFindNoEvidenceMs) {
+        return hits + QStringLiteral(", no scan seen");
+    }
+    return std::nullopt;
+}
+
 ScenarioRunner::ScenarioRunner(ScenarioFile scenario, QString outDir, BridgeInstances *bridge,
     QQuickWindow *libraryWindow, QObject *parent)
     : QObject(parent)
@@ -225,6 +251,16 @@ void ScenarioRunner::start()
     }
     m_watchdog.start(timerMs(budget));
     QMetaObject::invokeMethod(this, [this] { runStep(0); }, Qt::QueuedConnection);
+}
+
+bool ScenarioRunner::isOver() const
+{
+    return m_over;
+}
+
+void ScenarioRunner::abort(const QString &error)
+{
+    failRun(error);
 }
 
 void ScenarioRunner::runStep(qsizetype index)
@@ -304,43 +340,9 @@ void ScenarioRunner::beginStep(const Step &step)
     case Op::OpenAll:
         beginOpenAll(step);
         return;
-    case Op::WaitSharp: {
-        if (!needDocument()) {
-            return;
-        }
-        // Newer than this step's start; right after an `open`, newer than that step's start: its
-        // first sharp frame may come before the open step sees the state it waits for.
-        const bool afterOpen
-            = m_index > 0 && m_scenario.steps.at(m_index - 1).op == Op::Open && m_openBegin != 0;
-        const quint64 since = afterOpen ? m_openBegin : m_stepBegin;
-        // A view that was drawn sharp after its last change and has not changed since gets no newer
-        // sharp frame (a pan over tiles already held: the plan stays, so no epoch begins, CA104):
-        // once no viewport, viewport_any or viewport_sharp mark came for kSharpQuietNs, after the
-        // canvas settled (about 200 ms after the last input), that counts, as "sharp before the
-        // step".
-        wait(
-            [since] {
-                const bridge::PerfLast sharp = bridge::perf_last(PerfMarks::ViewportSharp);
-                if (sharp.seen && sharp.t_ns > since) {
-                    return Poll::ok();
-                }
-                const bridge::PerfLast view = bridge::perf_last(PerfMarks::Viewport);
-                const bridge::PerfLast any = bridge::perf_last(PerfMarks::ViewportAny);
-                quint64 quietSince = since;
-                for (const bridge::PerfLast &mark : {view, any, sharp}) {
-                    if (mark.seen) {
-                        quietSince = std::max<quint64>(quietSince, mark.t_ns);
-                    }
-                }
-                const quint64 now = bridge::perf_now_ns();
-                const bool drawnSharp = sharp.seen && (!view.seen || sharp.t_ns > view.t_ns);
-                return drawnSharp && now > quietSince && now - quietSince >= kSharpQuietNs
-                    ? Poll::ok(QStringLiteral("sharp before the step"))
-                    : Poll::pending();
-            },
-            step.timeoutMs);
+    case Op::WaitSharp:
+        beginWaitSharp(step);
         return;
-    }
     case Op::PageTurns:
         beginPageTurns(step);
         return;
@@ -394,8 +396,10 @@ void ScenarioRunner::beginStep(const Step &step)
         succeed();
         return;
     case Op::Unpair:
-        if (!call(m_sync, "unpair", Q_ARG(bool, f.value(QLatin1String("delete_cache")).toBool()))) {
-            fail(QStringLiteral("SyncStatus.unpair is missing"));
+        if (const QString why
+            = invoke(m_sync, "unpair", f.value(QLatin1String("delete_cache")).toBool());
+            !why.isEmpty()) {
+            fail(why);
             return;
         }
         wait([this] { return flag(m_sync, "paired") ? Poll::pending() : Poll::ok(); },
@@ -423,9 +427,12 @@ void ScenarioRunner::beginPair(const Step &step)
         fail(codeEnv + QStringLiteral(" is not set"));
         return;
     }
-    if (!call(m_pairing, "setServer", Q_ARG(QString, field(f, "kind")), Q_ARG(QString, url))
-        || !call(m_pairing, "probe")) {
-        fail(QStringLiteral("PairingController.setServer or probe is missing"));
+    if (const QString why = invoke(m_pairing, "setServer", field(f, "kind"), url); !why.isEmpty()) {
+        fail(why);
+        return;
+    }
+    if (const QString why = invoke(m_pairing, "probe"); !why.isEmpty()) {
+        fail(why);
         return;
     }
     // probe() shows "probing" before it returns, so an earlier probe's state is never read.
@@ -441,8 +448,8 @@ void ScenarioRunner::beginPair(const Step &step)
                     return Poll::failed(QStringLiteral("probeState ") + probe + QStringLiteral(" (")
                         + text(m_pairing, "probeMessage") + QLatin1Char(')'));
                 }
-                if (!call(m_pairing, "pair", Q_ARG(QString, code))) {
-                    return Poll::failed(QStringLiteral("PairingController.pair is missing"));
+                if (const QString why = invoke(m_pairing, "pair", code); !why.isEmpty()) {
+                    return Poll::failed(why);
                 }
                 *pairing = true;
                 return Poll::pending();
@@ -515,8 +522,8 @@ void ScenarioRunner::beginOpen(
     }
     m_openBegin = m_stepBegin;
     PerfMarks::mark(PerfMarks::OpenRequested, row);
-    if (!call(m_library, "activate", Q_ARG(int, row))) {
-        fail(QStringLiteral("LibraryModel.activate is missing"));
+    if (const QString why = invoke(m_library, "activate", row); !why.isEmpty()) {
+        fail(why);
         return;
     }
     // With a password, a protected document is opened with it and must become ready.
@@ -535,7 +542,10 @@ void ScenarioRunner::beginOpen(
             }
             if (!password.isEmpty() && state == QLatin1String("needsPassword")) {
                 if (!*submitted) {
-                    call(session, "submitPassword", Q_ARG(QString, password));
+                    if (const QString why = invoke(session, "submitPassword", password);
+                        !why.isEmpty()) {
+                        return Poll::failed(why);
+                    }
                     *submitted = true;
                     return Poll::pending();
                 }
@@ -604,7 +614,9 @@ void ScenarioRunner::beginOpenAll(const Step &step)
                         return Poll::failed(where + QStringLiteral(": not in the model"));
                     }
                     PerfMarks::mark(PerfMarks::OpenRequested, row);
-                    call(m_library, "activate", Q_ARG(int, row));
+                    if (const QString why = invoke(m_library, "activate", row); !why.isEmpty()) {
+                        return Poll::failed(why);
+                    }
                     walk->requested = true;
                     walk->closing = false;
                     walk->submitted = false;
@@ -637,7 +649,10 @@ void ScenarioRunner::beginOpenAll(const Step &step)
                 }
                 if (!password.isEmpty() && state == QLatin1String("needsPassword")) {
                     if (!walk->submitted) {
-                        call(session, "submitPassword", Q_ARG(QString, password));
+                        if (const QString why = invoke(session, "submitPassword", password);
+                            !why.isEmpty()) {
+                            return Poll::failed(why);
+                        }
                         walk->submitted = true;
                         return Poll::pending();
                     }
@@ -721,7 +736,9 @@ void ScenarioRunner::beginPageTurns(const Step &step)
                     const int target = integer(session, "currentPage") + 1;
                     turns->markedNs = bridge::perf_now_ns();
                     PerfMarks::mark(PerfMarks::PageTurn, target);
-                    call(session, "goToPage", Q_ARG(int, target));
+                    if (const QString why = invoke(session, "goToPage", target); !why.isEmpty()) {
+                        return Poll::failed(why);
+                    }
                     if (integer(session, "currentPage") != target) {
                         return Poll::failed(QStringLiteral("currentPage did not change") + which);
                     }
@@ -768,7 +785,10 @@ void ScenarioRunner::beginJump(const Step &step)
     }
     const quint64 markedNs = bridge::perf_now_ns();
     PerfMarks::mark(PerfMarks::PageTurn, target);
-    call(session, "goToPage", Q_ARG(int, target));
+    if (const QString why = invoke(session, "goToPage", target); !why.isEmpty()) {
+        fail(why);
+        return;
+    }
     wait(
         [markedNs] {
             const bridge::PerfLast sharp = bridge::perf_last(PerfMarks::ViewportSharp);
@@ -805,6 +825,11 @@ void ScenarioRunner::beginGesture(const Step &step)
             return;
         }
         m_gesture = nullptr;
+        // done() comes straight from the step that marked gesture_end: that mark is the latest
+        // (only the driver marks it). A wait_sharp after this step counts sharp frames newer than
+        // it.
+        const MarkTime end = markTime(PerfMarks::GestureEnd);
+        m_gestureEnd = end.seen ? end.tNs : bridge::perf_now_ns();
         if (zoom) {
             m_zoomInput = input;
         }
@@ -833,10 +858,10 @@ void ScenarioRunner::beginExport(const QStringList &docs, const Step &step)
     m_exportOk = false;
     m_exportMessage.clear();
     // finished may come before start returns (a refused request).
-    if (!call(m_exporter, "start", Q_ARG(QStringList, docs), Q_ARG(QString, field(f, "format")),
-            Q_ARG(QVariantList, QVariantList()), Q_ARG(QString, field(f, "dest")),
-            Q_ARG(int, static_cast<int>(number(f, "dpi"))), Q_ARG(bool, false))) {
-        fail(QStringLiteral("ExportController.start is missing"));
+    if (const QString why = invoke(m_exporter, "start", docs, field(f, "format"), QVariantList(),
+            field(f, "dest"), static_cast<int>(number(f, "dpi")), false);
+        !why.isEmpty()) {
+        fail(why);
         return;
     }
     wait(
@@ -886,18 +911,21 @@ void ScenarioRunner::beginTabletBackup(const Step &step)
         return;
     }
     // E3's keys; SettingsModel.set refuses any other.
-    call(m_settings, "set", Q_ARG(QString, QStringLiteral("tablet.address")),
-        Q_ARG(QVariant, QVariant(address)));
-    call(m_settings, "set", Q_ARG(QString, QStringLiteral("tablet.backup_dir")),
-        Q_ARG(QVariant, QVariant(field(f, "dest"))));
+    for (const auto &[key, value] : {std::pair{QStringLiteral("tablet.address"), address},
+             std::pair{QStringLiteral("tablet.backup_dir"), field(f, "dest")}}) {
+        if (const QString why = invoke(m_settings, "set", key, QVariant(value)); !why.isEmpty()) {
+            fail(why);
+            return;
+        }
+    }
     if (text(m_settings, "tabletAddress") != address) {
         fail(QStringLiteral("settings refused tablet.address"));
         return;
     }
     m_backupDone = false;
     m_backupOk = false;
-    if (!call(m_device, "check")) {
-        fail(QStringLiteral("DeviceController.check is missing"));
+    if (const QString why = invoke(m_device, "check"); !why.isEmpty()) {
+        fail(why);
         return;
     }
     struct Flow
@@ -916,19 +944,27 @@ void ScenarioRunner::beginTabletBackup(const Step &step)
                     return Poll::failed(QStringLiteral("ssh hostKeyChanged"));
                 }
                 if (ssh == QLatin1String("hostKeyUnknown")) {
-                    call(m_device, "acceptHostKey");
+                    if (const QString why = invoke(m_device, "acceptHostKey"); !why.isEmpty()) {
+                        return Poll::failed(why);
+                    }
                 } else if (ssh != QLatin1String("reachable")
                     && ssh != QLatin1String("authNeeded")) {
                     return Poll::pending();
                 }
-                call(m_device, "setPassword", Q_ARG(QString, password));
-                call(m_device, "check");
+                if (const QString why = invoke(m_device, "setPassword", password); !why.isEmpty()) {
+                    return Poll::failed(why);
+                }
+                if (const QString why = invoke(m_device, "check"); !why.isEmpty()) {
+                    return Poll::failed(why);
+                }
                 flow->before = text(m_device, "ssh");
                 flow->stage = 1;
                 return Poll::pending();
             case 1:
                 if (ssh == QLatin1String("reachable")) {
-                    call(m_device, "backup");
+                    if (const QString why = invoke(m_device, "backup"); !why.isEmpty()) {
+                        return Poll::failed(why);
+                    }
                     flow->stage = 2;
                     return Poll::pending();
                 }
@@ -964,33 +1000,80 @@ void ScenarioRunner::beginFind(const Step &step)
         return;
     }
     const QString doc = m_current;
-    call(sessionOf(doc), "find", Q_ARG(QString, field(step.fields, "text")),
-        Q_ARG(bool, step.fields.value(QLatin1String("page_only")).toBool()));
-    // The search runs on the session's thread, so findScanning may still read "" from before it
-    // started: done once a page scan showed and ended, or when none showed within 500 ms (a
-    // search that scans no page answers within one view update).
-    struct Scan
-    {
-        bool seen = false;
-        QElapsedTimer since;
-    };
-    auto scan = std::make_shared<Scan>();
-    scan->since.start();
+    QObject *session = sessionOf(doc);
+    // The values before the call, and every findScanning change from it on (a scan that shows and
+    // ends between two polls still counts): the evidence findVerdict needs.
+    const int countBefore = integer(session, "findCount");
+    const int indexBefore = integer(session, "findIndex");
+    m_findScanSeen = false;
+    m_findSession = session;
+    const QMetaObject *meta = session->metaObject();
+    const int property = meta->indexOfProperty("findScanning");
+    const int slot = metaObject()->indexOfSlot("findScanningChanged()");
+    if (property >= 0 && meta->property(property).hasNotifySignal() && slot >= 0) {
+        m_findWatch = connect(
+            session, meta->property(property).notifySignal(), this, metaObject()->method(slot));
+    }
+    if (const QString why = invoke(session, "find", field(step.fields, "text"),
+            step.fields.value(QLatin1String("page_only")).toBool());
+        !why.isEmpty()) {
+        fail(why);
+        return;
+    }
+    auto since = std::make_shared<QElapsedTimer>();
+    since->start();
     wait(
-        [this, doc, scan] {
-            const QObject *session = sessionOf(doc);
-            if (session == nullptr) {
+        [this, doc, since, countBefore, indexBefore] {
+            const QObject *now = sessionOf(doc);
+            if (now == nullptr) {
                 return Poll::failed(QStringLiteral("no open document"));
             }
-            if (!text(session, "findScanning").isEmpty()) {
-                scan->seen = true;
-                return Poll::pending();
-            }
-            return scan->seen || scan->since.elapsed() >= kFindQuietMs
-                ? Poll::ok(QStringLiteral("hits ") + n(integer(session, "findCount")))
-                : Poll::pending();
+            FindProgress progress;
+            progress.scanning = !text(now, "findScanning").isEmpty();
+            m_findScanSeen = m_findScanSeen || progress.scanning;
+            progress.scanSeen = m_findScanSeen;
+            progress.countBefore = countBefore;
+            progress.indexBefore = indexBefore;
+            progress.count = integer(now, "findCount");
+            progress.index = integer(now, "findIndex");
+            progress.elapsedMs = since->elapsed();
+            const std::optional<QString> verdict = findVerdict(progress);
+            return verdict ? Poll::ok(*verdict) : Poll::pending();
         },
         step.timeoutMs, [] { return QStringLiteral("still scanning"); });
+}
+
+void ScenarioRunner::findScanningChanged()
+{
+    if (!m_findSession.isNull() && !text(m_findSession.data(), "findScanning").isEmpty()) {
+        m_findScanSeen = true;
+    }
+}
+
+void ScenarioRunner::beginWaitSharp(const Step &step)
+{
+    if (!needDocument()) {
+        return;
+    }
+    // What counts as the sharp frame depends on the step before (sharpVerdict, F2c review I1).
+    const Op previous = m_index > 0 ? m_scenario.steps.at(m_index - 1).op : Op::Quit;
+    SharpAfter after = SharpAfter::Other;
+    quint64 since = m_stepBegin;
+    if (previous == Op::Open && m_openBegin != 0) {
+        after = SharpAfter::Open;
+        since = m_openBegin;
+    } else if ((previous == Op::Zoom || previous == Op::Fling) && m_gestureEnd != 0) {
+        after = previous == Op::Zoom ? SharpAfter::Zoom : SharpAfter::Fling;
+        since = m_gestureEnd;
+    }
+    wait(
+        [after, since] {
+            const std::optional<QString> verdict = sharpVerdict(after, since,
+                markTime(PerfMarks::ViewportSharp), markTime(PerfMarks::Viewport),
+                markTime(PerfMarks::ViewportAny), bridge::perf_now_ns());
+            return verdict ? Poll::ok(*verdict) : Poll::pending();
+        },
+        step.timeoutMs);
 }
 
 void ScenarioRunner::succeed(const QString &detail)
@@ -1097,6 +1180,10 @@ void ScenarioRunner::stopWaiting()
         m_gesture->deleteLater();
         m_gesture = nullptr;
     }
+    if (m_findWatch) {
+        disconnect(m_findWatch);
+    }
+    m_findSession = nullptr;
 }
 
 bool ScenarioRunner::needDocument()
@@ -1135,7 +1222,10 @@ bool ScenarioRunner::writeResult() const
         m_ok ? QJsonValue(QJsonValue::Null) : QJsonValue(static_cast<qint64>(m_failedStep)));
     result.insert(QStringLiteral("error"), m_error);
     result.insert(QStringLiteral("device_id"), fromRust(bridge::seam_device_id()));
-    result.insert(QStringLiteral("account"), fromRust(bridge::seam_account_id()));
+    // Only for the dev-account check (a `pair` step with report_account), never on other runs.
+    if (reportsAccount(m_scenario)) {
+        result.insert(QStringLiteral("account"), fromRust(bridge::seam_account_id()));
+    }
     const bridge::TransportCountsPod counts = bridge::seam_transport_counts();
     result.insert(QStringLiteral("transport"),
         QJsonObject{

@@ -77,4 +77,8 @@ const char *opName(Op op);
 // timeout, or what its op runs for (idle, page turns, gestures) when that is longer.
 qint64 stepBudgetMs(const Step &step);
 
+// True when a `pair` step asks for the dev-account check ("report_account": true, F4): only then
+// does result.json carry `account`.
+bool reportsAccount(const ScenarioFile &scenario);
+
 } // namespace paperline::scenario

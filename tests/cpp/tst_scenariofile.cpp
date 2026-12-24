@@ -7,17 +7,25 @@
 // - Input synthesis on a probe item standing in for the canvas, frames emitted by hand: a fling
 //   sends ScrollBegin, updates that add up to its pixels exactly and ScrollEnd, one per frame;
 //   nothing happens between frames, and gesture_end comes from the frame step that sends the last
-//   event, after that frame's deferred marks (the P8 ordering rule, F2a review); a pinch zooms to
-//   its target; Ctrl+wheel takes over when the pinch never reaches the item; a gesture that cannot
-//   reach its target ends with done(false).
+//   event, after that frame's deferred marks (the P8 ordering rule, F2a review); the frames come
+//   from another thread, as the threaded render loop emits them, and every event still arrives on
+//   the GUI thread (the queued connection); a pinch zooms to its target; Ctrl+wheel takes over when
+//   the pinch never reaches the item; a gesture that cannot reach its target ends with done(false).
+// - wait_sharp's and find's verdicts on synthetic marks and values (F2c review I1, I2).
+// - invoke(): the overload with the arguments' types, or a clear reason (review M4).
 // - The runner, in this process against the test core's bridge objects: result.json, a failed step
-//   (exit 3, the remaining steps not run), quit, the end of the list and a wait's timeout.
+//   (exit 3, the remaining steps not run), quit, the end of the list, a wait's timeout, an aborted
+//   run, and `account` only for the dev-account check (review M7).
+// - The app itself (PAPERLINE_APP_BINARY): a scenario run on a data root another instance holds
+//   exits 2 with no result.json, whether that instance answers or not (review M3).
 #include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "scenario/inputsynth.h"
+#include "scenario/invoke.h"
 #include "scenario/procsample.h"
 #include "scenario/scenariofile.h"
 #include "scenario/scenariorunner.h"
+#include "singleinstance.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
@@ -25,9 +33,12 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QList>
+#include <QtCore/QProcess>
+#include <QtCore/QProcessEnvironment>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QSet>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QThread>
 #include <QtCore/QUuid>
 #include <QtGui/QWheelEvent>
 #include <QtQuick/QQuickItem>
@@ -41,6 +52,14 @@
 #include <optional>
 
 #include "test_main.h"
+
+// QCOMPARE's text for a verdict (sharpVerdict, findVerdict): the detail, or <pending>.
+namespace QTest {
+template <> inline char *toString(const std::optional<QString> &verdict)
+{
+    return verdict ? QTest::toString(*verdict) : qstrdup("<pending>");
+}
+} // namespace QTest
 
 using namespace paperline::scenario;
 using paperline::PerfMarks;
@@ -159,6 +178,9 @@ const QList<OpCase> &opCases()
     static const QList<OpCase> cases = {
         {R"({"op":"pair","kind":"rmfakecloud","server_env":"PL_SERVER","code_env":"PL_CODE"})",
             {"kind", "server_env", "code_env"}},
+        {R"({"op":"pair","kind":"rmfakecloud","server_env":"PL_SERVER","code_env":"PL_CODE",)"
+         R"("report_account":true})",
+            {"kind", "server_env", "code_env"}},
         {R"({"op":"wait_mirror"})", {}},
         {R"({"op":"wait_mirror","expect_docs":15})", {}},
         {R"({"op":"wait_first_frame"})", {}},
@@ -256,6 +278,7 @@ public:
         Qt::NativeGestureType gesture = Qt::BeginNativeGesture;
         qreal value = 0.0;
         int frame = -1;
+        QThread *thread = nullptr; // the thread the event was delivered on
     };
 
     explicit Probe(Mode mode)
@@ -291,6 +314,7 @@ protected:
         s.angle = event->angleDelta();
         s.modifiers = event->modifiers();
         s.frame = s_frame;
+        s.thread = QThread::currentThread();
         m_seen.append(s);
         if (m_mode == Mode::Scroll && !s.pixel.isNull()) {
             paperline::bridge::perf_mark(PerfMarks::Viewport, 1000);
@@ -311,6 +335,7 @@ protected:
         s.gesture = g->gestureType();
         s.value = g->value();
         s.frame = s_frame;
+        s.thread = QThread::currentThread();
         m_seen.append(s);
         if (m_mode != Mode::Pinch) {
             event->ignore();
@@ -350,9 +375,52 @@ struct Stage
         emit window.frameSwapped();
         QCoreApplication::processEvents();
     }
+    // The same from another thread, as Qt's threaded render loop emits frameSwapped on its render
+    // thread: PerfMarks' handler runs there inside the emit; the gesture's step must still run on
+    // the GUI thread (its queued connection), after the thread is done.
+    void frameFromRenderThread()
+    {
+        ++s_frame;
+        const std::unique_ptr<QThread> render(
+            QThread::create([this] { emit window.frameSwapped(); }));
+        render->start();
+        render->wait();
+        QCoreApplication::processEvents();
+    }
     QQuickWindow window;
     Probe probe;
 };
+
+// invoke()'s target: overloads of one name, a slot, a signal, the bridge's list types.
+class Callee : public QObject
+{
+    Q_OBJECT
+public:
+    QString last;
+    Q_INVOKABLE void take(int value)
+    {
+        last = QStringLiteral("int ") + QString::number(value);
+    }
+    Q_INVOKABLE void take(const QString &value)
+    {
+        last = QStringLiteral("text ") + value;
+    }
+    Q_INVOKABLE void start(const QStringList &docs, const QVariantList &pages, bool keep)
+    {
+        last = QStringLiteral("start ") + QString::number(docs.size()) + u' '
+            + QString::number(pages.size()) + (keep ? QStringLiteral(" keep") : QString());
+    }
+public slots:
+    void poke()
+    {
+        last = QStringLiteral("poke");
+    }
+signals:
+    void rang();
+};
+
+// Milliseconds on the marks clock (nanoseconds).
+constexpr quint64 kMs = 1'000'000;
 
 } // namespace
 
@@ -360,6 +428,7 @@ class TstScenarioFile : public QObject
 {
     Q_OBJECT
     QTemporaryDir m_dir;
+    QTemporaryDir m_runtime; // $XDG_RUNTIME_DIR for the single-instance slots
     QString m_marks;
 
     // Runs `json` in this process; the exit code and result.json.
@@ -546,6 +615,9 @@ private slots:
         QTest::newRow("env name") << wrap(
             R"({"op": "pair", "kind": "rmfakecloud", "server_env": "A B", "code_env": "B"})")
                                   << "step 0: server_env must name an environment variable";
+        QTest::newRow("report_account") << wrap(
+            R"({"op": "pair", "kind": "rmfakecloud", "server_env": "A", "code_env": "B", "report_account": 1})")
+                                        << "step 0: report_account must be true or false";
         QTest::newRow("empty label") << wrap(R"({"op": "sample_proc", "label": ""})")
                                      << "step 0: label must be 1..64 characters";
         QTest::newRow("empty find") << wrap(R"({"op": "find", "text": "", "page_only": true})")
@@ -682,10 +754,11 @@ private slots:
         QSignalSpy done(gesture.get(), &Gesture::done);
         QCOMPARE(gesture->inputUsed(), QStringLiteral("wheel"));
         // Every frame carries a deferred mark, as the canvas queues viewport_sharp during a sync.
+        // Every frame is emitted from another thread, as the threaded render loop does (review M2).
         int frames = 0;
         while (stage.probe.sumY() < 600 && frames < 1000) {
             PerfMarks::markAtNextSwap(&stage.window, PerfMarks::ViewportSharp, 5000 + frames);
-            stage.frame();
+            stage.frameFromRenderThread();
             ++frames;
             QTest::qWait(8);
         }
@@ -699,7 +772,7 @@ private slots:
         QVERIFY(!endBefore.seen || endBefore.t_ns < began);
         // The next frame sends ScrollEnd and marks gesture_end.
         PerfMarks::markAtNextSwap(&stage.window, PerfMarks::ViewportSharp, 5000 + frames);
-        stage.frame();
+        stage.frameFromRenderThread();
         const int last = frames;
         QCOMPARE(done.size(), 1);
         QCOMPARE(done.at(0).at(0).toBool(), true);
@@ -720,6 +793,11 @@ private slots:
             QVERIFY(seen.at(i).pixel.y() < 0); // downwards
             QCOMPARE(seen.at(i).pixel.x(), 0);
             QVERIFY(seen.at(i).frame > seen.at(i - 1).frame);
+        }
+        // Input only ever on the GUI thread: the step runs from the queued frameSwapped connection,
+        // never inside the render thread's emit.
+        for (const Probe::Seen &s : seen) {
+            QCOMPARE(s.thread, QCoreApplication::instance()->thread());
         }
 
         // The marks file (QStringList::indexOf takes whole-string matches): gesture_begin after the
@@ -880,7 +958,8 @@ private slots:
         QVERIFY(!proc.at(0).toObject().value("threads").toArray().isEmpty());
         const QString device = r.value("device_id").toString();
         QVERIFY2(!QUuid::fromString(device).isNull(), qPrintable(device));
-        QCOMPARE(r.value("account").toString(QStringLiteral("x")), QString());
+        // No pair step asked for the dev-account check, so no account (review M7).
+        QVERIFY(!r.contains("account"));
         const QJsonObject transport = r.value("transport").toObject();
         for (const char *key : {"get", "post_token", "ws_upgrade", "other"}) {
             QVERIFY2(transport.contains(QLatin1String(key)), key);
@@ -931,6 +1010,268 @@ private slots:
         QCOMPARE(r.value("failed_step").toInt(-1), 0);
         const QString error = r.value("error").toString();
         QVERIFY2(error.startsWith(QLatin1String("wait_rows: timeout (rows ")), qPrintable(error));
+    }
+
+    void anAbortedRunWritesItsResultAndExits3()
+    {
+        QString error;
+        std::optional<ScenarioFile> scenario = parseScenario(
+            wrap(R"({"op": "sample_proc", "label": "a"}, {"op": "idle", "seconds": 30},)"
+                 R"({"op": "quit"})"),
+            &error);
+        QVERIFY2(scenario.has_value(), qPrintable(error));
+        QTemporaryDir out;
+        QQuickWindow library;
+        ScenarioRunner runner(
+            *std::move(scenario), out.path(), TestCore::current()->instances(), &library);
+        QSignalSpy finished(&runner, &ScenarioRunner::finished);
+        const quint64 began = paperline::bridge::perf_now_ns();
+        runner.start();
+        // Into the idle step (its step mark).
+        QTRY_VERIFY_WITH_TIMEOUT(paperline::bridge::perf_last(PerfMarks::Step).t_ns > began
+                && paperline::bridge::perf_last(PerfMarks::Step).arg == 1,
+            10000);
+        QVERIFY(!runner.isOver());
+        QVERIFY(finished.isEmpty());
+        runner.abort(QStringLiteral("scenario: the app quit before the scenario ended"));
+        QVERIFY(runner.isOver());
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.at(0).at(0).toInt(), 3);
+        runner.abort(QStringLiteral("again"));
+        QCOMPARE(finished.size(), 1);
+        QFile file(out.filePath(QStringLiteral("result.json")));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject r = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(r.value("ok").toBool(true), false);
+        QCOMPARE(r.value("failed_step").toInt(-1), 1);
+        QCOMPARE(r.value("error").toString(),
+            QStringLiteral("scenario: the app quit before the scenario ended"));
+        const QJsonArray steps = r.value("steps").toArray();
+        QCOMPARE(steps.size(), 2);
+        QCOMPARE(steps.at(0).toObject().value("ok").toBool(), true);
+        QCOMPARE(steps.at(1).toObject().value("op").toString(), QStringLiteral("idle"));
+        QCOMPARE(steps.at(1).toObject().value("ok").toBool(true), false);
+    }
+
+    // --- the dev-account check (review M7)
+
+    void theAccountIsWrittenOnlyForTheDevAccountCheck()
+    {
+        qunsetenv("PL_F2C_UNSET_SERVER");
+        const QByteArray asked
+            = wrap(R"({"op": "pair", "kind": "rmfakecloud", "server_env": "PL_F2C_UNSET_SERVER",)"
+                   R"( "code_env": "PL_F2C_UNSET_CODE", "report_account": true})");
+        const QByteArray notAsked
+            = wrap(R"({"op": "pair", "kind": "rmfakecloud", "server_env": "PL_F2C_UNSET_SERVER",)"
+                   R"( "code_env": "PL_F2C_UNSET_CODE", "report_account": false})");
+        QString error;
+        QVERIFY(reportsAccount(*parseScenario(asked, &error)));
+        QVERIFY(!reportsAccount(*parseScenario(notAsked, &error)));
+        QVERIFY(!reportsAccount(*parseScenario(QByteArray(kPrepare), &error)));
+        int exit = -1;
+        QJsonObject r;
+        QVERIFY(run(asked, &exit, &r));
+        QCOMPARE(exit, 3);
+        QCOMPARE(
+            r.value("error").toString(), QStringLiteral("pair: PL_F2C_UNSET_SERVER is not set"));
+        QVERIFY(r.contains("account"));
+        QCOMPARE(r.value("account").toString(QStringLiteral("x")), QString()); // never paired
+        QVERIFY(run(notAsked, &exit, &r));
+        QCOMPARE(exit, 3);
+        QVERIFY(!r.contains("account"));
+    }
+
+    // --- wait_sharp (review I1), on synthetic marks
+
+    void afterAZoomOnlyASharpFrameAfterGestureEndCounts()
+    {
+        const quint64 end = 10'000 * kMs; // the zoom's gesture_end
+        // The last pinch frame drew the kept level sharp just before gesture_end; then nothing for
+        // a minute (the settle's new epoch still loading the new level's tiles).
+        const MarkTime viewport{true, end - 20 * kMs};
+        const MarkTime sharp{true, end - 10 * kMs};
+        for (const quint64 now : {end + 1, end + 1200 * kMs, end + 5000 * kMs, end + 60000 * kMs}) {
+            QVERIFY2(!sharpVerdict(SharpAfter::Zoom, end, sharp, viewport, {}, now),
+                qPrintable(QString::number(now - end)));
+        }
+        // The settle's epoch draws its sharp frame: that one counts.
+        const MarkTime settled{true, end + 700 * kMs};
+        QCOMPARE(sharpVerdict(SharpAfter::Zoom, end, settled, viewport, {}, end + 701 * kMs),
+            std::optional<QString>(QString()));
+    }
+
+    void afterAFlingAViewAlreadySharpCountsOnceQuietAfterTheSettle()
+    {
+        const quint64 end = 10'000 * kMs; // the fling's gesture_end
+        const MarkTime viewport{true, end - 20 * kMs};
+        const MarkTime sharp{true, end - 10 * kMs};
+        const std::optional<QString> before(QStringLiteral("sharp before the step"));
+        // The settle (200 ms after gesture_end) and a quiet second after it.
+        QVERIFY(!sharpVerdict(SharpAfter::Fling, end, sharp, viewport, {}, end + 1199 * kMs));
+        QCOMPARE(
+            sharpVerdict(SharpAfter::Fling, end, sharp, viewport, {}, end + 1200 * kMs), before);
+        // A sharp frame after gesture_end counts at once, as after a zoom.
+        QCOMPARE(sharpVerdict(SharpAfter::Fling, end, MarkTime{true, end + 300 * kMs}, viewport, {},
+                     end + 301 * kMs),
+            std::optional<QString>(QString()));
+        // A view that changed after its last sharp frame never counts by the quiet rule.
+        const MarkTime moved{true, end - 5 * kMs};
+        QVERIFY(!sharpVerdict(SharpAfter::Fling, end, sharp, moved, {}, end + 60000 * kMs));
+        // A mark after the settle starts the quiet second again.
+        const MarkTime lateAny{true, end + 900 * kMs};
+        QVERIFY(!sharpVerdict(SharpAfter::Fling, end, sharp, viewport, lateAny, end + 1899 * kMs));
+        QCOMPARE(sharpVerdict(SharpAfter::Fling, end, sharp, viewport, lateAny, end + 1900 * kMs),
+            before);
+        // No sharp frame at all: pending.
+        QVERIFY(!sharpVerdict(SharpAfter::Fling, end, {}, viewport, {}, end + 60000 * kMs));
+    }
+
+    void otherwiseOnlyANewerSharpFrameCounts()
+    {
+        const quint64 since = 10'000 * kMs; // the step's start, or the open step's
+        const MarkTime viewport{true, since - 20 * kMs};
+        const MarkTime older{true, since - 10 * kMs};
+        for (const SharpAfter after : {SharpAfter::Other, SharpAfter::Open}) {
+            QVERIFY(!sharpVerdict(after, since, older, viewport, {}, since + 60000 * kMs));
+            QCOMPARE(sharpVerdict(after, since, MarkTime{true, since + 1}, viewport, {}, since + 2),
+                std::optional<QString>(QString()));
+        }
+    }
+
+    // --- find (review I2)
+
+    void findIsDoneOnAScanThatShowedAndEnded()
+    {
+        FindProgress p;
+        p.scanSeen = true;
+        p.scanning = true;
+        p.count = 5;
+        QVERIFY(!findVerdict(p)); // still scanning
+        p.scanning = false;
+        QCOMPARE(findVerdict(p), std::optional<QString>(QStringLiteral("hits 5")));
+        // A scan that found what the search before found counts too.
+        FindProgress same;
+        same.scanSeen = true;
+        same.countBefore = 3;
+        same.count = 3;
+        QCOMPARE(findVerdict(same), std::optional<QString>(QStringLiteral("hits 3")));
+    }
+
+    void findIsDoneOnChangedCountsWithoutAScan()
+    {
+        FindProgress count;
+        count.count = 4;
+        QCOMPARE(findVerdict(count), std::optional<QString>(QStringLiteral("hits 4")));
+        FindProgress index;
+        index.countBefore = 3;
+        index.count = 3;
+        index.indexBefore = 2;
+        QCOMPARE(findVerdict(index), std::optional<QString>(QStringLiteral("hits 3")));
+    }
+
+    void findWithoutEvidenceWaitsTwoSecondsAndSaysSo()
+    {
+        QCOMPARE(kFindNoEvidenceMs, qint64(2000)); // the session's FIND_RESEND_EVERY
+        FindProgress p;
+        p.countBefore = 2;
+        p.count = 2;
+        p.indexBefore = 1;
+        p.index = 1;
+        for (const qint64 ms : {0, 500, 1999}) {
+            p.elapsedMs = ms;
+            QVERIFY2(!findVerdict(p), qPrintable(QString::number(ms)));
+        }
+        p.elapsedMs = 2000;
+        QCOMPARE(findVerdict(p), std::optional<QString>(QStringLiteral("hits 2, no scan seen")));
+    }
+
+    // --- invoke (review M4)
+
+    void invokeCallsTheOverloadWithTheArgumentsTypes()
+    {
+        Callee callee;
+        QCOMPARE(invoke(&callee, "take", 7), QString());
+        QCOMPARE(callee.last, QStringLiteral("int 7"));
+        QCOMPARE(invoke(&callee, "take", QStringLiteral("x")), QString());
+        QCOMPARE(callee.last, QStringLiteral("text x"));
+        QCOMPARE(invoke(&callee, "start", QStringList{QStringLiteral("a"), QStringLiteral("b")},
+                     QVariantList(), true),
+            QString());
+        QCOMPARE(callee.last, QStringLiteral("start 2 0 keep"));
+        QCOMPARE(invoke(&callee, "poke"), QString());
+        QCOMPARE(callee.last, QStringLiteral("poke"));
+    }
+
+    void invokeSaysWhyItCalledNothing()
+    {
+        Callee callee;
+        QCOMPARE(
+            invoke(&callee, "take", true), QStringLiteral("Callee.take takes other arguments"));
+        QCOMPARE(invoke(&callee, "take"), QStringLiteral("Callee.take takes other arguments"));
+        QCOMPARE(invoke(&callee, "start", QStringList(), QVariantList(), 1),
+            QStringLiteral("Callee.start takes other arguments"));
+        QCOMPARE(invoke(&callee, "gone"), QStringLiteral("Callee.gone is missing"));
+        QCOMPARE(invoke(&callee, "rang"), QStringLiteral("Callee.rang is missing")); // a signal
+        QCOMPARE(invoke(static_cast<QObject *>(nullptr), "take", 1),
+            QStringLiteral("no object for take"));
+        QVERIFY(callee.last.isEmpty());
+    }
+
+    // --- the app on a held data root (review M3)
+
+    void aScenarioRunOnAHeldDataRootExits2_data()
+    {
+        QTest::addColumn<bool>("answer");
+        QTest::newRow("the other instance answers") << true;
+        QTest::newRow("the other instance is silent") << false;
+    }
+    void aScenarioRunOnAHeldDataRootExits2()
+    {
+        QFETCH(bool, answer);
+        QVERIFY(m_runtime.isValid());
+        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(m_runtime.path()));
+        QTemporaryDir root;
+        QTemporaryDir work;
+        paperline::SingleInstance held(paperline::SingleInstance::socketPath(root.path()));
+        QVERIFY(held.listen());
+        const QString scenario = work.filePath(QStringLiteral("held.json"));
+        {
+            QFile file(scenario);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write(wrap(R"({"op": "quit"})")) > 0);
+        }
+        const QString out = work.filePath(QStringLiteral("out"));
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtime.path());
+        env.insert(QStringLiteral("XDG_CACHE_HOME"), work.filePath(QStringLiteral("cache")));
+        env.remove(QStringLiteral("PAPERLINE_PERF_MARKS")); // this test's own marks file
+        QProcess app;
+        app.setProcessEnvironment(env);
+        app.setProcessChannelMode(QProcess::MergedChannels);
+        app.start(QStringLiteral(PAPERLINE_APP_BINARY),
+            {QStringLiteral("--data-root"), root.path(), QStringLiteral("--scenario"), scenario,
+                QStringLiteral("--scenario-out"), out});
+        bool ended = false;
+        if (answer) {
+            // This event loop serves `held`, so the launch's probe is answered.
+            QSignalSpy finished(&app, &QProcess::finished);
+            ended = finished.wait(30000) || !finished.isEmpty();
+        } else {
+            ended = app.waitForFinished(30000); // nothing serves `held`
+        }
+        if (!ended) {
+            app.kill();
+            app.waitForFinished(5000);
+        }
+        const QByteArray output = app.readAll();
+        QVERIFY2(ended, output.constData()); // it never waits on the "already running" notice
+        QCOMPARE(app.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(app.exitCode() == 2, output.constData());
+        QVERIFY2(output.contains("paperline: scenario: another instance holds this data root"),
+            output.constData());
+        QVERIFY(!QFile::exists(out + QStringLiteral("/result.json")));
     }
 };
 

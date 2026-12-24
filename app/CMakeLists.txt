@@ -61,7 +61,7 @@ if(PAPERLINE_TEST_SEAMS)
   target_sources(paperline_ui PRIVATE
     src/scenario/scenariofile.h src/scenario/scenariofile.cpp src/scenario/scenariorunner.h
     src/scenario/scenariorunner.cpp src/scenario/inputsynth.h src/scenario/inputsynth.cpp
-    src/scenario/procsample.h src/scenario/procsample.cpp)
+    src/scenario/procsample.h src/scenario/procsample.cpp src/scenario/invoke.h)
   target_compile_definitions(paperline_ui PUBLIC PAPERLINE_HAS_SCENARIO=1)
 endif()
 

@@ -3,13 +3,16 @@
 // zoom fed into a real window one event per frame, through the window's own event delivery, so
 // the measured path is the product's own (PageCanvas -> CanvasInput, E13).
 //
-// - Pacing: one step per frame of the window, on `frameSwapped` queued to the GUI thread; each step
-//   asks the window for the next frame. The gesture marks `gesture_begin` as it sends its first
-//   event and `gesture_end` in the step that sends its last one, so `gesture_end` always comes from
-//   a frameSwapped-driven step, after that frame's deferred marks were written (PerfMarks writes
-//   them in its own frameSwapped handler, connected when the window was attached): P8, the first
-//   `viewport_sharp` after `gesture_end`, never reads a frame drawn before the gesture ended
-//   (F2a review, CA104).
+// - Pacing: one step per frame of the window, on `frameSwapped` queued to the GUI thread (the
+//   threaded render loop emits it on the render thread; input is only ever sent from the GUI
+//   thread); each step asks the window for the next frame. The gesture marks `gesture_begin` as it
+//   sends its first event and `gesture_end` in the step that sends its last one, after that frame's
+//   deferred marks were written (PerfMarks writes them in its own frameSwapped handler, connected
+//   when the window was attached): P8, the first `viewport_sharp` after `gesture_end`, never reads
+//   a frame drawn before the gesture ended (F2a review, CA104). That holds for every gesture that
+//   ends on a frame, reached or not. One that runs out of time ends from its deadline timer instead
+//   (timedOut: `gesture_end` between frames, done(false)); that step fails and the run exits 3, so
+//   perf-report (F2d) ignores the gesture pair of a failed step.
 // - Fling: touchpad wheel events at the window's centre, ScrollBegin (no delta), ScrollUpdate...,
 //   ScrollEnd (no delta). The delta follows the ease-out curve in time (delta proportional to
 //   (1 - t)^2, t = elapsed / duration): each update sends the curve's progress since the previous
