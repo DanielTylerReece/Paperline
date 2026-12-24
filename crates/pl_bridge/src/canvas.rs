@@ -2335,9 +2335,12 @@ const PAGE_IMAGE_PIXELS: u64 = 1 << 26;
 /// raster leaves it out and marks the page partial (`undrawable`, G58), as its export says
 /// `incomplete` (CA85 rule 8); one past the budget or the per-image cap marks the page partial too
 /// (`over_budget`). Both are found anew by every job and the final publish replaces the page's
-/// last, so a page published again with every image drawn is whole again. The budget is spent anew
-/// by every job, so an asset left out is tried again as soon as a job runs without what crowded it
-/// out (a layer hidden, an earlier asset gone or undecodable). Returns the decodes run.
+/// last, so a page published again with every image drawn is whole again; the publishes before it
+/// keep the flags of the page's last publish too, so the page does not show whole while the job
+/// reaches an asset left out again (a zoom or a layer shown runs the page's job again). The budget
+/// is spent anew by every job, so an asset left out is tried again as soon as a job runs without
+/// what crowded it out (a layer hidden, an earlier asset gone or undecodable). Returns the decodes
+/// run.
 fn publish_images<B: AsRef<[u8]>>(
     shared: &Shared,
     epoch: u64,
@@ -2351,6 +2354,12 @@ fn publish_images<B: AsRef<[u8]>>(
     let mut used = 0_u64;
     let mut over = false;
     let mut undrawable = false;
+    // The page's flags as last published, which the publishes before the final one keep (G58):
+    // the "incomplete" chip does not blink off while an asset left out decodes again.
+    let (was_over, was_undrawable) = lock(&shared.images)
+        .as_ref()
+        .filter(|i| i.page == page)
+        .map_or((false, false), |i| (i.over_budget, i.undrawable));
     let mut decodes = 0;
     // The ids of the last publish: one that would list the same images again is skipped.
     let mut last: Option<Vec<u64>> = None;
@@ -2400,7 +2409,12 @@ fn publish_images<B: AsRef<[u8]>>(
             .cloned()
             .collect();
         if shared.ink_epoch.load(Ordering::Acquire) != epoch
-            || !publish(ready, over, undrawable, &mut last)
+            || !publish(
+                ready,
+                over || was_over,
+                undrawable || was_undrawable,
+                &mut last,
+            )
         {
             return decodes;
         }
@@ -2424,8 +2438,8 @@ fn publish_images<B: AsRef<[u8]>>(
             DecodedAsset::NotAnImage => undrawable = true,
         }
     }
-    // The final publish says which images the page keeps, and carries `over` and `undrawable`
-    // whatever was published before.
+    // The final publish says which images the page keeps, and carries this job's `over` and
+    // `undrawable` whatever was published before.
     last = None;
     publish(out, over, undrawable, &mut last);
     decodes
