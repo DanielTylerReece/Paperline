@@ -18,6 +18,8 @@
 # and tst_qml, is on the gated list or the excluded list below, each exclusion with its reason. One on neither list, a
 # listed one that was not built, or a stale slot exclusion fails the gate (exit 2), so a new bench file is never left
 # out silently. Single slots can be excluded by QTest function name (C++: the slot; QML: <TestCase name>::<function>).
+# Every slot exclusion is checked against its executable's functions before anything runs, whichever executables
+# run (an excluded executable's too), and every baseline row must belong to a gated executable (Task G74).
 #
 # How: each executable runs under `valgrind --tool=callgrind` directly, in QTest's Callgrind child mode
 # (-callgrindchild), as QTest's own -callgrind would re-run it. QuickTest never re-runs itself under Valgrind
@@ -39,10 +41,12 @@
 # tst_thumbprovider_bench's bucket 71 then 226, tst_singleinstance_bench +29 %, tst_portaltheme_bench +20 %. Work a
 # slot hands to another thread is therefore not counted.
 # One baseline line per measurement: test, slot (QTest's name, with its data tag), instruction reads per iteration. A
-# slot removed on purpose leaves the baseline in the same commit. Both modes print the largest relative change, either
-# way, from the baseline rows of the executables that ran (so two runs show how far they agree).
+# slot removed on purpose, and an executable renamed, removed or excluded, leaves the baseline in the same commit.
+# Both modes print the largest relative change, either way, from the baseline rows of the executables that ran (so two
+# runs show how far they agree).
 # Exit 0 ok or written, 1 regressions or missing slots, 2 cannot run: no valgrind, a failed configure or build, an
-# executable on neither list, a run that failed under Callgrind.
+# executable on neither list, a stale slot exclusion, a baseline row of an executable that is not gated, a run that
+# failed under Callgrind.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=${PL_BUILD_REL:-$HOME/.cache/paperline/build-rel}
@@ -163,6 +167,75 @@ done
 for name in "$@"; do
   is_gated "$name" || { echo "cpp-bench-gate: $name is not a gated executable" >&2; bad=1; }
 done
+
+# The ENVIRONMENT ctest gives <test>, one entry per line, from the build's tests/CTestTestfile.cmake.
+test_env() { # <test>
+  local file="$build/tests/CTestTestfile.cmake" lines
+  lines=$(grep -F "set_tests_properties(\"$1\" PROPERTIES " "$file") || {
+    echo "cpp-bench-gate: $file sets no properties for $1" >&2
+    return 1
+  }
+  if [[ "$lines" == *ENVIRONMENT_MODIFICATION* ]] || ! [[ "$lines" =~ \ ENVIRONMENT\ \"([^\"\\]*)\" ]]; then
+    echo "cpp-bench-gate: cannot read the ENVIRONMENT of $1 in $file" >&2
+    return 1
+  fi
+  tr ';' '\n' <<<"${BASH_REMATCH[1]}"
+}
+# Every function <test> can run, one per line: tst_qml's benchmark_* functions as `<TestCase name>::<function>`
+# (`cargo xtask qml-benchmarks` reads them from tests/qml; QuickTest has no -functions list), a C++ executable's
+# slots (its -functions list, in the environment ctest gives it). An empty list is an error.
+list_functions() { # <test>
+  local name=$1 all env_lines
+  local -a entries
+  if [[ "$name" == tst_qml ]]; then
+    all=$(cd "$root" && cargo xtask qml-benchmarks) || return 1
+    [[ -n "$all" ]] || { echo "cpp-bench-gate: no benchmark_* function in tests/qml" >&2; return 1; }
+  else
+    env_lines=$(test_env "$name") || return 1
+    mapfile -t entries <<<"$env_lines"
+    all=$(env "${entries[@]}" "${path[$name]}" -functions 2>/dev/null | sed -n 's/()$//p') \
+      || { echo "cpp-bench-gate: $name -functions failed" >&2; return 1; }
+    [[ -n "$all" ]] || { echo "cpp-bench-gate: $name -functions listed no function" >&2; return 1; }
+  fi
+  printf '%s\n' "$all"
+}
+# Every slot exclusion names a function of its executable, whichever executables this run measures (E17 re-review
+# N1): an excluded executable's exclusions (tst_qml's) and those of a gated one that a split run leaves out are
+# checked here too, before anything runs. Each listed, built executable with an exclusion is read once.
+declare -A functions=() unreadable=()
+for key in "${!excluded_slots[@]}"; do
+  owner=${key%% *}
+  # Not built, or on neither list: reported above.
+  if [[ -z "${path[$owner]+set}" ]] || { ! is_gated "$owner" && [[ -z "${excluded[$owner]+set}" ]]; }; then
+    continue
+  fi
+  if [[ -z "${functions[$owner]+set}" && -z "${unreadable[$owner]+set}" ]]; then
+    if listed=$(list_functions "$owner"); then
+      functions[$owner]=$listed
+    else
+      echo "cpp-bench-gate: cannot list the functions of $owner to check its slot exclusions" >&2
+      unreadable[$owner]=1
+      bad=1
+    fi
+  fi
+  [[ -n "${functions[$owner]+set}" ]] || continue
+  grep -qxF -- "${key#* }" <<<"${functions[$owner]}" \
+    || { echo "cpp-bench-gate: the slot exclusion '$key' names no function of $owner" >&2; bad=1; }
+done
+# Every baseline row belongs to a gated executable (E17 re-review N2), in both modes and in a split run: the rows of an
+# executable that is renamed, removed or excluded would stay in the file uncompared, and would be compared with old
+# numbers if it were gated again. They are deleted in the change that renames, removes or excludes it. The rows of a
+# gated executable that a split run leaves out stay as they are.
+if [[ -f "$baseline" ]]; then
+  while IFS=$'\t' read -r name count; do
+    echo "cpp-bench-gate: bench-baselines/cpp-callgrind.tsv has $count of '$name', which is not gated: delete" \
+      "them in the change that renames, removes or excludes it" >&2
+    bad=1
+  done < <(awk -F'\t' -v gated="${gated[*]}" '
+    BEGIN { n = split(gated, g, " "); for (i = 1; i <= n; i++) ok[g[i]] = 1 }
+    !/^#/ && NF > 0 && !($1 in ok) { rows[$1]++ }
+    END { for (t in rows) printf "%s\t%d %s\n", t, rows[t], rows[t] == 1 ? "row" : "rows" }' "$baseline" | LC_ALL=C sort)
+fi
 ((bad == 0)) || exit 2
 if (($# > 0)); then
   run=("$@")
@@ -183,45 +256,18 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 cd "$work"
 
-# The ENVIRONMENT ctest gives <test>, one entry per line, from the build's tests/CTestTestfile.cmake.
-test_env() { # <test>
-  local file="$build/tests/CTestTestfile.cmake" lines
-  lines=$(grep -F "set_tests_properties(\"$1\" PROPERTIES " "$file") || {
-    echo "cpp-bench-gate: $file sets no properties for $1" >&2
-    return 1
-  }
-  if [[ "$lines" == *ENVIRONMENT_MODIFICATION* ]] || ! [[ "$lines" =~ \ ENVIRONMENT\ \"([^\"\\]*)\" ]]; then
-    echo "cpp-bench-gate: cannot read the ENVIRONMENT of $1 in $file" >&2
-    return 1
-  fi
-  tr ';' '\n' <<<"${BASH_REMATCH[1]}"
-}
 # The functions to name on the command line of <test>, one per line: tst_qml's benchmark_* functions, a C++
-# executable's slots when it has an excluded slot (else none: it runs whole), without the excluded ones. Uses the
-# global env_entries.
-functions_of() { # <test> <executable>
-  local name=$1 exe=$2 all="" function key own=0
-  for key in "${!excluded_slots[@]}"; do
-    [[ "${key%% *}" == "$name" ]] && own=1
-  done
-  if [[ "$name" == tst_qml ]]; then
-    all=$(cd "$root" && cargo xtask qml-benchmarks) || return 1
-    [[ -n "$all" ]] || { echo "cpp-bench-gate: no benchmark_* function in tests/qml" >&2; return 1; }
-  elif ((own)); then
-    all=$(env "${env_entries[@]}" "$exe" -functions 2>/dev/null | sed -n 's/()$//p') || return 1
-  else
-    return 0
+# executable's slots when it has an excluded slot (else none: it runs whole), without the excluded ones. The checks
+# above read the list of every executable with an exclusion.
+functions_of() { # <test>
+  local name=$1 function
+  if [[ -z "${functions[$name]+set}" ]]; then
+    [[ "$name" == tst_qml ]] || return 0
+    functions[$name]=$(list_functions "$name") || return 1
   fi
-  for key in "${!excluded_slots[@]}"; do
-    [[ "${key%% *}" == "$name" ]] || continue
-    grep -qxF -- "${key#* }" <<<"$all" || {
-      echo "cpp-bench-gate: the slot exclusion '$key' names no function of $name" >&2
-      return 1
-    }
-  done
   while IFS= read -r function; do
     [[ -n "${excluded_slots["$name $function"]+set}" ]] || printf '%s\n' "$function"
-  done <<<"$all"
+  done <<<"${functions[$name]}"
 }
 # Each run writes QTest's plain log (for a failure) and its CSV log, whose benchmark rows are
 # `"<function>","<tag>","InstructionReads",<value>,<total>,<variance>,<iterations>`. Prints
@@ -245,7 +291,7 @@ for name in "${run[@]}"; do
   exe=${path[$name]}
   test_env "$name" >"$selected" || exit 2
   mapfile -t env_entries <"$selected"
-  functions_of "$name" "$exe" >"$selected" || exit 2
+  functions_of "$name" >"$selected" || exit 2
   mapfile -t args <"$selected"
   if [[ "$name" == tst_qml ]]; then
     ((${#args[@]} > 0)) || { echo "cpp-bench-gate: every benchmark of tst_qml is excluded" >&2; exit 2; }
