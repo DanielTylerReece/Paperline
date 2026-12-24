@@ -140,6 +140,21 @@ exit "$rc"
 ]=] scenario_smoke $<TARGET_FILE:paperline> ${CMAKE_CURRENT_SOURCE_DIR}/scenario/smoke.json)
 set_tests_properties(scenario_smoke PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "QT_QPA_PLATFORMTHEME=;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/scenario_smoke-cache;NO_PROXY=*,0.0.0.0/0,::/0;no_proxy=*,0.0.0.0/0,::/0")
+# Task F2c (review I3): the committed scenarios over a seam library, each checked against its .expect file by
+# tests/scenario/run.sh, as scenario_smoke runs (label gpu, exit 77 without a display): the library's ops (live-library),
+# a document's ops against the real canvas (live-document) and open's fail-fast (live-open-fails, whose TIMEOUT is
+# shorter than its open step's timeout).
+foreach(scenario IN ITEMS live-library live-document live-open-fails)
+  string(REPLACE "-" "_" scenario_test "scenario_${scenario}")
+  add_test(NAME ${scenario_test} COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scenario/run.sh $<TARGET_FILE:paperline>
+    ${CMAKE_CURRENT_SOURCE_DIR}/scenario/${scenario}.json ${CMAKE_CURRENT_SOURCE_DIR}/scenario/${scenario}.expect)
+  set(scenario_timeout 300)
+  if(scenario STREQUAL "live-open-fails")
+    set(scenario_timeout 120)
+  endif()
+  set_tests_properties(${scenario_test} PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT ${scenario_timeout}
+    ENVIRONMENT "QT_QPA_PLATFORMTHEME=;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/${scenario_test}-cache;NO_PROXY=*,0.0.0.0/0,::/0;no_proxy=*,0.0.0.0/0,::/0")
+endforeach()
 add_test(NAME fonts_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fonts.test.sh)
 
 # QML lint with zero warnings allowed (MaxWarnings=0 in the repository's .qmllint.ini). Nothing is listed by hand:
