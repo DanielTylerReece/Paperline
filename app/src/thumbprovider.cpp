@@ -19,8 +19,9 @@ constexpr std::uint32_t kMaxSide = 16384;
 
 // Posts `finished` once (queued: the engine connects to it only after requestImageResponse
 // returns). The caller holds state.mutex. Every path that finishes a response (image, error,
-// cancel) comes here once, so the performance marks count one finish per request (Task F2a),
-// after `finished` is posted, so the thumbs_drawn mark is armed behind it (F2a review m1).
+// cancel) comes here once, so the performance marks count one finish per request (Task F2a).
+// The count is posted after `finished`; Qt's pixmap reader handles `finished` on its own thread,
+// so thumbs_drawn can land up to about two frames before the thumbnail shows (F2a review).
 void postFinishedLocked(ThumbState &state)
 {
     if (state.finishedPosted) {

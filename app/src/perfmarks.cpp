@@ -230,10 +230,9 @@ void PerfMarks::thumbFinished()
     const qint64 delivered = g_thumbsDelivered.fetch_add(1, std::memory_order_relaxed) + 1;
     QCoreApplication *app = QCoreApplication::instance();
     if (g_thumbsInFlight.fetch_sub(1, std::memory_order_relaxed) == 1 && app != nullptr) {
-        // Posted after the response's finished() (ThumbnailProvider posts that first), so the GUI
-        // thread handles finished() before it arms the mark. Qt's pixmap reader may still hand
-        // the image to the item a little later, so the swap that carries the mark can come about
-        // a frame before the last thumbnail shows (F2d: P1b).
+        // Posted after the response's finished() (ThumbnailProvider posts that first). That
+        // orders the posts only: Qt's pixmap reader handles finished() on its own thread, so the
+        // mark can land up to about two frames before the last thumbnail shows (F2d: P1b).
         QMetaObject::invokeMethod(
             app, [delivered] { markAtNextSwapOf(0, ThumbsDrawn, delivered); },
             Qt::QueuedConnection);

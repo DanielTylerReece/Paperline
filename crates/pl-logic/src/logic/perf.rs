@@ -541,15 +541,17 @@ mod tests {
 
     #[test]
     fn flush_waits_at_most_its_timeout_in_total() {
-        // A writer that takes one record late, then never reads again: each stage of the flush
-        // has to wait for it. With one deadline the whole flush ends at the timeout.
+        // A writer that takes one record late (at 0.9 × the timeout), then never reads again:
+        // each stage of the flush has to wait for it. With one deadline the whole flush ends at
+        // the timeout; with a timeout per stage it took about 1.9 × the timeout. The bound leaves
+        // half a timeout for a loaded host (review round 2).
         let timeout = Duration::from_millis(1000);
         let (sink, queue) = PerfSink::detached(1);
         sink.mark(Mark::Step, 0);
         sink.mark(Mark::Step, 1); // dropped, so the flush first queues a `dropped` line
         let (stop_tx, stop_rx) = bounded::<()>(1);
         let reader = std::thread::spawn(move || {
-            std::thread::sleep(timeout * 6 / 10);
+            std::thread::sleep(timeout * 9 / 10);
             let _ = queue.recv();
             let _ = stop_rx.recv();
             drop(queue);
@@ -560,7 +562,7 @@ mod tests {
         stop_tx.send(()).unwrap();
         reader.join().unwrap();
         assert!(took >= timeout, "{took:?}");
-        assert!(took < timeout * 13 / 10, "{took:?}");
+        assert!(took < timeout * 15 / 10, "{took:?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // Task F2a: PerfMarks writes one first_frame mark, a frame record per swap of an attached window
 // with its sync, GUI and render times in their places, and marks deferred to the next swap (at
 // most 64 per window, the rest counted as dropped); perf_last reports the latest mark; every C++
-// mark code writes the Rust name; thumbs_drawn is armed behind the response's finished().
+// mark code writes the Rust name; the thumbs_drawn arm is posted after the response's finished().
 #include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "thumbprovider.h"
@@ -219,9 +219,11 @@ private slots:
 
     void thumbsDrawnIsArmedBehindTheResponsesFinished()
     {
-        // Review m1: the GUI thread handles the response's finished() before the call that arms
-        // thumbs_drawn. A bad id fails at once, on this thread, through the same path as a
-        // thumbnail drawn on a worker.
+        // Review m1: ThumbnailProvider posts the response's finished() before the call that arms
+        // thumbs_drawn. This pins the post order only: here the response lives on the GUI thread,
+        // while in the app Qt's pixmap reader handles finished() on its own thread, so the mark
+        // can land up to about two frames before the thumbnail shows. A bad id fails at once, on
+        // this thread, through the same path as a thumbnail drawn on a worker.
         ThumbnailProvider provider;
         CallOrder order;
         QCoreApplication::instance()->installEventFilter(&order);
