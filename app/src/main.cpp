@@ -42,6 +42,94 @@
 Q_IMPORT_QML_PLUGIN(PaperlinePlugin)
 Q_IMPORT_QML_PLUGIN(Paperline_StylePlugin)
 
+#ifdef PAPERLINE_HAS_SCENARIO
+// Task F2c: the scenario driver, in test-seams builds only (app/CMakeLists.txt).
+#include <memory>
+#include <optional>
+
+#include "scenario/scenariofile.h"
+#include "scenario/scenariorunner.h"
+
+namespace {
+// `--scenario <file> --scenario-out <dir>`, read from argv before anything else: the driver turns
+// the marks on before perf_init, and a usage error needs no display (no QGuiApplication yet). The
+// forms QCommandLineParser takes: `--name value` and `--name=value`, the last one counting;
+// `--data-root` takes the next word as its value; `--` ends the options. Prints the reason and
+// returns 2 when the run cannot start (the file and the directory are never printed), else 0, with
+// *scenario set when one was asked for; then PAPERLINE_PERF_MARKS names <dir>/marks.jsonl unless it
+// was set.
+int prepareScenario(int argc, char **argv,
+    std::optional<paperline::scenario::ScenarioFile> *scenario, QString *outDir)
+{
+    const auto refuse = [](const char *reason) {
+        std::fprintf(stderr, "paperline: scenario: %s\n", reason);
+        return 2;
+    };
+    const QByteArray fileEq("--scenario=");
+    const QByteArray dirEq("--scenario-out=");
+    bool asked = false;
+    QString file;
+    QString dir;
+    for (int i = 1; i < argc; ++i) {
+        const QByteArray arg(argv[i]);
+        if (arg == "--") {
+            break;
+        }
+        if (arg == "--data-root") {
+            ++i;
+        } else if (arg == "--scenario" || arg == "--scenario-out") {
+            if (i + 1 >= argc) {
+                return refuse(arg == "--scenario" ? "--scenario needs a file"
+                                                  : "--scenario-out needs a directory");
+            }
+            const QString value = QFile::decodeName(argv[++i]);
+            if (arg == "--scenario") {
+                file = value;
+            } else {
+                dir = value;
+            }
+            asked = true;
+        } else if (arg.startsWith(fileEq)) {
+            file = QFile::decodeName(arg.mid(fileEq.size()));
+            asked = true;
+        } else if (arg.startsWith(dirEq)) {
+            dir = QFile::decodeName(arg.mid(dirEq.size()));
+            asked = true;
+        }
+    }
+    if (!asked) {
+        return 0;
+    }
+    if (file.isEmpty()) {
+        return refuse("--scenario needs a file");
+    }
+    if (dir.isEmpty()) {
+        return refuse("--scenario-out needs a directory");
+    }
+    QFile in(file);
+    if (!in.open(QIODevice::ReadOnly)) {
+        return refuse("cannot read the file");
+    }
+    QString error;
+    std::optional<paperline::scenario::ScenarioFile> parsed = paperline::scenario::parseScenario(
+        in.read(paperline::scenario::kMaxFileBytes + 1), &error);
+    if (!parsed) {
+        return refuse(qPrintable(error));
+    }
+    if (!QDir().mkpath(dir)) {
+        return refuse("cannot create the output directory");
+    }
+    if (!qEnvironmentVariableIsSet("PAPERLINE_PERF_MARKS")) {
+        qputenv("PAPERLINE_PERF_MARKS",
+            QFile::encodeName(QDir(dir).filePath(QStringLiteral("marks.jsonl"))));
+    }
+    *scenario = std::move(parsed);
+    *outDir = std::move(dir);
+    return 0;
+}
+} // namespace
+#endif
+
 namespace {
 // --smoke (ctest app_smoke) fails once anything logs a warning, critical or fatal message: QML
 // (binding errors, console.warn, console.error) and C++ (qWarning, qCritical, the scene graph,
@@ -173,12 +261,26 @@ Window {
 
 int main(int argc, char *argv[])
 {
+#ifdef PAPERLINE_HAS_SCENARIO
+    // Task F2c: before perf_init and QGuiApplication (prepareScenario).
+    std::optional<paperline::scenario::ScenarioFile> scenario;
+    QString scenarioOut;
+    if (const int refused = prepareScenario(argc, argv, &scenario, &scenarioOut); refused != 0) {
+        return refused;
+    }
+#endif
     // Task F2a: the performance marks clock starts here, so `main` is time zero. Inert unless
     // PAPERLINE_PERF_MARKS names a file; one that cannot be created leaves the marks off.
     const bool perfOn = paperline::bridge::perf_init();
     if (qEnvironmentVariableIsSet("PAPERLINE_PERF_MARKS") && !perfOn) {
         std::fputs("paperline: PAPERLINE_PERF_MARKS: cannot create the file\n", stderr);
     }
+#ifdef PAPERLINE_HAS_SCENARIO
+    if (scenario && !perfOn) {
+        std::fputs("paperline: scenario: needs the performance marks\n", stderr);
+        return 2;
+    }
+#endif
     // G54: file and folder dialogs are the desktop's own, through the XDG desktop portal, unless
     // the user chose a platform theme or this is no desktop session (portaltheme.h). Qt picks the
     // theme while the QGuiApplication is constructed
@@ -230,10 +332,12 @@ int main(int argc, char *argv[])
     if (smoke) {
         previousMessageHandler = qInstallMessageHandler(smokeMessageHandler);
     }
+#ifndef PAPERLINE_HAS_SCENARIO
     if (parser.isSet(scenarioOption) || parser.isSet(scenarioOutOption)) {
         std::fputs("paperline: no scenario driver in this build\n", stderr);
         return 2;
     }
+#endif
     const QString dataRoot = parser.value(dataRootOption);
 
     // One Paperline per user and data root. An instance that is quitting still holds its socket
@@ -315,6 +419,23 @@ int main(int argc, char *argv[])
                 }
             }
         }
+#ifdef PAPERLINE_HAS_SCENARIO
+        // Task F2c: the scenario runs once the library window exists; its end is the exit status
+        // (0 every step passed, 3 one failed). Declared after the windows, so it goes first.
+        std::unique_ptr<paperline::scenario::ScenarioRunner> runner;
+        if (scenario) {
+            if (auto *library = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))) {
+                runner = std::make_unique<paperline::scenario::ScenarioRunner>(
+                    std::move(*scenario), scenarioOut, &instances, library);
+                QObject::connect(runner.get(), &paperline::scenario::ScenarioRunner::finished, &app,
+                    [](int code) { QCoreApplication::exit(code); });
+                runner->start();
+            } else {
+                std::fputs("paperline: scenario: the main window was not created\n", stderr);
+                queueExit(EXIT_FAILURE);
+            }
+        }
+#endif
         QObject::connect(&guard, &paperline::SingleInstance::raiseRequested, &engine, [&engine] {
             if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().value(0))) {
                 window->show();

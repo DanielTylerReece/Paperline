@@ -120,6 +120,23 @@ add_test(NAME app_smoke COMMAND paperline --smoke --data-root ${CMAKE_BINARY_DIR
 set_tests_properties(app_smoke PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/app_smoke-cache"
   TIMEOUT 60)
+# Task F2c: the scenario driver end to end (tests/scenario/smoke.json: the first frame, a seam library, its rows, a /proc
+# sample, an idle second, quit) in a private root, with app_smoke's environment but a real display: it draws real
+# frames only under scripts/test-gpu.sh (label gpu). A plain ctest has no display, and a shell test cannot QSKIP: exit 77
+# reports it skipped. The script gets the app and the scenario as $1 and $2 (a bracket argument: CMake expands nothing
+# in it); on failure it prints result.json (counts and states only).
+add_test(NAME scenario_smoke COMMAND sh -c [=[
+[ -n "$DISPLAY$WAYLAND_DISPLAY" ] || exit 77
+d=$(mktemp -d) || exit 1
+dbus-run-session -- "$1" --data-root "$d/root" --scenario "$2" --scenario-out "$d" &&
+  grep -q '"ok": *true' "$d/result.json" && grep -q '"m":"first_frame"' "$d/marks.jsonl"
+rc=$?
+[ "$rc" -eq 0 ] || cat "$d/result.json" 2>/dev/null
+rm -rf "$d"
+exit "$rc"
+]=] scenario_smoke $<TARGET_FILE:paperline> ${CMAKE_CURRENT_SOURCE_DIR}/scenario/smoke.json)
+set_tests_properties(scenario_smoke PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "QT_QPA_PLATFORMTHEME=;QT_FORCE_STDERR_LOGGING=1;PAPERLINE_FONT_DIR=${PAPERLINE_FONT_BUILD_DIR};XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-data/scenario_smoke-cache;NO_PROXY=*,0.0.0.0/0,::/0;no_proxy=*,0.0.0.0/0,::/0")
 add_test(NAME fonts_selftest COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/tests/fonts.test.sh)
 
 # QML lint with zero warnings allowed (MaxWarnings=0 in the repository's .qmllint.ini). Nothing is listed by hand:
