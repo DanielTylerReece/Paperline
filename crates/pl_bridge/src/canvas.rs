@@ -528,6 +528,10 @@ struct PageImages {
     /// An asset of a shown layer was left out: past the page's decoded-pixel budget or
     /// pl-render's per-image cap.
     over_budget: bool,
+    /// An asset of a shown layer cannot be drawn (G58): the document has no file for it, its blob
+    /// is not here, or it is neither PNG nor JPEG (G52) or does not decode. The page is partial,
+    /// as its export says `incomplete` (CA85 rule 8), until a publish draws every image.
+    undrawable: bool,
 }
 
 /// Everything the ink job prepared for one page: the ink, which of its layers show, the template
@@ -1662,7 +1666,7 @@ impl CanvasBackend {
             })
             || lock(&self.shared.images)
                 .as_ref()
-                .is_some_and(|i| i.page == page && i.over_budget);
+                .is_some_and(|i| i.page == page && (i.over_budget || i.undrawable));
         over_budget
             || app_core::seams::canvas_override()
                 .and_then(|v| v.get("pagePartial").and_then(serde_json::Value::as_bool))
@@ -2254,9 +2258,10 @@ fn export_layout_submit(
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread
 /// (an app_core pool: controller ruling 2026-12-08) and published as each decodes (review round
-/// 3). An asset's bytes are [`asset_bytes`] (the blob mapped, not copied); one that is not
-/// downloaded is left out until the next job. Images of the same page's previous publish keep
-/// their id (C++ keeps their texture), unless the GPU lost them since.
+/// 3). An asset's bytes are [`asset_bytes`] (the blob mapped, not copied); one the document has no
+/// file for, or whose blob is not here, is left out and the page is partial until a job finds it
+/// (G58). Images of the same page's previous publish keep their id (C++ keeps their texture),
+/// unless the GPU lost them since.
 fn resolve_images(
     shared: &Shared,
     core: &app_core::Core,
@@ -2319,17 +2324,20 @@ const PAGE_IMAGE_PIXELS: u64 = 1 << 26;
 
 /// Publishes `wanted` (z-order) as the page's images within [`PAGE_IMAGE_PIXELS`]: an asset of
 /// `previous` is kept (its pixels, or C++'s texture of them, still charged); another is read
-/// (`bytes_of`, `None` when not downloaded) and decoded with the budget left as its bound, so an
-/// asset past it is refused from its header. What is ready is published before each decode, and
-/// everything at the end; before each decode the job checks it is still current and stops when it
-/// is not (a page flipped past). Until that final publish every publish also lists the images of
-/// `previous` the walk has not kept (review round 4, I1): C++ deletes the texture of an image no
-/// longer listed, and a kept image's pixels are gone once uploaded, so leaving one out of even one
-/// publish (while an earlier asset decodes) would blank it until the page changes. An asset that
-/// does not decode is left out as the CPU raster leaves it out; one past the budget or the
-/// per-image cap marks the page partial. The budget is spent anew by every job, so an asset left
-/// out is tried again as soon as a job runs without what crowded it out (a layer hidden, an
-/// earlier asset gone or undecodable). Returns the decodes run.
+/// (`bytes_of`, `None` when it has no file or blob here) and decoded with the budget left as its
+/// bound, so an asset past it is refused from its header. What is ready is published before each
+/// decode, and everything at the end; before each decode the job checks it is still current and
+/// stops when it is not (a page flipped past). Until that final publish every publish also lists
+/// the images of `previous` the walk has not kept (review round 4, I1): C++ deletes the texture of
+/// an image no longer listed, and a kept image's pixels are gone once uploaded, so leaving one out
+/// of even one publish (while an earlier asset decodes) would blank it until the page changes. An
+/// asset without bytes, or that is neither PNG nor JPEG or does not decode, is left out as the CPU
+/// raster leaves it out and marks the page partial (`undrawable`, G58), as its export says
+/// `incomplete` (CA85 rule 8); one past the budget or the per-image cap marks the page partial too
+/// (`over_budget`). Both are found anew by every job and the final publish replaces the page's
+/// last, so a page published again with every image drawn is whole again. The budget is spent anew
+/// by every job, so an asset left out is tried again as soon as a job runs without what crowded it
+/// out (a layer hidden, an earlier asset gone or undecodable). Returns the decodes run.
 fn publish_images<B: AsRef<[u8]>>(
     shared: &Shared,
     epoch: u64,
@@ -2342,10 +2350,14 @@ fn publish_images<B: AsRef<[u8]>>(
     let mut out: Vec<Arc<FrameImage>> = Vec::with_capacity(wanted.len());
     let mut used = 0_u64;
     let mut over = false;
+    let mut undrawable = false;
     let mut decodes = 0;
     // The ids of the last publish: one that would list the same images again is skipped.
     let mut last: Option<Vec<u64>> = None;
-    let publish = |images: Vec<Arc<FrameImage>>, over: bool, last: &mut Option<Vec<u64>>| {
+    let publish = |images: Vec<Arc<FrameImage>>,
+                   over: bool,
+                   undrawable: bool,
+                   last: &mut Option<Vec<u64>>| {
         let ids: Vec<u64> = images.iter().map(|i| i.id).collect();
         if last.as_ref() == Some(&ids) {
             return true;
@@ -2356,6 +2368,7 @@ fn publish_images<B: AsRef<[u8]>>(
                 page,
                 images,
                 over_budget: over,
+                undrawable,
             },
             epoch,
         )
@@ -2371,6 +2384,8 @@ fn publish_images<B: AsRef<[u8]>>(
             continue;
         }
         let Some(bytes) = bytes_of(asset) else {
+            tracing::debug!("image asset has no file or blob here; not drawn");
+            undrawable = true;
             continue;
         };
         // What is ready shows now, beside the previous images not kept yet; a job that is no
@@ -2384,7 +2399,9 @@ fn publish_images<B: AsRef<[u8]>>(
             )
             .cloned()
             .collect();
-        if shared.ink_epoch.load(Ordering::Acquire) != epoch || !publish(ready, over, &mut last) {
+        if shared.ink_epoch.load(Ordering::Acquire) != epoch
+            || !publish(ready, over, undrawable, &mut last)
+        {
             return decodes;
         }
         decodes += 1;
@@ -2404,13 +2421,13 @@ fn publish_images<B: AsRef<[u8]>>(
                 );
                 over = true;
             }
-            DecodedAsset::NotAnImage => {}
+            DecodedAsset::NotAnImage => undrawable = true,
         }
     }
-    // The final publish says which images the page keeps, and carries `over` whatever was
-    // published before.
+    // The final publish says which images the page keeps, and carries `over` and `undrawable`
+    // whatever was published before.
     last = None;
-    publish(out, over, &mut last);
+    publish(out, over, undrawable, &mut last);
     decodes
 }
 
@@ -4175,7 +4192,8 @@ mod tests {
             PageImages {
                 page: 0,
                 images: Vec::new(),
-                over_budget: true
+                over_budget: true,
+                undrawable: false,
             },
             0
         ));
@@ -4185,7 +4203,8 @@ mod tests {
             PageImages {
                 page: 0,
                 images: Vec::new(),
-                over_budget: false
+                over_budget: false,
+                undrawable: false,
             },
             0
         ));
