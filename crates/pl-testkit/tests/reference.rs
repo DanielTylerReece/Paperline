@@ -56,12 +56,14 @@ fn the_manifest_and_scenarios_name_the_special_documents() {
     assert_eq!(m["documents"], 15);
     assert_eq!(m["special"]["pdf_long"], lib.special.pdf_long.0.to_string());
     let names: Vec<&str> = lib.scenarios().iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["prepare", "start", "interact", "mem", "idle"]);
-    let prepare = &lib.scenarios()[0].1;
-    assert_eq!(prepare["steps"][0]["op"], "pair");
-    assert_eq!(prepare["steps"][1]["op"], "wait_mirror");
-    assert_eq!(prepare["steps"][1]["expect_docs"], 15);
-    let interact = serde_json::to_string(&lib.scenarios()[2].1).unwrap();
+    assert_eq!(
+        names,
+        ["pair", "prepare", "start", "interact", "mem", "idle"]
+    );
+    let pair = &lib.scenarios()[0].1;
+    assert_eq!(pair["steps"][1]["op"], "wait_mirror");
+    assert_eq!(pair["steps"][1]["expect_docs"], 15);
+    let interact = serde_json::to_string(&lib.scenarios()[3].1).unwrap();
     for measure in ["\"P3\"", "\"P4\"", "\"P5\"", "\"P6\"", "\"P7\""] {
         assert!(interact.contains(measure), "interact measures {measure}");
     }
@@ -154,17 +156,57 @@ fn wait_mirror_expects_what_the_library_shows_at_the_root() {
     let (manifest, scenarios) =
         ReferenceLibrary::manifest_and_scenarios(Shape::Reference, REFERENCE_SEED);
     assert_eq!(manifest["documents"], 1004);
-    assert_eq!(scenarios[0].0, "prepare");
+    assert_eq!(scenarios[0].0, "pair");
     assert_eq!(scenarios[0].1["steps"][1]["op"], "wait_mirror");
     assert_eq!(scenarios[0].1["steps"][1]["expect_docs"], 948);
     // The small shape, counted here from the metadata.
     for seed in [3, REFERENCE_SEED] {
         let lib = ReferenceLibrary::build(Shape::Small, seed);
-        let prepare = &lib.scenarios()[0].1;
+        let pair = &lib.scenarios()[0].1;
         assert_eq!(
-            prepare["steps"][1]["expect_docs"],
+            pair["steps"][1]["expect_docs"],
             shown_at_root(&lib),
             "seed {seed}"
         );
+    }
+}
+
+/// The driver pairs through the pairing bridge, not first run's screens, so the main window stays on first run for the
+/// rest of that launch and nothing there asks for library thumbnails: CI's second `scenario-mem` run (run
+/// 51664680251) paired and mirrored, then timed out in `wait_thumbs` with "no thumbnails drawn". Pairing and the
+/// mirror are therefore a launch of their own that ends there; `prepare` starts paired, on the library screen, as
+/// every later launch does, and no other scenario pairs.
+#[test]
+fn pairing_is_a_launch_of_its_own_and_prepare_starts_paired() {
+    let ops = |scenario: &serde_json::Value| -> Vec<String> {
+        scenario["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["op"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for shape in [Shape::Small, Shape::Reference] {
+        let (_, scenarios) = ReferenceLibrary::manifest_and_scenarios(shape, REFERENCE_SEED);
+        assert_eq!(scenarios[0].0, "pair");
+        assert_eq!(
+            ops(&scenarios[0].1),
+            ["pair", "wait_mirror", "quit"],
+            "{shape:?}"
+        );
+        assert_eq!(scenarios[1].0, "prepare");
+        let prepare = ops(&scenarios[1].1);
+        assert_eq!(
+            prepare[..2],
+            ["wait_first_frame", "wait_thumbs"],
+            "{shape:?}"
+        );
+        assert_eq!(prepare.last().map(String::as_str), Some("quit"));
+        for (name, scenario) in &scenarios[1..] {
+            assert!(
+                !ops(scenario).iter().any(|op| op == "pair"),
+                "{shape:?}: {name} pairs"
+            );
+        }
     }
 }

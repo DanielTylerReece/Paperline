@@ -475,6 +475,7 @@ mod tests {
 
     fn ci_run(dir: &Path, peak_mib: u64) {
         write(dir, "run.toml", RUN_TOML);
+        launched(dir, "pair", &result(vec![]));
         launched(dir, "prepare", &result(vec![]));
         let idle = result(vec![
             proc_sample("p20", 60, 10, 5),
@@ -728,7 +729,7 @@ mod tests {
     #[test]
     fn a_failed_or_invalid_run_fails_an_asserted_check() {
         let incomplete = "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete\n";
-        let cases: [(&str, &str, &str, &str); 6] = [
+        let cases: [(&str, &str, &str, &str); 7] = [
             (
                 "mem-heaptrack/1/exit",
                 "3\n",
@@ -755,6 +756,7 @@ mod tests {
             ),
             ("mem/1/exit", "3\n", "mem/1: exit 3", "P21a"),
             ("prepare/exit", "2\n", "prepare: exit 2", ""),
+            ("pair/exit", "3\n", "pair: exit 3", ""),
         ];
         for (file, text, why, id) in cases {
             let tmp = tempfile::tempdir().unwrap();
@@ -826,10 +828,21 @@ mod tests {
         assert_eq!(code, 2, "{err}");
         assert!(
             err.contains(&format!(
-                "{d}/prepare: missing (every run starts from prepare, so an asserted check needs it)"
+                "{d}/prepare: missing (every run starts from pair and prepare, so an asserted check needs it)"
             )),
             "{err}"
         );
         assert_eq!(run(&args(&[d])).0, 0, "informational without --assert");
+
+        ci_run(dir, 300);
+        fs::remove_dir_all(dir.join("pair")).unwrap();
+        let (code, _, err) = run(&args(&[d, "--assert", "ci"]));
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains(&format!(
+                "{d}/pair: missing (every run starts from pair and prepare, so an asserted check needs it)"
+            )),
+            "{err}"
+        );
     }
 }
