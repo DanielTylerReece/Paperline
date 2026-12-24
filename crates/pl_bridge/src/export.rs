@@ -2679,7 +2679,7 @@ mod tests {
         };
         let (plain, planner, typed) = (
             page(117, false, "Blank"),
-            page(118, false, "P Cornell"),
+            page(118, false, "P Isometric"),
             page(119, true, "Blank"),
         );
         let missing = page(120, false, "Blank");

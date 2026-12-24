@@ -987,7 +987,7 @@ mod synthetic {
                 0xE151,
                 1,
                 &pl_format::fixtures::PageSpec {
-                    template: "P Cornell",
+                    template: "P Isometric",
                     ..spec
                 },
             ),
