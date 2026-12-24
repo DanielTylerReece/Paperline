@@ -14,6 +14,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -52,16 +53,20 @@ struct WindowState
 
 std::atomic<int> g_enabled{-1}; // -1 unknown, 0 off, 1 on
 std::mutex g_windowsMutex;
-std::vector<WindowState *> g_windows; // never freed: a handful per process, alive until exit
+// One per attached window, dropped when the window is destroyed: document windows open and close
+// all session long. ~QQuickWindow stops the window's render thread before ~QObject emits
+// destroyed(), so none of the window's handlers runs once it is dropped; the handlers and each
+// lookup also hold it, so dropping it never frees it under a thread that is using it.
+std::vector<std::shared_ptr<WindowState>> g_windows;
 std::atomic<qint64> g_busyNs{0};
 qint64 g_awakeAt = 0; // GUI thread only
 std::atomic<int> g_thumbsInFlight{0};
 std::atomic<qint64> g_thumbsDelivered{0};
 
-WindowState *stateFor(const QQuickWindow *window)
+std::shared_ptr<WindowState> stateFor(const QQuickWindow *window)
 {
     std::lock_guard lock(g_windowsMutex);
-    for (WindowState *s : g_windows) {
+    for (const std::shared_ptr<WindowState> &s : g_windows) {
         if (s->window == window) {
             return s;
         }
@@ -69,15 +74,23 @@ WindowState *stateFor(const QQuickWindow *window)
     return nullptr;
 }
 
-WindowState *stateForId(quint32 id)
+std::shared_ptr<WindowState> stateForId(quint32 id)
 {
     std::lock_guard lock(g_windowsMutex);
-    for (WindowState *s : g_windows) {
+    for (const std::shared_ptr<WindowState> &s : g_windows) {
         if (s->id == id && !s->window.isNull()) {
             return s;
         }
     }
     return nullptr;
+}
+
+// Its window is being destroyed (the QPointer already reads null).
+void forget(const WindowState *state)
+{
+    std::lock_guard lock(g_windowsMutex);
+    std::erase_if(
+        g_windows, [state](const std::shared_ptr<WindowState> &s) { return s.get() == state; });
 }
 
 // GUI-thread work: the time between the GUI thread's event dispatcher waking and going back to
@@ -143,13 +156,16 @@ void PerfMarks::attach(QQuickWindow *window, quint32 windowId)
         return;
     }
     installBusyClock();
-    auto *s = new WindowState;
+    auto s = std::make_shared<WindowState>();
     s->window = window;
     s->id = windowId;
     {
         std::lock_guard lock(g_windowsMutex);
         g_windows.push_back(s);
     }
+    // Qt emits destroyed() before it disconnects the window's handlers; the last of them to go
+    // frees the state.
+    QObject::connect(window, &QObject::destroyed, window, [state = s.get()] { forget(state); });
     // Render thread in Qt's threaded render loop, GUI thread in the basic one.
     QObject::connect(
         window, &QQuickWindow::beforeSynchronizing, window, [s] { s->syncBegin = nowNs(); },
@@ -187,7 +203,7 @@ void PerfMarks::attach(QQuickWindow *window, quint32 windowId)
 
 quint32 PerfMarks::windowId(const QQuickWindow *window)
 {
-    const WindowState *s = stateFor(window);
+    const std::shared_ptr<WindowState> s = stateFor(window);
     return s == nullptr ? UINT32_MAX : s->id;
 }
 
@@ -196,8 +212,8 @@ void PerfMarks::markAtNextSwap(QQuickWindow *window, Mark m, qint64 arg)
     if (!enabled()) {
         return;
     }
-    if (WindowState *s = stateFor(window)) {
-        queue(s, m, arg);
+    if (const std::shared_ptr<WindowState> s = stateFor(window)) {
+        queue(s.get(), m, arg);
     }
 }
 
@@ -206,8 +222,8 @@ void PerfMarks::markAtNextSwapOf(quint32 windowId, Mark m, qint64 arg)
     if (!enabled()) {
         return;
     }
-    if (WindowState *s = stateForId(windowId)) {
-        queue(s, m, arg);
+    if (const std::shared_ptr<WindowState> s = stateForId(windowId)) {
+        queue(s.get(), m, arg);
         // Nothing may be scheduled to draw: ask for the frame that carries the mark.
         if (QQuickWindow *w = s->window.data()) {
             QMetaObject::invokeMethod(w, &QQuickWindow::update, Qt::QueuedConnection);

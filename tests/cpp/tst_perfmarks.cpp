@@ -2,7 +2,8 @@
 // Task F2a: PerfMarks writes one first_frame mark, a frame record per swap of an attached window
 // with its sync, GUI and render times in their places, and marks deferred to the next swap (at
 // most 64 per window, the rest counted as dropped); perf_last reports the latest mark; every C++
-// mark code writes the Rust name; the thumbs_drawn arm is posted after the response's finished().
+// mark code writes the Rust name; the thumbs_drawn arm is posted after the response's finished();
+// what attach() keeps for a window is freed with the window (G84).
 #include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "thumbprovider.h"
@@ -17,6 +18,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
+#include <memory>
 #include <thread>
 
 #include "test_main.h"
@@ -192,6 +195,41 @@ private slots:
             const QByteArray line = "\"m\":\"step\",\"a\":" + QByteArray::number(7000 + i) + '}';
             QVERIFY2(text.contains(line) == (i < 64), line.constData());
         }
+    }
+
+    void aClosedWindowLeavesNoStateBehind()
+    {
+        // G84: document windows open and close all session long (WindowManager attaches each one
+        // and deletes it when it closes), so what attach() keeps for a window goes with it, and
+        // the window still open keeps its own and gets its deferred marks. LeakSanitizer cannot
+        // tell: the registry frees whatever it still holds at exit, before the leak check.
+        QQuickWindow kept;
+        kept.resize(80, 60);
+        paperline::PerfMarks::attach(&kept, 30);
+        for (quint32 id = 31; id <= 33; ++id) {
+            auto closed = std::make_unique<QQuickWindow>();
+            closed->resize(80, 60);
+            paperline::PerfMarks::attach(closed.get(), id);
+            QCOMPARE(paperline::PerfMarks::windowId(closed.get()), id);
+            QSignalSpy swaps(closed.get(), &QQuickWindow::frameSwapped);
+            closed->show();
+            QVERIFY(QTest::qWaitForWindowExposed(closed.get()));
+            QTRY_VERIFY_WITH_TIMEOUT(swaps.count() >= 1, 5000);
+            closed.reset();
+        }
+        // The pin that the closed windows' entries are gone: an entry left behind keeps a QPointer
+        // that reads null, which stateFor() matches with a null window, so this would return the
+        // id of the first one (0, framesAndDeferredMarks' window, in a full run). It stops pinning
+        // that if stateFor() ever returns early for a null window.
+        QCOMPARE(paperline::PerfMarks::windowId(nullptr), std::numeric_limits<quint32>::max());
+        QCOMPARE(paperline::PerfMarks::windowId(&kept), 30u);
+        QSignalSpy swaps(&kept, &QQuickWindow::frameSwapped);
+        kept.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&kept));
+        QTRY_VERIFY_WITH_TIMEOUT(swaps.count() >= 1, 5000);
+        paperline::PerfMarks::markAtNextSwapOf(30, paperline::PerfMarks::Step, 30030);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            paperline::bridge::perf_last(paperline::PerfMarks::Step).arg, qint64(30030), 5000);
     }
 
     void thumbnailsDrawnWhenTheLastRequestFinishes()

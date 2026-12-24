@@ -32,7 +32,8 @@ public:
 
     static bool enabled();
     static void mark(Mark m, qint64 arg = 0);
-    // Times every frame of `window`; window 0 is the library window, documents count from 1.
+    // Times every frame of `window`; window 0 is the library window, documents count from 1. What
+    // it keeps for the window is freed when the window is destroyed.
     // `sync` and `render` are the render thread's (the GUI thread's in the basic render loop).
     // `gui` is the GUI thread's awake time since the previous swap of any attached window, less
     // the sync, and holds only with Qt's threaded render loop and one window drawing: in the basic
