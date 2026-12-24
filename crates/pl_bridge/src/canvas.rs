@@ -4238,9 +4238,23 @@ mod tests {
         files: &[FileRow],
         blobs: &HashMap<Hash, Vec<u8>>,
     ) {
+        publish_assets_decoded(b, page, wanted, files, blobs, decode_asset);
+    }
+
+    /// [`publish_assets`] with `decode` instead of `decode_asset`. Returns what `page_partial`
+    /// said for `page` as each decode began, that is after the publish before it.
+    fn publish_assets_decoded(
+        b: &CanvasBackend,
+        page: u32,
+        wanted: &[u8],
+        files: &[FileRow],
+        blobs: &HashMap<Hash, Vec<u8>>,
+        mut decode: impl FnMut(&[u8], u64) -> DecodedAsset,
+    ) -> Vec<bool> {
         let wanted: Vec<[u8; 16]> = wanted.iter().map(|&k| [k; 16]).collect();
         let previous = reusable_images(&b.shared, page);
         let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        let mut seen = Vec::new();
         publish_images(
             &b.shared,
             epoch,
@@ -4248,8 +4262,12 @@ mod tests {
             &wanted,
             &previous,
             |asset| asset_bytes(files, asset, |hash| blobs.get(hash).cloned()),
-            decode_asset,
+            |bytes, max| {
+                seen.push(b.page_partial(page));
+                decode(bytes, max)
+            },
         );
+        seen
     }
 
     /// The assets (first byte) of the images published for `page`.
@@ -4357,6 +4375,57 @@ mod tests {
         publish_assets(&b, 0, &[1, 2], &files, &blobs);
         assert_eq!(published(&b, 0), vec![1, 2]);
         assert!(!b.page_partial(0), "every image draws");
+    }
+
+    #[test]
+    fn a_partial_page_stays_partial_while_its_job_runs_again() {
+        // G58: the page's job runs again (a zoom past the retessellation step, a layer shown) and
+        // publishes what is ready before each decode. An image left out is still left out then, so
+        // the page stays partial, and only the job's final publish says it is whole: the
+        // "incomplete" chip does not blink off while the image decodes again.
+        let link = pdf_link(2);
+        let b = backend(&link);
+        let files = vec![asset_row(1), asset_row(2), asset_row(3)];
+        let mut blobs = HashMap::from([
+            (Hash([1; 32]), good_png()),
+            (Hash([2; 32]), b"GIF89a".to_vec()),
+            (Hash([3; 32]), good_png()),
+        ]);
+        publish_assets(&b, 0, &[1, 2], &files, &blobs);
+        assert!(b.page_partial(0), "asset 2 does not draw");
+        // Asset 1 is kept and asset 2 decoded again.
+        let seen = publish_assets_decoded(&b, 0, &[1, 2], &files, &blobs, decode_asset);
+        assert_eq!(
+            seen,
+            vec![true],
+            "asset 2 is still left out while it decodes"
+        );
+        assert!(b.page_partial(0));
+        blobs.insert(Hash([2; 32]), good_png());
+        let seen = publish_assets_decoded(&b, 0, &[1, 2], &files, &blobs, decode_asset);
+        assert_eq!(seen, vec![true], "partial until the final publish");
+        assert_eq!(published(&b, 0), vec![1, 2]);
+        assert!(!b.page_partial(0), "every image draws");
+        // The same for an image past the page's budget, which marks the page partial too. A whole
+        // page stays whole while its job runs (positive control: the first `false`).
+        let too_large = |_: &[u8], _: u64| DecodedAsset::TooLarge {
+            width: 9000,
+            height: 9000,
+        };
+        let seen = publish_assets_decoded(&b, 0, &[1, 2, 3], &files, &blobs, too_large);
+        assert_eq!(seen, vec![false], "the page was whole");
+        assert!(b.page_partial(0), "asset 3 is past the budget");
+        let seen = publish_assets_decoded(&b, 0, &[1, 2, 3], &files, &blobs, too_large);
+        assert_eq!(
+            seen,
+            vec![true],
+            "asset 3 is still left out while it decodes"
+        );
+        let seen = publish_assets_decoded(&b, 0, &[1, 2, 3], &files, &blobs, decode_asset);
+        assert_eq!(seen, vec![true], "partial until the final publish");
+        assert_eq!(published(&b, 0), vec![1, 2, 3]);
+        assert!(!b.page_partial(0), "every image draws");
+        assert!(!b.page_partial(1), "only page 0");
     }
 
     #[test]
