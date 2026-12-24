@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use pl_format::fixtures::{self, FixtureDoc, LibraryShape, PageSpec, PayloadKind};
 use pl_format::ids::DocId;
+use pl_format::json::{DocKind, Metadata, Parent};
 use serde_json::{Value, json};
 
 use crate::pdf;
@@ -263,11 +264,30 @@ impl ReferenceLibrary {
         })
     }
 
+    /// What the library's Files view shows at the root once every document is mirrored: the count `wait_mirror`
+    /// waits for, since the app's `countAll` counts that view (pl-logic `library::compute`: not trashed, not in a
+    /// folder, not a template). `fixtures::place` puts about 5 % of the generated documents in the trash, which the
+    /// view never shows: expecting every document made CI's first `scenario-mem` run wait out 600 s at 948 of 1004.
+    fn shown_at_root(&self) -> usize {
+        self.docs
+            .iter()
+            .filter(|d| {
+                d.files
+                    .iter()
+                    .find(|(name, _)| name.ends_with(".metadata"))
+                    .and_then(|(_, bytes)| Metadata::parse(bytes).ok())
+                    .is_some_and(|m| {
+                        m.parent() == Parent::Root && m.kind() != DocKind::Template && !m.deleted()
+                    })
+            })
+            .count()
+    }
+
     /// The scenario files of a measurement run, by name (F2d runs them; F2c defines the operations).
     pub fn scenarios(&self) -> Vec<(&'static str, Value)> {
         let s = &self.special;
         let id = |d: DocId| d.0.to_string();
-        let n = self.docs.len();
+        let n = self.shown_at_root();
         let pdf = id(s.pdf_long);
         let dense = id(s.dense_notebook);
         let gestures = |measure: &str| {
@@ -388,7 +408,6 @@ mod tests {
     /// (`fixtures::place`). Checked on both shapes' outlines at the seed every measurement run uses.
     #[test]
     fn every_special_document_is_shown_at_the_root() {
-        use pl_format::json::{Metadata, Parent};
         for shape in [Shape::Small, Shape::Reference] {
             let lib = ReferenceLibrary::generate(shape, REFERENCE_SEED, false);
             let at_root = |id: DocId| {
