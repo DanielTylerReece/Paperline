@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -199,9 +200,9 @@ private slots:
     void aClosedWindowLeavesNoStateBehind()
     {
         // G84: document windows open and close all session long (WindowManager attaches each one
-        // and deletes it when it closes), so what attach() keeps for a window goes with it.
-        // LeakSanitizer (CI's sanitizers job) fails the run on any left behind; in every build, the
-        // window still open keeps its own and gets its deferred marks.
+        // and deletes it when it closes), so what attach() keeps for a window goes with it, and
+        // the window still open keeps its own and gets its deferred marks. LeakSanitizer cannot
+        // tell: the registry frees whatever it still holds at exit, before the leak check.
         QQuickWindow kept;
         kept.resize(80, 60);
         paperline::PerfMarks::attach(&kept, 30);
@@ -216,6 +217,11 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(swaps.count() >= 1, 5000);
             closed.reset();
         }
+        // The pin that the closed windows' entries are gone: an entry left behind keeps a QPointer
+        // that reads null, which stateFor() matches with a null window, so this would return the
+        // id of the first one (0, framesAndDeferredMarks' window, in a full run). It stops pinning
+        // that if stateFor() ever returns early for a null window.
+        QCOMPARE(paperline::PerfMarks::windowId(nullptr), std::numeric_limits<quint32>::max());
         QCOMPARE(paperline::PerfMarks::windowId(&kept), 30u);
         QSignalSpy swaps(&kept, &QQuickWindow::frameSwapped);
         kept.show();

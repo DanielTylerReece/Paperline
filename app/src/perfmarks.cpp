@@ -54,8 +54,9 @@ struct WindowState
 std::atomic<int> g_enabled{-1}; // -1 unknown, 0 off, 1 on
 std::mutex g_windowsMutex;
 // One per attached window, dropped when the window is destroyed: document windows open and close
-// all session long. Shared with the window's own handlers and with each lookup, so the GUI thread
-// dropping it never frees it under a render thread that is using it.
+// all session long. ~QQuickWindow stops the window's render thread before ~QObject emits
+// destroyed(), so none of the window's handlers runs once it is dropped; the handlers and each
+// lookup also hold it, so dropping it never frees it under a thread that is using it.
 std::vector<std::shared_ptr<WindowState>> g_windows;
 std::atomic<qint64> g_busyNs{0};
 qint64 g_awakeAt = 0; // GUI thread only
