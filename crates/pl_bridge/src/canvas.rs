@@ -272,6 +272,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use pl_format::ids::Hash;
 use pl_format::rm::file::RmFile;
 use pl_format::rm::scene::SceneView;
 use pl_format::template::TemplatePrim;
@@ -290,6 +291,7 @@ use pl_render::pool::{
 use pl_render::template_draw::builtin_template;
 use pl_render::text::{LinkTarget, PageLink, PageText, Quad};
 use pl_render::vector::TextLine;
+use pl_store::catalogue::FileRow;
 
 use crate::app_core;
 use crate::app_core::session_link::{
@@ -2252,10 +2254,9 @@ fn export_layout_submit(
 
 /// The image assets of `wanted` (z-order, shown layers), decoded by pl-render on this job's thread
 /// (an app_core pool: controller ruling 2026-12-08) and published as each decodes (review round
-/// 3). An asset's file is pl-logic's `asset_file` (`…/<asset uuid>.png` or `.jpg`; the blob
-/// mapped, not copied); one that is not downloaded is left out until the next job. Images of the
-/// same page's previous publish keep their id (C++ keeps their texture), unless the GPU lost them
-/// since.
+/// 3). An asset's bytes are [`asset_bytes`] (the blob mapped, not copied); one that is not
+/// downloaded is left out until the next job. Images of the same page's previous publish keep
+/// their id (C++ keeps their texture), unless the GPU lost them since.
 fn resolve_images(
     shared: &Shared,
     core: &app_core::Core,
@@ -2279,11 +2280,24 @@ fn resolve_images(
                     .and_then(|store| store.files_of(link.doc).ok())
                     .unwrap_or_default()
             });
-            let found = asset_file(files, asset)?;
-            core.sync.blobs()?.get(&found.hash).ok().flatten()
+            asset_bytes(files, asset, |hash| {
+                core.sync.blobs()?.get(hash).ok().flatten()
+            })
         },
         decode_asset,
     );
+}
+
+/// The bytes of image asset `asset`: its file among the document's `files` (pl-logic's
+/// `asset_file`, the lookup the export makes too), read by `blob` from its hash. `None` when the
+/// document has no file for it or `blob` has nothing for that hash (not downloaded, no blob cache
+/// open, or unreadable).
+fn asset_bytes<B>(
+    files: &[FileRow],
+    asset: &[u8; 16],
+    blob: impl FnOnce(&Hash) -> Option<B>,
+) -> Option<B> {
+    blob(&asset_file(files, asset)?.hash)
 }
 
 /// The images of `page`'s last publish a new job keeps (C++ holds their textures, or will take
@@ -4176,6 +4190,154 @@ mod tests {
             0
         ));
         assert!(!b.page_partial(0), "positive control");
+    }
+
+    /// A 4 × 3 PNG that decodes (synthetic).
+    fn good_png() -> Vec<u8> {
+        crate::app_core::seams::synthetic_png(4, 3, |_, _| [200, 100, 50])
+    }
+
+    /// The document's file of image asset `[k; 16]` (`<doc>/<asset uuid>.png`, as `asset_file`
+    /// finds it), with blob hash `Hash([k; 32])`.
+    fn asset_row(k: u8) -> FileRow {
+        let asset = uuid::Uuid::from_bytes([k; 16]).hyphenated().to_string();
+        FileRow {
+            name: format!("{}/{asset}.png", uuid::Uuid::from_u128(0xd0c)),
+            hash: Hash([k; 32]),
+            size: 1,
+            cached: true,
+        }
+    }
+
+    /// One image publish of `page` on `b`, as `resolve_images` runs it: the assets `[k; 16]` of
+    /// `wanted` (z-order) read through `asset_bytes` from the document's `files` and the blob
+    /// cache `blobs`, and decoded by pl-render's `decode_asset`.
+    fn publish_assets(
+        b: &CanvasBackend,
+        page: u32,
+        wanted: &[u8],
+        files: &[FileRow],
+        blobs: &HashMap<Hash, Vec<u8>>,
+    ) {
+        let wanted: Vec<[u8; 16]> = wanted.iter().map(|&k| [k; 16]).collect();
+        let previous = reusable_images(&b.shared, page);
+        let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+        publish_images(
+            &b.shared,
+            epoch,
+            page,
+            &wanted,
+            &previous,
+            |asset| asset_bytes(files, asset, |hash| blobs.get(hash).cloned()),
+            decode_asset,
+        );
+    }
+
+    /// The assets (first byte) of the images published for `page`.
+    fn published(b: &CanvasBackend, page: u32) -> Vec<u8> {
+        lock(&b.shared.images)
+            .as_ref()
+            .filter(|i| i.page == page)
+            .map(|i| i.images.iter().map(|i| i.asset[0]).collect())
+            .unwrap_or_default()
+    }
+
+    /// G58: page 0 of a two-page document places asset 1 (a PNG that decodes) and asset 2, whose
+    /// file entry is there when `file2` and whose blob is `blob2`. Returns the backend after the
+    /// publish.
+    fn page_with_asset_2(file2: bool, blob2: Option<Vec<u8>>) -> CanvasBackend {
+        let link = pdf_link(2);
+        let b = backend(&link);
+        let mut files = vec![asset_row(1)];
+        if file2 {
+            files.push(asset_row(2));
+        }
+        let mut blobs = HashMap::from([(Hash([1; 32]), good_png())]);
+        if let Some(bytes) = blob2 {
+            blobs.insert(Hash([2; 32]), bytes);
+        }
+        publish_assets(&b, 0, &[1, 2], &files, &blobs);
+        b
+    }
+
+    /// Asset 2 of [`page_with_asset_2`] is left out: page 0 is partial, as its export is
+    /// `incomplete` (CA85 rule 8), and page 1 is not.
+    fn assert_left_out(b: &CanvasBackend, what: &str) {
+        assert_eq!(published(b, 0), vec![1], "{what}: only asset 1 draws");
+        assert!(b.page_partial(0), "{what}: page 0 is partial");
+        assert!(!b.page_partial(1), "{what}: only page 0");
+    }
+
+    #[test]
+    fn an_image_neither_png_nor_jpeg_makes_its_page_partial() {
+        // A binary PPM: MuPDF reads it, but only PNG and JPEG are decoded (G52).
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        assert_left_out(&page_with_asset_2(true, Some(ppm)), "PPM");
+    }
+
+    #[test]
+    fn a_png_that_does_not_decode_makes_its_page_partial() {
+        // The PNG signature, then no IHDR chunk: MuPDF does not read it as an image.
+        let mut png = good_png()[..8].to_vec();
+        png.extend_from_slice(b"no chunks of a PNG follow its signature");
+        assert_left_out(
+            &page_with_asset_2(true, Some(png)),
+            "PNG that does not decode",
+        );
+    }
+
+    #[test]
+    fn an_image_whose_blob_is_missing_makes_its_page_partial() {
+        assert_left_out(&page_with_asset_2(true, None), "blob missing");
+    }
+
+    #[test]
+    fn an_image_without_a_file_entry_makes_its_page_partial() {
+        // Its blob is cached, but the document lists no file for the asset.
+        assert_left_out(
+            &page_with_asset_2(false, Some(good_png())),
+            "file entry missing",
+        );
+    }
+
+    #[test]
+    fn a_page_whose_images_all_draw_is_not_partial() {
+        // Positive control for the four above: asset 2 is a PNG that decodes.
+        let b = page_with_asset_2(true, Some(good_png()));
+        assert_eq!(published(&b, 0), vec![1, 2]);
+        assert!(!b.page_partial(0));
+        assert!(!b.page_partial(1));
+    }
+
+    #[test]
+    fn a_page_published_again_with_every_image_drawn_is_no_longer_partial() {
+        // G58, stale state: the flag belongs to the publish, so a later publish of the page that
+        // draws every image clears it.
+        let link = pdf_link(2);
+        let b = backend(&link);
+        let files = vec![asset_row(1), asset_row(2)];
+        let mut blobs = HashMap::from([
+            (Hash([1; 32]), good_png()),
+            (Hash([2; 32]), b"GIF89a".to_vec()),
+        ]);
+        publish_assets(&b, 0, &[1, 2], &files, &blobs);
+        assert!(b.page_partial(0), "asset 2 does not draw");
+        // The page places asset 1 alone now (asset 2 deleted on the tablet, or its layer hidden).
+        publish_assets(&b, 0, &[1], &files, &blobs);
+        assert_eq!(published(&b, 0), vec![1]);
+        assert!(
+            !b.page_partial(0),
+            "the undrawable image is no longer placed"
+        );
+        // Asset 2's blob missing, then arriving: the next publish draws it.
+        blobs.remove(&Hash([2; 32]));
+        publish_assets(&b, 0, &[1, 2], &files, &blobs);
+        assert!(b.page_partial(0), "asset 2's blob is missing");
+        blobs.insert(Hash([2; 32]), good_png());
+        publish_assets(&b, 0, &[1, 2], &files, &blobs);
+        assert_eq!(published(&b, 0), vec![1, 2]);
+        assert!(!b.page_partial(0), "every image draws");
     }
 
     #[test]
