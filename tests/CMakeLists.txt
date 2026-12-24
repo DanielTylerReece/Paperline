@@ -110,6 +110,18 @@ paperline_qt_test(tst_scenariofile)               # F2c
 # tst_scenariofile also runs the app itself (a scenario run on a data root another instance holds).
 target_compile_definitions(tst_scenariofile PRIVATE PAPERLINE_APP_BINARY="$<TARGET_FILE:paperline>")
 add_dependencies(tst_scenariofile paperline)
+# G93 (F2c re-review N4, N1): the app quits mid-scenario when its window is closed (main.cpp's abort path), and the rhi
+# read before the library window went. The first closes the app's window as a window manager would, through libxcb
+# (Qt's xcb platform needs it, so it is there wherever the app runs on X); both skip unless drawn under
+# scripts/test-gpu.sh, so they run again here with label gpu.
+find_library(PAPERLINE_XCB_LIBRARY xcb REQUIRED)
+find_path(PAPERLINE_XCB_INCLUDE_DIR xcb/xcb.h REQUIRED)
+target_include_directories(tst_scenariofile PRIVATE ${PAPERLINE_XCB_INCLUDE_DIR})
+target_link_libraries(tst_scenariofile PRIVATE ${PAPERLINE_XCB_LIBRARY})
+add_test(NAME scenario_quit_midway COMMAND tst_scenariofile anAppClosedMidScenarioWritesItsResultAndExits3
+  theRhiIsKnownAfterTheLibraryWindowIsGone)
+set_tests_properties(scenario_quit_midway PROPERTIES LABELS gpu TIMEOUT 180
+  ENVIRONMENT "QT_QPA_PLATFORMTHEME=;NO_PROXY=*,0.0.0.0/0,::/0;no_proxy=*,0.0.0.0/0,::/0")
 paperline_qt_test(tst_scenariofile_bench BENCH)   # F2c
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when

@@ -157,8 +157,13 @@ QString n(qint64 value)
 
 } // namespace
 
+bool sharpFrameOf(MarkTime sharp, quint64 sinceNs, qint64 /*page*/)
+{
+    return sharp.seen && sharp.tNs > sinceNs;
+}
+
 std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
-    MarkTime viewport, MarkTime viewportAny, quint64 nowNs)
+    MarkTime viewport, MarkTime viewportAny, quint64 nowNs, std::optional<qint64> /*page*/)
 {
     if (sharp.seen && sharp.tNs > sinceNs) {
         return QString();
@@ -195,6 +200,17 @@ std::optional<QString> findVerdict(const FindProgress &progress)
         return hits + QStringLiteral(", no scan seen");
     }
     return std::nullopt;
+}
+
+std::optional<FindProgress> findBaseline(QObject *session)
+{
+    if (session == nullptr) {
+        return std::nullopt;
+    }
+    FindProgress progress;
+    progress.countBefore = progress.count = integer(session, "findCount");
+    progress.indexBefore = progress.index = integer(session, "findIndex");
+    return progress;
 }
 
 ScenarioRunner::ScenarioRunner(ScenarioFile scenario, QString outDir, BridgeInstances *bridge,

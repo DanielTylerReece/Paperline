@@ -11,4 +11,4 @@ match "detail": "", "index": 7, "measure": "", "ok": true, "op": "restore",
 match "label": "library",
 # No pair step asked for the dev-account check (review M7).
 nomatch "account"
-file export-first.pdf
+pdf export-first.pdf

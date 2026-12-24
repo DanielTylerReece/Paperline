@@ -18,6 +18,12 @@
 //   run, and `account` only for the dev-account check (review M7).
 // - The app itself (PAPERLINE_APP_BINARY): a scenario run on a data root another instance holds
 //   exits 2 with no result.json, whether that instance answers or not (review M3).
+// - G93 (F2c re-review N1-N4): an abort between the last step and the end of the list finishes
+//   the run (failed_step never past the list); the rhi read once the library window drew is still
+//   written after the window went; page_turns, jump and plain wait_sharp count only a sharp frame
+//   of their page; a find's baseline takes in an earlier search's queued views and waits out its
+//   scan; and, under scripts/test-gpu.sh (ctest scenario_quit_midway, label gpu), the app whose
+//   window is closed mid-scenario writes result.json and exits 3 (main.cpp's abort path).
 #include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "scenario/inputsynth.h"
@@ -27,6 +33,7 @@
 #include "scenario/scenariorunner.h"
 #include "singleinstance.h"
 
+#include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
@@ -46,10 +53,16 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
+#include <xcb/xcb.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "test_main.h"
 
@@ -422,6 +435,162 @@ signals:
 // Milliseconds on the marks clock (nanoseconds).
 constexpr quint64 kMs = 1'000'000;
 
+// A DocumentSession's find properties (G93, review N3). send() is a view its workers sent: applied
+// on a queued call to the object, as the session's drain_gui is (cxx-qt's qt_thread().queue).
+class FindSession : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(int findCount MEMBER count NOTIFY findCountChanged)
+    Q_PROPERTY(int findIndex MEMBER index NOTIFY findIndexChanged)
+    Q_PROPERTY(QString findScanning MEMBER scanning NOTIFY findScanningChanged)
+public:
+    int count = 0;
+    int index = 0;
+    QString scanning;
+    void send(int newCount, int newIndex, const QString &newScanning)
+    {
+        QMetaObject::invokeMethod(
+            this,
+            [this, newCount, newIndex, newScanning] {
+                count = newCount;
+                index = newIndex;
+                scanning = newScanning;
+                emit findCountChanged();
+                emit findIndexChanged();
+                emit findScanningChanged();
+            },
+            Qt::QueuedConnection);
+    }
+signals:
+    void findCountChanged();
+    void findIndexChanged();
+    void findScanningChanged();
+};
+
+// An X client that closes another process's windows as a window manager does (G93, review N4): a
+// WM_DELETE_WINDOW client message to each mapped top-level window whose _NET_WM_PID is that
+// process. Xvfb (scripts/test-gpu.sh) runs no window manager, so top-level windows are the root's
+// children.
+class XClient
+{
+    template <typename T> using Reply = std::unique_ptr<T, decltype(&std::free)>;
+
+public:
+    XClient()
+        : m_c(xcb_connect(nullptr, &m_screen))
+    {
+        if (xcb_connection_has_error(m_c) != 0) {
+            return;
+        }
+        xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(m_c));
+        for (int i = 0; i < m_screen && it.rem > 0; ++i) {
+            xcb_screen_next(&it);
+        }
+        if (it.rem > 0) {
+            m_root = it.data->root;
+        }
+        m_pid = atom("_NET_WM_PID");
+        m_protocols = atom("WM_PROTOCOLS");
+        m_delete = atom("WM_DELETE_WINDOW");
+    }
+    ~XClient()
+    {
+        xcb_disconnect(m_c); // a connection that failed too (xcb_connect's contract)
+    }
+    XClient(const XClient &) = delete;
+    XClient &operator=(const XClient &) = delete;
+
+    bool ok() const
+    {
+        return xcb_connection_has_error(m_c) == 0 && m_root != 0 && m_pid != XCB_ATOM_NONE
+            && m_protocols != XCB_ATOM_NONE && m_delete != XCB_ATOM_NONE;
+    }
+
+    // The mapped top-level windows of process `pid` that take WM_DELETE_WINDOW.
+    QList<xcb_window_t> windowsOf(qint64 pid) const
+    {
+        QList<xcb_window_t> out;
+        const Reply<xcb_query_tree_reply_t> tree(
+            xcb_query_tree_reply(m_c, xcb_query_tree(m_c, m_root), nullptr), &std::free);
+        if (!tree) {
+            return out;
+        }
+        const xcb_window_t *children = xcb_query_tree_children(tree.get());
+        const int count = xcb_query_tree_children_length(tree.get());
+        for (int i = 0; i < count; ++i) {
+            const xcb_window_t window = children[i];
+            const Reply<xcb_get_window_attributes_reply_t> attributes(
+                xcb_get_window_attributes_reply(
+                    m_c, xcb_get_window_attributes(m_c, window), nullptr),
+                &std::free);
+            if (!attributes || attributes->map_state != XCB_MAP_STATE_VIEWABLE) {
+                continue;
+            }
+            const QList<std::uint32_t> owner = property(window, m_pid, XCB_ATOM_CARDINAL);
+            if (owner.isEmpty() || owner.at(0) != static_cast<std::uint32_t>(pid)) {
+                continue;
+            }
+            if (property(window, m_protocols, XCB_ATOM_ATOM).contains(m_delete)) {
+                out.append(window);
+            }
+        }
+        return out;
+    }
+
+    // What a window manager sends when the user closes `window`.
+    void close(xcb_window_t window) const
+    {
+        static_assert(sizeof(xcb_client_message_event_t) == 32, "an X event is 32 bytes");
+        xcb_client_message_event_t event{};
+        event.response_type = XCB_CLIENT_MESSAGE;
+        event.format = 32;
+        event.window = window;
+        event.type = m_protocols;
+        event.data.data32[0] = m_delete;
+        event.data.data32[1] = XCB_CURRENT_TIME;
+        xcb_send_event(
+            m_c, 0, window, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char *>(&event));
+        xcb_flush(m_c);
+    }
+
+private:
+    xcb_atom_t atom(const char *name) const
+    {
+        const Reply<xcb_intern_atom_reply_t> reply(
+            xcb_intern_atom_reply(m_c,
+                xcb_intern_atom(m_c, 0, static_cast<std::uint16_t>(std::strlen(name)), name),
+                nullptr),
+            &std::free);
+        return reply ? reply->atom : XCB_ATOM_NONE;
+    }
+    // A 32-bit property's values (at most 32).
+    QList<std::uint32_t> property(xcb_window_t window, xcb_atom_t name, xcb_atom_t type) const
+    {
+        QList<std::uint32_t> out;
+        const Reply<xcb_get_property_reply_t> reply(
+            xcb_get_property_reply(
+                m_c, xcb_get_property(m_c, 0, window, name, type, 0, 32), nullptr),
+            &std::free);
+        if (!reply || reply->format != 32) {
+            return out;
+        }
+        const auto *values
+            = static_cast<const std::uint32_t *>(xcb_get_property_value(reply.get()));
+        const int count = xcb_get_property_value_length(reply.get()) / 4;
+        for (int i = 0; i < count; ++i) {
+            out.append(values[i]);
+        }
+        return out;
+    }
+
+    int m_screen = 0;
+    xcb_connection_t *m_c = nullptr;
+    xcb_window_t m_root = 0;
+    xcb_atom_t m_pid = XCB_ATOM_NONE;
+    xcb_atom_t m_protocols = XCB_ATOM_NONE;
+    xcb_atom_t m_delete = XCB_ATOM_NONE;
+};
+
 } // namespace
 
 class TstScenarioFile : public QObject
@@ -431,8 +600,10 @@ class TstScenarioFile : public QObject
     QTemporaryDir m_runtime; // $XDG_RUNTIME_DIR for the single-instance slots
     QString m_marks;
 
-    // Runs `json` in this process; the exit code and result.json.
-    static bool run(const QByteArray &json, int *exitCode, QJsonObject *result)
+    // Runs `json` in this process (with `window` as the library window, else a window of its own);
+    // the exit code and result.json.
+    static bool run(
+        const QByteArray &json, int *exitCode, QJsonObject *result, QQuickWindow *window = nullptr)
     {
         QString error;
         std::optional<ScenarioFile> scenario = parseScenario(json, &error);
@@ -441,9 +612,9 @@ class TstScenarioFile : public QObject
             return false;
         }
         QTemporaryDir out;
-        QQuickWindow library;
-        ScenarioRunner runner(
-            *std::move(scenario), out.path(), TestCore::current()->instances(), &library);
+        QQuickWindow own;
+        ScenarioRunner runner(*std::move(scenario), out.path(), TestCore::current()->instances(),
+            window != nullptr ? window : &own);
         QSignalSpy finished(&runner, &ScenarioRunner::finished);
         runner.start();
         if (!finished.isEmpty()) {
@@ -1053,6 +1224,85 @@ private slots:
         QCOMPARE(steps.at(1).toObject().value("ok").toBool(true), false);
     }
 
+    // --- abort edges (G93, F2c re-review N1)
+
+    void anAbortBetweenTheLastStepAndTheEndFinishesTheRun()
+    {
+        // The app quits after the last step passed and before the end of the list, which that
+        // step queued, finishes the run. Every step passed: the run ends as that end ends it (ok,
+        // exit 0, which main.cpp now returns), and failed_step never names a step past the list.
+        QString error;
+        std::optional<ScenarioFile> scenario
+            = parseScenario(wrap(R"({"op": "sample_proc", "label": "last"})"), &error);
+        QVERIFY2(scenario.has_value(), qPrintable(error));
+        QTemporaryDir out;
+        QQuickWindow library;
+        ScenarioRunner runner(
+            *std::move(scenario), out.path(), TestCore::current()->instances(), &library);
+        QSignalSpy finished(&runner, &ScenarioRunner::finished);
+        runner.start(); // step 0 runs on the next turn and queues the end behind it
+        // Queued after step 0's turn and before the end it queues (posted calls run in order).
+        QMetaObject::invokeMethod(
+            &runner,
+            [&runner] {
+                runner.abort(QStringLiteral("scenario: the app quit before the scenario ended"));
+            },
+            Qt::QueuedConnection);
+        QVERIFY(finished.wait(10000) || !finished.isEmpty());
+        QCOMPARE(finished.size(), 1);
+        QFile file(out.filePath(QStringLiteral("result.json")));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject r = QJsonDocument::fromJson(file.readAll()).object();
+        const QJsonArray steps = r.value("steps").toArray();
+        QCOMPARE(steps.size(), 1); // the abort came after the last step
+        QCOMPARE(steps.at(0).toObject().value("ok").toBool(), true);
+        QVERIFY2(r.value("failed_step").isNull(),
+            qPrintable(QString::number(r.value("failed_step").toInt(-1))));
+        QCOMPARE(r.value("ok").toBool(false), true);
+        QCOMPARE(r.value("error").toString(QStringLiteral("x")), QString());
+        QCOMPARE(finished.at(0).at(0).toInt(), 0);
+    }
+
+    void theRhiIsKnownAfterTheLibraryWindowIsGone()
+    {
+        // As in main.cpp, the runner exists before the library window draws; the window then goes
+        // before result.json is written. The device read once its scene graph came up is what
+        // result.json says, never "unknown" for want of the window.
+        auto library = std::make_unique<QQuickWindow>();
+        library->resize(64, 64);
+        QString error;
+        std::optional<ScenarioFile> scenario
+            = parseScenario(wrap(R"({"op": "idle", "seconds": 60})"), &error);
+        QVERIFY2(scenario.has_value(), qPrintable(error));
+        QTemporaryDir out;
+        ScenarioRunner runner(
+            *std::move(scenario), out.path(), TestCore::current()->instances(), library.get());
+        QSignalSpy finished(&runner, &ScenarioRunner::finished);
+        runner.start();
+        QSignalSpy swapped(library.get(), &QQuickWindow::frameSwapped);
+        library->show();
+        if (!QTest::qWaitForWindowExposed(library.get())
+            || !(swapped.wait(10000) || !swapped.isEmpty())) {
+            QSKIP("no frame on this platform: runs under scripts/test-gpu.sh");
+        }
+        // What a run writes while the window is there.
+        int exit = -1;
+        QJsonObject alive;
+        QVERIFY(run(wrap(R"({"op": "idle", "seconds": 0})"), &exit, &alive, library.get()));
+        const QJsonObject rhi = alive.value("rhi").toObject();
+        if (rhi.value("device_type").toString() == QLatin1String("unknown")) {
+            QSKIP("no graphics device on this platform: runs under scripts/test-gpu.sh");
+        }
+        library.reset(); // the window goes
+        QVERIFY(!runner.isOver());
+        runner.abort(QStringLiteral("scenario: the app quit before the scenario ended"));
+        QCOMPARE(finished.size(), 1);
+        QFile file(out.filePath(QStringLiteral("result.json")));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject r = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(r.value("rhi").toObject(), rhi);
+    }
+
     // --- the dev-account check (review M7)
 
     void theAccountIsWrittenOnlyForTheDevAccountCheck()
@@ -1136,6 +1386,63 @@ private slots:
             QCOMPARE(sharpVerdict(after, since, MarkTime{true, since + 1}, viewport, {}, since + 2),
                 std::optional<QString>(QString()));
         }
+    }
+
+    // --- page_turns, jump and plain wait_sharp (G93, F2c re-review N2)
+
+    void onlyASharpFrameOfTheTargetPageCounts()
+    {
+        const quint64 marked = 10'000 * kMs; // the page_turn mark, right before goToPage(5)
+        // Page 4, shown before, swaps a late sharp frame just after the mark (a deferred mark takes
+        // its swap's time): not the turn's.
+        const MarkTime late{true, marked + 3 * kMs, 4};
+        QVERIFY(!sharpFrameOf(late, marked, 5));
+        const MarkTime target{true, marked + 40 * kMs, 5};
+        QVERIFY(sharpFrameOf(target, marked, 5));
+        QVERIFY(!sharpFrameOf(MarkTime{true, marked - 1, 5}, marked, 5)); // before the mark
+        QVERIFY(!sharpFrameOf(MarkTime{false, marked + 40 * kMs, 5}, marked, 5)); // never seen
+        // Plain wait_sharp: a sharp frame of the document's current page, as sharpVerdict's page.
+        const MarkTime viewport{true, marked - 20 * kMs, 4};
+        QCOMPARE(sharpVerdict(SharpAfter::Other, marked, late, viewport, {}, marked + 60000 * kMs,
+                     qint64(5)),
+            std::optional<QString>());
+        QCOMPARE(sharpVerdict(
+                     SharpAfter::Other, marked, target, viewport, {}, marked + 41 * kMs, qint64(5)),
+            std::optional<QString>(QString()));
+        // Without a page (after open, a zoom or a fling) a sharp frame of any page counts.
+        QCOMPARE(sharpVerdict(SharpAfter::Open, marked, late, viewport, {}, marked + 4 * kMs),
+            std::optional<QString>(QString()));
+    }
+
+    // --- find after an earlier search (G93, F2c re-review N3)
+
+    void anEarlierSearchCannotPassTheNextFind()
+    {
+        // The earlier search ended with 5 hits, and its last view is still queued when the next
+        // find reads its baseline: that view is applied first, so it is the baseline and never the
+        // new search's evidence.
+        FindSession session;
+        session.count = 3;
+        session.send(5, 1, QString());
+        std::optional<FindProgress> before = findBaseline(&session);
+        QVERIFY(before.has_value());
+        QCOMPARE(before->countBefore, 5);
+        QCOMPARE(before->indexBefore, 1);
+        QCoreApplication::processEvents(); // whatever else is queued: nothing of the new search
+        FindProgress progress = *before;
+        progress.count = session.count;
+        progress.index = session.index;
+        QCOMPARE(findVerdict(progress), std::optional<QString>()); // no evidence yet
+        // An earlier search still scanning is waited out (no baseline, so no call yet); once its
+        // scan ended, its result is the baseline.
+        session.send(5, 1, QStringLiteral("scanning 2 of 9"));
+        QVERIFY(!findBaseline(&session).has_value());
+        session.send(6, 1, QString());
+        before = findBaseline(&session);
+        QVERIFY(before.has_value());
+        QCOMPARE(before->countBefore, 6);
+        QCOMPARE(before->count, 6);
+        QVERIFY(!findBaseline(nullptr).has_value());
     }
 
     // --- find (review I2)
@@ -1272,6 +1579,78 @@ private slots:
         QVERIFY2(output.contains("paperline: scenario: another instance holds this data root"),
             output.constData());
         QVERIFY(!QFile::exists(out + QStringLiteral("/result.json")));
+    }
+
+    // --- the app quits mid-scenario (G93, F2c re-review N4: main.cpp's abort path)
+
+    void anAppClosedMidScenarioWritesItsResultAndExits3()
+    {
+        if (qEnvironmentVariable("PAPERLINE_UNDER_XVFB") != QLatin1String("1")) {
+            QSKIP("closes the app's window through X: runs under scripts/test-gpu.sh");
+        }
+        const XClient x;
+        QVERIFY2(x.ok(), "no X display");
+        QVERIFY(m_runtime.isValid());
+        QTemporaryDir root;
+        QTemporaryDir work;
+        // Closed in its first step, whenever the window shows: before step 0 or during it.
+        const QString scenario = work.filePath(QStringLiteral("quit-midway.json"));
+        {
+            QFile file(scenario);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write(wrap(R"({"op": "idle", "seconds": 60}, {"op": "quit"})")) > 0);
+        }
+        const QString out = work.filePath(QStringLiteral("out"));
+        QVERIFY(QDir().mkpath(out));
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("xcb"));
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), m_runtime.path());
+        env.insert(QStringLiteral("XDG_CACHE_HOME"), work.filePath(QStringLiteral("cache")));
+        env.remove(QStringLiteral("PAPERLINE_PERF_MARKS")); // the run's own: <out>/marks.jsonl
+        QProcess app;
+        app.setProcessEnvironment(env);
+        app.setProcessChannelMode(QProcess::MergedChannels);
+        app.start(QStringLiteral(PAPERLINE_APP_BINARY),
+            {QStringLiteral("--data-root"), root.path(), QStringLiteral("--scenario"), scenario,
+                QStringLiteral("--scenario-out"), out});
+        QVERIFY(app.waitForStarted(10000));
+        // Its library window, once mapped, closed as a window manager closes it for the user.
+        QList<xcb_window_t> windows;
+        QTRY_VERIFY_WITH_TIMEOUT(!(windows = x.windowsOf(app.processId())).isEmpty()
+                || app.state() == QProcess::NotRunning,
+            60000);
+        if (windows.isEmpty()) {
+            app.kill();
+            app.waitForFinished(5000);
+        }
+        QVERIFY2(!windows.isEmpty(), app.readAll().constData());
+        for (const xcb_window_t window : std::as_const(windows)) {
+            x.close(window);
+        }
+        const bool ended = app.waitForFinished(60000);
+        if (!ended) {
+            app.kill();
+            app.waitForFinished(5000);
+        }
+        const QByteArray output = app.readAll();
+        QVERIFY2(ended, output.constData());
+        QCOMPARE(app.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(app.exitCode() == 3, output.constData());
+        QFile file(out + QStringLiteral("/result.json"));
+        QVERIFY2(file.open(QIODevice::ReadOnly), output.constData());
+        const QJsonObject r = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(r.value("ok").toBool(true), false);
+        QCOMPARE(r.value("failed_step").toInt(-1), 0);
+        QCOMPARE(r.value("error").toString(),
+            QStringLiteral("scenario: the app quit before the scenario ended"));
+        const QJsonArray steps = r.value("steps").toArray();
+        QVERIFY(steps.size() <= 1); // idle, failed, if it had begun; never quit
+        for (const auto &step : steps) {
+            QCOMPARE(step.toObject().value("op").toString(), QStringLiteral("idle"));
+            QCOMPARE(step.toObject().value("ok").toBool(true), false);
+        }
+        QVERIFY(QFile::exists(out + QStringLiteral("/marks.jsonl"))); // flushed after exec()
     }
 };
 

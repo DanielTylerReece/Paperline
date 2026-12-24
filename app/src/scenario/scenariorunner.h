@@ -68,7 +68,13 @@ struct MarkTime
 {
     bool seen = false;
     quint64 tNs = 0;
+    qint64 arg = 0; // viewport_sharp's: the page shown, 0-based like currentPage (F2a, CA104)
 };
+
+// A viewport_sharp of `page` newer than `sinceNs` (G93, F2c re-review N2): page_turns and jump
+// take their target's, so a late sharp frame of the page shown before (a deferred mark takes its
+// swap's time, which can come just after goToPage) never ends a turn.
+bool sharpFrameOf(MarkTime sharp, quint64 sinceNs, qint64 page);
 
 // After a fling, the canvas ends its gesture 100 ms after the last wheel event (CanvasInput's
 // wheel-end timer) and settles 100 ms later (PageCanvas::kSettleMs): marks before then may still
@@ -83,9 +89,11 @@ inline constexpr quint64 kSharpQuietNs = 1'000'000'000;
 // viewport_sharp is newer than the last viewport mark, and no viewport, viewport_any or
 // viewport_sharp mark came for kSharpQuietNs after max(gesture_end + kFlingSettleNs, the last
 // mark)). `sinceNs` is the step's start (Other), the open step's start (Open) or gesture_end
-// (Zoom, Fling).
+// (Zoom, Fling). With `page` (Other: the document's currentPage), only a sharp frame of that page
+// counts (sharpFrameOf).
 std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
-    MarkTime viewport, MarkTime viewportAny, quint64 nowNs);
+    MarkTime viewport, MarkTime viewportAny, quint64 nowNs,
+    std::optional<qint64> page = std::nullopt);
 
 // --- find (F2c review I2)
 
@@ -111,6 +119,14 @@ inline constexpr qint64 kFindNoEvidenceMs = 2000;
 // only, once no scan shows: a scan that showed and ended, or findCount or findIndex changed
 // ("hits <count>"); without either, after kFindNoEvidenceMs ("hits <count>, no scan seen").
 std::optional<QString> findVerdict(const FindProgress &progress);
+
+// A `find` step's baseline, read right before it calls DocumentSession.find (G93, F2c re-review
+// N3): the session's view as of now, with every view its workers already sent applied first (the
+// session applies them on a queued call to itself, drain_gui), so an earlier search's late result
+// is in the baseline rather than taken for the new search's. std::nullopt while a scan still shows
+// (an earlier search is running: ask again), or without a session. The progress has countBefore
+// and indexBefore (and count and index) set.
+std::optional<FindProgress> findBaseline(QObject *session);
 
 class ScenarioRunner : public QObject
 {
