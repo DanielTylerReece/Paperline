@@ -1,13 +1,99 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <QtCore/QMutexLocker>
+#include <QtCore/QScopeGuard>
+#include <QtCore/QSemaphore>
+#include <QtCore/QThread>
+#include <QtQml/QQmlComponent>
+#include <QtQml/QQmlEngine>
 #include <QtQuick/QQuickImageProvider>
 #include <QtQuick/QQuickTextureFactory>
 #include <QtTest/QAbstractItemModelTester>
 #include <QtTest/QSignalSpy>
 
+#include <atomic>
+#include <memory>
+#include <vector>
+
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "pl_bridge/src/library.cxxqt.h"
 #include "test_main.h"
 #include "thumbprovider.h"
+
+namespace {
+// What a PendingProvider handed out, and whether it was deleted; outlives the provider.
+struct PendingLedger
+{
+    QMutex mutex;
+    std::vector<std::shared_ptr<ThumbState>> states;
+    std::atomic<bool> providerDeleted{false};
+
+    std::shared_ptr<ThumbState> first()
+    {
+        QMutexLocker lock(&mutex);
+        return states.empty() ? nullptr : states.front();
+    }
+};
+
+// Hands Qt's pixmap reader real ThumbResponses that never finish by themselves, as if Rust were
+// still drawing them (G101).
+class PendingProvider final : public QQuickAsyncImageProvider
+{
+public:
+    explicit PendingProvider(std::shared_ptr<PendingLedger> ledger)
+        : m_ledger(std::move(ledger))
+    {
+    }
+    ~PendingProvider() override
+    {
+        m_ledger->providerDeleted = true;
+    }
+    PendingProvider(const PendingProvider &) = delete;
+    PendingProvider &operator=(const PendingProvider &) = delete;
+
+    QQuickImageResponse *requestImageResponse(const QString &, const QSize &) override
+    {
+        auto state = std::make_shared<ThumbState>();
+        auto *response = new ThumbResponse(state);
+        QMutexLocker lock(&m_ledger->mutex);
+        m_ledger->states.push_back(std::move(state));
+        return response;
+    }
+
+private:
+    std::shared_ptr<PendingLedger> m_ledger;
+};
+
+// The response that `state` belongs to while it lives, else null (read under the state's lock).
+ThumbResponse *liveResponse(ThumbState &state)
+{
+    QMutexLocker lock(&state.mutex);
+    return state.response;
+}
+
+// An engine with a PendingProvider and an Image whose request the pixmap reader has taken.
+struct PendingImage
+{
+    std::shared_ptr<PendingLedger> ledger = std::make_shared<PendingLedger>();
+    QQmlEngine *engine = nullptr;
+    std::unique_ptr<QQmlComponent> component;
+    std::unique_ptr<QObject> image;
+
+    bool start()
+    {
+        engine = new QQmlEngine;
+        engine->addImageProvider(QStringLiteral("pending"), new PendingProvider(ledger));
+        component = std::make_unique<QQmlComponent>(engine);
+        component->setData(
+            "import QtQuick\nImage { asynchronous: true; source: \"image://pending/a\" }", QUrl());
+        image.reset(component->create());
+        if (!image) {
+            qWarning("%s", qPrintable(component->errorString()));
+            return false;
+        }
+        return QTest::qWaitFor([this] { return ledger->first() != nullptr; }, 10000);
+    }
+};
+} // namespace
 
 // ThumbnailProvider against the seam library: real CPU renders, offscreen is fine (no scene graph).
 // The seam library of seed 7 (pl_format::fixtures::library: 3 notebooks, 1 PDF, 1 folder) holds 3
@@ -100,6 +186,63 @@ private slots:
             response->cancel();
         }
         QTest::qWait(500); // late deliveries arrive after the responses are gone
+    }
+
+    // G101, the order tst_qml met in CI: QuickTest deletes a test's window, which cancels its
+    // images still loading, and then at once its engine. Qt's pixmap reader deletes a response only
+    // when it handles finished() on its own thread, and the engine ends that thread without waiting
+    // for the responses in flight. Here the reader thread is busy (held in an event of its own)
+    // while the image and the engine go: Qt 6.12.1 ended its loop without handling the image's
+    // cancel at all, so the response stayed, and so did the provider (the reader ties the
+    // provider's life to the response's destroyed()). The engine's teardown waits for the reader
+    // thread; the hold ends by its timeout.
+    void a_response_whose_image_and_engine_go_together_is_deleted_with_its_provider()
+    {
+        PendingImage p;
+        QVERIFY(p.start());
+        const auto state = p.ledger->first();
+        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
+        QThread *reader = nullptr;
+        {
+            QMutexLocker lock(&state->mutex);
+            QVERIFY(state->response != nullptr);
+            reader = state->response->thread();
+        }
+        QVERIFY(reader != QThread::currentThread());
+        auto holding = std::make_shared<QSemaphore>();
+        auto never = std::make_shared<QSemaphore>();
+        auto *hold = new QObject;
+        hold->moveToThread(reader);
+        QMetaObject::invokeMethod(
+            hold,
+            [hold, holding, never] {
+                holding->release();
+                never->tryAcquire(1, 2000);
+                hold->deleteLater();
+            },
+            Qt::QueuedConnection);
+        QVERIFY(holding->tryAcquire(1, 10000));
+        p.image.reset(); // cancels the request
+        p.component.reset();
+        delete p.engine; // ends the reader thread
+        QVERIFY2(liveResponse(*state) == nullptr, "the response outlived its engine");
+        QVERIFY2(p.ledger->providerDeleted, "the provider outlived its engine");
+    }
+
+    // G101: a response still loading when its engine goes (its Image outlives the engine). Qt
+    // 6.12.1's reader cancels it as its thread ends and never handles the finished() that cancel()
+    // posts, so the response stayed, with the provider. It is deleted once: the reader deletes its
+    // own job then, not the response (a second delete would fail under ASan).
+    void a_response_still_loading_when_its_engine_goes_is_deleted_with_its_provider()
+    {
+        PendingImage p;
+        QVERIFY(p.start());
+        const auto state = p.ledger->first();
+        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
+        p.component.reset();
+        delete p.engine; // ends the reader thread
+        QVERIFY2(liveResponse(*state) == nullptr, "the response outlived its engine");
+        QVERIFY2(p.ledger->providerDeleted, "the provider outlived its engine");
     }
 
     // The row signals of a diff with several ranges keep the model consistent at every step
