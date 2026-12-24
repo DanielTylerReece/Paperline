@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One QBENCHMARK slot each for the scenario file's functions (Task F2c), each asserting its result:
-// parseScenario on F2b's `interact` scenario (the longest file a measurement run reads) and opName.
+// parseScenario on F2b's `interact` scenario (the longest file a measurement run reads) and opName;
+// and for the runner's G93 helpers: sharpFrameOf and findBaseline.
 #include "scenario/scenariofile.h"
+#include "scenario/scenariorunner.h"
 
 #include <QtTest/QTest>
 
@@ -74,6 +76,32 @@ private slots:
             name = paperline::scenario::opName(Op::WaitFirstFrame);
         }
         QCOMPARE(QByteArray(name), QByteArrayLiteral("wait_first_frame"));
+    }
+
+    void bench_sharpFrameOf()
+    {
+        const paperline::scenario::MarkTime late{true, 10'003'000'000, 4};
+        bool counts = true;
+        QBENCHMARK {
+            counts = paperline::scenario::sharpFrameOf(late, 10'000'000'000, 5);
+        }
+        QVERIFY(!counts); // a late sharp frame of the page before
+    }
+
+    void bench_findBaseline()
+    {
+        // The session's find properties, as dynamic properties; nothing queued for it.
+        QObject session;
+        session.setProperty("findCount", 7);
+        session.setProperty("findIndex", 2);
+        session.setProperty("findScanning", QString());
+        std::optional<paperline::scenario::FindProgress> before;
+        QBENCHMARK {
+            before = paperline::scenario::findBaseline(&session);
+        }
+        QVERIFY(before.has_value());
+        QCOMPARE(before->countBefore, 7);
+        QCOMPARE(before->indexBefore, 2);
     }
 };
 

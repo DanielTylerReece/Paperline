@@ -561,7 +561,7 @@ private:
                 xcb_intern_atom(m_c, 0, static_cast<std::uint16_t>(std::strlen(name)), name),
                 nullptr),
             &std::free);
-        return reply ? reply->atom : XCB_ATOM_NONE;
+        return reply ? reply->atom : static_cast<xcb_atom_t>(XCB_ATOM_NONE);
     }
     // A 32-bit property's values (at most 32).
     QList<std::uint32_t> property(xcb_window_t window, xcb_atom_t name, xcb_atom_t type) const
