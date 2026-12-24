@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "name": "live-library",
+  "steps": [
+    {"op": "wait_first_frame", "timeout_s": 30},
+    {"op": "seam_library", "seed": 7, "notebooks": 2, "pdfs": 2, "epubs": 1, "folders": 1},
+    {"op": "wait_rows", "min": 3, "timeout_s": 30},
+    {"op": "open_all", "timeout_s": 90},
+    {"op": "export_first", "format": "pdf", "dest": "@OUT@/export-first.pdf", "dpi": 150, "kind": "pdf", "timeout_s": 180},
+    {"op": "minimise"},
+    {"op": "idle", "seconds": 0.5},
+    {"op": "restore"},
+    {"op": "sample_proc", "label": "library"},
+    {"op": "quit"}
+  ]
+}

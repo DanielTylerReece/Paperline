@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "smoke",
+  "steps": [
+    {"op": "wait_first_frame", "timeout_s": 20},
+    {"op": "seam_library", "seed": 7, "notebooks": 4, "pdfs": 2, "epubs": 1, "folders": 0},
+    {"op": "wait_rows", "min": 7, "timeout_s": 20},
+    {"op": "sample_proc", "label": "smoke"},
+    {"op": "idle", "seconds": 1},
+    {"op": "quit"}
+  ]
+}
