@@ -169,13 +169,23 @@ TestCase {
     }
 
     // CA39: a page past pl-render's ink budget shows the partial-page notice (E11 `pagePartial`; the canvas seam
-    // stands in for a 24 MiB page).
+    // stands in for a 24 MiB page). G58: so does a page with an image the canvas cannot draw. The test opens
+    // longestNotebook(); pl_format gives only the library's first notebook an image page (its first page, an asset that
+    // is neither PNG nor JPEG: the fixture's placeholder), and for this library's seed the longest notebook is that
+    // one. So page 0 is partial, as its export is incomplete, and the next page is whole. If the first check below
+    // fails, see first whether a fixture change made another notebook the longest.
     function test_partial_page_notice() {
         const notice = findChild(win.contentItem, "pagePartialText");
-        verify(!notice.visible);
+        verify(win.session.pageCount > 1);
+        win.session.goToPage(0);
+        tryCompare(win.session, "currentPage", 0);
+        tryVerify(() => notice.visible, 5000, "page 0's image is not drawn (or the notebook opened has no image page)");
+        win.session.goToPage(1);
+        tryCompare(win.session, "currentPage", 1);
+        tryVerify(() => !notice.visible, 5000, "page 1 is whole");
         verify(Seams.canvas('{"pagePartial": true}'));
         tryVerify(() => notice.visible, 3000);
-        compare(notice.text, "This page has more ink than Paperline draws at once; part of it is not shown");
+        compare(notice.text, "Part of this page is not shown");
         verify(Seams.canvas('{"pagePartial": false}'));
         tryVerify(() => !notice.visible, 3000);
     }

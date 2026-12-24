@@ -505,8 +505,11 @@ Window {
                         }
 
                         Text {
-                            // CA39: a page past pl-render's ink budget keeps what fits (`PageInk.over_budget`, E11
-                            // `pagePartial`).
+                            // E11 `pagePartial`: part of the page is not drawn. Its ink past pl-render's budget
+                            // (CA39, `PageInk.over_budget`), its template past the vertex budget, its text cut, an
+                            // image past the page's pixel budget or the per-image cap, or an image the canvas cannot
+                            // draw (G58: no file or blob here, neither PNG nor JPEG, does not decode). One wording
+                            // fits every cause.
                             objectName: "pagePartialText"
                             anchors.top: parent.top
                             anchors.topMargin: 12
@@ -515,7 +518,7 @@ Window {
                             visible: window.session.state === "ready" && !window.overviewOpen && canvas.pagePartial
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.Wrap
-                            text: qsTr("This page has more ink than Paperline draws at once; part of it is not shown")
+                            text: qsTr("Part of this page is not shown")
                             textFormat: Text.PlainText
                             font: Theme.small
                             color: Theme.ink2
