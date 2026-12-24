@@ -780,4 +780,42 @@ mod tests {
             );
         }
     }
+
+    /// The last-touch review (R-M1): the warm-up `warm/0` is checked like a measured run (a failed one fails P2 when
+    /// asserted and an asserted check), and an asserted check needs `prepare/`, which every run-scenarios.sh run has.
+    #[test]
+    fn the_warm_up_is_checked_and_an_asserted_check_needs_prepare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let d = dir.to_str().unwrap();
+        ci_run(dir, 300);
+        launched(dir, "warm/0", &result(vec![]));
+        write(dir, "warm/0/exit", "3\n");
+        let (code, _, err) = run(&args(&[d, "--assert", "ci"]));
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            err.contains("perf-report: warm/0: exit 3, left out\n"),
+            "{err}"
+        );
+        assert_eq!(
+            row(&results_toml(dir), "P2")["note"].as_str(),
+            Some("no data; left out: warm/0: exit 3")
+        );
+        assert_eq!(run(&args(&[d])).0, 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let d = dir.to_str().unwrap();
+        ci_run(dir, 300);
+        fs::remove_dir_all(dir.join("prepare")).unwrap();
+        let (code, _, err) = run(&args(&[d, "--assert", "ci"]));
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains(&format!(
+                "{d}/prepare: missing (every run starts from prepare, so an asserted check needs it)"
+            )),
+            "{err}"
+        );
+        assert_eq!(run(&args(&[d])).0, 0, "informational without --assert");
+    }
 }

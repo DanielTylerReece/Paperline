@@ -11,8 +11,9 @@
 #     directory, a small library outside build-host, missing tools (a PATH without them), no display, a running
 #     process named paperline;
 #   - dry runs of the whole orchestration with stand-ins first on PATH (dbus-run-session, gnome-keyring-daemon,
-#     busctl, fincore, cargo, podman, heaptrack, heaptrack_print) and a stand-in app: the re-run inside a private
-#     session bus, the throwaway keyring and its stop, the server's start and stop, the run order and directories,
+#     busctl, sync, fincore, cargo, podman, heaptrack, heaptrack_print) and a stand-in app: the re-run inside a private
+#     session bus, the throwaway keyring (the private bus's activation environment, ownership at start and before each
+#     launch, its stop), the server's start and stop, the run order and directories, the write-back of each root,
 #     one fresh copy of the prepared root per launch, the threaded render loop, eviction records, heaptrack's kept
 #     analysis, run.toml, the perf-report call and the exit codes, and each failure path (a failed prepare, an
 #     incomplete marks file, heaptrack's traces, heaptrack_print, perf-report outside 0-2);
@@ -205,17 +206,29 @@ if [[ " $* " == *" --unlock "* ]]; then
 fi
 echo "GNOME_KEYRING_CONTROL=/stand-in"
 EOF
-# The keyring's PID comes from the bus (GetConnectionUnixProcessID); STUB_KEYRING_PID names a process the test
-# started, so the script's stop can only reach that one.
+# busctl: the bus driver's methods and the Secret Service's ReadAlias. The keyring's PID (GetConnectionUnixProcessID)
+# is STUB_KEYRING_PID, else 1 (pid 1 is never stopped: it is not a gnome-keyring-daemon); STUB_NO_OWNER leaves the
+# Secret Service name unowned; once the stand-in app has written "<STUB_LOG>.keyring-gone", the keyring is gone.
 cat > "$stubs/busctl" << 'EOF'
 #!/usr/bin/env bash
 echo "busctl $*" >> "$STUB_LOG"
-if [[ " $* " == *" GetConnectionUnixProcessID "* ]]; then
-  [[ -n "${STUB_KEYRING_PID:-}" ]] || exit 1
-  echo "u $STUB_KEYRING_PID"
-  exit 0
-fi
-echo "o \"${STUB_COLLECTION:-/org/freedesktop/secrets/collection/login}\""
+case " $* " in
+  *" UpdateActivationEnvironment "*) exit 0 ;;
+  *" GetNameOwner "*)
+    [[ -z "${STUB_NO_OWNER:-}" && ! -e "$STUB_LOG.keyring-gone" ]] || exit 1
+    echo 's ":1.7"'
+    ;;
+  *" GetConnectionUnixProcessID "*)
+    [[ -z "${STUB_NO_OWNER:-}" && ! -e "$STUB_LOG.keyring-gone" ]] || exit 1
+    echo "u ${STUB_KEYRING_PID:-1}"
+    ;;
+  *) echo "o \"${STUB_COLLECTION:-/org/freedesktop/secrets/collection/login}\"" ;;
+esac
+EOF
+# sync: logged, so the order of write-backs and launches can be checked (review R-M2).
+cat > "$stubs/sync" << 'EOF'
+#!/usr/bin/env bash
+echo "sync $*" >> "$STUB_LOG"
 EOF
 cat > "$stubs/fincore" << 'EOF'
 #!/usr/bin/env bash
@@ -274,6 +287,8 @@ echo '{"t":0,"m":"main","a":0}' > "$PAPERLINE_PERF_MARKS"
 echo '{"schema":1,"ok":true}' > "$dir/result.json"
 # main.cpp's line when perf_flush times out (index CA104): the run still exits 0.
 [[ $name == "${STUB_INCOMPLETE:-none}" ]] && echo "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete" >&2
+# The keyring daemon dying while this scenario runs (review R-M6).
+[[ $name == "${STUB_KEYRING_GONE:-none}" ]] && : > "$STUB_LOG.keyring-gone"
 [[ $name == "${STUB_FAIL:-none}" ]] && exit 3
 exit 0
 EOF
@@ -303,7 +318,8 @@ out="$work/run1"
 status=0
 # A stand-in for the throwaway keyring daemon, which the bus names as the Secret Service's owner (review M9); and a
 # render loop left set to basic in the shell, which measurement runs must not inherit (review I4).
-sleep 300 &
+cp "$(command -v sleep)" "$work/named/gnome-keyring-daemon" # comm: gnome-keyring-d, which the stop checks
+"$work/named/gnome-keyring-daemon" 300 &
 keyring_pid=$!
 QSG_RENDER_LOOP=basic STUB_KEYRING_PID=$keyring_pid standin "$log" "$script" --app "$app" --reflib "$reflib" --out "$out" \
   --runs 2 --heaptrack > "$work/run1.out" 2> "$work/run1.err" || status=$?
@@ -329,7 +345,20 @@ esac
 has keyring-unlock "$log" "gnome-keyring-daemon --unlock --components=secrets --control-directory=$out/keyring-control | data=$out/root/data"
 has keyring-password-on-stdin "$log" "unlock stdin: 48 hex characters"
 has keyring-start "$log" "gnome-keyring-daemon --start --components=secrets --control-directory=$out/keyring-control | data=$out/root/data"
-has keyring-default-collection "$log" "busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default"
+has keyring-default-collection "$log" "busctl --user --auto-start=no call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default"
+# Review R-M6: before anything can be started on the private bus, its activation environment points at the run's
+# folder, so a Secret Service started there (if the throwaway one died) never reads the user's data; and no bus call
+# may start a service.
+has activation-environment-is-the-run "$log" "busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus UpdateActivationEnvironment a{ss} 5 HOME $out/root XDG_DATA_HOME $out/root/data XDG_CONFIG_HOME $out/root/config XDG_CACHE_HOME $out/root/cache XDG_STATE_HOME $out/root/state"
+first_activation=$(grep -n "UpdateActivationEnvironment" "$log" | head -n 1 | cut -d: -f1 || true)
+first_keyring=$(grep -n "^gnome-keyring-daemon " "$log" | head -n 1 | cut -d: -f1 || true)
+if [[ -n $first_activation && -n $first_keyring ]] && ((first_activation < first_keyring)); then
+  pass activation-environment-before-the-keyring
+else
+  bad activation-environment-before-the-keyring "lines $first_activation and $first_keyring"
+fi
+bus_calls=$(grep '^busctl ' "$log" || true)
+if grep -qv -- '--auto-start=no' <<< "$bus_calls"; then bad no-bus-call-starts-a-service "$bus_calls"; else pass no-bus-call-starts-a-service; fi
 has server-built-first "$log" "cargo build --locked --release -p pl-testkit --example reflib_serve | cwd=$root"
 has server-started "$log" "cargo run --locked --release -p pl-testkit --example reflib_serve -- $reflib $out/serve.env | cwd=$root"
 if grep -qx "reflib-serve: stopped" "$out/serve.log" 2> /dev/null; then pass server-stopped-at-exit; else bad server-stopped-at-exit "$(cat "$out/serve.log" 2> /dev/null)"; fi
@@ -348,6 +377,33 @@ idle idle/1 idle/1/marks.jsonl roots/idle-1/data yes no
 mem mem/1 mem/1/marks.jsonl roots/mem-1/data yes no
 mem mem-heaptrack/1 mem-heaptrack/1/marks.jsonl roots/mem-heaptrack-1/data yes no"
 same dry-run-launch-order-and-fresh-roots "$got" "$want"
+# Review R-M2: each fresh root is written back before its launch (and a cold root again, with the app's directory,
+# by pl_evict), so no launch is timed while the copy's dirty pages drain.
+syncs=$(grep -E '^(sync |app )' "$log" | sed -E 's/^app [^ ]+ out=([^ ]+) .*/app \1/' | sed "s#$out/##g" || true)
+want_syncs="app prepare
+sync -f -- roots/cold-1
+sync -f -- $work/build/app roots/cold-1
+app cold/1
+sync -f -- roots/cold-2
+sync -f -- $work/build/app roots/cold-2
+app cold/2
+sync -f -- roots/warm-0
+app warm/0
+sync -f -- roots/warm-1
+app warm/1
+sync -f -- roots/warm-2
+app warm/2
+sync -f -- roots/interact-1
+app interact/1
+sync -f -- roots/interact-2
+app interact/2
+sync -f -- roots/idle-1
+app idle/1
+sync -f -- roots/mem-1
+app mem/1
+sync -f -- roots/mem-heaptrack-1
+app mem-heaptrack/1"
+same fresh-roots-are-written-back-before-each-launch "$syncs" "$want_syncs"
 apps=$(grep '^app ' "$log" || true)
 if grep -qv " server=http://192.0.2.1:1 file=$reflib/scenarios/" <<< "$apps"; then bad launches-see-the-server "$apps"; else pass launches-see-the-server; fi
 same cold-runs-evicted "$(cat "$out/cold/1/evicted" "$out/cold/2/evicted" 2> /dev/null | tr '\n' ' ')" "yes yes "
@@ -372,7 +428,7 @@ has report-last "$log" "cargo xtask perf-report $out --assert none | cwd=$root"
 same report-is-the-last-call "$(grep -v '^busctl .* GetConnectionUnixProcessID ' "$log" | tail -n 1)" \
   "cargo xtask perf-report $out --assert none | cwd=$root"
 same keyring-stopped-after-the-report "$(tail -n 1 "$log")" \
-  "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.freedesktop.secrets"
+  "busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.freedesktop.secrets"
 
 # --- dry run 2: ci class, idle and mem only, idle fails: the report still runs, the run exits 1 -----------------------
 log="$work/calls2"
@@ -429,6 +485,18 @@ dry heaptrack-with-two-traces 1 "heaptrack left 2 traces" STUB_TRACES=2 -- --ref
 dry heaptrack-print-fails 1 "heaptrack_print failed" STUB_PRINT_FAIL=1 -- --reflib "$reflib" --only mem --heaptrack
 # Review M10: perf-report answering anything but 0, 1 or 2 (a panic, a failed build of xtask) is an error, exit 2.
 dry report-exit-101-is-an-error 2 "perf-report ended with exit 101" STUB_REPORT_EXIT=101 -- --reflib "$reflib" --only mem
+# Review R-M6: a Secret Service name the throwaway keyring does not own is never called (nothing is started in its
+# place), and a keyring that dies mid-run stops the run at the next launch, exit 2.
+dry keyring-without-an-owner 2 "the throwaway keyring did not start" STUB_NO_OWNER=1 -- --reflib "$reflib" --only mem
+if grep -q "ReadAlias" "$work/calls-keyring-without-an-owner"; then
+  bad keyring-unowned-name-never-called "$(cat "$work/calls-keyring-without-an-owner")"
+else
+  pass keyring-unowned-name-never-called
+fi
+dry keyring-gone-mid-run 2 "the throwaway keyring stopped during the run" STUB_KEYRING_GONE=idle -- \
+  --reflib "$reflib" --only idle,mem
+same keyring-gone-launches-nothing-more "$(grep '^app ' "$work/calls-keyring-gone-mid-run" | cut -d' ' -f2 | tr '\n' ' ' || true)" \
+  "prepare idle "
 
 # --- e2e.yml (review I1, index CA111): no job-level always(), which keeps a superseded run's job alive through
 # cancel-in-progress; scenario-mem runs when its gate was skipped (schedule, manual run) through !cancelled().

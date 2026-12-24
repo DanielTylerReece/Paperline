@@ -27,6 +27,9 @@ const DEFAULT_REFRESH_MHZ: f64 = 60_000.0;
 /// a test instead of drifting.
 pub const WHEEL_SETTLE_MS: f64 = 200.0;
 
+/// Last touch: a stub until the GREEN commit.
+pub const PINCH_SETTLE_MS: f64 = 0.0;
+
 /// P7b's condition (index CA104), recorded in its note.
 const P7B_RULE: &str = "P7b is read only from a threaded one-window run";
 
@@ -1037,7 +1040,8 @@ mod tests {
     }
 
     /// The F2c and G93 hand-offs (index CA109): P8 pairs a gesture's end with the first sharp frame before the next
-    /// gesture begins, and a gesture whose `wait_sharp` found the view already sharp has no P8 value.
+    /// gesture begins, and a gesture whose `wait_sharp` found the view already sharp has no P8 value. (These are
+    /// pinches, so each value runs from `gesture_end` + PINCH_SETTLE_MS.)
     #[test]
     fn settle_pairs_a_gesture_end_with_the_next_sharp_frame_before_the_next_gesture() {
         let mut m = String::new();
@@ -1066,14 +1070,14 @@ mod tests {
                 step(10, "zoom", "", 6590 * MS, 7000 * MS),
             ]}),
         );
-        assert_eq!(settle_ms(&r), vec![120.0]);
+        assert_eq!(settle_ms(&r), vec![20.0]);
     }
 
-    /// Controller ruling (fix round 1): a wheel gesture (every fling, and a zoom that fell back to Ctrl+wheel)
-    /// settles WHEEL_SETTLE_MS after its `gesture_end`, and P8 runs from there; a sharp frame before the settle point
-    /// counts 0. A pinch settles at its `gesture_end`.
+    /// Controller rulings (CA111(2), extended to pinches in the last touch): every gesture is measured from its
+    /// settle point, `gesture_end` + WHEEL_SETTLE_MS for a wheel gesture (every fling, a zoom that fell back to
+    /// Ctrl+wheel) and + PINCH_SETTLE_MS for a pinch; a sharp frame before the settle point counts 0.
     #[test]
-    fn a_wheel_gesture_is_measured_from_its_settle_point() {
+    fn each_gesture_is_measured_from_its_settle_point() {
         let mut m = String::new();
         m += &mark(10, "gesture_begin", 0);
         m += &mark(1000, "gesture_end", 0);
@@ -1084,25 +1088,37 @@ mod tests {
         m += &mark(4010, "gesture_begin", 0);
         m += &mark(5000, "gesture_end", 0);
         m += &mark(5100, "viewport_sharp", 0);
+        m += &mark(6010, "gesture_begin", 0);
+        m += &mark(7000, "gesture_end", 0);
+        m += &mark(7060, "viewport_sharp", 0);
         let r = run(
             &m,
             json!({"steps": [
                 gesture_step(1, "fling", "wheel", 0, 1100 * MS),
                 gesture_step(3, "zoom", "pinch", 2000 * MS, 3100 * MS),
                 gesture_step(5, "zoom", "ctrl-wheel", 4000 * MS, 5050 * MS),
+                gesture_step(7, "zoom", "pinch", 6000 * MS, 7050 * MS),
             ]}),
         );
-        assert_eq!(WHEEL_SETTLE_MS, 200.0);
-        assert_eq!(settle_ms(&r), vec![150.0, 120.0, 0.0]);
+        assert_eq!((WHEEL_SETTLE_MS, PINCH_SETTLE_MS), (200.0, 100.0));
+        assert_eq!(settle_ms(&r), vec![150.0, 20.0, 0.0, 0.0]);
     }
 
-    /// WHEEL_SETTLE_MS is CanvasInput's wheel-end timer plus PageCanvas's settle timer, the driver's own fling
-    /// settle; a change to either timer fails here instead of drifting.
+    /// The settle constants against the C++ they stand for, read from the sources so a change fails here instead of
+    /// drifting:
+    ///   - the timers: CanvasInput's wheel-end `kWheelEndMs`, PageCanvas's settle `kSettleMs`, the driver's fling
+    ///     settle `kFlingSettleNs`;
+    ///   - the wheel path: the wheel-end timer ends the wheel source;
+    ///   - the pinch path: `EndNativeGesture` ends the pinch source, the last source ending calls
+    ///     `PageCanvas::endGesture`, which starts the settle timer;
+    ///   - what `wheel_gesture` reads (the last-touch review, R-M3): the driver's input names and its
+    ///     `events <n>, <input>` step detail.
     #[test]
-    fn the_wheel_settle_constant_matches_the_canvas_timers() {
+    fn the_settle_constants_match_the_canvas_timers_and_the_driver_names() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
         let constant = |file: &str, name: &str| -> f64 {
-            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let text = read(file);
             let at = text
                 .find(&format!("{name} = "))
                 .unwrap_or_else(|| panic!("{name} in {file}"));
@@ -1113,11 +1129,55 @@ mod tests {
                 .collect();
             digits.parse().unwrap()
         };
+        // The text after `from`, up to the first `until` (a function body, a switch case).
+        let section = |file: &str, from: &str, until: &str| -> String {
+            let text = read(file);
+            let at = text
+                .find(from)
+                .unwrap_or_else(|| panic!("{from} in {file}"));
+            let rest = &text[at + from.len()..];
+            rest[..rest.find(until).unwrap_or(rest.len())].to_owned()
+        };
         let wheel_end = constant("app/src/canvasinput.cpp", "kWheelEndMs");
         let settle = constant("app/src/pagecanvas.h", "kSettleMs");
         let driver = constant("app/src/scenario/scenariorunner.h", "kFlingSettleNs") / 1e6;
         assert_eq!(WHEEL_SETTLE_MS, wheel_end + settle);
         assert_eq!(WHEEL_SETTLE_MS, driver);
+        assert_eq!(PINCH_SETTLE_MS, settle);
+
+        let input = read("app/src/canvasinput.cpp");
+        assert!(input.contains("m_wheelEnd.setInterval(kWheelEndMs);"));
+        assert!(input.contains("[this] { end(kWheelSource); }"));
+        let end_native = section(
+            "app/src/canvasinput.cpp",
+            "case Qt::EndNativeGesture:",
+            "case ",
+        );
+        assert!(end_native.contains("end(kPinchSource);"), "{end_native}");
+        let end = section(
+            "app/src/canvasinput.cpp",
+            "void CanvasInput::end(Source source)",
+            "\n}\n",
+        );
+        assert!(end.contains("m_canvas->endGesture();"), "{end}");
+        let canvas = read("app/src/pagecanvas.cpp");
+        assert!(canvas.contains("m_settle.setInterval(kSettleMs);"));
+        let end_gesture = section(
+            "app/src/pagecanvas.cpp",
+            "void PageCanvas::endGesture()",
+            "\n}\n",
+        );
+        assert!(end_gesture.contains("m_settle.start();"), "{end_gesture}");
+
+        let synth = read("app/src/scenario/inputsynth.cpp");
+        assert!(synth.contains(
+            "kind == Kind::Fling ? QStringLiteral(\"wheel\") : QStringLiteral(\"pinch\")"
+        ));
+        assert!(synth.contains("m_input = QStringLiteral(\"ctrl-wheel\");"));
+        let runner = read("app/src/scenario/scenariorunner.cpp");
+        assert!(runner.contains(
+            "succeed(QStringLiteral(\"events \") + n(events) + QStringLiteral(\", \") + input);"
+        ));
     }
 
     /// Index CA104's hand-off: `gui` holds only with one window drawing, so a gesture during which another window
@@ -1219,7 +1279,7 @@ mod tests {
                 }
                 "P8" => {
                     "no data; measured from the settle point: gesture_end + 200 ms for a wheel gesture (a fling, a \
-                     Ctrl+wheel zoom), gesture_end for a pinch"
+                     Ctrl+wheel zoom), + 100 ms for a pinch, 0 when the view was sharp before it"
                 }
                 _ => "no data",
             };
@@ -1358,7 +1418,10 @@ mod tests {
         // The threaded loop and one window drawing: P7b is read (1 ns of GUI work rounds to 0 ms).
         let p7b = row("P7b");
         assert_eq!((p7b.measured, p7b.pass), (Some(0.0), Some(true)));
-        assert_eq!(p7b.note, "P7b is read only from a threaded one-window run");
+        assert_eq!(
+            p7b.note,
+            "P7b is read only from a threaded one-window run (1 of 1 gestures qualified)"
+        );
         let p5 = row("P5");
         assert_eq!(
             (p5.measured, p5.samples, p5.statistic.as_str(), p5.pass),
@@ -1458,5 +1521,43 @@ mod tests {
         assert_eq!(row(&ci, "P20").pass, Some(true), "not asserted in CI");
         let none = evaluate(&set, AssertMode::None);
         assert_eq!(row(&none, "P20").pass, Some(true));
+    }
+
+    /// The last-touch review (R-M4): P7b's note says how many gestures had one window drawing, so a reader sees how
+    /// much the CA104 rule dropped.
+    #[test]
+    fn p7b_says_how_many_gestures_qualified() {
+        let mut m = mark(0, "gesture_begin", 0);
+        m += &frame(10, 1);
+        m += &frame(15, 0);
+        m += &frame(26, 1);
+        m += &mark(30, "gesture_end", 0);
+        m += &mark(100, "gesture_begin", 0);
+        m += &frame(110, 1);
+        m += &frame(126, 1);
+        m += &mark(130, "gesture_end", 0);
+        let interact = run(
+            &m,
+            json!({"steps": [
+                gesture_step(1, "fling", "wheel", 0, 40 * MS),
+                gesture_step(2, "fling", "wheel", 90 * MS, 140 * MS),
+            ]}),
+        );
+        let mut runs = BTreeMap::new();
+        runs.insert("interact".to_owned(), vec![interact]);
+        let set = RunSet {
+            runs,
+            render_loop: "threaded".to_owned(),
+            ..RunSet::default()
+        };
+        let rows = evaluate(&set, AssertMode::None);
+        let p7b = rows.iter().find(|o| o.id == "P7b").unwrap();
+        assert_eq!(
+            (p7b.samples, p7b.note.as_str()),
+            (
+                2,
+                "P7b is read only from a threaded one-window run (1 of 2 gestures qualified)"
+            )
+        );
     }
 }
