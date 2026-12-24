@@ -38,7 +38,8 @@ public:
     // the sync, and holds only with Qt's threaded render loop and one window drawing: in the basic
     // loop (offscreen) the awake period that renders a frame lands on the next one, so it reads
     // about 0; in the threaded loop it also holds the GUI thread's wait for the render thread to
-    // take the sync; with several windows the first to swap takes all of it.
+    // take the sync; with several windows the first to swap takes all of it. What it keeps for the
+    // window is freed when the window is destroyed.
     static void attach(QQuickWindow *window, quint32 windowId);
     static quint32 windowId(const QQuickWindow *window);
     // Thread-safe: may be called from the render thread (PageCanvas::updatePaintNode). A window
