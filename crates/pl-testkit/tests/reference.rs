@@ -125,3 +125,46 @@ fn the_reference_library_matches_spec_14() {
     );
     assert_eq!(content_of("epub"), 101);
 }
+
+/// What the library's Files view shows at the root, counted from each document's metadata as the app reads it (not
+/// trashed, not in a folder, not a template).
+fn shown_at_root(lib: &ReferenceLibrary) -> usize {
+    use pl_format::json::{DocKind, Metadata, Parent};
+    lib.docs
+        .iter()
+        .filter(|d| {
+            let meta = d
+                .files
+                .iter()
+                .find(|(name, _)| name.ends_with(".metadata"))
+                .map(|(_, bytes)| Metadata::parse(bytes).unwrap())
+                .unwrap();
+            meta.parent() == Parent::Root && meta.kind() != DocKind::Template && !meta.deleted()
+        })
+        .count()
+}
+
+/// `wait_mirror` waits until the library's `countAll` equals `expect_docs`, and `countAll` counts the Files view at
+/// the root (pl-logic `library::compute`), which never shows the trash: `fixtures::place` puts about 5 % of the
+/// generated documents there. CI's first `scenario-mem` run (run 51653592127) mirrored every document within 2 s of
+/// pairing, then waited out 600 s at `countAll 948` for an `expect_docs` of 1004.
+#[test]
+fn wait_mirror_expects_what_the_library_shows_at_the_root() {
+    // The reference shape from its outline (no payloads): the count the real app reached in CI.
+    let (manifest, scenarios) =
+        ReferenceLibrary::manifest_and_scenarios(Shape::Reference, REFERENCE_SEED);
+    assert_eq!(manifest["documents"], 1004);
+    assert_eq!(scenarios[0].0, "prepare");
+    assert_eq!(scenarios[0].1["steps"][1]["op"], "wait_mirror");
+    assert_eq!(scenarios[0].1["steps"][1]["expect_docs"], 948);
+    // The small shape, counted here from the metadata.
+    for seed in [3, REFERENCE_SEED] {
+        let lib = ReferenceLibrary::build(Shape::Small, seed);
+        let prepare = &lib.scenarios()[0].1;
+        assert_eq!(
+            prepare["steps"][1]["expect_docs"],
+            shown_at_root(&lib),
+            "seed {seed}"
+        );
+    }
+}
