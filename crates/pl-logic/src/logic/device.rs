@@ -7,7 +7,7 @@
 //! **Order.** Everything that reads or changes the SSH state (check, choose, an entered address,
 //! accept or forget the key, set or remove the password, the start of a backup) runs in call order
 //! on one lane: a task on the runtime that takes one command at a time from a bounded queue. A
-//! check never sees half of an accept, and a password followed at once by Check signs in in that
+//! check never sees half of an accept, and a password followed at once by Check signs in, in that
 //! order: a password the tablet refused is sent once (the Check does not send it again, see "No
 //! retry loop"), an accepted one signs in twice. Discovery and the backup copy run beside the
 //! lane: Cancel must stop a scan at once, and a copy may take minutes while the user checks the
