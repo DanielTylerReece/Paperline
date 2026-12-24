@@ -16,8 +16,10 @@
 //! came, at most three times), so `LibraryModel` and `DocumentSession` give its thumbnails a new
 //! URL and QML asks again. The same happens to a request pushed out of the queue (`too many
 //! thumbnails waiting`), once the queue has drained, and when a document's index changes after
-//! one of its thumbnails was drawn from it, also while it was being drawn (QML caches images by
-//! URL). Nothing polls.
+//! one of its thumbnails was drawn from it (QML caches images by URL): seen at the next catalogue
+//! tick, or when a thumbnail of the document is stamped, which covers a change during that draw and
+//! a change between two of its thumbnails (one stamp per document, `stamp_delivered`). Nothing
+//! polls.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
@@ -532,29 +534,35 @@ fn draw(core: &Arc<Core>, id: &ThumbId) {
 }
 
 /// Records that a thumbnail of `doc` drawn from the document index `index` (read by `make` before
-/// its files) is delivered, and stamps it with that index. A change of the document whose tick ran
-/// while the thumbnail was drawn found no stamp, and no later tick may come: so the index is
-/// compared with the catalogue now, under the same lock as the stamp (a tick after this sees the
-/// stamp, a tick before it is seen here), and a changed document gets its new revision at once.
-/// `true` when a revision went up (the caller notifies, without the lock).
+/// its files) is delivered, and stamps it with that index against the catalogue now, under the
+/// same lock (a tick after this sees the stamp, a tick before it is seen here). The document gets
+/// its new revision at once when the thumbnail's index, or the stamp of another of its thumbnails
+/// that this one replaces, is not the catalogue's (`ThumbRetry::stamp`), because no tick would
+/// notice either: a change whose tick ran while the thumbnail was drawn found no stamp, and no later
+/// tick may come; and a change between two of its thumbnails leaves the second's stamp equal to the
+/// new index, hiding that the first is out of date (the stamp is kept per document, G80). `true`
+/// when the revision went up (the caller notifies, without the lock).
 fn stamp_delivered(core: &Core, doc: DocId, index: Option<Hash>) -> bool {
     let mut retry = lock(&RETRY);
     retry.delivered(&doc);
     let Some(index) = index else {
         return false;
     };
-    retry.stamp(doc, index);
-    let Some(snapshot) = core.sync.store().map(|store| store.snapshot()) else {
-        return false;
+    let current = match core.sync.store() {
+        Some(store) => {
+            let snapshot = store.snapshot();
+            snapshot
+                .docs
+                .binary_search_by(|d| d.id.cmp(&doc))
+                .ok()
+                .and_then(|i| snapshot.docs.get(i))
+                .map(|d| d.index_hash)
+        }
+        // No catalogue to compare with: taken as current, so only a replaced stamp that differs
+        // bumps now, and the next tick compares the rest.
+        None => Some(index),
     };
-    let now = snapshot
-        .docs
-        .binary_search_by(|d| d.id.cmp(&doc))
-        .ok()
-        .and_then(|i| snapshot.docs.get(i))
-        .map(|d| d.index_hash);
-    // Only on a change: the catalogue-wide comparison is the tick's (O(stamped x log documents)).
-    now != Some(index) && !retry.content_changed(&snapshot).is_empty()
+    retry.stamp(doc, index, current)
 }
 
 // --- Drawing one thumbnail ---
@@ -1794,12 +1802,7 @@ mod tests {
         assert!(matches!(outcome(&rx), Outcome::Image(..)));
         on_tick(&core);
         assert_eq!(revision(&doc.id), 0, "unchanged");
-        let mut edited = doc.clone();
-        for (name, bytes) in &mut edited.files {
-            if name.ends_with(".rm") {
-                *bytes = pl_format::fixtures::image_page(13);
-            }
-        }
+        let edited = edited(&doc);
         install(&core, 2, std::slice::from_ref(&edited), &[]);
         on_tick(&core);
         assert_eq!(revision(&edited.id), 1, "its index changed");
@@ -1868,6 +1871,36 @@ mod tests {
             "the tick during the draw found nothing stamped"
         );
         assert_eq!(revision(&doc.id), 1, "noticed when it was stamped");
+        quiesce();
+        on_tick(&core);
+        assert_eq!(revision(&doc.id), 1, "once per change");
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    /// G80: one stamp per document. Its cover at 128 px is drawn from the old index, the document
+    /// changes, and before any tick (the pump runs the other tick subscribers first) its cover at
+    /// 256 px is drawn from the new index. The 128 px cover is out of date and no tick would notice
+    /// (the second stamp equals the new index), so the document gets its new revision as that stamp
+    /// is recorded.
+    #[test]
+    fn a_document_changed_between_two_of_its_thumbnails_gets_a_new_revision() {
+        let _serial = serial();
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let doc = pl_format::fixtures::notebook(17, 1, &spec());
+        install(&core, 1, std::slice::from_ref(&doc), &[]);
+        let (s, rx) = sink();
+        request(&core, cover(&doc, 128), s);
+        assert!(matches!(outcome(&rx), Outcome::Image(..)));
+        install(&core, 2, std::slice::from_ref(&edited(&doc)), &[]);
+        let (s, rx) = sink();
+        request(&core, cover(&doc, 256), s);
+        assert!(matches!(outcome(&rx), Outcome::Image(..)));
+        assert_eq!(
+            revision(&doc.id),
+            1,
+            "the 128 px cover, drawn from the old index, is asked for again"
+        );
         quiesce();
         on_tick(&core);
         assert_eq!(revision(&doc.id), 1, "once per change");
