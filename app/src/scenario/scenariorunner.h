@@ -19,11 +19,14 @@
 //   ("DocumentSession.find is missing").
 // - Where the op table leaves a race, the rule is closed here: `open` fails at once on a settled
 //   state other than the one expected; `wait_sharp` and `find` decide as sharpVerdict and
-//   findVerdict below say; the tablet backup only takes an answer that changed after the
-//   password's check.
+//   findVerdict below say; page_turns, jump and plain wait_sharp take only a sharp frame of their
+//   page (sharpFrameOf); `find` calls the session only once findBaseline has a baseline; the
+//   tablet backup only takes an answer that changed after the password's check.
 // - `quit`, or the end of the list, writes result.json (device id, transport counts, screen, rhi,
 //   zoom input, steps, samples, and `account` only when a `pair` step asks for it), flushes the
-//   marks (2 s) and emits finished(0).
+//   marks (2 s) and emits finished(0). An abort or the watchdog between the last step and the end
+//   of the list ends the run the same way (every step passed). The rhi is read once the library
+//   window's scene graph exists, so a window that closed or went still has its device written.
 // - result.json holds counts and states only: never a document name, an address, a path or a
 //   secret.
 #pragma once
@@ -68,7 +71,13 @@ struct MarkTime
 {
     bool seen = false;
     quint64 tNs = 0;
+    qint64 arg = 0; // viewport_sharp's: the page shown, 0-based like currentPage (F2a, CA104)
 };
+
+// A viewport_sharp of `page` newer than `sinceNs` (G93, F2c re-review N2): page_turns and jump
+// take their target's, so a late sharp frame of the page shown before (a deferred mark takes its
+// swap's time, which can come just after goToPage) never ends a turn.
+bool sharpFrameOf(MarkTime sharp, quint64 sinceNs, qint64 page);
 
 // After a fling, the canvas ends its gesture 100 ms after the last wheel event (CanvasInput's
 // wheel-end timer) and settles 100 ms later (PageCanvas::kSettleMs): marks before then may still
@@ -83,9 +92,11 @@ inline constexpr quint64 kSharpQuietNs = 1'000'000'000;
 // viewport_sharp is newer than the last viewport mark, and no viewport, viewport_any or
 // viewport_sharp mark came for kSharpQuietNs after max(gesture_end + kFlingSettleNs, the last
 // mark)). `sinceNs` is the step's start (Other), the open step's start (Open) or gesture_end
-// (Zoom, Fling).
+// (Zoom, Fling). With `page` (Other: the document's currentPage), only a sharp frame of that page
+// counts (sharpFrameOf).
 std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
-    MarkTime viewport, MarkTime viewportAny, quint64 nowNs);
+    MarkTime viewport, MarkTime viewportAny, quint64 nowNs,
+    std::optional<qint64> page = std::nullopt);
 
 // --- find (F2c review I2)
 
@@ -112,6 +123,15 @@ inline constexpr qint64 kFindNoEvidenceMs = 2000;
 // ("hits <count>"); without either, after kFindNoEvidenceMs ("hits <count>, no scan seen").
 std::optional<QString> findVerdict(const FindProgress &progress);
 
+// A `find` step's baseline, read right before it calls DocumentSession.find (G93, F2c re-review
+// N3): the session's view as of now, with every view its workers already sent applied first (the
+// session applies them on a queued call to itself, drain_gui), so an earlier search's late result
+// is in the baseline rather than taken for the new search's. One case remains: an earlier
+// inline-scanned search whose job is still queued or unpublished (see the definition).
+// std::nullopt while a scan still shows (an earlier search is running: ask again), or without a
+// session. The progress has countBefore and indexBefore (and count and index) set.
+std::optional<FindProgress> findBaseline(QObject *session);
+
 class ScenarioRunner : public QObject
 {
     Q_OBJECT
@@ -126,8 +146,10 @@ public:
     // True once result.json was written (or could not be) and finished() emitted.
     bool isOver() const;
     // Ends a run that is still going as failed, with `error` as it is: the step running (or the one
-    // about to run) is the failed one; writes result.json and emits finished(3). main.cpp calls it
-    // when the app quit before the scenario ended (its window closed, Quit).
+    // about to run) is the failed one; writes result.json and emits finished(3). Between the last
+    // step and the end of the list, every step passed: the run ends as that end ends it
+    // (finished(0)). main.cpp calls it when the app quit before the scenario ended (its window
+    // closed, Quit).
     void abort(const QString &error);
 
 signals:
@@ -176,6 +198,9 @@ private:
     void stopWaiting();
     void finishRun();
     bool writeResult() const;
+    // Reads the library window's graphics API and device class into m_rhiApi and m_rhiDevice once
+    // its scene graph exists (a device, or the software renderer); later calls do nothing.
+    void readRhi();
     // Fails the step with "no open document" and returns false when there is no current document.
     bool needDocument();
 
@@ -212,6 +237,9 @@ private:
     QObject *m_device = nullptr;
     QObject *m_exporter = nullptr;
     QPointer<QQuickWindow> m_libraryWindow;
+    QString m_rhiApi = QStringLiteral("unknown"); // result.json's rhi, as readRhi read it
+    QString m_rhiDevice = QStringLiteral("unknown");
+    bool m_rhiRead = false;
     bool m_exportConnected = false;
     bool m_backupConnected = false;
 

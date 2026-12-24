@@ -436,13 +436,17 @@ int main(int argc, char *argv[])
 #ifdef PAPERLINE_HAS_SCENARIO
         // Task F2c: the scenario runs once the library window exists; its end is the exit status
         // (0 every step passed, 3 one failed). Declared after the windows, so it goes first.
+        int scenarioExit = -1; // the runner's verdict, as finished() carried it (G93)
         std::unique_ptr<paperline::scenario::ScenarioRunner> runner;
         if (scenario) {
             if (auto *library = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))) {
                 runner = std::make_unique<paperline::scenario::ScenarioRunner>(
                     std::move(*scenario), scenarioOut, &instances, library);
                 QObject::connect(runner.get(), &paperline::scenario::ScenarioRunner::finished, &app,
-                    [](int code) { QCoreApplication::exit(code); });
+                    [&scenarioExit](int code) {
+                        scenarioExit = code;
+                        QCoreApplication::exit(code);
+                    });
                 runner->start();
             } else {
                 std::fputs("paperline: scenario: the main window was not created\n", stderr);
@@ -465,10 +469,14 @@ int main(int argc, char *argv[])
         result = QGuiApplication::exec();
 #ifdef PAPERLINE_HAS_SCENARIO
         // Task F2c: the app quit before the scenario ended (its window closed, Quit): the result
-        // says so and the run exits 3, never 0 without a result.json.
-        if (runner && !runner->isOver()) {
-            runner->abort(QStringLiteral("scenario: the app quit before the scenario ended"));
-            result = 3;
+        // says so and the run exits 3 (0 when every step had passed: ScenarioRunner::abort), never
+        // 0 without a result.json. The exit status is the runner's own verdict, never exec()'s (a
+        // stray exit() in the runner's last event-loop pass), so it agrees with result.json (G93).
+        if (runner) {
+            if (!runner->isOver()) {
+                runner->abort(QStringLiteral("scenario: the app quit before the scenario ended"));
+            }
+            result = scenarioExit >= 0 ? scenarioExit : 3;
         }
 #endif
         // F2a: no frame follows; everything marked so far is written before the teardown (2 s in

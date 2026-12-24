@@ -10,6 +10,7 @@
 #                     so a step reads {"detail": "...", "index": 3, "measure": "", "ok": true, "op": ...})
 #     nomatch <ERE>   does not match it
 #     file <name>     a non-empty file under the output directory
+#     pdf <name>      a file under the output directory that starts with the PDF signature "%PDF-" (G93)
 # - Exit 77 without a display (ctest reports it skipped: a plain ctest has none), 0 when every line
 #   holds, 1 otherwise (then result.json is printed: counts and states only), 2 for a usage error.
 set -uo pipefail
@@ -59,6 +60,13 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     'file '*)
       if [[ ! -s "$out/${line#file }" ]]; then
         echo "run.sh: missing or empty: ${line#file }"
+        failed=1
+      fi
+      ;;
+    'pdf '*)
+      # cmp -n 5: the first five bytes; a shorter or missing file differs.
+      if ! cmp -s -n 5 "$out/${line#pdf }" <(printf '%%PDF-'); then
+        echo "run.sh: not a PDF: ${line#pdf }"
         failed=1
       fi
       ;;

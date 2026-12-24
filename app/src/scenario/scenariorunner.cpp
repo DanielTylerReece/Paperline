@@ -16,6 +16,7 @@
 #include "windows.h"
 
 #include <QtCore/QAbstractItemModel>
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
@@ -94,11 +95,11 @@ qint64 number(const QJsonObject &f, const char *key)
     return f.value(QLatin1String(key)).toInteger();
 }
 
-// The marks clock reading of a mark's latest occurrence.
+// The marks clock reading of a mark's latest occurrence, and its arg.
 MarkTime markTime(PerfMarks::Mark mark)
 {
     const bridge::PerfLast last = bridge::perf_last(mark);
-    return {last.seen, last.t_ns};
+    return {last.seen, last.t_ns, last.arg};
 }
 
 bool isOpened(const QString &state)
@@ -157,10 +158,15 @@ QString n(qint64 value)
 
 } // namespace
 
-std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
-    MarkTime viewport, MarkTime viewportAny, quint64 nowNs)
+bool sharpFrameOf(MarkTime sharp, quint64 sinceNs, qint64 page)
 {
-    if (sharp.seen && sharp.tNs > sinceNs) {
+    return sharp.seen && sharp.tNs > sinceNs && sharp.arg == page;
+}
+
+std::optional<QString> sharpVerdict(SharpAfter after, quint64 sinceNs, MarkTime sharp,
+    MarkTime viewport, MarkTime viewportAny, quint64 nowNs, std::optional<qint64> page)
+{
+    if (page ? sharpFrameOf(sharp, sinceNs, *page) : sharp.seen && sharp.tNs > sinceNs) {
         return QString();
     }
     if (after != SharpAfter::Fling) {
@@ -195,6 +201,38 @@ std::optional<QString> findVerdict(const FindProgress &progress)
         return hits + QStringLiteral(", no scan seen");
     }
     return std::nullopt;
+}
+
+std::optional<FindProgress> findBaseline(QObject *session)
+{
+    if (session == nullptr) {
+        return std::nullopt;
+    }
+    // The session's workers hand it their views through a call queued to it (cxx-qt's
+    // qt_thread().queue; drain_gui applies the latest): run what is queued now. This also delivers
+    // any other call queued to the session early, ahead of earlier calls queued to other objects
+    // (today the session receives only its own drains this way).
+    //
+    // After this, an earlier search can still change the view only while its driver job is queued,
+    // or running and not yet published, when the new `find` is called:
+    // - one whose scan shows here is waited out;
+    // - pool answers of one still queued are queued after the new search's job, and the new
+    //   epoch drops them;
+    // - one scanned inline (typed text) publishes its own final view when its job runs: scan
+    //   ended, the old count. The session applies findCount, findIndex and findScanning from
+    //   every view without checking the needle (session.rs apply_view), so that view arrives
+    //   after this baseline and passes the new step if the count differs (G93 review G1).
+    // That needs two `find` steps in a row, the first ending "no scan seen" (the session's queue
+    // blocked for over 2 s), which its detail shows. Closing it needs a find serial carried in the
+    // session's view (a G-item).
+    QCoreApplication::sendPostedEvents(session, QEvent::MetaCall);
+    if (!text(session, "findScanning").isEmpty()) {
+        return std::nullopt;
+    }
+    FindProgress progress;
+    progress.countBefore = progress.count = integer(session, "findCount");
+    progress.indexBefore = progress.index = integer(session, "findIndex");
+    return progress;
 }
 
 ScenarioRunner::ScenarioRunner(ScenarioFile scenario, QString outDir, BridgeInstances *bridge,
@@ -236,6 +274,16 @@ ScenarioRunner::ScenarioRunner(ScenarioFile scenario, QString outDir, BridgeInst
     m_watchdog.setSingleShot(true);
     connect(&m_watchdog, &QTimer::timeout, this,
         [this] { failRun(QStringLiteral("scenario: overall timeout")); });
+    // result.json's rhi, read as soon as the library window's scene graph exists (G93, F2c
+    // re-review N1): a window that closed or went before the result is written may no longer say.
+    // sceneGraphInitialized comes from the render thread: the read runs here, on the GUI thread.
+    if (libraryWindow != nullptr) {
+        readRhi();
+        if (!m_rhiRead) {
+            connect(libraryWindow, &QQuickWindow::sceneGraphInitialized, this,
+                &ScenarioRunner::readRhi, Qt::QueuedConnection);
+        }
+    }
 }
 
 ScenarioRunner::~ScenarioRunner()
@@ -717,6 +765,7 @@ void ScenarioRunner::beginPageTurns(const Step &step)
         int stage = 0; // 0 turn the page, 1 wait until it is sharp, 2 wait out the interval
         QElapsedTimer clock;
         quint64 markedNs = 0;
+        qint64 target = 0; // the page this turn shows
     };
     auto turns = std::make_shared<Turns>();
     const QString doc = m_current;
@@ -742,13 +791,15 @@ void ScenarioRunner::beginPageTurns(const Step &step)
                     if (integer(session, "currentPage") != target) {
                         return Poll::failed(QStringLiteral("currentPage did not change") + which);
                     }
+                    turns->target = target;
                     turns->clock.start();
                     turns->stage = 1;
                     return Poll::pending();
                 }
                 case 1: {
-                    const bridge::PerfLast sharp = bridge::perf_last(PerfMarks::ViewportSharp);
-                    if (sharp.seen && sharp.t_ns > turns->markedNs) {
+                    // A sharp frame of this turn's page, never a late one of the page before (G93).
+                    if (sharpFrameOf(
+                            markTime(PerfMarks::ViewportSharp), turns->markedNs, turns->target)) {
                         turns->stage = 2;
                         continue;
                     }
@@ -789,10 +840,12 @@ void ScenarioRunner::beginJump(const Step &step)
         fail(why);
         return;
     }
+    // A sharp frame of the target page, never a late one of the page before (G93).
     wait(
-        [markedNs] {
-            const bridge::PerfLast sharp = bridge::perf_last(PerfMarks::ViewportSharp);
-            return sharp.seen && sharp.t_ns > markedNs ? Poll::ok() : Poll::pending();
+        [markedNs, target] {
+            return sharpFrameOf(markTime(PerfMarks::ViewportSharp), markedNs, target)
+                ? Poll::ok()
+                : Poll::pending();
         },
         step.timeoutMs);
 }
@@ -1000,47 +1053,62 @@ void ScenarioRunner::beginFind(const Step &step)
         return;
     }
     const QString doc = m_current;
-    QObject *session = sessionOf(doc);
-    // The values before the call, and every findScanning change from it on (a scan that shows and
-    // ends between two polls still counts): the evidence findVerdict needs.
-    const int countBefore = integer(session, "findCount");
-    const int indexBefore = integer(session, "findIndex");
-    m_findScanSeen = false;
-    m_findSession = session;
-    const QMetaObject *meta = session->metaObject();
-    const int property = meta->indexOfProperty("findScanning");
-    const int slot = metaObject()->indexOfSlot("findScanningChanged()");
-    if (property >= 0 && meta->property(property).hasNotifySignal() && slot >= 0) {
-        m_findWatch = connect(
-            session, meta->property(property).notifySignal(), this, metaObject()->method(slot));
-    }
-    if (const QString why = invoke(session, "find", field(step.fields, "text"),
-            step.fields.value(QLatin1String("page_only")).toBool());
-        !why.isEmpty()) {
-        fail(why);
-        return;
-    }
-    auto since = std::make_shared<QElapsedTimer>();
-    since->start();
+    const QString needle = field(step.fields, "text");
+    const bool pageOnly = step.fields.value(QLatin1String("page_only")).toBool();
+    // The call waits for a baseline (findBaseline, G93): an earlier search's views applied first,
+    // and its scan waited out while one shows. From the call on, every findScanning change counts
+    // (a scan that shows and ends between two polls too): the evidence findVerdict needs.
+    struct Search
+    {
+        bool called = false;
+        FindProgress before;
+        QElapsedTimer since;
+    };
+    auto search = std::make_shared<Search>();
     wait(
-        [this, doc, since, countBefore, indexBefore] {
-            const QObject *now = sessionOf(doc);
-            if (now == nullptr) {
+        [this, doc, needle, pageOnly, search] {
+            QObject *session = sessionOf(doc);
+            if (session == nullptr) {
                 return Poll::failed(QStringLiteral("no open document"));
             }
-            FindProgress progress;
-            progress.scanning = !text(now, "findScanning").isEmpty();
+            if (!search->called) {
+                const std::optional<FindProgress> before = findBaseline(session);
+                if (!before) {
+                    return Poll::pending();
+                }
+                m_findScanSeen = false;
+                m_findSession = session;
+                const QMetaObject *meta = session->metaObject();
+                const int property = meta->indexOfProperty("findScanning");
+                const int slot = metaObject()->indexOfSlot("findScanningChanged()");
+                if (property >= 0 && meta->property(property).hasNotifySignal() && slot >= 0) {
+                    m_findWatch = connect(session, meta->property(property).notifySignal(), this,
+                        metaObject()->method(slot));
+                }
+                if (const QString why = invoke(session, "find", needle, pageOnly); !why.isEmpty()) {
+                    return Poll::failed(why);
+                }
+                search->before = *before;
+                search->called = true;
+                search->since.start();
+                return Poll::pending();
+            }
+            FindProgress progress = search->before;
+            progress.scanning = !text(session, "findScanning").isEmpty();
             m_findScanSeen = m_findScanSeen || progress.scanning;
             progress.scanSeen = m_findScanSeen;
-            progress.countBefore = countBefore;
-            progress.indexBefore = indexBefore;
-            progress.count = integer(now, "findCount");
-            progress.index = integer(now, "findIndex");
-            progress.elapsedMs = since->elapsed();
+            progress.count = integer(session, "findCount");
+            progress.index = integer(session, "findIndex");
+            progress.elapsedMs = search->since.elapsed();
             const std::optional<QString> verdict = findVerdict(progress);
             return verdict ? Poll::ok(*verdict) : Poll::pending();
         },
-        step.timeoutMs, [] { return QStringLiteral("still scanning"); });
+        step.timeoutMs,
+        [search] {
+            return search->called ? QStringLiteral("still scanning")
+                                  : QStringLiteral("an earlier search still scanning");
+        });
+    poll(); // the call at once when nothing is in its way
 }
 
 void ScenarioRunner::findScanningChanged()
@@ -1066,11 +1134,21 @@ void ScenarioRunner::beginWaitSharp(const Step &step)
         after = previous == Op::Zoom ? SharpAfter::Zoom : SharpAfter::Fling;
         since = m_gestureEnd;
     }
+    const QString doc = m_current;
     wait(
-        [after, since] {
+        [this, after, since, doc] {
+            // Plain wait_sharp: a sharp frame of the page the document shows (G93).
+            std::optional<qint64> page;
+            if (after == SharpAfter::Other) {
+                const QObject *session = sessionOf(doc);
+                if (session == nullptr) {
+                    return Poll::failed(QStringLiteral("no open document"));
+                }
+                page = integer(session, "currentPage");
+            }
             const std::optional<QString> verdict = sharpVerdict(after, since,
                 markTime(PerfMarks::ViewportSharp), markTime(PerfMarks::Viewport),
-                markTime(PerfMarks::ViewportAny), bridge::perf_now_ns());
+                markTime(PerfMarks::ViewportAny), bridge::perf_now_ns(), page);
             return verdict ? Poll::ok(*verdict) : Poll::pending();
         },
         step.timeoutMs);
@@ -1112,6 +1190,13 @@ void ScenarioRunner::fail(const QString &reason)
 void ScenarioRunner::failRun(const QString &error)
 {
     if (m_over) {
+        return;
+    }
+    if (!m_stepOpen && m_index + 1 >= m_scenario.steps.size()) {
+        // Between the last step and the end of the list (the app quit, or the watchdog fired,
+        // before the end queued behind that step): every step passed, so the run ends as the end
+        // of the list ends it, and failed_step never names a step past the list (G93).
+        finishRun();
         return;
     }
     stopWaiting();
@@ -1203,6 +1288,7 @@ void ScenarioRunner::finishRun()
     m_over = true;
     stopWaiting();
     m_watchdog.stop();
+    readRhi(); // when its scene graph came up after the last read
     const bool written = writeResult();
     if (!written) {
         std::fputs("paperline: scenario: cannot write result.json\n", stderr);
@@ -1210,6 +1296,24 @@ void ScenarioRunner::finishRun()
     // main.cpp flushes again after exec() returns and says so if the marks file is incomplete.
     static_cast<void>(bridge::perf_flush(kFlushMs));
     emit finished(m_ok && written ? kExitOk : kExitFailed);
+}
+
+void ScenarioRunner::readRhi()
+{
+    if (m_rhiRead || m_libraryWindow.isNull()) {
+        return;
+    }
+    const QSGRendererInterface *renderer = m_libraryWindow->rendererInterface();
+    const QString api = renderer != nullptr ? apiName(renderer->graphicsApi()) : m_rhiApi;
+    if (const QRhi *rhi = m_libraryWindow->rhi()) {
+        m_rhiApi = api;
+        m_rhiDevice = deviceTypeName(rhi->driverInfo().deviceType);
+        m_rhiRead = true;
+    } else if (api == QLatin1String("software")) {
+        m_rhiApi = api;
+        m_rhiDevice = QStringLiteral("cpu"); // Qt Quick's software renderer
+        m_rhiRead = true;
+    }
 }
 
 bool ScenarioRunner::writeResult() const
@@ -1243,16 +1347,12 @@ bool ScenarioRunner::writeResult() const
                 screen != nullptr ? std::llround(screen->refreshRate() * 1000.0) : 0},
             {QStringLiteral("dpr"), screen != nullptr ? screen->devicePixelRatio() : 1.0},
         });
-    QString api = QStringLiteral("unknown");
-    QString deviceType = QStringLiteral("unknown");
-    if (!m_libraryWindow.isNull()) {
+    // As readRhi read it; a window whose scene graph never came up still names its API.
+    QString api = m_rhiApi;
+    const QString deviceType = m_rhiDevice;
+    if (!m_rhiRead && !m_libraryWindow.isNull()) {
         if (const QSGRendererInterface *renderer = m_libraryWindow->rendererInterface()) {
             api = apiName(renderer->graphicsApi());
-        }
-        if (const QRhi *rhi = m_libraryWindow->rhi()) {
-            deviceType = deviceTypeName(rhi->driverInfo().deviceType);
-        } else if (api == QLatin1String("software")) {
-            deviceType = QStringLiteral("cpu"); // Qt Quick's software renderer
         }
     }
     result.insert(QStringLiteral("rhi"),

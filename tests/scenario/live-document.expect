@@ -26,4 +26,5 @@ match "detail": "events [0-9]+, wheel", "index": 18, "measure": "", "ok": true, 
 match "detail": "", "index": 19, "measure": "", "ok": true, "op": "close",
 match "zoom_input": "pinch"
 nomatch "account"
-file export-doc.pdf
+# The export is a PDF (its signature), not just a non-empty file (G93).
+pdf export-doc.pdf
