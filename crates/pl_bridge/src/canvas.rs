@@ -281,9 +281,11 @@ use pl_render::export::{AnchorOffset, RgbaImage};
 use pl_render::geom::{Background, DocKey, PageDescriptor, PageKind, Rect, TemplateRef};
 use pl_render::ink::cache::{MESH_BUDGET, MeshCache};
 use pl_render::ink::{InkVertex, PageInk, tessellate_page_cancellable};
-use pl_render::pool::tiles::{CPU_TILE_BUDGET, TileCache, level_for, plan_adjacent, plan_tiles};
+use pl_render::pool::tiles::{
+    CPU_TILE_BUDGET, TileCache, level_for, plan_adjacent, plan_tiles, tile_grid,
+};
 use pl_render::pool::{
-    MemoryMode, PooledBuffer, Priority, RenderEvent, TileKey, TileRequest, level_scale,
+    MIN_LEVEL, MemoryMode, PooledBuffer, Priority, RenderEvent, TileKey, TileRequest, level_scale,
 };
 use pl_render::template_draw::builtin_template;
 use pl_render::text::{LinkTarget, PageLink, PageText, Quad};
@@ -551,6 +553,10 @@ struct InkFrame {
     /// The ink job generation that published it (`Shared::publish` sets it; F2a's viewport
     /// tracker settles the ink only on the latest job's frame).
     job: u64,
+    /// The page's strokes are not here yet: it has an `.rm` blob that is not downloaded (or no
+    /// blob cache is open), or it is not described. The frame draws without them, and F2a's
+    /// viewport tracker does not count the ink as handed over (review I1).
+    content_pending: bool,
 }
 
 impl InkFrame {
@@ -567,6 +573,7 @@ impl InkFrame {
             text: None,
             text_stamp: 0,
             job: 0,
+            content_pending: false,
         }
     }
 
@@ -600,6 +607,12 @@ static PAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// `PageCanvas` counts completion afresh whenever the epoch it reads changes, also across a
 /// backend made again.
 static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A tile no delivery matches, its level being below the render pool's `MIN_LEVEL`. A viewport
+/// epoch whose tiles are not known yet holds it as outstanding, so the epoch is never drawn; the
+/// epoch with the real plan replaces it (F2a review I1).
+const UNKNOWN_TILES: (i8, u16, u16) = (i8::MIN, u16::MAX, u16::MAX);
+const _: () = assert!(UNKNOWN_TILES.0 < MIN_LEVEL);
 
 /// Identities of text blocks (E12 `text_stamp`), from one rising counter, never 0.
 static TEXT_STAMP: AtomicU64 = AtomicU64::new(0);
@@ -902,8 +915,11 @@ struct CanvasBackend {
     resend: bool,
     next_mesh_id: u64,
     visible: bool,
-    /// How much of the visible viewport is handed over (Task F2a, `viewport_state`).
+    /// How much of the visible viewport is handed over (Task F2a, `viewport_state`). It runs
+    /// only while the marks are on (review m4).
     tracker: ViewportTracker,
+    /// `track_viewport`'s tile list, kept so a pan frame allocates nothing.
+    track_tiles: Vec<(u32, i8, u16, u16)>,
     /// The generation of the latest ink job started (`start_ink`), and that of the frame
     /// `take_ink` last handed over: the visible ink is outstanding while the second is behind.
     ink_wanted: u64,
@@ -985,6 +1001,7 @@ impl CanvasBackend {
             next_mesh_id: 1,
             visible: false,
             tracker: ViewportTracker::new(),
+            track_tiles: Vec::new(),
             ink_wanted: 0,
             ink_taken: 0,
         }
@@ -1076,17 +1093,22 @@ impl CanvasBackend {
             // F2a: one relaxed load when the marks are off.
             app_core::perf::mark(Mark::Viewport, (zoom * 1000.0).round() as i64);
         }
-        // F2a: a new plan or a new ink job is a new viewport epoch.
-        let track = view_changed || ink_started;
+        // F2a: a new plan or a new ink job is a new viewport epoch (tracked while marks are on).
+        let track = (view_changed || ink_started) && app_core::perf::enabled();
         let (Some(desc), Some(pdf_page)) = (desc, pdf_page) else {
             if track {
-                self.track_viewport(page, 0, &[]); // no PDF page: no tiles, only ink
+                // No PDF page: a notebook page has no tiles, only ink. A page not described yet
+                // (the document is loading) or an EPUB page waiting for its PDF has content that
+                // is not known yet (review I1).
+                let known = desc.is_some_and(|d| matches!(d.geometry.kind, PageKind::Note));
+                self.track_viewport(page, 0, &[], known);
             }
             return;
         };
         if !self.document_visible() {
             if track {
-                self.track_viewport(page, 0, &[]); // the document layer is hidden: no tiles
+                // The document layer is hidden: no tiles.
+                self.track_viewport(page, 0, &[], true);
             }
             return;
         }
@@ -1129,7 +1151,11 @@ impl CanvasBackend {
                 .retain(|t, _| t.0 == level && keep.contains(&(t.1, t.2)));
         }
         if track {
-            self.track_viewport(page, plan.level, &plan.visible);
+            // A PDF page not described from its Info (no Info yet, or the provisional description
+            // made before it) has no plan: its tiles are not known yet rather than none (review
+            // I1). An empty plan of a described page (a view off the page) is none.
+            let known = tile_grid(&desc.geometry, info.as_deref(), plan.level).is_some();
+            self.track_viewport(page, plan.level, &plan.visible, known);
         }
         let now = Instant::now();
         let missing = self.missing(pdf_page, plan.level, &plan.visible);
@@ -1282,18 +1308,24 @@ impl CanvasBackend {
         }
     }
 
-    /// Starts a viewport epoch (Task F2a): `visible` are the visible tiles of `page` at `level`
-    /// the plan wants (none without a document layer). Those PageCanvas already holds count as
-    /// handed over; the ink is outstanding until the latest ink job's frame is handed over.
-    /// O(visible tiles).
-    fn track_viewport(&mut self, page: u32, level: i8, visible: &[(u16, u16)]) {
-        let tiles: Vec<(u32, i8, u16, u16)> = visible
-            .iter()
-            .map(|&(tx, ty)| (page, level, tx, ty))
-            .collect();
+    /// Starts a viewport epoch (Task F2a; only while marks are on): `visible` are the visible
+    /// tiles of `page` at `level` the plan wants (none without a document layer). Those
+    /// PageCanvas already holds count as handed over; the ink is outstanding until the latest ink
+    /// job's frame with the page's strokes is handed over. Without `tiles_known` (the page's tiles
+    /// or content cannot be planned yet) the epoch also holds [`UNKNOWN_TILES`], so it is never
+    /// drawn (review I1). O(visible tiles), no allocation once the list has grown.
+    fn track_viewport(&mut self, page: u32, level: i8, visible: &[(u16, u16)], tiles_known: bool) {
+        let mut tiles = std::mem::take(&mut self.track_tiles);
+        tiles.clear();
+        tiles.extend(visible.iter().map(|&(tx, ty)| (page, level, tx, ty)));
+        if !tiles_known {
+            let (unknown_level, tx, ty) = UNKNOWN_TILES;
+            tiles.push((page, unknown_level, tx, ty));
+        }
         let epoch = VIEW_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         self.tracker
             .begin(epoch, page, &tiles, self.ink_taken < self.ink_wanted);
+        self.track_tiles = tiles;
         for &(tx, ty) in visible {
             if self.delivered.contains(&(level, tx, ty)) {
                 self.tracker.tile_delivered(page, level, tx, ty);
@@ -1323,6 +1355,7 @@ impl CanvasBackend {
             return Vec::new();
         }
         let max = usize::try_from(max).unwrap_or(usize::MAX);
+        let track = app_core::perf::enabled();
         let mut out = Vec::new();
         let mut ready = lock(&self.shared.ready);
         let mut i = 0;
@@ -1352,7 +1385,9 @@ impl CanvasBackend {
             });
             self.uploading.insert(handle, buf);
             self.delivered.insert((key.level, key.tx, key.ty));
-            self.tracker.tile_delivered(page, key.level, key.tx, key.ty);
+            if track {
+                self.tracker.tile_delivered(page, key.level, key.tx, key.ty);
+            }
         }
         out
     }
@@ -1434,13 +1469,17 @@ impl CanvasBackend {
             }
         }
         // F2a: the meshes are the current page's (`current_frame`); the latest job's frame
-        // settles the visible ink, an older one handed over again (device loss) does not.
-        if out.iter().any(|r| !r.removed) {
+        // settles the visible ink, an older one handed over again (device loss) does not, nor
+        // does a frame drawn without the page's strokes (review I1).
+        let track = app_core::perf::enabled();
+        if track && out.iter().any(|r| !r.removed) {
             self.tracker.ink_delivered(frame.page);
         }
-        if frame.job >= self.ink_wanted {
+        if frame.job >= self.ink_wanted && !frame.content_pending {
             self.ink_taken = frame.job;
-            self.tracker.ink_settled();
+            if track {
+                self.tracker.ink_settled();
+            }
         }
         out
     }
@@ -1845,7 +1884,10 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
     }
     let pages = link.pages.load_full();
     let Some(desc) = usize::try_from(page).ok().and_then(|i| pages.get(i)) else {
-        shared.publish(InkFrame::empty(page), epoch, None);
+        // Not described (yet): nothing to draw, and nothing known about its strokes.
+        let mut frame = InkFrame::empty(page);
+        frame.content_pending = true;
+        shared.publish(frame, epoch, None);
         return;
     };
     let mut frame = InkFrame::empty(page);
@@ -1907,7 +1949,8 @@ fn ink_job(shared: &Weak<Shared>, link: &Weak<SessionLink>, page: u32, epoch: u6
                 }
                 Err(_) => error = Some("Format"),
             },
-            Ok(None) => {}
+            // Not downloaded (or no blob cache open): drawn without its strokes for now.
+            Ok(None) => frame.content_pending = true,
             Err(kind) => error = Some(kind),
         }
     }
@@ -2490,6 +2533,7 @@ mod tests {
             text: None,
             text_stamp: 0,
             job: 0,
+            content_pending: false,
         }
     }
 
@@ -3011,6 +3055,16 @@ mod tests {
         (s.epoch, s.page, s.level)
     }
 
+    /// Turns the marks on (the tracker runs only then), writing into a directory the caller keeps.
+    /// Each test runs in a process of its own (nextest), so this test alone has them on.
+    fn marks_on() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::app_core::perf::init_at(
+            &dir.path().join("marks.jsonl")
+        ));
+        dir
+    }
+
     /// Hands over every tile `set_viewport` asked for (the render pool's answer, then `take_tiles`).
     fn answer_requests(b: &mut CanvasBackend, page: u32) -> usize {
         let epoch = b.shared.epoch.load(Ordering::Acquire);
@@ -3031,6 +3085,7 @@ mod tests {
 
     #[test]
     fn the_viewport_is_drawn_once_every_visible_tile_and_the_latest_ink_were_handed_over() {
+        let _marks = marks_on();
         let link = pdf_link_with_info(2);
         let mut b = backend(&link);
         assert_eq!(drawn(&b), (0, 0, 0), "nothing yet");
@@ -3080,6 +3135,7 @@ mod tests {
 
     #[test]
     fn a_page_without_tiles_is_drawn_once_its_ink_is_handed_over() {
+        let _marks = marks_on();
         let link = note_link(1);
         let mut b = backend(&link);
         view(&mut b, 0);
@@ -3093,6 +3149,7 @@ mod tests {
 
     #[test]
     fn only_the_latest_ink_jobs_frame_settles_the_ink_after_a_device_loss() {
+        let _marks = marks_on();
         let link = note_link(1);
         let mut b = backend(&link);
         view(&mut b, 0);
@@ -3130,6 +3187,181 @@ mod tests {
         assert_eq!(marks.len(), 2, "{text}");
         assert!(marks[0].ends_with("\"a\":1000}"), "{text}");
         assert!(marks[1].ends_with("\"a\":2500}"), "{text}");
+    }
+
+    #[test]
+    fn the_tracker_stays_idle_while_marks_are_off() {
+        // Review m4: without PAPERLINE_PERF_MARKS no viewport epoch is tracked (no tile list built,
+        // sorted or probed on a pan frame).
+        let link = pdf_link_with_info(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        assert!(answer_requests(&mut b, 0) > 0);
+        answer_ink(&mut b, 0);
+        b.set_viewport(0, -299.0, 0.0, 600.0, 800.0, 1.0, 1.0, true);
+        assert_eq!(drawn(&b), (0, 0, 0));
+    }
+
+    /// Page `i` of a PDF described before the document's Info, as `describe_pages` makes it then:
+    /// PDF-backed but note-sized (provisional), so the planner plans no tiles for it.
+    fn provisional_pdf_page(i: u32) -> PageDescriptor {
+        PageDescriptor {
+            geometry: PageGeometry {
+                kind: PageKind::PdfBacked {
+                    pdf_page: i,
+                    rotate: 0,
+                },
+                ..PageGeometry::note(1404.0, 1872.0)
+            },
+            ..pdf_page(i)
+        }
+    }
+
+    #[test]
+    fn a_pdf_page_described_before_its_info_is_drawn_only_once_its_tiles_are() {
+        // Review I1: the canvas can win the race against the pool's Info. That epoch has no tile
+        // plan, and the ink job's frame alone must not make it look drawn.
+        let _marks = marks_on();
+        let link = Arc::new(SessionLink::new(1, DocId(uuid::Uuid::nil()), DocKey(1)));
+        link.pages.store(Arc::new(vec![provisional_pdf_page(0)]));
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        assert!(b.requested.is_empty(), "no Info: no tiles planned");
+        answer_ink(&mut b, 0);
+        let (first, page, level) = drawn(&b);
+        assert_eq!(
+            (page, level),
+            (0, 1),
+            "its ink shows, its tiles are not known"
+        );
+        // The Info arrives (CA43: stored before the pages described from it). A view in between
+        // still has the provisional page.
+        link.pdf_info.store(Some(Arc::new(pl_render::geom::PdfInfo {
+            pages: vec![PdfPageBox {
+                crop_w_pt: 612.0,
+                crop_h_pt: 792.0,
+                rotate: 0,
+            }],
+        })));
+        b.set_viewport(0, -299.0, 0.0, 600.0, 800.0, 1.0, 1.0, true);
+        let (between, _, level) = drawn(&b);
+        assert!(between > first);
+        assert!(b.requested.is_empty());
+        assert_eq!(level, 1, "Info without the pages described from it");
+        // The pages described from the Info, and the session's pages_changed.
+        link.pages.store(Arc::new(vec![pdf_page(0)]));
+        b.shared.pages_changed();
+        view(&mut b, 0);
+        let (epoch, _, level) = drawn(&b);
+        assert!(epoch > between);
+        assert_eq!(level, 1);
+        assert!(answer_requests(&mut b, 0) > 0);
+        assert_eq!(
+            drawn(&b).2,
+            1,
+            "the new descriptions' ink job has not answered"
+        );
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b), (epoch, 0, 2));
+    }
+
+    #[test]
+    fn a_page_whose_content_is_not_known_yet_is_not_drawn_by_its_ink() {
+        let _marks = marks_on();
+        // An EPUB page waiting for its PDF.
+        let link = Arc::new(SessionLink::new(1, DocId(uuid::Uuid::nil()), DocKey(1)));
+        link.pages.store(Arc::new(vec![PageDescriptor {
+            geometry: PageGeometry::epub_pending(),
+            background: Background::None,
+            ..pdf_page(0)
+        }]));
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b).2, 1, "an EPUB page waiting for its PDF");
+        // A page not described yet: the document is still loading.
+        let link = Arc::new(SessionLink::new(1, DocId(uuid::Uuid::nil()), DocKey(1)));
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b).2, 1, "a page not described yet");
+    }
+
+    #[test]
+    fn a_notebook_frame_drawn_without_its_strokes_does_not_settle_the_ink() {
+        // Review I1: the ink job's frame of a page whose `.rm` blob is not downloaded draws the
+        // template only; the page is not drawn until a frame with its strokes is handed over.
+        let _marks = marks_on();
+        let link = note_link(1);
+        let mut b = backend(&link);
+        view(&mut b, 0);
+        let job = b.shared.ink_epoch.load(Ordering::Acquire);
+        let mut pending = frame(0, page_ink(Vec::new()), Vec::new());
+        pending.ink = None;
+        pending.content_pending = true;
+        assert!(b.shared.publish(pending, job, None));
+        assert!(
+            b.take_ink().iter().any(|r| !r.removed),
+            "its template is handed over"
+        );
+        assert_eq!(drawn(&b).2, 1, "but not its strokes");
+        b.set_viewport(0, -299.0, 0.0, 600.0, 800.0, 1.0, 1.0, true);
+        assert_eq!(drawn(&b).2, 1, "a later epoch waits for them too");
+        // A later ink job of the page (new descriptions) publishes the strokes.
+        link.pages.store(Arc::new(link.pages.load().to_vec()));
+        b.shared.pages_changed();
+        view(&mut b, 0);
+        assert_eq!(drawn(&b).2, 1);
+        answer_ink(&mut b, 0);
+        assert_eq!(drawn(&b).2, 2);
+    }
+
+    #[test]
+    fn the_ink_job_flags_a_page_whose_strokes_are_not_here_yet() {
+        use pl_store::blobs::BlobCache;
+        use pl_store::catalogue::StoreHandle;
+        use pl_store::paths::AccountKey;
+        let (_root, core) = start_core();
+        crate::app_core::install(Arc::clone(&core));
+        let rm = pl_format::fixtures::pen_page(3, 15, 2, 8);
+        let hash = Hash::of(&rm);
+        let link = note_link(1);
+        link.pages.store(Arc::new(vec![PageDescriptor {
+            rm: Some(hash),
+            ..link.pages.load()[0].clone()
+        }]));
+        let b = backend(&link);
+        let run = |page: u32| {
+            let epoch = b.shared.ink_epoch.load(Ordering::Acquire);
+            ink_job(
+                &Arc::downgrade(&b.shared),
+                &Arc::downgrade(&link),
+                page,
+                epoch,
+                1.0,
+            );
+            let frame = lock(&b.shared.frame).clone().expect("the job published");
+            assert_eq!(frame.page, page);
+            frame
+        };
+        let f = run(0);
+        assert!(f.content_pending, "no blob cache is open");
+        assert!(f.ink.is_none());
+        let paths = core
+            .paths
+            .account_dir(&AccountKey::derive("seam://canvas", "f2a"));
+        let store = StoreHandle::open(&paths).unwrap();
+        let blobs = Arc::new(BlobCache::open(&paths.blobs).unwrap());
+        core.sync
+            .install_seam_store(store, Arc::clone(&blobs), paths.clone());
+        let f = run(0);
+        assert!(f.content_pending, "the page's blob is not downloaded");
+        assert!(f.ink.is_none());
+        assert!(run(1).content_pending, "a page not described");
+        blobs.put_verified(&hash, &rm).unwrap();
+        let f = run(0);
+        assert!(!f.content_pending, "downloaded");
+        assert!(f.ink.as_ref().is_some_and(|ink| !ink.meshes.is_empty()));
     }
 
     /// One page's text from the render pool (`PageText` has no public constructor).

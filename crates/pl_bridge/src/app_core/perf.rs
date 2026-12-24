@@ -71,12 +71,20 @@ pub(crate) fn frame(window: u32, sync_ns: u32, gui_ns: u32, render_ns: u32) {
     }
 }
 
+/// Counts `n` records a caller dropped before they reached the sink (`PerfMarks`' bounded per-window queue), so the
+/// next `dropped` line carries them; nothing when off.
+pub(crate) fn count_dropped(n: u64) {
+    if let Some(s) = sink() {
+        s.count_dropped(n);
+    }
+}
+
 /// Time and argument of the latest `mark`; `None` when off or never recorded.
 pub(crate) fn last(mark: Mark) -> Option<(u64, i64)> {
     sink().and_then(|s| s.last(mark))
 }
 
-/// Writes everything queued so far; false when off or on timeout.
+/// Writes everything queued so far; false when off, on timeout, or when the writer stopped on a write error.
 pub(crate) fn flush(timeout: Duration) -> bool {
     sink().is_some_and(|s| s.flush(timeout))
 }

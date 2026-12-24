@@ -60,7 +60,11 @@ mod ffi {
         fn perf_mark(mark: u8, arg: i64);
         fn perf_frame(window: u32, sync_ns: u32, gui_ns: u32, render_ns: u32);
         fn perf_last(mark: u8) -> PerfLast;
-        /// Writes everything queued; false when marks are off or the writer did not answer in time.
+        /// Counts `count` records the caller dropped before they reached the sink (the next `dropped` line carries
+        /// them).
+        fn perf_count_dropped(count: u32);
+        /// Writes everything queued within `timeout_ms` in total; false when marks are off, the writer did not answer
+        /// in time, or it stopped on a write error (the file is incomplete).
         fn perf_flush(timeout_ms: u32) -> bool;
         /// Nanoseconds on the marks clock; 0 when marks are off.
         fn perf_now_ns() -> u64;
@@ -226,6 +230,10 @@ fn perf_mark(mark: u8, arg: i64) {
 
 fn perf_frame(window: u32, sync_ns: u32, gui_ns: u32, render_ns: u32) {
     app_core::perf::frame(window, sync_ns, gui_ns, render_ns);
+}
+
+fn perf_count_dropped(count: u32) {
+    app_core::perf::count_dropped(u64::from(count));
 }
 
 fn perf_last(mark: u8) -> ffi::PerfLast {

@@ -102,10 +102,20 @@ void installBusyClock()
     });
 }
 
+// Deferred marks a window holds until its next swap. A window that does not swap (minimised,
+// hidden) keeps no more; the rest are counted in the marks file's next `dropped` line.
+constexpr std::size_t kMaxPending = 64;
+
 void queue(WindowState *s, PerfMarks::Mark m, qint64 arg)
 {
-    std::lock_guard lock(s->pendingMutex);
-    s->pending.push_back({m, arg});
+    {
+        std::lock_guard lock(s->pendingMutex);
+        if (s->pending.size() < kMaxPending) {
+            s->pending.push_back({m, arg});
+            return;
+        }
+    }
+    bridge::perf_count_dropped(1);
 }
 
 } // namespace
@@ -220,8 +230,10 @@ void PerfMarks::thumbFinished()
     const qint64 delivered = g_thumbsDelivered.fetch_add(1, std::memory_order_relaxed) + 1;
     QCoreApplication *app = QCoreApplication::instance();
     if (g_thumbsInFlight.fetch_sub(1, std::memory_order_relaxed) == 1 && app != nullptr) {
-        // Queued behind QML's own handling of this response, so the swap that carries the mark
-        // shows the image.
+        // Posted after the response's finished() (ThumbnailProvider posts that first), so the GUI
+        // thread handles finished() before it arms the mark. Qt's pixmap reader may still hand
+        // the image to the item a little later, so the swap that carries the mark can come about
+        // a frame before the last thumbnail shows (F2d: P1b).
         QMetaObject::invokeMethod(
             app, [delivered] { markAtNextSwapOf(0, ThumbsDrawn, delivered); },
             Qt::QueuedConnection);

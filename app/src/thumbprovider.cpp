@@ -19,18 +19,19 @@ constexpr std::uint32_t kMaxSide = 16384;
 
 // Posts `finished` once (queued: the engine connects to it only after requestImageResponse
 // returns). The caller holds state.mutex. Every path that finishes a response (image, error,
-// cancel) comes here once, so the performance marks count one finish per request (Task F2a).
+// cancel) comes here once, so the performance marks count one finish per request (Task F2a),
+// after `finished` is posted, so the thumbs_drawn mark is armed behind it (F2a review m1).
 void postFinishedLocked(ThumbState &state)
 {
     if (state.finishedPosted) {
         return;
     }
     state.finishedPosted = true;
-    paperline::PerfMarks::thumbFinished();
     if (state.response != nullptr) {
         QMetaObject::invokeMethod(
             state.response, &QQuickImageResponse::finished, Qt::QueuedConnection);
     }
+    paperline::PerfMarks::thumbFinished();
 }
 
 // The Rust side's view of one response: completed once, from a worker thread or at once.

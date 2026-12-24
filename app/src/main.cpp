@@ -328,9 +328,16 @@ int main(int argc, char *argv[])
         }
         QObject::connect(&app, &QCoreApplication::aboutToQuit, &windows, &WindowManager::saveAll);
         result = QGuiApplication::exec();
-        // F2a: no frame follows; everything marked so far is written before the teardown.
-        paperline::PerfMarks::mark(paperline::PerfMarks::Quit);
-        paperline::bridge::perf_flush(2000);
+        // F2a: no frame follows; everything marked so far is written before the teardown (2 s in
+        // all). A flush that fails (a write error such as a full disk, or a writer that does not
+        // answer) leaves an incomplete file: said on stderr, without the path.
+        if (paperline::PerfMarks::enabled()) {
+            paperline::PerfMarks::mark(paperline::PerfMarks::Quit);
+            if (!paperline::bridge::perf_flush(2000)) {
+                std::fputs(
+                    "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete\n", stderr);
+            }
+        }
     } // windows, engine and singletons are destroyed here, still under the smoke message handler
 
     paperline::bridge::core_shutdown(); // P23

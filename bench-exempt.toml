@@ -165,6 +165,10 @@ path = "pl_logic::logic::pairing::ca::trust_ca_file"
 reason = "file I/O on the background pool (a bounded read, a 0600 copy written with fsync and rename, a directory fsync) plus pl_sync::http::validate_ca_pem, which pl-sync's validate_ca_pem case measures; its outcomes are unit-tested in logic::pairing::ca"
 
 [[exempt]]
+path = "pl_logic::logic::perf::PerfSink::count_dropped"
+reason = "one relaxed atomic add, so a benchmark would measure nothing but the Valgrind floor (F2a fix round 1, after the review's CA77 note on the trivial perf cases); its effect on the next dropped line is unit-tested in logic::perf"
+
+[[exempt]]
 path = "pl_logic::logic::device::DeviceCore::discover"
 reason = "spawns one task on the runtime and returns in O(1); the work is pl-device's (benchmarked there: discovery, ssh_*, backup_*), and the state mapping is covered by device_core_view"
 

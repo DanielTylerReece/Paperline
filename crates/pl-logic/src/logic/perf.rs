@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 
 /// Number of mark kinds.
 pub const MARK_COUNT: usize = 13;
@@ -118,11 +118,13 @@ pub enum Record {
         /// `frameSwapped − afterSynchronizing`.
         render_ns: u32,
     },
-    /// `{"t":<ns>,"dropped":<count>}`, written at a flush when the bounded queue dropped records.
+    /// `{"t":<ns>,"dropped":<count>}`, written at a flush when records were dropped since the previous `dropped`
+    /// line: a reader adds the lines up for the run's total.
     Dropped {
         /// Nanoseconds on the marks clock.
         t_ns: u64,
-        /// Records dropped so far.
+        /// Records dropped since the previous `dropped` line (a full queue, a writer that stopped on a write error,
+        /// or a caller's own bounded queue, `PerfSink::count_dropped`).
         count: u64,
     },
 }
@@ -165,6 +167,8 @@ pub struct PerfSink {
     last_t: [AtomicU64; MARK_COUNT],
     last_arg: [AtomicI64; MARK_COUNT],
     dropped: AtomicU64,
+    /// The part of `dropped` that `dropped` lines already carry.
+    reported: AtomicU64,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -181,7 +185,7 @@ impl PerfSink {
         let (tx, rx) = bounded(capacity.max(1));
         let writer = std::thread::Builder::new()
             .name("pl-perf".to_owned())
-            .spawn(move || write_loop(&rx, BufWriter::with_capacity(64 * 1024, file)))?;
+            .spawn(move || write_loop(rx, BufWriter::with_capacity(64 * 1024, file)))?;
         Ok(PerfSink::with_parts(tx, Some(writer)))
     }
 
@@ -192,6 +196,7 @@ impl PerfSink {
             last_t: std::array::from_fn(|_| AtomicU64::new(0)),
             last_arg: std::array::from_fn(|_| AtomicI64::new(0)),
             dropped: AtomicU64::new(0),
+            reported: AtomicU64::new(0),
             writer,
         }
     }
@@ -241,38 +246,56 @@ impl PerfSink {
         Some((t - 1, self.last_arg.get(i)?.load(Ordering::Relaxed)))
     }
 
-    /// Records dropped because the queue was full.
+    /// Records dropped so far, in total: the queue was full, or the writer had stopped on a write error.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Writes everything queued so far (and a `dropped` line when records were dropped); false on timeout.
+    /// Counts `n` records a caller dropped before they reached the sink (its own bounded queue), so the next
+    /// `dropped` line carries them.
+    pub fn count_dropped(&self, n: u64) {
+        self.dropped.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Writes everything queued so far, first a `dropped` line when records were dropped since the previous one;
+    /// false when that took longer than `timeout` in total, or the writer stopped on a write error.
     pub fn flush(&self, timeout: Duration) -> bool {
         let Some(tx) = &self.tx else { return false };
-        let dropped = self.dropped();
-        if dropped > 0
-            && tx
-                .send_timeout(
-                    Msg::Record(Record::Dropped {
-                        t_ns: self.now_ns(),
-                        count: dropped,
-                    }),
-                    timeout,
-                )
-                .is_err()
-        {
-            return false;
+        // One deadline for every stage (review m7). A timeout too large for the clock waits as long as needed.
+        let deadline = Instant::now().checked_add(timeout);
+        let total = self.dropped();
+        let new = total.saturating_sub(self.reported.fetch_max(total, Ordering::AcqRel));
+        if new > 0 {
+            let line = Msg::Record(Record::Dropped {
+                t_ns: self.now_ns(),
+                count: new,
+            });
+            let queued = match deadline {
+                Some(d) => tx.send_deadline(line, d).is_ok(),
+                None => tx.send(line).is_ok(),
+            };
+            if !queued {
+                // Not written: the next flush carries these too.
+                self.reported.fetch_sub(new, Ordering::AcqRel);
+                return false;
+            }
         }
         let (done_tx, done_rx) = bounded(1);
-        if tx.send_timeout(Msg::Flush(done_tx), timeout).is_err() {
-            return false;
-        }
-        done_rx.recv_timeout(timeout).is_ok()
+        let asked = match deadline {
+            Some(d) => tx.send_deadline(Msg::Flush(done_tx), d).is_ok(),
+            None => tx.send(Msg::Flush(done_tx)).is_ok(),
+        };
+        asked
+            && match deadline {
+                Some(d) => done_rx.recv_deadline(d).is_ok(),
+                None => done_rx.recv().is_ok(),
+            }
     }
 
     fn send(&self, record: Record) {
+        // Full (a slow disk) or disconnected (the writer stopped on a write error): either way the record is lost.
         if let Some(tx) = &self.tx
-            && let Err(TrySendError::Full(_)) = tx.try_send(Msg::Record(record))
+            && tx.try_send(Msg::Record(record)).is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -288,9 +311,11 @@ impl Drop for PerfSink {
     }
 }
 
-fn write_loop(rx: &Receiver<Msg>, mut out: BufWriter<File>) {
+/// The writer thread. A write error (a full disk) ends it: the queue disconnects, so every later record counts as
+/// dropped, and a flush reports false.
+fn write_loop(rx: Receiver<Msg>, mut out: BufWriter<File>) {
     let mut line = Vec::with_capacity(96);
-    for msg in rx {
+    while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Record(record) => {
                 line.clear();
@@ -300,7 +325,12 @@ fn write_loop(rx: &Receiver<Msg>, mut out: BufWriter<File>) {
                 }
             }
             Msg::Flush(done) => {
-                let _ = out.flush();
+                if out.flush().is_err() {
+                    // Disconnected before the flush hears of it (`done` goes unanswered), so a caller that saw
+                    // the flush fail sees every later record counted as dropped.
+                    drop(rx);
+                    return;
+                }
                 let _ = done.send(());
             }
         }
@@ -413,13 +443,124 @@ impl ViewportTracker {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::*;
 
-    fn temp_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("pl-perf-{}-{name}.jsonl", std::process::id()))
+    /// A marks file in a directory of its own, removed with the `TempDir` even when the test fails.
+    fn temp_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marks.jsonl");
+        (dir, path)
+    }
+
+    /// The records queued so far, in order (a detached sink's queue).
+    fn queued(rx: &Receiver<Msg>) -> Vec<Record> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                Msg::Record(r) => Some(r),
+                Msg::Flush(_) => None,
+            })
+            .collect()
+    }
+
+    /// The counts of the `dropped` records in `records`.
+    fn dropped_counts(records: &[Record]) -> Vec<u64> {
+        records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Dropped { count, .. } => Some(*count),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dead_writer_counts_every_record_it_loses_as_dropped() {
+        let (sink, queue) = PerfSink::detached(16);
+        drop(queue);
+        sink.mark(Mark::Step, 1);
+        sink.frame(0, 1, 2, 3);
+        assert_eq!(sink.dropped(), 2);
+        assert!(!sink.flush(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn a_write_error_stops_the_writer_fails_the_flush_and_counts_what_follows() {
+        // /dev/full takes the open and fails every write with ENOSPC: a full disk.
+        let sink = PerfSink::open(Path::new("/dev/full"), 64).unwrap();
+        sink.mark(Mark::Main, 0);
+        assert!(
+            !sink.flush(Duration::from_secs(5)),
+            "the buffered line could not be written"
+        );
+        sink.mark(Mark::Quit, 0);
+        assert_eq!(sink.dropped(), 1, "the writer is gone");
+    }
+
+    #[test]
+    fn each_dropped_line_counts_the_records_dropped_since_the_previous_one() {
+        let (sink, queue) = PerfSink::detached(4);
+        for i in 0..6 {
+            sink.mark(Mark::Step, i); // 4 queued, 2 dropped
+        }
+        assert_eq!(queued(&queue).len(), 4);
+        // Nobody answers the flush, so it fails after queueing its `dropped` line.
+        assert!(!sink.flush(Duration::from_millis(20)));
+        assert_eq!(dropped_counts(&queued(&queue)), vec![2]);
+        for i in 0..6 {
+            sink.mark(Mark::Step, i); // 2 more
+        }
+        sink.count_dropped(3); // and 3 that a caller's own queue dropped
+        let _ = queued(&queue);
+        assert!(!sink.flush(Duration::from_millis(20)));
+        assert_eq!(
+            dropped_counts(&queued(&queue)),
+            vec![5],
+            "only what was dropped since the last line"
+        );
+        assert_eq!(sink.dropped(), 7, "the counter itself is the total");
+        assert!(!sink.flush(Duration::from_millis(20)));
+        assert_eq!(
+            dropped_counts(&queued(&queue)),
+            Vec::<u64>::new(),
+            "nothing new"
+        );
+    }
+
+    #[test]
+    fn a_dropped_line_that_cannot_be_queued_is_written_by_the_next_flush() {
+        let (sink, queue) = PerfSink::detached(1);
+        sink.mark(Mark::Step, 0);
+        sink.mark(Mark::Step, 1); // dropped: the queue holds one record
+        assert!(!sink.flush(Duration::from_millis(20)), "the queue is full");
+        assert_eq!(queued(&queue).len(), 1, "no dropped line got in");
+        assert!(!sink.flush(Duration::from_millis(20)));
+        assert_eq!(dropped_counts(&queued(&queue)), vec![1]);
+    }
+
+    #[test]
+    fn flush_waits_at_most_its_timeout_in_total() {
+        // A writer that takes one record late, then never reads again: each stage of the flush
+        // has to wait for it. With one deadline the whole flush ends at the timeout.
+        let timeout = Duration::from_millis(1000);
+        let (sink, queue) = PerfSink::detached(1);
+        sink.mark(Mark::Step, 0);
+        sink.mark(Mark::Step, 1); // dropped, so the flush first queues a `dropped` line
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(timeout * 6 / 10);
+            let _ = queue.recv();
+            let _ = stop_rx.recv();
+            drop(queue);
+        });
+        let start = Instant::now();
+        assert!(!sink.flush(timeout));
+        let took = start.elapsed();
+        stop_tx.send(()).unwrap();
+        reader.join().unwrap();
+        assert!(took >= timeout, "{took:?}");
+        assert!(took < timeout * 13 / 10, "{took:?}");
     }
 
     #[test]
@@ -465,7 +606,7 @@ mod tests {
 
     #[test]
     fn a_sink_writes_every_record_in_order_and_flushes() {
-        let path = temp_file("order");
+        let (_dir, path) = temp_file();
         let sink = PerfSink::open(&path, 64).unwrap();
         sink.mark(Mark::Main, 0);
         sink.frame(0, 1, 2, 3);
@@ -489,8 +630,6 @@ mod tests {
             })
             .collect();
         assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
-        drop(sink);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -521,14 +660,13 @@ mod tests {
 
     #[test]
     fn dropping_the_sink_writes_what_is_queued() {
-        let path = temp_file("drop");
+        let (_dir, path) = temp_file();
         let sink = PerfSink::open(&path, 1024).unwrap();
         for i in 0..100 {
             sink.mark(Mark::Step, i);
         }
         drop(sink);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 100);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
