@@ -209,11 +209,22 @@ std::optional<FindProgress> findBaseline(QObject *session)
         return std::nullopt;
     }
     // The session's workers hand it their views through a call queued to it (cxx-qt's
-    // qt_thread().queue; drain_gui applies the latest): run what is queued now. After this, an
-    // earlier search can still change the view only while it is queued or running. A running one
-    // shows its scan here and is waited out; a queued one hands its searches out when it runs, so
-    // their answers are queued after the new search's job and dropped (the driver runs its jobs
-    // in order, and a new find's epoch drops an older find's hits).
+    // qt_thread().queue; drain_gui applies the latest): run what is queued now. This also delivers
+    // any other call queued to the session early, ahead of earlier calls queued to other objects
+    // (today the session receives only its own drains this way).
+    //
+    // After this, an earlier search can still change the view only while its driver job is queued,
+    // or running and not yet published, when the new `find` is called:
+    // - one whose scan shows here is waited out;
+    // - pool answers of one still queued are queued after the new search's job, and the new
+    //   epoch drops them;
+    // - one scanned inline (typed text) publishes its own final view when its job runs: scan
+    //   ended, the old count. The session applies findCount, findIndex and findScanning from
+    //   every view without checking the needle (session.rs apply_view), so that view arrives
+    //   after this baseline and passes the new step if the count differs (G93 review G1).
+    // That needs two `find` steps in a row, the first ending "no scan seen" (the session's queue
+    // blocked for over 2 s), which its detail shows. Closing it needs a find serial carried in the
+    // session's view (a G-item).
     QCoreApplication::sendPostedEvents(session, QEvent::MetaCall);
     if (!text(session, "findScanning").isEmpty()) {
         return std::nullopt;

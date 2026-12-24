@@ -112,12 +112,18 @@ target_compile_definitions(tst_scenariofile PRIVATE PAPERLINE_APP_BINARY="$<TARG
 add_dependencies(tst_scenariofile paperline)
 # G93 (F2c re-review N4, N1): the app quits mid-scenario when its window is closed (main.cpp's abort path), and the rhi
 # read before the library window went. The first closes the app's window as a window manager would, through libxcb
-# (Qt's xcb platform needs it, so it is there wherever the app runs on X); both skip unless drawn under
-# scripts/test-gpu.sh, so they run again here with label gpu.
-find_library(PAPERLINE_XCB_LIBRARY xcb REQUIRED)
-find_path(PAPERLINE_XCB_INCLUDE_DIR xcb/xcb.h REQUIRED)
-target_include_directories(tst_scenariofile PRIVATE ${PAPERLINE_XCB_INCLUDE_DIR})
-target_link_libraries(tst_scenariofile PRIVATE ${PAPERLINE_XCB_LIBRARY})
+# (Qt's xcb platform needs the library; a distribution that ships its headers apart, such as Debian's libxcb1-dev, may
+# lack them: then that slot is compiled out and skips, saying why); both skip unless drawn under scripts/test-gpu.sh, so
+# they run again here with label gpu.
+find_library(PAPERLINE_XCB_LIBRARY xcb)
+find_path(PAPERLINE_XCB_INCLUDE_DIR xcb/xcb.h)
+if(PAPERLINE_XCB_LIBRARY AND PAPERLINE_XCB_INCLUDE_DIR)
+  target_include_directories(tst_scenariofile PRIVATE ${PAPERLINE_XCB_INCLUDE_DIR})
+  target_link_libraries(tst_scenariofile PRIVATE ${PAPERLINE_XCB_LIBRARY})
+  target_compile_definitions(tst_scenariofile PRIVATE PAPERLINE_HAVE_XCB=1)
+else()
+  message(STATUS "libxcb or its headers (xcb/xcb.h) not found: ctest scenario_quit_midway skips the app's abort path")
+endif()
 add_test(NAME scenario_quit_midway COMMAND tst_scenariofile anAppClosedMidScenarioWritesItsResultAndExits3
   theRhiIsKnownAfterTheLibraryWindowIsGone)
 set_tests_properties(scenario_quit_midway PROPERTIES LABELS gpu TIMEOUT 180

@@ -126,9 +126,10 @@ std::optional<QString> findVerdict(const FindProgress &progress);
 // A `find` step's baseline, read right before it calls DocumentSession.find (G93, F2c re-review
 // N3): the session's view as of now, with every view its workers already sent applied first (the
 // session applies them on a queued call to itself, drain_gui), so an earlier search's late result
-// is in the baseline rather than taken for the new search's. std::nullopt while a scan still shows
-// (an earlier search is running: ask again), or without a session. The progress has countBefore
-// and indexBefore (and count and index) set.
+// is in the baseline rather than taken for the new search's. One case remains: an earlier
+// inline-scanned search whose job is still queued or unpublished (see the definition).
+// std::nullopt while a scan still shows (an earlier search is running: ask again), or without a
+// session. The progress has countBefore and indexBefore (and count and index) set.
 std::optional<FindProgress> findBaseline(QObject *session);
 
 class ScenarioRunner : public QObject

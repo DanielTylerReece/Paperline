@@ -23,7 +23,8 @@
 //   written after the window went; page_turns, jump and plain wait_sharp count only a sharp frame
 //   of their page; a find's baseline takes in an earlier search's queued views and waits out its
 //   scan; and, under scripts/test-gpu.sh (ctest scenario_quit_midway, label gpu), the app whose
-//   window is closed mid-scenario writes result.json and exits 3 (main.cpp's abort path).
+//   window is closed mid-scenario writes result.json and exits 3 (main.cpp's abort path; compiled
+//   only with libxcb's headers, else it skips and says so).
 #include "perfmarks.h"
 #include "pl_bridge/src/ffi_core.cxxqt.h"
 #include "scenario/inputsynth.h"
@@ -53,7 +54,9 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
+#ifdef PAPERLINE_HAVE_XCB // tests/CMakeLists.txt: libxcb and its headers were found
 #include <xcb/xcb.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -467,6 +470,7 @@ signals:
     void findScanningChanged();
 };
 
+#ifdef PAPERLINE_HAVE_XCB
 // An X client that closes another process's windows as a window manager does (G93, review N4): a
 // WM_DELETE_WINDOW client message to each mapped top-level window whose _NET_WM_PID is that
 // process. Xvfb (scripts/test-gpu.sh) runs no window manager, so top-level windows are the root's
@@ -590,6 +594,7 @@ private:
     xcb_atom_t m_protocols = XCB_ATOM_NONE;
     xcb_atom_t m_delete = XCB_ATOM_NONE;
 };
+#endif
 
 } // namespace
 
@@ -1585,6 +1590,10 @@ private slots:
 
     void anAppClosedMidScenarioWritesItsResultAndExits3()
     {
+#ifndef PAPERLINE_HAVE_XCB
+        QSKIP("built without libxcb or its headers (xcb/xcb.h not found at configure): "
+              "this test closes the app's window through X");
+#else
         if (qEnvironmentVariable("PAPERLINE_UNDER_XVFB") != QLatin1String("1")) {
             QSKIP("closes the app's window through X: runs under scripts/test-gpu.sh");
         }
@@ -1651,6 +1660,7 @@ private slots:
             QCOMPARE(step.toObject().value("ok").toBool(true), false);
         }
         QVERIFY(QFile::exists(out + QStringLiteral("/marks.jsonl"))); // flushed after exec()
+#endif
     }
 };
 
