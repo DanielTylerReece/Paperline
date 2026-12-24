@@ -1593,6 +1593,72 @@ macro_rules! cases {
                 run: |text: &'static pl_format::rm::scene::TextView<'static>| pl_logic::logic::session::page_text(text),
             }
             // --- end e16 ---
+            // --- f2a: perf ---
+            perf_mark_name => pl_logic::logic::perf::Mark::name {
+                setup: pl_logic::logic::perf::Mark::ViewportSharp,
+                run: |m: &pl_logic::logic::perf::Mark| pl_logic::logic::perf::Mark::name(*m),
+            }
+            perf_mark_from_code => pl_logic::logic::perf::Mark::from_code {
+                setup: 5_u8,
+                run: |c: &u8| pl_logic::logic::perf::Mark::from_code(*c),
+            }
+            perf_encode_line => pl_logic::logic::perf::encode_line {
+                setup: pl_logic::logic::perf::Record::Frame { t_ns: 123_456_789, window: 1, sync_ns: 812_000, gui_ns: 1_500_000, render_ns: 2_300_000 },
+                run: |r: &pl_logic::logic::perf::Record| { let mut out = Vec::with_capacity(96); pl_logic::logic::perf::encode_line(r, &mut out); out },
+            }
+            perf_sink_open => pl_logic::logic::perf::PerfSink::open {
+                setup: tempfile::TempDir::new().expect("temp dir"),
+                run: |d: &tempfile::TempDir| pl_logic::logic::perf::PerfSink::open(&d.path().join("open.jsonl"), 64),
+            }
+            perf_sink_now_ns => pl_logic::logic::perf::PerfSink::now_ns {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 64).expect("sink"); (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| pl_logic::logic::perf::PerfSink::now_ns(&p.0),
+            }
+            perf_sink_mark => pl_logic::logic::perf::PerfSink::mark {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 4096).expect("sink"); (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| { for i in 0..64 { pl_logic::logic::perf::PerfSink::mark(&p.0, pl_logic::logic::perf::Mark::Viewport, i); } },
+            }
+            perf_sink_frame => pl_logic::logic::perf::PerfSink::frame {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 4096).expect("sink"); (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| { for i in 0..64 { pl_logic::logic::perf::PerfSink::frame(&p.0, 0, i, i, i); } },
+            }
+            perf_sink_last => pl_logic::logic::perf::PerfSink::last {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 64).expect("sink"); s.mark(pl_logic::logic::perf::Mark::Viewport, 4000); (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| pl_logic::logic::perf::PerfSink::last(&p.0, pl_logic::logic::perf::Mark::Viewport),
+            }
+            perf_sink_dropped => pl_logic::logic::perf::PerfSink::dropped {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 64).expect("sink"); (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| pl_logic::logic::perf::PerfSink::dropped(&p.0),
+            }
+            perf_sink_flush => pl_logic::logic::perf::PerfSink::flush {
+                setup: { let d = tempfile::TempDir::new().expect("temp dir"); let s = pl_logic::logic::perf::PerfSink::open(&d.path().join("m.jsonl"), 256).expect("sink"); for i in 0..32 { s.mark(pl_logic::logic::perf::Mark::Step, i); } (s, d) },
+                run: |p: &(pl_logic::logic::perf::PerfSink, tempfile::TempDir)| pl_logic::logic::perf::PerfSink::flush(&p.0, std::time::Duration::from_secs(5)),
+            }
+            perf_tracker_new => pl_logic::logic::perf::ViewportTracker::new {
+                setup: (),
+                run: |unit: &()| { let () = *unit; pl_logic::logic::perf::ViewportTracker::new() },
+            }
+            perf_tracker_begin => pl_logic::logic::perf::ViewportTracker::begin {
+                setup: (pl_logic::logic::perf::ViewportTracker::new(), (0..20_u16).map(|i| (3_u32, 2_i8, i % 4, i / 4)).collect::<Vec<_>>()),
+                run: |p: &mut (pl_logic::logic::perf::ViewportTracker, Vec<(u32, i8, u16, u16)>)| pl_logic::logic::perf::ViewportTracker::begin(&mut p.0, 1, 3, &p.1, true),
+            }
+            perf_tracker_tile_delivered => pl_logic::logic::perf::ViewportTracker::tile_delivered {
+                setup: { let mut t = pl_logic::logic::perf::ViewportTracker::new(); let v: Vec<(u32, i8, u16, u16)> = (0..20_u16).map(|i| (3, 2, i % 4, i / 4)).collect(); t.begin(1, 3, &v, false); t },
+                run: |t: &mut pl_logic::logic::perf::ViewportTracker| { for i in 0..20_u16 { pl_logic::logic::perf::ViewportTracker::tile_delivered(t, 3, 2, i % 4, i / 4); } },
+            }
+            perf_tracker_ink_delivered => pl_logic::logic::perf::ViewportTracker::ink_delivered {
+                setup: pl_logic::logic::perf::ViewportTracker::new(),
+                run: |t: &mut pl_logic::logic::perf::ViewportTracker| pl_logic::logic::perf::ViewportTracker::ink_delivered(t, 0),
+            }
+            perf_tracker_ink_settled => pl_logic::logic::perf::ViewportTracker::ink_settled {
+                setup: pl_logic::logic::perf::ViewportTracker::new(),
+                run: |t: &mut pl_logic::logic::perf::ViewportTracker| pl_logic::logic::perf::ViewportTracker::ink_settled(t),
+            }
+            perf_tracker_state => pl_logic::logic::perf::ViewportTracker::state {
+                setup: pl_logic::logic::perf::ViewportTracker::new(),
+                run: |t: &pl_logic::logic::perf::ViewportTracker| pl_logic::logic::perf::ViewportTracker::state(t),
+            }
+            // --- end f2a ---
         }
     };
 }

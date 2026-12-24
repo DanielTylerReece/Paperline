@@ -368,6 +368,13 @@ private:
     std::atomic<int> m_findQuads{0}; // E13 test hook: find quads drawn by the last frame
     CanvasInput *m_input = nullptr; // E13: a child of this canvas
     qreal m_hoverZoom = 0;
+    // Performance marks (Task F2a): the viewport epoch, page and completion level last seen, and
+    // whether viewport_any was marked for the page. Render thread, inside updatePaintNode only;
+    // setSessionId resets them on the GUI thread, as it replaces m_backend.
+    quint64 m_perfEpoch = UINT64_MAX;
+    quint32 m_perfPage = UINT32_MAX;
+    quint8 m_perfLevel = 0;
+    bool m_perfAnyPage = false;
     // Guards m_tiles and m_imageTextures against the scene graph's invalidation, which runs on the
     // render thread while the GUI thread may be releasing resources.
     QMutex m_gpuMutex;
