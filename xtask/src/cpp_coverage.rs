@@ -13,7 +13,12 @@
 //!   written, without their parameters. A nested class declared in a private or protected section
 //!   is no public API and is skipped. The scan fails closed: the definition of a template
 //!   specialization or of a qualified name (`class Foo<int> {`, `class Outer::Inner {`) is an
-//!   error, and so is a class clang does not define (code under `#if 0`).
+//!   error, and so is a class clang does not define (code under `#if 0`). One exception (G74):
+//!   the tokens of `class lower_export Name {` and of `struct timespec when{};` (a variable or
+//!   data member of an elaborated type with a brace initialiser) have the same shape, so a name
+//!   with a plain identifier before it that clang defines no class of, but declares as a
+//!   variable or data member, is no class. `struct timespec now() const {` (a function) is no
+//!   definition either.
 //! - Counted members, read from clang's JSON AST of each class: public member functions
 //!   (constructors included; destructors, operators, conversion functions, deleted, defaulted and
 //!   implicit members excluded), public slots, and `Q_INVOKABLE` members of any access; one per
@@ -350,12 +355,14 @@ fn short_class(qualified: &str) -> &str {
 }
 
 /// One scanned class: its qualified name, the names from the outermost class inward (to find a
-/// nested class in its outer class's dump), and its header.
+/// nested class in its outer class's dump), its header, and whether a plain identifier came
+/// before its name (`Head::Definition::typed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Class {
     qualified: String,
     path: Vec<String>,
     header: String,
+    typed: bool,
 }
 
 /// The whole gate: classes in the scanned headers, clang per class with the compile command of a translation unit
@@ -371,11 +378,14 @@ pub fn run(
         for header in headers_in(root, dir)? {
             let source = std::fs::read_to_string(root.join(&header))
                 .map_err(|e| format!("{header}: {e}"))?;
-            for (qualified, path) in classes_in(&source).map_err(|e| format!("{header}: {e}"))? {
+            for (qualified, path, typed) in
+                classes_in(&source).map_err(|e| format!("{header}: {e}"))?
+            {
                 classes.push(Class {
                     qualified,
                     path,
                     header: header.clone(),
+                    typed,
                 });
             }
         }
@@ -393,16 +403,25 @@ pub fn run(
         by_outer.insert((class.header.as_str(), class.path[0].as_str()), dump?);
     }
     let mut members = BTreeSet::new();
-    for class in &classes {
+    // The scanned names that are classes: all but the variables clang names below.
+    let mut defined = vec![true; classes.len()];
+    for (class, defined) in classes.iter().zip(&mut defined) {
         let dump = by_outer
             .get(&(class.header.as_str(), class.path[0].as_str()))
             .ok_or_else(|| format!("{}: {} has no outer class", class.header, class.qualified))?;
-        let record = find_record(dump, root, &class.header, &class.path).ok_or_else(|| {
-            format!(
+        let Some(record) = find_record(dump, root, &class.header, &class.path) else {
+            // `struct timespec when{};` reads like `class EXPORT Name {`: where clang defines no
+            // class of that name but declares a variable or data member of it, the scan read a
+            // declaration of an elaborated type, which is no class (G74, E17 re-review N3).
+            if class.typed && declares_variable(dump, root, &class.header, &class.path) {
+                *defined = false;
+                continue;
+            }
+            return Err(format!(
                 "{}: clang printed no definition of {}",
                 class.header, class.qualified
-            )
-        })?;
+            ));
+        };
         for member in members_of(record, &class.header, root) {
             members.insert(Member {
                 class: class.qualified.clone(),
@@ -435,7 +454,10 @@ pub fn run(
         .iter()
         .filter(|(class, method)| {
             if method == "*" {
-                !classes.iter().any(|c| &c.qualified == class)
+                !classes
+                    .iter()
+                    .zip(&defined)
+                    .any(|(c, defined)| *defined && &c.qualified == class)
             } else {
                 !members
                     .iter()
@@ -479,9 +501,14 @@ fn headers_in(root: &Path, dir: &str) -> Result<Vec<String>, String> {
     Ok(headers)
 }
 
-/// The publicly reachable classes and structs a header defines: (qualified name, names from the
-/// outermost class inward).
-fn classes_in(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+/// One class the scan found: (qualified name, names from the outermost class inward, whether a
+/// plain identifier came before the name). A `typed` one may be a variable of an elaborated type
+/// (`struct timespec when{};`), which only clang can tell from `class lower_export Name {`:
+/// [`run`] asks it.
+type Scanned = (String, Vec<String>, bool);
+
+/// The publicly reachable classes and structs a header defines.
+fn classes_in(source: &str) -> Result<Vec<Scanned>, String> {
     enum Scope {
         Namespace(Vec<String>),
         Class { name: String, public: bool },
@@ -545,7 +572,7 @@ fn classes_in(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
                          specialization or a qualified name); define the class under its own name"
                     ));
                 }
-                Head::Definition { name, open } => {
+                Head::Definition { name, open, typed } => {
                     let name = text(name).to_owned();
                     let reachable = scopes.iter().all(|s| match s {
                         Scope::Class { public, .. } => *public,
@@ -567,7 +594,7 @@ fn classes_in(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
                         }
                         qualified.push(name.clone());
                         path.push(name.clone());
-                        found.push((qualified.join("::"), path));
+                        found.push((qualified.join("::"), path, typed));
                     }
                     pending = Some(Scope::Class {
                         name,
@@ -602,15 +629,29 @@ fn classes_in(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
 enum Head {
     /// A definition: the token index of its name and of its `{`. Attributes (`[[…]]`), macros and
     /// calls (`EXPORT_MACRO`, `alignas(16)`) may come before the name, `final` and a base clause
-    /// after it.
-    Definition { name: usize, open: usize },
+    /// after it. `typed`: a plain identifier came before the name, as a macro does in `class
+    /// lower_export Name {` and a type does in `struct timespec when{};` (a variable or data
+    /// member of an elaborated type with a brace initialiser); the tokens cannot tell the two
+    /// apart, so [`run`] takes clang's word for it.
+    Definition {
+        name: usize,
+        open: usize,
+        typed: bool,
+    },
     /// The definition of a template specialization (`class Foo<int> {`) or of a qualified name
     /// (`class Outer::Inner {`): the scan does not read these, so it refuses them.
     Unreadable,
-    /// No definition: a forward declaration, an elaborated type (`struct stat *p`), a template
-    /// parameter, an anonymous class.
+    /// No definition: a forward declaration, an elaborated type (`struct stat *p`, `struct
+    /// timespec now() const {`), a template parameter, an anonymous class.
     Other,
 }
+
+/// Words that end the search for a class's name: `final` follows the name; the others follow a
+/// type or a function's parameters in a declaration (`struct timespec const when{};`, `struct
+/// timespec now() const {`), and none names a class.
+const NOT_NAMES: [&str; 7] = [
+    "final", "override", "const", "volatile", "noexcept", "try", "requires",
+];
 
 fn class_head(tokens: &[Token], start: usize) -> Head {
     let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
@@ -637,10 +678,13 @@ fn class_head(tokens: &[Token], start: usize) -> Head {
     };
     let mut j = start;
     let mut name = None;
+    let mut typed = false;
     loop {
         if text(j) == "[" && text(j + 1) == "[" {
             j = after(j, "[", "]");
-        } else if is_ident(text(j)) && text(j) != "final" {
+        } else if is_ident(text(j)) && !NOT_NAMES.contains(&text(j)) {
+            // The plain identifier read so far is not the name.
+            typed |= name.is_some();
             if text(j + 1) == "(" {
                 j = after(j + 1, "(", ")");
                 name = None;
@@ -656,7 +700,9 @@ fn class_head(tokens: &[Token], start: usize) -> Head {
         return Head::Other;
     };
     match text(j) {
-        "{" | ":" | "final" => body(j).map_or(Head::Other, |open| Head::Definition { name, open }),
+        "{" | ":" | "final" => {
+            body(j).map_or(Head::Other, |open| Head::Definition { name, open, typed })
+        }
         "<" | "::" => {
             let mut k = j;
             loop {
@@ -906,10 +952,7 @@ fn find_record<'v>(
     };
     let header = canonical(&root.join(header));
     let mut record = values.iter().find_map(|value| {
-        let file = loc_file(value)?;
-        let in_header = canonical(Path::new(file)) == header
-            || (Path::new(file).is_relative() && header.ends_with(file.trim_start_matches("./")));
-        if !in_header {
+        if !located_in(value, &header) {
             return None;
         }
         if defines(value, &path[0]) {
@@ -923,6 +966,36 @@ fn find_record<'v>(
         record = inner(record).iter().find(|n| defines(n, name))?;
     }
     Some(record)
+}
+
+/// Whether the dump declares the last name of `path` as a variable or a data member (`VarDecl`,
+/// `FieldDecl`) where the scan read a class: at the top level in `header`, or in the class the
+/// names before it lead to.
+fn declares_variable(values: &[Value], root: &Path, header: &str, path: &[String]) -> bool {
+    let Some((name, outer)) = path.split_last() else {
+        return false;
+    };
+    let variable = |node: &Value| {
+        matches!(node["kind"].as_str(), Some("VarDecl" | "FieldDecl"))
+            && node["name"] == name.as_str()
+    };
+    if outer.is_empty() {
+        let header = canonical(&root.join(header));
+        values
+            .iter()
+            .any(|value| located_in(value, &header) && variable(value))
+    } else {
+        find_record(values, root, header, outer)
+            .is_some_and(|record| inner(record).iter().any(variable))
+    }
+}
+
+/// Whether a top-level dump value is located in `header` (canonical).
+fn located_in(value: &Value, header: &Path) -> bool {
+    loc_file(value).is_some_and(|file| {
+        canonical(Path::new(file)) == header
+            || (Path::new(file).is_relative() && header.ends_with(file.trim_start_matches("./")))
+    })
 }
 
 /// The file of a top-level dump value's location (each dump starts by naming its file).
@@ -1171,7 +1244,7 @@ private:
         let found: Vec<String> = classes_in(header)
             .unwrap()
             .into_iter()
-            .map(|(q, _)| q)
+            .map(|(q, _, _)| q)
             .collect();
         assert_eq!(
             found,
@@ -1321,7 +1394,7 @@ private:
         let found: Vec<String> = classes_in(header)
             .unwrap()
             .into_iter()
-            .map(|(q, _)| q)
+            .map(|(q, _, _)| q)
             .collect();
         assert_eq!(found, vec!["C", "Exported", "Aligned", "Bits"]);
         for (source, line) in [
@@ -1344,6 +1417,44 @@ private:
         let error = run(t.path(), &cc, &BTreeSet::new()).unwrap_err();
         assert!(
             error.contains("clang printed no definition of Gone"),
+            "{error}"
+        );
+    }
+
+    // G74 (E17 re-review N3): a variable or public member of an elaborated type with a brace
+    // initialiser (`struct stamp when{};`) and an inline member function returning one
+    // (`struct stamp now() const {`) are no classes. A class whose export macro is not in capitals
+    // is still a class, and a declaration clang never sees (`#if 0`) is still an error.
+    #[test]
+    fn variables_and_functions_of_an_elaborated_type_are_no_classes() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("stamp.h"),
+            "struct stamp { long s; };\n",
+        )
+        .unwrap();
+        let header = "#include \"stamp.h\"\n#define lower_export\n\
+            namespace ns {\nstruct stamp when{};\nstruct stamp const fixed{1};\n}\n\
+            struct Holder {\n    struct stamp when{};\n    struct stamp now() const { return when; }\n    void f();\n};\n\
+            class lower_export Lowered {\npublic:\n    void g();\n};\n";
+        let (t, cc) = fixture_with(header, outside.path());
+        let report = run(t.path(), &cc, &BTreeSet::new()).unwrap();
+        let names: Vec<String> = report
+            .missing
+            .iter()
+            .map(|m| format!("{}::{}", m.class, m.method))
+            .collect();
+        assert_eq!(names, vec!["Holder::f", "Holder::now", "Lowered::g"]);
+        // `*` names a class; a variable the scan first read as one is not.
+        let exempt = BTreeSet::from([("ns::when".to_owned(), "*".to_owned())]);
+        let report = run(t.path(), &cc, &exempt).unwrap();
+        assert_eq!(report.stale, vec![("ns::when".to_owned(), "*".to_owned())]);
+
+        let hidden = "#include \"stamp.h\"\n#if 0\nstruct stamp gone{};\n#endif\nstruct Here { void g(); };\n";
+        let (t, cc) = fixture_with(hidden, outside.path());
+        let error = run(t.path(), &cc, &BTreeSet::new()).unwrap_err();
+        assert!(
+            error.contains("clang printed no definition of gone"),
             "{error}"
         );
     }
