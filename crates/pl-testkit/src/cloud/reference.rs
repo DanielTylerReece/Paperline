@@ -382,4 +382,33 @@ mod tests {
             assert_eq!(payloads_made(), before, "{shape:?}: no payload generated");
         }
     }
+
+    /// The scenarios open the special documents from the library's Files view at the root (`open` finds a document's
+    /// row there), so none of them may be in the trash or a folder; the first generated notebook is placed at random
+    /// (`fixtures::place`). Checked on both shapes' outlines at the seed every measurement run uses.
+    #[test]
+    fn every_special_document_is_shown_at_the_root() {
+        use pl_format::json::{Metadata, Parent};
+        for shape in [Shape::Small, Shape::Reference] {
+            let lib = ReferenceLibrary::generate(shape, REFERENCE_SEED, false);
+            let at_root = |id: DocId| {
+                lib.docs.iter().any(|d| {
+                    d.id == id
+                        && d.files
+                            .iter()
+                            .find(|(name, _)| name.ends_with(".metadata"))
+                            .is_some_and(|(_, bytes)| {
+                                Metadata::parse(bytes).unwrap().parent() == Parent::Root
+                            })
+                })
+            };
+            let s = &lib.special;
+            let mut special = vec![s.pdf_long, s.dense_notebook, s.epub, s.notebook];
+            special.extend(s.doc_2400);
+            special.extend(s.encrypted_pdf);
+            for id in special {
+                assert!(at_root(id), "{shape:?}: {id:?} is not shown at the root");
+            }
+        }
+    }
 }
