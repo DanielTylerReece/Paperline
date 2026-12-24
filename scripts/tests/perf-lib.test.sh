@@ -268,7 +268,8 @@ idle idle/1 idle/1/marks.jsonl roots/idle-1/data yes no
 mem mem/1 mem/1/marks.jsonl roots/mem-1/data yes no
 mem mem-heaptrack/1 mem-heaptrack/1/marks.jsonl roots/mem-heaptrack-1/data yes no"
 same dry-run-launch-order-and-fresh-roots "$got" "$want"
-if grep '^app ' "$log" | grep -qv " server=http://192.0.2.1:1 file=$reflib/scenarios/"; then bad launches-see-the-server "$(grep '^app ' "$log")"; else pass launches-see-the-server; fi
+apps=$(grep '^app ' "$log" || true)
+if grep -qv " server=http://192.0.2.1:1 file=$reflib/scenarios/" <<< "$apps"; then bad launches-see-the-server "$apps"; else pass launches-see-the-server; fi
 same cold-runs-evicted "$(cat "$out/cold/1/evicted" "$out/cold/2/evicted" 2> /dev/null | tr '\n' ' ')" "yes yes "
 same launch-exit-codes "$(cat "$out"/{prepare,cold/1,cold/2,warm/0,warm/1,warm/2,interact/1,interact/2,idle/1,mem/1,mem-heaptrack/1}/exit 2> /dev/null | tr -d '\n')" "00000000000"
 has heaptrack-wraps-mem "$log" "heaptrack --record-only -o $out/mem-heaptrack/1/heaptrack"
