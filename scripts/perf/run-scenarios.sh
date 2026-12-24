@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Runs the spec §14 performance scenarios over a generated reference library and checks the budgets (Task F2d):
-# prepare (pair, mirror, open each special document once), then cold x n, warm x n (after one unmeasured warm-up),
-# interact x n, idle, mem and, with --heaptrack, mem under heaptrack; then cargo xtask perf-report <out>.
+# pair (pair and mirror), prepare (relaunched paired: thumbnails, each special document opened once), then cold x n,
+# warm x n (after one unmeasured warm-up), interact x n, idle, mem, with --heaptrack mem under heaptrack; perf-report.
 #   --app <paperline>  the paperline binary of a -DPAPERLINE_TEST_SEAMS=ON build (its CMakeCache.txt names the build)
 #   --reflib <dir>     a library from cargo xtask gen-library (manifest.json, secret, scenarios/); its shape must be
 #                      reference unless the class is build-host
@@ -103,7 +103,7 @@ case $rhi in
   "" | vulkan | opengl) ;;
   *) die "--rhi must be vulkan or opengl" ;;
 esac
-needed=(prepare)
+needed=(pair prepare)
 if [[ -n ${selected[cold]:-} || -n ${selected[warm]:-} ]]; then needed+=(start); fi
 if [[ -n ${selected[interact]:-} ]]; then needed+=(interact); fi
 if [[ -n ${selected[idle]:-} ]]; then needed+=(idle); fi
@@ -313,11 +313,22 @@ fresh_root() { # fresh_root <name>: a copy of the prepared root for one launch, 
   use_root "$dest"
 }
 
-# 7. The runs.
-launch prepare prepare "$out/prepare"
+# 7. The runs. Pairing is a launch of its own: the driver pairs behind first run's back, and first run then stays on
+# screen for the rest of that launch, so the library and its thumbnails never show there. prepare starts paired, on
+# the library screen, as every later launch does.
+prepared=0
+launch pair pair "$out/pair"
 if ((last != 0)); then
-  echo "run-scenarios: prepare failed, so nothing else is launched (every run starts from its paired, mirrored root)" >&2
+  echo "run-scenarios: pair failed, so nothing else is launched (every run starts from its paired, mirrored root)" >&2
 else
+  launch prepare prepare "$out/prepare"
+  if ((last != 0)); then
+    echo "run-scenarios: prepare failed, so nothing else is launched (every run starts from its paired, mirrored root)" >&2
+  else
+    prepared=1
+  fi
+fi
+if ((prepared)); then
   if [[ -n ${selected[cold]:-} ]]; then
     for ((i = 1; i <= runs; i++)); do
       fresh_root "cold-$i"

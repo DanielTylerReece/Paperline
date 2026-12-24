@@ -301,9 +301,17 @@ impl ReferenceLibrary {
                 json!({"op": "zoom", "to_percent": 100, "duration_ms": 800}),
             ]
         };
-        let mut prepare = vec![
+        // Pairing is a launch of its own. The driver pairs through the pairing bridge, not first run's screens, so the
+        // main window stays on first run for the rest of that launch and nothing there asks for library thumbnails
+        // (CI's second scenario-mem run timed out in wait_thumbs: "no thumbnails drawn"). prepare then starts paired,
+        // on the library screen, as every later launch does.
+        let pair = vec![
             json!({"op": "pair", "kind": "rmfakecloud", "server_env": "PAPERLINE_SCENARIO_SERVER", "code_env": "PAPERLINE_SCENARIO_CODE"}),
             json!({"op": "wait_mirror", "expect_docs": n, "timeout_s": 600}),
+            json!({"op": "quit"}),
+        ];
+        let mut prepare = vec![
+            json!({"op": "wait_first_frame", "timeout_s": 30}),
             json!({"op": "wait_thumbs", "timeout_s": 120}),
         ];
         let mut opened = vec![s.pdf_long, s.dense_notebook, s.epub, s.notebook];
@@ -368,6 +376,7 @@ impl ReferenceLibrary {
         ];
         let wrap = |name: &str, steps: Vec<Value>| crate::cloud::app::scenario(name, steps);
         vec![
+            ("pair", wrap("pair", pair)),
             ("prepare", wrap("prepare", prepare)),
             ("start", wrap("start", start)),
             ("interact", wrap("interact", interact)),

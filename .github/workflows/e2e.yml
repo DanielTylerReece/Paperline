@@ -166,6 +166,8 @@ jobs:
           path: |
             ${{ env.PL_PERF_OUT }}/results.toml
             ${{ env.PL_PERF_OUT }}/run.toml
+            ${{ env.PL_PERF_OUT }}/pair/result.json
+            ${{ env.PL_PERF_OUT }}/pair/exit
             ${{ env.PL_PERF_OUT }}/prepare/result.json
             ${{ env.PL_PERF_OUT }}/prepare/exit
             ${{ env.PL_PERF_OUT }}/*/*/result.json
