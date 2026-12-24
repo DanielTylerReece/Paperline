@@ -56,6 +56,13 @@ target_include_directories(paperline_ui PRIVATE $<TARGET_PROPERTY:Qt::GuiPrivate
 # seams off, so no build path is compiled into a released binary.
 if(PAPERLINE_TEST_SEAMS)
   target_compile_definitions(paperline_ui PUBLIC PAPERLINE_DEV_FONT_DIR="${PAPERLINE_FONT_BUILD_DIR}")
+  # Task F2c: the scenario driver (`paperline --scenario <file> --scenario-out <dir>`), so a release package has no
+  # automation entry point; main.cpp compiles its part under PAPERLINE_HAS_SCENARIO.
+  target_sources(paperline_ui PRIVATE
+    src/scenario/scenariofile.h src/scenario/scenariofile.cpp src/scenario/scenariorunner.h
+    src/scenario/scenariorunner.cpp src/scenario/inputsynth.h src/scenario/inputsynth.cpp
+    src/scenario/procsample.h src/scenario/procsample.cpp)
+  target_compile_definitions(paperline_ui PUBLIC PAPERLINE_HAS_SCENARIO=1)
 endif()
 
 # The bundled fonts (spec §8.9): copied next to the build for development and tests, installed for

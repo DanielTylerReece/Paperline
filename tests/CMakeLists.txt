@@ -106,6 +106,8 @@ target_compile_definitions(tst_portaltheme PRIVATE PAPERLINE_APP_BINARY="$<TARGE
 add_dependencies(tst_portaltheme paperline)
 paperline_qt_test(tst_perfmarks GPU)              # F2a
 paperline_qt_test(tst_perfmarks_bench BENCH)      # F2a
+paperline_qt_test(tst_scenariofile)               # F2c
+paperline_qt_test(tst_scenariofile_bench BENCH)   # F2c
 
 # The app binary itself: loads Main, renders one frame offscreen and exits 0 (app/src/main.cpp --smoke). It fails when
 # Main cannot be created, when Qt.application.version differs from AppInfo.version, or when anything logs a warning,
