@@ -4,12 +4,19 @@
 //! stdout, and checks the spec §14 budgets the run's class asserts (`--assert`, default `none`: build-host numbers are
 //! informational).
 //!
-//! It reads `run.toml`; `<scenario>/<n>/{marks.jsonl,result.json}` for the scenarios `cold`, `warm`, `interact`,
-//! `idle`, `mem` and `mem-heaptrack`, `n` from 1 (`warm/0` is the unmeasured warm-up, `prepare/` is never measured);
-//! `cold/<n>/evicted` (`yes` or `no`); and `mem-heaptrack/1/heaptrack.massif`. A run directory without a
-//! `result.json` (its launch failed) is left out and named on stderr, as is a run whose marks sink dropped records.
-//! Every count and size is bounded before it is read. Exit codes: 0; 1 when an asserted row failed (an asserted row
-//! without data fails); 2 on bad arguments or unreadable input (the message names the file).
+//! It reads `run.toml`; `<scenario>/<n>/{marks.jsonl,result.json,exit,output.log}` for the scenarios `cold`,
+//! `warm`, `interact`, `idle`, `mem` and `mem-heaptrack`, `n` from 1 (`warm/0` is the unmeasured warm-up), and the same
+//! files of `prepare/`, which is checked but never measured; `cold/<n>/evicted` (`yes` or `no`); and
+//! `mem-heaptrack/1/heaptrack.massif`. Every count and size is bounded before it is read.
+//!
+//! A run is left out of every row, and named on stderr, when it is invalid (F2d fix round 1): its `exit` is not 0,
+//! its `result.json` does not say `"ok": true`, its `output.log` holds the app's "the marks file is incomplete" line
+//! (index CA104), or its marks sink dropped records. Each row of that scenario fails when asserted, the massif of a
+//! left-out `mem-heaptrack` run is not read, and under `--assert reference|ci` any left-out run, `prepare` included,
+//! makes the check fail. A run directory without a `result.json` is unreadable input.
+//!
+//! Exit codes: 0; 1 when an asserted row failed (an asserted row without data fails) or, under an assert mode, a run
+//! was left out; 2 on bad arguments or unreadable input (the message names the file).
 
 mod budgets;
 mod marks;
@@ -40,7 +47,9 @@ const MAX_RESULT: u64 = 64 << 20;
 const MAX_MARKS: u64 = 1 << 30;
 /// heaptrack's massif output at most; it is streamed and only its `mem_heap_B=` lines are kept.
 const MAX_MASSIF: u64 = 16 << 30;
-/// A massif line is read in pieces of at most this many bytes.
+/// A launch's `output.log` (the app's stdout and stderr) at most; it is streamed.
+const MAX_OUTPUT_LOG: u64 = 4 << 30;
+/// A streamed line is read in pieces of at most this many bytes.
 const MAX_LINE: u64 = 1 << 20;
 
 /// Runs the command in `args` (its name first): (exit code, stdout, stderr).
@@ -55,7 +64,9 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         Err(why) => return (2, String::new(), format!("{notes}perf-report: {why}\n")),
     };
     let outcomes = budgets::evaluate(&set, mode);
-    let failed = outcomes.iter().any(|o| o.asserted && o.pass == Some(false));
+    let invalid_run =
+        mode != AssertMode::None && set.left_out.values().any(|runs| !runs.is_empty());
+    let failed = invalid_run || outcomes.iter().any(|o| o.asserted && o.pass == Some(false));
     let table = markdown(&outcomes);
     let (gpu_class, display) = facts(&set);
     let text = results::from_run(&run_toml, gpu_class, display, outcomes)
@@ -128,29 +139,33 @@ fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String>
     // Checked before any run is read: a broken run.toml fails at once.
     results::from_run(&run_toml, String::new(), String::new(), Vec::new())
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut set = RunSet::default();
+    let mut set = RunSet {
+        render_loop: run_toml
+            .get("render_loop")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        ..RunSet::default()
+    };
+    fn leave_out(set: &mut RunSet, notes: &mut String, scenario: &str, label: &str, why: &str) {
+        notes.push_str(&format!("perf-report: {label}: {why}, left out\n"));
+        set.left_out
+            .entry(scenario.to_owned())
+            .or_default()
+            .push(format!("{label}: {why}"));
+    }
+    let prepare = dir.join("prepare");
+    if prepare.is_dir()
+        && let (_, _, Some(why)) = read_launch(&prepare)?
+    {
+        leave_out(&mut set, notes, "prepare", "prepare", &why);
+    }
     for scenario in SCENARIOS {
         for (n, run_dir) in numbered(&dir.join(scenario))? {
-            let result_path = run_dir.join("result.json");
-            if !result_path.exists() {
-                notes.push_str(&format!(
-                    "perf-report: {scenario}/{n}: no result.json (the run failed), left out\n"
-                ));
+            let (result, marks, invalid) = read_launch(&run_dir)?;
+            if let Some(why) = invalid {
+                leave_out(&mut set, notes, scenario, &format!("{scenario}/{n}"), &why);
                 continue;
-            }
-            let result: Value = serde_json::from_str(&read_capped(&result_path, MAX_RESULT)?)
-                .map_err(|e| format!("{}: {e}", result_path.display()))?;
-            if !result.is_object() {
-                return Err(format!("{}: not a JSON object", result_path.display()));
-            }
-            let marks_path = run_dir.join("marks.jsonl");
-            let marks = marks::parse(&read_capped(&marks_path, MAX_MARKS)?)
-                .map_err(|e| format!("{}: {e}", marks_path.display()))?;
-            if marks.dropped > 0 {
-                notes.push_str(&format!(
-                    "perf-report: {scenario}/{n}: the marks sink dropped {} records\n",
-                    marks.dropped
-                ));
             }
             if scenario == "cold" {
                 set.cold_evicted.push(evicted(&run_dir, n, notes)?);
@@ -162,11 +177,80 @@ fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String>
             });
         }
     }
+    // Only a mem-heaptrack run that succeeded measures P21b.
+    let heaptrack_ran = set
+        .runs
+        .get("mem-heaptrack")
+        .is_some_and(|runs| runs.iter().any(|r| r.name == "mem-heaptrack/1"));
     let massif = dir.join("mem-heaptrack").join("1").join("heaptrack.massif");
-    if massif.exists() {
+    if heaptrack_ran && massif.exists() {
         set.massif = Some(massif_heap_lines(&massif)?);
     }
     Ok((run_toml, set))
+}
+
+/// One launch directory: its `result.json` and marks (both required: a launch without a result is unreadable input,
+/// not a run to leave out quietly), and why the run is invalid, if it is.
+fn read_launch(run_dir: &Path) -> Result<(Value, marks::Marks, Option<String>), String> {
+    let exit = read_exit(&run_dir.join("exit"))?;
+    let result_path = run_dir.join("result.json");
+    if !result_path.exists() {
+        let status = exit.map_or_else(|| "not recorded".to_owned(), |code| code.to_string());
+        return Err(format!(
+            "{}: missing (the launch wrote no result; its exit status was {status})",
+            result_path.display()
+        ));
+    }
+    let result: Value = serde_json::from_str(&read_capped(&result_path, MAX_RESULT)?)
+        .map_err(|e| format!("{}: {e}", result_path.display()))?;
+    if !result.is_object() {
+        return Err(format!("{}: not a JSON object", result_path.display()));
+    }
+    let marks_path = run_dir.join("marks.jsonl");
+    let marks = marks::parse(&read_capped(&marks_path, MAX_MARKS)?)
+        .map_err(|e| format!("{}: {e}", marks_path.display()))?;
+    let invalid = if let Some(code) = exit.filter(|&code| code != 0) {
+        Some(format!("exit {code}"))
+    } else if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        Some("the scenario failed (ok: false)".to_owned())
+    } else if says_marks_incomplete(&run_dir.join("output.log"))? {
+        Some("the marks file is incomplete".to_owned())
+    } else if marks.dropped > 0 {
+        Some(format!("the marks sink dropped {} records", marks.dropped))
+    } else {
+        None
+    };
+    Ok((result, marks, invalid))
+}
+
+/// A launch's `exit` file: the app's exit status as run-scenarios.sh recorded it; `None` when there is none.
+fn read_exit(path: &Path) -> Result<Option<i64>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = read_capped(path, MAX_SMALL)?;
+    text.trim()
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("{}: not an exit status", path.display()))
+}
+
+/// The line `main.cpp` prints when the marks could not be flushed (index CA104: the run is invalid; the app still
+/// exits 0 with a good result.json).
+const MARKS_INCOMPLETE: &[u8] = b"paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete";
+
+/// Whether a launch's `output.log` (absent: no) holds MARKS_INCOMPLETE, read as a stream.
+fn says_marks_incomplete(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut found = false;
+    stream_lines(path, MAX_OUTPUT_LOG, |line| {
+        found |= line
+            .windows(MARKS_INCOMPLETE.len())
+            .any(|w| w == MARKS_INCOMPLETE);
+    })?;
+    Ok(found)
 }
 
 /// A scenario directory's run directories by number, from 1 (0 is the unmeasured warm-up), named in plain decimal;
@@ -217,16 +301,31 @@ fn evicted(run_dir: &Path, n: u32, notes: &mut String) -> Result<bool, String> {
 
 /// The `mem_heap_B=` lines of heaptrack's massif output, read as a stream, so a large file costs one line of memory.
 fn massif_heap_lines(path: &Path) -> Result<String, String> {
+    let mut kept = String::new();
+    stream_lines(path, MAX_MASSIF, |line| {
+        if line.starts_with(b"mem_heap_B=") {
+            kept.push_str(&String::from_utf8_lossy(line));
+            if !kept.ends_with('\n') {
+                kept.push('\n');
+            }
+        }
+    })?;
+    Ok(kept)
+}
+
+/// Calls `each` with every line of `path` (pieces of at most MAX_LINE bytes), refusing a file larger than `limit`, so
+/// a large file costs one line of memory.
+fn stream_lines(path: &Path, limit: u64, mut each: impl FnMut(&[u8])) -> Result<(), String> {
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
     let file = File::open(path).map_err(named)?;
-    if file.metadata().map_err(named)?.len() > MAX_MASSIF {
+    if file.metadata().map_err(named)?.len() > limit {
         return Err(format!(
-            "{}: larger than the {MAX_MASSIF} bytes this report reads",
+            "{}: larger than the {limit} bytes this report reads",
             path.display()
         ));
     }
-    let mut reader = BufReader::new(file.take(MAX_MASSIF));
-    let (mut line, mut kept) = (Vec::new(), String::new());
+    let mut reader = BufReader::new(file.take(limit));
+    let mut line = Vec::new();
     loop {
         line.clear();
         if (&mut reader)
@@ -235,14 +334,9 @@ fn massif_heap_lines(path: &Path) -> Result<String, String> {
             .map_err(named)?
             == 0
         {
-            return Ok(kept);
+            return Ok(());
         }
-        if line.starts_with(b"mem_heap_B=") {
-            kept.push_str(&String::from_utf8_lossy(&line));
-            if !kept.ends_with('\n') {
-                kept.push('\n');
-            }
-        }
+        each(&line);
     }
 }
 

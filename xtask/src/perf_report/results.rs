@@ -72,6 +72,14 @@ pub fn from_run(
         .filter(|&n| n > 0)
         .ok_or_else(|| "run.toml: runs is missing or not a positive integer".to_owned())?;
     let rhi = text("rhi")?;
+    // Optional: a run.toml written before fix round 1 has none, and then P7b is not read.
+    let render_loop = match run.get("render_loop") {
+        None => "unknown".to_owned(),
+        Some(value) => value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "run.toml: render_loop is not a string".to_owned())?,
+    };
     Ok(ResultsFile {
         schema: 1,
         milestone: "M1".to_owned(),
@@ -83,7 +91,7 @@ pub fn from_run(
         gpu_class,
         display,
         rhi,
-        render_loop: String::new(),
+        render_loop,
         build,
         runs,
         result,

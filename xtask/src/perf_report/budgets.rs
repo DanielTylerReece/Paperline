@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::perf_report::marks::{MarkLine, Run, StepWindow, steps};
+use crate::perf_report::marks::{FrameLine, MarkLine, Run, StepWindow, steps};
 
 /// A `wait_sharp` step's detail when the view was already sharp after a fling (index CA109): no settle to measure.
 const SHARP_BEFORE: &str = "sharp before the step";
@@ -18,8 +18,17 @@ const SHARP_BEFORE: &str = "sharp before the step";
 /// The refresh rate assumed when a run reports none (`screen.refresh_mhz` 0 or absent), in mHz.
 const DEFAULT_REFRESH_MHZ: f64 = 60_000.0;
 
-/// Fix round 1: a stub until the GREEN commit.
-pub const WHEEL_SETTLE_MS: f64 = 0.0;
+/// How long after its `gesture_end` a wheel gesture (every fling, a Ctrl+wheel zoom) settles, in ms: CanvasInput ends
+/// the wheel gesture `kWheelEndMs` (100) after its last event (`app/src/canvasinput.cpp`), then PageCanvas plans the
+/// settled view's tiles `kSettleMs` (100) later (`app/src/pagecanvas.h`, `logic::canvas::SETTLE_MS`). The scenario
+/// driver waits the same `kFlingSettleNs` (`app/src/scenario/scenariorunner.h`). P8 is "sharp tiles after a gesture
+/// settles" (spec §14), so a wheel gesture's P8 runs from this settle point (controller ruling, F2d fix round 1).
+/// `the_wheel_settle_constant_matches_the_canvas_timers` reads all three sources, so a change to any of them fails
+/// a test instead of drifting.
+pub const WHEEL_SETTLE_MS: f64 = 200.0;
+
+/// P7b's condition (index CA104), recorded in its note.
+const P7B_RULE: &str = "P7b is read only from a threaded one-window run";
 
 /// Nanoseconds to milliseconds.
 fn ms(ns: f64) -> f64 {
@@ -57,6 +66,9 @@ pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
     // A rank below 1 (p = 0, or NaN) is the smallest value: the cast saturates at 0.
     Some(v[(rank as usize).saturating_sub(1).min(last)])
 }
+
+/// What [`start_ms`] returns: (first frame, last thumbnails) in ms from `main`.
+type Starts = (Option<f64>, Option<f64>);
 
 /// P1/P2: (`first_frame` − `main`, last `thumbs_drawn` − `main`) in ms.
 pub fn start_ms(run: &Run) -> (Option<f64>, Option<f64>) {
@@ -181,33 +193,46 @@ fn gesture(run: &Run, step: &StepWindow) -> Option<(u64, u64)> {
     Some((begin.t, end.t))
 }
 
-/// P7: over the `P7` steps' gestures, the frame intervals per document window, and every frame's GUI and sync
-/// times, in ms.
+/// P7: over the `P7` steps' gestures, the frame intervals per document window and every document frame's sync time,
+/// and the GUI times of the gestures during which only one window drew, in ms.
 pub fn gesture_frames(run: &Run) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let (mut intervals, mut gui, mut sync) = (Vec::new(), Vec::new(), Vec::new());
     for step in measured_steps(run, "P7") {
         let Some((begin, end)) = gesture(run, &step) else {
             continue;
         };
-        let mut last: BTreeMap<u32, u64> = BTreeMap::new();
-        for f in run
+        let during: Vec<&FrameLine> = run
             .marks
             .frames
             .iter()
-            .filter(|f| f.window != 0 && f.t >= begin && f.t <= end)
-        {
+            .filter(|f| f.t >= begin && f.t <= end)
+            .collect();
+        // `gui` holds only while one window draws (index CA104): another window's swap, the library window's
+        // included, leaves this gesture without P7b values.
+        let one_window = during.windows(2).all(|w| w[0].window == w[1].window);
+        let mut last: BTreeMap<u32, u64> = BTreeMap::new();
+        for f in during.into_iter().filter(|f| f.window != 0) {
             if let Some(previous) = last.insert(f.window, f.t) {
                 intervals.push(ms((f.t - previous) as f64));
             }
-            gui.push(ms(f.gui as f64));
+            if one_window {
+                gui.push(ms(f.gui as f64));
+            }
             sync.push(ms(f.sync as f64));
         }
     }
     (intervals, gui, sync)
 }
 
-/// P8: per `P7` gesture, its `gesture_end` to the first `viewport_sharp` after it and before the next
-/// `gesture_begin`, in ms.
+/// Whether a gesture step drove the canvas's wheel path: every fling, and a zoom whose detail names the Ctrl+wheel
+/// fallback (the driver's detail is `events <n>, <input>`, index CA109).
+fn wheel_gesture(step: &StepWindow) -> bool {
+    step.op == "fling" || step.detail.ends_with(", wheel") || step.detail.ends_with(", ctrl-wheel")
+}
+
+/// P8: per `P7` gesture, from its settle point (`gesture_end`, plus WHEEL_SETTLE_MS for a wheel gesture) to the
+/// first `viewport_sharp` after `gesture_end` and before the next `gesture_begin`, in ms; 0 when that sharp frame came
+/// before the settle point.
 pub fn settle_ms(run: &Run) -> Vec<f64> {
     let all = steps(&run.result);
     let mut out = Vec::new();
@@ -232,7 +257,12 @@ pub fn settle_ms(run: &Run) -> Vec<f64> {
             .find(|m| m.t > end)
             .filter(|m| m.t < next_begin)
         {
-            out.push(since(sharp.t, end));
+            let settle = if wheel_gesture(step) {
+                WHEEL_SETTLE_MS
+            } else {
+                0.0
+            };
+            out.push((since(sharp.t, end) - settle).max(0.0));
         }
     }
     out
@@ -383,7 +413,8 @@ struct Measured {
     value: Option<f64>,
     statistic: String,
     samples: usize,
-    note: String,
+    /// Each run's value, runs left out by rule, the row's definition: joined into its note.
+    notes: Vec<String>,
     /// Replaces `value <= budget` (P5: every turn passed).
     pass: Option<bool>,
 }
@@ -394,7 +425,7 @@ impl Measured {
             value: median(values),
             statistic: format!("median of {}", values.len()),
             samples: values.len(),
-            note: String::new(),
+            notes: Vec::new(),
             pass: None,
         }
     }
@@ -404,7 +435,7 @@ impl Measured {
             value: percentile(values, 99.0),
             statistic: format!("p99 of {} frames", values.len()),
             samples: values.len(),
-            note: String::new(),
+            notes: Vec::new(),
             pass: None,
         }
     }
@@ -414,13 +445,17 @@ impl Measured {
             value,
             statistic: "sample".to_owned(),
             samples: usize::from(value.is_some()),
-            note: String::new(),
+            notes: Vec::new(),
             pass: None,
         }
     }
 
-    fn noted(self, note: String) -> Measured {
-        Measured { note, ..self }
+    /// Adds a note (an empty one is skipped).
+    fn note(mut self, note: String) -> Measured {
+        if !note.is_empty() {
+            self.notes.push(note);
+        }
+        self
     }
 }
 
@@ -430,6 +465,8 @@ struct Row {
     metric: &'static str,
     unit: &'static str,
     budget: f64,
+    /// The scenario whose runs it reads.
+    source: &'static str,
 }
 
 /// Rounds to `places` decimals.
@@ -439,8 +476,9 @@ fn round_to(value: f64, places: i32) -> f64 {
 }
 
 /// The row's outcome: `measured` rounded for its unit (ms to the µs, MiB to 0.01, fractions and % to 0.0001, counts
-/// whole) and judged as rounded, so the file never shows a value that passes as a failure.
-fn judge(row: Row, m: Measured, asserted: bool) -> Outcome {
+/// whole) and judged as rounded, so the file never shows a value that passes as a failure. A run of its scenario that
+/// was left out (failed or invalid, `left_out`) fails the row when it is asserted, whatever the other runs measured.
+fn judge(row: Row, m: Measured, asserted: bool, left_out: &[String]) -> Outcome {
     let places = match row.unit {
         "ms" => 3,
         "MiB" => 2,
@@ -451,15 +489,22 @@ fn judge(row: Row, m: Measured, asserted: bool) -> Outcome {
         .value
         .filter(|v| v.is_finite())
         .map(|v| round_to(v, places));
-    let pass = match measured {
-        Some(v) => Some(m.pass.unwrap_or(v <= row.budget)),
-        None => asserted.then_some(false),
-    };
-    let note = if measured.is_none() && m.note.is_empty() {
-        "no data".to_owned()
+    let pass = if asserted && !left_out.is_empty() {
+        Some(false)
     } else {
-        m.note
+        match measured {
+            Some(v) => Some(m.pass.unwrap_or(v <= row.budget)),
+            None => asserted.then_some(false),
+        }
     };
+    let mut notes = Vec::new();
+    if measured.is_none() {
+        notes.push("no data".to_owned());
+    }
+    notes.extend(m.notes);
+    if !left_out.is_empty() {
+        notes.push(format!("left out: {}", left_out.join(", ")));
+    }
     Outcome {
         id: row.id,
         metric: row.metric,
@@ -470,7 +515,7 @@ fn judge(row: Row, m: Measured, asserted: bool) -> Outcome {
         samples: m.samples,
         asserted,
         pass,
-        note,
+        note: notes.join("; "),
     }
 }
 
@@ -483,6 +528,30 @@ fn refresh_mhz(run: &Run) -> f64 {
         .unwrap_or(DEFAULT_REFRESH_MHZ)
 }
 
+/// P8's definition, recorded in its note (from WHEEL_SETTLE_MS, so the note cannot disagree with the measurement).
+fn p8_definition() -> String {
+    format!(
+        "measured from the settle point: gesture_end + {WHEEL_SETTLE_MS} ms for a wheel gesture (a fling, a Ctrl+wheel \
+         zoom), gesture_end for a pinch"
+    )
+}
+
+/// "Each run logged" (the brief's P1/P2 statistic): every run's value in ms, a run P1 leaves out marked.
+fn each_run(values: &[(&str, Option<f64>, bool)]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let listed: Vec<String> = values
+        .iter()
+        .map(|(name, value, kept)| {
+            let value = value.map_or_else(|| "no value".to_owned(), |v| round_to(v, 3).to_string());
+            let mark = if *kept { "" } else { " (left out)" };
+            format!("{name} {value}{mark}")
+        })
+        .collect();
+    format!("each run (ms): {}", listed.join(", "))
+}
+
 /// One [`Outcome`] per row of the measurement table, in its order.
 pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
     let runs = |name: &str| set.runs.get(name).map_or(&[][..], Vec::as_slice);
@@ -493,32 +562,49 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         runs("idle"),
         runs("mem"),
     );
-    let row = |id, metric, unit, budget| Row {
+    let row = |id, metric, unit, budget, source| Row {
         id,
         metric,
         unit,
         budget,
+        source,
     };
     let mut rows: Vec<(Row, Measured)> = Vec::with_capacity(18);
 
-    // P1 reads only the cold runs whose page-cache eviction held.
+    // P1 reads only the cold runs whose page-cache eviction held; every cold run is logged.
     let evicted = set.cold_evicted.iter().chain(std::iter::repeat(&false));
-    let starts: Vec<_> = cold
+    let cold_starts: Vec<(&str, Starts, bool)> = cold
         .iter()
         .zip(evicted)
-        .filter(|(_, held)| **held)
-        .map(|(r, _)| start_ms(r))
+        .map(|(r, held)| (r.name.as_str(), start_ms(r), *held))
         .collect();
-    let eviction = match cold.len() - starts.len() {
+    let kept = cold_starts.iter().filter(|(_, _, held)| *held).count();
+    let eviction = match cold.len() - kept {
         0 => String::new(),
         1 => "1 cold run left out: its page-cache eviction did not hold".to_owned(),
         n => format!("{n} cold runs left out: their page-cache eviction did not hold"),
     };
-    let p1a: Vec<f64> = starts.iter().filter_map(|s| s.0).collect();
-    let p1b: Vec<f64> = starts.iter().filter_map(|s| s.1).collect();
+    // `thumbs`: P1b's value (last thumbs_drawn), else P1a's (first_frame).
+    let pick = |s: &Starts, thumbs: bool| if thumbs { s.1 } else { s.0 };
+    let held = |thumbs: bool| -> Vec<f64> {
+        cold_starts
+            .iter()
+            .filter(|(_, _, held)| *held)
+            .filter_map(|(_, s, _)| pick(s, thumbs))
+            .collect()
+    };
+    let logged = |thumbs: bool| {
+        let values: Vec<_> = cold_starts
+            .iter()
+            .map(|(name, s, held)| (*name, pick(s, thumbs), *held))
+            .collect();
+        each_run(&values)
+    };
     rows.push((
-        row("P1a", "Cold start to first frame", "ms", 1000.0),
-        Measured::median(&p1a).noted(eviction.clone()),
+        row("P1a", "Cold start to first frame", "ms", 1000.0, "cold"),
+        Measured::median(&held(false))
+            .note(logged(false))
+            .note(eviction.clone()),
     ));
     rows.push((
         row(
@@ -526,13 +612,20 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
             "Cold start until every visible thumbnail is drawn",
             "ms",
             1500.0,
+            "cold",
         ),
-        Measured::median(&p1b).noted(eviction),
+        Measured::median(&held(true))
+            .note(logged(true))
+            .note(eviction),
     ));
-    let p2: Vec<f64> = warm.iter().filter_map(|r| start_ms(r).0).collect();
+    let warm_starts: Vec<(&str, Option<f64>, bool)> = warm
+        .iter()
+        .map(|r| (r.name.as_str(), start_ms(r).0, true))
+        .collect();
+    let p2: Vec<f64> = warm_starts.iter().filter_map(|(_, v, _)| *v).collect();
     rows.push((
-        row("P2", "Warm start to first frame", "ms", 600.0),
-        Measured::median(&p2),
+        row("P2", "Warm start to first frame", "ms", 600.0, "warm"),
+        Measured::median(&p2).note(each_run(&warm_starts)),
     ));
 
     let opens =
@@ -543,6 +636,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
             "Open notebook (dense page) to fully drawn first page",
             "ms",
             150.0,
+            "interact",
         ),
         Measured::median(&opens("P3")),
     ));
@@ -552,6 +646,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
             "Open PDF (500 pages, cached) to first sharp page",
             "ms",
             200.0,
+            "interact",
         ),
         Measured::median(&opens("P4")),
     ));
@@ -561,12 +656,12 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         (t + rt, p + rp)
     });
     rows.push((
-        row("P5", "Page turn, prefetched", "fraction", 1.0),
+        row("P5", "Page turn, prefetched", "fraction", 1.0, "interact"),
         Measured {
             value: (turns > 0).then(|| passed as f64 / turns as f64),
             statistic: "every turn".to_owned(),
             samples: turns,
-            note: String::new(),
+            notes: Vec::new(),
             pass: Some(passed == turns),
         },
     ));
@@ -585,29 +680,66 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         settle.extend(settle_ms(r));
     }
     rows.push((
-        row("P6a", "Page turn, not prefetched, to low-res", "ms", 100.0),
+        row(
+            "P6a",
+            "Page turn, not prefetched, to low-res",
+            "ms",
+            100.0,
+            "interact",
+        ),
         Measured::median(&any),
     ));
     rows.push((
-        row("P6b", "Page turn, not prefetched, to sharp", "ms", 200.0),
+        row(
+            "P6b",
+            "Page turn, not prefetched, to sharp",
+            "ms",
+            200.0,
+            "interact",
+        ),
         Measured::median(&sharp),
     ));
     let frame_budget = frame_budget_ms(interact.first().map_or(0.0, refresh_mhz));
     rows.push((
-        row("P7a", "Pan and zoom frame time", "ms", frame_budget),
+        row(
+            "P7a",
+            "Pan and zoom frame time",
+            "ms",
+            frame_budget,
+            "interact",
+        ),
         Measured::p99(&intervals),
     ));
+    // Index CA104: `gui` reads about 0 on any other render loop, so P7b needs the threaded one.
+    let p7b = if set.render_loop == "threaded" {
+        Measured::p99(&gui).note(P7B_RULE.to_owned())
+    } else {
+        let render_loop = if set.render_loop.is_empty() {
+            "unknown"
+        } else {
+            set.render_loop.as_str()
+        };
+        Measured::p99(&[]).note(format!(
+            "{P7B_RULE}, and this run's render loop is {render_loop}"
+        ))
+    };
     rows.push((
-        row("P7b", "GUI-thread work per frame", "ms", 4.0),
-        Measured::p99(&gui),
+        row("P7b", "GUI-thread work per frame", "ms", 4.0, "interact"),
+        p7b,
     ));
     rows.push((
-        row("P7c", "Render-thread sync", "ms", 2.0),
+        row("P7c", "Render-thread sync", "ms", 2.0, "interact"),
         Measured::p99(&sync),
     ));
     rows.push((
-        row("P8", "Sharp tiles after a gesture settles", "ms", 150.0),
-        Measured::median(&settle),
+        row(
+            "P8",
+            "Sharp tiles after a gesture settles",
+            "ms",
+            150.0,
+            "interact",
+        ),
+        Measured::median(&settle).note(p8_definition()),
     ));
 
     let kib = |runs: &[Run], label: &str, key: &str| {
@@ -616,11 +748,11 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
             .map(|k| k as f64 / 1024.0)
     };
     rows.push((
-        row("P20", "Idle memory", "MiB", 180.0),
+        row("P20", "Idle memory", "MiB", 180.0, "idle"),
         Measured::sample(kib(idle, "p20", "rss_kib")),
     ));
     rows.push((
-        row("P21a", "Peak memory", "MiB", 750.0),
+        row("P21a", "Peak memory", "MiB", 750.0, "mem"),
         Measured::sample(kib(mem, "p21_peak", "hwm_kib")),
     ));
     let device = runs("mem-heaptrack")
@@ -639,6 +771,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
             "Peak heap",
             "MiB",
             round_to(1.1 * heap_budget_mib(device), 1),
+            "mem-heaptrack",
         ),
         Measured::sample(set.massif.as_deref().and_then(massif_peak_mib)),
     ));
@@ -650,11 +783,11 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
     let visible = window("idle_visible_begin", "idle_visible_end");
     let minimised = window("idle_min_begin", "idle_min_end");
     rows.push((
-        row("P22a", "Idle CPU, visible window", "%", 0.3),
+        row("P22a", "Idle CPU, visible window", "%", 0.3, "idle"),
         Measured::sample(visible.and_then(|(b, e)| cpu_percent(b, e))),
     ));
     rows.push((
-        row("P22b", "Idle CPU, minimised", "%", 0.05),
+        row("P22b", "Idle CPU, minimised", "%", 0.05, "idle"),
         Measured::sample(minimised.and_then(|(b, e)| cpu_percent(b, e))),
     ));
     let worst = [visible, minimised]
@@ -669,7 +802,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         }
     }
     rows.push((
-        row("P22c", "Timer wakeups", "wakeups", 30.0),
+        row("P22c", "Timer wakeups", "wakeups", 30.0, "idle"),
         Measured {
             value: most.as_ref().map(|(woke, _)| *woke as f64),
             statistic: most
@@ -678,7 +811,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
                     format!("worst thread: {name}")
                 }),
             samples: windows,
-            note: String::new(),
+            notes: Vec::new(),
             pass: None,
         },
     ));
@@ -691,7 +824,8 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
     rows.into_iter()
         .map(|(row, m)| {
             let asserted = asserted(row.id);
-            judge(row, m, asserted)
+            let left_out = set.left_out.get(row.source).map_or(&[][..], Vec::as_slice);
+            judge(row, m, asserted, left_out)
         })
         .collect()
 }
