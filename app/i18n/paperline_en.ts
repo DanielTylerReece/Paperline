@@ -861,7 +861,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>This page has more ink than Paperline draws at once; part of it is not shown</source>
+        <source>Part of this page is not shown</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

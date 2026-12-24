@@ -1656,7 +1656,7 @@ impl CanvasBackend {
     }
 
     fn page_partial(&self, page: u32) -> bool {
-        let over_budget = lock(&self.shared.frame)
+        let partial = lock(&self.shared.frame)
             .as_ref()
             .filter(|f| f.page == page)
             .is_some_and(|f| {
@@ -1667,7 +1667,7 @@ impl CanvasBackend {
             || lock(&self.shared.images)
                 .as_ref()
                 .is_some_and(|i| i.page == page && (i.over_budget || i.undrawable));
-        over_budget
+        partial
             || app_core::seams::canvas_override()
                 .and_then(|v| v.get("pagePartial").and_then(serde_json::Value::as_bool))
                 .unwrap_or(false)
