@@ -717,6 +717,11 @@ fn a_page_that_misses_something_it_shows_is_recorded() {
         ),
         ("an image without its file", no_asset, Shortfall::Incomplete),
         ("a hidden template layer", hidden, Shortfall::Nothing),
+        (
+            "a fixed form Paperline draws (G50)",
+            on_template(989, 1, "P Cornell"),
+            Shortfall::Nothing,
+        ),
     ];
     let mut docs = vec![drawn, text, broken, huge, empty];
     let templates = docs.len();

@@ -26,10 +26,16 @@ pub const LETTER: PdfPageBox = PdfPageBox {
 };
 
 /// The template cases: (golden case, built-in template name).
-pub const TEMPLATES: [(&str, &str); 3] = [
+pub const TEMPLATES: [(&str, &str); 9] = [
     ("template_lines_medium", "P Lines medium"),
     ("template_grid_margin_med", "P Grid margin med"),
     ("template_dots_m", "P Dots M"),
+    ("template_checklist", "P Checklist"),
+    ("template_cornell", "P Cornell"),
+    ("template_lined_heading", "P Lined heading"),
+    ("template_us_legal", "P US Legal"),
+    ("template_dots_s_bottom", "P Dots S bottom"),
+    ("template_day", "P Day"),
 ];
 
 /// The `/Rotate` of each page of `pdf_rotated_cropped`, in page order.

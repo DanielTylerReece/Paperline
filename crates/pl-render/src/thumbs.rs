@@ -79,13 +79,14 @@ pub const THUMB_BUDGET: usize = 32 << 20;
 /// share.
 pub const THUMB_DISK_BUDGET: u64 = 256 << 20;
 
-/// The version of the key layout, hashed first by [`thumb_content_hash`] (the `2` in
-/// `"paperline-thumb\0" "2\0"`). Bump it when the layout changes, or when thumbnails are drawn
+/// The version of the key layout, hashed first by [`thumb_content_hash`] (the `3` in
+/// `"paperline-thumb\0" "3\0"`). Bump it when the layout changes, or when thumbnails are drawn
 /// differently in a way the hashed inputs do not capture (template look-alikes, compositing, pen
 /// formulas without a `pen-models.toml` version change), so thumbnails already on disk are no
 /// longer found. `tests/thumbs.rs` compares a set of thumbnails with stored goldens to make a
-/// forgotten bump fail. 2: geometry and image assets added (C9 fix round 1).
-const THUMB_KEY_LAYOUT: u32 = 2;
+/// forgotten bump fail. 2: geometry and image assets added (C9 fix round 1). 3: six built-in
+/// names that drew nothing now draw a look-alike (G50), so their blank thumbnails are not found.
+const THUMB_KEY_LAYOUT: u32 = 3;
 
 /// `estimated_items` for the memory cache, a sizing hint (eviction goes by weight): about the
 /// number of 240 × 320 thumbnails in [`THUMB_BUDGET`], doubled for narrower ones.
@@ -432,7 +433,7 @@ fn key_hash(key: &ThumbKey) -> Hash {
 /// `pens_version` [`PenRegistry::version`].
 ///
 /// The bytes hashed, in order: `"paperline-thumb\0"`, the layout's version `THUMB_KEY_LAYOUT` in
-/// decimal (now `2`) and `\0`; `desc.rm` as `1` and its 32 bytes, or `0` and 32 zero bytes; the
+/// decimal (now `3`) and `\0`; `desc.rm` as `1` and its 32 bytes, or `0` and 32 zero bytes; the
 /// background as `N`, or `P`, the PDF's hash and the page as 4 big-endian bytes, or `TB` and the
 /// built-in name, or `TM` and the Methods template's hash; `desc.template` as `0` (none) or `1` and
 /// the name; `hide_template` as one byte; `pens_version` as 4 big-endian bytes; the geometry's
@@ -871,7 +872,7 @@ mod tests {
         d.template = Some("P Lines medium".to_owned());
         let assets = [([2; 16], Hash::of(b"b")), ([1; 16], Hash::of(b"a"))];
 
-        let mut want = b"paperline-thumb\x002\x00".to_vec();
+        let mut want = b"paperline-thumb\x003\x00".to_vec();
         want.push(1);
         want.extend_from_slice(&rm.0);
         want.push(b'P');
@@ -898,7 +899,7 @@ mod tests {
 
         let mut d = desc();
         d.background = Background::Template(TemplateRef::Builtin("Blank".into()));
-        let mut want = b"paperline-thumb\x002\x00".to_vec();
+        let mut want = b"paperline-thumb\x003\x00".to_vec();
         want.push(0);
         want.extend_from_slice(&[0; 32]);
         want.extend_from_slice(b"TB");

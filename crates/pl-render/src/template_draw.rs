@@ -22,6 +22,7 @@
     )
 )]
 
+mod forms;
 mod grammar;
 
 use grammar::Family;
@@ -59,14 +60,17 @@ pub fn builtin_template(name: &str, width: f32, height: f32) -> Vec<TemplatePrim
         Some(Family::Grid(s)) => grid(Area::page(w, h), s, None).unwrap_or_default(),
         Some(Family::GridMargin(s)) => grid_margin(w, h, s),
         Some(Family::Dots(s)) => dots(w, h, s),
+        Some(Family::Form(f)) => forms::draw(f, w, h),
         Some(Family::Blank) | None => Vec::new(),
     }
 }
 
 /// The built-in template names Paperline draws, one spelling per size: `Blank`, then for `P `
 /// (portrait) and `LS ` (landscape) the families `Lines`, `Grid`, `Grid margin` and `Dots` in
-/// three sizes each (25 names). `builtin_template` also accepts `med` for `medium` and
-/// `medium` for `med`.
+/// three sizes each, the portrait ones followed by the six fixed forms `P Checklist`,
+/// `P Cornell`, `P Lined heading`, `P US Legal`, `P Dots S bottom` and `P Day`, which have no
+/// landscape name (31 names). `builtin_template` also accepts `med` for `medium` and `medium`
+/// for `med`.
 pub fn template_names() -> &'static [&'static str] {
     &grammar::NAMES
 }
@@ -271,8 +275,18 @@ mod tests {
 
     #[test]
     fn every_listed_name_draws_inside_the_page_and_blank_draws_nothing() {
-        assert_eq!(template_names().len(), 25);
+        assert_eq!(template_names().len(), 31);
         assert_eq!(template_names()[0], "Blank");
+        for name in [
+            "P Checklist",
+            "P Cornell",
+            "P Lined heading",
+            "P US Legal",
+            "P Dots S bottom",
+            "P Day",
+        ] {
+            assert!(template_names().contains(&name), "{name}");
+        }
         assert!(builtin_template("Blank", W, H).is_empty());
         for name in &template_names()[1..] {
             let prims = builtin_template(name, W, H);
@@ -292,7 +306,12 @@ mod tests {
     #[test]
     fn unknown_names_and_other_case_render_blank() {
         for name in [
-            "P Checklist",
+            // A stock name Paperline has no look-alike for, and forms with no landscape name.
+            "P Isometric",
+            "LS Checklist",
+            "LS Cornell",
+            "P Dots M bottom",
+            "P cornell",
             "p lines medium",
             "P Lines huge",
             "",
