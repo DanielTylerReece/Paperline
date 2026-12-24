@@ -1529,36 +1529,46 @@ fn a_backup_cancelled_during_its_sign_in_sends_no_password() {
     assert!(std::fs::read_dir(r.dest.path()).unwrap().next().is_none());
 }
 
+/// G78: a backup's end is shown only once a new backup can start, so a Backup pressed the moment
+/// the end is announced (here a sink that starts the next backup on the end event) starts and
+/// runs; it is never silently ignored.
 #[test]
-fn the_end_of_a_backup_is_shown_before_another_can_start() {
+fn a_backup_pressed_when_the_end_is_announced_starts_and_runs() {
     let r = reachable();
+    let attempts = r.fixture.auth_attempts();
     // The backup's model read is refused: it ends `failed` at once.
     r.fixture.refuse_commands();
-    let seen: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Option<(&'static str, u64)>>> = Arc::new(Mutex::new(None));
     let fired = Arc::new(AtomicBool::new(false));
     {
         let seen = Arc::clone(&seen);
         let fired = Arc::clone(&fired);
         *r.hook.action.lock().unwrap() = Some(Arc::new(move |core: &Arc<DeviceCore>| {
-            // The moment the end is announced, a Backup is pressed: the slot is still held, so
-            // it is ignored, and no later Backup's `estimating` can be overwritten by this end.
             if core.view().backups_finished == 1 && !fired.swap(true, Ordering::SeqCst) {
                 core.backup();
-                *seen.lock().unwrap() = Some(core.view().backup_state);
+                let v = core.view();
+                *seen.lock().unwrap() = Some((v.backup_state, v.backups_finished));
             }
         }));
     }
     r.core.backup();
-    let v = wait(&r.core, "backup end", |v| v.backups_finished == 1);
+    wait_until("the first end announced", || seen.lock().unwrap().is_some());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(("estimating", 1)),
+        "the Backup pressed at the end started at once"
+    );
+    let v = wait(&r.core, "the second end", |v| v.backups_finished == 2);
     assert_eq!((v.backup_state, v.message), ("failed", "refused"));
-    assert_eq!(*seen.lock().unwrap(), Some("failed"), "the end stays shown");
-    // Once the slot is free, a new Backup starts as usual.
+    assert_eq!(
+        r.fixture.auth_attempts(),
+        attempts + 2,
+        "both backups signed in: the second one ran"
+    );
     stays(&r.core, Duration::from_millis(200), |v| {
-        v.backup_state == "failed"
+        v.backups_finished == 2 && v.backup_state == "failed"
     });
-    r.core.backup();
-    assert_eq!(r.core.view().backup_state, "estimating");
-    wait(&r.core, "the second end", |v| v.backups_finished == 2);
+    assert_eq!(r.fixture.write_attempts(), 0);
 }
 
 #[test]

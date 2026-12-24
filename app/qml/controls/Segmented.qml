@@ -44,26 +44,31 @@ Rectangle {
 
         Repeater {
             id: repeater
-            model: seg.options
+            // The options' COUNT, and each segment reads its option in place (G79): an owner that writes a new options
+            // array for a new label (the library's tag counts) keeps every button, with its keyboard focus and hover,
+            // and a click in the frame after the change lands on the button under the pointer. Only a new count
+            // rebuilds the buttons.
+            model: seg.options.length
 
             delegate: T.Button {
                 id: segment
 
-                required property var modelData
                 required property int index
-                readonly property bool selected: segment.modelData.value === seg.value
-                readonly property string tip: segment.modelData.toolTip ?? ""
-                readonly property string glyph: segment.modelData.iconName ?? ""
+                // Empty for the moment an option is gone and its button not yet removed.
+                readonly property var option: seg.options[segment.index] ?? ({})
+                readonly property bool selected: segment.option.value === seg.value
+                readonly property string tip: segment.option.toolTip ?? ""
+                readonly property string glyph: segment.option.iconName ?? ""
 
                 objectName: "segment" + segment.index
                 width: seg.fill && seg.options.length > 0 ? (seg.width - 4 - 2 * (seg.options.length - 1)) / seg.options.length : implicitWidth
                 height: seg.segmentHeight
                 implicitWidth: Math.max(seg.segmentHeight, implicitContentWidth + 28)
-                text: segment.modelData.text ?? ""
+                text: segment.option.text ?? ""
                 hoverEnabled: true
                 focusPolicy: segment.selected ? Qt.StrongFocus : Qt.NoFocus
                 font: segment.selected ? Theme.bodyStrong : Theme.body
-                onClicked: seg.activated(segment.modelData.value)
+                onClicked: seg.activated(segment.option.value)
                 Keys.onLeftPressed: seg.step(segment.index, -1)
                 Keys.onRightPressed: seg.step(segment.index, 1)
                 Accessible.role: seg.tabs ? Accessible.PageTab : Accessible.RadioButton

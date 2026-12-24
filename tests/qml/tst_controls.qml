@@ -355,6 +355,76 @@ TestCase {
         compare(second.Accessible.role, Accessible.PageTab);
     }
 
+    // The library's tag tabs (FilterRow): every count that arrives is a new options array with the same values.
+    function tagTabOptions(pages: int, documents: int): var {
+        return [
+            {
+                value: "all",
+                text: "All"
+            },
+            {
+                value: "pages",
+                text: "Pages (" + pages + ")"
+            },
+            {
+                value: "documents",
+                text: "Documents (" + documents + ")"
+            }
+        ];
+    }
+
+    function makeTagTabs(): var {
+        const s = make("Segmented", {
+            value: "all",
+            tabs: true,
+            accessibleName: "Tag view",
+            options: testCase.tagTabOptions(1, 2)
+        });
+        waitForPolish(s.Window.window);
+        return s;
+    }
+
+    // G79: a label change keeps the buttons, so the keyboard focus and the hover stay where they were.
+    function test_segmented_keeps_focus_and_hover_when_a_label_changes() {
+        const s = testCase.makeTagTabs();
+        const all = findChild(s, "segment0");
+        const pages = findChild(s, "segment1");
+        all.forceActiveFocus(Qt.TabFocusReason);
+        verify(all.activeFocus);
+        mouseMove(pages);
+        tryVerify(() => pages.hovered, 1000, "the pointer is over Pages");
+        s.options = testCase.tagTabOptions(7, 2);
+        verify(all.activeFocus, "the keyboard focus stays on All");
+        verify(pages.hovered, "the hover stays on Pages");
+        compare(findChild(s, "segment1"), pages, "the button is kept");
+        compare(pages.text, "Pages (7)");
+        compare(pages.Accessible.name, "Pages (7)");
+        // Left/Right still move between the kept buttons.
+        const spy = createTemporaryObject(signalSpyComponent, testCase, {
+            target: s,
+            signalName: "activated"
+        });
+        keyClick(Qt.Key_Right);
+        compare(spy.signalArguments[0][0], "pages");
+        verify(pages.activeFocus);
+    }
+
+    // G79: a click in the frame after new counts arrive hits the tab under the pointer. Documents is the last tab, so
+    // its longer label moves no tab.
+    function test_segmented_click_after_a_label_change_hits_the_tab_under_the_pointer() {
+        const s = testCase.makeTagTabs();
+        const spy = createTemporaryObject(signalSpyComponent, testCase, {
+            target: s,
+            signalName: "activated"
+        });
+        const documents = findChild(s, "segment2");
+        const at = documents.mapToItem(s, documents.width / 2, documents.height / 2);
+        s.options = testCase.tagTabOptions(1, 12);
+        mouseClick(s, at.x, at.y);
+        compare(spy.count, 1, "the click reached a tab");
+        compare(spy.signalArguments[0][0], "documents");
+    }
+
     // PlTextField, PlCheckBox, KeyCap, Card, Icon
     function test_text_field_names_and_hides_secrets() {
         const plain = make("PlTextField", {
