@@ -18,17 +18,25 @@ const SHARP_BEFORE: &str = "sharp before the step";
 /// The refresh rate assumed when a run reports none (`screen.refresh_mhz` 0 or absent), in mHz.
 const DEFAULT_REFRESH_MHZ: f64 = 60_000.0;
 
-/// How long after its `gesture_end` a wheel gesture (every fling, a Ctrl+wheel zoom) settles, in ms: CanvasInput ends
-/// the wheel gesture `kWheelEndMs` (100) after its last event (`app/src/canvasinput.cpp`), then PageCanvas plans the
-/// settled view's tiles `kSettleMs` (100) later (`app/src/pagecanvas.h`, `logic::canvas::SETTLE_MS`). The scenario
-/// driver waits the same `kFlingSettleNs` (`app/src/scenario/scenariorunner.h`). P8 is "sharp tiles after a gesture
-/// settles" (spec §14), so a wheel gesture's P8 runs from this settle point (controller ruling, F2d fix round 1).
-/// `the_wheel_settle_constant_matches_the_canvas_timers` reads all three sources, so a change to any of them fails
-/// a test instead of drifting.
-pub const WHEEL_SETTLE_MS: f64 = 200.0;
+// The canvas's settle points, in ms after a gesture's `gesture_end`. P8 is "sharp tiles after a gesture settles"
+// (spec §14), so each gesture's P8 runs from its settle point (controller rulings CA111(2): wheel and fling in fix
+// round 1, pinch in the last touch). `the_settle_constants_match_the_canvas_timers_and_the_driver_names` reads the C++
+// below, so a change there fails a test instead of drifting.
 
-/// Last touch: a stub until the GREEN commit.
-pub const PINCH_SETTLE_MS: f64 = 0.0;
+/// CanvasInput's wheel-end timer, `kWheelEndMs` (`app/src/canvasinput.cpp`): the wheel gesture ends this long after its
+/// last event.
+const WHEEL_END_MS: f64 = 100.0;
+
+/// PageCanvas's settle timer, `kSettleMs` (`app/src/pagecanvas.h`, `logic::canvas::SETTLE_MS`): when the last gesture
+/// source ends, `PageCanvas::endGesture` starts it, and the settled view's tiles are planned when it fires.
+const SETTLE_MS: f64 = 100.0;
+
+/// A wheel gesture (every fling, a Ctrl+wheel zoom) settles after the wheel-end timer and then the settle timer: the
+/// scenario driver's own `kFlingSettleNs` (`app/src/scenario/scenariorunner.h`).
+pub const WHEEL_SETTLE_MS: f64 = WHEEL_END_MS + SETTLE_MS;
+
+/// A pinch ends at once (`EndNativeGesture` ends the pinch source), so it settles after the settle timer alone.
+pub const PINCH_SETTLE_MS: f64 = SETTLE_MS;
 
 /// P7b's condition (index CA104), recorded in its note.
 const P7B_RULE: &str = "P7b is read only from a threaded one-window run";
@@ -227,15 +235,37 @@ pub fn gesture_frames(run: &Run) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (intervals, gui, sync)
 }
 
+/// Over the `P7` steps' gestures: (gestures during which only one window drew, gestures), for P7b's note.
+fn one_window_gestures(run: &Run) -> (usize, usize) {
+    let (mut qualified, mut total) = (0, 0);
+    for step in measured_steps(run, "P7") {
+        let Some((begin, end)) = gesture(run, &step) else {
+            continue;
+        };
+        total += 1;
+        let during: Vec<u32> = run
+            .marks
+            .frames
+            .iter()
+            .filter(|f| f.t >= begin && f.t <= end)
+            .map(|f| f.window)
+            .collect();
+        if during.windows(2).all(|w| w[0] == w[1]) {
+            qualified += 1;
+        }
+    }
+    (qualified, total)
+}
+
 /// Whether a gesture step drove the canvas's wheel path: every fling, and a zoom whose detail names the Ctrl+wheel
 /// fallback (the driver's detail is `events <n>, <input>`, index CA109).
 fn wheel_gesture(step: &StepWindow) -> bool {
     step.op == "fling" || step.detail.ends_with(", wheel") || step.detail.ends_with(", ctrl-wheel")
 }
 
-/// P8: per `P7` gesture, from its settle point (`gesture_end`, plus WHEEL_SETTLE_MS for a wheel gesture) to the
-/// first `viewport_sharp` after `gesture_end` and before the next `gesture_begin`, in ms; 0 when that sharp frame came
-/// before the settle point.
+/// P8: per `P7` gesture, from its settle point (`gesture_end` plus WHEEL_SETTLE_MS for a wheel gesture, plus
+/// PINCH_SETTLE_MS for a pinch) to the first `viewport_sharp` after `gesture_end` and before the next `gesture_begin`, in
+/// ms; 0 when that sharp frame came before the settle point.
 pub fn settle_ms(run: &Run) -> Vec<f64> {
     let all = steps(&run.result);
     let mut out = Vec::new();
@@ -263,7 +293,7 @@ pub fn settle_ms(run: &Run) -> Vec<f64> {
             let settle = if wheel_gesture(step) {
                 WHEEL_SETTLE_MS
             } else {
-                0.0
+                PINCH_SETTLE_MS
             };
             out.push((since(sharp.t, end) - settle).max(0.0));
         }
@@ -531,11 +561,11 @@ fn refresh_mhz(run: &Run) -> f64 {
         .unwrap_or(DEFAULT_REFRESH_MHZ)
 }
 
-/// P8's definition, recorded in its note (from WHEEL_SETTLE_MS, so the note cannot disagree with the measurement).
+/// P8's definition, recorded in its note (built from the settle constants, so it cannot disagree with the measurement).
 fn p8_definition() -> String {
     format!(
         "measured from the settle point: gesture_end + {WHEEL_SETTLE_MS} ms for a wheel gesture (a fling, a Ctrl+wheel \
-         zoom), gesture_end for a pinch"
+         zoom), + {PINCH_SETTLE_MS} ms for a pinch, 0 when the view was sharp before it"
     )
 }
 
@@ -672,6 +702,7 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
     let (mut any, mut sharp) = (Vec::new(), Vec::new());
     let (mut intervals, mut gui, mut sync) = (Vec::new(), Vec::new(), Vec::new());
     let mut settle = Vec::new();
+    let (mut qualified, mut gestures) = (0, 0);
     for r in interact {
         let (a, s) = jumps_ms(r);
         any.extend(a);
@@ -681,6 +712,9 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         gui.extend(g);
         sync.extend(y);
         settle.extend(settle_ms(r));
+        let (q, g) = one_window_gestures(r);
+        qualified += q;
+        gestures += g;
     }
     rows.push((
         row(
@@ -715,7 +749,9 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
     ));
     // Index CA104: `gui` reads about 0 on any other render loop, so P7b needs the threaded one.
     let p7b = if set.render_loop == "threaded" {
-        Measured::p99(&gui).note(P7B_RULE.to_owned())
+        Measured::p99(&gui).note(format!(
+            "{P7B_RULE} ({qualified} of {gestures} gestures qualified)"
+        ))
     } else {
         let render_loop = if set.render_loop.is_empty() {
             "unknown"

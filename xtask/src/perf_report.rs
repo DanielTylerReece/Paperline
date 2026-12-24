@@ -5,8 +5,9 @@
 //! informational).
 //!
 //! It reads `run.toml`; `<scenario>/<n>/{marks.jsonl,result.json,exit,output.log}` for the scenarios `cold`,
-//! `warm`, `interact`, `idle`, `mem` and `mem-heaptrack`, `n` from 1 (`warm/0` is the unmeasured warm-up), and the same
-//! files of `prepare/`, which is checked but never measured; `cold/<n>/evicted` (`yes` or `no`); and
+//! `warm`, `interact`, `idle`, `mem` and `mem-heaptrack`, `n` from 1, and the same files of `prepare/` and of the
+//! warm-up `warm/0`, which are checked but never measured (a left-out warm-up counts against the warm runs; under an
+//! assert mode a missing `prepare/` is unreadable input); `cold/<n>/evicted` (`yes` or `no`); and
 //! `mem-heaptrack/1/heaptrack.massif`. Every count and size is bounded before it is read.
 //!
 //! A run is left out of every row, and named on stderr, when it is invalid (F2d fix round 1): its `exit` is not 0,
@@ -59,7 +60,7 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         Err(why) => return (2, String::new(), format!("perf-report: {why}\n{USAGE}\n")),
     };
     let mut notes = String::new();
-    let (run_toml, set) = match load(&dir, &mut notes) {
+    let (run_toml, set) = match load(&dir, mode, &mut notes) {
         Ok(loaded) => loaded,
         Err(why) => return (2, String::new(), format!("{notes}perf-report: {why}\n")),
     };
@@ -132,7 +133,7 @@ fn read_capped(path: &Path, limit: u64) -> Result<String, String> {
 }
 
 /// The run directory's `run.toml` and runs; notes about runs left out go to `notes`.
-fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String> {
+fn load(dir: &Path, mode: AssertMode, notes: &mut String) -> Result<(toml::Table, RunSet), String> {
     let toml_path = dir.join("run.toml");
     let run_toml: toml::Table = toml::from_str(&read_capped(&toml_path, MAX_SMALL)?)
         .map_err(|e| format!("{}: {e}", toml_path.display()))?;
@@ -154,11 +155,24 @@ fn load(dir: &Path, notes: &mut String) -> Result<(toml::Table, RunSet), String>
             .or_default()
             .push(format!("{label}: {why}"));
     }
+    // run-scenarios.sh always runs prepare first: an asserted check needs its record (the last-touch review, R-M1).
     let prepare = dir.join("prepare");
-    if prepare.is_dir()
-        && let (_, _, Some(why)) = read_launch(&prepare)?
+    if prepare.is_dir() {
+        if let (_, _, Some(why)) = read_launch(&prepare)? {
+            leave_out(&mut set, notes, "prepare", "prepare", &why);
+        }
+    } else if mode != AssertMode::None {
+        return Err(format!(
+            "{}: missing (every run starts from prepare, so an asserted check needs it)",
+            prepare.display()
+        ));
+    }
+    // The warm-up is never measured, but a failed one makes the warm runs suspect: it is checked like them.
+    let warm_up = dir.join("warm").join("0");
+    if warm_up.is_dir()
+        && let (_, _, Some(why)) = read_launch(&warm_up)?
     {
-        leave_out(&mut set, notes, "prepare", "prepare", &why);
+        leave_out(&mut set, notes, "warm", "warm/0", &why);
     }
     for scenario in SCENARIOS {
         for (n, run_dir) in numbered(&dir.join(scenario))? {
