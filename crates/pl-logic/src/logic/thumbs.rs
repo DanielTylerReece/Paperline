@@ -202,7 +202,8 @@ struct Entry {
     wait: Option<(ThumbWait, u64)>,
     /// Re-requests by `refresh` since its last delivered thumbnail.
     info_retries: u8,
-    /// The document index a delivered thumbnail was drawn from (`stamp`).
+    /// The document index its thumbnails delivered since the stamp was last cleared were drawn
+    /// from (`stamp`): one for all of them, as `stamp` bumps the document when two differ.
     stamp: Option<Hash>,
     /// When it was last touched (a counter), for dropping the oldest.
     touched: u64,
@@ -318,9 +319,31 @@ impl ThumbRetry {
     }
 
     /// Records the document index (`DocRow::index_hash`) a delivered thumbnail of `doc` was drawn
-    /// from, read before its files were.
-    pub fn stamp(&mut self, doc: DocId, index_hash: Hash) {
-        self.entry(doc).stamp = Some(index_hash);
+    /// from, read before its files were, against `current`, the document's index in the catalogue
+    /// now (`None`: no longer there, and its stamp is dropped). The stamp is kept per document, for
+    /// all of its thumbnails (a cover and a page, or two widths): when the new one or the one it
+    /// replaces is not `current`, one of them is out of date, so the revision goes up and the stamp
+    /// is cleared until the next delivery, as in [`content_changed`]. Checking the replaced stamp
+    /// matters when the document changed between two of its thumbnails: the second, drawn from the
+    /// new index, would otherwise leave nothing for a tick to notice. `true` when the revision went
+    /// up.
+    ///
+    /// [`content_changed`]: ThumbRetry::content_changed
+    pub fn stamp(&mut self, doc: DocId, index_hash: Hash, current: Option<Hash>) -> bool {
+        let Some(current) = current else {
+            if let Some(entry) = self.docs.get_mut(&doc) {
+                entry.stamp = None;
+            }
+            return false;
+        };
+        let entry = self.entry(doc);
+        let replaced = entry.stamp.replace(index_hash);
+        if index_hash == current && replaced.is_none_or(|r| r == current) {
+            return false;
+        }
+        entry.stamp = None;
+        bump(entry);
+        true
     }
 
     /// The documents whose index changed since a thumbnail was drawn from it (by [`stamp`]): their
@@ -655,9 +678,14 @@ mod tests {
             DocId(uuid::Uuid::from_u128(3)),
         );
         let mut retry = ThumbRetry::default();
-        retry.stamp(a, Hash::of(b"a1"));
-        retry.stamp(b, Hash::of(b"b1"));
-        retry.stamp(gone, Hash::of(b"c1"));
+        let current = |index: &[u8]| (Hash::of(index), Some(Hash::of(index)));
+        for (doc, index) in [(a, b"a1"), (b, b"b1"), (gone, b"c1")] {
+            let (drawn, now) = current(index);
+            assert!(
+                !retry.stamp(doc, drawn, now),
+                "drawn from the current index"
+            );
+        }
         let first = snapshot(vec![row(1, b"a1"), row(2, b"b1")]);
         assert!(retry.content_changed(&first).is_empty(), "unchanged");
         let second = snapshot(vec![row(1, b"a2"), row(2, b"b1")]);
@@ -667,13 +695,58 @@ mod tests {
             retry.content_changed(&second).is_empty(),
             "once per change, until drawn again"
         );
-        retry.stamp(a, Hash::of(b"a2"));
+        let (drawn, now) = current(b"a2");
+        assert!(!retry.stamp(a, drawn, now));
         assert!(
             retry
                 .content_changed(&snapshot(vec![row(1, b"a2"), row(2, b"b1"), row(3, b"c2")]))
                 .is_empty(),
             "a document that left the snapshot lost its stamp"
         );
+    }
+
+    /// G80: one stamp serves every thumbnail of a document, so a stamp that replaces one no longer
+    /// current bumps the document, as does one drawn from an index that changed meanwhile.
+    #[test]
+    fn a_stamp_bumps_its_document_when_it_or_the_one_it_replaces_is_out_of_date() {
+        let (doc, other) = (
+            DocId(uuid::Uuid::from_u128(1)),
+            DocId(uuid::Uuid::from_u128(2)),
+        );
+        let (old, new) = (Hash::of(b"old"), Hash::of(b"new"));
+        let mut retry = ThumbRetry::default();
+        assert!(!retry.stamp(doc, old, Some(old)), "the first thumbnail");
+        assert!(
+            !retry.stamp(doc, old, Some(old)),
+            "a second from the same index"
+        );
+        assert!(
+            retry.stamp(doc, new, Some(new)),
+            "the document changed before another thumbnail: the first is out of date"
+        );
+        assert_eq!(retry.revision(&doc), 1);
+        assert_eq!(
+            retry.docs[&doc].stamp, None,
+            "cleared until the next delivery"
+        );
+        assert!(
+            !retry.stamp(doc, new, Some(new)),
+            "drawn again from the new index"
+        );
+        assert!(
+            retry.stamp(doc, old, Some(new)),
+            "drawn from an index that changed meanwhile"
+        );
+        assert_eq!(retry.revision(&doc), 2);
+        assert!(!retry.stamp(doc, new, Some(new)));
+        assert!(
+            !retry.stamp(doc, new, None),
+            "a document no longer in the catalogue"
+        );
+        assert_eq!(retry.docs[&doc].stamp, None, "loses its stamp");
+        assert_eq!(retry.revision(&doc), 2, "and keeps its revision");
+        assert!(!retry.stamp(other, new, None));
+        assert!(!retry.docs.contains_key(&other), "nothing kept for it");
     }
 
     #[test]
@@ -685,7 +758,7 @@ mod tests {
         for n in 1..=5_000u128 {
             retry.wait(doc(n), ThumbWait::Payload, 0);
             if n % 1_000 == 0 {
-                retry.stamp(doc(0), Hash::of(b"kept"));
+                assert!(!retry.stamp(doc(0), Hash::of(b"kept"), Some(Hash::of(b"kept"))));
             }
             assert!(retry.docs.len() <= MAX_DOCS, "{n}");
         }

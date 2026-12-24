@@ -766,7 +766,7 @@ macro_rules! cases {
             }
             thumbs_retry_stamp => pl_logic::logic::thumbs::ThumbRetry::stamp {
                 setup: pl_logic::logic::thumbs::ThumbRetry::default(),
-                run: |r: &mut pl_logic::logic::thumbs::ThumbRetry| pl_logic::logic::thumbs::ThumbRetry::stamp(r, pl_format::ids::DocId(uuid::Uuid::from_u128(1)), pl_format::ids::Hash::of(b"index")),
+                run: |r: &mut pl_logic::logic::thumbs::ThumbRetry| pl_logic::logic::thumbs::ThumbRetry::stamp(r, pl_format::ids::DocId(uuid::Uuid::from_u128(1)), pl_format::ids::Hash::of(b"index"), Some(pl_format::ids::Hash::of(b"index"))),
             }
             thumbs_retry_content_changed => pl_logic::logic::thumbs::ThumbRetry::content_changed {
                 setup: {
@@ -781,7 +781,7 @@ macro_rules! cases {
                     let mut retry = pl_logic::logic::thumbs::ThumbRetry::default();
                     for n in 0..100u128 {
                         let stamp = if n % 10 == 0 { pl_format::ids::Hash::of(b"old") } else { pl_format::ids::Hash::of(&n.to_le_bytes()) };
-                        retry.stamp(pl_format::ids::DocId(uuid::Uuid::from_u128(n)), stamp);
+                        retry.stamp(pl_format::ids::DocId(uuid::Uuid::from_u128(n)), stamp, Some(stamp));
                     }
                     (retry, pl_store::catalogue::CatalogueSnapshot { generation: 1, root_hash: None, docs, last_full_sync_ms: Some(1) })
                 },

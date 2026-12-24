@@ -481,9 +481,14 @@ fn wait(core: &DeviceCore, what: &str, f: impl Fn(&DeviceView) -> bool) -> Devic
 /// signed in, then until the view shows what `f` accepts. The first check's outcome does not mean
 /// the second is done: until it is, a sign-in, a read or an ignored backup can still land (while
 /// it runs, ssh is `waiting`). The second shows `waiting` and clears the message before it signs
-/// in, so what `f` sees from then on is its outcome (G77).
+/// in, so what `f` sees from then on is its outcome (G77). A third sign-in fails at once, with the
+/// count, rather than as a timeout (G80).
 fn wait_both_checks(r: &Rig, what: &str, f: impl Fn(&DeviceView) -> bool) -> DeviceView {
-    wait_until("both checks signed in", || r.fixture.auth_attempts() == 2);
+    wait_until("both checks signed in", || {
+        let attempts = r.fixture.auth_attempts();
+        assert!(attempts <= 2, "signed in {attempts} times, not twice");
+        attempts == 2
+    });
     wait(&r.core, what, f)
 }
 
