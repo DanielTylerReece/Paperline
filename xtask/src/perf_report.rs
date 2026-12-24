@@ -5,9 +5,9 @@
 //! informational).
 //!
 //! It reads `run.toml`; `<scenario>/<n>/{marks.jsonl,result.json,exit,output.log}` for the scenarios `cold`,
-//! `warm`, `interact`, `idle`, `mem` and `mem-heaptrack`, `n` from 1, and the same files of `prepare/` and of the
-//! warm-up `warm/0`, which are checked but never measured (a left-out warm-up counts against the warm runs; under an
-//! assert mode a missing `prepare/` is unreadable input); `cold/<n>/evicted` (`yes` or `no`); and
+//! `warm`, `interact`, `idle`, `mem` and `mem-heaptrack`, `n` from 1, and the same files of `pair/`, `prepare/` and of
+//! the warm-up `warm/0`, which are checked but never measured (a left-out warm-up counts against the warm runs; under
+//! an assert mode a missing `pair/` or `prepare/` is unreadable input); `cold/<n>/evicted` (`yes` or `no`); and
 //! `mem-heaptrack/1/heaptrack.massif`. Every count and size is bounded before it is read.
 //!
 //! A run is left out of every row, and named on stderr, when it is invalid (F2d fix round 1): its `exit` is not 0,
@@ -155,17 +155,20 @@ fn load(dir: &Path, mode: AssertMode, notes: &mut String) -> Result<(toml::Table
             .or_default()
             .push(format!("{label}: {why}"));
     }
-    // run-scenarios.sh always runs prepare first: an asserted check needs its record (the last-touch review, R-M1).
-    let prepare = dir.join("prepare");
-    if prepare.is_dir() {
-        if let (_, _, Some(why)) = read_launch(&prepare)? {
-            leave_out(&mut set, notes, "prepare", "prepare", &why);
+    // run-scenarios.sh always runs pair, then prepare, first: an asserted check needs their records (the last-touch
+    // review, R-M1; pair is its own launch since CI's second scenario-mem run).
+    for name in ["pair", "prepare"] {
+        let launch = dir.join(name);
+        if launch.is_dir() {
+            if let (_, _, Some(why)) = read_launch(&launch)? {
+                leave_out(&mut set, notes, name, name, &why);
+            }
+        } else if mode != AssertMode::None {
+            return Err(format!(
+                "{}: missing (every run starts from pair and prepare, so an asserted check needs it)",
+                launch.display()
+            ));
         }
-    } else if mode != AssertMode::None {
-        return Err(format!(
-            "{}: missing (every run starts from prepare, so an asserted check needs it)",
-            prepare.display()
-        ));
     }
     // The warm-up is never measured, but a failed one makes the warm runs suspect: it is checked like them.
     let warm_up = dir.join("warm").join("0");
@@ -475,6 +478,7 @@ mod tests {
 
     fn ci_run(dir: &Path, peak_mib: u64) {
         write(dir, "run.toml", RUN_TOML);
+        launched(dir, "pair", &result(vec![]));
         launched(dir, "prepare", &result(vec![]));
         let idle = result(vec![
             proc_sample("p20", 60, 10, 5),
@@ -728,7 +732,7 @@ mod tests {
     #[test]
     fn a_failed_or_invalid_run_fails_an_asserted_check() {
         let incomplete = "paperline: PAPERLINE_PERF_MARKS: the marks file is incomplete\n";
-        let cases: [(&str, &str, &str, &str); 6] = [
+        let cases: [(&str, &str, &str, &str); 7] = [
             (
                 "mem-heaptrack/1/exit",
                 "3\n",
@@ -755,6 +759,7 @@ mod tests {
             ),
             ("mem/1/exit", "3\n", "mem/1: exit 3", "P21a"),
             ("prepare/exit", "2\n", "prepare: exit 2", ""),
+            ("pair/exit", "3\n", "pair: exit 3", ""),
         ];
         for (file, text, why, id) in cases {
             let tmp = tempfile::tempdir().unwrap();
@@ -826,10 +831,21 @@ mod tests {
         assert_eq!(code, 2, "{err}");
         assert!(
             err.contains(&format!(
-                "{d}/prepare: missing (every run starts from prepare, so an asserted check needs it)"
+                "{d}/prepare: missing (every run starts from pair and prepare, so an asserted check needs it)"
             )),
             "{err}"
         );
         assert_eq!(run(&args(&[d])).0, 0, "informational without --assert");
+
+        ci_run(dir, 300);
+        fs::remove_dir_all(dir.join("pair")).unwrap();
+        let (code, _, err) = run(&args(&[d, "--assert", "ci"]));
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains(&format!(
+                "{d}/pair: missing (every run starts from pair and prepare, so an asserted check needs it)"
+            )),
+            "{err}"
+        );
     }
 }

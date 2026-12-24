@@ -145,7 +145,7 @@ cp "$reflib/manifest.json" "$work/reflib-no-idle/manifest.json"
 : > "$work/reflib-no-idle/secret"
 printf '{\n  "schema": 1,\n  "shape": "small",\n  "documents": 12\n}\n' > "$work/reflib-small/manifest.json"
 : > "$work/reflib-small/secret"
-for s in prepare start interact idle mem; do
+for s in pair prepare start interact idle mem; do
   echo '{}' > "$reflib/scenarios/$s.json"
   echo '{}' > "$work/reflib-small/scenarios/$s.json"
   [[ $s == idle ]] || echo '{}' > "$work/reflib-no-idle/scenarios/$s.json"
@@ -281,7 +281,7 @@ paired=no windows=no
 [[ -e "$XDG_DATA_HOME/paperline/paired" ]] && paired=yes
 [[ -e "$XDG_STATE_HOME/paperline/open-windows" ]] && windows=yes
 echo "app $name out=$dir marks=$PAPERLINE_PERF_MARKS data=$XDG_DATA_HOME state=$XDG_STATE_HOME paired=$paired windows=$windows server=$PAPERLINE_SCENARIO_SERVER file=$scenario loop=${QSG_RENDER_LOOP:-unset}" >> "$STUB_LOG"
-if [[ $name == prepare ]]; then mkdir -p "$XDG_DATA_HOME/paperline" && : > "$XDG_DATA_HOME/paperline/paired"; fi
+if [[ $name == pair ]]; then mkdir -p "$XDG_DATA_HOME/paperline" && : > "$XDG_DATA_HOME/paperline/paired"; fi
 if [[ $name == mem ]]; then mkdir -p "$XDG_STATE_HOME/paperline" && : > "$XDG_STATE_HOME/paperline/open-windows"; fi
 echo '{"t":0,"m":"main","a":0}' > "$PAPERLINE_PERF_MARKS"
 echo '{"schema":1,"ok":true}' > "$dir/result.json"
@@ -365,7 +365,8 @@ if grep -qx "reflib-serve: stopped" "$out/serve.log" 2> /dev/null; then pass ser
 same serve-env-private "$(stat -c %a "$out/serve.env" 2> /dev/null || echo none)" 600
 # The launches, in order: scenario, output directory, data root, paired, windows left open.
 got=$(grep '^app ' "$log" | sed -E 's/^app ([^ ]+) out=([^ ]+) marks=([^ ]+) data=([^ ]+) state=[^ ]+ paired=([^ ]+) windows=([^ ]+) .*/\1 \2 \3 \4 \5 \6/' | sed "s#$out/##g" || true)
-want="prepare prepare prepare/marks.jsonl root/data no no
+want="pair pair pair/marks.jsonl root/data no no
+prepare prepare prepare/marks.jsonl root/data yes no
 start cold/1 cold/1/marks.jsonl roots/cold-1/data yes no
 start cold/2 cold/2/marks.jsonl roots/cold-2/data yes no
 start warm/0 warm/0/marks.jsonl roots/warm-0/data yes no
@@ -380,7 +381,8 @@ same dry-run-launch-order-and-fresh-roots "$got" "$want"
 # Review R-M2: each fresh root is written back before its launch (and a cold root again, with the app's directory,
 # by pl_evict), so no launch is timed while the copy's dirty pages drain.
 syncs=$(grep -E '^(sync |app )' "$log" | sed -E 's/^app [^ ]+ out=([^ ]+) .*/app \1/' | sed "s#$out/##g" || true)
-want_syncs="app prepare
+want_syncs="app pair
+app prepare
 sync -f -- roots/cold-1
 sync -f -- $work/build/app roots/cold-1
 app cold/1
@@ -407,7 +409,7 @@ same fresh-roots-are-written-back-before-each-launch "$syncs" "$want_syncs"
 apps=$(grep '^app ' "$log" || true)
 if grep -qv " server=http://192.0.2.1:1 file=$reflib/scenarios/" <<< "$apps"; then bad launches-see-the-server "$apps"; else pass launches-see-the-server; fi
 same cold-runs-evicted "$(cat "$out/cold/1/evicted" "$out/cold/2/evicted" 2> /dev/null | tr '\n' ' ')" "yes yes "
-same launch-exit-codes "$(cat "$out"/{prepare,cold/1,cold/2,warm/0,warm/1,warm/2,interact/1,interact/2,idle/1,mem/1,mem-heaptrack/1}/exit 2> /dev/null | tr -d '\n')" "00000000000"
+same launch-exit-codes "$(cat "$out"/{pair,prepare,cold/1,cold/2,warm/0,warm/1,warm/2,interact/1,interact/2,idle/1,mem/1,mem-heaptrack/1}/exit 2> /dev/null | tr -d '\n')" "000000000000"
 has heaptrack-wraps-mem "$log" "heaptrack --record-only -o $out/mem-heaptrack/1/heaptrack"
 has massif-written "$log" "heaptrack_print --peak-limit=40 -M $out/mem-heaptrack/1/heaptrack.massif $out/mem-heaptrack/1/heaptrack.zst"
 # Review I6 and M12: heaptrack_print's analysis is kept (CI uploads it) and its exact peak line reaches the log.
@@ -437,7 +439,7 @@ status=0
 STUB_FAIL=idle standin "$log" "$script" --app "$app" --reflib "$reflib" --out "$out" --class ci --only idle,mem --rhi opengl \
   > /dev/null 2> "$work/run2.err" || status=$?
 same failed-launch-exits-1 "$status" 1
-same ci-launches "$(grep '^app ' "$log" | cut -d' ' -f2,3 | sed "s#$out/##g" | tr '\n' ';')" "prepare out=prepare;idle out=idle/1;mem out=mem/1;"
+same ci-launches "$(grep '^app ' "$log" | cut -d' ' -f2,3 | sed "s#$out/##g" | tr '\n' ';')" "pair out=pair;prepare out=prepare;idle out=idle/1;mem out=mem/1;"
 same failed-launch-exit-recorded "$(cat "$out/idle/1/exit" 2> /dev/null)" 3
 has ci-report-asserts-ci "$log" "cargo xtask perf-report $out --assert ci | cwd=$root"
 has ci-one-run "$out/run.toml" "runs = 1"
@@ -477,9 +479,13 @@ dry incomplete-marks-fail-the-run 1 "run-scenarios: mem: the marks file is incom
   --reflib "$reflib" --only mem
 dry failed-prepare-launches-nothing-else 1 "prepare failed, so nothing else is launched" STUB_FAIL=prepare -- \
   --reflib "$reflib" --only cold,idle --runs 1
-same failed-prepare-launches "$(grep -c '^app ' "$work/calls-failed-prepare-launches-nothing-else" || true)" 1
+same failed-prepare-launches "$(grep -c '^app ' "$work/calls-failed-prepare-launches-nothing-else" || true)" 2
 has failed-prepare-still-reports "$work/calls-failed-prepare-launches-nothing-else" \
   "cargo xtask perf-report $work/run-failed-prepare-launches-nothing-else --assert none | cwd=$root"
+# A failed pairing launch stops the run before prepare (CI's second run: prepare must start paired).
+dry failed-pair-launches-nothing-else 1 "pair failed, so nothing else is launched" STUB_FAIL=pair -- \
+  --reflib "$reflib" --only cold --runs 1
+same failed-pair-launches "$(grep -c '^app ' "$work/calls-failed-pair-launches-nothing-else" || true)" 1
 dry heaptrack-without-a-trace 1 "heaptrack left 0 traces" STUB_TRACES=0 -- --reflib "$reflib" --only mem --heaptrack
 dry heaptrack-with-two-traces 1 "heaptrack left 2 traces" STUB_TRACES=2 -- --reflib "$reflib" --only mem --heaptrack
 dry heaptrack-print-fails 1 "heaptrack_print failed" STUB_PRINT_FAIL=1 -- --reflib "$reflib" --only mem --heaptrack
@@ -496,7 +502,7 @@ fi
 dry keyring-gone-mid-run 2 "the throwaway keyring stopped during the run" STUB_KEYRING_GONE=idle -- \
   --reflib "$reflib" --only idle,mem
 same keyring-gone-launches-nothing-more "$(grep '^app ' "$work/calls-keyring-gone-mid-run" | cut -d' ' -f2 | tr '\n' ' ' || true)" \
-  "prepare idle "
+  "pair prepare idle "
 
 # --- e2e.yml (review I1, index CA111): no job-level always(), which keeps a superseded run's job alive through
 # cancel-in-progress; scenario-mem runs when its gate was skipped (schedule, manual run) through !cancelled().
