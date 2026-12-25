@@ -1,0 +1,30 @@
+# tests/scenario/live-document.json (Task F2c, review I3), checked by tests/scenario/run.sh.
+# The documents are seam_library(7, 2, 2, 1, 1)'s root rows: 0f3eb1ab-... a 72-page PDF whose every page reads
+# "Paperline seam page <n>", a36c44a2-... a notebook. Every op runs against the real PageCanvas and CanvasInput.
+exit 0
+match "failed_step": null, "name": "live-document", "ok": true,
+match "detail": "state ready", "index": 3, "measure": "P4", "ok": true, "op": "open",
+# wait_sharp right after open: a sharp frame since the open's start (never the quiet rule).
+match "detail": "", "index": 4, "measure": "P4", "ok": true, "op": "wait_sharp",
+match "detail": "turns 2", "index": 5, "measure": "P5", "ok": true, "op": "page_turns",
+match "detail": "", "index": 6, "measure": "P6", "ok": true, "op": "jump",
+match "detail": "events [0-9]+, wheel", "index": 7, "measure": "P7", "ok": true, "op": "fling",
+# After a fling: a sharp frame after gesture_end, or the view already sharp and quiet after the settle.
+match "detail": "(sharp before the step)?", "index": 8, "measure": "P8", "ok": true, "op": "wait_sharp",
+match "detail": "events [0-9]+, pinch", "index": 9, "measure": "P7", "ok": true, "op": "zoom",
+# After a zoom: only a sharp frame after its gesture_end (review I1), so the detail is empty.
+match "detail": "", "index": 10, "measure": "P8", "ok": true, "op": "wait_sharp",
+match "detail": "events [0-9]+, pinch", "index": 11, "measure": "P7", "ok": true, "op": "zoom",
+match "detail": "", "index": 12, "measure": "P8", "ok": true, "op": "wait_sharp",
+# find on positive evidence (review I2): hits, and never "no scan seen".
+match "detail": "hits [1-9][0-9]*", "index": 13, "measure": "", "ok": true, "op": "find",
+match "detail": "", "index": 14, "measure": "", "ok": true, "op": "export",
+match "detail": "", "index": 15, "measure": "", "ok": true, "op": "close",
+match "detail": "state ready", "index": 16, "measure": "", "ok": true, "op": "open",
+match "detail": "", "index": 17, "measure": "", "ok": true, "op": "wait_sharp",
+match "detail": "events [0-9]+, wheel", "index": 18, "measure": "", "ok": true, "op": "fling",
+match "detail": "", "index": 19, "measure": "", "ok": true, "op": "close",
+match "zoom_input": "pinch"
+nomatch "account"
+# The export is a PDF (its signature), not just a non-empty file (G93).
+pdf export-doc.pdf

@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Phase E end gate, container half: the bridge logic end to end (pair, mirror, browse, open, find, export, back up,
+# write nothing) against the pinned rmfakecloud container and the in-process SSH fixture. The test links no Qt (pl-logic,
+# index CA53); the job needs a container engine and keeps the Qt image phase F's app-driving jobs here use,
+# so it runs in the privileged Arch Qt container with rootful podman (the shape of phase F's
+# scenario-mem job; scripts/ci/podman-in-container.sh).
+# Phase F adds its jobs (scenario-paths, the nightly scenario-mem, e2e, e2e-asan) next to phase-e-smoke and reuses
+# the workflow env, the job shape and scripts/ci/podman-in-container.sh; phase-e-smoke already skips scheduled runs,
+# so a nightly trigger added for scenario-mem leaves it as it is.
+# Nightly (and on pull requests touching the scenario files) also spec §16.3 scenario-mem: the reference library (spec
+# §14) served by the pinned rmfakecloud, the app driven by scenarios under Xvfb with lavapipe; P21 peak heap (heaptrack)
+# against the §8.3 budgets + 10 % and the P22 wakeup ceiling are asserted; every other number is informational on a
+# shared runner (spec §16.5).
+# A job added here later (F4's e2e and e2e-asan) runs nightly too unless it carries
+# `if: github.event_name != 'schedule'`, as phase-e-smoke does. A job-level `if` never uses always(): GitHub re-checks
+# it when cancel-in-progress cancels a superseded run, and always() keeps the job running; a job gated on a skipped
+# `needs` uses !cancelled() (scenario-mem, index CA111).
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "53 2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # As ci.yml: a push run is keyed by its commit; a pull request's runs share one group and a new push cancels the
+  # superseded run; manual runs get a group per event and ref.
+  group: e2e-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCH_ARCHIVE_DATE: "2026/11/27"
+  LANG: C.UTF-8
+  PAPERLINE_CONTAINER_ENGINE: podman
+
+jobs:
+  phase-e-smoke:
+    timeout-minutes: 120
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+      # podman's storage on the runner's own filesystem, not the job container's overlayfs: overlay cannot stack on
+      # overlayfs (CI run 51375574087: "'overlay' is not supported over overlayfs"), and this anonymous volume works
+      # whichever storage driver podman settles on (scripts/ci/podman-in-container.sh accepts vfs or overlay).
+      volumes:
+        - /var/lib/containers
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-e2e
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus podman crun netavark aardvark-dns passt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed run still leaves its dependency builds for the next one (as ci.yml's test job)
+      - run: scripts/ci/podman-in-container.sh
+      - run: scripts/phase-e-smoke.sh --container
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose
+
+  scenario-paths:
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The list is read whole first: `git diff | grep -q` under the job's pipefail fails when grep stops reading
+        # early and git diff gets SIGPIPE, which would read as "unchanged" on a large diff.
+        run: |
+          changed_files=$(git diff --name-only "$BASE_SHA" HEAD)
+          if grep -qE '^(\.github/workflows/e2e\.yml|scripts/perf/|app/src/scenario/|app/src/perfmarks\.|xtask/src/perf_report|crates/pl-testkit/src/cloud/(reference|app)\.rs|crates/pl-testkit/src/cloud\.rs|crates/pl-testkit/examples/(reflib_serve|gen_library)\.rs|scripts/test-gpu\.sh|scripts/ci/podman-in-container\.sh|scripts/tests/perf-lib\.test\.sh)' <<< "$changed_files"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  scenario-mem:
+    needs: scenario-paths
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.scenario-paths.outputs.changed == 'true') }}
+    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+      # podman's storage on the runner's own filesystem, as for phase-e-smoke: overlay cannot stack on overlayfs.
+      volumes:
+        - /var/lib/containers
+    env:
+      # Paths inside the job container. The runner.temp context names the runner's own path, which the actions of a
+      # container job (cache, upload-artifact) do not see; RUNNER_TEMP inside the container is another directory.
+      PL_REFLIB: /var/tmp/paperline-reflib
+      PL_PERF_OUT: /var/tmp/paperline-perf
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-scenario
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa podman crun netavark aardvark-dns passt gnome-keyring heaptrack util-linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed scenario run still keeps the release builds for the next one
+      - run: scripts/ci/podman-in-container.sh
+      - run: cmake -S . -B build-perf -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPAPERLINE_TEST_SEAMS=ON
+      - run: cmake --build build-perf
+      # Restored and saved apart: the combined action saves only after a successful job (post-if: success()), so a red
+      # run would seed the library again every time, and it would save the server data the run's pairing had changed.
+      - name: Reference library (restored; rebuilt when the generator changes)
+        id: reflib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PL_REFLIB }}
+          key: reflib-reference-${{ hashFiles('crates/pl-testkit/src/cloud/reference.rs', 'crates/pl-testkit/src/cloud.rs', 'crates/pl-testkit/src/pdf.rs', 'crates/pl-testkit/examples/gen_library.rs', 'crates/pl-format/src/fixtures.rs', 'crates/pl-format/src/fixtures/**') }}
+      - run: cargo xtask gen-library --shape reference "$PL_REFLIB"
+      - name: Reference library (saved as seeded, before the run serves it)
+        if: steps.reflib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PL_REFLIB }}
+          key: ${{ steps.reflib.outputs.cache-primary-key }}
+      - name: Scenarios (idle, mem, mem under heaptrack)
+        run: scripts/test-gpu.sh scripts/perf/run-scenarios.sh --app build-perf/app/paperline --reflib "$PL_REFLIB" --out "$PL_PERF_OUT" --class ci --only idle,mem --heaptrack
+      - name: Keep the results (synthetic library; marks hold names and numbers only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scenario-results
+          path: |
+            ${{ env.PL_PERF_OUT }}/results.toml
+            ${{ env.PL_PERF_OUT }}/run.toml
+            ${{ env.PL_PERF_OUT }}/pair/result.json
+            ${{ env.PL_PERF_OUT }}/pair/exit
+            ${{ env.PL_PERF_OUT }}/prepare/result.json
+            ${{ env.PL_PERF_OUT }}/prepare/exit
+            ${{ env.PL_PERF_OUT }}/*/*/result.json
+            ${{ env.PL_PERF_OUT }}/*/*/exit
+          retention-days: 30
+      # For the by-component reading of a P21b failure (peak consumers by backtrace, massif snapshots): a synthetic
+      # library's symbol names and CI paths only, kept briefly.
+      - name: Keep heaptrack's analysis
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scenario-heaptrack
+          path: |
+            ${{ env.PL_PERF_OUT }}/mem-heaptrack/1/heaptrack_print.txt
+            ${{ env.PL_PERF_OUT }}/mem-heaptrack/1/heaptrack.massif
+          retention-days: 7
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose

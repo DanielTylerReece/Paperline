@@ -20,7 +20,8 @@ proc-macro2.workspace = true
 quote.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-syn.workspace = true
+# `visit` walks nested items (an impl in a fn body applies crate-wide) for readonly-gate.
+syn = { workspace = true, features = ["visit"] }
 toml.workspace = true
 
 [dev-dependencies]

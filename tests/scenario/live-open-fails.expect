@@ -1,0 +1,9 @@
+# tests/scenario/live-open-fails.json (Task F2c, review I3), checked by tests/scenario/run.sh.
+# open of a PDF without a password, expecting needsPassword: the state settles on ready, so the step fails at once,
+# far inside its 600 s timeout (the ctest's TIMEOUT is shorter: a step that waited it out fails the test), the run
+# exits 3 and the steps after it never run.
+exit 3
+match "error": "open: state ready, expected needsPassword", "failed_step": 3, "name": "live-open-fails", "ok": false,
+match "detail": "", "index": 3, "measure": "", "ok": false, "op": "open",
+nomatch "op": "sample_proc"
+nomatch "label": "never"

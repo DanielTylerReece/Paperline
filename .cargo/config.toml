@@ -1,3 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# aws-lc-sys (rustls' crypto provider) adopts a system-installed AWS-LC when it finds one (Arch's
+# libcrypto-awslc, pulled in by librustls or cargo-audit) and then links it dynamically. The CMake link of
+# the bridge staticlib does not carry that dynamic library, so the app fails to link, and the build would
+# differ between hosts. 0 skips the detection: every build compiles the pinned aws-lc-sys source, as CI does.
+AWS_LC_SYS_USE_SYSTEM = "0"

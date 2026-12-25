@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "pl-format"
+description = "Paperline formats: lossless readers for .rm v6, indexes, .metadata, .content, .template and .rmdoc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# benches/cases.rs is included by divan.rs and gungraun.rs; it is not a bench target itself.
+autobenches = false
+
+[lib]
+bench = false
+
+[features]
+# Seeded synthetic fixture generator (spec §15.2). Enabled by dev-dependencies and pl-testkit only.
+fixtures = []
+
+[dependencies]
+uuid.workspace = true
+sha2.workspace = true
+crc32c.workspace = true
+hex.workspace = true
+base64.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+zip.workspace = true
+
+[dev-dependencies]
+# The crate's own tests and benches see the fixture generator.
+pl-format = { workspace = true, features = ["fixtures"] }
+pl-bench.workspace = true
+divan.workspace = true
+gungraun.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
+harness = false
+
+[lints]
+workspace = true

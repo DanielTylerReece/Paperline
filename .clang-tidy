@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# C++ lint for app/src and the bridge's helper headers (spec §16.3 lint; Task E17). Generated cxx-qt and moc code is
+# outside HeaderFilterRegex. Every warning is an error: fix the code or justify a NOLINT with the check's name.
+Checks: >
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  clang-analyzer-*,
+  performance-*,
+  modernize-use-override,
+  modernize-use-nullptr,
+  modernize-use-equals-default,
+  modernize-use-equals-delete,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-virtual-class-destructor,
+  readability-container-size-empty,
+  readability-redundant-smartptr-get
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(app/src|crates/pl_bridge/include/paperline)/[^/]+\.h$'
+FormatStyle: file

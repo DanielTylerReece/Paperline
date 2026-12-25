@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Bundled typefaces (spec §4.1, §8.9; licence OFL-1.1, texts alongside; decision #26: the upstream
+# STATIC files, byte-identical: both licences reserve their font names, so a file is never
+# instanced, subset or renamed). scripts/tests/fonts.test.sh checks every sha256. Never replace a
+# file without updating its entry, and never add a reMarkable font (spec §8.9).
+[[font]]
+file = "IBMPlexSans-Text.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "28111516f938778fb7153ceed0903b7c0b3ab651af42d46ffec38caaed1e1606"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-TextItalic.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "bf6b123faef6ee719db230c03f2d66031fbfdaa4ca6053d265d7bf302b321a45"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-Medium.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "a494d5a69fa094f7071a9ffbc98e86c85337d1a29f3fc1ff7c2e1c46161ddf27"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-MediumItalic.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "034c50065b04c80c8e38fcd33748bd4663eb04fde806cb8b59a02bdf2ca34ed8"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-Bold.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "22f59d358e8b9b9fb38ac6ee26a7ea7263ffa1c89a9056c101acff5add91f5d6"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-BoldItalic.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "701f8c2227fac11c2b010196b205307c30d7bd582b91a806461e7e963656cbe0"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-Regular.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "b47ebd72b5ce53b60f909033ff84d6fc12358cc147e2981f8c321ad3f36246b6"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "IBMPlexSans-SemiBold.ttf"
+family = "IBM Plex Sans"
+upstream = "https://github.com/IBM/plex/releases/tag/%40ibm%2Fplex-sans%401.3.6"
+sha256 = "c51119b25f4a296da2b66edf3201b9aa1735091ed7efc1fca0313346f3851a4d"
+licence = "OFL-IBMPlexSans.txt"
+
+[[font]]
+file = "SourceSerif4-Regular.ttf"
+family = "Source Serif 4"
+upstream = "https://github.com/adobe-fonts/source-serif/releases/tag/4.005R"
+sha256 = "e5a4ee6a3d87bb9024796be390c6771e2a0eb1883dae25effaf57ca01668e24b"
+licence = "OFL-SourceSerif4.txt"
+
+[[font]]
+file = "SourceSerif4-It.ttf"
+family = "Source Serif 4"
+upstream = "https://github.com/adobe-fonts/source-serif/releases/tag/4.005R"
+sha256 = "9d2950a8f1da66e21502c35d646a1d2148e79f9ea43fd2158cf02f5232e7f430"
+licence = "OFL-SourceSerif4.txt"
+
+[[font]]
+file = "SourceSerif4-Bold.ttf"
+family = "Source Serif 4"
+upstream = "https://github.com/adobe-fonts/source-serif/releases/tag/4.005R"
+sha256 = "7cf4f4e1ad74f45058d5bc61716b82560442fbdcd9d3654d2dea96bf6c683d86"
+licence = "OFL-SourceSerif4.txt"
+
+[[font]]
+file = "SourceSerif4-BoldIt.ttf"
+family = "Source Serif 4"
+upstream = "https://github.com/adobe-fonts/source-serif/releases/tag/4.005R"
+sha256 = "7b215b37f8873f5579f3f8d2ded3ca7c588e2f435cd996605ebfc5befe2cd5eb"
+licence = "OFL-SourceSerif4.txt"
+
+[[font]]
+file = "SourceSerif4-Semibold.ttf"
+family = "Source Serif 4"
+upstream = "https://github.com/adobe-fonts/source-serif/releases/tag/4.005R"
+sha256 = "36db62940cb5728b12b1802476dc7fcf4c6c519a7bdd476ba23a4e555fc4655f"
+licence = "OFL-SourceSerif4.txt"
