@@ -2,11 +2,12 @@
 # Spec §16.3 canary-logs (pull requests): planted canaries never reach the logs (spec §13.3).
 # The real app (a Debug build with the test seams, so it logs at DEBUG, the most verbose level the product has) pairs
 # with the pinned rmfakecloud container, mirrors the small synthetic library, opens every document, finds, exports and
-# backs up the in-process SSH fixture; crates/pl-testkit/tests/canary.rs then searches its log files, stdout and stderr
-# for a fake API key, a document name, typed text, PDF text, a tablet file name, the SSH password, the pairing code and
-# anything shaped like a token (Task F3a). The job shape is e2e.yml's scenario-mem (privileged Arch Qt container,
-# rootful podman through scripts/ci/podman-in-container.sh) without heaptrack and the keyring: the app runs on a
-# private bus with no Secret Service (a --data-root core keeps its tokens in memory).
+# backs up the in-process SSH fixture; crates/pl-testkit/tests/canary.rs then searches its log files, stdout, stderr,
+# result.json and marks file for a fake API key, a document name, typed text, PDF text, a tablet file name, the SSH
+# password, the protected PDF's password, the pairing code and anything shaped like a token (Task F3a). The job shape
+# is e2e.yml's scenario-mem (privileged Arch Qt container, rootful podman through scripts/ci/podman-in-container.sh)
+# without heaptrack and the keyring: the app runs on a private bus with no Secret Service (a --data-root core keeps
+# its tokens in memory).
 name: Canary
 
 on:
