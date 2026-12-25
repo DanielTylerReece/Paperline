@@ -477,6 +477,8 @@ TestCase {
             // After an export the dialog starts where it wrote.
             runs.startIn(dialog, [runs.notebook], "svg", runs.folder + "/n.svg");
             compare(runs.ending(1), "exported");
+            // The export queues its folder for the settings actor, which applies it on its own thread (G95).
+            verify(Seams.settleSettings(), "the settings took the export's folder");
             compare(ExportController.lastFolder(), runs.folder);
             dialog.openFor([runs.typedNotes], [], "pdf");
             const field = runs.openChooser(dialog);

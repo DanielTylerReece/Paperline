@@ -43,6 +43,14 @@ public:
     // Forgets document docId's saved window size and panel states (E10's window.<id>.* keys), so
     // a test leaves the windows it opened as it found them (E14).
     Q_INVOKABLE bool forgetWindow(const QString &docId);
+    // G95: parks the settings actor until settleSettings (at most 10 s), so the changes made after
+    // it wait as they do when the actor runs behind the GUI thread; whether it is parked (every
+    // change made before it is then in the settings). After a hold, the next one is refused until
+    // settleSettings, also once the 10 s let the actor go.
+    Q_INVOKABLE bool holdSettings();
+    // G95: lets a parked settings actor go on, then waits until the settings hold every change
+    // made before the call (what a window opened next reads); whether they do.
+    Q_INVOKABLE bool settleSettings();
     // G39: the folder DeviceController lists while tablet.backup_dir is not set (the test core's
     // own), "" without the seams. makeBackupDir creates the folder `name` in it (one level, no
     // '/'); removeBackupDir removes that folder with what is in it. Whether it could.

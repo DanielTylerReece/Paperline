@@ -677,7 +677,6 @@ mod tests {
     //! `WriteTracker` and `Registry::reset_all` against the real settings actor (E1's
     //! `SettingsHandle`), wired as `initialize` wires them: `on_change` publishes. The actor is
     //! parked inside an update to make "queued", "full queue" and "one slot left" exact.
-    use std::sync::mpsc;
     use std::time::Duration;
 
     use crate::app_core::settings_actor::SettingsHandle;
@@ -697,19 +696,13 @@ mod tests {
         (handle, tracker)
     }
 
-    /// Parks the actor inside an update until the returned sender sends (or drops); returns once it
-    /// is parked, so its queue is empty and takes exactly `QUEUE` more updates.
-    fn park(handle: &SettingsHandle) -> mpsc::Sender<()> {
-        let (parked_tx, parked_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        handle.update(move |_| {
-            let _ = parked_tx.send(());
-            let _ = release_rx.recv_timeout(WAIT);
-        });
-        parked_rx
-            .recv_timeout(WAIT)
-            .expect("the actor took the parking update");
-        release_tx
+    /// Parks the actor inside an update (`SettingsHandle::hold`) until the returned sender sends (or
+    /// drops); returns once it is parked, so its queue is empty and takes exactly `QUEUE` more
+    /// updates.
+    fn park(handle: &SettingsHandle) -> crossbeam_channel::Sender<()> {
+        handle
+            .hold(WAIT, WAIT)
+            .expect("the actor took the parking update")
     }
 
     fn zoom(i: usize) -> i64 {
