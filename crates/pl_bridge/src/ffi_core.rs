@@ -407,11 +407,9 @@ mod settings_hold {
     /// until `settings` hold every change queued before the call (the barrier; saves nothing).
     /// `false` without settings, or when they did not answer in time.
     pub(super) fn settle(settings: Option<&SettingsHandle>, slot: &Slot) -> bool {
-        let Some(settings) = settings else {
-            return false;
-        };
+        // First, also without settings: a release left in `slot` would refuse every later hold.
         drop(slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-        settings.barrier(SETTLE)
+        settings.is_some_and(|settings| settings.barrier(SETTLE))
     }
 }
 
