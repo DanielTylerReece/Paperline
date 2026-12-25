@@ -135,8 +135,9 @@ TestCase {
     }
 
     function cleanup() {
-        // A test that held the settings actor lets it go on, also when it failed while holding it (G95).
-        verify(Seams.settleSettings());
+        // A test that held the settings actor lets it go on, also when it failed while holding it (G95). Checked last,
+        // so a settle that fails still leaves the window closed and forgotten for the next test.
+        const settled = Seams.settleSettings();
         verify(Seams.sessionState(testCase.docId, ""));
         verify(Seams.canvas("{}"));
         SettingsModel.resetShortcuts();
@@ -146,6 +147,7 @@ TestCase {
         win = null;
         // The next test starts from a window state never saved, whatever this one chose.
         verify(Seams.forgetWindow(testCase.docId));
+        verify(settled, "the settings took the test's saves");
     }
 
     function cleanupTestCase() {
