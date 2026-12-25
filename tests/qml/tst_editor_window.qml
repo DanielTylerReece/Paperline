@@ -263,10 +263,12 @@ TestCase {
         // The collapsed panels finish collapsing (160 ms, OutCubic; none under reduced motion).
         tryVerify(() => !findChild(win.contentItem, "toolTray").visible, 2000);
         tryVerify(() => !findChild(win.contentItem, "inspectorStrip").visible, 2000);
-        // The window's panels are persisted: a new window of the document opens with them.
+        // The window's panels are persisted: a new window of the document opens with them, once the settings hold them
+        // (G95: the settings actor applies the saves on its own thread).
         win.session.close();
         tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
         win = null;
+        verify(Seams.settleSettings(), "the settings took the panel states");
         init();
         compare([win.trayMode, win.inspectorMode], ["rail", "open"]);
         verify(win.panelsChosen);
@@ -275,8 +277,9 @@ TestCase {
 
     // G29: the focus shortcut held down repeats the toggle at key-repeat rate, and each turn saves both panel states.
     // The last one is what a new window of the document opens with. G95: the settings actor applies the saves on its
-    // own thread, behind the GUI thread on a loaded machine; the actor is held for the last turn, so the window closes
-    // and reopens before the settings hold that turn's saves on every run.
+    // own thread, and a new window reads what it applied; on a loaded machine it is still behind when this call closes
+    // and reopens the window, so the window reopens once the settings hold every save. The actor is held for the last
+    // turn, so that order happens on every run.
     function test_held_focus_shortcut_keeps_the_last_state() {
         win.setPanels("tray", "open");
         findChild(win.contentItem, "canvas").forceActiveFocus();
@@ -291,6 +294,7 @@ TestCase {
         win.session.close();
         tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);
         win = null;
+        verify(Seams.settleSettings(), "the settings took every save");
         init();
         compare([win.session.trayState, win.session.inspectorState], ["rail", "strip"]);
         compare(win.panelState, "focus");
