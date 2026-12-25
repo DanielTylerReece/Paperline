@@ -116,11 +116,11 @@ tst_textlayout_bench	bench_stretchClass "latin"	154
 tst_textlayout_bench	bench_strikes	71
 tst_textlayout_bench	bench_text_node_hostile_text "plane2-han"	105199144
 tst_textlayout_bench	bench_truncated	67
-tst_thumbprovider_bench	ThumbResponse_construct	2570
+tst_thumbprovider_bench	ThumbResponse_construct	2553
 tst_thumbprovider_bench	bucket	72
 tst_thumbprovider_bench	cancel	646
 tst_thumbprovider_bench	errorString	107
-tst_thumbprovider_bench	requestImageResponse	3178
+tst_thumbprovider_bench	requestImageResponse	3161
 tst_thumbprovider_bench	textureFactory	49707
 tst_tilecache_bench	bench_beginFrame	579
 tst_tilecache_bench	bench_budget	65

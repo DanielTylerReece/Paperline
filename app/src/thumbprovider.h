@@ -36,6 +36,10 @@ struct ThumbState
     bool finishedPosted = false; // finished() is posted at most once
 };
 
+// One thumbnail request. Qt's pixmap reader constructs it on its own thread (through
+// ThumbnailProvider::requestImageResponse) and deletes it once it handles finished(). A response
+// still alive when the thread it was constructed on finishes deletes itself then (G101), so nothing
+// may own one past the end of that thread.
 class ThumbResponse : public QQuickImageResponse
 {
     Q_OBJECT

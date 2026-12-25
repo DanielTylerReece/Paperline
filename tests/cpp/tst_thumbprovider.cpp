@@ -78,6 +78,18 @@ struct PendingImage
     std::unique_ptr<QQmlComponent> component;
     std::unique_ptr<QObject> image;
 
+    PendingImage() = default;
+    // A test that returns early leaves nothing behind: the image, its component, then the engine
+    // (the supported order).
+    ~PendingImage()
+    {
+        image.reset();
+        component.reset();
+        delete engine;
+    }
+    PendingImage(const PendingImage &) = delete;
+    PendingImage &operator=(const PendingImage &) = delete;
+
     bool start()
     {
         engine = new QQmlEngine;
@@ -201,7 +213,6 @@ private slots:
         PendingImage p;
         QVERIFY(p.start());
         const auto state = p.ledger->first();
-        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
         QThread *reader = nullptr;
         {
             QMutexLocker lock(&state->mutex);
@@ -225,6 +236,9 @@ private slots:
         p.image.reset(); // cancels the request
         p.component.reset();
         delete p.engine; // ends the reader thread
+        p.engine = nullptr;
+        // Only now: before, the reader still held the response.
+        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
         QVERIFY2(liveResponse(*state) == nullptr, "the response outlived its engine");
         QVERIFY2(p.ledger->providerDeleted, "the provider outlived its engine");
     }
@@ -238,9 +252,13 @@ private slots:
         PendingImage p;
         QVERIFY(p.start());
         const auto state = p.ledger->first();
-        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
         p.component.reset();
         delete p.engine; // ends the reader thread
+        p.engine = nullptr;
+        // Qt 6.12.1 leaves the Image pointing at the reader's cancelled job, which waits for the
+        // GUI thread's deferred deletes: the Image goes before anything runs the GUI loop.
+        p.image.reset();
+        const auto leftover = qScopeGuard([&state] { delete liveResponse(*state); });
         QVERIFY2(liveResponse(*state) == nullptr, "the response outlived its engine");
         QVERIFY2(p.ledger->providerDeleted, "the provider outlived its engine");
     }
