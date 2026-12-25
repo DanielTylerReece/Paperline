@@ -4,6 +4,7 @@
 #include <QtCore/QMetaObject>
 #include <QtCore/QMutexLocker>
 #include <QtCore/QStringList>
+#include <QtCore/QThread>
 #include <QtQuick/QQuickTextureFactory>
 
 #include <cstring>
@@ -133,8 +134,18 @@ QQuickImageResponse *ThumbnailProvider::requestImageResponse(
 ThumbResponse::ThumbResponse(std::shared_ptr<ThumbState> state)
     : m_state(std::move(state))
 {
-    QMutexLocker lock(&m_state->mutex);
-    m_state->response = this;
+    {
+        QMutexLocker lock(&m_state->mutex);
+        m_state->response = this;
+    }
+    // Qt's pixmap reader deletes a response only when it handles finished() on its own thread
+    // (the one this response lives on), and when its engine goes it ends that thread without
+    // waiting for the responses in flight: a cancel handled in the last pass leaves the finished()
+    // that cancel() posts unhandled, and a cancel never handled leaves the response waiting. Such a
+    // response stayed for good, and kept the provider (the reader ties the provider's life to the
+    // response's destroyed()), so it deletes itself as its thread ends (G101): a thread emits
+    // finished, then handles its deferred deletes. Deleted earlier, it is disconnected.
+    connect(thread(), &QThread::finished, this, &QObject::deleteLater, Qt::DirectConnection);
 }
 
 ThumbResponse::~ThumbResponse()
