@@ -366,45 +366,68 @@ fn seam_forget_window(_doc_id: &str) -> bool {
     false
 }
 
-/// What lets the settings actor go on after `seam_hold_settings` parked it: dropping it does.
-#[cfg(feature = "test-seams")]
-static SETTINGS_HOLD: std::sync::Mutex<Option<crossbeam_channel::Sender<()>>> =
-    std::sync::Mutex::new(None);
+/// The settings hold behind `seam_hold_settings` and `seam_settle_settings` (G95), over a slot the
+/// caller passes, so its unit tests need no core and keep a slot of their own.
+#[cfg(any(test, feature = "test-seams"))]
+mod settings_hold {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
 
-/// Longest the settings actor stays parked without `seam_settle_settings`: a test that failed
-/// while holding it does not stall the settings of the tests after it for good.
-#[cfg(feature = "test-seams")]
-const SETTINGS_HOLD_MAX: Duration = Duration::from_secs(10);
+    use crossbeam_channel::Sender;
 
-/// Parks the settings actor inside a change until `seam_settle_settings` (or `SETTINGS_HOLD_MAX`)
-/// and returns once it is parked: every change queued before is in the settings, every change
-/// queued after waits. A QML test makes with it the order a loaded machine produces when the actor
-/// runs behind the GUI thread (G95). `false` without the seams or a core, while the actor is held
-/// already, or when it did not take the change within 2 s (it then goes on at once when it does).
+    use crate::app_core::settings_actor::SettingsHandle;
+
+    /// Longest the actor stays parked without a settle: a test that failed while holding it does
+    /// not stall the settings of the tests after it for good.
+    pub(super) const MAX: Duration = Duration::from_secs(10);
+    /// Longest a hold waits for the actor to take it.
+    const WITHIN: Duration = Duration::from_secs(2);
+    /// Longest a settle waits for the settings to hold what was queued before it.
+    const SETTLE: Duration = Duration::from_secs(5);
+
+    /// The release of the hold a test took: dropping it lets the actor go on.
+    pub(super) type Slot = Mutex<Option<Sender<()>>>;
+
+    /// Parks the actor of `settings` (`SettingsHandle::hold`, at most `MAX`) and keeps the release
+    /// in `slot`. `false` without settings, while `slot` keeps a release (until `settle`, also
+    /// after `MAX` let the actor go), or when the actor did not take the hold within `WITHIN`.
+    pub(super) fn hold(settings: Option<&SettingsHandle>, slot: &Slot) -> bool {
+        let Some(settings) = settings else {
+            return false;
+        };
+        let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.is_some() {
+            return false;
+        }
+        *kept = settings.hold(MAX, WITHIN);
+        kept.is_some()
+    }
+
+    /// Drops the release kept in `slot`, so a parked actor goes on, then waits at most `SETTLE`
+    /// until `settings` hold every change queued before the call (the barrier; saves nothing).
+    /// `false` without settings, or when they did not answer in time.
+    pub(super) fn settle(settings: Option<&SettingsHandle>, slot: &Slot) -> bool {
+        let Some(settings) = settings else {
+            return false;
+        };
+        drop(slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        settings.barrier(SETTLE)
+    }
+}
+
+/// The release of the settings actor `seam_hold_settings` parked.
+#[cfg(feature = "test-seams")]
+static SETTINGS_HOLD: settings_hold::Slot = std::sync::Mutex::new(None);
+
+/// Parks the settings actor inside a change until `seam_settle_settings` (or 10 s) and returns once
+/// it is parked: every change queued before is in the settings, every change queued after waits. A
+/// QML test makes with it the order a loaded machine produces when the actor runs behind the GUI
+/// thread (G95). `false` without the seams or a core, after another hold until a settle, or when the
+/// actor did not take the change within 2 s (it then goes on at once when it does).
 #[cfg(feature = "test-seams")]
 fn seam_hold_settings() -> bool {
-    let Some(core) = app_core::current() else {
-        return false;
-    };
-    let mut hold = SETTINGS_HOLD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if hold.is_some() {
-        return false;
-    }
-    let (release, released) = crossbeam_channel::bounded::<()>(0);
-    let (parked, taken) = crossbeam_channel::bounded::<()>(1);
-    core.settings.update(move |_| {
-        let _ = parked.send(());
-        // Ends when `release` is dropped, or at the limit.
-        let _ = released.recv_timeout(SETTINGS_HOLD_MAX);
-    });
-    // A refused change drops `parked` at once; a late one finds `release` dropped and goes on.
-    if taken.recv_timeout(Duration::from_secs(2)).is_err() {
-        return false;
-    }
-    *hold = Some(release);
-    true
+    let core = app_core::current();
+    settings_hold::hold(core.as_ref().map(|c| &c.settings), &SETTINGS_HOLD)
 }
 
 #[cfg(not(feature = "test-seams"))]
@@ -418,21 +441,67 @@ fn seam_hold_settings() -> bool {
 /// the seams or a core, or when the actor did not answer in time.
 #[cfg(feature = "test-seams")]
 fn seam_settle_settings() -> bool {
-    let Some(core) = app_core::current() else {
-        return false;
-    };
-    drop(
-        SETTINGS_HOLD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(),
-    );
-    core.settings.barrier(Duration::from_secs(5))
+    let core = app_core::current();
+    settings_hold::settle(core.as_ref().map(|c| &c.settings), &SETTINGS_HOLD)
 }
 
 #[cfg(not(feature = "test-seams"))]
 fn seam_settle_settings() -> bool {
     false
+}
+
+#[cfg(test)]
+mod settings_hold_tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::settings_hold::{Slot, hold, settle};
+    use crate::app_core::settings_actor::SettingsHandle;
+    use crate::logic::SettingsAccess;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// N2 (G95 review): with no core a settle still lets the hold go, so the actor goes on and the
+    /// next hold is taken.
+    #[test]
+    fn a_settle_with_no_core_lets_the_hold_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        let slot: Slot = Mutex::new(None);
+        assert!(hold(Some(&h), &slot));
+        h.set_str("ui.theme", "dark");
+        assert!(!settle(None, &slot), "no core: nothing to wait for");
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "the release is dropped all the same"
+        );
+        assert!(h.barrier(WAIT), "the actor went on");
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("dark"));
+        assert!(hold(Some(&h), &slot), "a new hold is taken");
+        assert!(settle(Some(&h), &slot));
+        h.stop();
+    }
+
+    #[test]
+    fn one_hold_at_a_time_and_none_without_a_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        let slot: Slot = Mutex::new(None);
+        assert!(!hold(None, &slot), "no core");
+        assert!(slot.lock().unwrap().is_none());
+        assert!(hold(Some(&h), &slot));
+        assert!(!hold(Some(&h), &slot), "held already");
+        h.set_str("ui.theme", "dark");
+        assert!(settle(Some(&h), &slot), "the settings took the write");
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("dark"));
+        assert!(
+            settle(Some(&h), &slot),
+            "a settle without a hold is a barrier"
+        );
+        assert!(hold(Some(&h), &slot), "taken again once settled");
+        assert!(settle(Some(&h), &slot));
+        h.stop();
+    }
 }
 
 #[cfg(feature = "test-seams")]

@@ -210,6 +210,26 @@ impl SettingsHandle {
         self.ask(Waiter::Barrier, timeout)
     }
 
+    /// Parks the actor inside a change of no setting until the returned sender sends or is
+    /// dropped, or `max` has passed, and returns once it is parked: every change queued before is
+    /// in `snapshot()`, every change queued after waits. Tests (and the QML seams, G95) make with it
+    /// the order of a machine where the actor runs behind its writers. `None` when the change is
+    /// refused (the actor stopped, or `MAX_UPDATES` wait) or not taken within `within`; the actor
+    /// then goes on at once when it takes it. Never call it on the actor thread.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) fn hold(&self, max: Duration, within: Duration) -> Option<Sender<()>> {
+        let (parked, taken) = crossbeam_channel::bounded::<()>(1);
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        self.update(move |_| {
+            // Taken late, `taken` and `release` are gone: no wait.
+            if parked.send(()).is_ok() {
+                let _ = released.recv_timeout(max);
+            }
+        });
+        taken.recv_timeout(within).ok()?;
+        Some(release)
+    }
+
     /// Queues a change for the actor; `false`, with a warning, when it is refused. Never waits.
     fn send(
         &self,
@@ -628,17 +648,98 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
-    /// Holds the actor inside an update until the returned sender sends or drops; returns once it
-    /// is held, with nothing else waiting.
+    /// Holds the actor inside an update (`SettingsHandle::hold`) until the returned sender sends or
+    /// drops; returns once it is held, with nothing else waiting.
     fn park(h: &SettingsHandle) -> Sender<()> {
-        let (parked_tx, parked) = crossbeam_channel::bounded(1);
-        let (release, released) = crossbeam_channel::bounded::<()>(1);
-        h.update(move |_| {
-            let _ = parked_tx.send(());
-            let _ = released.recv_timeout(Duration::from_secs(20));
-        });
-        parked.recv_timeout(WAIT).expect("the actor is held");
-        release
+        h.hold(Duration::from_secs(20), WAIT)
+            .expect("the actor is held")
+    }
+
+    /// G95: a hold keeps every later change waiting until it is let go; what came before is in.
+    #[test]
+    fn a_hold_keeps_later_changes_waiting_until_it_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        h.set_str("ui.theme", "dark");
+        let release = h.hold(Duration::from_secs(20), WAIT).expect("held");
+        assert_eq!(
+            h.get_str("ui.theme").as_deref(),
+            Some("dark"),
+            "queued before: in"
+        );
+        h.set_str("ui.theme", "light");
+        assert!(
+            !h.barrier(Duration::from_millis(200)),
+            "held: the change waits"
+        );
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("dark"));
+        drop(release);
+        assert!(h.barrier(WAIT));
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("light"));
+        h.stop();
+    }
+
+    /// G95: a hold nobody lets go ends by itself at its limit (a test that failed while holding).
+    #[test]
+    fn a_hold_lets_the_actor_go_on_by_itself_at_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        let limit = Duration::from_millis(300);
+        let start = Instant::now();
+        let release = h.hold(limit, WAIT).expect("held");
+        h.set_str("ui.theme", "dark");
+        assert!(h.barrier(WAIT), "the actor went on, the release still kept");
+        assert!(start.elapsed() >= limit, "not before the limit");
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("dark"));
+        drop(release);
+        h.stop();
+    }
+
+    /// G95: a hold the actor takes after its caller stopped waiting parks nothing.
+    #[test]
+    fn a_hold_taken_too_late_does_not_park_the_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        let busy = park(&h);
+        assert!(
+            h.hold(Duration::from_secs(20), Duration::from_millis(100))
+                .is_none(),
+            "the actor is busy: not taken in time"
+        );
+        h.set_str("ui.theme", "dark");
+        busy.send(()).unwrap();
+        assert!(
+            h.barrier(WAIT),
+            "the late hold went on at once, not after its 20 s"
+        );
+        assert_eq!(h.get_str("ui.theme").as_deref(), Some("dark"));
+        h.stop();
+    }
+
+    /// G95: a refused hold answers at once, without waiting for its `within`.
+    #[test]
+    fn a_refused_hold_answers_none_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SettingsHandle::start(dir.path().join("settings.toml"));
+        let busy = park(&h);
+        for _ in 0..MAX_UPDATES {
+            h.update(|_| {});
+        }
+        let start = Instant::now();
+        assert!(
+            h.hold(Duration::from_secs(20), WAIT).is_none(),
+            "the update queue is full"
+        );
+        assert!(start.elapsed() < WAIT, "refused, not timed out");
+        busy.send(()).unwrap();
+        assert!(h.barrier(WAIT));
+        h.stop();
+        let start = Instant::now();
+        assert!(
+            h.hold(Duration::from_secs(20), WAIT).is_none(),
+            "the actor stopped"
+        );
+        assert!(start.elapsed() < WAIT, "refused, not timed out");
     }
 
     /// What settings.toml holds for `key`.
