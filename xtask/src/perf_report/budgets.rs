@@ -1684,7 +1684,8 @@ mod tests {
         );
     }
 
-    fn idle_set(visible: (&[(&str, i64, i64)], &[(&str, i64, i64)])) -> RunSet {
+    /// An idle run whose visible window goes from `begin` to `end`; the minimised window stays at `end` (no wakeups).
+    fn idle_set(begin: &[(&str, i64, i64)], end: &[(&str, i64, i64)]) -> RunSet {
         let sample = |label: &str, t_s: u64, threads: &[(&str, i64, i64)]| {
             let threads: Vec<_> = threads
                 .iter()
@@ -1696,10 +1697,10 @@ mod tests {
         let idle = run(
             "",
             json!({"steps": [], "proc": [
-                sample("idle_visible_begin", 60, visible.0),
-                sample("idle_visible_end", 360, visible.1),
-                sample("idle_min_begin", 365, visible.1),
-                sample("idle_min_end", 665, visible.1),
+                sample("idle_visible_begin", 60, begin),
+                sample("idle_visible_end", 360, end),
+                sample("idle_min_begin", 365, end),
+                sample("idle_min_end", 665, end),
             ]}),
         );
         let mut runs = BTreeMap::new();
@@ -1720,10 +1721,10 @@ mod tests {
                 .find(|o| o.id == "P22c")
                 .unwrap()
         };
-        let pair = idle_set((
+        let pair = idle_set(
             &[("pl-tokio", 101, 31), ("pl-tokio", 102, 21)],
             &[("pl-tokio", 101, 41), ("pl-tokio", 102, 47)],
-        ));
+        );
         let o = p22c(&pair);
         assert_eq!(
             (o.measured, o.statistic.as_str(), o.pass, o.note.as_str()),
@@ -1734,7 +1735,7 @@ mod tests {
                 ""
             )
         );
-        let one = idle_set((&[("pl-tokio", 101, 0)], &[("pl-tokio", 101, 31)]));
+        let one = idle_set(&[("pl-tokio", 101, 0)], &[("pl-tokio", 101, 31)]);
         let o = p22c(&one);
         assert_eq!(
             (o.measured, o.statistic.as_str(), o.pass),
