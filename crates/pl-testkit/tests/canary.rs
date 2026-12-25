@@ -17,7 +17,9 @@ use pl_format::index::Schema;
 use pl_format::json::{DocKind, Metadata, Parent};
 use pl_format::rm::file::RmFile;
 use pl_testkit::cloud::FakeCloud;
-use pl_testkit::cloud::app::{AppLaunch, AppRoot, WRAPPER_ENV, launch, require_app_env, scenario};
+use pl_testkit::cloud::app::{
+    AppLaunch, AppRoot, AppRun, WRAPPER_ENV, launch, require_app_env, scenario,
+};
 use pl_testkit::cloud::reference::{ENCRYPTED_PDF_PASSWORD, ReferenceLibrary, SEED_DEVICE, Shape};
 use pl_testkit::seed::SeedClient;
 use pl_testkit::ssh::{SshFixture, tablet_tree};
@@ -33,7 +35,8 @@ const FILE_NAME_CANARY: &str = "canary-file-Rk3Vb.txt";
 const FILE_NAME_TOKEN: &str = "Rk3Vb";
 /// Most directory entries [`holds_file_named`] visits: the backup of the 3-document fixture tree holds a few dozen.
 const MAX_WALK: usize = 10_000;
-/// The line pl-testkit's app harness writes where it cut a stream or log file at its 64 MiB limit (`cloud/app.rs`).
+/// The line pl-testkit's app harness writes where it cut a stream or log file at its 64 MiB limit (`cloud/app.rs`'s
+/// private `CUT`); `a_log_file_over_the_harness_limit_is_reported_as_cut` fails if the two drift apart.
 const CUT_LINE: &str = "[pl-testkit: the rest was cut]";
 /// Largest marks file searched (the harness's cap for every other output).
 const MAX_MARKS_BYTES: u64 = 64 << 20;
@@ -289,7 +292,18 @@ fn capture_problems(logs: &str, logs_dir: &Path) -> Vec<String> {
         problems.push("no SSH step event from a log file: was the log directory read?".to_owned());
     }
     if !seen.iter().any(|s| s == "stdout or stderr") {
-        problems.push("no SSH step event on stderr: was stderr captured?".to_owned());
+        // Only a Debug build logs to stderr, and it logs at DEBUG; any other build logs at INFO, to the file only.
+        let debug_build = logs.lines().any(|l| {
+            l.contains("\"DEBUG\"")
+                && serde_json::from_str::<Value>(l).is_ok_and(|event| event["level"] == "DEBUG")
+        });
+        problems.push(if debug_build {
+            "no SSH step event on stderr: was stderr captured?".to_owned()
+        } else {
+            "no SSH step event on stderr and no DEBUG event in the log files: PAPERLINE_APP is not a Debug build, \
+             which has no stderr log layer (canary-logs needs the Debug build)"
+                .to_owned()
+        });
     }
     if logs.lines().any(|l| l == CUT_LINE) {
         problems.push("output was cut at the 64 MiB capture limit".to_owned());
@@ -310,6 +324,7 @@ fn capture_problems(logs: &str, logs_dir: &Path) -> Vec<String> {
     if !logs_dir.join("paperline.log").is_file() {
         problems.push("no paperline.log where AppRoot looks for it".to_owned());
     }
+    // `.4` copies logging.rs's private `FILES = 5`; G116 (E1/F2b) exports it so a new depth cannot skip this check.
     if logs_dir.join("paperline.log.4").exists() {
         problems.push("the log rotated four times: the next rotation deletes lines".to_owned());
     }
@@ -472,13 +487,17 @@ async fn no_canary_reaches_the_logs() {
         ("document name", DOC_NAME_TOKEN),
         ("tablet file name", FILE_NAME_TOKEN),
     ];
+    // A passing run writes its marks (launch sets PAPERLINE_PERF_MARKS): a missing file would be searched as empty.
+    assert!(run.marks.is_file(), "the run left no marks file to search");
+    let marks_len = std::fs::metadata(&run.marks)
+        .expect("the marks file's size")
+        .len();
     assert!(
-        std::fs::metadata(&run.marks).map_or(0, |m| m.len()) <= MAX_MARKS_BYTES,
+        marks_len <= MAX_MARKS_BYTES,
         "the marks file is larger than 64 MiB"
     );
-    let marks = std::fs::read(&run.marks)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let marks = String::from_utf8_lossy(&std::fs::read(&run.marks).expect("the marks file reads"))
+        .into_owned();
     let result = serde_json::to_string(&run.result).unwrap();
     let mut found = findings("the logs", &logs, &canaries, &tokens);
     found.extend(findings("result.json", &result, &canaries, &tokens));
@@ -680,10 +699,22 @@ fn the_capture_is_whole_only_with_both_streams_no_cut_and_no_deep_rotation() {
         only_stderr.len() == 1 && only_stderr[0].contains("log directory"),
         "{only_stderr:?}"
     );
+    // A file with INFO events only: a build without the stderr layer, and the message says so.
     let only_file = capture_problems(&file_line, &logs_dir);
     assert!(
-        only_file.len() == 1 && only_file[0].contains("stderr"),
+        only_file.len() == 1
+            && only_file[0].contains("not a Debug build")
+            && only_file[0].contains("no stderr log layer"),
         "{only_file:?}"
+    );
+    // A Debug build's file (it holds DEBUG events) without the stderr copy: stderr was not captured.
+    let debug_line =
+        json!({"timestamp": "t", "level": "DEBUG", "fields": {"message": "x"}, "target": "pl_sync::engine"})
+            .to_string();
+    let uncaptured = capture_problems(&format!("{debug_line}\n{file_line}\n"), &logs_dir);
+    assert!(
+        uncaptured.len() == 1 && uncaptured[0].contains("was stderr captured?"),
+        "{uncaptured:?}"
     );
     // Cut after another line: the line just before the marker is the one the limit cut.
     let cut = capture_problems(&format!("{both}a long line\n{CUT_LINE}\n"), &logs_dir);
@@ -699,6 +730,37 @@ fn the_capture_is_whole_only_with_both_streams_no_cut_and_no_deep_rotation() {
         missing.iter().any(|p| p.contains("cannot be read"))
             && missing.iter().any(|p| p.contains("no paperline.log")),
         "{missing:?}"
+    );
+}
+
+/// The cut check reads the harness's own marker, not only this file's copy of it: a log file one byte over the
+/// harness's 64 MiB limit, read through `AppRun::logs`, must be reported as cut, so a reworded `CUT` in
+/// `cloud/app.rs` fails here.
+#[test]
+fn a_log_file_over_the_harness_limit_is_reported_as_cut() {
+    let root = AppRoot::new().unwrap();
+    let logs_dir = root.logs_dir();
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    // Sparse: 64 MiB + 1 byte of zeros that take no disk blocks.
+    std::fs::File::create(logs_dir.join("paperline.log"))
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let out = root.path().join("out");
+    let run = AppRun {
+        exit: Some(0),
+        result: Value::Null,
+        marks: out.join("marks.jsonl"),
+        out_dir: out,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let problems = capture_problems(&run.logs(&root), &logs_dir);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("cut at the 64 MiB capture limit")),
+        "{problems:?}"
     );
 }
 
