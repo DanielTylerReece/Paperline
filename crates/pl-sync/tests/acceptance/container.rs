@@ -6,7 +6,8 @@
 //! exports one PDF, PNG, SVG and `.rmdoc`. Through all of it (1) the user's `.root.history` stays byte-identical,
 //! (2) the app's transport counts have `other == 0`, the two token POSTs and some GETs, and (3) the server's own log,
 //! from the moment seeding and code minting ended, shows only GET and POST, POST only to the two token paths, and
-//! only Paperline's device id on authenticated requests. Every value here is synthetic, so failures print freely.
+//! only Paperline's device id on authenticated requests, and (4) the same log, without parsing request lines, records
+//! no blob or root stored after seeding. Every value here is synthetic, so failures print freely.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,13 @@ fn shown_at_root(doc: &FixtureDoc) -> bool {
         .is_some_and(|m| {
             m.parent() == Parent::Root && m.kind() != DocKind::Template && !m.deleted()
         })
+}
+
+/// Whether `line` is rmfakecloud's own record of storing a file: `StoreBlob` logs `Write: <blob path>` at Info for
+/// every blob and for the root it stores (v0.0.32 `internal/storage/fs/blobstore.go`), whatever the request looked
+/// like, so this signal does not depend on parsing request lines.
+fn is_storage_write(line: &str) -> bool {
+    line.contains("Write: ")
 }
 
 /// The first 8 bytes of the first `.<ext>` file (by name) in `dir`. One document's export is written to `dest`
@@ -185,8 +193,15 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
         String::from_utf8_lossy(&history_before).contains(&seeded_root.to_hex()),
         ".root.history names the seeded root"
     );
-    let (requests_before, auth_before) =
-        split(parse_server_log(&cloud.server_log().await.unwrap()));
+    let log_before = cloud.server_log().await.unwrap();
+    // Seeding stored every blob and the root, so the server's own storage record is live before it is relied on.
+    let writes_before = log_before.lines().filter(|l| is_storage_write(l)).count();
+    assert!(
+        writes_before > 0,
+        "seeding shows as rmfakecloud `Write: ` lines in the server log (none in its {} lines)",
+        log_before.lines().count()
+    );
+    let (requests_before, auth_before) = split(parse_server_log(&log_before));
 
     let root = AppRoot::new().unwrap();
     let export = root.path().join("export");
@@ -231,7 +246,7 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
     assert!(svg.starts_with(b"<?xml") || svg.windows(4).any(|w| w == b"<svg"));
     assert!(first_bytes(&export.join("rmdoc"), "rmdoc").starts_with(b"PK\x03\x04"));
 
-    // Read-only, three independent ways.
+    // Read-only, four independent ways.
     assert_eq!(
         cloud.root_history(&user),
         history_before,
@@ -260,6 +275,26 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
         .unwrap_or("<no [GIN] line>")
         .to_owned();
     println!("server log sample: {sample}");
+    // The raw form of the first auth-middleware line, for the same reason.
+    let auth_sample = log_after
+        .lines()
+        .find(|l| l.contains("[auth-middleware]"))
+        .unwrap_or("<no [auth-middleware] line>")
+        .to_owned();
+    println!("server log auth sample: {auth_sample}");
+    // The fourth signal, independent of parsing request lines: rmfakecloud stored no blob and no root while the app
+    // ran (the log only grows, so the run's part follows the seeding's writes).
+    let new_writes: Vec<&str> = log_after
+        .lines()
+        .filter(|l| is_storage_write(l))
+        .skip(writes_before)
+        .collect();
+    assert!(
+        new_writes.is_empty(),
+        "rmfakecloud stored {} file(s) during the app's run, the first: {}",
+        new_writes.len(),
+        new_writes.first().copied().unwrap_or_default()
+    );
     let (requests, auth) = split(parse_server_log(&log_after));
     // A request line the parser cannot read would otherwise drop out unseen (protocol/common.rs requests_between).
     assert_eq!(
@@ -281,11 +316,11 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
         .count();
     assert!(
         app_auth > 0,
-        "the server logged the app's authenticated requests (auth-middleware lines parsed)"
+        "the server logged the app's authenticated requests (auth-middleware lines parsed; auth sample: {auth_sample})"
     );
     println!(
         "app transport: {} GETs, {} token POSTs, {} websocket upgrades; server log after seeding: {requests_after} \
-         requests, {app_auth} authenticated as the app",
+         requests, {app_auth} authenticated as the app, no storage write ({writes_before} while seeding)",
         t["get"], t["post_token"], t["ws_upgrade"]
     );
     let violations = read_only_violations(&after, device);
