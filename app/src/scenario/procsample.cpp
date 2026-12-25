@@ -112,6 +112,7 @@ QJsonObject sampleProc(const QString &label, quint64 tNs)
         }
         QJsonObject thread;
         thread.insert(QStringLiteral("name"), QString::fromUtf8(comm));
+        thread.insert(QStringLiteral("tid"), tid);
         thread.insert(
             QStringLiteral("voluntary"), statusValue(threadStatus, "voluntary_ctxt_switches"));
         thread.insert(

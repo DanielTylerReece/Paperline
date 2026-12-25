@@ -12,10 +12,12 @@
 namespace paperline::scenario {
 
 // One `proc` entry of result.json: {"label", "t" (tNs), "rss_kib", "hwm_kib", "utime", "stime"
-// (clock ticks), "clk_tck", "threads": [{"name", "voluntary", "involuntary"}, ...], the main
+// (clock ticks), "clk_tck", "threads": [{"name", "tid", "voluntary", "involuntary"}, ...], the main
 // thread first, then by thread id}, read from /proc/self/stat, /proc/self/status and every
 // /proc/self/task/<tid>/{comm,status} (at most 4096 threads). A value that cannot be read is -1 (a
-// thread that exited while it was read is left out).
+// thread that exited while it was read is left out). "tid" (the thread id; added for F2d's P22c,
+// which counts wakeups per thread, not per name) is a field added within result.json schema 1:
+// fields are added, never renamed (index CA109), and a reader of older files falls back.
 QJsonObject sampleProc(const QString &label, quint64 tNs);
 
 // The parts of /proc/self/stat a sample keeps: fields 14 (utime) and 15 (stime), counted after the

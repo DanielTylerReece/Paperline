@@ -343,22 +343,59 @@ fn switches_by_name(sample: &Value) -> BTreeMap<String, u64> {
     sums
 }
 
-/// Whether every thread entry of both samples carries its thread id (`tid`, written by F2c's `procsample` since the
-/// controller's per-thread ruling on P22c). Last-touch stub until the GREEN commit.
-pub fn samples_have_tids(begin: &Value, end: &Value) -> bool {
-    let _ = (begin, end);
-    false
+/// A sample's thread entries, each with its id, name and voluntary context switches; `None` when one entry lacks a
+/// readable id (`tid`, written by F2c's `procsample` since the controller's per-thread ruling on P22c) or its name.
+fn threads_by_tid(sample: &Value) -> Option<BTreeMap<u64, (String, Option<u64>)>> {
+    let mut threads = BTreeMap::new();
+    for thread in sample.get("threads").and_then(Value::as_array)? {
+        let tid = field(thread, "tid").filter(|&tid| tid > 0)?;
+        let name = thread.get("name").and_then(Value::as_str)?.to_owned();
+        threads.insert(tid, (name, field(thread, "voluntary")));
+    }
+    Some(threads)
 }
 
-/// The thread name with the most voluntary context switches between two samples, and that count.
+/// Whether every thread entry of both samples carries its thread id, so wakeups can be counted per thread.
+pub fn samples_have_tids(begin: &Value, end: &Value) -> bool {
+    threads_by_tid(begin).is_some() && threads_by_tid(end).is_some()
+}
+
+/// The thread with the most voluntary context switches between two samples, and that count.
+///
+/// With thread ids in both samples (the controller's ruling: no single thread may wake more than 30 times in a
+/// window), per thread, named `<name> (tid <id>)`: a thread that started after `begin`, or whose id came back under
+/// another name, counts from 0, and a thread that exited drops out. Without them (results written before the
+/// ruling), per name, threads of one name summed (brief rule 9), named by the name alone.
 pub fn worst_wakeups(begin: &Value, end: &Value) -> Option<(u64, String)> {
-    let before = switches_by_name(begin);
     let mut worst: Option<(u64, String)> = None;
-    // By name, so a tie goes to the first name; a thread that started after `begin` counts from 0.
-    for (name, after) in switches_by_name(end) {
-        let woke = after.saturating_sub(before.get(&name).copied().unwrap_or(0));
+    let mut keep = |woke: u64, name: String| {
         if worst.as_ref().is_none_or(|(most, _)| woke > *most) {
             worst = Some((woke, name));
+        }
+    };
+    if let (Some(before), Some(after)) = (threads_by_tid(begin), threads_by_tid(end)) {
+        // By thread id, so a tie goes to the oldest thread.
+        for (tid, (name, voluntary)) in after {
+            let Some(voluntary) = voluntary else {
+                continue;
+            };
+            let from = match before.get(&tid) {
+                Some((was, Some(v))) if *was == name => *v,
+                _ => 0,
+            };
+            keep(
+                voluntary.saturating_sub(from),
+                format!("{name} (tid {tid})"),
+            );
+        }
+    } else {
+        let before = switches_by_name(begin);
+        // By name, so a tie goes to the first name; a thread that started after `begin` counts from 0.
+        for (name, after) in switches_by_name(end) {
+            keep(
+                after.saturating_sub(before.get(&name).copied().unwrap_or(0)),
+                name,
+            );
         }
     }
     worst
@@ -836,6 +873,12 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         row("P22b", "Idle CPU, minimised", "%", 0.05, "idle"),
         Measured::sample(minimised.and_then(|(b, e)| cpu_percent(b, e))),
     ));
+    // Per thread when the samples carry thread ids (the controller's ruling); results written before it are summed per
+    // name, as brief rule 9 had it, and say so.
+    let summed = [visible, minimised]
+        .into_iter()
+        .flatten()
+        .any(|(b, e)| !samples_have_tids(b, e));
     let worst = [visible, minimised]
         .into_iter()
         .flatten()
@@ -857,7 +900,11 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
                     format!("worst thread: {name}")
                 }),
             samples: windows,
-            notes: Vec::new(),
+            notes: if summed && windows > 0 {
+                vec!["summed per thread name: the samples carry no thread ids".to_owned()]
+            } else {
+                Vec::new()
+            },
             pass: None,
         },
     ));
