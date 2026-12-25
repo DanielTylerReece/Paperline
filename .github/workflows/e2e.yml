@@ -228,6 +228,8 @@ jobs:
       - name: Acceptance against the container (1 test run, 1 passed, 2 skipped)
         env:
           PAPERLINE_APP: build/app/paperline
+          # A passing run's output too: the first raw server log line parsed and the request counts, for the record.
+          NEXTEST_SUCCESS_OUTPUT: final
         run: scripts/app-tests.sh acceptance
       - name: Podman diagnostics (failed runs only)
         if: failure()
@@ -246,10 +248,11 @@ jobs:
   #   process-lifetime allocations (one made in vkEnumeratePhysicalDevices, two on its own thread) that LeakSanitizer
   #   reports at exit once the Vulkan loader has unloaded the driver, in frames it can no longer name, so no
   #   suppression can match them all.
-  # - ASan ignores interceptor checks called from libxkbcommon-x11 (uninstrumented): with strict_string_checks a string
-  #   argument is checked up to its NUL, and Qt's xcb platform has libxkbcommon-x11 read the keymap's X atom names
-  #   straight from an xcb reply, where they carry a length and no NUL. Every start-up then reports a
-  #   heap-buffer-overflow at the reply's end inside QGuiApplication's constructor (none without strict_string_checks).
+  # - ASan ignores interceptor checks with libxkbcommon-x11 (uninstrumented) anywhere on the stack: with
+  #   strict_string_checks a string argument is checked up to its NUL, and Qt's xcb platform has libxkbcommon-x11 read
+  #   the keymap's X atom names straight from an xcb reply, where they carry a length and no NUL. Every start-up then
+  #   reports a heap-buffer-overflow at the reply's end inside QGuiApplication's constructor (none without
+  #   strict_string_checks). Qt calls into libxkbcommon-x11 with no callback, so no Paperline frame sits beneath it.
   e2e-asan:
     timeout-minutes: 120
     if: github.event_name != 'schedule' && github.event_name == 'pull_request'
@@ -284,6 +287,7 @@ jobs:
       - name: Acceptance against the container, the app under ASan and UBSan (1 test run, 1 passed, 2 skipped)
         env:
           PAPERLINE_APP: build-asan/app/paperline
+          NEXTEST_SUCCESS_OUTPUT: final # as in the e2e job
           QSG_RHI_BACKEND: opengl # scripts/test-gpu.sh keeps a value set here; why: the job's comment
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         # The sanitizers job's ASAN_OPTIONS plus the libxkbcommon-x11 suppression (the job's comment). The path is

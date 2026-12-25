@@ -167,9 +167,23 @@ async fn the_app_reads_the_dev_account_and_writes_nothing() {
             .is_ok(),
         "the app paired the dev account and no other"
     );
+    let t = &run.result["transport"];
     assert_eq!(
-        run.result["transport"]["other"], 0,
+        t["other"], 0,
         "no request other than GET, the token POSTs and the websocket"
+    );
+    // So the run proves the app read the account, also with the export steps left out for an empty one. Counts only.
+    assert!(
+        t["post_token"].as_u64().is_some_and(|n| n >= 2),
+        "pairing used the device and user token endpoints"
+    );
+    assert!(
+        t["get"].as_u64().is_some_and(|n| n > 0),
+        "the app read from the server"
+    );
+    println!(
+        "dev account run: {} GETs, {} token POSTs",
+        t["get"], t["post_token"]
     );
     let after = reader
         .get_root()

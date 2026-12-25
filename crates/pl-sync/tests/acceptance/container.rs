@@ -26,6 +26,12 @@ use serde_json::{Value, json};
 const SEED: u64 = 21;
 /// Lines of the run's output a failed run prints: the end of the app's stderr, where an ASan or UBSan report is.
 const OUTPUT_TAIL: usize = 120;
+/// Bytes of one `.root.history` line: a 20-character RFC 3339 time, a space, the root hash in 64 hex digits and a
+/// newline (R2 §3.1). Seeding commits one root (pl-testkit `seeding_writes_exactly_one_history_line`).
+const ONE_HISTORY_LINE: usize = 20 + 1 + 64 + 1;
+/// The app run's backstop. The scenario's own step timeouts end an ordinary hang first; this ends a wedged event loop
+/// with a test failure well before the e2e job's 90 minutes run out (a cancelled job prints nothing of the test).
+const APP_TIMEOUT: Duration = Duration::from_secs(2400);
 
 fn wrapper() -> Vec<String> {
     std::env::var("PAPERLINE_APP_WRAPPER")
@@ -134,6 +140,20 @@ fn every_document_of_the_acceptance_library_is_shown_at_the_root() {
         lib.special.encrypted_pdf.is_some(),
         "the small library has the protected PDF"
     );
+    // The same count from F2b's own rule: what the measurement runs' pair scenario waits for.
+    let scenarios = lib.scenarios();
+    let pair_expects = scenarios
+        .iter()
+        .find(|(name, _)| *name == "pair")
+        .and_then(|(_, s)| s["steps"].as_array())
+        .and_then(|steps| steps.iter().find(|s| s["op"] == "wait_mirror"))
+        .and_then(|s| s["expect_docs"].as_u64())
+        .expect("the reference scenarios' pair step waits for a document count");
+    assert_eq!(
+        usize::try_from(pair_expects).ok(),
+        Some(lib.docs.len()),
+        "the shown count of F2b's pair scenario is every document"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -147,7 +167,7 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
     );
     let cloud = FakeCloud::start().await.unwrap();
     let user = cloud.add_user("placceptance", true).await.unwrap();
-    SeedClient::pair(&cloud, &user, SEED_DEVICE)
+    let seeded_root = SeedClient::pair(&cloud, &user, SEED_DEVICE)
         .await
         .unwrap()
         .upload_library(&lib.docs, Schema::V3)
@@ -155,6 +175,16 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
         .unwrap();
     let code = cloud.mint_code(&user).await.unwrap();
     let history_before = cloud.root_history(&user);
+    // So the byte-identical check below can never compare two empty reads of a file that is not there.
+    assert_eq!(
+        history_before.len(),
+        ONE_HISTORY_LINE,
+        "the seed committed one root: .root.history is read from the right file"
+    );
+    assert!(
+        String::from_utf8_lossy(&history_before).contains(&seeded_root.to_hex()),
+        ".root.history names the seeded root"
+    );
     let (requests_before, auth_before) =
         split(parse_server_log(&cloud.server_log().await.unwrap()));
 
@@ -174,7 +204,7 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
             app,
             scenario: scenario("acceptance", steps),
             env,
-            timeout: Duration::from_secs(3600),
+            timeout: APP_TIMEOUT,
             wrapper: wrapper(),
         },
     )
@@ -231,12 +261,33 @@ async fn the_app_mirrors_opens_and_exports_and_writes_nothing() {
         .to_owned();
     println!("server log sample: {sample}");
     let (requests, auth) = split(parse_server_log(&log_after));
+    // A request line the parser cannot read would otherwise drop out unseen (protocol/common.rs requests_between).
+    assert_eq!(
+        log_after.lines().filter(|l| l.contains("[GIN]")).count(),
+        requests.len(),
+        "every [GIN] line of the server log parsed (sample: {sample})"
+    );
     let mut after: Vec<ServerLogLine> = requests.into_iter().skip(requests_before.len()).collect();
     assert!(
         after.iter().any(|l| matches!(l, ServerLogLine::Request { method, path, .. } if method == "GET" && path.starts_with("/sync/"))),
         "the server saw the mirror (server log sample: {sample})"
     );
+    let requests_after = after.len();
     after.extend(auth.into_iter().skip(auth_before.len()));
+    // So "only Paperline's device id" can never pass on zero auth lines (a changed or dropped auth-middleware line).
+    let app_auth = after
+        .iter()
+        .filter(|l| matches!(l, ServerLogLine::Auth { device_id } if device_id == device))
+        .count();
+    assert!(
+        app_auth > 0,
+        "the server logged the app's authenticated requests (auth-middleware lines parsed)"
+    );
+    println!(
+        "app transport: {} GETs, {} token POSTs, {} websocket upgrades; server log after seeding: {requests_after} \
+         requests, {app_auth} authenticated as the app",
+        t["get"], t["post_token"], t["ws_upgrade"]
+    );
     let violations = read_only_violations(&after, device);
     assert!(
         violations.is_empty(),
