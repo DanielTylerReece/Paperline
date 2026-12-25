@@ -343,15 +343,59 @@ fn switches_by_name(sample: &Value) -> BTreeMap<String, u64> {
     sums
 }
 
-/// The thread name with the most voluntary context switches between two samples, and that count.
+/// A sample's thread entries, each with its id, name and voluntary context switches; `None` when one entry lacks a
+/// readable id (`tid`, written by F2c's `procsample` since the controller's per-thread ruling on P22c) or its name.
+fn threads_by_tid(sample: &Value) -> Option<BTreeMap<u64, (String, Option<u64>)>> {
+    let mut threads = BTreeMap::new();
+    for thread in sample.get("threads").and_then(Value::as_array)? {
+        let tid = field(thread, "tid").filter(|&tid| tid > 0)?;
+        let name = thread.get("name").and_then(Value::as_str)?.to_owned();
+        threads.insert(tid, (name, field(thread, "voluntary")));
+    }
+    Some(threads)
+}
+
+/// Whether every thread entry of both samples carries its thread id, so wakeups can be counted per thread.
+pub fn samples_have_tids(begin: &Value, end: &Value) -> bool {
+    threads_by_tid(begin).is_some() && threads_by_tid(end).is_some()
+}
+
+/// The thread with the most voluntary context switches between two samples, and that count.
+///
+/// With thread ids in both samples (the controller's ruling: no single thread may wake more than 30 times in a
+/// window), per thread, named `<name> (tid <id>)`: a thread that started after `begin`, or whose id came back under
+/// another name, counts from 0, and a thread that exited drops out. Without them (results written before the
+/// ruling), per name, threads of one name summed (brief rule 9), named by the name alone.
 pub fn worst_wakeups(begin: &Value, end: &Value) -> Option<(u64, String)> {
-    let before = switches_by_name(begin);
     let mut worst: Option<(u64, String)> = None;
-    // By name, so a tie goes to the first name; a thread that started after `begin` counts from 0.
-    for (name, after) in switches_by_name(end) {
-        let woke = after.saturating_sub(before.get(&name).copied().unwrap_or(0));
+    let mut keep = |woke: u64, name: String| {
         if worst.as_ref().is_none_or(|(most, _)| woke > *most) {
             worst = Some((woke, name));
+        }
+    };
+    if let (Some(before), Some(after)) = (threads_by_tid(begin), threads_by_tid(end)) {
+        // By thread id, so a tie goes to the oldest thread.
+        for (tid, (name, voluntary)) in after {
+            let Some(voluntary) = voluntary else {
+                continue;
+            };
+            let from = match before.get(&tid) {
+                Some((was, Some(v))) if *was == name => *v,
+                _ => 0,
+            };
+            keep(
+                voluntary.saturating_sub(from),
+                format!("{name} (tid {tid})"),
+            );
+        }
+    } else {
+        let before = switches_by_name(begin);
+        // By name, so a tie goes to the first name; a thread that started after `begin` counts from 0.
+        for (name, after) in switches_by_name(end) {
+            keep(
+                after.saturating_sub(before.get(&name).copied().unwrap_or(0)),
+                name,
+            );
         }
     }
     worst
@@ -829,6 +873,12 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
         row("P22b", "Idle CPU, minimised", "%", 0.05, "idle"),
         Measured::sample(minimised.and_then(|(b, e)| cpu_percent(b, e))),
     ));
+    // Per thread when the samples carry thread ids (the controller's ruling); results written before it are summed per
+    // name, as brief rule 9 had it, and say so.
+    let summed = [visible, minimised]
+        .into_iter()
+        .flatten()
+        .any(|(b, e)| !samples_have_tids(b, e));
     let worst = [visible, minimised]
         .into_iter()
         .flatten()
@@ -850,7 +900,11 @@ pub fn evaluate(set: &RunSet, mode: AssertMode) -> Vec<Outcome> {
                     format!("worst thread: {name}")
                 }),
             samples: windows,
-            notes: Vec::new(),
+            notes: if summed && windows > 0 {
+                vec!["summed per thread name: the samples carry no thread ids".to_owned()]
+            } else {
+                Vec::new()
+            },
             pass: None,
         },
     ));
@@ -1251,8 +1305,9 @@ mod tests {
         assert_eq!(worst_wakeups(&b, &e), Some((42, "pl-perf".to_owned())));
     }
 
-    /// Rule 9's edges: threads of one name are summed, a thread that started after the first sample counts from 0,
-    /// and an unreadable value (-1) or no elapsed time gives no figure.
+    /// Rule 9's edges, for samples without thread ids (results written before the controller's per-thread ruling):
+    /// threads of one name are summed, a thread that started after the first sample counts from 0, and an unreadable
+    /// value (-1) or no elapsed time gives no figure.
     #[test]
     fn wakeups_sum_a_names_threads_and_unreadable_samples_give_nothing() {
         let b = json!({"t": 0, "utime": 1, "stime": 1, "clk_tck": 100, "threads": [{"name": "paperline", "voluntary": 3, "involuntary": 0}, {"name": "tokio-rt", "voluntary": 2, "involuntary": 0}]});
@@ -1593,6 +1648,118 @@ mod tests {
             (
                 2,
                 "P7b is read only from a threaded one-window run (1 of 2 gestures qualified)"
+            )
+        );
+    }
+
+    fn thread(name: &str, tid: i64, voluntary: i64) -> serde_json::Value {
+        json!({"name": name, "tid": tid, "voluntary": voluntary, "involuntary": 0})
+    }
+
+    /// The controller's ruling on P22c: no single thread may wake more than 30 times in a window, so with thread ids
+    /// (F2c's `procsample` writes them) wakeups count per thread. Two `pl-tokio` workers that woke 10 and 26 times
+    /// (36 summed, CI's third run) give 26, named with the thread's id; a thread that started after the first sample
+    /// counts from 0, a thread id reused under another name is a new thread, and an exited thread drops out.
+    #[test]
+    fn wakeups_count_per_thread_id_when_the_samples_carry_them() {
+        let b = json!({"t": 0, "threads": [thread("paperline", 100, 5), thread("pl-tokio", 101, 31), thread("pl-tokio", 102, 21), thread("gone", 103, 1)]});
+        let e = json!({"t": 300_000_000_000_u64, "threads": [thread("paperline", 100, 9), thread("pl-tokio", 101, 41), thread("pl-tokio", 102, 47), thread("pl-new", 104, 12)]});
+        assert!(samples_have_tids(&b, &e));
+        assert_eq!(
+            worst_wakeups(&b, &e),
+            Some((26, "pl-tokio (tid 102)".to_owned()))
+        );
+        let reused = json!({"t": 1, "threads": [thread("other", 101, 30)]});
+        assert_eq!(
+            worst_wakeups(&b, &reused),
+            Some((30, "other (tid 101)".to_owned()))
+        );
+        // One entry without its id: the samples cannot be matched per thread, so names are summed (and noted).
+        let mut partial = e.clone();
+        partial["threads"][0].as_object_mut().unwrap().remove("tid");
+        assert!(!samples_have_tids(&b, &partial));
+        assert_eq!(
+            worst_wakeups(&b, &partial),
+            Some((36, "pl-tokio".to_owned()))
+        );
+    }
+
+    /// An idle run whose visible window goes from `begin` to `end`; the minimised window stays at `end` (no wakeups).
+    fn idle_set(begin: &[(&str, i64, i64)], end: &[(&str, i64, i64)]) -> RunSet {
+        let sample = |label: &str, t_s: u64, threads: &[(&str, i64, i64)]| {
+            let threads: Vec<_> = threads
+                .iter()
+                .map(|(name, tid, v)| thread(name, *tid, *v))
+                .collect();
+            json!({"label": label, "t": t_s * 1_000_000_000, "rss_kib": 1, "hwm_kib": 1, "utime": 1, "stime": 1,
+                   "clk_tck": 100, "threads": threads})
+        };
+        let idle = run(
+            "",
+            json!({"steps": [], "proc": [
+                sample("idle_visible_begin", 60, begin),
+                sample("idle_visible_end", 360, end),
+                sample("idle_min_begin", 365, end),
+                sample("idle_min_end", 665, end),
+            ]}),
+        );
+        let mut runs = BTreeMap::new();
+        runs.insert("idle".to_owned(), vec![idle]);
+        RunSet {
+            runs,
+            ..RunSet::default()
+        }
+    }
+
+    /// P22c as CI asserts it: two same-named threads whose wakeups only together exceed 30 pass; one thread over 30
+    /// fails, named with its id; samples without thread ids fall back to the per-name sum, with a note.
+    #[test]
+    fn p22c_fails_only_when_one_thread_wakes_more_than_30_times() {
+        let p22c = |set: &RunSet| {
+            evaluate(set, AssertMode::Ci)
+                .into_iter()
+                .find(|o| o.id == "P22c")
+                .unwrap()
+        };
+        let pair = idle_set(
+            &[("pl-tokio", 101, 31), ("pl-tokio", 102, 21)],
+            &[("pl-tokio", 101, 41), ("pl-tokio", 102, 47)],
+        );
+        let o = p22c(&pair);
+        assert_eq!(
+            (o.measured, o.statistic.as_str(), o.pass, o.note.as_str()),
+            (
+                Some(26.0),
+                "worst thread: pl-tokio (tid 102)",
+                Some(true),
+                ""
+            )
+        );
+        let one = idle_set(&[("pl-tokio", 101, 0)], &[("pl-tokio", 101, 31)]);
+        let o = p22c(&one);
+        assert_eq!(
+            (o.measured, o.statistic.as_str(), o.pass),
+            (Some(31.0), "worst thread: pl-tokio (tid 101)", Some(false))
+        );
+        // Without thread ids (results written before the ruling), the per-name sum, noted.
+        let mut old = pair;
+        for runs in old.runs.values_mut() {
+            for r in runs {
+                for s in r.result["proc"].as_array_mut().unwrap() {
+                    for t in s["threads"].as_array_mut().unwrap() {
+                        t.as_object_mut().unwrap().remove("tid");
+                    }
+                }
+            }
+        }
+        let o = p22c(&old);
+        assert_eq!(
+            (o.measured, o.statistic.as_str(), o.pass, o.note.as_str()),
+            (
+                Some(36.0),
+                "worst thread: pl-tokio",
+                Some(false),
+                "summed per thread name: the samples carry no thread ids"
             )
         );
     }

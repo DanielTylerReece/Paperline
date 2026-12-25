@@ -34,6 +34,7 @@
 #include "scenario/scenariorunner.h"
 #include "singleinstance.h"
 
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
@@ -912,9 +913,21 @@ private slots:
         // Thread-id order: the main thread (its id is the process id) comes first.
         QCOMPARE(threads.at(0).toObject().value("name").toString(),
             QString::fromUtf8(comm.readAll().trimmed()));
-        for (const QJsonValue &t : threads) {
-            QVERIFY(t.toObject().value("voluntary").toInteger() >= 0);
-            QVERIFY(t.toObject().value("involuntary").toInteger() >= 0);
+        // Each thread carries its id (F2d: P22c counts wakeups per thread, not per name, by the
+        // controller's ruling): the main thread's is the process id, the rest ascend.
+        QCOMPARE(threads.at(0).toObject().value("tid").toInteger(),
+            qint64(QCoreApplication::applicationPid()));
+        qint64 previous = 0;
+        for (qsizetype i = 0; i < threads.size(); ++i) {
+            const QJsonObject t = threads.at(i).toObject();
+            QVERIFY(t.value("voluntary").toInteger() >= 0);
+            QVERIFY(t.value("involuntary").toInteger() >= 0);
+            QCOMPARE(t.keys().size(), 4); // involuntary, name, tid, voluntary
+            if (i > 0) {
+                QVERIFY2(t.value("tid").toInteger() > previous,
+                    "thread ids ascend after the main thread");
+                previous = t.value("tid").toInteger();
+            }
         }
         QCOMPARE(s.keys().size(), 8);
     }

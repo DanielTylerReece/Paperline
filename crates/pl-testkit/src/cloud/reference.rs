@@ -290,13 +290,17 @@ impl ReferenceLibrary {
         let n = self.shown_at_root();
         let pdf = id(s.pdf_long);
         let dense = id(s.dense_notebook);
+        // In to 400 % first, then out to 25 %. A document opens at its fit zoom, which depends on the window (23.5 % for
+        // the long PDF in CI's Xvfb window), and a wait_sharp after a zoom that stays within one tile level never sees
+        // a newer sharp frame (index CA109): "to 25 %" first ended at 24.5 % there and timed out (CI's third
+        // scenario-mem run). 400 % is far from any fit zoom, and 400 % to 25 % crosses every level.
         let gestures = |measure: &str| {
             vec![
                 json!({"op": "fling", "pixels": 24000, "duration_ms": 1500, "measure": measure}),
                 json!({"op": "wait_sharp", "timeout_s": 10, "measure": "P8"}),
-                json!({"op": "zoom", "to_percent": 25, "duration_ms": 1500, "measure": measure}),
-                json!({"op": "wait_sharp", "timeout_s": 10, "measure": "P8"}),
                 json!({"op": "zoom", "to_percent": 400, "duration_ms": 2500, "measure": measure}),
+                json!({"op": "wait_sharp", "timeout_s": 10, "measure": "P8"}),
+                json!({"op": "zoom", "to_percent": 25, "duration_ms": 2500, "measure": measure}),
                 json!({"op": "wait_sharp", "timeout_s": 10, "measure": "P8"}),
                 json!({"op": "zoom", "to_percent": 100, "duration_ms": 800}),
             ]

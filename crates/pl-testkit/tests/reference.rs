@@ -210,3 +210,44 @@ fn pairing_is_a_launch_of_its_own_and_prepare_starts_paired() {
         }
     }
 }
+
+/// A `wait_sharp` after a `zoom` waits for a sharp frame newer than the zoom's end (index CA109), and a zoom that
+/// stays within one 1.25× tile level keeps the tiles it has, so no such frame ever comes. The document opens at its
+/// fit zoom, which depends on the window: 23.5 % for the long PDF in CI's Xvfb window, so the old first zoom "to 25 %"
+/// ended at 24.5 % and CI's third `scenario-mem` run (run 51674493022) timed out in that `wait_sharp`. So the first
+/// zoom of a gesture block goes to at least 200 % (at least 2× any fit zoom up to 100 %), and each zoom with a
+/// `wait_sharp` after it differs from the zoom before it by at least 2×.
+#[test]
+fn every_zoom_with_a_wait_sharp_after_it_leaves_its_tile_level() {
+    for shape in [Shape::Small, Shape::Reference] {
+        let (_, scenarios) = ReferenceLibrary::manifest_and_scenarios(shape, REFERENCE_SEED);
+        for (name, scenario) in &scenarios {
+            let steps = scenario["steps"].as_array().unwrap();
+            // The zoom the document is at before each step: unknown (its fit zoom) after an open.
+            let mut current: Option<f64> = None;
+            for (i, step) in steps.iter().enumerate() {
+                match step["op"].as_str().unwrap() {
+                    "open" => current = None,
+                    "zoom" => {
+                        let target = step["to_percent"].as_f64().unwrap();
+                        let waits = steps.get(i + 1).is_some_and(|s| s["op"] == "wait_sharp");
+                        if waits {
+                            match current {
+                                None => assert!(
+                                    target >= 200.0,
+                                    "{shape:?} {name} step {i}: the first zoom after an open goes to {target} %"
+                                ),
+                                Some(from) => assert!(
+                                    target / from >= 2.0 || from / target >= 2.0,
+                                    "{shape:?} {name} step {i}: {from} % to {target} % stays near its tile level"
+                                ),
+                            }
+                        }
+                        current = Some(target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
