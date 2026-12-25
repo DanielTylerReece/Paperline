@@ -135,6 +135,8 @@ TestCase {
     }
 
     function cleanup() {
+        // A test that held the settings actor lets it go on, also when it failed while holding it (G95).
+        verify(Seams.settleSettings());
         verify(Seams.sessionState(testCase.docId, ""));
         verify(Seams.canvas("{}"));
         SettingsModel.resetShortcuts();
@@ -272,14 +274,19 @@ TestCase {
     }
 
     // G29: the focus shortcut held down repeats the toggle at key-repeat rate, and each turn saves both panel states.
-    // The last one is what a new window of the document opens with.
+    // The last one is what a new window of the document opens with. G95: the settings actor applies the saves on its
+    // own thread, behind the GUI thread on a loaded machine; the actor is held for the last turn, so the window closes
+    // and reopens before the settings hold that turn's saves on every run.
     function test_held_focus_shortcut_keeps_the_last_state() {
         win.setPanels("tray", "open");
         findChild(win.contentItem, "canvas").forceActiveFocus();
         keySequence("Ctrl+Alt+\\");
         compare(win.panelState, "focus", "the shortcut is this toggle");
-        for (let turn = 0; turn < 600; ++turn)
+        for (let turn = 0; turn < 599; ++turn)
             win.toggleFocus();
+        verify(Seams.holdSettings(), "the settings actor is held");
+        verify(!Seams.holdSettings(), "one hold at a time");
+        win.toggleFocus();
         compare([win.trayMode, win.inspectorMode], ["rail", "strip"]);
         win.session.close();
         tryVerify(() => WindowManager.windowFor(testCase.docId) === null, 5000);

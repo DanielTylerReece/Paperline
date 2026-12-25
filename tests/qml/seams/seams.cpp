@@ -75,6 +75,16 @@ bool Seams::forgetWindow(const QString &docId)
     return paperline::bridge::seam_forget_window(utf8(id));
 }
 
+bool Seams::holdSettings()
+{
+    return paperline::bridge::seam_hold_settings();
+}
+
+bool Seams::settleSettings()
+{
+    return paperline::bridge::seam_settle_settings();
+}
+
 QString Seams::backupRoot() const
 {
     const rust::String root = paperline::bridge::seam_backup_root();

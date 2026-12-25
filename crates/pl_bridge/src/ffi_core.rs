@@ -77,6 +77,12 @@ mod ffi {
         fn seam_pairing(json: &str) -> bool;
         fn seam_session_state(doc_id: &str, json: &str) -> bool;
         fn seam_forget_window(doc_id: &str) -> bool;
+        /// G95: parks the settings actor until `seam_settle_settings`, so the changes queued after
+        /// it wait as they do when the actor runs late; whether it is parked.
+        fn seam_hold_settings() -> bool;
+        /// G95: lets a parked settings actor go on, then waits until the settings hold every
+        /// change queued before the call; whether they do.
+        fn seam_settle_settings() -> bool;
         /// The folder the tablet's backups go to while `tablet.backup_dir` is not set (G39: QML
         /// tests put synthetic backups where the list looks); `""` without the seams or a core.
         fn seam_backup_root() -> String;
@@ -357,6 +363,75 @@ fn seam_forget_window(doc_id: &str) -> bool {
 
 #[cfg(not(feature = "test-seams"))]
 fn seam_forget_window(_doc_id: &str) -> bool {
+    false
+}
+
+/// What lets the settings actor go on after `seam_hold_settings` parked it: dropping it does.
+#[cfg(feature = "test-seams")]
+static SETTINGS_HOLD: std::sync::Mutex<Option<crossbeam_channel::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Longest the settings actor stays parked without `seam_settle_settings`: a test that failed
+/// while holding it does not stall the settings of the tests after it for good.
+#[cfg(feature = "test-seams")]
+const SETTINGS_HOLD_MAX: Duration = Duration::from_secs(10);
+
+/// Parks the settings actor inside a change until `seam_settle_settings` (or `SETTINGS_HOLD_MAX`)
+/// and returns once it is parked: every change queued before is in the settings, every change
+/// queued after waits. A QML test makes with it the order a loaded machine produces when the actor
+/// runs behind the GUI thread (G95). `false` without the seams or a core, while the actor is held
+/// already, or when it did not take the change within 2 s (it then goes on at once when it does).
+#[cfg(feature = "test-seams")]
+fn seam_hold_settings() -> bool {
+    let Some(core) = app_core::current() else {
+        return false;
+    };
+    let mut hold = SETTINGS_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if hold.is_some() {
+        return false;
+    }
+    let (release, released) = crossbeam_channel::bounded::<()>(0);
+    let (parked, taken) = crossbeam_channel::bounded::<()>(1);
+    core.settings.update(move |_| {
+        let _ = parked.send(());
+        // Ends when `release` is dropped, or at the limit.
+        let _ = released.recv_timeout(SETTINGS_HOLD_MAX);
+    });
+    // A refused change drops `parked` at once; a late one finds `release` dropped and goes on.
+    if taken.recv_timeout(Duration::from_secs(2)).is_err() {
+        return false;
+    }
+    *hold = Some(release);
+    true
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_hold_settings() -> bool {
+    false
+}
+
+/// Lets the settings actor go on if `seam_hold_settings` parked it, then waits at most 5 s until
+/// the settings hold every change queued before this call (the actor's barrier; saves nothing). A
+/// QML test that reopens a window waits with it for what the window reads (G95). `false` without
+/// the seams or a core, or when the actor did not answer in time.
+#[cfg(feature = "test-seams")]
+fn seam_settle_settings() -> bool {
+    let Some(core) = app_core::current() else {
+        return false;
+    };
+    drop(
+        SETTINGS_HOLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    core.settings.barrier(Duration::from_secs(5))
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn seam_settle_settings() -> bool {
     false
 }
 
