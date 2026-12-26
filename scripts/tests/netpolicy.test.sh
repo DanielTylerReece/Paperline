@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Tests scripts/netpolicy/inside.sh and rules.nft.in in real network namespaces with the real bridge (Task F3b):
-#   usage            a bad call exits 2 before any network command
-#   host-refused     a run outside a fresh namespace (one with interfaces besides lo) exits 1 and changes nothing
-#   records-refused  TCP to 192.0.2.1:443, a UDP datagram to 192.0.2.2:53 and TCP to [2001:db8::1]:443 are recorded
-#                    (seen4, seen6) and refused, each fails at once (no retries) and counts one refused packet: 3
-#                    (2 on a kernel without IPv6, where the IPv6 attempt is left out)
+#   usage            a bad call exits 2 before any network command (inside.sh, and paired.sh's launch() line)
+#   host-refused     a run outside a fresh namespace (one with routes) exits 1 and changes nothing
+#   extra-down-link  a fresh namespace holding another interface that is down (the kernel's fallback tunnel devices)
+#                    is accepted
+#   records-refused  TCP to 192.0.2.1:443, a UDP datagram to 192.0.2.2:53, TCP to [2001:db8::1]:443 and a UDP datagram
+#                    to [2001:db8::2]:53 are recorded (seen4, seen6) and refused, each fails at once (no retries) and
+#                    counts one refused packet: 4 (2 on a kernel without IPv6, where the IPv6 attempts are left out)
+#   lan              the namespace's LAN (pl0, 192.0.2.10/24, an Ethernet-type link in its own sysfs): a SYN to
+#                    192.0.2.20:22, as a tablet scan would send, is recorded and refused
+#   non-tcp-udp      a ping to 127.0.0.2 counts one refused packet and is recorded nowhere (skipped without ping)
+#   untracked        a datagram conntrack does not track (a notrack rule) is counted and dropped by the final rules
 #   allowed          a connection to the server's port crosses to the bridge's outside end, unrecorded, 0 refused
 #   clean            `true`: no elements, 0 refused
 #   status           the command's exit status is inside.sh's, and the results are still written
 # Each run's outside end (ns_bridge outside) forwards to 127.0.0.1:1 on the host, where nothing listens: the test counts
-# the connections that crossed the namespace and serves none. Needs unshare, ip, nft, timeout and either root
-# (unshare --net, as in CI) or unprivileged user namespaces (unshare --user --map-root-user --net); builds nothing.
-# Run: scripts/tests/netpolicy.test.sh [<ns_bridge binary>]
-# (default <CARGO_TARGET_DIR, else repo/target>/debug/examples/ns_bridge, from cargo build -p pl-testkit --example ns_bridge)
+# the connections that crossed the namespace and serves none. Needs unshare, ip, nft, timeout, the dummy link driver and
+# either root (unshare --net, as in CI) or unprivileged user namespaces (unshare --user --map-root-user --net); builds
+# nothing. Run: scripts/tests/netpolicy.test.sh [<ns_bridge binary>]
+# (default <CARGO_TARGET_DIR, else repo/target>/debug/examples/ns_bridge, from cargo build -p pl-testkit --example ns_bridge;
+# a relative CARGO_TARGET_DIR is the repository's, as for the Rust test)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 inside=$root/scripts/netpolicy/inside.sh
+paired=$root/scripts/netpolicy/paired.sh
 rules=$root/scripts/netpolicy/rules.nft.in
-bridge=${1:-${CARGO_TARGET_DIR:-$root/target}/debug/examples/ns_bridge}
+target=${CARGO_TARGET_DIR:-$root/target}
+[[ "$target" == /* ]] || target=$root/$target
+bridge=${1:-$target/debug/examples/ns_bridge}
 port=47011 # the server's port inside the namespaces
 fail=0
 pass() { echo "PASS $1"; }
@@ -37,12 +47,17 @@ cleanup() {
 trap cleanup EXIT
 
 # Usage errors come before any network command, so these run in this namespace.
-status=0
-"$inside" a b c d e f > /dev/null 2>&1 || status=$?
-if ((status == 2)); then pass usage-args; else failed usage-args "exit $status (want 2)"; fi
-status=0
-"$inside" /bin/true "$work/s" 0 "$rules" "$work" -- true > /dev/null 2>&1 || status=$?
-if ((status == 2)); then pass usage-port; else failed usage-port "exit $status (want 2)"; fi
+# usage_case <name> <command...>: the command exits 2.
+usage_case() {
+  local name=$1 status=0
+  shift
+  "$@" > /dev/null 2>&1 || status=$?
+  if ((status == 2)); then pass "$name"; else failed "$name" "exit $status (want 2)"; fi
+}
+usage_case usage-args "$inside" a b c d e f
+usage_case usage-port "$inside" /bin/true "$work/s" 0 "$rules" "$work" -- true
+usage_case usage-paired-args "$paired" --scenario "$work/s.json"
+usage_case usage-paired-app env -u PAPERLINE_NETPOLICY_APP "$paired" --data-root "$work" --scenario "$work/s.json" --scenario-out "$work"
 
 [[ -x "$bridge" ]] || {
   echo "FAIL setup: no ns_bridge at $bridge (cargo build -p pl-testkit --example ns_bridge)"
@@ -56,26 +71,27 @@ for tool in unshare ip nft timeout; do
 done
 if (($(id -u) == 0)); then ns=(unshare --net); else ns=(unshare --user --map-root-user --net); fi
 
-# This namespace has more than lo (else the check proves nothing): inside.sh must refuse it before touching anything.
-links_before=$(ip -o link show)
-routes_before=$(ip route show)
-if [[ "$links_before" != *$'\n'* ]]; then
-  echo "SKIP host-refused: this namespace has only lo, so the refusal cannot be shown here"
+# This namespace has routes (else the check proves nothing): inside.sh must refuse it before touching anything.
+routes_before=$(ip route show table all)
+if [[ -z "$routes_before" ]]; then
+  echo "SKIP host-refused: this namespace has no routes, so the refusal cannot be shown here"
 else
   mkdir -p "$work/host"
   status=0
   err=$("$inside" "$bridge" "$work/host/sock" "$port" "$rules" "$work/host" -- true 2>&1 > /dev/null) || status=$?
-  if ((status == 1)) && [[ "$err" == *"not a fresh network namespace"* && "$(ip route show)" == "$routes_before" ]]; then
+  if ((status == 1)) && [[ "$err" == *"not a fresh network namespace"* && "$(ip route show table all)" == "$routes_before" ]]; then
     pass host-refused
   else
     failed host-refused "exit $status (want 1), stderr: $err"
   fi
 fi
 
-# run_case <name> <bash command>: one namespace with its own bridge and results under $work/<name>. Sets status
-# (inside.sh's exit), elapsed_ms and crossed (the connections the outside end counted).
+# run_case <name> <bash command> [<setup>]: one namespace with its own bridge and results under $work/<name>; <setup>
+# runs in the new namespace before inside.sh. Sets status (inside.sh's exit), elapsed_ms and crossed (the connections
+# the outside end counted). The fifo's write end is closed in everything the namespace runs, so nothing left behind
+# there can keep the outside end from seeing the end of its stdin.
 run_case() {
-  local dir=$work/$1 ctl start
+  local dir=$work/$1 ctl start setup=${3:-true}
   mkdir -p "$dir/results"
   mkfifo "$dir/ctl"
   "$bridge" outside --unix "$dir/sock" --to 127.0.0.1:1 < "$dir/ctl" > "$dir/outside.out" 2> "$dir/outside.err" &
@@ -87,8 +103,9 @@ run_case() {
   done
   start=$(date +%s%N)
   status=0
-  timeout 60 "${ns[@]}" "$inside" "$bridge" "$dir/sock" "$port" "$rules" "$dir/results" -- bash -c "$2" \
-    > "$dir/inside.out" 2>&1 || status=$?
+  timeout 60 "${ns[@]}" bash -c "$setup && exec \"\$@\"" netpolicy-setup \
+    "$inside" "$bridge" "$dir/sock" "$port" "$rules" "$dir/results" -- bash -c "$2" \
+    > "$dir/inside.out" 2>&1 {ctl}>&- || status=$?
   elapsed_ms=$((($(date +%s%N) - start) / 1000000))
   exec {ctl}>&-
   wait "$outside_pid" || true
@@ -98,15 +115,33 @@ run_case() {
 
 # why <name>: the run's own output, for a failure line.
 why() { tr '\n' ' ' < "$work/$1/inside.out"; }
+# listed <name>: the run's recorded sets and counter, for a failure line.
+listed() { cat "$work/$1/results/seen4" "$work/$1/results/seen6" "$work/$1/results/refused" 2> /dev/null | tr '\n' ' '; }
+# clean_refusal <name> <packets>: the run exited 0, recorded nothing and counted <packets> refused packets.
+clean_refusal() {
+  local r=$work/$1/results
+  if ((status != 0)); then
+    failed "$1" "inside.sh exit $status: $(why "$1")"
+  elif grep -q elements "$r/seen4" "$r/seen6"; then
+    failed "$1" "an element was recorded: $(listed "$1")"
+  elif ! grep -q "packets $2 " "$r/refused"; then
+    failed "$1" "refused is not $2 packets: $(listed "$1")"
+  else
+    pass "$1"
+  fi
+}
+
+run_case extra-down-link 'true' 'ip link add pl9 type dummy'
+clean_refusal extra-down-link 0
 
 # A kernel without IPv6 has no /proc/sys/net/ipv6 and refuses IPv6 sockets outright: nothing to record there.
 attempts='exec 3<>/dev/tcp/192.0.2.1/443 || true; exec 4<>/dev/udp/192.0.2.2/53 && printf x >&4 || true'
 want_refused=2
 if [[ -e /proc/sys/net/ipv6 ]]; then
-  attempts+='; exec 5<>/dev/tcp/2001:db8::1/443 || true'
-  want_refused=3
+  attempts+='; exec 5<>/dev/tcp/2001:db8::1/443 || true; exec 6<>/dev/udp/2001:db8::2/53 && printf x >&6 || true'
+  want_refused=4
 else
-  echo "NOTE records-refused: this kernel has no IPv6; the IPv6 attempt is left out"
+  echo "NOTE records-refused: this kernel has no IPv6; the IPv6 attempts are left out"
 fi
 run_case records-refused "$attempts"
 r=$work/records-refused/results
@@ -114,8 +149,8 @@ if ((status != 0)); then
   failed records-refused "inside.sh exit $status after ${elapsed_ms} ms: $(why records-refused)"
 elif ! grep -qF '192.0.2.1 . tcp . 443' "$r/seen4" || ! grep -qF '192.0.2.2 . udp . 53' "$r/seen4"; then
   failed records-refused "seen4 lacks an attempt: $(tr '\n' ' ' < "$r/seen4")"
-elif ((want_refused == 3)) && ! grep -qF '2001:db8::1 . tcp . 443' "$r/seen6"; then
-  failed records-refused "seen6 lacks the attempt: $(tr '\n' ' ' < "$r/seen6")"
+elif ((want_refused == 4)) && { ! grep -qF '2001:db8::1 . tcp . 443' "$r/seen6" || ! grep -qF '2001:db8::2 . udp . 53' "$r/seen6"; }; then
+  failed records-refused "seen6 lacks an attempt: $(tr '\n' ' ' < "$r/seen6")"
 elif ! grep -q "packets $want_refused " "$r/refused"; then
   failed records-refused "refused is not $want_refused packets: $(tr '\n' ' ' < "$r/refused")"
 elif ((elapsed_ms >= 10000)); then
@@ -124,13 +159,38 @@ else
   pass records-refused
 fi
 
+# pl0 must be in this namespace's own sysfs as an Ethernet-type link (type 1), or the product's scan would skip it.
+# shellcheck disable=SC2016 # the command is expanded by the bash inside the namespace
+run_case lan '[ "$(cat /sys/class/net/pl0/type)" = 1 ] || { echo "pl0 is not an Ethernet link in this sysfs"; exit 9; }; exec 3<>/dev/tcp/192.0.2.20/22 || true'
+r=$work/lan/results
+if ((status != 0)); then
+  failed lan "inside.sh exit $status: $(why lan)"
+elif ! grep -qF '192.0.2.20 . tcp . 22' "$r/seen4" || ! grep -q 'packets 1 ' "$r/refused"; then
+  failed lan "the LAN attempt was not recorded and refused once: $(listed lan)"
+elif ((elapsed_ms >= 10000)); then
+  failed lan "took ${elapsed_ms} ms: the LAN attempt was retried instead of failing at once"
+else
+  pass lan
+fi
+
+if command -v ping > /dev/null; then
+  run_case non-tcp-udp 'ping -c 1 -W 1 127.0.0.2 > /dev/null 2>&1 || true'
+  clean_refusal non-tcp-udp 1
+else
+  echo "SKIP non-tcp-udp: ping is missing"
+fi
+
+# The datagram is untracked, so no recording rule (ct state new) sees it; only the final rules can count it.
+run_case untracked 'nft add table inet pltest && nft add chain inet pltest raw "{ type filter hook output priority raw; }" && nft add rule inet pltest raw ip daddr 192.0.2.4 notrack && { exec 7<>/dev/udp/192.0.2.4/9 && printf x >&7 || true; }'
+clean_refusal untracked 1
+
 # The client reads to the end: it ends only after the bridge's outside end has accepted (and dropped) the connection.
 run_case allowed "exec 3<>/dev/tcp/127.0.0.1/$port && timeout 10 cat <&3 > /dev/null"
 r=$work/allowed/results
 if ((status != 0)); then
   failed allowed "inside.sh exit $status: $(why allowed)"
 elif grep -q elements "$r/seen4" "$r/seen6" || ! grep -q 'packets 0 ' "$r/refused"; then
-  failed allowed "the allowed connection was recorded or refused: $(cat "$r/seen4" "$r/seen6" "$r/refused" | tr '\n' ' ')"
+  failed allowed "the allowed connection was recorded or refused: $(listed allowed)"
 elif [[ -z "$crossed" ]] || ((crossed < 1)); then
   failed allowed "the outside end counted ${crossed:-no} connections: $(tr '\n' ' ' < "$work/allowed/outside.err")"
 else
@@ -138,20 +198,13 @@ else
 fi
 
 run_case clean 'true'
-r=$work/clean/results
-if ((status != 0)); then
-  failed clean "inside.sh exit $status: $(why clean)"
-elif grep -q elements "$r/seen4" "$r/seen6" || ! grep -q 'packets 0 ' "$r/refused"; then
-  failed clean "$(cat "$r/seen4" "$r/seen6" "$r/refused" | tr '\n' ' ')"
-else
-  pass clean
-fi
+clean_refusal clean 0
 
 run_case status 'exit 7'
 if ((status == 7)) && grep -q 'packets 0 ' "$work/status/results/refused"; then
   pass status
 else
-  failed status "inside.sh exit $status (want 7), results: $(cat "$work/status/results/refused" 2> /dev/null | tr '\n' ' ')"
+  failed status "inside.sh exit $status (want 7), results: $(listed status)"
 fi
 
 exit "$fail"
