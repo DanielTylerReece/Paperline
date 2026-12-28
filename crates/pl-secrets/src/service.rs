@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The freedesktop Secret Service backend (spec §12.2) over zbus 6.5: items in the default
+//! The freedesktop Secret Service backend (spec §12.2) over zbus 6.9: items in the default
 //! collection with attributes `{application: "paperline", kind, scope}`, a "plain" session,
 //! unlocking through asynchronous prompts. Calls table and error mapping: Task A13.
 //!

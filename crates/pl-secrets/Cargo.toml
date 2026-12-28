@@ -15,7 +15,7 @@ autobenches = false
 bench = false
 
 [dependencies]
-# zbus 6.5 with default-features = false has neither #[proxy] nor #[interface] (index CA15).
+# zbus 6.9 with default-features = false has neither #[proxy] nor #[interface] (index CA15).
 zbus = { workspace = true, features = ["proxy"] }
 futures-util.workspace = true
 zeroize.workspace = true
