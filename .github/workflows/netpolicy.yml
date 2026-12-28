@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Spec §16.3 network-policy (nightly): the app reaches only the configured server, including during a 10-minute idle soak (spec §12.3).
+# The real app (a Debug build with the test seams) runs in a fresh network namespace (unshare --net, as root in this
+# privileged container) with a LAN of its own (a dummy link, 192.0.2.10/24, in the namespace's own sysfs) and every
+# other route to lo; nftables accepts only TCP to the in-namespace end of a bridge that reaches the pinned rmfakecloud
+# container through a Unix socket, and records and refuses every other attempt (scripts/netpolicy/rules.nft.in). Two
+# runs: the pairing launch (pair, mirror the small synthetic library, open every document, export one, idle) and the
+# already-paired launch (scripts/netpolicy/paired.sh: a throwaway gnome-keyring keeps the pairing, and the relaunched
+# app idles on the library screen). crates/pl-testkit/tests/netpolicy.rs fails on any recorded attempt or refused packet
+# and prints the destinations (address, protocol, port) it found. scripts/tests/netpolicy.test.sh first proves the
+# namespace, the rules and the bridge without the app (Task F3b). The job shape is canary.yml's (e2e.yml's scenario-mem
+# without heaptrack), with nftables and iproute2 added; the app draws offscreen (no Xvfb in the namespace).
+# Schedules fire only on main: until the M1 merge only the 60 s pull-request soak (per launch) runs.
+name: Network policy
+
+on:
+  schedule:
+    - cron: "11 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    # This job's own files and the harness it runs on (as e2e.yml's scenario-paths lists its harness).
+    paths:
+      - ".github/workflows/netpolicy.yml"
+      - "scripts/netpolicy/**"
+      - "crates/pl-testkit/tests/netpolicy.rs"
+      - "crates/pl-testkit/examples/ns_bridge.rs"
+      - "scripts/tests/netpolicy.test.sh"
+      - "crates/pl-testkit/src/cloud/app.rs"
+      - "crates/pl-testkit/src/cloud/reference.rs"
+      - "crates/pl-testkit/src/cloud.rs"
+      - "crates/pl-testkit/Cargo.toml"
+      - "scripts/app-tests.sh"
+      - "scripts/ci/podman-in-container.sh"
+      - "scripts/perf/lib.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  # As e2e.yml: a pull request's runs share one group and a new push cancels the superseded run; scheduled and manual
+  # runs get a group per event and ref.
+  group: netpolicy-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCH_ARCHIVE_DATE: "2026/11/27"
+  LANG: C.UTF-8
+  PAPERLINE_CONTAINER_ENGINE: podman
+
+jobs:
+  network-policy:
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      # Rootful podman for the rmfakecloud container (scripts/ci/podman-in-container.sh), and the network namespace
+      # with its routes and nftables rules (scripts/netpolicy/inside.sh).
+      options: --privileged
+      # podman's storage on the runner's own filesystem, as in e2e.yml: overlay cannot stack on overlayfs.
+      volumes:
+        - /var/lib/containers
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-netpolicy
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa podman crun netavark aardvark-dns passt util-linux nftables iproute2 iputils gnome-keyring
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed network-policy run still keeps its dependency builds for the next one
+      - run: scripts/ci/podman-in-container.sh
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_TEST_SEAMS=ON
+      - run: cmake --build build
+      - run: cargo build --locked -p pl-testkit --example ns_bridge
+      - name: The namespace, the rules and the bridge, without the app
+        env:
+          # Only here do the root path, the real keyring and the ping run: a case left out is a failure, not a SKIP.
+          NETPOLICY_TEST_STRICT: "1"
+        run: scripts/tests/netpolicy.test.sh
+      - name: network-policy (soak 600 s nightly, 60 s on a pull request)
+        env:
+          PAPERLINE_APP: build/app/paperline
+          PAPERLINE_APP_WRAPPER: ""
+          PAPERLINE_NETPOLICY_SOAK_S: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+        run: scripts/app-tests.sh netpolicy
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose

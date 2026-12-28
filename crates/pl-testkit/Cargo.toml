@@ -21,6 +21,11 @@ bench = false
 name = "reflib_serve"
 test = true
 
+# The network-policy test's bridge (F3b): its piping and socket tests run with the default test set.
+[[example]]
+name = "ns_bridge"
+test = true
+
 [dependencies]
 pl-format = { workspace = true, features = ["fixtures"] }
 pl-secrets.workspace = true
