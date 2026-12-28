@@ -8,8 +8,12 @@
 #   records-refused  TCP to 192.0.2.1:443, a UDP datagram to 192.0.2.2:53, TCP to [2001:db8::1]:443 and a UDP datagram
 #                    to [2001:db8::2]:53 are recorded (seen4, seen6) and refused, each fails at once (no retries) and
 #                    counts one refused packet: 4 (2 on a kernel without IPv6, where the IPv6 attempts are left out)
-#   lan              the namespace's LAN (pl0, 192.0.2.10/24, an Ethernet-type link in its own sysfs): a SYN to
-#                    192.0.2.20:22, as a tablet scan would send, is recorded and refused
+#   marker-*         inside.sh started with its re-exec marker (PL_NETPOLICY_OWN_MOUNTS) set by the caller, so still in
+#                    the caller's mount namespace, exits 1 before its sysfs mount: a marker of 1 or of the caller's own
+#                    namespace fails the marker check; a spoofed one fails the parent check as root, the mount otherwise
+#   lan              the namespace's LAN (pl0, 192.0.2.10/24, an Ethernet-type link in its own sysfs, up and running and
+#                    not point-to-point, as the product's scan requires): a SYN to 192.0.2.20:22, as a tablet scan would
+#                    send, is recorded and refused
 #   non-tcp-udp      a ping to 127.0.0.2 counts one refused packet and is recorded nowhere (skipped without ping)
 #   untracked        a datagram conntrack does not track (a notrack rule), to 192.0.2.4 and to [2001:db8::4], is counted
 #                    and dropped by the final rules: 2 (1 without IPv6)
@@ -22,6 +26,10 @@
 #                    into <out>/pair, then launch()'s into <out>), HOME and XDG_RUNTIME_DIR under the root, the Secret
 #                    Service owned during both and released afterwards; a failing first launch's status comes back and
 #                    the second never runs (skipped without dbus-run-session, busctl or gnome-keyring-daemon)
+#   paired-keyring-fails  with a gnome-keyring-daemon that fails, paired.sh exits 1 before any launch and passes the
+#                    daemon's last lines on, its root shown as <root> (skipped without dbus-run-session or busctl)
+# NETPOLICY_TEST_STRICT=1 (CI) turns every SKIP and every note that leaves IPv6 out into a failure: CI is the only place
+# the root path, the real keyring and the ping run, so nothing may be left out there unseen.
 # Each run's outside end (ns_bridge outside) forwards to 127.0.0.1:1 on the host, where nothing listens: the test counts
 # the connections that crossed the namespace and serves none. Needs unshare, ip, nft, timeout, the dummy link driver and
 # either root (unshare --net, as in CI) or unprivileged user namespaces (unshare --user --map-root-user --net); builds
@@ -42,6 +50,19 @@ pass() { echo "PASS $1"; }
 failed() {
   echo "FAIL $1: $2"
   fail=1
+}
+strict=${NETPOLICY_TEST_STRICT:-0}
+[[ "$strict" == 0 || "$strict" == 1 ]] || {
+  echo "FAIL setup: NETPOLICY_TEST_STRICT must be 0 or 1"
+  exit 1
+}
+# skipped <name> <reason>: a case that cannot run here; a failure under NETPOLICY_TEST_STRICT=1.
+skipped() {
+  if ((strict)); then failed "$1" "$2 (NETPOLICY_TEST_STRICT=1)"; else echo "SKIP $1: $2"; fi
+}
+# left_out <name> <reason>: a case that runs with part of it left out; a failure under NETPOLICY_TEST_STRICT=1.
+left_out() {
+  if ((strict)); then failed "$1" "$2 (NETPOLICY_TEST_STRICT=1)"; else echo "NOTE $1: $2"; fi
 }
 
 work=$(mktemp -d)
@@ -83,7 +104,7 @@ sys_before=$(ls /sys/class/net)
 # This namespace has routes (else the check proves nothing): inside.sh must refuse it before touching anything.
 routes_before=$(ip route show table all)
 if [[ -z "$routes_before" ]]; then
-  echo "SKIP host-refused: this namespace has no routes, so the refusal cannot be shown here"
+  skipped host-refused "this namespace has no routes, so the refusal cannot be shown here"
 else
   mkdir -p "$work/host"
   status=0
@@ -143,6 +164,28 @@ clean_refusal() {
 run_case extra-down-link 'true' 'ip link add pl9 type dummy'
 clean_refusal extra-down-link 0
 
+# The re-exec marker set by the caller: inside.sh is still in the caller's mount namespace and must stop before its sysfs
+# mount (as root, that mount would cover the caller's /sys). A marker of 1, or one naming the caller's own namespace,
+# fails the marker check. A spoofed marker naming another namespace passes it: as root the parent check stops the run;
+# from a user namespace the kernel refuses the mount into the caller's namespace.
+# marker_case <name> <setup> <wanted message>
+marker_case() {
+  run_case "$1" 'true' "$2"
+  if ((status == 1)) && grep -qF "$3" "$work/$1/inside.out"; then
+    pass "$1"
+  else
+    failed "$1" "inside.sh exit $status (want 1 with \"$3\"): $(why "$1")"
+  fi
+}
+marker_case marker-refused 'export PL_NETPOLICY_OWN_MOUNTS=1' 'the re-exec marker names no other'
+# shellcheck disable=SC2016 # expanded in the namespace
+marker_case marker-same-ns 'export PL_NETPOLICY_OWN_MOUNTS=$(readlink /proc/self/ns/mnt)' 'the re-exec marker names no other'
+if (($(id -u) == 0)); then
+  marker_case marker-spoofed 'export PL_NETPOLICY_OWN_MOUNTS="mnt:[1]"' 'the mount namespace is its parent'"'"'s'
+else
+  marker_case marker-spoofed 'export PL_NETPOLICY_OWN_MOUNTS="mnt:[1]"' "cannot mount this namespace's sysfs"
+fi
+
 # A kernel without IPv6 has no /proc/sys/net/ipv6 and refuses IPv6 sockets outright: nothing to record there.
 attempts='exec 3<>/dev/tcp/192.0.2.1/443 || true; exec 4<>/dev/udp/192.0.2.2/53 && printf x >&4 || true'
 want_refused=2
@@ -150,7 +193,7 @@ if [[ -e /proc/sys/net/ipv6 ]]; then
   attempts+='; exec 5<>/dev/tcp/2001:db8::1/443 || true; exec 6<>/dev/udp/2001:db8::2/53 && printf x >&6 || true'
   want_refused=4
 else
-  echo "NOTE records-refused: this kernel has no IPv6; the IPv6 attempts are left out"
+  left_out records-refused "this kernel has no IPv6; the IPv6 attempts are left out"
 fi
 run_case records-refused "$attempts"
 r=$work/records-refused/results
@@ -168,9 +211,12 @@ else
   pass records-refused
 fi
 
-# pl0 must be in this namespace's own sysfs as an Ethernet-type link (type 1), or the product's scan would skip it.
+# pl0 must be what the product's scan offers for a sweep (crates/pl-device/src/discover/net.rs): in this namespace's own
+# sysfs an Ethernet-type link (type 1), up (IFF_UP 0x1) and not point-to-point (IFF_POINTOPOINT 0x10), running, with its
+# /24. Running is the operstate: the kernel reports IFF_RUNNING to getifaddrs for an up link whose operstate is up or
+# unknown (a dummy link's), and never stores it in the sysfs flags.
 # shellcheck disable=SC2016 # the command is expanded by the bash inside the namespace
-run_case lan '[ "$(cat /sys/class/net/pl0/type)" = 1 ] || { echo "pl0 is not an Ethernet link in this sysfs"; exit 9; }; exec 3<>/dev/tcp/192.0.2.20/22 || true'
+run_case lan 'n=/sys/class/net/pl0; f=$(cat $n/flags); o=$(cat $n/operstate); { [ "$(cat $n/type)" = 1 ] && [ $((f & 0x11)) = 1 ] && { [ "$o" = up ] || [ "$o" = unknown ]; } && ip -4 -o addr show dev pl0 | grep -q " 192.0.2.10/24 "; } || { echo "pl0 is not an Ethernet link, up and running with 192.0.2.10/24, in this sysfs (flags $f, operstate $o)"; exit 9; }; exec 3<>/dev/tcp/192.0.2.20/22 || true'
 r=$work/lan/results
 if ((status != 0)); then
   failed lan "inside.sh exit $status: $(why lan)"
@@ -183,10 +229,10 @@ else
 fi
 
 if command -v ping > /dev/null; then
-  run_case non-tcp-udp 'ping -c 1 -W 1 127.0.0.2 > /dev/null 2>&1 || true'
+  run_case non-tcp-udp 'ping -n -c 1 -W 1 127.0.0.2 > /dev/null 2>&1 || true'
   clean_refusal non-tcp-udp 1
 else
-  echo "SKIP non-tcp-udp: ping is missing"
+  skipped non-tcp-udp "ping is missing"
 fi
 
 # The datagrams are untracked, so no recording rule (ct state new) sees them; only the final rules (one per family) can
@@ -196,6 +242,8 @@ want_untracked=1
 if [[ -e /proc/sys/net/ipv6 ]]; then
   untracked+=' && nft add rule inet pltest raw ip6 daddr 2001:db8::4 notrack && { exec 8<>/dev/udp/2001:db8::4/9 && printf x >&8 || true; }'
   want_untracked=2
+else
+  left_out untracked "this kernel has no IPv6; the IPv6 datagram is left out"
 fi
 run_case untracked "$untracked"
 clean_refusal untracked "$want_untracked"
@@ -233,11 +281,12 @@ fi
 # paired.sh needs no network namespace, only a private bus and the keyring. The stub app logs one line per launch: its
 # arguments, HOME, XDG_RUNTIME_DIR and whether the Secret Service had an owner; the first launch exits STUB_EXIT.
 missing=""
-for tool in dbus-run-session busctl gnome-keyring-daemon; do
+for tool in dbus-run-session busctl; do
   command -v "$tool" > /dev/null || missing+=" $tool"
 done
 if [[ -n "$missing" ]]; then
-  echo "SKIP paired: missing$missing"
+  skipped paired "missing$missing"
+  skipped paired-keyring-fails "missing$missing"
 else
   stub=$work/stub-app
   cat > "$stub" << 'EOF'
@@ -259,8 +308,8 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 echo "still owned"; exit "$rc"'
-  # paired_case <name> <first launch's exit>: paired.sh with launch()'s command line on a private bus. Sets status
-  # (paired.sh's exit), dir and calls (the stub's lines).
+  # paired_case <name> <first launch's exit> [<directory put first in PATH>]: paired.sh with launch()'s command line on
+  # a private bus. Sets status (paired.sh's exit), dir and calls (the stub's lines).
   paired_case() {
     dir=$work/$1
     mkdir -p "$dir/root/out"
@@ -268,31 +317,58 @@ echo "still owned"; exit "$rc"'
     echo '{}' > "$dir/scenario.json"
     : > "$dir/calls"
     status=0
-    STUB_LOG=$dir/calls STUB_EXIT=$2 PAPERLINE_NETPOLICY_APP=$stub PAPERLINE_NETPOLICY_PAIR=$dir/pair.json \
+    PATH="${3:+$3:}$PATH" STUB_LOG=$dir/calls STUB_EXIT=$2 PAPERLINE_NETPOLICY_APP=$stub \
+      PAPERLINE_NETPOLICY_PAIR=$dir/pair.json \
       timeout 60 dbus-run-session -- bash -c "$after" paired-after "$paired" --data-root "$dir/root" \
       --scenario "$dir/scenario.json" --scenario-out "$dir/root/out" > "$dir/out" 2>&1 || status=$?
     mapfile -t calls < "$dir/calls"
   }
-  paired_case paired 0
-  r=$dir/root
-  want1="--scenario $dir/pair.json --scenario-out $r/out/pair|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
-  want2="--scenario $dir/scenario.json --scenario-out $r/out|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
-  if ((status != 0)); then
-    failed paired "exit $status (want 0): $(tr '\n' ' ' < "$dir/out")"
-  elif ((${#calls[@]} != 2)) || [[ "${calls[0]}" != "$want1" || "${calls[1]}" != "$want2" ]]; then
-    failed paired "the launches were not the pairing one, then the scenario's: $(tr '\n' ' ' < "$dir/calls")"
-  elif ! grep -qx released "$dir/out"; then
-    failed paired "the keyring daemon still owns the Secret Service after paired.sh: $(tr '\n' ' ' < "$dir/out")"
+  if ! command -v gnome-keyring-daemon > /dev/null; then
+    skipped paired "missing gnome-keyring-daemon"
   else
-    pass paired
+    paired_case paired 0
+    r=$dir/root
+    want1="--scenario $dir/pair.json --scenario-out $r/out/pair|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
+    want2="--scenario $dir/scenario.json --scenario-out $r/out|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
+    if ((status != 0)); then
+      failed paired "exit $status (want 0): $(tr '\n' ' ' < "$dir/out")"
+    elif ((${#calls[@]} != 2)) || [[ "${calls[0]}" != "$want1" || "${calls[1]}" != "$want2" ]]; then
+      failed paired "the launches were not the pairing one, then the scenario's: $(tr '\n' ' ' < "$dir/calls")"
+    elif ! grep -qx released "$dir/out"; then
+      failed paired "the keyring daemon still owns the Secret Service after paired.sh: $(tr '\n' ' ' < "$dir/out")"
+    else
+      pass paired
+    fi
+    paired_case paired-first-fails 5
+    if ((status != 5)) || ((${#calls[@]} != 1)); then
+      failed paired-first-fails "exit $status (want 5) after ${#calls[@]} launches (want 1): $(tr '\n' ' ' < "$dir/out")"
+    elif ! grep -q 'netpolicy-paired: the pairing launch exited 5' "$dir/out" || ! grep -qx released "$dir/out"; then
+      failed paired-first-fails "no message, or the keyring daemon was left running: $(tr '\n' ' ' < "$dir/out")"
+    else
+      pass paired-first-fails
+    fi
   fi
-  paired_case paired-first-fails 5
-  if ((status != 5)) || ((${#calls[@]} != 1)); then
-    failed paired-first-fails "exit $status (want 5) after ${#calls[@]} launches (want 1): $(tr '\n' ' ' < "$dir/out")"
-  elif ! grep -q 'netpolicy-paired: the pairing launch exited 5' "$dir/out" || ! grep -qx released "$dir/out"; then
-    failed paired-first-fails "no message, or the keyring daemon was left running: $(tr '\n' ' ' < "$dir/out")"
+
+  # A gnome-keyring-daemon that fails, saying so on stderr with its last argument (the control directory, under the
+  # run's root): paired.sh must stop before any launch and pass that line on with the root as <root>.
+  failing=$work/failing-keyring
+  mkdir -p "$failing"
+  cat > "$failing/gnome-keyring-daemon" << 'EOF'
+#!/usr/bin/env bash
+echo "stand-in daemon refused: ${*: -1}" >&2
+exit 1
+EOF
+  chmod +x "$failing/gnome-keyring-daemon"
+  paired_case paired-keyring-fails 0 "$failing"
+  said='netpolicy-paired: keyring: stand-in daemon refused: --control-directory=<root>/keyring-control'
+  if ((status != 1)) || ((${#calls[@]} != 0)); then
+    failed paired-keyring-fails "exit $status (want 1) after ${#calls[@]} launches (want 0): $(tr '\n' ' ' < "$dir/out")"
+  elif ! grep -q 'netpolicy-paired: the throwaway keyring did not start' "$dir/out" || ! grep -qxF "$said" "$dir/out"; then
+    failed paired-keyring-fails "the daemon's lines were not passed on: $(tr '\n' ' ' < "$dir/out")"
+  elif grep -qF "$dir/root" "$dir/out"; then
+    failed paired-keyring-fails "the run's root reached the output: $(tr '\n' ' ' < "$dir/out")"
   else
-    pass paired-first-fails
+    pass paired-keyring-fails
   fi
 fi
 

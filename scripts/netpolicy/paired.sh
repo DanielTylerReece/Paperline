@@ -55,6 +55,10 @@ trap 'exit 143' TERM
 # The daemon's output goes to a file: holding launch()'s pipes, it would keep launch() waiting until its timeout.
 if ! pl_keyring "$root/data" "$root/keyring-control" > "$root/keyring.log" 2>&1; then
   echo "netpolicy-paired: the throwaway keyring did not start (gnome-keyring-daemon owning the Secret Service)" >&2
+  # Its last lines say why; the run's root reads as <root>, so no path reaches the failure message.
+  while IFS= read -r line; do
+    echo "netpolicy-paired: keyring: ${line//"$root"/<root>}" >&2
+  done < <(tail -n 20 "$root/keyring.log")
   exit 1
 fi
 keyring_pid=$(keyring_owner)

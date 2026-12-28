@@ -26,13 +26,28 @@ if [[ -e /proc/sys/net/ipv6 ]]; then routes+=$(ip -6 route show table all) || di
 up=$(ip -o link show up) || die "cannot list the interfaces"
 [[ -z "$routes" && -z "$up" ]] || die "not a fresh network namespace (it has routes or an interface up): run it under unshare --net"
 # A mount namespace of its own (private propagation, util-linux's default), made here so that no caller can forget it:
-# the sysfs mounted below must never cover the caller's /sys.
-if [[ "${PL_NETPOLICY_OWN_MOUNTS:-}" != 1 ]]; then
+# the sysfs mounted below must never cover the caller's /sys. The first run re-execs this file by its resolved path
+# (never a name looked up again) under unshare --mount, in this same process, so the parent stays the caller. Its
+# marker, PL_NETPOLICY_OWN_MOUNTS, carries the mount namespace the first run started in.
+self_mnt=$(readlink /proc/self/ns/mnt) || die "cannot read this process's mount namespace"
+if [[ -z "${PL_NETPOLICY_OWN_MOUNTS:-}" ]]; then
+  self=$(realpath -e -- "${BASH_SOURCE[0]}") || die "cannot resolve the script's own path"
   unshare --mount true || die "cannot make a mount namespace"
-  PL_NETPOLICY_OWN_MOUNTS=1 exec unshare --mount -- "$0" "$@"
+  PL_NETPOLICY_OWN_MOUNTS=$self_mnt exec unshare --mount -- "$self" "$@"
 fi
+outer_mnt=$PL_NETPOLICY_OWN_MOUNTS
 unset PL_NETPOLICY_OWN_MOUNTS
 shift 6
+# Before the sysfs mount, proof that this mount namespace is not the caller's. A marker the caller set (1, or the
+# caller's own namespace) names no other namespace and fails. The parent's namespace must differ too wherever it can be
+# read: always as root (CI's path, the only one where a mount could cover the caller's /sys). From a user namespace the
+# kernel refuses that read (the parent is in another user namespace), and there the caller's mount namespace belongs to
+# a more privileged user namespace, so the kernel refuses any mount into it as well.
+[[ "$outer_mnt" =~ ^mnt:\[[0-9]+\]$ && "$outer_mnt" != "$self_mnt" ]] \
+  || die "the mount namespace is not its own (the re-exec marker names no other): its sysfs would cover the caller's /sys"
+if parent_mnt=$(readlink "/proc/$PPID/ns/mnt" 2> /dev/null); then
+  [[ "$parent_mnt" != "$self_mnt" ]] || die "the mount namespace is its parent's: its sysfs would cover the caller's /sys"
+fi
 # This network namespace's sysfs: the product lists interfaces and reads each link's type from /sys/class/net, which
 # would otherwise show the caller's interfaces.
 mount -t sysfs sysfs /sys || die "cannot mount this namespace's sysfs"

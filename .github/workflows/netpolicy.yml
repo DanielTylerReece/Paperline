@@ -86,6 +86,9 @@ jobs:
       - run: cmake --build build
       - run: cargo build --locked -p pl-testkit --example ns_bridge
       - name: The namespace, the rules and the bridge, without the app
+        env:
+          # Only here do the root path, the real keyring and the ping run: a case left out is a failure, not a SKIP.
+          NETPOLICY_TEST_STRICT: "1"
         run: scripts/tests/netpolicy.test.sh
       - name: network-policy (soak 600 s nightly, 60 s on a pull request)
         env:
