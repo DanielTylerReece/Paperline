@@ -11,10 +11,17 @@
 #   lan              the namespace's LAN (pl0, 192.0.2.10/24, an Ethernet-type link in its own sysfs): a SYN to
 #                    192.0.2.20:22, as a tablet scan would send, is recorded and refused
 #   non-tcp-udp      a ping to 127.0.0.2 counts one refused packet and is recorded nowhere (skipped without ping)
-#   untracked        a datagram conntrack does not track (a notrack rule) is counted and dropped by the final rules
+#   untracked        a datagram conntrack does not track (a notrack rule), to 192.0.2.4 and to [2001:db8::4], is counted
+#                    and dropped by the final rules: 2 (1 without IPv6)
 #   allowed          a connection to the server's port crosses to the bridge's outside end, unrecorded, 0 refused
 #   clean            `true`: no elements, 0 refused
 #   status           the command's exit status is inside.sh's, and the results are still written
+#   caller-sysfs     after every run, this namespace's /sys/class/net lists what it did before (inside.sh mounts its
+#                    sysfs in a mount namespace of its own)
+#   paired           paired.sh with a stub app on a private bus: two launches without --data-root (the pairing scenario
+#                    into <out>/pair, then launch()'s into <out>), HOME and XDG_RUNTIME_DIR under the root, the Secret
+#                    Service owned during both and released afterwards; a failing first launch's status comes back and
+#                    the second never runs (skipped without dbus-run-session, busctl or gnome-keyring-daemon)
 # Each run's outside end (ns_bridge outside) forwards to 127.0.0.1:1 on the host, where nothing listens: the test counts
 # the connections that crossed the namespace and serves none. Needs unshare, ip, nft, timeout, the dummy link driver and
 # either root (unshare --net, as in CI) or unprivileged user namespaces (unshare --user --map-root-user --net); builds
@@ -70,6 +77,8 @@ for tool in unshare ip nft timeout; do
   }
 done
 if (($(id -u) == 0)); then ns=(unshare --net); else ns=(unshare --user --map-root-user --net); fi
+# What this namespace's sysfs shows, for caller-sysfs: a sysfs mounted over the caller's /sys would change it.
+sys_before=$(ls /sys/class/net)
 
 # This namespace has routes (else the check proves nothing): inside.sh must refuse it before touching anything.
 routes_before=$(ip route show table all)
@@ -180,9 +189,16 @@ else
   echo "SKIP non-tcp-udp: ping is missing"
 fi
 
-# The datagram is untracked, so no recording rule (ct state new) sees it; only the final rules can count it.
-run_case untracked 'nft add table inet pltest && nft add chain inet pltest raw "{ type filter hook output priority raw; }" && nft add rule inet pltest raw ip daddr 192.0.2.4 notrack && { exec 7<>/dev/udp/192.0.2.4/9 && printf x >&7 || true; }'
-clean_refusal untracked 1
+# The datagrams are untracked, so no recording rule (ct state new) sees them; only the final rules (one per family) can
+# count them.
+untracked='nft add table inet pltest && nft add chain inet pltest raw "{ type filter hook output priority raw; }" && nft add rule inet pltest raw ip daddr 192.0.2.4 notrack && { exec 7<>/dev/udp/192.0.2.4/9 && printf x >&7 || true; }'
+want_untracked=1
+if [[ -e /proc/sys/net/ipv6 ]]; then
+  untracked+=' && nft add rule inet pltest raw ip6 daddr 2001:db8::4 notrack && { exec 8<>/dev/udp/2001:db8::4/9 && printf x >&8 || true; }'
+  want_untracked=2
+fi
+run_case untracked "$untracked"
+clean_refusal untracked "$want_untracked"
 
 # The client reads to the end: it ends only after the bridge's outside end has accepted (and dropped) the connection.
 run_case allowed "exec 3<>/dev/tcp/127.0.0.1/$port && timeout 10 cat <&3 > /dev/null"
@@ -205,6 +221,79 @@ if ((status == 7)) && grep -q 'packets 0 ' "$work/status/results/refused"; then
   pass status
 else
   failed status "inside.sh exit $status (want 7), results: $(listed status)"
+fi
+
+sys_after=$(ls /sys/class/net)
+if [[ "$sys_after" == "$sys_before" ]]; then
+  pass caller-sysfs
+else
+  failed caller-sysfs "/sys/class/net lists $(tr '\n' ' ' <<< "$sys_after")instead of $(tr '\n' ' ' <<< "$sys_before")"
+fi
+
+# paired.sh needs no network namespace, only a private bus and the keyring. The stub app logs one line per launch: its
+# arguments, HOME, XDG_RUNTIME_DIR and whether the Secret Service had an owner; the first launch exits STUB_EXIT.
+missing=""
+for tool in dbus-run-session busctl gnome-keyring-daemon; do
+  command -v "$tool" > /dev/null || missing+=" $tool"
+done
+if [[ -n "$missing" ]]; then
+  echo "SKIP paired: missing$missing"
+else
+  stub=$work/stub-app
+  cat > "$stub" << 'EOF'
+#!/usr/bin/env bash
+set -u
+n=$(($(wc -l < "$STUB_LOG") + 1)) owner=no
+if busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+  NameHasOwner s org.freedesktop.secrets 2> /dev/null | grep -qx 'b true'; then owner=yes; fi
+printf '%s|HOME=%s|RUNTIME=%s|secrets=%s\n' "$*" "$HOME" "$XDG_RUNTIME_DIR" "$owner" >> "$STUB_LOG"
+if ((n == 1)); then exit "$STUB_EXIT"; fi
+EOF
+  chmod +x "$stub"
+  # After paired.sh, on the same bus: "released" once nothing owns the Secret Service (within 5 s), else "still owned".
+  # shellcheck disable=SC2016 # expanded by the bash on the private bus
+  after='"$@"; rc=$?
+for _ in $(seq 1 50); do
+  if busctl --user --auto-start=no call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    NameHasOwner s org.freedesktop.secrets | grep -qx "b false"; then echo released; exit "$rc"; fi
+  sleep 0.1
+done
+echo "still owned"; exit "$rc"'
+  # paired_case <name> <first launch's exit>: paired.sh with launch()'s command line on a private bus. Sets status
+  # (paired.sh's exit), dir and calls (the stub's lines).
+  paired_case() {
+    dir=$work/$1
+    mkdir -p "$dir/root/out"
+    echo '{}' > "$dir/pair.json"
+    echo '{}' > "$dir/scenario.json"
+    : > "$dir/calls"
+    status=0
+    STUB_LOG=$dir/calls STUB_EXIT=$2 PAPERLINE_NETPOLICY_APP=$stub PAPERLINE_NETPOLICY_PAIR=$dir/pair.json \
+      timeout 60 dbus-run-session -- bash -c "$after" paired-after "$paired" --data-root "$dir/root" \
+      --scenario "$dir/scenario.json" --scenario-out "$dir/root/out" > "$dir/out" 2>&1 || status=$?
+    mapfile -t calls < "$dir/calls"
+  }
+  paired_case paired 0
+  r=$dir/root
+  want1="--scenario $dir/pair.json --scenario-out $r/out/pair|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
+  want2="--scenario $dir/scenario.json --scenario-out $r/out|HOME=$r|RUNTIME=$r/runtime|secrets=yes"
+  if ((status != 0)); then
+    failed paired "exit $status (want 0): $(tr '\n' ' ' < "$dir/out")"
+  elif ((${#calls[@]} != 2)) || [[ "${calls[0]}" != "$want1" || "${calls[1]}" != "$want2" ]]; then
+    failed paired "the launches were not the pairing one, then the scenario's: $(tr '\n' ' ' < "$dir/calls")"
+  elif ! grep -qx released "$dir/out"; then
+    failed paired "the keyring daemon still owns the Secret Service after paired.sh: $(tr '\n' ' ' < "$dir/out")"
+  else
+    pass paired
+  fi
+  paired_case paired-first-fails 5
+  if ((status != 5)) || ((${#calls[@]} != 1)); then
+    failed paired-first-fails "exit $status (want 5) after ${#calls[@]} launches (want 1): $(tr '\n' ' ' < "$dir/out")"
+  elif ! grep -q 'netpolicy-paired: the pairing launch exited 5' "$dir/out" || ! grep -qx released "$dir/out"; then
+    failed paired-first-fails "no message, or the keyring daemon was left running: $(tr '\n' ' ' < "$dir/out")"
+  else
+    pass paired-first-fails
+  fi
 fi
 
 exit "$fail"
