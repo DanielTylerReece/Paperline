@@ -188,3 +188,115 @@ jobs:
         if: failure()
         timeout-minutes: 5
         run: scripts/ci/podman-in-container.sh --diagnose
+
+  # Also spec §15.1 end-to-end (pull requests and main) and the end-to-end smoke of §16.3 sanitizers: the real app
+  # against the pinned container, read-only proven three ways (Task F4). The app, a -DPAPERLINE_TEST_SEAMS=ON build,
+  # pairs, mirrors the small synthetic library, opens every document and exports one PDF, PNG, SVG and .rmdoc
+  # (crates/pl-sync/tests/acceptance/container.rs, run by scripts/app-tests.sh under Xvfb with lavapipe), while the
+  # user's .root.history, the app's transport counts and the server's own request log show nothing but reads. The
+  # suite's dev-account case is local only and filtered out here. The job shape is phase-e-smoke's.
+  e2e:
+    timeout-minutes: 90
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+      # podman's storage on the runner's own filesystem, as for phase-e-smoke: overlay cannot stack on overlayfs.
+      volumes:
+        - /var/lib/containers
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-acceptance
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa podman crun netavark aardvark-dns passt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed acceptance run still keeps the test build for the next one
+      - run: scripts/ci/podman-in-container.sh
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_TEST_SEAMS=ON
+      - run: cmake --build build
+      - name: Acceptance against the container (1 test run, 1 passed, 2 skipped)
+        env:
+          PAPERLINE_APP: build/app/paperline
+          # A passing run's output too: the first raw server log line parsed and the request counts, for the record.
+          NEXTEST_SUCCESS_OUTPUT: final
+        run: scripts/app-tests.sh acceptance
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose
+
+  # The end-to-end smoke of spec §16.3 sanitizers ("an end-to-end smoke with -fsanitize=address,undefined"), pull
+  # requests only: the e2e job's acceptance with the app built with PAPERLINE_SANITIZE (ASan and UBSan in the C++ and in
+  # what cargo compiles with the cc crate, MuPDF included; Rust stays uninstrumented) and leaks checked at its exit. A
+  # report aborts the app, and the test prints the end of the app's stderr. Links run one at a time, compiles stay
+  # parallel: two ASan links at once can exhaust a small machine's memory (the build host's lanes, 2026-12-24). No
+  # LSAN_OPTIONS: the sanitizers job's ctest has no LeakSanitizer suppressions file either. Two third-party findings
+  # make the e2e job's display setup unusable under ASan as it is, both seen with this image's packages on the build
+  # host (2026-12-25), so the test step changes two settings; with them, the ASan app runs the live scenarios clean:
+  # - Qt Quick draws with OpenGL (llvmpipe), not scripts/test-gpu.sh's default Vulkan: Mesa's lavapipe keeps
+  #   process-lifetime allocations (one made in vkEnumeratePhysicalDevices, two on its own thread) that LeakSanitizer
+  #   reports at exit once the Vulkan loader has unloaded the driver, in frames it can no longer name, so no
+  #   suppression can match them all.
+  # - ASan ignores interceptor checks with libxkbcommon-x11 (uninstrumented) anywhere on the stack: with
+  #   strict_string_checks a string argument is checked up to its NUL, and Qt's xcb platform has libxkbcommon-x11 read
+  #   the keymap's X atom names straight from an xcb reply, where they carry a length and no NUL. Every start-up then
+  #   reports a heap-buffer-overflow at the reply's end inside QGuiApplication's constructor (none without
+  #   strict_string_checks). Qt calls into libxkbcommon-x11 with no callback, so no Paperline frame sits beneath it.
+  e2e-asan:
+    timeout-minutes: 120
+    if: github.event_name != 'schedule' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      # Rootful podman (scripts/ci/podman-in-container.sh); LeakSanitizer stops the world with ptrace.
+      options: --privileged --cap-add=SYS_PTRACE
+      # podman's storage on the runner's own filesystem, as for phase-e-smoke: overlay cannot stack on overlayfs.
+      volumes:
+        - /var/lib/containers
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-acceptance
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa podman crun netavark aardvark-dns passt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed acceptance run still keeps the test build for the next one
+      - run: scripts/ci/podman-in-container.sh
+      - run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_TEST_SEAMS=ON -DPAPERLINE_SANITIZE=ON -DCMAKE_JOB_POOLS=link=1 -DCMAKE_JOB_POOL_LINK=link
+      - run: cmake --build build-asan
+      - name: Acceptance against the container, the app under ASan and UBSan (1 test run, 1 passed, 2 skipped)
+        env:
+          PAPERLINE_APP: build-asan/app/paperline
+          NEXTEST_SUCCESS_OUTPUT: final # as in the e2e job
+          QSG_RHI_BACKEND: opengl # scripts/test-gpu.sh keeps a value set here; why: the job's comment
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        # The sanitizers job's ASAN_OPTIONS plus the libxkbcommon-x11 suppression (the job's comment). The path is
+        # absolute: the app runs from the test's directory.
+        run: |
+          printf 'interceptor_via_lib:libxkbcommon-x11.so\n' > "$RUNNER_TEMP/e2e-asan.supp"
+          export ASAN_OPTIONS="detect_leaks=1:abort_on_error=1:strict_string_checks=1:suppressions=$RUNNER_TEMP/e2e-asan.supp"
+          scripts/app-tests.sh acceptance
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose
