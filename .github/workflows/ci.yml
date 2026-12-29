@@ -127,6 +127,12 @@ jobs:
         with:
           cache-on-failure: true # a failed or cut-short run still leaves its dependency builds for the next one
       - run: cargo nextest run --workspace --locked
+      - name: MuPDF compiles exactly the thirdparty/ libraries ci/mupdf-thirdparty.txt marks compiled (G53)
+        # Reads the compiler dependency files of the mupdf-sys build the step above made, so it builds nothing. The
+        # nightly osv job scans only the libraries the list marks compiled; this keeps the list true both ways, and an
+        # OUT_DIR with nothing to read fails too. After a pin update an OUT_DIR of the old MuPDF that rust-cache kept is
+        # checked too; its error says so, and deleting this job's cache (gh cache delete) clears it.
+        run: ci/mupdf-thirdparty.sh tripwire target/debug
       - name: Calibration tool unit tests (example targets are outside nextest's default set)
         run: cargo nextest run --locked -p pl-render --example calib_fb --example calib_collect
       - name: Failpoint tests (compiled out of the default run, CA18)
@@ -409,7 +415,9 @@ jobs:
     # The branches of ci/tsan-lcms2-tripwire.sh, the nightly tsan job's lcms2 tripwires (G47), on synthetic trees. The
     # nightly runs that script on this bare runner image, so its tests run here with the same bash, awk, grep and jq on
     # every push; the Arch container of fmt and lint has another awk. The test also runs every case under mawk and
-    # gawk --posix where they are installed.
+    # gawk --posix where they are installed. Also the branches of the MuPDF thirdparty/ list check (the test job's
+    # tripwire, the osv job's .gitmodules check) and of the osv job's pin-age check (G53), on synthetic trees and a fake
+    # `git ls-remote`, never the network.
     timeout-minutes: 10
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -418,6 +426,8 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/tests/tsan-lcms2-tripwire.test.sh
+      - run: scripts/tests/mupdf-thirdparty.test.sh
+      - run: scripts/tests/mupdf-pin-age.test.sh
 
   secrets:
     timeout-minutes: 10

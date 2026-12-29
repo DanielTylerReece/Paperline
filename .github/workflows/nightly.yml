@@ -38,7 +38,10 @@ env:
   # is refreshed: set this rev, clone mupdf-rs at it, run `cargo +nightly-2026-11-26 generate-lockfile` in the clone,
   # copy the clone's Cargo.lock to ci/mupdf-rs-<rev7>.Cargo.lock and delete the old file (mupdf-asan and osv derive the
   # path from this rev, and osv fails on a missing lockfile). mupdf-asan and osv fail while
-  # this rev differs from Cargo.toml's, and mupdf-asan while the file for this rev is missing.
+  # this rev differs from Cargo.toml's, and mupdf-asan while the file for this rev is missing. Bring
+  # ci/mupdf-thirdparty.txt to the new MuPDF too: osv fails while MuPDF's .gitmodules and the list differ, and ci.yml's
+  # test job while the build compiles another set of thirdparty/ libraries than the list marks compiled. If that set
+  # changed, an OUT_DIR of the old MuPDF kept by rust-cache fails the test job too: delete its cache (gh cache delete).
   MUPDF_RS_REV: 80e7792bc1b1b620fa03816fccf02ab4b7db7a1b
   LANG: C.UTF-8
 
@@ -340,10 +343,12 @@ jobs:
           cargo +"$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --locked --no-fail-fast --no-default-features --features base14-fonts -- "${skips[@]}"
 
   osv:
-    # Spec §16.3 `osv` (daily): OSV-Scanner over Cargo.lock, fuzz/Cargo.lock and the vendored C tree (MuPDF and its
-    # third-party libraries arrive as git submodules of mupdf-rs; spike #7 records what the scanner resolves there).
-    # A finding not listed in osv-scanner.toml fails the job. Every scan step runs even after an earlier one failed,
-    # so one run shows every finding. OSV-Scanner exits 0 clean, 1 findings, 128 nothing to scan, 127 other errors.
+    # Spec §16.3 `osv` (daily): OSV-Scanner over Cargo.lock, fuzz/Cargo.lock and the vendored C that Paperline compiles
+    # (MuPDF and the thirdparty/ libraries ci/mupdf-thirdparty.txt marks compiled, which arrive as git submodules of
+    # mupdf-rs; spike #7 records what the scanner resolves there). A finding not accepted in its step's config fails
+    # the job: osv-scanner.toml for the lock files, ci/osv-scanner-mupdf.toml for the C tree. Every scan step runs even
+    # after an earlier one failed, so one run shows every finding. OSV-Scanner exits 0 clean, 1 findings, 128 nothing
+    # to scan, 127 other errors. The last step warns, without failing, when MuPDF has a newer release than the pin.
     timeout-minutes: 30
     if: github.event.schedule != '17 4 * * 0'
     runs-on: ubuntu-24.04
@@ -363,7 +368,12 @@ jobs:
         # "Cargo.lock:" is 2.7.1's parse-as prefix: its Cargo.lock extractor claims only files named exactly Cargo.lock,
         # and a --lockfile no extractor claims (or a missing one) fails the scan.
         run: osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile fuzz/Cargo.lock --lockfile "Cargo.lock:ci/mupdf-rs-${MUPDF_RS_REV::7}.Cargo.lock"
-      - name: mupdf-rs at the pinned revision with its submodules
+      - name: mupdf-rs at the pinned revision with the MuPDF submodules Paperline compiles
+        # G53: only the thirdparty/ libraries ci/mupdf-thirdparty.txt marks compiled are initialised, so the C-tree scans
+        # read only code that is compiled (ci.yml's test job checks that set against the build's dependency files).
+        # Not recursive: no submodule of a library is compiled (freetype's subprojects/dlg stays out). The list check
+        # fails this step when MuPDF's .gitmodules and the list differ (MuPDF 1.28 adds cmark-gfm), after the compiled
+        # libraries both name are initialised, so the scans below still cover them.
         if: ${{ !cancelled() }}
         run: |
           grep -qE "^mupdf = .*rev = \"$MUPDF_RS_REV\"" Cargo.toml || { echo "MUPDF_RS_REV is not Cargo.toml's mupdf rev" >&2; exit 1; }
@@ -371,22 +381,39 @@ jobs:
           git -C "$RUNNER_TEMP/mupdf-rs" fetch -q --depth 1 https://github.com/messense/mupdf-rs "$MUPDF_RS_REV"
           git -C "$RUNNER_TEMP/mupdf-rs" checkout -q FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/mupdf-rs" rev-parse HEAD)" = "$MUPDF_RS_REV"
-          git -C "$RUNNER_TEMP/mupdf-rs" submodule update -q --init --recursive
+          git -C "$RUNNER_TEMP/mupdf-rs" submodule update -q --init
+          rc=0
+          compiled=$(ci/mupdf-thirdparty.sh gitmodules "$RUNNER_TEMP/mupdf-rs/mupdf-sys/mupdf/.gitmodules") || rc=$?
+          if [[ -n $compiled ]]; then
+            mapfile -t paths <<<"$compiled"
+            echo "MuPDF submodules initialised: ${paths[*]}"
+            git -C "$RUNNER_TEMP/mupdf-rs/mupdf-sys/mupdf" submodule update -q --init -- "${paths[@]}"
+          fi
+          exit "$rc"
       - name: The vendored C tree (MuPDF's thirdparty/ libraries, identified by file hashes)
         # 2.7.1's filesystem/vendored extractor hashes the C and C++ files of each directory under a thirdparty/
         # directory and asks OSV which upstream commit they match; MuPDF itself sits under mupdf-sys/, which is not
-        # such a directory, so the next step covers it. The walk also reads the tree's other manifests (MuPDF's
-        # docs/requirements.txt and wasm package.json, brotli's Go and Maven bindings), none of which Paperline builds.
-        # --no-resolve: no deps.dev resolution of their unpinned and transitive dependencies, whose findings would come
-        # and go with upstream releases. Still scanned: every thirdparty/ library by file hashes, and the versions those
-        # manifests pin directly.
+        # such a directory, so the next step covers it. The libraries that are not compiled are empty directories here
+        # (never initialised), so nothing of them is hashed. The walk also reads the tree's other manifests (MuPDF's
+        # docs/requirements.txt and wasm package.json), none of which Paperline builds. --no-resolve: no deps.dev
+        # resolution of their unpinned and transitive dependencies, whose findings would come and go with upstream
+        # releases. Still scanned: every compiled thirdparty/ library by file hashes, and the versions those manifests
+        # pin directly.
         if: ${{ !cancelled() }}
-        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/osv-scanner.toml" --recursive --no-resolve "$RUNNER_TEMP/mupdf-rs"
+        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/ci/osv-scanner-mupdf.toml" --recursive --no-resolve "$RUNNER_TEMP/mupdf-rs"
       - name: The MuPDF submodule commit
         # vcs/gitrepo runs only with --include-git-root: the HEAD commit of a .git directory and its direct submodules
         # (mupdf-rs and mupdf-sys/mupdf). Non-recursive, so the thirdparty/ directories are not hashed a second time.
         if: ${{ !cancelled() }}
-        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/osv-scanner.toml" --include-git-root --no-resolve "$RUNNER_TEMP/mupdf-rs"
+        run: osv-scanner scan source --config "$GITHUB_WORKSPACE/ci/osv-scanner-mupdf.toml" --include-git-root --no-resolve "$RUNNER_TEMP/mupdf-rs"
+      - name: MuPDF pin age (a warning, never a failure)
+        # G53: OSV-Scanner missed CVE-2026-3308 and CVE-2026-41254 in the pinned MuPDF 1.27.2, so a clean scan does not
+        # mean MuPDF is current. ci/mupdf-pin-age.sh compares the pinned MuPDF tag with MuPDF's newest stable release
+        # tag (git ls-remote, no token) and warns in the log and the step summary when a newer one is out, or when it
+        # cannot tell. It exits 0 either way, and `|| echo` turns any failure of the script itself into a warning too:
+        # the job is already red on real findings while the pin stays (G51, a mupdf-rs fork, was declined).
+        if: ${{ !cancelled() }}
+        run: ci/mupdf-pin-age.sh "$RUNNER_TEMP/mupdf-rs" || echo "::warning title=MuPDF pin age::ci/mupdf-pin-age.sh failed (exit $?), so whether MuPDF has a newer release than the pin is unknown"
 
   corpora:
     timeout-minutes: 30
