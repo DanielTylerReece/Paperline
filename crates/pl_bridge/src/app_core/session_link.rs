@@ -168,6 +168,7 @@ impl SessionLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -182,25 +183,34 @@ mod tests {
         // Each publish has an Info of its own, as the session's do.
         let info = || Arc::new(PdfInfo { pages: Vec::new() });
         let stop = Arc::new(AtomicBool::new(false));
+        // The session keeps its first Info out until the reader has looked at it, so the reader
+        // sees an Info however the two threads are scheduled. A count of reads left that to the
+        // scheduler: on a busy core every read can miss the session's publishes (G119).
+        let first = Arc::new(Barrier::new(2));
         let session = {
-            let (link, stop) = (Arc::clone(&link), Arc::clone(&stop));
+            let (link, stop, first) = (Arc::clone(&link), Arc::clone(&stop), Arc::clone(&first));
             std::thread::spawn(move || {
+                link.publish_pdf(Some(info()), Some(Zeroizing::new("open-sesame".to_owned())));
+                first.wait(); // the first Info is out
+                first.wait(); // the reader has looked at it
                 while !stop.load(Ordering::Relaxed) {
                     link.publish_pdf(Some(info()), Some(Zeroizing::new("open-sesame".to_owned())));
                     link.clear_pdf();
                 }
             })
         };
-        let mut seen = 0_u32;
+        first.wait();
+        let (_, password) = link.pdf().expect("the first Info stays out until seen");
+        assert!(password.is_some(), "an Info without its password");
+        first.wait();
+        // Then the reads race the session's publishes and clears.
         for _ in 0..200_000 {
             if let Some((_, password)) = link.pdf() {
-                seen += 1;
                 assert!(password.is_some(), "an Info without its password");
             }
         }
         stop.store(true, Ordering::Relaxed);
         session.join().unwrap();
-        assert!(seen > 0, "the Info was never seen");
         link.publish_pdf(Some(info()), None);
         assert!(link.pdf().is_some_and(|(_, password)| password.is_none()));
         link.publish_pdf(None, None);
