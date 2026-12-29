@@ -20,7 +20,9 @@
 #     missing from it fails, named. So does a directory with no mupdf-sys OUT_DIR, an OUT_DIR without dependency
 #     files, and an empty set: the tripwire never passes on nothing. Several OUT_DIRs (feature sets, profiles, or a
 #     stale one: rust-cache keeps every build/mupdf-sys/<hash>) are each checked, and named with the MuPDF version of
-#     their copy (include/mupdf/fitz/version.h), so a stale one from an older pin shows as such.
+#     their copy (include/mupdf/fitz/version.h), so a stale one from an older pin shows as such. When an OUT_DIR
+#     that fails is of an older MuPDF than another OUT_DIR here, the error also says it is likely a stale build that
+#     rust-cache kept, and to delete that job's cache: with cache-on-failure the job saves it again on every run.
 #
 #   ci/mupdf-thirdparty.sh [--list <file>] gitmodules <MuPDF .gitmodules>
 #     nightly.yml `osv`, before MuPDF's submodules are initialised. Prints thirdparty/<name> for each `compiled`
@@ -153,26 +155,30 @@ count() {
   return 0
 }
 
-# check <OUT_DIR>: the compiled set of one OUT_DIR against the list
+# mupdf_version <OUT_DIR>: prints the MuPDF version of its copy (FZ_VERSION), or nothing when it has none
+mupdf_version() {
+  local v
+  v=$(grep -m1 -E "^#define FZ_VERSION \"[^\"]+\"" "$1/build/include/mupdf/fitz/version.h" 2>/dev/null) || return 0
+  v=${v#*\"}
+  printf '%s\n' "${v%\"}"
+}
+
+# check <OUT_DIR> <version> <advice>: the compiled set of one OUT_DIR against the list; <advice> ends every finding
 check() {
-  local out=$1 build=$1/build at rootl rootp f tok norm rc=0 bad=0 name v=
+  local out=$1 v=$2 hint=$3 build=$1/build at rootl rootp f tok norm rc=0 bad=0 name
   local -a deps=() have=() unlisted=() off=() missing=()
   local -A got=()
-  [[ -d $build ]] || { err "$out has no build/ directory, so mupdf-sys built no MuPDF there"; return 1; }
-  # The MuPDF version of the copy, so that a stale OUT_DIR (an older pin that a cache kept) names itself
-  v=$(grep -m1 -E "^#define FZ_VERSION \"[^\"]+\"" "$build/include/mupdf/fitz/version.h" 2>/dev/null) || v=
-  v=${v#*\"}
-  at="$out (MuPDF ${v%\"})"
-  [[ -n $v ]] || at="$out (MuPDF version unknown)"
+  [[ -d $build ]] || { err "$out has no build/ directory, so mupdf-sys built no MuPDF there$hint"; return 1; }
+  at="$out (MuPDF ${v:-version unknown})"
   rootl=$(cd "$build" && pwd -L) rootp=$(cd "$build" && pwd -P)
-  find "$build" -name '*.d' -type f -print0 >"$tmp/found" || { err "find cannot read $build"; return 1; }
+  find "$build" -name '*.d' -type f -print0 >"$tmp/found" || { err "find cannot read $build$hint"; return 1; }
   while IFS= read -r -d '' f; do
     if [[ -f ${f%.d}.o ]]; then deps+=("$f"); fi
   done <"$tmp/found"
-  ((${#deps[@]})) || { err "$build holds no compiler dependency files (*.d beside a .o), so there is nothing to read: was MuPDF built there?"; return 1; }
+  ((${#deps[@]})) || { err "$build holds no compiler dependency files (*.d beside a .o), so there is nothing to read: was MuPDF built there?$hint"; return 1; }
   for f in "${deps[@]}"; do count "${f#"$build"/}"; done
   grep -ohaE -e '[^[:space:]]*thirdparty/[^[:space:]]*' -- "${deps[@]}" >"$tmp/tokens" || rc=$?
-  ((rc <= 1)) || { err "grep cannot read the dependency files in $build"; return 1; }
+  ((rc <= 1)) || { err "grep cannot read the dependency files in $build$hint"; return 1; }
   while IFS= read -r tok; do
     tok=${tok%:}
     if [[ $tok == /* ]]; then
@@ -188,7 +194,7 @@ check() {
     count "$norm"
   done < <(sort -u "$tmp/tokens")
   if ((${#got[@]} == 0)); then
-    err "$at: the ${#deps[@]} dependency files in its build/ name no thirdparty/ library: an empty set is never a pass"
+    err "$at: the ${#deps[@]} dependency files in its build/ name no thirdparty/ library: an empty set is never a pass$hint"
     return 1
   fi
   mapfile -t have < <(sorted "${!got[@]}")
@@ -203,15 +209,15 @@ check() {
     if [[ -z ${got[$name]+x} ]]; then missing+=("$name"); fi
   done
   if ((${#off[@]})); then
-    err "$at: compiled, but $shown marks not-compiled: ${off[*]} (the compiled set is ${have[*]}). Mark it compiled, so the osv job scans it, or find what compiles it"
+    err "$at: compiled, but $shown marks not-compiled: ${off[*]} (the compiled set is ${have[*]}). Mark it compiled, so the osv job scans it, or find what compiles it$hint"
     bad=1
   fi
   if ((${#unlisted[@]})); then
-    err "$at: compiled, but not in $shown: ${unlisted[*]} (the compiled set is ${have[*]}). Add it as compiled"
+    err "$at: compiled, but not in $shown: ${unlisted[*]} (the compiled set is ${have[*]}). Add it as compiled$hint"
     bad=1
   fi
   if ((${#missing[@]})); then
-    err "$at: marked compiled in $shown, but not compiled: ${missing[*]} (the compiled set is ${have[*]}). Mark it not-compiled"
+    err "$at: marked compiled in $shown, but not compiled: ${missing[*]} (the compiled set is ${have[*]}). Mark it not-compiled$hint"
     bad=1
   fi
   ((bad == 0)) || return 1
@@ -239,8 +245,17 @@ tripwire() {
     fi
     outs+=("${found[@]}")
   done
+  # The newest MuPDF among the OUT_DIRs: one of an older version that fails is likely a stale build of an older pin
+  local -A ver=()
+  local newest hint
+  for out in "${outs[@]}"; do ver[$out]=$(mupdf_version "$out"); done
+  newest=$(for out in "${outs[@]}"; do if [[ -n ${ver[$out]} ]]; then printf '%s\n' "${ver[$out]}"; fi; done | sort -V | tail -n 1)
   for out in "${outs[@]}"; do
-    check "$out" || bad=1
+    hint=
+    if [[ -n ${ver[$out]} && ${ver[$out]} != "$newest" ]]; then
+      hint=" (it is MuPDF ${ver[$out]} while another OUT_DIR here is $newest, so it is likely a stale build of an older pin that rust-cache kept: delete that job's cache, with gh cache delete or on the repository's Actions caches page, and rerun)"
+    fi
+    check "$out" "${ver[$out]}" "$hint" || bad=1
   done
   return "$bad"
 }

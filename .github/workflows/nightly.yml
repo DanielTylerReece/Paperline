@@ -40,7 +40,8 @@ env:
   # path from this rev, and osv fails on a missing lockfile). mupdf-asan and osv fail while
   # this rev differs from Cargo.toml's, and mupdf-asan while the file for this rev is missing. Bring
   # ci/mupdf-thirdparty.txt to the new MuPDF too: osv fails while MuPDF's .gitmodules and the list differ, and ci.yml's
-  # test job while the build compiles another set of thirdparty/ libraries than the list marks compiled.
+  # test job while the build compiles another set of thirdparty/ libraries than the list marks compiled. If that set
+  # changed, an OUT_DIR of the old MuPDF kept by rust-cache fails the test job too: delete its cache (gh cache delete).
   MUPDF_RS_REV: 80e7792bc1b1b620fa03816fccf02ab4b7db7a1b
   LANG: C.UTF-8
 

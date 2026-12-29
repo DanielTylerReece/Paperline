@@ -130,7 +130,8 @@ jobs:
       - name: MuPDF compiles exactly the thirdparty/ libraries ci/mupdf-thirdparty.txt marks compiled (G53)
         # Reads the compiler dependency files of the mupdf-sys build the step above made, so it builds nothing. The
         # nightly osv job scans only the libraries the list marks compiled; this keeps the list true both ways, and an
-        # OUT_DIR with nothing to read fails too.
+        # OUT_DIR with nothing to read fails too. After a pin update an OUT_DIR of the old MuPDF that rust-cache kept is
+        # checked too; its error says so, and deleting this job's cache (gh cache delete) clears it.
         run: ci/mupdf-thirdparty.sh tripwire target/debug
       - name: Calibration tool unit tests (example targets are outside nextest's default set)
         run: cargo nextest run --locked -p pl-render --example calib_fb --example calib_collect

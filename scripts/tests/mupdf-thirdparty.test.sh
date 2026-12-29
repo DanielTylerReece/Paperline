@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script=$root/ci/mupdf-thirdparty.sh
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwX "$work" 2>/dev/null || true; rm -rf "$work"' EXIT # the unreadable cases chmod 000
 fail=0
 
 # dep <build dir> <object path without .o, relative to it> [<prerequisite>...]: an object and its dependency file
@@ -105,7 +105,12 @@ expect_split() {
 
 seven_names='freetype jbig2dec lcms2 libjpeg mujs openjpeg zlib'
 match="dependency files name $seven_names, exactly the compiled libraries of "
-new() { rm -rf "$work/case"; mkdir -p "$work/case"; prof=$work/case/debug; }
+new() {
+  chmod -R u+rwX "$work/case" 2>/dev/null || true
+  rm -rf "$work/case"
+  mkdir -p "$work/case"
+  prof=$work/case/debug
+}
 
 echo "== tripwire"
 new; b=$(outdir "$prof" 8effef98059208df); seven "$b"
@@ -133,6 +138,8 @@ expect "extra: an absolute prerequisite spelled by the physical path, run throug
 # Paths that do not count
 new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; dep "$b" source/fitz/sys source/fitz/sys.c /usr/include/thirdparty/harfbuzz/hb.h
 expect "an absolute prerequisite outside OUT_DIR/build is not a MuPDF library" 0 "$match" -- tripwire "$prof"
+new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; dep "$b" source/fitz/root source/fitz/root.c /thirdparty/harfbuzz/hb.h
+expect "an absolute /thirdparty/ prerequisite at the file-system root is not a MuPDF library" 0 "$match" -- tripwire "$prof"
 new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; dep "$b" source/fitz/up source/fitz/up.c ../../../thirdparty/harfbuzz/hb.h thirdparty/README
 expect "a prerequisite that climbs out of OUT_DIR/build, and a file directly in thirdparty/, do not count" 0 "$match" -- tripwire "$prof"
 # A missing library
@@ -142,9 +149,13 @@ new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; rm "$b"/thirdparty/zlib/a
 dep "$b" source/fitz/regexp source/fitz/regexp.c
 expect "missing: two libraries, both named" 1 'not compiled: mujs zlib' -- tripwire "$prof"
 new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; b2=$(outdir "$prof" ec1bc2896c1beb25); seven "$b2"; rm "$b2"/thirdparty/lcms2/src/cmsxform.*
-expect "two OUT_DIRs, one missing a library: that OUT_DIR is named" 1 '::error::.*ec1bc2896c1beb25/out [(]MuPDF 1[.]27[.]2[)]: marked compiled .*: lcms2' -- tripwire "$prof"
+stale='rust-cache kept: delete that job.s cache'
+expect "two OUT_DIRs, one missing a library: that OUT_DIR is named, and no stale-cache advice (one version)" 1 '::error::.*ec1bc2896c1beb25/out [(]MuPDF 1[.]27[.]2[)]: marked compiled .*: lcms2' "$stale" -- tripwire "$prof"
 new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; b2=$(outdir "$prof" 0123456789abcdef); seven "$b2" 1.26.0; rm "$b2"/thirdparty/jbig2dec/jbig2.*
-expect "a stale OUT_DIR of an older MuPDF that a cache kept fails, showing its version" 1 '::error::.*0123456789abcdef/out [(]MuPDF 1[.]26[.]0[)]: marked compiled .*: jbig2dec' -- tripwire "$prof"
+expect "a stale OUT_DIR of an older MuPDF fails, showing its version" 1 '::error::.*0123456789abcdef/out [(]MuPDF 1[.]26[.]0[)]: marked compiled .*: jbig2dec' -- tripwire "$prof"
+expect "  and says it is likely a stale build that rust-cache kept, and to delete that cache" 1 "::error::.*0123456789abcdef/out .*it is MuPDF 1[.]26[.]0 while another OUT_DIR here is 1[.]27[.]2, so it is likely a stale build of an older pin that $stale" -- tripwire "$prof"
+new; b=$(outdir "$prof" 8effef98059208df); seven "$b" 1.27.2; b2=$(outdir "$prof" 0123456789abcdef); seven "$b2" 1.27.10; rm "$b2"/thirdparty/jbig2dec/jbig2.*
+expect "the newest MuPDF's OUT_DIR failing gets no stale-cache advice (1.27.10 is newer than 1.27.2)" 1 '::error::.*0123456789abcdef/out [(]MuPDF 1[.]27[.]10[)]: marked compiled .*: jbig2dec' "$stale" -- tripwire "$prof"
 # Nothing to read: never a pass
 new; b=$(outdir "$prof" 8effef98059208df)
 mkdir -p "$b/source/fitz"; printf 'int x;\n' > "$b/source/fitz/regexp.c"
@@ -154,6 +165,15 @@ printf 'Long: append\n' > "$b/thirdparty/curl/docs/cmdline-opts/append.d"
 expect "only .d files with no object beside them (curl's documentation)" 1 '::error::.*holds no compiler dependency files' -- tripwire "$prof"
 new; b=$(outdir "$prof" 8effef98059208df); dep "$b" source/fitz/a source/fitz/a.c include/mupdf/fitz.h
 expect "dependency files that name no thirdparty/ library: an empty set" 1 '::error::.*name no thirdparty/ library: an empty set is never a pass' -- tripwire "$prof"
+if ((EUID != 0)); then # root reads a mode-000 file or directory
+  # The only dependency file naming harfbuzz is unreadable: without the error it would pass on the seven
+  new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; dep "$b" source/html/html-layout source/html/html-layout.c source/html/../../thirdparty/harfbuzz/src/hb.h
+  chmod 000 "$b/source/html/html-layout.d"
+  expect "an unreadable dependency file fails" 1 '::error::.*grep cannot read the dependency files in ' "$match" -- tripwire "$prof"
+  new; b=$(outdir "$prof" 8effef98059208df); seven "$b"; dep "$b" source/html/html-layout source/html/html-layout.c source/html/../../thirdparty/harfbuzz/src/hb.h
+  chmod 000 "$b/source/html"
+  expect "an unreadable directory in OUT_DIR/build fails" 1 '::error::.*find cannot read ' "$match" -- tripwire "$prof"
+fi
 new; mkdir -p "$prof/build/pl-render-0123456789abcdef/out"
 expect "a profile directory with no mupdf-sys OUT_DIR" 1 '::error::.*no mupdf-sys OUT_DIR under ' -- tripwire "$prof"
 new; units

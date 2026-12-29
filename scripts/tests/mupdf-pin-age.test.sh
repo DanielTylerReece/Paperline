@@ -97,6 +97,8 @@ tags "$pin" 1.27.2 "$(other 1)" 2.0.0 "$(other 2)" 1.99.99
 expect "a new major version" "$(newer 2.0.0 1.27.2)"
 tags "$(tagobj 1)" 1.27.2 "$pin" '1.27.2^{}' "$(tagobj 2)" 1.28.7 "$(other 1)" '1.28.7^{}'
 expect "annotated tags: the pin is found through the commit its tag peels to" "$(newer 1.28.7 1.27.2)"
+tags "$pin" '1.27.2^{}' "$(tagobj 1)" 1.27.2 "$(other 1)" 1.28.7
+expect "annotated tags, the peeled line first: the tag object's line does not replace the commit" "$(newer 1.28.7 1.27.2)"
 
 echo "== up to date"
 tags "$(other 1)" 1.27.0 "$(other 2)" 1.27.1 "$pin" 1.27.2 "$(other 3)" 1.26.12
