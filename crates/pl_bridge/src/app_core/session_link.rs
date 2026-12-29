@@ -168,8 +168,9 @@ impl SessionLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn whoever_sees_the_info_of_a_protected_pdf_finds_its_password() {
@@ -184,26 +185,40 @@ mod tests {
         let info = || Arc::new(PdfInfo { pages: Vec::new() });
         let stop = Arc::new(AtomicBool::new(false));
         // The session keeps its first Info out until the reader has looked at it, so the reader
-        // sees an Info however the two threads are scheduled. A count of reads left that to the
-        // scheduler: on a busy core every read can miss the session's publishes (G119).
-        let first = Arc::new(Barrier::new(2));
+        // checks one Info however the two threads are scheduled. A count of reads left that to
+        // the scheduler: on a busy core every read can miss the session's publishes (G119). The
+        // two rendezvous channels turn a session thread that dies or stalls before its first
+        // publish into a failure, not a hang.
+        let (out_tx, out_rx) = mpsc::sync_channel::<()>(0); // the first Info is out
+        let (seen_tx, seen_rx) = mpsc::sync_channel::<()>(0); // the reader has looked at it
         let session = {
-            let (link, stop, first) = (Arc::clone(&link), Arc::clone(&stop), Arc::clone(&first));
+            let (link, stop) = (Arc::clone(&link), Arc::clone(&stop));
             std::thread::spawn(move || {
                 link.publish_pdf(Some(info()), Some(Zeroizing::new("open-sesame".to_owned())));
-                first.wait(); // the first Info is out
-                first.wait(); // the reader has looked at it
+                // A reader that failed or gave up has dropped its ends: stop instead of racing.
+                if out_tx.send(()).is_err() || seen_rx.recv().is_err() {
+                    return;
+                }
                 while !stop.load(Ordering::Relaxed) {
                     link.publish_pdf(Some(info()), Some(Zeroizing::new("open-sesame".to_owned())));
                     link.clear_pdf();
                 }
             })
         };
-        first.wait();
+        out_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the session thread died or stalled before its first publish");
         let (_, password) = link.pdf().expect("the first Info stays out until seen");
         assert!(password.is_some(), "an Info without its password");
-        first.wait();
-        // Then the reads race the session's publishes and clears.
+        seen_tx
+            .send(())
+            .expect("the session thread waits for the reader");
+        // Then the reads race the session's publishes and clears. This part is best effort: it
+        // catches an order mistake only when the threads overlap, or when the session is
+        // preempted while its Info is out, as on normal runs. A run starved of CPU can pass it
+        // with no observation at all (its first reads may also see the held first Info); such a
+        // run rests on the check above. Do not count observations here: a count needs the
+        // scheduler.
         for _ in 0..200_000 {
             if let Some((_, password)) = link.pdf() {
                 assert!(password.is_some(), "an Info without its password");
