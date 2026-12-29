@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# OSV-Scanner configuration for the two C-tree steps of the daily `osv` job (.github/workflows/nightly.yml: "The
+# vendored C tree" and "The MuPDF submodule commit"); the lock-file step reads the workspace's osv-scanner.toml. The
+# same rules as that file: a finding fails the job unless it is listed here with a reason a reviewer can check and an
+# effectiveUntil date at most 90 days ahead, so every accepted finding comes back for review, and entries are added
+# only with the maintainer's approval (open decision OD-F4).
+#
+# Why a file of its own: an entry accepts its id wherever a scan that reads the file finds it, together with every id
+# OSV groups with it as an alias (2.7.1 drops the whole alias group). CVE-2026-85091 (MuPDF's bundled zlib) has the
+# RustSec alias RUSTSEC-2026-0544, so in a shared file an entry accepted for the C tree could also hide that advisory
+# in Cargo.lock. `--config` replaces every other config for its scan, so an accepted C finding reaches only the C-tree
+# steps, and osv-scanner.toml only the lock files.
+#
+# No entries (G53). Format (OSV-Scanner 2.7.1 spells the date effectiveUntil; the older ignoreUntil still works but
+# warns as deprecated):
+#
+# [[IgnoredVulns]]
+# id = "OSV-xxxx-xxx"
+# effectiveUntil = 2027-03-01
+# reason = "Only in <file>, which Paperline does not compile or reach; recheck at the next mupdf-rs pin."
