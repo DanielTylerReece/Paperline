@@ -352,13 +352,16 @@ impl Engine {
         }
     }
 
-    /// Reports the token's account: `Paired` unless it is the account last reported in this run ([`Engine::announce`]),
-    /// or, for a sync 1.0 account, its notice and `Sync10Refused` (nothing is synced). True when the account can sync.
+    /// Reports the token's account: `Paired` unless it is the account last reported in this run ([`Engine::announce`]);
+    /// for a sync 1.0 account also its notice, then `Sync10Refused` after `Paired`, so the status names the account
+    /// whose library is shown, refused or not (G182; nothing is synced). A pairing reports a sync 1.0 account with
+    /// `PairFailed(Sync10)` instead ([`Engine::report_pairing`]). True when the account can sync.
     fn report_account(&mut self, info: AccountInfo) -> bool {
         if !info.sync15 {
             self.raise(SyncNotice::Sync10);
             self.halted = true;
             self.publish();
+            self.announce(info);
             self.emit(SyncEvent::Sync10Refused);
             return false;
         }

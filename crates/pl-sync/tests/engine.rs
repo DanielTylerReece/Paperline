@@ -3815,3 +3815,48 @@ fn an_account_switch_whose_library_cannot_be_opened_is_still_announced_once() {
     });
     assert!(rig.handle.store().is_none());
 }
+
+#[test]
+fn an_account_switch_to_a_sync_1_0_account_is_announced_then_refused_once_each() {
+    // G182 round 2: the status names the account whose library is shown, refused or not. A download's account check
+    // finds this switch (it reads the cached account; a poll asks for the token first, which sync 1.0 never gets).
+    let rig = Rig::paired(MANUAL);
+    rig.cloud
+        .set(|s| s.scopes = "intgr docedit sync:default".to_owned());
+    token_names_the_other_account(&rig);
+    // The refreshed token is a sync 1.0 account's: the download that refreshed it is refused first.
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        *e == SyncEvent::Sync10Refused
+    });
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    let before = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    assert_eq!(
+        rig.handle.account_paths().map(|paths| paths.data_dir),
+        Some(data_dir_of(&rig, OTHER_ACCOUNT)),
+        "the new account's library is shown when Paired reports it"
+    );
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::Sync10));
+    assert!(
+        matches!(before.last(), Some(SyncEvent::Paired(info)) if info.account_id == OTHER_ACCOUNT && !info.sync15),
+        "{before:?}"
+    );
+    assert!(
+        before.contains(&SyncEvent::PayloadFailed(pdf.id))
+            && !before.contains(&SyncEvent::Sync10Refused),
+        "the request the switch ended is reported; nothing is refused before the announcement ({before:?})"
+    );
+    let after = events_until(&rig.events, Duration::from_secs(10), |e| {
+        *e == SyncEvent::Sync10Refused
+    });
+    assert!(
+        !after.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "announced once ({after:?})"
+    );
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::Paired(_) | SyncEvent::Sync10Refused)
+    });
+}
