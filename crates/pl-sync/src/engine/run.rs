@@ -30,7 +30,8 @@
 //! as it does at startup for a device token without an account file. Before a poll or a verify reads anything
 //! under `/sync`, it checks that the device token names the open account (`AccountKey::derive` of the token's
 //! account): a re-pairing to another account, or a keyring that changed under the account file, switches to
-//! that account's catalogue instead of mirroring one account into another. A pairing stops the running poll and
+//! that account's catalogue instead of mirroring one account into another, and announces that account with `Paired` as
+//! a pairing does, also when its catalogue does not open (G182). A pairing stops the running poll and
 //! verify, and polls wait for it, so the device token cannot change under one. Opening an account's catalogue is a
 //! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
 //! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
@@ -234,8 +235,12 @@ enum Wake {
 enum AfterOpen {
     /// A pairing produced it: reported every time.
     Paired(AccountInfo),
-    /// The token's account (a device token without an account file, a pending pairing): reported once per run.
+    /// The token's account (a device token without an account file, a pending pairing): reported once per run, and
+    /// again when it is another account than the one last reported ([`Engine::announce`]).
     Adopted(AccountInfo),
+    /// The account the device token names instead of the open one (an account switch): reported as an adoption is,
+    /// and also when its catalogue does not open, as a pairing is (G182).
+    Switched(AccountInfo),
 }
 
 struct Account {
@@ -316,8 +321,9 @@ pub(crate) struct Engine {
     /// an unusable CA file.
     halted: bool,
     offline_announced: bool,
-    /// `Paired` was reported in this run.
-    announced: bool,
+    /// The account (its id) `Paired` last reported in this run; `None` before one, after an unpair and once an account
+    /// switch has closed the previous account.
+    announced: Option<String>,
     /// Documents whose payload was requested this session (`retry` fetches it again).
     requested: HashSet<DocId>,
     /// A newer request for a document whose priority download runs: started when that one ends (the newest
@@ -514,7 +520,7 @@ impl Engine {
             repair_at: None,
             halted: false,
             offline_announced: false,
-            announced: false,
+            announced: None,
             requested: HashSet::new(),
             fetch_again: HashMap::new(),
             background: VecDeque::new(),
@@ -1231,10 +1237,11 @@ impl Engine {
         }
     }
 
-    /// Reports `Paired(info)` once per run (pairing reports it every time).
+    /// Reports `Paired(info)` unless `info`'s account is the one last reported in this run: once per run, and again for
+    /// each other account the engine comes to follow (a switch, G182). A pairing reports it every time.
     fn announce(&mut self, info: AccountInfo) {
-        if !self.announced {
-            self.announced = true;
+        if self.announced.as_deref() != Some(info.account_id.as_str()) {
+            self.announced = Some(info.account_id.clone());
             self.emit(SyncEvent::Paired(info));
         }
     }
@@ -1393,12 +1400,13 @@ impl Engine {
     }
 
     /// The device token names another account than the open one: its catalogue replaces the open one (nothing was
-    /// mirrored), then it is announced and polled.
+    /// mirrored), then it is announced with `Paired`, as a pairing's account is, and polled. It is announced also when
+    /// its catalogue does not open, so nothing that follows the account on `Paired` keeps the previous one (G182).
     async fn switch_to(&mut self, info: AccountInfo) {
         tracing::warn!(
             "the device token names another account than the open library: switching to that account's library"
         );
-        self.adopt(&info, AfterOpen::Adopted(info.clone())).await;
+        self.adopt(&info, AfterOpen::Switched(info.clone())).await;
     }
 
     fn poll_succeeded(&mut self, outcome: MirrorOutcome, info: AccountInfo) {
@@ -2165,6 +2173,73 @@ mod tests {
             !engine.has_notice(|n| *n == SyncNotice::KeyringUnreadable),
             "whether a device token is held is known again"
         );
+    }
+
+    // --- G182: an account switch is announced as a pairing is ---
+
+    /// `SOMEONE`'s account info under another account id.
+    fn account_named(id: &str) -> AccountInfo {
+        AccountInfo {
+            account_id: id.to_owned(),
+            ..someone()
+        }
+    }
+
+    /// Runs the engine's jobs as the loop does until no catalogue is opening.
+    fn run_opens(rt: &tokio::runtime::Runtime, engine: &mut Engine) {
+        while engine.is_running(|job| job == Job::Open) {
+            let Some(Ok((id, done))) = rt.block_on(engine.jobs.join_next_with_id()) else {
+                panic!("a job ended without a result");
+            };
+            engine.running.remove(&id);
+            rt.block_on(engine.finished(done));
+            engine.after_jobs_changed();
+            engine.end_step();
+        }
+    }
+
+    /// The `Paired` events so far, by account id.
+    fn paired_ids(events: &crossbeam_channel::Receiver<SyncEvent>) -> Vec<String> {
+        answers(events)
+            .into_iter()
+            .filter_map(|event| match event {
+                SyncEvent::Paired(info) => Some(info.account_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_switch_is_announced_when_its_library_does_not_open_and_each_later_account_once() {
+        // G182: the device token names another account, so the switch happened; its library that did not open is a
+        // notice, and `Paired` says so as it does for a pairing (B6 review M7). An adoption that follows announces
+        // its account only when it is not the one last announced.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        with_account(&mut engine);
+        engine.announce(someone());
+        let blocked = engine
+            .paths
+            .account_dir(&AccountKey::derive(&engine.server.origin(), "other"))
+            .data_dir;
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"a file where the account's directory goes").unwrap();
+        let poll = Done::Poll(Ok(Checked::OtherAccount(account_named("other"))));
+        rt.block_on(engine.finished(poll));
+        run_opens(&rt, &mut engine);
+        assert_eq!(paired_ids(&events), [SOMEONE, "other"]);
+        assert!(engine.shared.local.load().is_none(), "no library is open");
+        assert!(engine.has_notice(|n| *n == SyncNotice::LocalDataUnavailable));
+        // The next trigger adopts the same account (its library still does not open): not announced again.
+        rt.block_on(engine.finished(Done::Adopt(Ok(account_named("other")))));
+        run_opens(&rt, &mut engine);
+        assert_eq!(paired_ids(&events), Vec::<String>::new());
+        // The token names a third account meanwhile: it is announced once its library is open.
+        rt.block_on(engine.finished(Done::Adopt(Ok(account_named("third")))));
+        run_opens(&rt, &mut engine);
+        assert!(engine.shared.local.load().is_some());
+        assert_eq!(paired_ids(&events), ["third"]);
     }
 
     // --- B6f fix rounds 1 and 2: requests and the keyring's answer ---

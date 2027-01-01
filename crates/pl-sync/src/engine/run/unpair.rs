@@ -351,7 +351,7 @@ impl Engine {
         if record_stuck {
             self.raise(SyncNotice::UnpairRecordStuck);
         }
-        self.announced = false;
+        self.announced = None;
         self.halted = false;
         self.offline_announced = false;
         self.reset_retry();

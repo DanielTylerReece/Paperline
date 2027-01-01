@@ -71,7 +71,9 @@ pub struct SyncHandle {
 /// What happened (hints; `SyncHandle::status` is authoritative).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncEvent {
-    /// Paired, or (once per run) the account behind the stored pairing.
+    /// Paired, or the account behind the stored pairing: once per run, and again for each account the engine switches
+    /// to (the device token names another account than the open library's), also when that account's library does not
+    /// open, as for a pairing. The library shown (`SyncHandle::store`) is the new account's, or none, when it arrives.
     Paired(AccountInfo),
     /// Pairing failed.
     PairFailed(PairError),
