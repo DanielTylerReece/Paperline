@@ -1387,7 +1387,10 @@ fn progress_is_published_while_transfers_run_and_never_while_idle() {
     let docs = library();
     let pdf = pdf_doc(&docs);
     rig.handle.fetch_payload(pdf.id, Vec::new());
+    // The status is read again on each Progress, as the GUI does; `showed_clear` is whether the last read found no
+    // download.
     let mut saw_download = false;
+    let mut showed_clear = false;
     loop {
         match wait(&rig.events, Duration::from_secs(15), |e| {
             matches!(
@@ -1396,12 +1399,12 @@ fn progress_is_published_while_transfers_run_and_never_while_idle() {
             )
         }) {
             SyncEvent::Progress => {
-                saw_download |= rig
-                    .handle
-                    .status()
+                let status = rig.handle.status();
+                saw_download |= status
                     .downloads
                     .iter()
                     .any(|(doc, _, total)| *doc == pdf.id && *total > 0);
+                showed_clear = status.downloads.is_empty();
             }
             event => {
                 assert_eq!(event, SyncEvent::PayloadReady(pdf.id));
@@ -1410,18 +1413,28 @@ fn progress_is_published_while_transfers_run_and_never_while_idle() {
         }
     }
     assert!(saw_download, "the payload download was shown");
-    // The clear itself is published with one last Progress when the download job ends: the engine sends the
-    // PayloadReady, clears `downloads` and ends that step with its Progress, so it is the next Progress (waited for,
-    // not assumed sent within 200 ms: G9). After it, idle means no Progress at all.
-    wait(&rig.events, Duration::from_secs(5), |e| {
-        matches!(e, SyncEvent::Progress)
-    });
+    // The clear is published with one Progress by whichever engine step first finds the download over (G183): the
+    // 100 ms tick, when it runs after the fetch wrote `Ready` and before the engine took the job's result (its Progress
+    // then comes before the PayloadReady, and none follows), or else the PayloadReady's own step, which clears
+    // `downloads` and ends with that Progress. So when the last read still showed the download, the clear's Progress is
+    // the next one (waited for, not assumed sent within 200 ms: G9).
+    if !showed_clear {
+        wait(&rig.events, Duration::from_secs(5), |e| {
+            matches!(e, SyncEvent::Progress)
+        });
+    }
+    let clear = rig.handle.status();
     assert!(
-        rig.handle.status().downloads.is_empty(),
-        "that Progress published the clear"
+        clear.downloads.is_empty(),
+        "the last Progress published the clear"
     );
+    // After it, idle means no Progress. One is let through only when the last read already showed the clear: a read
+    // that came late can follow the PayloadReady's step storing the clear, and that step's Progress then comes after
+    // the PayloadReady. It reports the stored status (the same `Arc`: nothing was published since).
+    let in_flight = std::cell::Cell::new(showed_clear);
     quiet(&rig.events, Duration::from_millis(800), |e| {
         matches!(e, SyncEvent::Progress)
+            && !(in_flight.replace(false) && Arc::ptr_eq(&rig.handle.status(), &clear))
     });
 }
 
