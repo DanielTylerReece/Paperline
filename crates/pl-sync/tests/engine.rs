@@ -3876,10 +3876,18 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
             .join(format!("{}.account", scope(&server))),
     )
     .unwrap();
-    // A long delay, so the pairing is asked for while the adoption's token request waits, however loaded the machine.
+    // A long delay, so the pairing is asked for while the adoption's token request waits, however loaded the machine;
+    // and an HTTP timeout longer than it, so that request waits instead of failing after the rig's 3 s.
     rig.cloud.set(|s| s.user_delay = Duration::from_secs(10));
     let user_new = rig.hits("/token/json/2/user/new");
-    let handle = rig.restart(MANUAL);
+    let mut cfg = config(
+        rig_server(&rig.cloud),
+        rig.dir.path(),
+        rig.secrets.clone(),
+        MANUAL,
+    );
+    cfg.http.timeout = Duration::from_secs(30);
+    let handle = start(rig.rt.handle(), cfg);
     let events = handle.events();
     wait_until(
         Duration::from_secs(5),
@@ -3887,9 +3895,11 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
         || rig.hits("/token/json/2/user/new") > user_new,
     );
     // The mock made the adoption's answer (plengine, sync 1.5, its delay) when the request arrived; the pairing's token
-    // is the new account's, answered at once.
+    // is the new account's, answered 2 s after its request. Without the pairing stopping the adoption, the pairing
+    // waits for the adoption's token request (it holds the token lock), and the adoption opens its library and reports
+    // well within those 2 s; an answer at once would beat that open and hide the fault.
     rig.cloud.set(|s| {
-        s.user_delay = Duration::ZERO;
+        s.user_delay = Duration::from_secs(2);
         s.account = OTHER_ACCOUNT.to_owned();
         s.scopes = "intgr docedit sync:default".to_owned();
     });
@@ -3900,7 +3910,7 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
             SyncEvent::Paired(_) | SyncEvent::PairFailed(_) | SyncEvent::Sync10Refused
         )
     };
-    // Longer than the adoption's delay: without the pairing stopping it, its report would come first.
+    // Longer than both delays: without the pairing stopping the adoption, the adoption's report would come first.
     let seen = events_until(&events, Duration::from_secs(20), outcome);
     assert_eq!(
         seen.last(),
