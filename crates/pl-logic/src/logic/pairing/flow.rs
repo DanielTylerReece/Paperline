@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(
             flow.outcome(paired()),
             None,
-            "the per-run report of a stored pairing"
+            "the report of a stored pairing's account or of an account switched to"
         );
         let PairStep::Send { code, .. } = flow.begin("abcd1234".into(), false, Some(&engine))
         else {
