@@ -32,8 +32,8 @@
 //! account): a re-pairing to another account, or a keyring that changed under the account file, switches to
 //! that account's catalogue instead of mirroring one account into another, and announces that account with `Paired` as
 //! a pairing does, also when its catalogue does not open (G182). A pairing stops the running poll, verify and
-//! adoption, and polls wait for it, so the device token cannot change under one and no report of the old token's
-//! account comes while it runs. Opening an account's catalogue is a
+//! adoption, and polls and adoptions wait for it, so the device token cannot change under one and no report of the
+//! old token's account comes while it runs. Opening an account's catalogue is a
 //! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
 //! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
 //!
@@ -325,6 +325,9 @@ pub(crate) struct Engine {
     /// The account (its id) `Paired` last reported in this run; `None` before one, after an unpair and once an account
     /// switch has closed the previous account.
     announced: Option<String>,
+    /// An account switch closed a library in this run (cleared by an unpair): what follows the account on `Paired` may
+    /// still show it, so an adopted account whose library does not open is reported all the same (G182).
+    switched: bool,
     /// Documents whose payload was requested this session (`retry` fetches it again).
     requested: HashSet<DocId>,
     /// A newer request for a document whose priority download runs: started when that one ends (the newest
@@ -522,6 +525,7 @@ impl Engine {
             halted: false,
             offline_announced: false,
             announced: None,
+            switched: false,
             requested: HashSet::new(),
             fetch_again: HashMap::new(),
             background: VecDeque::new(),
@@ -792,6 +796,11 @@ impl Engine {
         }
         if self.unpairing.is_some() {
             // After the unpair's answer, if it was refused.
+            self.poll_again = Some(Trigger::Strong);
+            return;
+        }
+        if self.is_running(|job| job == Job::Pair) {
+            // After the pairing (the startup can end during one): its report would answer for the pairing (G182).
             self.poll_again = Some(Trigger::Strong);
             return;
         }
@@ -2197,17 +2206,33 @@ mod tests {
         }
     }
 
-    /// Runs the engine's jobs as the loop does until no catalogue is opening.
+    /// Runs the engine's jobs as the loop does until no catalogue is opening, skipping jobs a test stopped
+    /// (`forget_jobs`).
     fn run_opens(rt: &tokio::runtime::Runtime, engine: &mut Engine) {
         while engine.is_running(|job| job == Job::Open) {
-            let Some(Ok((id, done))) = rt.block_on(engine.jobs.join_next_with_id()) else {
-                panic!("a job ended without a result");
-            };
-            engine.running.remove(&id);
-            rt.block_on(engine.finished(done));
-            engine.after_jobs_changed();
-            engine.end_step();
+            match rt.block_on(engine.jobs.join_next_with_id()) {
+                Some(Ok((id, done))) => {
+                    if engine.running.remove(&id).is_none() {
+                        continue;
+                    }
+                    rt.block_on(engine.finished(done));
+                    engine.after_jobs_changed();
+                    engine.end_step();
+                }
+                Some(Err(_)) => {}
+                None => panic!("a catalogue opens, but no job runs"),
+            }
         }
+    }
+
+    /// Puts a file where `account`'s data directory goes, so its library cannot be opened.
+    fn block(engine: &Engine, account: &str) {
+        let blocked = engine
+            .paths
+            .account_dir(&AccountKey::derive(&engine.server.origin(), account))
+            .data_dir;
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"a file where the account's directory goes").unwrap();
     }
 
     /// The `Paired` events so far, by account id.
@@ -2231,12 +2256,7 @@ mod tests {
         let (mut engine, events, _dir) = engine(&rt, MANUAL);
         with_account(&mut engine);
         engine.announce(someone());
-        let blocked = engine
-            .paths
-            .account_dir(&AccountKey::derive(&engine.server.origin(), "other"))
-            .data_dir;
-        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
-        std::fs::write(&blocked, b"a file where the account's directory goes").unwrap();
+        block(&engine, "other");
         let poll = Done::Poll(Ok(Checked::OtherAccount(account_named("other"))));
         rt.block_on(engine.finished(poll));
         run_opens(&rt, &mut engine);
@@ -2273,6 +2293,89 @@ mod tests {
         assert!(engine.opening.is_none() && engine.after_open.is_none());
         assert_eq!(engine.poll_again, Some(Trigger::Strong));
         assert!(engine.shared.local.load().is_none());
+        assert_eq!(paired_ids(&events), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_switch_a_refused_pairing_stopped_is_announced_when_its_retry_does_not_open() {
+        // G182 round 4 (review I1, probe P1): the switch closed someone's library; a pairing stopped the switch and was
+        // refused; the follow-up adopts the token's account again, and its library still does not open. It is
+        // announced all the same, or the previous account's name and library would stay shown.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        with_account(&mut engine);
+        engine.announce(someone());
+        block(&engine, "other");
+        let poll = Done::Poll(Ok(Checked::OtherAccount(account_named("other"))));
+        rt.block_on(engine.finished(poll));
+        assert!(
+            engine.is_running(|job| job == Job::Open),
+            "the switch opens other's library"
+        );
+        assert!(
+            engine.shared.local.load().is_none(),
+            "someone's library is closed"
+        );
+        rt.block_on(engine.command(Command::Pair("abcdefgh".to_owned())));
+        forget_jobs(&mut engine, |job| job == Job::Pair);
+        let refused = Done::Pair(Err(PairFailure::Refused(PairError::CodeRejected)));
+        rt.block_on(engine.finished(refused));
+        engine.after_jobs_changed();
+        assert!(
+            engine.is_running(|job| job == Job::Adopt),
+            "the follow-up adopts"
+        );
+        forget_jobs(&mut engine, |job| job == Job::Adopt);
+        rt.block_on(engine.finished(Done::Adopt(Ok(account_named("other")))));
+        run_opens(&rt, &mut engine);
+        assert!(engine.has_notice(|n| *n == SyncNotice::LocalDataUnavailable));
+        assert_eq!(paired_ids(&events), [SOMEONE, "other"]);
+    }
+
+    #[test]
+    fn after_a_failed_switch_a_third_account_whose_library_does_not_open_is_announced() {
+        // G182 round 4 (review M1, probe P2): `Paired(other)` was the last report; the token names a third account,
+        // whose library does not open either.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        with_account(&mut engine);
+        engine.announce(someone());
+        block(&engine, "other");
+        block(&engine, "third");
+        let poll = Done::Poll(Ok(Checked::OtherAccount(account_named("other"))));
+        rt.block_on(engine.finished(poll));
+        run_opens(&rt, &mut engine);
+        assert_eq!(paired_ids(&events), [SOMEONE, "other"]);
+        rt.block_on(engine.finished(Done::Adopt(Ok(account_named("third")))));
+        run_opens(&rt, &mut engine);
+        assert!(engine.shared.local.load().is_none());
+        assert_eq!(paired_ids(&events), ["third"]);
+    }
+
+    #[test]
+    fn no_adoption_starts_while_a_pairing_runs_at_startup() {
+        // G182 round 4 (review I2, probe P3): the startup waits for the keyring; a pairing is asked for meanwhile; the
+        // keyring then answers with a device token and no account is open. The adoption waits for the pairing: its
+        // report would answer for the pairing.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        engine.starting = true;
+        engine.status.paired = true;
+        engine.spawn(Job::Keyring, std::future::pending());
+        rt.block_on(engine.command(Command::Pair("abcdefgh".to_owned())));
+        assert!(engine.is_running(|job| job == Job::Pair));
+        forget_jobs(&mut engine, |job| job == Job::Keyring);
+        rt.block_on(engine.finished(Done::Keyring(Ok(true))));
+        assert!(!engine.starting, "the startup is done");
+        assert!(!engine.is_running(|job| job == Job::Adopt));
+        assert_eq!(
+            engine.poll_again,
+            Some(Trigger::Strong),
+            "it adopts after the pairing"
+        );
         assert_eq!(paired_ids(&events), Vec::<String>::new());
     }
 

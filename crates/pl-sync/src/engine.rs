@@ -74,8 +74,11 @@ pub enum SyncEvent {
     /// Paired, or the account behind the stored pairing: once per run, and again for each account the engine switches
     /// to (the device token names another account than the open library's), also when that account's library does not
     /// open, as for a pairing. The library shown (`SyncHandle::store`) is the new account's, or none, when it arrives.
-    /// A stored pairing's or a switch's sync 1.0 account is reported too, with `Sync10Refused` after it (a pairing
-    /// answers `PairFailed(Sync10)` instead).
+    /// An account announced while its library did not open is not announced again when that library opens later: the
+    /// library is then shown from the next `MirrorDone` or `Online`. An adopted (no account file) or switched-to sync
+    /// 1.0 account is reported too, with `Sync10Refused` after it; a pairing answers `PairFailed(Sync10)` instead, and
+    /// with an account file the first poll refuses sync 1.0 before it compares accounts, so only `Sync10Refused` is
+    /// sent (G187).
     Paired(AccountInfo),
     /// Pairing failed.
     PairFailed(PairError),
@@ -104,8 +107,8 @@ pub enum SyncEvent {
         /// Explain the unset `JWT_SECRET_KEY` cause (rmfakecloud, after this account worked).
         after_restart_hint: bool,
     },
-    /// The account is on sync 1.0; nothing is synced. An account the engine adopts or switches to is announced with
-    /// `Paired` first.
+    /// The account is on sync 1.0; nothing is synced. An account the engine adopts (no account file) or switches to is
+    /// announced with `Paired` first; a refusal a poll, a verify or a download meets is not (G187).
     Sync10Refused,
     /// The requested payload files are cached.
     PayloadReady(DocId),

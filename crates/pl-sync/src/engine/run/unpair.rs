@@ -352,6 +352,7 @@ impl Engine {
             self.raise(SyncNotice::UnpairRecordStuck);
         }
         self.announced = None;
+        self.switched = false;
         self.halted = false;
         self.offline_announced = false;
         self.reset_retry();

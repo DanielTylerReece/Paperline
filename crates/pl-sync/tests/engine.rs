@@ -3808,12 +3808,11 @@ fn an_account_switch_whose_library_cannot_be_opened_is_still_announced_once() {
         "the previous account's library is closed"
     );
     assert!(rig.handle.status().paired);
-    // The next trigger tries the library again (it still does not open): the account is not announced again.
-    rig.handle.sync_now();
+    // Once: nothing of this switch reports it again. (That a retry of the same library does not announce it again is
+    // the engine's unit test `a_switch_is_announced_when_its_library_does_not_open_and_each_later_account_once`.)
     quiet(&rig.events, Duration::from_millis(800), |e| {
         matches!(e, SyncEvent::Paired(_))
     });
-    assert!(rig.handle.store().is_none());
 }
 
 #[test]
@@ -3877,7 +3876,8 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
             .join(format!("{}.account", scope(&server))),
     )
     .unwrap();
-    rig.cloud.set(|s| s.user_delay = Duration::from_millis(800));
+    // A long delay, so the pairing is asked for while the adoption's token request waits, however loaded the machine.
+    rig.cloud.set(|s| s.user_delay = Duration::from_secs(10));
     let user_new = rig.hits("/token/json/2/user/new");
     let handle = rig.restart(MANUAL);
     let events = handle.events();
@@ -3886,8 +3886,10 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
         "the adoption's user token request",
         || rig.hits("/token/json/2/user/new") > user_new,
     );
-    // The adoption's token (plengine, sync 1.5) was made when its request arrived; the pairing's is the new account's.
+    // The mock made the adoption's answer (plengine, sync 1.5, its delay) when the request arrived; the pairing's token
+    // is the new account's, answered at once.
     rig.cloud.set(|s| {
+        s.user_delay = Duration::ZERO;
         s.account = OTHER_ACCOUNT.to_owned();
         s.scopes = "intgr docedit sync:default".to_owned();
     });
@@ -3898,7 +3900,8 @@ fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
             SyncEvent::Paired(_) | SyncEvent::PairFailed(_) | SyncEvent::Sync10Refused
         )
     };
-    let seen = events_until(&events, Duration::from_secs(10), outcome);
+    // Longer than the adoption's delay: without the pairing stopping it, its report would come first.
+    let seen = events_until(&events, Duration::from_secs(20), outcome);
     assert_eq!(
         seen.last(),
         Some(&SyncEvent::PairFailed(PairError::Sync10)),
