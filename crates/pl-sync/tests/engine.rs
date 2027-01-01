@@ -3860,3 +3860,57 @@ fn an_account_switch_to_a_sync_1_0_account_is_announced_then_refused_once_each()
         matches!(e, SyncEvent::Paired(_) | SyncEvent::Sync10Refused)
     });
 }
+
+#[test]
+fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
+    // G182 round 3: a device token without an account file is adopted at start; a pairing while that adoption waits
+    // for its user token stops it (as it stops polls, verifies and downloads), so nothing of the old token's account is
+    // reported during the pairing, where PairingController would take it for the pairing's answer. Here that report
+    // would be `Paired(plengine)`; the pairing's own answer is `PairFailed(Sync10)` for the new, sync 1.0 account.
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    stop(&rig);
+    std::fs::remove_file(
+        Paths::for_tests(rig.dir.path())
+            .data
+            .join("servers")
+            .join(format!("{}.account", scope(&server))),
+    )
+    .unwrap();
+    rig.cloud.set(|s| s.user_delay = Duration::from_millis(800));
+    let user_new = rig.hits("/token/json/2/user/new");
+    let handle = rig.restart(MANUAL);
+    let events = handle.events();
+    wait_until(
+        Duration::from_secs(5),
+        "the adoption's user token request",
+        || rig.hits("/token/json/2/user/new") > user_new,
+    );
+    // The adoption's token (plengine, sync 1.5) was made when its request arrived; the pairing's is the new account's.
+    rig.cloud.set(|s| {
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.scopes = "intgr docedit sync:default".to_owned();
+    });
+    handle.pair(CODE.to_owned());
+    let outcome = |e: &SyncEvent| {
+        matches!(
+            e,
+            SyncEvent::Paired(_) | SyncEvent::PairFailed(_) | SyncEvent::Sync10Refused
+        )
+    };
+    let seen = events_until(&events, Duration::from_secs(10), outcome);
+    assert_eq!(
+        seen.last(),
+        Some(&SyncEvent::PairFailed(PairError::Sync10)),
+        "the pairing's own answer comes first ({seen:?})"
+    );
+    quiet(&events, Duration::from_millis(1500), outcome);
+    assert_eq!(
+        handle.account_paths().map(|paths| paths.data_dir),
+        Some(data_dir_of(&rig, OTHER_ACCOUNT))
+    );
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+}

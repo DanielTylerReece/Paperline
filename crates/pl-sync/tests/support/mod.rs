@@ -59,6 +59,8 @@ pub struct State {
     pub blob_delay: Duration,
     /// Delay of `device/new` (a pairing in flight).
     pub device_delay: Duration,
+    /// Delay of a `user/new` token answer (a token request in flight). The token is made when the request arrives.
+    pub user_delay: Duration,
     /// Blobs answered 401 (a token the server no longer accepts for them).
     pub refused: std::collections::HashSet<Hash>,
 }
@@ -147,9 +149,9 @@ impl Respond for Reply {
                 }
             }
             Kind::UserNew if state.user_status != 200 => ResponseTemplate::new(state.user_status),
-            Kind::UserNew => {
-                ResponseTemplate::new(200).set_body_string(jwt_for(&state.account, &state.scopes))
-            }
+            Kind::UserNew => ResponseTemplate::new(200)
+                .set_body_string(jwt_for(&state.account, &state.scopes))
+                .set_delay(state.user_delay),
             Kind::Root if state.root_status != 200 => {
                 let reply = ResponseTemplate::new(state.root_status).set_delay(state.root_delay);
                 match &state.retry_after {
@@ -267,6 +269,7 @@ impl MockCloud {
             root_delay: Duration::ZERO,
             blob_delay: Duration::ZERO,
             device_delay: Duration::ZERO,
+            user_delay: Duration::ZERO,
             refused: std::collections::HashSet::new(),
         }));
         let server = MockServer::start().await;

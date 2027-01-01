@@ -31,8 +31,9 @@
 //! under `/sync`, it checks that the device token names the open account (`AccountKey::derive` of the token's
 //! account): a re-pairing to another account, or a keyring that changed under the account file, switches to
 //! that account's catalogue instead of mirroring one account into another, and announces that account with `Paired` as
-//! a pairing does, also when its catalogue does not open (G182). A pairing stops the running poll and
-//! verify, and polls wait for it, so the device token cannot change under one. Opening an account's catalogue is a
+//! a pairing does, also when its catalogue does not open (G182). A pairing stops the running poll, verify and
+//! adoption, and polls wait for it, so the device token cannot change under one and no report of the old token's
+//! account comes while it runs. Opening an account's catalogue is a
 //! job ([`Job::Open`]); one that is still open elsewhere (a previous engine shutting down, handles the GUI
 //! still holds) is awaited for up to [`OPEN_WAIT`]. While a catalogue opens, polls wait as one follow-up.
 //!
@@ -1207,17 +1208,28 @@ impl Engine {
         };
         // The pairing can replace the device token, so nothing may be reading under /sync with it meanwhile: the
         // running poll, verify and downloads stop (a stopped poll runs again afterwards, as a follow-up; a stopped
-        // request ends with `PayloadFailed`), and new ones wait for the pairing (B6 re-review m1).
-        if self.is_running(|job| job == Job::Poll) {
+        // request ends with `PayloadFailed`), and new ones wait for the pairing (B6 re-review m1). A running adoption
+        // or switch stops too, whether it waits for its user token or for its catalogue: its report of the old token's
+        // account would be taken for this pairing's answer (G182). If the pairing leaves the device token as it was,
+        // the follow-up adopts again.
+        let adopting = matches!(
+            self.after_open,
+            Some(AfterOpen::Adopted(_) | AfterOpen::Switched(_))
+        );
+        if adopting || self.is_running(|job| matches!(job, Job::Poll | Job::Adopt)) {
             self.poll_again = Some(Trigger::Strong);
         }
         self.cancel_jobs(|job| {
             matches!(
                 job,
-                Job::Poll | Job::Verify | Job::Fetch { .. } | Job::Retry { .. }
-            )
+                Job::Poll | Job::Verify | Job::Fetch { .. } | Job::Retry { .. } | Job::Adopt
+            ) || (adopting && job == Job::Open)
         })
         .await;
+        if adopting {
+            self.opening = None;
+            self.after_open = None;
+        }
         let server = self.server.clone();
         self.spawn(Job::Pair, async move {
             Done::Pair(pair_flow(http, server, auth, code).await)
@@ -2240,6 +2252,28 @@ mod tests {
         run_opens(&rt, &mut engine);
         assert!(engine.shared.local.load().is_some());
         assert_eq!(paired_ids(&events), ["third"]);
+    }
+
+    #[test]
+    fn a_pairing_stops_an_adoption_whose_library_is_opening() {
+        // G182 round 3: an adoption past its token request (its catalogue opening) stops too, so its report cannot be
+        // taken for the pairing's answer; the follow-up adopts again if the pairing leaves the device token as it was.
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (mut engine, events, _dir) = engine(&rt, MANUAL);
+        engine.status.paired = true;
+        rt.block_on(engine.finished(Done::Adopt(Ok(someone()))));
+        assert!(
+            engine.is_running(|job| job == Job::Open),
+            "its library opens"
+        );
+        rt.block_on(engine.command(Command::Pair("abcdefgh".to_owned())));
+        assert!(engine.is_running(|job| job == Job::Pair));
+        assert!(!engine.is_running(|job| matches!(job, Job::Open | Job::Adopt)));
+        assert!(engine.opening.is_none() && engine.after_open.is_none());
+        assert_eq!(engine.poll_again, Some(Trigger::Strong));
+        assert!(engine.shared.local.load().is_none());
+        assert_eq!(paired_ids(&events), Vec::<String>::new());
     }
 
     // --- B6f fix rounds 1 and 2: requests and the keyring's answer ---
