@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Every thirdparty/ library of the pinned MuPDF (mupdf-rs 80e7792b, MuPDF 1.27.2 = 73d3100), as `<directory name>
+# compiled|not-compiled`, one per line; `#` starts a comment. Compiled means some object of mupdf-sys's MuPDF build
+# reads a file of it. ci/mupdf-thirdparty.sh checks the list both ways (G53):
+#   tripwire    ci.yml `test`, after the workspace build: the thirdparty/<name>/ paths that mupdf-sys's compiler
+#               dependency files (*.d in OUT_DIR/build) name must be exactly the `compiled` names.
+#   gitmodules  nightly.yml `osv`: every thirdparty/ path in MuPDF's .gitmodules has a line here and every line a path
+#               there. The job initialises only the `compiled` submodules, so OSV-Scanner reads only what is compiled.
+# At a mupdf-rs pin update, classify every new library from the new build's *.d files (the tripwire prints the set),
+# not from the feature flags: mujs is compiled with mujs=no. MuPDF 1.28 adds cmark-gfm.
+freetype      compiled      # fonts
+jbig2dec      compiled      # JBIG2 images in PDF
+lcms2         compiled      # colour management (Artifex's lcms2mt fork)
+libjpeg       compiled      # IJG libjpeg 9f; .gitmodules names this submodule thirdparty/jpeg
+mujs          compiled      # only regexp.c and utf.c, which source/fitz/regexp.c includes for text search
+openjpeg      compiled      # JPEG 2000
+zlib          compiled      # Flate
+brotli        not-compiled  # brotli=no (mupdf-sys build.rs)
+curl          not-compiled  # HAVE_CURL=no (mupdf-sys make.rs); only MuPDF's viewers use it
+extract       not-compiled  # extract=no (no docx-output feature)
+freeglut      not-compiled  # HAVE_GLUT=no (mupdf-sys make.rs)
+gumbo-parser  not-compiled  # html=no (Makerules: USE_GUMBO := no)
+harfbuzz      not-compiled  # html=no (Makerules: USE_HARFBUZZ := no)
+leptonica     not-compiled  # tesseract=no
+tesseract     not-compiled  # tesseract=no
+zint          not-compiled  # barcode=no (built only with zxing-cpp)
+zxing-cpp     not-compiled  # barcode=no

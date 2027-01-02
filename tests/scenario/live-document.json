@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "live-document",
+  "steps": [
+    {"op": "wait_first_frame", "timeout_s": 30},
+    {"op": "seam_library", "seed": 7, "notebooks": 2, "pdfs": 2, "epubs": 1, "folders": 1},
+    {"op": "wait_rows", "min": 3, "timeout_s": 30},
+    {"op": "open", "doc": "0f3eb1ab-ad92-44b1-a080-c20777ed489d", "expect": "ready", "timeout_s": 90, "measure": "P4"},
+    {"op": "wait_sharp", "timeout_s": 60, "measure": "P4"},
+    {"op": "page_turns", "count": 2, "interval_ms": 1500, "measure": "P5"},
+    {"op": "jump", "by": -2, "timeout_s": 60, "measure": "P6"},
+    {"op": "fling", "pixels": 1500, "duration_ms": 600, "measure": "P7"},
+    {"op": "wait_sharp", "timeout_s": 60, "measure": "P8"},
+    {"op": "zoom", "to_percent": 200, "duration_ms": 1500, "measure": "P7"},
+    {"op": "wait_sharp", "timeout_s": 60, "measure": "P8"},
+    {"op": "zoom", "to_percent": 50, "duration_ms": 1500, "measure": "P7"},
+    {"op": "wait_sharp", "timeout_s": 60, "measure": "P8"},
+    {"op": "find", "text": "seam", "page_only": false, "timeout_s": 90},
+    {"op": "export", "docs": ["0f3eb1ab-ad92-44b1-a080-c20777ed489d"], "format": "pdf", "dest": "@OUT@/export-doc.pdf", "dpi": 72, "timeout_s": 180},
+    {"op": "close"},
+    {"op": "open", "doc": "a36c44a2-2071-4316-9523-50292f500b2f", "expect": "ready", "timeout_s": 90},
+    {"op": "wait_sharp", "timeout_s": 60},
+    {"op": "fling", "pixels": 800, "duration_ms": 400},
+    {"op": "close"},
+    {"op": "sample_proc", "label": "document"},
+    {"op": "quit"}
+  ]
+}

@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.pdf binary
+# Bundled fonts stay byte-identical to upstream (decision #26): never text-converted.
+*.ttf binary
+*.otf binary

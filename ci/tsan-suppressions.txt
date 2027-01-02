@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# ThreadSanitizer suppressions for the nightly `tsan` job (.github/workflows/nightly.yml, TSAN_OPTIONS
+# suppressions=, an absolute path because cargo runs each test binary in its package directory). One block per
+# rule: the report, why it is not a defect Paperline can fix, the upstream fix, the risk it accepts and the check
+# that removes it. Each test binary prints the rules it matched, with their hit counts, when it exits
+# (print_suppressions=1 in the job's TSAN_OPTIONS).
+#
+# How a rule matches: a `race:` rule hides a whole report when its text is a substring of a function, file or
+# module name in ANY frame of the report's stacks (both accesses, and the threads' creation stacks), whatever the
+# other side of the race is. No rule names a Paperline function, and a report whose racing access is in Paperline
+# code is never suppressed; Paperline frames may still sit lower on a matched stack (callers). A new report gets its
+# own triage, never a wider rule. Exact scope of each rule:
+#   race:fz_clone_context
+#       every race report with MuPDF's fz_clone_context on a stack: the copy of the shared base context taken
+#       by each thread's first MuPDF call (mupdf-rs Context::get), against any access to the base it overlaps.
+#   race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
+#       every race report with tokio's RegistrationSet::allocate on a stack: the construction of an I/O
+#       ScheduledIo (Arc::new, and the push onto the registration list under its lock), against any access to it.
+#   race:lcms2mt_cmsD50_xyY
+#       every race report with lcms2's cmsD50_xyY on a stack (MuPDF builds lcms2mt with its symbols prefixed
+#       lcms2mt_): the fill of its own function-static D50 white point through cmsXYZ2xyY, against any other
+#       access to that static (the same fill on another thread, or a caller reading the result).
+#   race:lcms2mt__cmsGetTime
+#       every race report with lcms2's _cmsGetTime on a stack: glibc's static struct tm, written by gmtime() under
+#       lcms2's context mutex and read by the copy after it, against any other access to it; and the copy into the
+#       new profile's header.
+
+# G15 (2026-12-11, nightly run 48811474092; MuPDF 1.27.2 as vendored by mupdf-rs 80e7792). fz_clone_context
+# copies the shared base context with memcpy after it releases FZ_LOCK_ALLOC (source/fitz/context.c:324-330),
+# while fz_new_document_id (context.c:384-388) and a clone's fz_drop_context (context.c:187-195) update that
+# base's next_document_id and context_count under the lock. Two reports, one race seen from each side: the
+# write in fz_new_document_id (PdfDocument::new on one test thread) against the read in fz_clone_context
+# (another thread's first MuPDF call, mupdf-rs Context::get), in both orders (pl-render --lib, --test pool).
+# Harmless in value: a clone never uses its copies of those two fields (fz_new_document_id and fz_drop_context
+# work on ctx->master; a context reads its own context_count only when it is the master), and mupdf-rs changes
+# nothing else in the base after creating it. No fix on Paperline's side: the reader is the first MuPDF call of
+# any thread on the shared context, inside mupdf-rs. MuPDF fixed it in 916a8844f5 (2026-12-10, "Fix thread
+# sanitizer complaint.": the memcpy moves before fz_unlock), in no release yet. Accepted risk: a different
+# race on the base struct whose one side is that copy would be hidden too; mupdf-rs writes the base only at
+# creation and under MuPDF's locks, so none is known. fz_new_document_id against anything else stays checked.
+# (G15's other two races are fixed in pl-render, not suppressed: fz_seed48 in every fz_new_context by
+# pool/worker.rs CONTEXT_CREATION, and the lazily built AES tables (crypt-aes.c:191-196) by pool/worker.rs
+# prepare_mupdf, before any worker.)
+# REMOVE when mupdf-rs vendors a MuPDF that contains 916a8844f5 (its source/fitz/context.c then copies the
+# context with FZ_LOCK_ALLOC held): the job's "TSan MuPDF clone tripwire (G15)" step fails then. Delete this rule
+# and rerun the tsan job.
+race:fz_clone_context
+
+# G16 (2026-12-11, nightly run 48811474092; tokio 1.54.1; NIGHTLY nightly-2026-11-26 = LLVM 23.1.6;
+# ubuntu-24.04). tokio's ScheduledIo::set_readiness (and ScheduledIo::wake's waiters lock) on the I/O driver's
+# thread against the Arc::new in RegistrationSet::allocate on the thread that registered the socket (pl-sync
+# --test engine, reqwest's TcpStream::connect). A false positive of this TSan runtime: tokio registers sources
+# on a dup of the epoll fd (mio Registry::try_clone -> std OwnedFd::try_clone -> fcntl(F_DUPFD_CLOEXEC)) and
+# waits on the original, and TSan before LLVM 24 has no fcntl interceptor, so the epoll_ctl release and the
+# epoll_wait acquire land on two fd sync objects and the kernel's ordering is invisible to it.
+# https://github.com/rust-lang/rust/issues/130037 ("ThreadSanitizer false positive due to missing interceptor for
+# fcntl(fd, F_DUPFD_CLOEXEC, ..)", open), fixed in LLVM main by https://github.com/llvm/llvm-project/pull/221064
+# (2026-10-05), not in LLVM 23.x. std is already TSan-built (-Zbuild-std). Neither racing access is Paperline's
+# (pl_sync::http::Http::send only calls down into reqwest). The `>` is part of the frame name this nightly prints
+# (`<tokio::...::RegistrationSet>::allocate`); without it the rule matches nothing. Matches only the
+# ScheduledIo's construction side: set_readiness and wake against any other access stay checked.
+# Accepted residual risk (G16 investigation, section 5.4): a genuine tokio stale-token bug of the tokio#8537
+# class (https://github.com/tokio-rs/tokio/issues/8537: an event dispatched to a ScheduledIo that was freed and
+# whose memory a new registration reused) has the same allocate-against-set_readiness shape, and this rule hides
+# it for as long as it exists. tokio 1.54.1 guards against that class (it releases registrations only at the
+# start of a driver turn, and not when EPOLL_CTL_DEL fails), and ASan in mupdf-asan does not cover tokio.
+# REMOVE when the pinned NIGHTLY's TSan runtime (librustc-nightly_rt.tsan.a) exports ___interceptor_fcntl: the
+# job's "TSan fcntl tripwire (G16)" step fails then. Delete this rule and rerun the tsan job; the risk above goes
+# with it.
+race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
+
+# G47 (2026-12-15, first seen in pl-logic's session tests on the build host; nightly run 49813307413 on 42d0f26,
+# pl-render --test pool; MuPDF 1.27.2 as vendored by mupdf-rs 80e7792, with Artifex's lcms2mt in thirdparty/lcms2).
+# cmsD50_xyY (thirdparty/lcms2/src/cmswtpnt.c:39-46) fills its function-static `cmsCIExyY D50xyY` through
+# cmsXYZ2xyY on every call, with no lock, and returns its address. ICC links that MuPDF builds with black point
+# compensation reach it on the usual path (fz_new_icc_link -> cmsCreateTransform -> cmsDetectBlackPoint ->
+# BlackPointAsDarkerColorant -> cmsCreateLab2Profile(NULL) -> cmsD50_xyY), so two pool workers that each build a
+# link in their own context family at the same time (a tile's text through fz_draw_fill_text, a text search) race
+# on it: cmsXYZ2xyY's writes (cmspcs.c:98-100) against the same writes, or a read of the result, on another
+# thread. Harmless in value: every call stores the same three doubles, computed from the constant D50 white point,
+# before its own caller reads them. No fix on Paperline's side: every call writes, so building it once before the
+# workers (as G15 does for the AES tables) would not help; turning ICC off would change rendered colours; patching
+# the C needs a fork of mupdf-rs. Unfixed upstream in Little-CMS master and in Artifex's lcms2mt; a constant
+# initialiser would end it. Exact: the function writes only its own static, every write to that static is inside
+# it, and its callees write only that static and read only cmsD50_XYZ's static, which nothing writes, so every race
+# on the static has this frame on a stack and no other race does. Accepted risk: a reader of the static in lcms2
+# racing a second fill is hidden with it; it reads the values it would have read anyway.
+# REMOVE when the vendored cmswtpnt.c's cmsD50_xyY no longer fills a non-const static through cmsXYZ2xyY (a
+# constant initialiser, for example): the job's "TSan lcms2 D50 tripwire (G47)" step fails then. Delete this rule
+# and rerun the tsan job. The step also fails when cmsD50_xyY changes in any other way, so that this block may no
+# longer be exact: re-read the function against this block (ci/tsan-lcms2-tripwire.sh).
+race:lcms2mt_cmsD50_xyY
+
+# G47 (2026-12-18, the build host: pl-render --test pool, 1 of 20 runs of G47's AES loop on the tests before its fix,
+# two pool workers; not yet seen in CI; MuPDF 1.27.2 as vendored by mupdf-rs 80e7792, lcms2mt in thirdparty/lcms2).
+# _cmsGetTime (thirdparty/lcms2/src/cmsplugin.c:1037-1066) has three branches, and MuPDF's LCMS2_CFLAGS
+# (Makelists:212-214) define neither HAVE_GMTIME_R nor HAVE_GMTIME_S, so the #else branch is built: it calls gmtime()
+# under lcms2's _cmsContextPoolHeadMutex (:1053-1056) and copies the struct tm it returns, glibc's static one, after
+# the unlock (:1062). Every new profile header calls it (cmsCreateProfilePlaceholder, cmsio0.c:555): the ICC profiles
+# of each context family (fz_new_context -> fz_new_colorspace_context -> cmsOpenProfileFromMem) and the virtual
+# profiles of black point detection (cmsCreateLab2Profile). So the copy on a worker building an ICC link races with
+# gmtime()'s write on a worker creating its context family (:1062 against :1055); both reports carried the frame on
+# both stacks. Harmless in value: a torn struct tm only lands in a new profile's creation date. A profile read from
+# memory overwrites it from its header (cmsio0.c:831), it is written out only when a profile is saved (:916), and
+# MuPDF never saves an lcms2 profile or reads the date (no cmsSaveProfile* and no cmsGetHeaderCreationDateTime in
+# mupdf/source). No fix on Paperline's side: every profile creation calls it, and building lcms2 with -DHAVE_GMTIME_R
+# needs mupdf-sys's C flags, which waits for G51's mupdf-rs fork. Unfixed upstream; copying inside the lock, or
+# gmtime_r, would end it. TSan names the location only as libc's '??', so no rule on it can work, and race:gmtime
+# would cover every gmtime caller in the process. Accepted risk, in two parts. (1) glibc's gmtime, localtime and ctime
+# share one static struct tm: a race between lcms2's gmtime() or copy and any other non-reentrant user of that buffer
+# is hidden whenever lcms2 is on one side. Candidates in the vendored tree: mujs/jsdate.c:34-35, extract/src/zip.c:80,
+# leptonica/src/utils1.c:1424 and :1446, tesseract/src/api/pagerenderer.cpp:656; with Paperline's mupdf features
+# (default-features = false, base14-fonts) JS and OCR are probably not built (not checked). MuPDF's pdf_format_date
+# (pdf-parse.c:100-104) and pdf_signature_info (pdf-appearance.c:3519-3523) use the _r forms under _POSIX_SOURCE,
+# which glibc defines by default (inference, not built). (2) The copy also writes the caller's struct tm, the new
+# profile's header: a race or use-after-free on that fresh allocation, through this write, is hidden too; mupdf-asan
+# covers use-after-free.
+# REMOVE when the vendored cmsplugin.c's _cmsGetTime copies inside the lock or calls no gmtime(), or a build input
+# names HAVE_GMTIME_R or HAVE_GMTIME_S (G51): the job's "TSan lcms2 gmtime tripwire (G47)" step fails then. Delete
+# this rule and rerun the tsan job. The step also fails when _cmsGetTime changes in any other way: re-read the function
+# against this block (ci/tsan-lcms2-tripwire.sh).
+race:lcms2mt__cmsGetTime

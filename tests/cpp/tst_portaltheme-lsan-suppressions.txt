@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# LeakSanitizer suppressions for the two child processes of tst_portaltheme that run without a session bus, and only
+# for them (G54ci): the fallback child's "no session bus" row and the app child of the_app_runs_the_guard. Under
+# AddressSanitizer the test hands this file to those two children through LSAN_OPTIONS (suppressions=,
+# print_suppressions=1); the test process itself and every other child stay strict, with no suppression at all.
+#
+# How a rule matches: a `leak:` rule hides a leak when its text is a substring of the module path, the function or
+# the file of ANY frame of the leaked block's allocation stack, and with it every block reachable only from that
+# block. The self-check: each of the two children must print a count for every rule here in its "Suppressions used"
+# table, or tst_portaltheme fails and names the rule. A rule that matches nothing hides nothing any more: delete it.
+#
+# G54ci (2026-12-19, CI sanitizers run 50487595168 on m1 4d2d25c; Qt 6.12, qtbase
+# src/plugins/platformthemes/xdgdesktopportal/qxdgdesktopportaltheme.cpp, QXdgDesktopPortalTheme's constructor).
+# The portal theme asks the FileChooser portal for its version through QDBusConnection::sessionBus().asyncCall() and
+# a QDBusPendingCallWatcher without a parent, which only its finished() slot deletes (deleteLater). Without a session
+# bus, asyncCall() returns a null pending call (qdbusconnection.cpp: "null pointer -> disconnected"), and a watcher of
+# a null call never emits finished() (qdbuspendingcall.cpp, the QDBusPendingCallWatcher constructor), so the watcher,
+# its private, its slot and its connection to itself stay until exit: six blocks, under 1 KB, once per process, all
+# reported as indirect leaks (they point at each other). Nothing in Paperline holds or can reach that watcher, and
+# no wait helps: the call was never made. The app gets the same leak whenever it runs with the portal theme and no
+# session bus. The rule names the plugin's module because its frames carry no function names (the plugin exports
+# none).
+# Accepted risk: in these two children any other leak with a frame in the plugin is hidden too. Neither uses the
+# plugin's file dialog (no bus, so the theme never learns the FileChooser's version, and the guard turns native
+# dialogs off); the children with a session bus, where the portal dialog runs, get no rule.
+# REMOVE when Qt deletes that watcher without a session bus: the self-check above fails then and names this rule.
+leak:libqxdgdesktopportal.so

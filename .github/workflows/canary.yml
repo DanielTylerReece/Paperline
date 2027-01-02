@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Spec §16.3 canary-logs (pull requests): planted canaries never reach the logs (spec §13.3).
+# The real app (a Debug build with the test seams, so it logs at DEBUG, the most verbose level the product has) pairs
+# with the pinned rmfakecloud container, mirrors the small synthetic library, opens every document, finds, exports and
+# backs up the in-process SSH fixture; crates/pl-testkit/tests/canary.rs then searches its log files, stdout, stderr,
+# result.json and marks file for a fake API key, a document name, typed text, PDF text, a tablet file name, the SSH
+# password, the protected PDF's password, the pairing code and anything shaped like a token (Task F3a). The job shape
+# is e2e.yml's scenario-mem (privileged Arch Qt container, rootful podman through scripts/ci/podman-in-container.sh)
+# without heaptrack and the keyring: the app runs on a private bus with no Secret Service (a --data-root core keeps
+# its tokens in memory).
+name: Canary
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # As e2e.yml: a pull request's runs share one group and a new push cancels the superseded run; manual runs get a
+  # group per event and ref.
+  group: canary-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCH_ARCHIVE_DATE: "2026/11/27"
+  LANG: C.UTF-8
+  PAPERLINE_CONTAINER_ENGINE: podman
+
+jobs:
+  canary-logs:
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261122.0.629543@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+      options: --privileged # rootful podman for the rmfakecloud container, scripts/ci/podman-in-container.sh
+      # podman's storage on the runner's own filesystem, as in e2e.yml: overlay cannot stack on overlayfs.
+      volumes:
+        - /var/lib/containers
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ env.ARCH_ARCHIVE_DATE }}-canary
+      - name: Arch packages (frozen archive date)
+        run: |
+          echo "Server = https://archive.archlinux.org/repos/${ARCH_ARCHIVE_DATE}/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+          pacman -Syyuu --noconfirm --needed git rustup cargo-nextest cmake ninja clang qt6-base qt6-declarative qt6-tools qt6-shadertools qt6-svg ttf-dejavu dbus xorg-server-xvfb vulkan-swrast mesa podman crun netavark aardvark-dns passt util-linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" # see ci.yml's fmt job
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a failed canary run still keeps its dependency builds for the next one
+      - run: scripts/ci/podman-in-container.sh
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAPERLINE_TEST_SEAMS=ON
+      - run: cmake --build build
+      - name: canary-logs
+        env:
+          PAPERLINE_APP: build/app/paperline
+        run: scripts/app-tests.sh canary
+      - name: Podman diagnostics (failed runs only)
+        if: failure()
+        timeout-minutes: 5
+        run: scripts/ci/podman-in-container.sh --diagnose

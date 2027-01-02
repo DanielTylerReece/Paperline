@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The pen models with rmc's starting values (MIT; research note R4 §2.2), pinned for the tests of the
+# pen formulas, the pen-file parser and the calibration harness (Task C11b): unlike
+# crates/pl-render/pen-models.toml, which the calibration fit rewrites, this file never changes.
+version = 1
+min_width = 0.5
+
+[ballpoint]
+tools = [2, 15]
+w0 = 0.5
+w_pressure = 1.0
+w_width = 1.0
+w_speed = -0.5
+i0 = 0.5
+i_pressure = 1.2
+i_speed = -0.1
+grey_cap = 60.0
+
+[fineliner]
+tools = [4, 17]
+k = 1.8
+
+[marker]
+tools = [3, 16]
+a = 0.9
+tilt = 0.4
+smooth = 0.1
+
+[pencil]
+tools = [1, 14]
+a = 0.7
+base_k = 0.8
+pressure = 0.5
+tilt = 0.25
+tilt_exp = 1.8
+speed = 0.6
+cap = 10.0
+o_pressure = 1.0
+o_speed = -0.1
+o_offset = -0.1
+grain = 0.6
+
+[mechanical_pencil]
+tools = [7, 13]
+opacity = 0.7
+grain = 0.25
+
+[paintbrush]
+tools = [0, 12]
+a = 0.7
+pressure = 1.4
+tilt = 0.5
+speed = 1.0
+l_exp = 1.5
+l_speed = 0.2
+l_gain = 1.5
+grain = 0.4
+
+[calligraphy]
+tools = [21]
+a = 0.9
+tilt = 0.3
+smooth = 0.1
+
+[highlighter]
+tools = [5, 18]
+width = 15.0
+opacity = 0.3
+
+[shader]
+tools = [23]
+width = 12.0
+opacity = 0.1
+
+[eraser]
+tools = [6]
+k = 2.0
+
+[erase_area]
+tools = [8]

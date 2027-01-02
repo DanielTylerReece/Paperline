@@ -12,6 +12,15 @@
 //! macro = "include"                      # the macro path as written, without `!` or `#[]`
 //! invocation = 1                         # which invocation of it in that file, from 1
 //! reason = "why the functions it defines need no benchmark"
+//!
+//! [[exempt_cpp]]
+//! class = "paperline::SingleInstance"   # qualified, as `MISSING cpp benchmark:` prints it
+//! method = "listen"                      # or "*" for every member of the class
+//! reason = "why a QBENCHMARK slot would measure nothing useful"
+//!
+//! [[exempt_qml]]
+//! file = "app/qml/Main.qml"              # repository-relative, as `MISSING qml benchmark:` prints it
+//! reason = "why a benchmark_* function would measure nothing useful"
 //! ```
 
 use serde::Deserialize;
@@ -25,6 +34,25 @@ struct ExemptFile {
     exempt: Vec<Entry>,
     #[serde(default)]
     exempt_macro: Vec<MacroEntry>,
+    #[serde(default)]
+    exempt_cpp: Vec<CppEntry>,
+    #[serde(default)]
+    exempt_qml: Vec<QmlEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CppEntry {
+    class: String,
+    method: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QmlEntry {
+    file: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +79,10 @@ pub struct Exemptions {
     pub paths: BTreeSet<String>,
     /// Exempt macro invocations: (workspace-relative file, macro path, invocation number).
     pub macros: BTreeSet<(String, String, usize)>,
+    /// Exempt C++ members: (qualified class, method or `*` for the whole class).
+    pub cpp: BTreeSet<(String, String)>,
+    /// Exempt QML component files, repository-relative.
+    pub qml: BTreeSet<String>,
 }
 
 /// Parses the exemption file. Every entry needs a non-blank reason; entries must be unique.
@@ -86,6 +118,24 @@ pub fn parse(source: &str) -> Result<Exemptions, String> {
             .macros
             .insert((entry.file, entry.mac, entry.invocation))
         {
+            return Err(format!("bench-exempt.toml: {shown} is listed twice"));
+        }
+    }
+    for entry in file.exempt_cpp {
+        let shown = format!("C++ `{}::{}`", entry.class, entry.method);
+        if entry.reason.trim().is_empty() {
+            return Err(format!("bench-exempt.toml: {shown} has no reason"));
+        }
+        if !exemptions.cpp.insert((entry.class, entry.method)) {
+            return Err(format!("bench-exempt.toml: {shown} is listed twice"));
+        }
+    }
+    for entry in file.exempt_qml {
+        let shown = format!("QML `{}`", entry.file);
+        if entry.reason.trim().is_empty() {
+            return Err(format!("bench-exempt.toml: {shown} has no reason"));
+        }
+        if !exemptions.qml.insert(entry.file) {
             return Err(format!("bench-exempt.toml: {shown} is listed twice"));
         }
     }
@@ -185,6 +235,49 @@ mod tests {
         assert_eq!(
             parse(&zero).unwrap_err(),
             "bench-exempt.toml: invocation numbers start at 1 (macro `include` in crates/pl-x/src/lib.rs)"
+        );
+    }
+
+    const CPP: &str = "[[exempt_cpp]]\nclass = \"paperline::InstanceSingleton\"\nmethod = \"*\"\n";
+    const QML: &str = "[[exempt_qml]]\nfile = \"app/qml/Main.qml\"\n";
+
+    #[test]
+    fn cpp_and_qml_entries_with_reasons_are_accepted() {
+        let src = format!("{CPP}reason = \"pointer accessors\"\n{QML}reason = \"the window\"\n");
+        let parsed = parse(&src).unwrap();
+        assert_eq!(
+            parsed.cpp,
+            BTreeSet::from([("paperline::InstanceSingleton".to_owned(), "*".to_owned())])
+        );
+        assert_eq!(parsed.qml, BTreeSet::from(["app/qml/Main.qml".to_owned()]));
+    }
+
+    #[test]
+    fn cpp_and_qml_entries_need_a_reason() {
+        assert_eq!(
+            parse(&format!("{CPP}reason = \" \"\n")).unwrap_err(),
+            "bench-exempt.toml: C++ `paperline::InstanceSingleton::*` has no reason"
+        );
+        assert_eq!(
+            parse(&format!("{QML}reason = \"\"\n")).unwrap_err(),
+            "bench-exempt.toml: QML `app/qml/Main.qml` has no reason"
+        );
+        assert!(
+            parse(&format!("{CPP}\n"))
+                .unwrap_err()
+                .contains("missing field `reason`")
+        );
+    }
+
+    #[test]
+    fn duplicate_cpp_and_qml_entries_are_rejected() {
+        assert_eq!(
+            parse(&format!("{CPP}reason = \"r\"\n{CPP}reason = \"r\"\n")).unwrap_err(),
+            "bench-exempt.toml: C++ `paperline::InstanceSingleton::*` is listed twice"
+        );
+        assert_eq!(
+            parse(&format!("{QML}reason = \"r\"\n{QML}reason = \"r\"\n")).unwrap_err(),
+            "bench-exempt.toml: QML `app/qml/Main.qml` is listed twice"
         );
     }
 }

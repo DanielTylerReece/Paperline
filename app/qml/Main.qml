@@ -1,53 +1,119 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// The screen components below set `root.route`, an id of this file.
+pragma ComponentBehavior: Bound
 import QtQuick
 import Paperline
 import Paperline.Style
 import Paperline.Bridge
 
+// The main window: first run, library or settings (spec §4.2). A paired installation (or one with a
+// cached library) opens straight into the library, before any network (P1, P2). It also holds what every export needs
+// until the app quits, whichever screen or window started it (Task E15, below the screens).
 Window {
     id: root
 
+    // "firstrun" | "library" | "settings"; "" until the window is complete. Chosen once at creation (CR-E7-1): a pairing
+    // made during first run keeps first run open for its tablet and paired steps until it finishes, and only an unpair
+    // returns to first run.
+    property string route: ""
+    // The window's own toasts, as the export dialog takes them.
+    readonly property alias toastHost: toasts
+
     width: 1100
     height: 800
-    minimumWidth: 840
-    minimumHeight: 800
+    minimumWidth: Theme.minWindowWidth
+    minimumHeight: Theme.minWindowHeight
     visible: true
     title: qsTr("Paperline")
     color: Theme.bg
 
-    Rectangle {
-        id: desk
-        objectName: "desk"
-        anchors.fill: parent
-        anchors.margins: 24
-        radius: 14
-        color: Theme.desk
+    Component.onCompleted: root.route = SyncStatus.paired ? "library" : "firstrun"
+    onActiveChanged: {
+        if (root.active)
+            SyncStatus.windowFocused();
+    }
 
-        Rectangle {
-            id: page
-            objectName: "page"
-            anchors.centerIn: parent
-            // Largest 3:4 page that leaves 24 px of desk on every side.
-            height: Math.min(parent.height - 48, (parent.width - 48) * 4 / 3)
-            width: height * 3 / 4 // a reMarkable 2 page is 1404 x 1872 px
-            color: Theme.paper
-            border.color: Theme.rule
+    Binding {
+        target: Theme
+        property: "scheme"
+        value: SettingsModel.theme
+    }
 
-            PageCanvas {
-                id: canvas
-                objectName: "canvas"
-                anchors.fill: parent
-            }
+    Connections {
+        target: SyncStatus
+        function onPairedChanged() {
+            if (!SyncStatus.paired)
+                root.route = "firstrun";
         }
     }
 
-    Text {
-        objectName: "versionLabel"
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 8
-        text: qsTr("Paperline %1").arg(AppInfo.version)
-        color: Theme.ink2
-        font.pixelSize: 11
+    Loader {
+        id: screen
+        objectName: "screen"
+        anchors.fill: parent
+        // Nothing before the route is chosen (a library screen built and dropped at once would be wasted work).
+        sourceComponent: root.route === "firstrun" ? firstRun : (root.route === "settings" ? settings : (root.route === "library" ? library : null))
+    }
+
+    // Exports outlive the screen or window that started them (E15 review I1): the one layout pump, which lays out the
+    // typed text of every export, and a dialog and toasts that take over an export nobody else on screen shows (after a
+    // change to Settings, say).
+    ExportLayoutPump {
+        objectName: "layoutPump"
+        active: ExportController.running
+    }
+
+    Item {
+        anchors.fill: parent
+        // Above the place of the screen's own toast.
+        anchors.bottomMargin: 64
+        z: 2
+
+        ToastHost {
+            id: toasts
+            objectName: "mainToasts"
+        }
+    }
+
+    // Made when the first export starts, which takes time the app's start does not have to spend, and kept.
+    Loader {
+        id: exportHost
+        objectName: "exportHost"
+        active: false
+        sourceComponent: ExportDialog {
+            toasts: root.toastHost
+        }
+    }
+
+    Connections {
+        target: ExportController
+        function onRunningChanged() {
+            if (ExportController.running)
+                exportHost.active = true;
+        }
+    }
+
+    Component {
+        id: firstRun
+        FirstRun {
+            objectName: "firstRun"
+            onFinished: root.route = "library"
+        }
+    }
+
+    Component {
+        id: library
+        LibraryScreen {
+            objectName: "library"
+            onSettingsRequested: root.route = "settings"
+        }
+    }
+
+    Component {
+        id: settings
+        SettingsScreen {
+            objectName: "settings"
+            onLibraryRequested: root.route = "library"
+        }
     }
 }

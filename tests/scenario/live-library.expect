@@ -1,0 +1,15 @@
+# tests/scenario/live-library.json (Task F2c, review I3), checked by tests/scenario/run.sh.
+# seam_library(7, 2 notebooks, 2 PDFs, 1 EPUB, 1 folder) shows three rows at the library's root: a 72-page PDF,
+# a notebook and the folder. open_all opens and closes the two documents (the G84 close path) and skips the folder.
+exit 0
+match "failed_step": null, "name": "live-library", "ok": true,
+match "detail": "rows 3", "index": 2, "measure": "", "ok": true, "op": "wait_rows",
+match "detail": "opened 2", "index": 3, "measure": "", "ok": true, "op": "open_all",
+match "detail": "", "index": 4, "measure": "", "ok": true, "op": "export_first",
+match "detail": "", "index": 5, "measure": "", "ok": true, "op": "minimise",
+match "detail": "", "index": 7, "measure": "", "ok": true, "op": "restore",
+match "label": "library",
+# No pair step asked for the dev-account check (review M7).
+nomatch "account"
+# The export is a PDF (its signature), not just a non-empty file (G93).
+pdf export-first.pdf

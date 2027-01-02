@@ -1862,7 +1862,7 @@ All actions are pinned by commit SHA. The default `permissions` is `contents: re
 | `deny` | PR, main, daily | `cargo deny check advisories licenses bans sources` (licence allow-list: AGPL-3.0(-or-later), GPL-3.0-or-later, LGPL-3.0, MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, MPL-2.0; `allow-git` = the mupdf-rs repository only; `yanked = "deny"`) | Any finding |
 | `secrets` | PR, main | gitleaks full-history scan (pinned, checksum-verified binary); noreply-identity check | Any finding |
 | `osv` | Daily | OSV-Scanner over `Cargo.lock` and the vendored C tree | New vulnerability |
-| `bench-gate` | PR, main | gungraun Callgrind + DHAT vs the `main` baseline; limits instructions +2 %, DHAT total bytes and blocks +2 % | Regression (gungraun exit code 3) |
+| `bench-gate` | PR, main | gungraun Callgrind + DHAT of the base commit against the change; limits instructions +2 % and +16, DHAT total bytes and blocks +2 % (reasoned per-case allowances in `bench-noise.toml`). On a pull request only the packages whose dependency closure holds a changed path (`cargo xtask bench-affected`; a path in no workspace member, or in xtask, selects every package); on `main` every package | Regression (gungraun exit code 3) |
 | `bench-coverage` | PR | §16.2 | Missing benchmark |
 | `bench-history` | main | Bencher upload: `rust_gungraun` adapter, divan adapter once released, QTest BMF | Threshold alert (PR comment) |
 | `sanitizers` | PR (smoke), nightly (full) | C++ and QML tests and an end-to-end smoke with `-fsanitize=address,undefined`; ThreadSanitizer on the threading tests (nightly); `miri` on `pl-format`'s pure code (nightly); mupdf-rs soundness tests under ASan with upstream LSan suppressions | Any report |

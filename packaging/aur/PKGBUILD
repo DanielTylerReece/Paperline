@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# paperline-git (spec §17.2). Stub until M5: CI lints it with namcap and generates .SRCINFO; CI does not build it
+# yet. M5 adds the release package, runs check() and package() in CI, and the first release is published manually
+# by the maintainer (spec §20 #34).
+pkgname=paperline-git
+pkgver=0.0.0.r0.g0000000
+pkgrel=1
+pkgdesc="Linux-native desktop app for reMarkable tablets with a self-hosted rmfakecloud"
+arch=('x86_64')
+url="https://github.com/DanielTylerReece/Paperline"
+license=('AGPL-3.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg')
+# clang: libclang for mupdf-sys bindgen (not in spec §17.2's list, which predates the MuPDF build facts)
+makedepends=('git' 'rust' 'cargo' 'cmake' 'ninja' 'clang' 'qt6-shadertools' 'qt6-tools')
+provides=('paperline')
+conflicts=('paperline')
+source=("paperline::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd paperline
+  printf '0.0.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd paperline
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cmake -S paperline -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DPAPERLINE_TEST_SEAMS=OFF
+  cmake --build build
+}
+
+check() {
+  ctest --test-dir build --output-on-failure -LE gpu
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}

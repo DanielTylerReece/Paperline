@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "live-open-fails",
+  "steps": [
+    {"op": "wait_first_frame", "timeout_s": 30},
+    {"op": "seam_library", "seed": 7, "notebooks": 2, "pdfs": 2, "epubs": 1, "folders": 1},
+    {"op": "wait_rows", "min": 3, "timeout_s": 30},
+    {"op": "open", "doc": "0f3eb1ab-ad92-44b1-a080-c20777ed489d", "expect": "needsPassword", "timeout_s": 600},
+    {"op": "sample_proc", "label": "never"},
+    {"op": "quit"}
+  ]
+}
