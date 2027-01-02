@@ -3694,3 +3694,236 @@ fn running_as_root() -> bool {
         })
         .unwrap_or(false)
 }
+
+// --- G182: an account switch is announced as a pairing is ---
+
+/// The data directory of `account`'s library under `rig`.
+fn data_dir_of(rig: &Rig, account: &str) -> std::path::PathBuf {
+    Paths::for_tests(rig.dir.path())
+        .account_dir(&AccountKey::derive(
+            &rig_server(&rig.cloud).origin(),
+            account,
+        ))
+        .data_dir
+}
+
+/// Leaves `rig`'s engine, in this run and with [`ACCOUNT`]'s library open and announced, holding a user token of
+/// [`OTHER_ACCOUNT`]: the server names the other account from now on, and a download's 401 makes the engine refresh
+/// its user token (the blob is refused again, so nothing is downloaded). The next account check (a poll's) switches.
+fn token_names_the_other_account(rig: &Rig) {
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.cloud.install(&other_library(), Schema::V3);
+    rig.cloud.set(|s| {
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.refused = HashSet::from([pdf_blob(pdf)]);
+    });
+    // A user token issued under a second ago answers the 401 again instead of a refresh (`Auth::on_unauthorized`).
+    std::thread::sleep(Duration::from_millis(1100));
+    let user_new = rig.hits("/token/json/2/user/new");
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    let seen = events_until(&rig.events, Duration::from_secs(10), |e| {
+        *e == SyncEvent::PayloadFailed(pdf.id)
+    });
+    assert!(
+        rig.hits("/token/json/2/user/new") > user_new,
+        "the 401 refreshed the user token ({seen:?})"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "no switch yet ({seen:?})"
+    );
+    rig.cloud.set(|s| s.refused.clear());
+}
+
+#[test]
+fn an_account_switch_within_a_run_is_announced_once_with_the_new_account() {
+    // G182: a consumer that follows the account on `Paired` (SyncStatus.accountName, the sync hub's forced store
+    // refresh) sees a switch as it sees a pairing: one `Paired` with the new account's info, once the new library is
+    // the open one and before that library's first mirror. The pairing already reported `Paired(ACCOUNT)` in this run.
+    let rig = Rig::paired(MANUAL);
+    token_names_the_other_account(&rig);
+    rig.handle.sync_now();
+    let before = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    assert_eq!(
+        rig.handle.account_paths().map(|paths| paths.data_dir),
+        Some(data_dir_of(&rig, OTHER_ACCOUNT)),
+        "the new account's library is open when Paired reports it"
+    );
+    assert!(
+        matches!(before.last(), Some(SyncEvent::Paired(info)) if info.account_id == OTHER_ACCOUNT && info.sync15),
+        "{before:?}"
+    );
+    assert!(
+        !before.iter().any(|e| matches!(e, SyncEvent::MirrorDone(_))),
+        "nothing is mirrored before the switch is announced ({before:?})"
+    );
+    let after = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::MirrorDone(_))
+    });
+    assert!(
+        !after.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "announced once ({after:?})"
+    );
+    assert!(
+        matches!(
+            after.last(),
+            Some(SyncEvent::MirrorDone(MirrorOutcome::Updated { .. }))
+        ),
+        "{after:?}"
+    );
+    assert_eq!(ids_in(&rig.handle.store().unwrap()), ids(&other_library()));
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+}
+
+#[test]
+fn an_account_switch_whose_library_cannot_be_opened_is_still_announced_once() {
+    // G182, as B6 review M7 for a pairing: the device token names the other account, so the switch happened and the
+    // previous account's library is closed; the library that did not open is a notice. Without `Paired` a consumer
+    // that follows the account on it would keep the previous account's name and store.
+    let rig = Rig::paired(MANUAL);
+    let data_dir = data_dir_of(&rig, OTHER_ACCOUNT);
+    std::fs::create_dir_all(data_dir.parent().unwrap()).unwrap();
+    std::fs::write(&data_dir, b"a file where the account's directory goes").unwrap();
+    token_names_the_other_account(&rig);
+    rig.handle.sync_now();
+    let seen = events_until(
+        &rig.events,
+        Duration::from_secs(10),
+        paired_with(OTHER_ACCOUNT),
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|e| matches!(e, SyncEvent::Paired(_)))
+            .count(),
+        1,
+        "{seen:?}"
+    );
+    assert!(
+        rig.handle.store().is_none(),
+        "the previous account's library is closed"
+    );
+    assert!(rig.handle.status().paired);
+    // Once: nothing of this switch reports it again. (That a retry of the same library does not announce it again is
+    // the engine's unit test `a_switch_is_announced_when_its_library_does_not_open_and_each_later_account_once`.)
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+}
+
+#[test]
+fn an_account_switch_to_a_sync_1_0_account_is_announced_then_refused_once_each() {
+    // G182 round 2: the status names the account whose library is shown, refused or not. A download's account check
+    // finds this switch (it reads the cached account; a poll asks for the token first, which sync 1.0 never gets).
+    let rig = Rig::paired(MANUAL);
+    rig.cloud
+        .set(|s| s.scopes = "intgr docedit sync:default".to_owned());
+    token_names_the_other_account(&rig);
+    // The refreshed token is a sync 1.0 account's: the download that refreshed it is refused first.
+    wait(&rig.events, Duration::from_secs(10), |e| {
+        *e == SyncEvent::Sync10Refused
+    });
+    let docs = library();
+    let pdf = pdf_doc(&docs);
+    rig.handle.fetch_payload(pdf.id, Vec::new());
+    let before = events_until(&rig.events, Duration::from_secs(10), |e| {
+        matches!(e, SyncEvent::Paired(_))
+    });
+    assert_eq!(
+        rig.handle.account_paths().map(|paths| paths.data_dir),
+        Some(data_dir_of(&rig, OTHER_ACCOUNT)),
+        "the new account's library is shown when Paired reports it"
+    );
+    assert_eq!(rig.handle.status().notice, Some(SyncNotice::Sync10));
+    assert!(
+        matches!(before.last(), Some(SyncEvent::Paired(info)) if info.account_id == OTHER_ACCOUNT && !info.sync15),
+        "{before:?}"
+    );
+    assert!(
+        before.contains(&SyncEvent::PayloadFailed(pdf.id))
+            && !before.contains(&SyncEvent::Sync10Refused),
+        "the request the switch ended is reported; nothing is refused before the announcement ({before:?})"
+    );
+    let after = events_until(&rig.events, Duration::from_secs(10), |e| {
+        *e == SyncEvent::Sync10Refused
+    });
+    assert!(
+        !after.iter().any(|e| matches!(e, SyncEvent::Paired(_))),
+        "announced once ({after:?})"
+    );
+    quiet(&rig.events, Duration::from_millis(800), |e| {
+        matches!(e, SyncEvent::Paired(_) | SyncEvent::Sync10Refused)
+    });
+}
+
+#[test]
+fn a_pairing_cancels_a_running_adoption_so_the_pairing_answers_for_itself() {
+    // G182 round 3: a device token without an account file is adopted at start; a pairing while that adoption waits
+    // for its user token stops it (as it stops polls, verifies and downloads), so nothing of the old token's account is
+    // reported during the pairing, where PairingController would take it for the pairing's answer. Here that report
+    // would be `Paired(plengine)`; the pairing's own answer is `PairFailed(Sync10)` for the new, sync 1.0 account.
+    let rig = Rig::paired(MANUAL);
+    let server = rig_server(&rig.cloud);
+    stop(&rig);
+    std::fs::remove_file(
+        Paths::for_tests(rig.dir.path())
+            .data
+            .join("servers")
+            .join(format!("{}.account", scope(&server))),
+    )
+    .unwrap();
+    // A long delay, so the pairing is asked for while the adoption's token request waits, however loaded the machine;
+    // and an HTTP timeout longer than it, so that request waits instead of failing after the rig's 3 s.
+    rig.cloud.set(|s| s.user_delay = Duration::from_secs(10));
+    let user_new = rig.hits("/token/json/2/user/new");
+    let mut cfg = config(
+        rig_server(&rig.cloud),
+        rig.dir.path(),
+        rig.secrets.clone(),
+        MANUAL,
+    );
+    cfg.http.timeout = Duration::from_secs(30);
+    let handle = start(rig.rt.handle(), cfg);
+    let events = handle.events();
+    wait_until(
+        Duration::from_secs(5),
+        "the adoption's user token request",
+        || rig.hits("/token/json/2/user/new") > user_new,
+    );
+    // The mock made the adoption's answer (plengine, sync 1.5, its delay) when the request arrived; the pairing's token
+    // is the new account's, answered 2 s after its request. Without the pairing stopping the adoption, the pairing
+    // waits for the adoption's token request (it holds the token lock), and the adoption opens its library and reports
+    // well within those 2 s; an answer at once would beat that open and hide the fault.
+    rig.cloud.set(|s| {
+        s.user_delay = Duration::from_secs(2);
+        s.account = OTHER_ACCOUNT.to_owned();
+        s.scopes = "intgr docedit sync:default".to_owned();
+    });
+    handle.pair(CODE.to_owned());
+    let outcome = |e: &SyncEvent| {
+        matches!(
+            e,
+            SyncEvent::Paired(_) | SyncEvent::PairFailed(_) | SyncEvent::Sync10Refused
+        )
+    };
+    // Longer than both delays: without the pairing stopping the adoption, the adoption's report would come first.
+    let seen = events_until(&events, Duration::from_secs(20), outcome);
+    assert_eq!(
+        seen.last(),
+        Some(&SyncEvent::PairFailed(PairError::Sync10)),
+        "the pairing's own answer comes first ({seen:?})"
+    );
+    quiet(&events, Duration::from_millis(1500), outcome);
+    assert_eq!(
+        handle.account_paths().map(|paths| paths.data_dir),
+        Some(data_dir_of(&rig, OTHER_ACCOUNT))
+    );
+    handle.shutdown();
+    wait_until(Duration::from_secs(5), "closed", || {
+        handle.store().is_none()
+    });
+}

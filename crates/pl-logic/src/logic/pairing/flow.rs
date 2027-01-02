@@ -191,7 +191,8 @@ impl PairFlow {
 
     /// The engine reported a pairing outcome ([`pair_outcome`]): it ends the pairing this object
     /// sent (also after its timeout). `None` when this object is not pairing: the engine also
-    /// reports, once per run, the account behind a stored pairing, which is not a new pairing.
+    /// reports the account behind a stored pairing, and each account it switches to (`Paired`,
+    /// and for a sync 1.0 account `Sync10Refused` after it), which is not a new pairing.
     pub fn outcome(&mut self, outcome: PairOutcome) -> Option<PairOutcome> {
         match self.phase {
             Phase::Sent { .. } | Phase::Lapsed { .. } => {
@@ -322,7 +323,7 @@ mod tests {
         assert_eq!(
             flow.outcome(paired()),
             None,
-            "the per-run report of a stored pairing"
+            "the report of a stored pairing's account or of an account switched to"
         );
         let PairStep::Send { code, .. } = flow.begin("abcd1234".into(), false, Some(&engine))
         else {

@@ -284,11 +284,21 @@ impl Engine {
     }
 
     /// The account did not open (its notice says why). A pairing that waited for it is still reported: the device
-    /// token is stored, so `paired` is true and `Paired` says so (B6 review M7); an adoption is tried again by the
-    /// next trigger.
+    /// token is stored, so `paired` is true and `Paired` says so (B6 review M7). So is a switch: the device token names
+    /// that account, and the previous account's library is closed (G182). So is an adoption once this run has shown an
+    /// account or closed one's library (a switch a pairing stopped, a token that names yet another account); one with
+    /// nothing shown yet is reported when its library opens. An adoption is tried again by the next trigger, as is a
+    /// switch's library.
     pub(super) fn open_failed(&mut self) {
-        if let Some(AfterOpen::Paired(info)) = self.after_open.take() {
-            self.report_pairing(info);
+        match self.after_open.take() {
+            Some(AfterOpen::Paired(info)) => self.report_pairing(info),
+            Some(AfterOpen::Switched(info)) => {
+                self.report_account(info);
+            }
+            Some(AfterOpen::Adopted(info)) if self.announced.is_some() || self.switched => {
+                self.report_account(info);
+            }
+            Some(AfterOpen::Adopted(_)) | None => {}
         }
     }
 
@@ -296,7 +306,9 @@ impl Engine {
     pub(super) fn account_ready(&mut self) {
         match self.after_open.take() {
             Some(AfterOpen::Paired(info)) => self.report_pairing(info),
-            Some(AfterOpen::Adopted(info)) => self.report_adoption(info),
+            Some(AfterOpen::Adopted(info) | AfterOpen::Switched(info)) => {
+                self.report_adoption(info);
+            }
             None => {}
         }
     }
@@ -328,7 +340,7 @@ impl Engine {
         if !self.has_notice(|n| matches!(n, SyncNotice::LocalDataNewer { .. })) {
             self.halted = false;
         }
-        self.announced = true;
+        self.announced = Some(info.account_id.clone());
         self.publish();
         self.emit(SyncEvent::Paired(info));
         if self.account.is_some() {
@@ -337,18 +349,29 @@ impl Engine {
         }
     }
 
-    /// The token's account is open: reported once per run, then polled.
+    /// The token's account is open: reported, then polled.
     pub(super) fn report_adoption(&mut self, info: AccountInfo) {
+        if self.report_account(info) {
+            self.start_notifications();
+            self.start_poll(Trigger::Strong);
+        }
+    }
+
+    /// Reports the token's account: `Paired` unless it is the account last reported in this run ([`Engine::announce`]);
+    /// for a sync 1.0 account also its notice, then `Sync10Refused` after `Paired`, so the status names the account
+    /// whose library is shown, refused or not (G182; nothing is synced). A pairing reports a sync 1.0 account with
+    /// `PairFailed(Sync10)` instead ([`Engine::report_pairing`]). True when the account can sync.
+    fn report_account(&mut self, info: AccountInfo) -> bool {
         if !info.sync15 {
             self.raise(SyncNotice::Sync10);
             self.halted = true;
             self.publish();
+            self.announce(info);
             self.emit(SyncEvent::Sync10Refused);
-            return;
+            return false;
         }
         self.announce(info);
-        self.start_notifications();
-        self.start_poll(Trigger::Strong);
+        true
     }
 
     /// Closes the open account: the GUI's `store()` becomes `None` at once, and this engine's handles are
@@ -371,9 +394,15 @@ impl Engine {
             return;
         }
         if self.opening.as_ref() == Some(&key) {
-            // Already opening: a pairing waiting for it stays one, reported with the newer details.
+            // Already opening: a pairing waiting for it stays one, as does a switch, reported with the newer details.
             self.after_open = Some(match (self.after_open.take(), then) {
-                (Some(AfterOpen::Paired(_)), AfterOpen::Adopted(info)) => AfterOpen::Paired(info),
+                (
+                    Some(AfterOpen::Paired(_)),
+                    AfterOpen::Adopted(info) | AfterOpen::Switched(info),
+                ) => AfterOpen::Paired(info),
+                (Some(AfterOpen::Switched(_)), AfterOpen::Adopted(info)) => {
+                    AfterOpen::Switched(info)
+                }
                 (_, then) => then,
             });
             return;
@@ -390,8 +419,9 @@ impl Engine {
             self.requested.clear();
             self.stop_notifications();
             self.release_account().await;
-            // The new account is announced.
-            self.announced = false;
+            // The new account is announced, whichever account was last, also if a later adoption takes its place.
+            self.announced = None;
+            self.switched = true;
         }
         let (file, written) = (self.account_file.clone(), key.clone());
         if let Err(error) = blocking(move || account::write(&file, &written)).await {
