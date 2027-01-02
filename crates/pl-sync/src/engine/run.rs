@@ -325,8 +325,9 @@ pub(crate) struct Engine {
     /// The account (its id) `Paired` last reported in this run; `None` before one, after an unpair and once an account
     /// switch has closed the previous account.
     announced: Option<String>,
-    /// An account switch closed a library in this run (cleared by an unpair): what follows the account on `Paired` may
-    /// still show it, so an adopted account whose library does not open is reported all the same (G182).
+    /// An account switch closed a library, or stopped one still opening, in this run (cleared by an unpair): what
+    /// follows the account on `Paired` may still show the previous account, so an adopted account whose library does
+    /// not open is reported all the same (G182).
     switched: bool,
     /// Documents whose payload was requested this session (`retry` fetches it again).
     requested: HashSet<DocId>,
