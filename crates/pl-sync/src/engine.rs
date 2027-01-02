@@ -75,7 +75,8 @@ pub enum SyncEvent {
     /// to (the device token names another account than the open library's), also when that account's library does not
     /// open, as for a pairing. The library shown (`SyncHandle::store`) is the new account's, or none, when it arrives.
     /// An account announced while its library did not open is not announced again when that library opens later: the
-    /// library is then shown from the next `MirrorDone` or `Online`. An adopted (no account file) or switched-to sync
+    /// library is then shown from the next `MirrorDone` or `Online`, or, for a sync 1.0 account (no poll follows), from
+    /// the `Sync10Refused` sent once it is open. An adopted (no account file) or switched-to sync
     /// 1.0 account is reported too, with `Sync10Refused` after it; a pairing answers `PairFailed(Sync10)` instead, and
     /// with an account file the first poll refuses sync 1.0 before it compares accounts, so only `Sync10Refused` is
     /// sent (G187).

@@ -569,12 +569,15 @@ fn pump(shared: &HubShared, commands: &Receiver<PumpCmd>) {
 }
 
 /// Hands an engine event to the event subscribers (dropping those that end themselves), then
-/// refreshes the store after a pairing change or a finished mirror.
+/// refreshes the store after a pairing change, a finished mirror or a sync 1.0 refusal (a sync
+/// 1.0 account's library can open with no poll after it, the engine being halted; G182).
 fn deliver(shared: &HubShared, state: &mut PumpState, event: &SyncEvent) {
     lock(&shared.events).retain(|sub| sub(event));
     match event {
         SyncEvent::Paired(_) | SyncEvent::Unpaired => refresh(shared, state, true),
-        SyncEvent::MirrorDone(_) | SyncEvent::Online => refresh(shared, state, false),
+        SyncEvent::MirrorDone(_) | SyncEvent::Online | SyncEvent::Sync10Refused => {
+            refresh(shared, state, false);
+        }
         _ => {}
     }
 }
@@ -987,6 +990,34 @@ mod tests {
             .unwrap();
         wait_until(|| ticks.load(Ordering::SeqCst) > before);
         drop(store);
+        core.shutdown(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_store_that_appears_before_a_sync_1_0_refusal_reaches_store_subscribers() {
+        // G182 round 5 (review R4-m2): a sync 1.0 account announced while its library did not open sends only
+        // `Sync10Refused` when that library opens later, and no poll follows (the engine halts), so no `MirrorDone` or
+        // `Online` comes. The refusal checks the store, as those do.
+        let root = tempfile::tempdir().unwrap();
+        let core = core(root.path());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stores = Arc::clone(&seen);
+        core.sync
+            .on_store(Box::new(move |s| lock(&stores).push(s.is_some())));
+        assert_eq!(*lock(&seen), vec![false]);
+        let paths = core
+            .paths
+            .account_dir(&AccountKey::derive("seam://hub", "sync10"));
+        let store = StoreHandle::open(&paths).unwrap();
+        let blobs = Arc::new(BlobCache::open(&paths.blobs).unwrap());
+        // The store appears with no refresh of its own, as an engine's library that opens between two events does.
+        core.sync
+            .inner
+            .shared
+            .seam
+            .store(Some(Arc::new((store, blobs, paths))));
+        core.sync.inject_event(SyncEvent::Sync10Refused);
+        wait_until(|| *lock(&seen) == vec![false, true]);
         core.shutdown(Duration::from_millis(500));
     }
 
